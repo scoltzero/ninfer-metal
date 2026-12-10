@@ -4596,6 +4596,133 @@ DEFINE_QWEN4_GDN_T1_INPLACE_P4_F16(
 #undef DEFINE_QWEN4_GDN_T1_INPLACE_P4_BF16
 #undef DEFINE_QWEN4_GDN_T1_INPLACE_P4_F16
 
+// [MODEL:Qwen3.8-27B] Standard (Qwen4L2=false, SigmoidGate=false) 80-core sliced
+// T=1 P4a-1 (FP32) & P4a-2 (IEEE FP16) GDN mega-kernels (`hv=48, kh=16, repeat=3`).
+#define DEFINE_STD_GDN_T1_INPLACE_P4_BF16(NAME, SLICES, MAX_T, V_SZ, REC_SZ,  \
+                                          STATE_T)                            \
+  [[max_total_threads_per_threadgroup(MAX_T)]]                                \
+  kernel void NAME(                                                           \
+      device const bfloat *qkv [[buffer(0)]],                                 \
+      device const bfloat *conv_weight [[buffer(1)]],                         \
+      device bfloat *history [[buffer(2)]],                                   \
+      device const bfloat *a [[buffer(3)]],                                   \
+      device const bfloat *b [[buffer(4)]],                                   \
+      device const bfloat *a_log [[buffer(5)]],                               \
+      device const bfloat *dt_bias [[buffer(6)]],                             \
+      device STATE_T *state [[buffer(7)]],                                    \
+      device const bfloat *z [[buffer(8)]],                                   \
+      device const bfloat *norm_weight [[buffer(9)]],                         \
+      device bfloat *output [[buffer(10)]],                                   \
+      device atomic_uint *rec_scratch_u32 [[buffer(11)]],                     \
+      device atomic_uint *done_buf [[buffer(12)]],                            \
+      constant GdnLayerParams &params [[buffer(13)]],                         \
+      uint lane [[thread_index_in_simdgroup]],                                \
+      uint sg [[simdgroup_index_in_threadgroup]],                             \
+      uint3 tg_position [[threadgroup_position_in_grid]]) {                   \
+    threadgroup float4 tg_q4[32];                                             \
+    threadgroup float4 tg_k4[32];                                             \
+    threadgroup float tg_v[V_SZ];                                             \
+    threadgroup float tg_rec[REC_SZ];                                         \
+    threadgroup float tg_meta[2];                                             \
+    threadgroup uint tg_is_last_head;                                         \
+    gdn_t1_conv_recurrent_norm_gate_inplace_p4_impl<false, false, false,    \
+                                                    SLICES, STATE_T>(         \
+        qkv, conv_weight, history, a, b, a_log, dt_bias, state, z,            \
+        norm_weight, output, nullptr, rec_scratch_u32, done_buf, params,      \
+        tg_q4, tg_k4, tg_v, tg_rec, tg_meta, tg_is_last_head, lane, sg,       \
+        tg_position);                                                         \
+  }
+
+#define DEFINE_STD_GDN_T1_INPLACE_P4_F16(NAME, SLICES, MAX_T, V_SZ, REC_SZ,   \
+                                         STATE_T)                             \
+  [[max_total_threads_per_threadgroup(MAX_T)]]                                \
+  kernel void NAME(                                                           \
+      device const bfloat *qkv [[buffer(0)]],                                 \
+      device const bfloat *conv_weight [[buffer(1)]],                         \
+      device bfloat *history [[buffer(2)]],                                   \
+      device const bfloat *a [[buffer(3)]],                                   \
+      device const bfloat *b [[buffer(4)]],                                   \
+      device const bfloat *a_log [[buffer(5)]],                               \
+      device const bfloat *dt_bias [[buffer(6)]],                             \
+      device STATE_T *state [[buffer(7)]],                                    \
+      device const bfloat *z [[buffer(8)]],                                   \
+      device const bfloat *norm_weight [[buffer(9)]],                         \
+      device half *output_f16 [[buffer(10)]],                                 \
+      device atomic_uint *rec_scratch_u32 [[buffer(11)]],                     \
+      device atomic_uint *done_buf [[buffer(12)]],                            \
+      constant GdnLayerParams &params [[buffer(13)]],                         \
+      uint lane [[thread_index_in_simdgroup]],                                \
+      uint sg [[simdgroup_index_in_threadgroup]],                             \
+      uint3 tg_position [[threadgroup_position_in_grid]]) {                   \
+    threadgroup float4 tg_q4[32];                                             \
+    threadgroup float4 tg_k4[32];                                             \
+    threadgroup float tg_v[V_SZ];                                             \
+    threadgroup float tg_rec[REC_SZ];                                         \
+    threadgroup float tg_meta[2];                                             \
+    threadgroup uint tg_is_last_head;                                         \
+    gdn_t1_conv_recurrent_norm_gate_inplace_p4_impl<true, false, false,     \
+                                                    SLICES, STATE_T>(         \
+        qkv, conv_weight, history, a, b, a_log, dt_bias, state, z,            \
+        norm_weight, nullptr, output_f16, rec_scratch_u32, done_buf, params,  \
+        tg_q4, tg_k4, tg_v, tg_rec, tg_meta, tg_is_last_head, lane, sg,       \
+        tg_position);                                                         \
+  }
+
+DEFINE_STD_GDN_T1_INPLACE_P4_BF16(
+    omlx_m5_gdn_t1_conv_recurrent_norm_gate_inplace_s1_p4, 1u, 512, 128, 128,
+    float)
+DEFINE_STD_GDN_T1_INPLACE_P4_BF16(
+    omlx_m5_gdn_t1_conv_recurrent_norm_gate_inplace_s4_p4, 4u, 128, 32, 1,
+    float)
+DEFINE_STD_GDN_T1_INPLACE_P4_BF16(
+    omlx_m5_gdn_t1_conv_recurrent_norm_gate_inplace_s8_p4, 8u, 128, 16, 1,
+    float)
+DEFINE_STD_GDN_T1_INPLACE_P4_BF16(
+    omlx_m5_gdn_t1_conv_recurrent_norm_gate_inplace_s16_p4, 16u, 128, 8, 1,
+    float)
+
+DEFINE_STD_GDN_T1_INPLACE_P4_F16(
+    omlx_m5_gdn_t1_conv_recurrent_norm_gate_inplace_s1_f16_p4, 1u, 512, 128,
+    128, float)
+DEFINE_STD_GDN_T1_INPLACE_P4_F16(
+    omlx_m5_gdn_t1_conv_recurrent_norm_gate_inplace_s4_f16_p4, 4u, 128, 32, 1,
+    float)
+DEFINE_STD_GDN_T1_INPLACE_P4_F16(
+    omlx_m5_gdn_t1_conv_recurrent_norm_gate_inplace_s8_f16_p4, 8u, 128, 16, 1,
+    float)
+DEFINE_STD_GDN_T1_INPLACE_P4_F16(
+    omlx_m5_gdn_t1_conv_recurrent_norm_gate_inplace_s16_f16_p4, 16u, 128, 8, 1,
+    float)
+
+DEFINE_STD_GDN_T1_INPLACE_P4_BF16(
+    omlx_m5_gdn_t1_conv_recurrent_norm_gate_inplace_s1_f16state, 1u, 512, 128,
+    128, half)
+DEFINE_STD_GDN_T1_INPLACE_P4_BF16(
+    omlx_m5_gdn_t1_conv_recurrent_norm_gate_inplace_s4_f16state, 4u, 128, 32, 1,
+    half)
+DEFINE_STD_GDN_T1_INPLACE_P4_BF16(
+    omlx_m5_gdn_t1_conv_recurrent_norm_gate_inplace_s8_f16state, 8u, 128, 16, 1,
+    half)
+DEFINE_STD_GDN_T1_INPLACE_P4_BF16(
+    omlx_m5_gdn_t1_conv_recurrent_norm_gate_inplace_s16_f16state, 16u, 128, 8,
+    1, half)
+
+DEFINE_STD_GDN_T1_INPLACE_P4_F16(
+    omlx_m5_gdn_t1_conv_recurrent_norm_gate_inplace_s1_f16_f16state, 1u, 512,
+    128, 128, half)
+DEFINE_STD_GDN_T1_INPLACE_P4_F16(
+    omlx_m5_gdn_t1_conv_recurrent_norm_gate_inplace_s4_f16_f16state, 4u, 128,
+    32, 1, half)
+DEFINE_STD_GDN_T1_INPLACE_P4_F16(
+    omlx_m5_gdn_t1_conv_recurrent_norm_gate_inplace_s8_f16_f16state, 8u, 128,
+    16, 1, half)
+DEFINE_STD_GDN_T1_INPLACE_P4_F16(
+    omlx_m5_gdn_t1_conv_recurrent_norm_gate_inplace_s16_f16_f16state, 16u, 128,
+    8, 1, half)
+
+#undef DEFINE_STD_GDN_T1_INPLACE_P4_BF16
+#undef DEFINE_STD_GDN_T1_INPLACE_P4_F16
+
 // ============================================================================
 // Stage-4 Node P5a: 1-Dispatch Qwen4 GDN Speculative Verify Mega-Kernel (`T=1..8`)
 // Replaces 3 dispatches (`conv_silu_vec4_t8_verify_save` + `recurrent_record_4row`
@@ -4613,6 +4740,7 @@ DEFINE_QWEN4_GDN_T1_INPLACE_P4_F16(
 // - Supports both FP32 (`float`) and IEEE FP16 (`half`, per-token quantization)
 //   recurrent state, `Sigmoid` and `SiLU` gates, and `BF16` and `F16` (`mp=8`) out.
 // ============================================================================
+template <bool RoundConv = true>
 __attribute__((always_inline))
 inline void gdn_verify_conv_silu_vec4_t8_to_tg(
     device const bfloat *qkv,
@@ -4653,7 +4781,9 @@ inline void gdn_verify_conv_silu_vec4_t8_to_tg(
               float4(float(c0.z), float(c1.z), float(c2.z), float(c3.z)), sum);
     sum = fma(float4(xcur_bf),
               float4(float(c0.w), float(c1.w), float(c2.w), float(c3.w)), sum);
-    sum = float4(bfloat4(sum));
+    if constexpr (RoundConv) {
+      sum = float4(bfloat4(sum));
+    }
     const float4 out_f = float4(bfloat4(sum / (1.0f + exp(-sum))));
     *reinterpret_cast<threadgroup float4 *>(
         tg_dst + tok * tg_row_stride + lane * 4u) = out_f;
@@ -4663,7 +4793,8 @@ inline void gdn_verify_conv_silu_vec4_t8_to_tg(
   }
 }
 
-template <bool OutF16, bool SigmoidGate, uint Slices, typename StateT>
+template <bool OutF16, bool Qwen4L2, bool SigmoidGate, uint Slices,
+          typename StateT>
 __attribute__((always_inline))
 inline void gdn_verify_t8_mega_impl(
     device const bfloat *qkv,
@@ -4744,68 +4875,125 @@ inline void gdn_verify_t8_mega_impl(
 
   // Phase 1: In-flight Conv1d+SiLU + Q/K L2-norm + exact non-duplicated replay save.
   if (sg == 0u) {
-    gdn_verify_conv_silu_vec4_t8_to_tg(
+    gdn_verify_conv_silu_vec4_t8_to_tg<Qwen4L2>(
         qkv, conv_weight, history, replay_qkv, save_qk, params.conv_width, T,
         q_head_offset, lane, tg_q, 128u);
     simdgroup_barrier(mem_flags::mem_threadgroup);
-    const float inv_s = gdn_round_bf16(rsqrt(128.0f));
-    for (uint tok = 0u; tok < T; ++tok) {
-      const uint row_off = tok * 128u;
-      const float q0 = tg_q[row_off + lane];
-      const float q1 = tg_q[row_off + lane + 32u];
-      const float q2 = tg_q[row_off + lane + 64u];
-      const float q3 = tg_q[row_off + lane + 96u];
-      float query_square = float(bfloat(q0 * q0));
-      query_square += float(bfloat(q1 * q1));
-      query_square += float(bfloat(q2 * q2));
-      query_square += float(bfloat(q3 * q3));
-      const float query_inverse = gdn_round_bf16(
-          rsqrt(gdn_round_bf16(gdn_round_bf16(simd_sum(query_square)) + 1.e-6f)));
-      tg_q[row_off + lane] =
-          gdn_round_bf16(gdn_round_bf16(q0 * query_inverse) * inv_s);
-      tg_q[row_off + lane + 32u] =
-          gdn_round_bf16(gdn_round_bf16(q1 * query_inverse) * inv_s);
-      tg_q[row_off + lane + 64u] =
-          gdn_round_bf16(gdn_round_bf16(q2 * query_inverse) * inv_s);
-      tg_q[row_off + lane + 96u] =
-          gdn_round_bf16(gdn_round_bf16(q3 * query_inverse) * inv_s);
+    const float inverse_scale = rsqrt(128.0f);
+    if constexpr (Qwen4L2) {
+      const float inv_s = gdn_round_bf16(inverse_scale);
+      for (uint tok = 0u; tok < T; ++tok) {
+        const uint row_off = tok * 128u;
+        const float q0 = tg_q[row_off + lane];
+        const float q1 = tg_q[row_off + lane + 32u];
+        const float q2 = tg_q[row_off + lane + 64u];
+        const float q3 = tg_q[row_off + lane + 96u];
+        float query_square = float(bfloat(q0 * q0));
+        query_square += float(bfloat(q1 * q1));
+        query_square += float(bfloat(q2 * q2));
+        query_square += float(bfloat(q3 * q3));
+        const float query_inverse = gdn_round_bf16(
+            rsqrt(gdn_round_bf16(gdn_round_bf16(simd_sum(query_square)) + 1.e-6f)));
+        tg_q[row_off + lane] =
+            gdn_round_bf16(gdn_round_bf16(q0 * query_inverse) * inv_s);
+        tg_q[row_off + lane + 32u] =
+            gdn_round_bf16(gdn_round_bf16(q1 * query_inverse) * inv_s);
+        tg_q[row_off + lane + 64u] =
+            gdn_round_bf16(gdn_round_bf16(q2 * query_inverse) * inv_s);
+        tg_q[row_off + lane + 96u] =
+            gdn_round_bf16(gdn_round_bf16(q3 * query_inverse) * inv_s);
+      }
+    } else {
+      for (uint tok = 0u; tok < T; ++tok) {
+        const uint row_off = tok * 128u;
+        const float q0 = tg_q[row_off + lane];
+        const float q1 = tg_q[row_off + lane + 32u];
+        const float q2 = tg_q[row_off + lane + 64u];
+        const float q3 = tg_q[row_off + lane + 96u];
+        float query_square = fma(q0, q0, 0.0f);
+        query_square = fma(q1, q1, query_square);
+        query_square = fma(q2, q2, query_square);
+        query_square = fma(q3, q3, query_square);
+        const float query_inverse =
+            rsqrt(simd_sum(query_square) / 128.0f + 1.0e-6f);
+        tg_q[row_off + lane] =
+            q0 * query_inverse * inverse_scale * inverse_scale;
+        tg_q[row_off + lane + 32u] =
+            q1 * query_inverse * inverse_scale * inverse_scale;
+        tg_q[row_off + lane + 64u] =
+            q2 * query_inverse * inverse_scale * inverse_scale;
+        tg_q[row_off + lane + 96u] =
+            q3 * query_inverse * inverse_scale * inverse_scale;
+      }
     }
   } else if (sg == 1u) {
-    gdn_verify_conv_silu_vec4_t8_to_tg(
+    gdn_verify_conv_silu_vec4_t8_to_tg<Qwen4L2>(
         qkv, conv_weight, history, replay_qkv, save_qk, params.conv_width, T,
         k_head_offset, lane, tg_k, 128u);
     simdgroup_barrier(mem_flags::mem_threadgroup);
-    for (uint tok = 0u; tok < T; ++tok) {
-      const uint row_off = tok * 128u;
-      const float k0 = tg_k[row_off + lane];
-      const float k1 = tg_k[row_off + lane + 32u];
-      const float k2 = tg_k[row_off + lane + 64u];
-      const float k3 = tg_k[row_off + lane + 96u];
-      float key_square = float(bfloat(k0 * k0));
-      key_square += float(bfloat(k1 * k1));
-      key_square += float(bfloat(k2 * k2));
-      key_square += float(bfloat(k3 * k3));
-      const float key_inverse = gdn_round_bf16(
-          rsqrt(gdn_round_bf16(gdn_round_bf16(simd_sum(key_square)) + 1.e-6f)));
-      const float nk0 = float(bfloat(k0 * key_inverse));
-      const float nk1 = float(bfloat(k1 * key_inverse));
-      const float nk2 = float(bfloat(k2 * key_inverse));
-      const float nk3 = float(bfloat(k3 * key_inverse));
-      tg_k[row_off + lane] = nk0;
-      tg_k[row_off + lane + 32u] = nk1;
-      tg_k[row_off + lane + 64u] = nk2;
-      tg_k[row_off + lane + 96u] = nk3;
-      if (save_qk) {
-        const ulong k_rec_base = ulong(tok) * ulong(key_width) + q_head_offset;
-        replay_keys[k_rec_base + lane] = nk0;
-        replay_keys[k_rec_base + lane + 32u] = nk1;
-        replay_keys[k_rec_base + lane + 64u] = nk2;
-        replay_keys[k_rec_base + lane + 96u] = nk3;
+    const float inverse_scale = rsqrt(128.0f);
+    if constexpr (Qwen4L2) {
+      for (uint tok = 0u; tok < T; ++tok) {
+        const uint row_off = tok * 128u;
+        const float k0 = tg_k[row_off + lane];
+        const float k1 = tg_k[row_off + lane + 32u];
+        const float k2 = tg_k[row_off + lane + 64u];
+        const float k3 = tg_k[row_off + lane + 96u];
+        float key_square = float(bfloat(k0 * k0));
+        key_square += float(bfloat(k1 * k1));
+        key_square += float(bfloat(k2 * k2));
+        key_square += float(bfloat(k3 * k3));
+        const float key_inverse = gdn_round_bf16(
+            rsqrt(gdn_round_bf16(gdn_round_bf16(simd_sum(key_square)) + 1.e-6f)));
+        const float nk0 = float(bfloat(k0 * key_inverse));
+        const float nk1 = float(bfloat(k1 * key_inverse));
+        const float nk2 = float(bfloat(k2 * key_inverse));
+        const float nk3 = float(bfloat(k3 * key_inverse));
+        tg_k[row_off + lane] = nk0;
+        tg_k[row_off + lane + 32u] = nk1;
+        tg_k[row_off + lane + 64u] = nk2;
+        tg_k[row_off + lane + 96u] = nk3;
+        if (save_qk) {
+          const ulong k_rec_base = ulong(tok) * ulong(key_width) + q_head_offset;
+          replay_keys[k_rec_base + lane] = nk0;
+          replay_keys[k_rec_base + lane + 32u] = nk1;
+          replay_keys[k_rec_base + lane + 64u] = nk2;
+          replay_keys[k_rec_base + lane + 96u] = nk3;
+        }
+      }
+    } else {
+      for (uint tok = 0u; tok < T; ++tok) {
+        const uint row_off = tok * 128u;
+        const float k0 = tg_k[row_off + lane];
+        const float k1 = tg_k[row_off + lane + 32u];
+        const float k2 = tg_k[row_off + lane + 64u];
+        const float k3 = tg_k[row_off + lane + 96u];
+        float key_square = fma(k0, k0, 0.0f);
+        key_square = fma(k1, k1, key_square);
+        key_square = fma(k2, k2, key_square);
+        key_square = fma(k3, k3, key_square);
+        const float key_inverse =
+            rsqrt(simd_sum(key_square) / 128.0f + 1.0e-6f);
+        const float nk0 = k0 * key_inverse * inverse_scale;
+        const float nk1 = k1 * key_inverse * inverse_scale;
+        const float nk2 = k2 * key_inverse * inverse_scale;
+        const float nk3 = k3 * key_inverse * inverse_scale;
+        tg_k[row_off + lane] = nk0;
+        tg_k[row_off + lane + 32u] = nk1;
+        tg_k[row_off + lane + 64u] = nk2;
+        tg_k[row_off + lane + 96u] = nk3;
+        if (save_qk) {
+          const ulong k_rec_base = ulong(tok) * ulong(key_width) + q_head_offset;
+          replay_keys[k_rec_base + lane] = nk0;
+          replay_keys[k_rec_base + lane + 32u] = nk1;
+          replay_keys[k_rec_base + lane + 64u] = nk2;
+          replay_keys[k_rec_base + lane + 96u] = nk3;
+        }
       }
     }
   } else if (sg == 2u) {
     if (lane < (kRowsPerTg / 4u)) {
-      gdn_verify_conv_silu_vec4_t8_to_tg(
+      gdn_verify_conv_silu_vec4_t8_to_tg<Qwen4L2>(
           qkv, conv_weight, history, replay_qkv, true, params.conv_width, T,
           v_head_offset + ulong(slice_row0), lane, tg_v, kRowsPerTg);
     }
@@ -4814,11 +5002,18 @@ inline void gdn_verify_t8_mega_impl(
     const float neg_exp_a = -exp(float(a_log[value_head]));
     const ulong h_idx =
         ulong(lane) * ulong(params.value_heads) + ulong(value_head);
-    const float activation = float(bfloat(float(a[h_idx]) + dt_bias_val));
+    float activation = float(a[h_idx]) + dt_bias_val;
+    if constexpr (Qwen4L2) {
+      activation = float(bfloat(activation));
+    }
     const float softplus =
         activation > 20.0f ? activation : log(1.0f + exp(activation));
-    const float dec = exp(neg_exp_a * float(bfloat(softplus)));
-    const float bet = float(bfloat(1.0f / (1.0f + exp(-float(b[h_idx])))));
+    const float dec =
+        exp(neg_exp_a * (Qwen4L2 ? float(bfloat(softplus)) : softplus));
+    float bet = 1.0f / (1.0f + exp(-float(b[h_idx])));
+    if constexpr (Qwen4L2) {
+      bet = float(bfloat(bet));
+    }
     tg_decay[lane] = dec;
     tg_beta[lane] = bet;
     if (slice == 0u) {
@@ -5142,7 +5337,7 @@ inline void gdn_verify_t8_mega_impl(
     threadgroup float tg_decay[8];                                             \
     threadgroup float tg_beta[8];                                              \
     threadgroup uint tg_is_last_head;                                          \
-    gdn_verify_t8_mega_impl<false, SIGMOID, SLICES, STATE_T>(                  \
+    gdn_verify_t8_mega_impl<false, true, SIGMOID, SLICES, STATE_T>(                  \
         qkv, conv_weight, history, a, b, a_log, dt_bias, state, z,             \
         norm_weight, output, nullptr, replay_qkv, replay_keys, replay_decays,  \
         replay_deltas, rec_scratch_u32, done_buf, params, tg_q, tg_k, tg_v,    \
@@ -5180,7 +5375,7 @@ inline void gdn_verify_t8_mega_impl(
     threadgroup float tg_decay[8];                                             \
     threadgroup float tg_beta[8];                                              \
     threadgroup uint tg_is_last_head;                                          \
-    gdn_verify_t8_mega_impl<true, SIGMOID, SLICES, STATE_T>(                   \
+    gdn_verify_t8_mega_impl<true, true, SIGMOID, SLICES, STATE_T>(                   \
         qkv, conv_weight, history, a, b, a_log, dt_bias, state, z,             \
         norm_weight, nullptr, output_f16, replay_qkv, replay_keys,             \
         replay_decays, replay_deltas, rec_scratch_u32, done_buf, params, tg_q, \
@@ -5228,6 +5423,103 @@ DEFINE_QWEN4_GDN_VERIFY_T8_MEGA_F16(
 
 #undef DEFINE_QWEN4_GDN_VERIFY_T8_MEGA_BF16
 #undef DEFINE_QWEN4_GDN_VERIFY_T8_MEGA_F16
+
+// [MODEL:Qwen3.8-27B] Standard (Qwen4L2=false, SigmoidGate=false) 1-dispatch Verify Mega-Kernel (T=1..8):
+#define DEFINE_STD_GDN_VERIFY_T8_MEGA_BF16(NAME, SLICES, V_SZ, STATE_T)        \
+  [[max_total_threads_per_threadgroup(128)]]                                   \
+  kernel void NAME(                                                            \
+      device const bfloat *qkv [[buffer(0)]],                                  \
+      device const bfloat *conv_weight [[buffer(1)]],                          \
+      device const bfloat *history [[buffer(2)]],                              \
+      device const bfloat *a [[buffer(3)]],                                    \
+      device const bfloat *b [[buffer(4)]],                                    \
+      device const bfloat *a_log [[buffer(5)]],                                \
+      device const bfloat *dt_bias [[buffer(6)]],                              \
+      device const STATE_T *state [[buffer(7)]],                               \
+      device const bfloat *z [[buffer(8)]],                                    \
+      device const bfloat *norm_weight [[buffer(9)]],                          \
+      device bfloat *output [[buffer(10)]],                                    \
+      device bfloat *replay_qkv [[buffer(11)]],                                \
+      device float *replay_keys [[buffer(12)]],                                \
+      device float *replay_decays [[buffer(13)]],                              \
+      device float *replay_deltas [[buffer(14)]],                              \
+      device atomic_uint *rec_scratch_u32 [[buffer(15)]],                      \
+      device atomic_uint *done_buf [[buffer(16)]],                             \
+      constant GdnLayerParams &params [[buffer(17)]],                          \
+      uint lane [[thread_index_in_simdgroup]],                                 \
+      uint sg [[simdgroup_index_in_threadgroup]],                              \
+      uint3 tg_position [[threadgroup_position_in_grid]]) {                    \
+    threadgroup float tg_q[8u * 128u];                                         \
+    threadgroup float tg_k[8u * 128u];                                         \
+    threadgroup float tg_v[8u * (V_SZ)];                                       \
+    threadgroup float tg_decay[8];                                             \
+    threadgroup float tg_beta[8];                                              \
+    threadgroup uint tg_is_last_head;                                          \
+    gdn_verify_t8_mega_impl<false, false, false, SLICES, STATE_T>(             \
+        qkv, conv_weight, history, a, b, a_log, dt_bias, state, z,             \
+        norm_weight, output, nullptr, replay_qkv, replay_keys, replay_decays,  \
+        replay_deltas, rec_scratch_u32, done_buf, params, tg_q, tg_k, tg_v,    \
+        tg_decay, tg_beta, tg_is_last_head, lane, sg, tg_position);            \
+  }
+
+#define DEFINE_STD_GDN_VERIFY_T8_MEGA_F16(NAME, SLICES, V_SZ, STATE_T)         \
+  [[max_total_threads_per_threadgroup(128)]]                                   \
+  kernel void NAME(                                                            \
+      device const bfloat *qkv [[buffer(0)]],                                  \
+      device const bfloat *conv_weight [[buffer(1)]],                          \
+      device const bfloat *history [[buffer(2)]],                              \
+      device const bfloat *a [[buffer(3)]],                                    \
+      device const bfloat *b [[buffer(4)]],                                    \
+      device const bfloat *a_log [[buffer(5)]],                                \
+      device const bfloat *dt_bias [[buffer(6)]],                              \
+      device const STATE_T *state [[buffer(7)]],                               \
+      device const bfloat *z [[buffer(8)]],                                    \
+      device const bfloat *norm_weight [[buffer(9)]],                          \
+      device half *output_f16 [[buffer(10)]],                                  \
+      device bfloat *replay_qkv [[buffer(11)]],                                \
+      device float *replay_keys [[buffer(12)]],                                \
+      device float *replay_decays [[buffer(13)]],                              \
+      device float *replay_deltas [[buffer(14)]],                              \
+      device atomic_uint *rec_scratch_u32 [[buffer(15)]],                      \
+      device atomic_uint *done_buf [[buffer(16)]],                             \
+      constant GdnLayerParams &params [[buffer(17)]],                          \
+      uint lane [[thread_index_in_simdgroup]],                                 \
+      uint sg [[simdgroup_index_in_threadgroup]],                              \
+      uint3 tg_position [[threadgroup_position_in_grid]]) {                    \
+    threadgroup float tg_q[8u * 128u];                                         \
+    threadgroup float tg_k[8u * 128u];                                         \
+    threadgroup float tg_v[8u * (V_SZ)];                                       \
+    threadgroup float tg_decay[8];                                             \
+    threadgroup float tg_beta[8];                                              \
+    threadgroup uint tg_is_last_head;                                          \
+    gdn_verify_t8_mega_impl<true, false, false, SLICES, STATE_T>(              \
+        qkv, conv_weight, history, a, b, a_log, dt_bias, state, z,             \
+        norm_weight, nullptr, output_f16, replay_qkv, replay_keys,             \
+        replay_decays, replay_deltas, rec_scratch_u32, done_buf, params, tg_q, \
+        tg_k, tg_v, tg_decay, tg_beta, tg_is_last_head, lane, sg,              \
+        tg_position);                                                          \
+  }
+
+DEFINE_STD_GDN_VERIFY_T8_MEGA_BF16(omlx_m5_gdn_verify_t8_s4_mega, 4u, 32u,
+                                   float)
+DEFINE_STD_GDN_VERIFY_T8_MEGA_F16(omlx_m5_gdn_verify_t8_s4_mega_f16, 4u, 32u,
+                                  float)
+DEFINE_STD_GDN_VERIFY_T8_MEGA_BF16(omlx_m5_gdn_verify_t8_s4_mega_f16state, 4u,
+                                   32u, half)
+DEFINE_STD_GDN_VERIFY_T8_MEGA_F16(omlx_m5_gdn_verify_t8_s4_mega_f16_f16state,
+                                  4u, 32u, half)
+
+DEFINE_STD_GDN_VERIFY_T8_MEGA_BF16(omlx_m5_gdn_verify_t8_s8_mega, 8u, 16u,
+                                   float)
+DEFINE_STD_GDN_VERIFY_T8_MEGA_F16(omlx_m5_gdn_verify_t8_s8_mega_f16, 8u, 16u,
+                                  float)
+DEFINE_STD_GDN_VERIFY_T8_MEGA_BF16(omlx_m5_gdn_verify_t8_s8_mega_f16state, 8u,
+                                   16u, half)
+DEFINE_STD_GDN_VERIFY_T8_MEGA_F16(omlx_m5_gdn_verify_t8_s8_mega_f16_f16state,
+                                  8u, 16u, half)
+
+#undef DEFINE_STD_GDN_VERIFY_T8_MEGA_BF16
+#undef DEFINE_STD_GDN_VERIFY_T8_MEGA_F16
 
 // Speculative verify fused causal conv + SiLU + replay_qkv save:
 // Reads `state1` directly as `device const bfloat *history` (eliminating 36/48
@@ -5680,10 +5972,40 @@ inline device float *gdn_select_f32_8(
   }
 }
 
+inline device half *gdn_select_f16_8(
+    uint slot,
+    device half *p0, device half *p1,
+    device half *p2, device half *p3,
+    device half *p4, device half *p5,
+    device half *p6, device half *p7) {
+  switch (slot) {
+  case 0u: return p0;
+  case 1u: return p1;
+  case 2u: return p2;
+  case 3u: return p3;
+  case 4u: return p4;
+  case 5u: return p5;
+  case 6u: return p6;
+  default: return p7;
+  }
+}
+
 inline device const float *gdn_select_const_f32_4(
     uint slot,
     device const float *p0, device const float *p1,
     device const float *p2, device const float *p3) {
+  switch (slot) {
+  case 0u: return p0;
+  case 1u: return p1;
+  case 2u: return p2;
+  default: return p3;
+  }
+}
+
+inline device const half *gdn_select_const_f16_4(
+    uint slot,
+    device const half *p0, device const half *p1,
+    device const half *p2, device const half *p3) {
   switch (slot) {
   case 0u: return p0;
   case 1u: return p1;
@@ -5718,7 +6040,7 @@ inline float4 gdn_load_strided_conv_row4(
   return float4(*reinterpret_cast<device const bfloat4 *>(p));
 }
 
-template <bool OutF16>
+template <bool OutF16, typename StateT = float>
 inline void gdn_t1_batched_conv_recurrent_norm_gate_impl(
     device const bfloat *qkv,
     device const bfloat *conv_weight,
@@ -5731,7 +6053,7 @@ inline void gdn_t1_batched_conv_recurrent_norm_gate_impl(
     device bfloat *out_bf16,
     device half *out_f16,
     device const bfloat *history,
-    device float *state,
+    device StateT *state,
     constant GdnBatchedT1Params &params,
     threadgroup float *tg_q,
     threadgroup float *tg_k,
@@ -5819,19 +6141,27 @@ inline void gdn_t1_batched_conv_recurrent_norm_gate_impl(
     const float v2 = tg_v[r_local + 2u];
     const float v3 = tg_v[r_local + 3u];
 
-    device float *st0 = state + ulong(row_base + 0u) * 128ul;
-    device float *st1 = state + ulong(row_base + 1u) * 128ul;
-    device float *st2 = state + ulong(row_base + 2u) * 128ul;
-    device float *st3 = state + ulong(row_base + 3u) * 128ul;
+    device StateT *st0 = state + ulong(row_base + 0u) * 128ul;
+    device StateT *st1 = state + ulong(row_base + 1u) * 128ul;
+    device StateT *st2 = state + ulong(row_base + 2u) * 128ul;
+    device StateT *st3 = state + ulong(row_base + 3u) * 128ul;
 
-    float r0_s0 = st0[lane], r0_s1 = st0[lane + 32u], r0_s2 = st0[lane + 64u],
-          r0_s3 = st0[lane + 96u];
-    float r1_s0 = st1[lane], r1_s1 = st1[lane + 32u], r1_s2 = st1[lane + 64u],
-          r1_s3 = st1[lane + 96u];
-    float r2_s0 = st2[lane], r2_s1 = st2[lane + 32u], r2_s2 = st2[lane + 64u],
-          r2_s3 = st2[lane + 96u];
-    float r3_s0 = st3[lane], r3_s1 = st3[lane + 32u], r3_s2 = st3[lane + 64u],
-          r3_s3 = st3[lane + 96u];
+    float r0_s0 = gdn_load_state1(st0 + lane),
+          r0_s1 = gdn_load_state1(st0 + lane + 32u),
+          r0_s2 = gdn_load_state1(st0 + lane + 64u),
+          r0_s3 = gdn_load_state1(st0 + lane + 96u);
+    float r1_s0 = gdn_load_state1(st1 + lane),
+          r1_s1 = gdn_load_state1(st1 + lane + 32u),
+          r1_s2 = gdn_load_state1(st1 + lane + 64u),
+          r1_s3 = gdn_load_state1(st1 + lane + 96u);
+    float r2_s0 = gdn_load_state1(st2 + lane),
+          r2_s1 = gdn_load_state1(st2 + lane + 32u),
+          r2_s2 = gdn_load_state1(st2 + lane + 64u),
+          r2_s3 = gdn_load_state1(st2 + lane + 96u);
+    float r3_s0 = gdn_load_state1(st3 + lane),
+          r3_s1 = gdn_load_state1(st3 + lane + 32u),
+          r3_s2 = gdn_load_state1(st3 + lane + 64u),
+          r3_s3 = gdn_load_state1(st3 + lane + 96u);
 
     {
       r0_s0 *= decay;
@@ -5918,10 +6248,22 @@ inline void gdn_t1_batched_conv_recurrent_norm_gate_impl(
       if (lane == 0u) tg_rec[r_local + 3u] = float(bfloat(proj));
     }
 
-    st0[lane] = r0_s0; st0[lane + 32u] = r0_s1; st0[lane + 64u] = r0_s2; st0[lane + 96u] = r0_s3;
-    st1[lane] = r1_s0; st1[lane + 32u] = r1_s1; st1[lane + 64u] = r1_s2; st1[lane + 96u] = r1_s3;
-    st2[lane] = r2_s0; st2[lane + 32u] = r2_s1; st2[lane + 64u] = r2_s2; st2[lane + 96u] = r2_s3;
-    st3[lane] = r3_s0; st3[lane + 32u] = r3_s1; st3[lane + 64u] = r3_s2; st3[lane + 96u] = r3_s3;
+    gdn_store_state1(st0 + lane, r0_s0);
+    gdn_store_state1(st0 + lane + 32u, r0_s1);
+    gdn_store_state1(st0 + lane + 64u, r0_s2);
+    gdn_store_state1(st0 + lane + 96u, r0_s3);
+    gdn_store_state1(st1 + lane, r1_s0);
+    gdn_store_state1(st1 + lane + 32u, r1_s1);
+    gdn_store_state1(st1 + lane + 64u, r1_s2);
+    gdn_store_state1(st1 + lane + 96u, r1_s3);
+    gdn_store_state1(st2 + lane, r2_s0);
+    gdn_store_state1(st2 + lane + 32u, r2_s1);
+    gdn_store_state1(st2 + lane + 64u, r2_s2);
+    gdn_store_state1(st2 + lane + 96u, r2_s3);
+    gdn_store_state1(st3 + lane, r3_s0);
+    gdn_store_state1(st3 + lane + 32u, r3_s1);
+    gdn_store_state1(st3 + lane + 64u, r3_s2);
+    gdn_store_state1(st3 + lane + 96u, r3_s3);
   }
 
   threadgroup_barrier(mem_flags::mem_threadgroup);
@@ -6057,6 +6399,105 @@ kernel void omlx_m5_gdn_t1_batched_conv_recurrent_norm_gate_f16(
   device float *st =
       gdn_select_f32_8(slot, st0, st1, st2, st3, st4, st5, st6, st7);
   gdn_t1_batched_conv_recurrent_norm_gate_impl<true>(
+      qkv, conv_weight, a, b, a_log, dt_bias, z, norm_weight, nullptr,
+      output_f16, hist, st, params, tg_q, tg_k, tg_v, tg_rec, lane, sg,
+      value_head, slot);
+}
+
+[[max_total_threads_per_threadgroup(256)]]
+kernel void omlx_m5_gdn_t1_batched_conv_recurrent_norm_gate_f16state(
+    device const bfloat *qkv [[buffer(0)]],
+    device const bfloat *conv_weight [[buffer(1)]],
+    device const bfloat *a [[buffer(2)]],
+    device const bfloat *b [[buffer(3)]],
+    device const bfloat *a_log [[buffer(4)]],
+    device const bfloat *dt_bias [[buffer(5)]],
+    device const bfloat *z [[buffer(6)]],
+    device const bfloat *norm_weight [[buffer(7)]],
+    device bfloat *output [[buffer(8)]],
+    device const bfloat *h0 [[buffer(9)]],
+    device const bfloat *h1 [[buffer(10)]],
+    device const bfloat *h2 [[buffer(11)]],
+    device const bfloat *h3 [[buffer(12)]],
+    device const bfloat *h4 [[buffer(13)]],
+    device const bfloat *h5 [[buffer(14)]],
+    device const bfloat *h6 [[buffer(15)]],
+    device const bfloat *h7 [[buffer(16)]],
+    device half *st0 [[buffer(17)]],
+    device half *st1 [[buffer(18)]],
+    device half *st2 [[buffer(19)]],
+    device half *st3 [[buffer(20)]],
+    device half *st4 [[buffer(21)]],
+    device half *st5 [[buffer(22)]],
+    device half *st6 [[buffer(23)]],
+    device half *st7 [[buffer(24)]],
+    constant GdnBatchedT1Params &params [[buffer(25)]],
+    uint lane [[thread_index_in_simdgroup]],
+    uint sg [[simdgroup_index_in_threadgroup]],
+    uint3 tg_position [[threadgroup_position_in_grid]]) {
+  const uint value_head = tg_position.y;
+  const uint slot = tg_position.z;
+  if (value_head >= params.value_heads || slot >= params.batch_size) {
+    return;
+  }
+  threadgroup float tg_q[128];
+  threadgroup float tg_k[128];
+  threadgroup float tg_v[128];
+  threadgroup float tg_rec[128];
+  device const bfloat *hist =
+      gdn_select_const_bf16_8(slot, h0, h1, h2, h3, h4, h5, h6, h7);
+  device half *st =
+      gdn_select_f16_8(slot, st0, st1, st2, st3, st4, st5, st6, st7);
+  gdn_t1_batched_conv_recurrent_norm_gate_impl<false, half>(
+      qkv, conv_weight, a, b, a_log, dt_bias, z, norm_weight, output, nullptr,
+      hist, st, params, tg_q, tg_k, tg_v, tg_rec, lane, sg, value_head, slot);
+}
+
+[[max_total_threads_per_threadgroup(256)]]
+kernel void omlx_m5_gdn_t1_batched_conv_recurrent_norm_gate_f16_f16state(
+    device const bfloat *qkv [[buffer(0)]],
+    device const bfloat *conv_weight [[buffer(1)]],
+    device const bfloat *a [[buffer(2)]],
+    device const bfloat *b [[buffer(3)]],
+    device const bfloat *a_log [[buffer(4)]],
+    device const bfloat *dt_bias [[buffer(5)]],
+    device const bfloat *z [[buffer(6)]],
+    device const bfloat *norm_weight [[buffer(7)]],
+    device half *output_f16 [[buffer(8)]],
+    device const bfloat *h0 [[buffer(9)]],
+    device const bfloat *h1 [[buffer(10)]],
+    device const bfloat *h2 [[buffer(11)]],
+    device const bfloat *h3 [[buffer(12)]],
+    device const bfloat *h4 [[buffer(13)]],
+    device const bfloat *h5 [[buffer(14)]],
+    device const bfloat *h6 [[buffer(15)]],
+    device const bfloat *h7 [[buffer(16)]],
+    device half *st0 [[buffer(17)]],
+    device half *st1 [[buffer(18)]],
+    device half *st2 [[buffer(19)]],
+    device half *st3 [[buffer(20)]],
+    device half *st4 [[buffer(21)]],
+    device half *st5 [[buffer(22)]],
+    device half *st6 [[buffer(23)]],
+    device half *st7 [[buffer(24)]],
+    constant GdnBatchedT1Params &params [[buffer(25)]],
+    uint lane [[thread_index_in_simdgroup]],
+    uint sg [[simdgroup_index_in_threadgroup]],
+    uint3 tg_position [[threadgroup_position_in_grid]]) {
+  const uint value_head = tg_position.y;
+  const uint slot = tg_position.z;
+  if (value_head >= params.value_heads || slot >= params.batch_size) {
+    return;
+  }
+  threadgroup float tg_q[128];
+  threadgroup float tg_k[128];
+  threadgroup float tg_v[128];
+  threadgroup float tg_rec[128];
+  device const bfloat *hist =
+      gdn_select_const_bf16_8(slot, h0, h1, h2, h3, h4, h5, h6, h7);
+  device half *st =
+      gdn_select_f16_8(slot, st0, st1, st2, st3, st4, st5, st6, st7);
+  gdn_t1_batched_conv_recurrent_norm_gate_impl<true, half>(
       qkv, conv_weight, a, b, a_log, dt_bias, z, norm_weight, nullptr,
       output_f16, hist, st, params, tg_q, tg_k, tg_v, tg_rec, lane, sg,
       value_head, slot);
@@ -6206,32 +6647,33 @@ kernel void omlx_m5_gdn_conv_silu_vec4_t8_verify_save_batched(
   }
 }
 
-kernel void omlx_m5_gdn_recurrent_record_4row_batched4(
-    device const bfloat *convolved [[buffer(0)]],
-    device const bfloat *a [[buffer(1)]],
-    device const bfloat *b [[buffer(2)]],
-    device const bfloat *a_log [[buffer(3)]],
-    device const bfloat *dt_bias [[buffer(4)]],
-    device bfloat *recurrent [[buffer(5)]],
-    device const float *st0_buf [[buffer(6)]],
-    device float *rk0_buf [[buffer(7)]],
-    device float *rd0_buf [[buffer(8)]],
-    device float *rdel0_buf [[buffer(9)]],
-    device const float *st1_buf [[buffer(10)]],
-    device float *rk1_buf [[buffer(11)]],
-    device float *rd1_buf [[buffer(12)]],
-    device float *rdel1_buf [[buffer(13)]],
-    device const float *st2_buf [[buffer(14)]],
-    device float *rk2_buf [[buffer(15)]],
-    device float *rd2_buf [[buffer(16)]],
-    device float *rdel2_buf [[buffer(17)]],
-    device const float *st3_buf [[buffer(18)]],
-    device float *rk3_buf [[buffer(19)]],
-    device float *rd3_buf [[buffer(20)]],
-    device float *rdel3_buf [[buffer(21)]],
-    constant GdnBatchedVerifyParams &params [[buffer(22)]],
-    uint lane [[thread_index_in_simdgroup]],
-    uint3 tg_position [[threadgroup_position_in_grid]]) {
+template <typename StateT>
+inline void gdn_recurrent_record_4row_batched4_impl(
+    device const bfloat *convolved,
+    device const bfloat *a,
+    device const bfloat *b,
+    device const bfloat *a_log,
+    device const bfloat *dt_bias,
+    device bfloat *recurrent,
+    device const StateT *st0_buf,
+    device float *rk0_buf,
+    device float *rd0_buf,
+    device float *rdel0_buf,
+    device const StateT *st1_buf,
+    device float *rk1_buf,
+    device float *rd1_buf,
+    device float *rdel1_buf,
+    device const StateT *st2_buf,
+    device float *rk2_buf,
+    device float *rd2_buf,
+    device float *rdel2_buf,
+    device const StateT *st3_buf,
+    device float *rk3_buf,
+    device float *rd3_buf,
+    device float *rdel3_buf,
+    constant GdnBatchedVerifyParams &params,
+    uint lane,
+    uint3 tg_position) {
   const uint row_base = tg_position.y * 4u;
   const uint local_slot = tg_position.z;
   const uint slot = params.slot_base + local_slot;
@@ -6244,8 +6686,12 @@ kernel void omlx_m5_gdn_recurrent_record_4row_batched4(
     return;
   }
   const uint row_off = params.row_offsets[slot];
-  device const float *state =
-      gdn_select_const_f32_4(local_slot, st0_buf, st1_buf, st2_buf, st3_buf);
+  device const StateT *state = nullptr;
+  if constexpr (GdnIsHalf<StateT>::value) {
+    state = gdn_select_const_f16_4(local_slot, st0_buf, st1_buf, st2_buf, st3_buf);
+  } else {
+    state = gdn_select_const_f32_4(local_slot, st0_buf, st1_buf, st2_buf, st3_buf);
+  }
   device float *record_keys =
       gdn_select_f32_4(local_slot, rk0_buf, rk1_buf, rk2_buf, rk3_buf);
   device float *record_decays =
@@ -6266,19 +6712,27 @@ kernel void omlx_m5_gdn_recurrent_record_4row_batched4(
   const ulong v_base_offset =
       ulong(2u * key_width) + ulong(value_head * params.value_dim + value_index0);
 
-  device const float *st0 = state + ulong(row_base + 0u) * 128ul;
-  device const float *st1 = state + ulong(row_base + 1u) * 128ul;
-  device const float *st2 = state + ulong(row_base + 2u) * 128ul;
-  device const float *st3 = state + ulong(row_base + 3u) * 128ul;
+  device const StateT *st0 = state + ulong(row_base + 0u) * 128ul;
+  device const StateT *st1 = state + ulong(row_base + 1u) * 128ul;
+  device const StateT *st2 = state + ulong(row_base + 2u) * 128ul;
+  device const StateT *st3 = state + ulong(row_base + 3u) * 128ul;
 
-  float r0_s0 = st0[lane], r0_s1 = st0[lane + 32u], r0_s2 = st0[lane + 64u],
-        r0_s3 = st0[lane + 96u];
-  float r1_s0 = st1[lane], r1_s1 = st1[lane + 32u], r1_s2 = st1[lane + 64u],
-        r1_s3 = st1[lane + 96u];
-  float r2_s0 = st2[lane], r2_s1 = st2[lane + 32u], r2_s2 = st2[lane + 64u],
-        r2_s3 = st2[lane + 96u];
-  float r3_s0 = st3[lane], r3_s1 = st3[lane + 32u], r3_s2 = st3[lane + 64u],
-        r3_s3 = st3[lane + 96u];
+  float r0_s0 = gdn_load_state1(st0 + lane),
+        r0_s1 = gdn_load_state1(st0 + lane + 32u),
+        r0_s2 = gdn_load_state1(st0 + lane + 64u),
+        r0_s3 = gdn_load_state1(st0 + lane + 96u);
+  float r1_s0 = gdn_load_state1(st1 + lane),
+        r1_s1 = gdn_load_state1(st1 + lane + 32u),
+        r1_s2 = gdn_load_state1(st1 + lane + 64u),
+        r1_s3 = gdn_load_state1(st1 + lane + 96u);
+  float r2_s0 = gdn_load_state1(st2 + lane),
+        r2_s1 = gdn_load_state1(st2 + lane + 32u),
+        r2_s2 = gdn_load_state1(st2 + lane + 64u),
+        r2_s3 = gdn_load_state1(st2 + lane + 96u);
+  float r3_s0 = gdn_load_state1(st3 + lane),
+        r3_s1 = gdn_load_state1(st3 + lane + 32u),
+        r3_s2 = gdn_load_state1(st3 + lane + 64u),
+        r3_s3 = gdn_load_state1(st3 + lane + 96u);
 
   for (uint token = 0u; token < tokens; ++token) {
     const uint global_tok = row_off + token;
@@ -6453,7 +6907,91 @@ kernel void omlx_m5_gdn_recurrent_record_4row_batched4(
         recurrent[rec_out_base + 3u] = bfloat(proj);
       }
     }
+    if constexpr (GdnIsHalf<StateT>::value) {
+      r0_s0 = gdn_quant_f16_state1(r0_s0);
+      r0_s1 = gdn_quant_f16_state1(r0_s1);
+      r0_s2 = gdn_quant_f16_state1(r0_s2);
+      r0_s3 = gdn_quant_f16_state1(r0_s3);
+      r1_s0 = gdn_quant_f16_state1(r1_s0);
+      r1_s1 = gdn_quant_f16_state1(r1_s1);
+      r1_s2 = gdn_quant_f16_state1(r1_s2);
+      r1_s3 = gdn_quant_f16_state1(r1_s3);
+      r2_s0 = gdn_quant_f16_state1(r2_s0);
+      r2_s1 = gdn_quant_f16_state1(r2_s1);
+      r2_s2 = gdn_quant_f16_state1(r2_s2);
+      r2_s3 = gdn_quant_f16_state1(r2_s3);
+      r3_s0 = gdn_quant_f16_state1(r3_s0);
+      r3_s1 = gdn_quant_f16_state1(r3_s1);
+      r3_s2 = gdn_quant_f16_state1(r3_s2);
+      r3_s3 = gdn_quant_f16_state1(r3_s3);
+    }
   }
+}
+
+kernel void omlx_m5_gdn_recurrent_record_4row_batched4(
+    device const bfloat *convolved [[buffer(0)]],
+    device const bfloat *a [[buffer(1)]],
+    device const bfloat *b [[buffer(2)]],
+    device const bfloat *a_log [[buffer(3)]],
+    device const bfloat *dt_bias [[buffer(4)]],
+    device bfloat *recurrent [[buffer(5)]],
+    device const float *st0_buf [[buffer(6)]],
+    device float *rk0_buf [[buffer(7)]],
+    device float *rd0_buf [[buffer(8)]],
+    device float *rdel0_buf [[buffer(9)]],
+    device const float *st1_buf [[buffer(10)]],
+    device float *rk1_buf [[buffer(11)]],
+    device float *rd1_buf [[buffer(12)]],
+    device float *rdel1_buf [[buffer(13)]],
+    device const float *st2_buf [[buffer(14)]],
+    device float *rk2_buf [[buffer(15)]],
+    device float *rd2_buf [[buffer(16)]],
+    device float *rdel2_buf [[buffer(17)]],
+    device const float *st3_buf [[buffer(18)]],
+    device float *rk3_buf [[buffer(19)]],
+    device float *rd3_buf [[buffer(20)]],
+    device float *rdel3_buf [[buffer(21)]],
+    constant GdnBatchedVerifyParams &params [[buffer(22)]],
+    uint lane [[thread_index_in_simdgroup]],
+    uint3 tg_position [[threadgroup_position_in_grid]]) {
+  gdn_recurrent_record_4row_batched4_impl<float>(
+      convolved, a, b, a_log, dt_bias, recurrent, st0_buf, rk0_buf, rd0_buf,
+      rdel0_buf, st1_buf, rk1_buf, rd1_buf, rdel1_buf, st2_buf, rk2_buf,
+      rd2_buf, rdel2_buf, st3_buf, rk3_buf, rd3_buf, rdel3_buf, params, lane,
+      tg_position);
+}
+
+kernel void omlx_m5_gdn_recurrent_record_4row_batched4_f16state(
+    device const bfloat *convolved [[buffer(0)]],
+    device const bfloat *a [[buffer(1)]],
+    device const bfloat *b [[buffer(2)]],
+    device const bfloat *a_log [[buffer(3)]],
+    device const bfloat *dt_bias [[buffer(4)]],
+    device bfloat *recurrent [[buffer(5)]],
+    device const half *st0_buf [[buffer(6)]],
+    device float *rk0_buf [[buffer(7)]],
+    device float *rd0_buf [[buffer(8)]],
+    device float *rdel0_buf [[buffer(9)]],
+    device const half *st1_buf [[buffer(10)]],
+    device float *rk1_buf [[buffer(11)]],
+    device float *rd1_buf [[buffer(12)]],
+    device float *rdel1_buf [[buffer(13)]],
+    device const half *st2_buf [[buffer(14)]],
+    device float *rk2_buf [[buffer(15)]],
+    device float *rd2_buf [[buffer(16)]],
+    device float *rdel2_buf [[buffer(17)]],
+    device const half *st3_buf [[buffer(18)]],
+    device float *rk3_buf [[buffer(19)]],
+    device float *rd3_buf [[buffer(20)]],
+    device float *rdel3_buf [[buffer(21)]],
+    constant GdnBatchedVerifyParams &params [[buffer(22)]],
+    uint lane [[thread_index_in_simdgroup]],
+    uint3 tg_position [[threadgroup_position_in_grid]]) {
+  gdn_recurrent_record_4row_batched4_impl<half>(
+      convolved, a, b, a_log, dt_bias, recurrent, st0_buf, rk0_buf, rd0_buf,
+      rdel0_buf, st1_buf, rk1_buf, rd1_buf, rdel1_buf, st2_buf, rk2_buf,
+      rd2_buf, rdel2_buf, st3_buf, rk3_buf, rd3_buf, rdel3_buf, params, lane,
+      tg_position);
 }
 
 kernel void omlx_m5_gdn_norm_gate_strided(

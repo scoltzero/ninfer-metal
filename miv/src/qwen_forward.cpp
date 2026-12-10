@@ -4475,9 +4475,10 @@ public:
         !affine_nax_active()) {
       return false;
     }
+    const U32 max_t = affine_nax_hybrid_concat4_bm16_32_enabled() ? 32u : 24u;
     const U32 t = explicit_t.value_or(e.profile.capacity);
     const U32 sel_t = nax_effective_select_t(e, explicit_t);
-    if (t < 2u || t > 24u || sel_t > 24u) {
+    if (t < 2u || t > max_t || sel_t > max_t) {
       return false;
     }
     const bool fwht = parts[0].has_fwht64();
@@ -4517,7 +4518,8 @@ public:
     }
     linear_affine_nax_hybrid_concat4_bm8(e, tw_span, eff_x, outs, explicit_t,
                                          silicon_tuning.gpu_cores);
-    const std::string grp = affine_nax_hybrid_concat4_bm8_group(tw_span, k) +
+    const U32 bm = affine_nax_hybrid_concat4_select_bm(sel_t);
+    const std::string grp = affine_nax_hybrid_concat4_bm8_group(tw_span, k, bm) +
                             (fwht ? ".fwht64" : "");
     for (std::size_t i = 0; i < parts.size(); ++i) {
       e.record_weight(parts[i], part_ns[i], k, "affine_nax_m5_v1",
@@ -7167,7 +7169,9 @@ public:
       }
     }
     if (pending_idx.has_value() && !fused_qkv_norm && !fused_qkv_idx &&
-        t >= 2U && t <= 24U && !input_is_f16 && !input_is_a4 && !input_is_a8) {
+        t >= 2U &&
+        t <= (affine_nax_hybrid_concat4_bm16_32_enabled() ? 32U : 24U) &&
+        !input_is_f16 && !input_is_a4 && !input_is_a8) {
       const std::array<MaterializedWeightView, 4> qkv_idx_parts{
           parts[0], parts[1], parts[2], pending_idx->w};
       const std::array<U32, 4> qkv_idx_ns{q_out, kv, kv, pending_idx->n};
@@ -7299,8 +7303,9 @@ public:
       if (!try_linear_w4a8_base(e, block.get("attention_v"), norm, value, kv,
                                 h))
         linear_base(e, block.get("attention_v"), norm, value, kv, h);
-    } else if (!qkv_emitted && t >= 2U && t <= 24U && !input_is_f16 &&
-               !input_is_a4 && !input_is_a8 &&
+    } else if (!qkv_emitted && t >= 2U &&
+               t <= (affine_nax_hybrid_concat4_bm16_32_enabled() ? 32U : 24U) &&
+               !input_is_f16 && !input_is_a4 && !input_is_a8 &&
                try_hybrid_concat4_bm8_nax(
                    e, parts, part_ns, h, input_is_f16, norm,
                    std::array<Ref, 3>{query, key, value})) {
@@ -7710,6 +7715,11 @@ public:
 
     auto ensure_gdn_mega_scratch = [&]() { ensure_slot_gdn_mega_scratch(); };
 
+    // [MODEL:Qwen3.8-27B] Unlock 80-core sliced T=1 GDN mega-kernel (`hv=48, kh=16,
+    // repeat=3`, Qwen4L2=false, SigmoidGate=false -> 384 TGs at s8).
+    const bool q27b_t1_mega =
+        is_qwen38_27b_dense() && !sig_gate &&
+        !detail::forward::env_flag_enabled("OMLX_M5_DISABLE_Q27B_GDN_T1_S8");
     if (allow_f16_out && !verify && !compiling_verify_exact_t1_ &&
         !inspect_tensors_workspace && t == 1U &&
         (!sig_gate || q4) && kd == 128U && vd == 128U &&
@@ -7718,15 +7728,20 @@ public:
         c.linear_num_value_heads >= c.linear_num_key_heads &&
         (c.linear_num_value_heads % c.linear_num_key_heads) == 0 &&
         gv == U32(c.linear_num_value_heads) * 128U) {
-      if (q4 && conv == 2U * U32(c.linear_num_key_heads) * 128U + gv) {
+      if ((q4 || q27b_t1_mega) &&
+          conv == 2U * U32(c.linear_num_key_heads) * 128U + gv) {
         ensure_gdn_mega_scratch();
         const U32 hv = U32(c.linear_num_value_heads);
+        const char *p4_probe_fn =
+            q4 ? "omlx_m5_qwen4_gdn_t1_conv_recurrent_norm_gate_inplace_s4_p4"
+               : "omlx_m5_gdn_t1_conv_recurrent_norm_gate_inplace_s4_p4";
+        const char *s16_probe_fn =
+            q4 ? "omlx_m5_qwen4_gdn_t1_conv_recurrent_norm_gate_inplace_s16_p4"
+               : "omlx_m5_gdn_t1_conv_recurrent_norm_gate_inplace_s16_p4";
         const bool use_p4 =
             !st_f16 &&
             !detail::forward::env_flag_enabled("OMLX_M5_DISABLE_GDN_T1_P4") &&
-            has_optional_kernel(
-                "gdn_layer",
-                "omlx_m5_qwen4_gdn_t1_conv_recurrent_norm_gate_inplace_s4_p4");
+            has_optional_kernel("gdn_layer", p4_probe_fn);
         const bool p4_or_f16 = st_f16 || use_p4;
         const Ref rec_scratch =
             p4_or_f16 ? gdn_t1_rec_scratch_buf_ : rec_ref;
@@ -7743,9 +7758,7 @@ public:
                 ? ((hv <= 32U && p4_or_f16 &&
                     !detail::forward::env_flag_enabled(
                         "OMLX_M5_DISABLE_GDN_T1_S16") &&
-                    has_optional_kernel(
-                        "gdn_layer",
-                        "omlx_m5_qwen4_gdn_t1_conv_recurrent_norm_gate_inplace_s16_p4"))
+                    has_optional_kernel("gdn_layer", s16_probe_fn))
                        ? 16U
                        : 8U)
                 : 4U;
@@ -7765,8 +7778,9 @@ public:
         const U32 t1_threads = (slices == 1U) ? 512U : 128U;
         const Ref rec_arg = rec_ok ? rec_scratch : zero;
         std::string fused_fn =
-            "omlx_m5_qwen4_gdn_t1_conv_recurrent_norm_gate_inplace";
-        if (!sig_gate)
+            q4 ? "omlx_m5_qwen4_gdn_t1_conv_recurrent_norm_gate_inplace"
+               : "omlx_m5_gdn_t1_conv_recurrent_norm_gate_inplace";
+        if (q4 && !sig_gate)
           fused_fn += "_silu";
         fused_fn += (slices == 16U) ? "_s16"
                   : (slices == 8U)  ? "_s8"
@@ -7859,6 +7873,11 @@ public:
     // for non-verify T=2..8 (cutting 4->2 dispatches/layer across 30 GDN layers, 0-ULP).
     // [MODEL:Qwen3.8-Flash-Next] Unlock non-verify T=2..8 1-dispatch GDN mega-kernel
     // (scratch is parameterized by kh/hv/kd/conv/gv; Flash-Next hv=48, kd=128).
+    // [MODEL:Qwen3.8-27B] Unlock standard 1-dispatch T=2..8 Verify & 2-dispatch
+    // non-verify GDN mega-kernel (`Qwen4L2=false, SigmoidGate=false, hv=48`).
+    const bool q27b_verify_mega =
+        is_qwen38_27b_dense() && !sig_gate &&
+        !detail::forward::env_flag_enabled("OMLX_M5_DISABLE_Q27B_GDN_VERIFY_MEGA");
     const bool q4_nonverify_t8_mega =
         !verify && q4 &&
         ((h == 2048U && config.num_experts == 256) ||
@@ -7868,8 +7887,15 @@ public:
         !detail::forward::env_flag_enabled("OMLX_M5_DISABLE_GDN_SPEC_FUSION") &&
         !detail::forward::env_flag_enabled(
             "OMLX_M5_DISABLE_Q4_GDN_T8_NONVERIFY_MEGA");
-    if (((verify && fused_verify_conv) || q4_nonverify_t8_mega) &&
-        !inspect_tensors_workspace && q4 &&
+    const bool q27b_nonverify_t8_mega =
+        !verify && q27b_verify_mega && !compiling_verify_exact_t1_ &&
+        !inspect_tensors_workspace && !eff_out_w4a4 && !eff_out_w4a8 &&
+        !out_f16 && t >= 2U && t <= 8U &&
+        !detail::forward::env_flag_enabled("OMLX_M5_DISABLE_GDN_SPEC_FUSION");
+    const bool nonverify_t8_mega =
+        q4_nonverify_t8_mega || q27b_nonverify_t8_mega;
+    if (((verify && fused_verify_conv) || nonverify_t8_mega) &&
+        !inspect_tensors_workspace && (q4 || q27b_verify_mega) &&
         t >= 2U && t <= 8U && kd == 128U && vd == 128U &&
         c.linear_conv_kernel_dim == 4U && c.linear_num_key_heads > 0 &&
         c.linear_num_value_heads >= c.linear_num_key_heads &&
@@ -7885,20 +7911,20 @@ public:
         }
       }
       const std::string mega_fn = detail::forward::gdn_verify_t8_mega_kernel_name(
-          slices, sig_gate, out_f16, st_f16);
+          slices, q4, sig_gate, out_f16, st_f16);
       if (has_optional_kernel("gdn_layer", mega_fn)) {
         ensure_gdn_mega_scratch();
-        if (q4_nonverify_t8_mega) {
+        if (nonverify_t8_mega) {
           ensure_slot_gdn_nonverify_t8_scratch();
         }
         const Ref rqkv =
-            q4_nonverify_t8_mega ? gdn_t8_nonverify_qkv_ : state_block.replay_qkv;
+            nonverify_t8_mega ? gdn_t8_nonverify_qkv_ : state_block.replay_qkv;
         const Ref rkeys =
-            q4_nonverify_t8_mega ? gdn_t8_nonverify_keys_ : state_block.replay_keys;
+            nonverify_t8_mega ? gdn_t8_nonverify_keys_ : state_block.replay_keys;
         const Ref rdec =
-            q4_nonverify_t8_mega ? gdn_t8_nonverify_decays_ : state_block.replay_decays;
+            nonverify_t8_mega ? gdn_t8_nonverify_decays_ : state_block.replay_decays;
         const Ref rdel =
-            q4_nonverify_t8_mega ? gdn_t8_nonverify_deltas_ : state_block.replay_deltas;
+            nonverify_t8_mega ? gdn_t8_nonverify_deltas_ : state_block.replay_deltas;
         auto &mega = e.emit(
             "gdn_layer", mega_fn,
             {.width = U64(slices) * 128ULL,
@@ -7909,7 +7935,7 @@ public:
              out_f16 ? f16_scratch : mix_ref, rqkv, rkeys, rdec, rdel,
              gdn_t1_rec_scratch_buf_, gdn_t1_done_buf_});
         e.dynamic(mega, 17, params, tok_w6);
-        if (q4_nonverify_t8_mega) {
+        if (nonverify_t8_mega) {
           const U64 state_tgs = (U64(gv) * (kd >> 2U) + 127ULL) >> 7ULL;
           const U64 hist_tgs = (U64(conv >> 2U) + 127ULL) >> 7ULL;
           auto &commit_d = e.emit(
@@ -8295,7 +8321,8 @@ public:
       }
     }
     if (!fused_qkvzab && !input_is_a4 && !input_is_a8 && !input_is_f16 &&
-        t >= 2U && t <= 24U) {
+        t >= 2U &&
+        t <= (affine_nax_hybrid_concat4_bm16_32_enabled() ? 32U : 24U)) {
       const std::array<MaterializedWeightView, 4> qkvzab_parts{
           qkvz_parts[0], qkvz_parts[1], ab_parts[0], ab_parts[1]};
       const std::array<U32, 4> qkvzab_ns{conv, gv, hv, hv};
@@ -10753,9 +10780,22 @@ public:
               "OMLX_M5_DISABLE_Q27B_SPLIT_ENV_512_16K")) {
         key += ".q27e516";
       }
+      if (detail::forward::env_flag_enabled("OMLX_M5_DISABLE_Q27B_GDN_T1_S8")) {
+        key += ".q27t1_0";
+      }
+      if (detail::forward::env_flag_enabled(
+              "OMLX_M5_DISABLE_Q27B_GDN_VERIFY_MEGA")) {
+        key += ".q27vm_0";
+      }
+    }
+    if (!affine_nax_hybrid_concat4_bm16_32_enabled()) {
+      key += ".hc32_0";
     }
     if (const char *env_s = std::getenv("OMLX_M5_GDN_T1_SLICES")) {
       key += ".gdnt1s" + std::string(env_s);
+    }
+    if (const char *env_s = std::getenv("OMLX_M5_GDN_VERIFY_SLICES")) {
+      key += ".gdnvs" + std::string(env_s);
     }
     key += concat4_bn16_t128_enabled(silicon_tuning.gpu_cores) ? ".c4t128on"
                                                                : ".c4t128off";
@@ -13251,13 +13291,29 @@ public:
                                           U64(gv) * U64(kd) * 2ULL;
                              });
         });
+    const bool all_gdn_st_f16 =
+        !skey.slots.empty() &&
+        std::all_of(skey.slots.begin(), skey.slots.end(), [&](const Impl *sp) {
+          if (sp == nullptr)
+            return false;
+          bool has_gdn = false;
+          for (const Block &blk : sp->blocks) {
+            if (blk.type == LayerType::linear_attention) {
+              has_gdn = true;
+              if (blk.state0.bytes != U64(gv) * U64(kd) * 2ULL)
+                return false;
+            }
+          }
+          return has_gdn;
+        });
+    const bool uniform_gdn_st = (!any_gdn_st_f16 || all_gdn_st_f16);
     const bool can_batched_gdn_t1 =
-        (!any_gdn_st_f16 && !skey.verify && B >= 2U && B <= 8U && all_w_eq_1 &&
+        (uniform_gdn_st && !skey.verify && B >= 2U && B <= 8U && all_w_eq_1 &&
          !inspect_tensors_workspace && kd == 128U && vd == 128U &&
          config.linear_conv_kernel_dim == 4U && (conv % 4U) == 0U && kh > 0U &&
          hv >= kh && (hv % kh) == 0U && gv == hv * 128U);
     const bool can_batched_gdn_verify =
-        (!any_gdn_st_f16 && skey.verify && B >= 2U && B <= 8U && max_w >= 1U &&
+        (uniform_gdn_st && skey.verify && B >= 2U && B <= 8U && max_w >= 1U &&
          max_w <= 8U && !inspect_tensors_workspace &&
          !detail::forward::env_flag_enabled("OMLX_M5_DISABLE_GDN_SPEC_FUSION") &&
          kd == 128U && (vd % 4U) == 0U && (gv % 4U) == 0U && kh > 0U &&
@@ -13605,6 +13661,13 @@ public:
         if (!qkv_done && use_m2) {
           qkv_done =
               try_concat3_m2(e, parts, part_ns, h, norm, query, key, value);
+        }
+        if (!qkv_done && !in_f16 && total_m >= 2U &&
+            total_m <=
+                (affine_nax_hybrid_concat4_bm16_32_enabled() ? 32U : 24U)) {
+          const std::array<Ref, 3> qkv_outs{query, key, value};
+          qkv_done = try_hybrid_concat4_bm8_nax(e, parts, part_ns, h, in_f16,
+                                                norm, qkv_outs, total_m);
         }
         if (!qkv_done &&
             try_concat_nax(e, block.concat_qkv_id, parts, part_ns, h, in_f16,
@@ -14299,7 +14362,9 @@ public:
           qkvzab_done = try_concat4_m2(e, qkvzab_parts, qkvzab_ns, h, norm, qkv,
                                        z, a, b);
         }
-        if (!qkvzab_done && !in_f16 && total_m >= 2U && total_m <= 24U) {
+        if (!qkvzab_done && !in_f16 && total_m >= 2U &&
+            total_m <=
+                (affine_nax_hybrid_concat4_bm16_32_enabled() ? 32U : 24U)) {
           const std::array<Ref, 4> qkvzab_outs{qkv, z, a, b};
           qkvzab_done = try_hybrid_concat4_bm8_nax(
               e, qkvzab_parts, qkvzab_ns, h, in_f16, norm, qkvzab_outs,
@@ -14454,7 +14519,130 @@ public:
         Ref dt_bias = direct(block.get("gdn_dt_bias"), hv);
         Ref gdn_norm = direct(block.get("gdn_norm"), vd);
 
-        if (can_batched_gdn_t1) {
+        // [MODEL:Qwen3.8-27B] Packed B>=2 concurrent 1-dispatch GDN mega-kernel
+        // (`verify_t8_s4_mega` for speculative verify / `t1_s4_p4` for batched AR).
+        bool q27b_concurrent_gdn = false;
+        if (is_qwen38_27b_dense() && !config.gdn_gate_sigmoid &&
+            !inspect_tensors_workspace && !can_gdn_out_f16 && !use_m2 &&
+            !single_t1_tdom && B >= 2U && B <= 8U && kd == 128U && vd == 128U &&
+            config.linear_conv_kernel_dim == 4U && (conv % 4U) == 0U &&
+            kh > 0U && hv >= kh && (hv % kh) == 0U && gv == hv * 128U &&
+            conv == 2U * kh * 128U + gv && qkv_stride == conv &&
+            z_stride == gv && a_stride == hv && b_stride == hv) {
+          if (skey.verify && max_w >= 1U && max_w <= 8U &&
+              !detail::forward::env_flag_enabled(
+                  "OMLX_M5_DISABLE_GDN_SPEC_FUSION") &&
+              !detail::forward::env_flag_enabled(
+                  "OMLX_M5_DISABLE_GDN_VERIFY_MEGA") &&
+              !detail::forward::env_flag_enabled(
+                  "OMLX_M5_DISABLE_Q27B_GDN_VERIFY_MEGA")) {
+            U32 mega_slices = 4U;
+            if (const char *env_s = std::getenv("OMLX_M5_GDN_VERIFY_SLICES")) {
+              const int sv = std::atoi(env_s);
+              if (sv == 4 || sv == 8)
+                mega_slices = U32(sv);
+            }
+            const auto mega_name = [&](bool st_f16) {
+              return detail::forward::gdn_verify_t8_mega_kernel_name(
+                  mega_slices, false, false, false, st_f16);
+            };
+            bool all_ok = true;
+            for (std::size_t b_idx = 0; b_idx < B && all_ok; ++b_idx) {
+              const Block &sb = skey.slots[b_idx]->blocks.at(layer_index);
+              const bool st_f16 = (sb.state0.bytes == U64(gv) * U64(kd) * 2ULL);
+              all_ok = (skey.widths[b_idx] >= 1U && skey.widths[b_idx] <= 8U &&
+                        has_optional_kernel("gdn_layer", mega_name(st_f16)));
+            }
+            if (all_ok) {
+              for (std::size_t b_idx = 0; b_idx < B; ++b_idx) {
+                Impl &sp = *skey.slots[b_idx];
+                sp.ensure_slot_gdn_mega_scratch();
+                const Block &sb = sp.blocks.at(layer_index);
+                const U32 r_off = row_offs[b_idx];
+                const U32 w_b = skey.widths[b_idx];
+                const bool st_f16 =
+                    (sb.state0.bytes == U64(gv) * U64(kd) * 2ULL);
+                auto &mega = e.emit(
+                    "gdn_layer", mega_name(st_f16),
+                    {.width = U64(mega_slices) * 128ULL, .height = hv},
+                    {.width = 128U},
+                    {row_slice_ref(qkv_in, r_off, w_b, conv), conv_w, sb.state1,
+                     row_slice_ref(a_in, r_off, w_b, hv),
+                     row_slice_ref(b_in, r_off, w_b, hv), a_log, dt_bias,
+                     sb.state0, row_slice_ref(z_in, r_off, w_b, gv), gdn_norm,
+                     row_slice_ref(mixer, r_off, w_b, gv), sb.replay_qkv,
+                     sb.replay_keys, sb.replay_decays, sb.replay_deltas,
+                     sp.gdn_t1_rec_scratch_buf_, sp.gdn_t1_done_buf_},
+                    (b_idx == 0U));
+                e.dynamic(mega, 17,
+                          words({kh, hv, kd, vd, conv,
+                                 U32(config.linear_conv_kernel_dim), w_b,
+                                 word(float(config.rms_norm_eps))}));
+              }
+              e.profile.gdn_row_exact_eligible = true;
+              linear(e, out_w, mixer, delta, h, gv, total_m);
+              q27b_concurrent_gdn = true;
+            }
+          } else if (!skey.verify && all_w_eq_1 &&
+                     !detail::forward::env_flag_enabled(
+                         "OMLX_M5_DISABLE_GDN_T1_P4") &&
+                     !detail::forward::env_flag_enabled(
+                         "OMLX_M5_DISABLE_Q27B_GDN_T1_S8")) {
+            U32 t1_slices = 4U;
+            if (const char *env_s = std::getenv("OMLX_M5_GDN_T1_SLICES")) {
+              const int sv = std::atoi(env_s);
+              if (sv == 1 || sv == 4 || sv == 8)
+                t1_slices = U32(sv);
+            }
+            const auto t1_name = [&](bool st_f16) {
+              std::string fn =
+                  "omlx_m5_gdn_t1_conv_recurrent_norm_gate_inplace";
+              fn += (t1_slices == 8U) ? "_s8"
+                  : ((t1_slices == 4U) ? "_s4" : "_s1");
+              fn += st_f16 ? "_f16state" : "_p4";
+              return fn;
+            };
+            bool all_ok = true;
+            for (std::size_t b_idx = 0; b_idx < B && all_ok; ++b_idx) {
+              const Block &sb = skey.slots[b_idx]->blocks.at(layer_index);
+              const bool st_f16 = (sb.state0.bytes == U64(gv) * U64(kd) * 2ULL);
+              all_ok = has_optional_kernel("gdn_layer", t1_name(st_f16));
+            }
+            if (all_ok) {
+              const U32 t1_threads = (t1_slices == 1U) ? 512U : 128U;
+              const auto t1_params =
+                  words({kh, hv, kd, vd, conv,
+                         U32(config.linear_conv_kernel_dim), 1U,
+                         word(float(config.rms_norm_eps))});
+              for (std::size_t b_idx = 0; b_idx < B; ++b_idx) {
+                Impl &sp = *skey.slots[b_idx];
+                sp.ensure_slot_gdn_mega_scratch();
+                const Block &sb = sp.blocks.at(layer_index);
+                const U32 r_off = row_offs[b_idx];
+                const bool st_f16 =
+                    (sb.state0.bytes == U64(gv) * U64(kd) * 2ULL);
+                auto &fused = e.emit(
+                    "gdn_layer", t1_name(st_f16),
+                    {.width = U64(t1_slices) * U64(t1_threads), .height = hv},
+                    {.width = t1_threads},
+                    {row_slice_ref(qkv_in, r_off, 1U, conv), conv_w, sb.state1,
+                     row_slice_ref(a_in, r_off, 1U, hv),
+                     row_slice_ref(b_in, r_off, 1U, hv), a_log, dt_bias,
+                     sb.state0, row_slice_ref(z_in, r_off, 1U, gv), gdn_norm,
+                     row_slice_ref(mixer, r_off, 1U, gv),
+                     sp.gdn_t1_rec_scratch_buf_, sp.gdn_t1_done_buf_},
+                    (b_idx == 0U));
+                e.dynamic(fused, 13, t1_params);
+              }
+              e.profile.gdn_row_exact_eligible = true;
+              linear(e, out_w, mixer, delta, h, gv, total_m);
+              q27b_concurrent_gdn = true;
+            }
+          }
+        }
+
+        if (q27b_concurrent_gdn) {
+        } else if (can_batched_gdn_t1) {
           std::array<Ref, 8> hs{}, sts{};
           for (std::size_t i = 0; i < 8; ++i) {
             const auto &sb = skey.slots[i < B ? i : 0]->blocks[layer_index];
@@ -14466,11 +14654,14 @@ public:
               {kh, hv, kd, vd, conv, U32(config.linear_conv_kernel_dim), U32(B),
                word(float(config.rms_norm_eps)), qkv_stride, z_stride, a_stride,
                b_stride, mp});
-          auto &fused = e.emit(
-              "gdn_layer",
+          std::string t1_fn =
               can_gdn_out_f16
                   ? "omlx_m5_gdn_t1_batched_conv_recurrent_norm_gate_f16"
-                  : "omlx_m5_gdn_t1_batched_conv_recurrent_norm_gate",
+                  : "omlx_m5_gdn_t1_batched_conv_recurrent_norm_gate";
+          if (all_gdn_st_f16)
+            t1_fn += "_f16state";
+          auto &fused = e.emit(
+              "gdn_layer", t1_fn,
               {.width = 256U, .height = hv, .depth = U64(B)},
               {.width = 256U, .height = 1U, .depth = 1U},
               {qkv_in, conv_w, a_in, b_in, a_log, dt_bias, z_in, gdn_norm,
@@ -14544,7 +14735,10 @@ public:
               sb4[j] = &skey.slots[si]->blocks[layer_index];
             }
             auto &rec = e.emit(
-                "gdn_layer", "omlx_m5_gdn_recurrent_record_4row_batched4",
+                "gdn_layer",
+                all_gdn_st_f16
+                    ? "omlx_m5_gdn_recurrent_record_4row_batched4_f16state"
+                    : "omlx_m5_gdn_recurrent_record_4row_batched4",
                 {.width = 32U, .height = gv / 4U, .depth = U64(sub_b)},
                 {.width = 32U, .height = 1U, .depth = 1U},
                 {convolved,      a_in,           b_in,

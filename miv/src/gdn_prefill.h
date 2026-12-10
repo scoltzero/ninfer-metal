@@ -454,11 +454,12 @@ gdn_verify_mega_done_buf_bytes(U32 value_heads, U32 key_heads = 0U) noexcept {
 }
 
 [[nodiscard]] inline std::string
-gdn_verify_t8_mega_kernel_name(U32 slices, bool sigmoid_gate, bool out_f16,
-                               bool state_fp16) {
-  std::string fn = "omlx_m5_qwen4_gdn_verify_t8_";
+gdn_verify_t8_mega_kernel_name(U32 slices, bool qwen4_l2, bool sigmoid_gate,
+                               bool out_f16, bool state_fp16) {
+  std::string fn =
+      qwen4_l2 ? "omlx_m5_qwen4_gdn_verify_t8_" : "omlx_m5_gdn_verify_t8_";
   fn += (slices == 8U) ? "s8_mega" : "s4_mega";
-  if (!sigmoid_gate) {
+  if (qwen4_l2 && !sigmoid_gate) {
     fn += "_silu";
   }
   if (out_f16) {
@@ -468,6 +469,13 @@ gdn_verify_t8_mega_kernel_name(U32 slices, bool sigmoid_gate, bool out_f16,
     fn += "_f16state";
   }
   return fn;
+}
+
+[[nodiscard]] inline std::string
+gdn_verify_t8_mega_kernel_name(U32 slices, bool sigmoid_gate, bool out_f16,
+                               bool state_fp16) {
+  return gdn_verify_t8_mega_kernel_name(slices, true, sigmoid_gate, out_f16,
+                                        state_fp16);
 }
 
 // Stage-4 Node P5a: 1-Dispatch Qwen4 GDN Speculative Verify Mega-Kernel (`T=1..8`).

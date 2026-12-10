@@ -1873,7 +1873,25 @@ inline void linear_affine_nax_mivfp4_zram_concat4(
             tokens_patch);
 }
 
-// Stage-4 P5b-1: BM=8 Hybrid 2..4-Output Direct-Dest NAX GEMM (T=1..8).
+inline bool affine_nax_hybrid_concat4_bm16_32_enabled() noexcept {
+  if (const char *env = std::getenv("OMLX_M5_DISABLE_HYBRID_CONCAT4_BM16_32");
+      env != nullptr && std::string_view(env) == "1") {
+    return false;
+  }
+  return true;
+}
+
+inline U32 affine_nax_hybrid_concat4_select_bm(U32 sel_t) noexcept {
+  if (!affine_nax_hybrid_concat4_bm16_32_enabled() || sel_t <= 8u) {
+    return 8u;
+  }
+  if (sel_t <= 16u) {
+    return 16u;
+  }
+  return 32u;
+}
+
+// Stage-4 P5b-1: BM=8/16/32 Hybrid 2..4-Output Direct-Dest NAX GEMM (T=1..32).
 // Mixes MIVFP4 (e2m1/gauss) + Q8 (inline xsum, 0 standalone xsum_g64) and
 // writes directly to separate destinations out0..out3 (0 concat_out, 0 split).
 inline bool affine_nax_hybrid_concat4_bm8_eligible(
@@ -1886,9 +1904,10 @@ inline bool affine_nax_hybrid_concat4_bm8_eligible(
   if (parts.size() < 2u || parts.size() > 4u || parts[0] == nullptr) {
     return false;
   }
+  const U32 max_t = affine_nax_hybrid_concat4_bm16_32_enabled() ? 32u : 24u;
   const U32 t = explicit_t.value_or(e.profile.capacity);
   const U32 sel_t = nax_effective_select_t(e, explicit_t);
-  if (t < 1u || t > 24u || sel_t > 24u) {
+  if (t < 1u || t > max_t || sel_t > max_t) {
     return false;
   }
   const U32 k = parts[0]->k;
@@ -1925,9 +1944,10 @@ inline U32 affine_nax_hybrid_concat4_bm8_sk(U32 k) {
 }
 
 inline std::string affine_nax_hybrid_concat4_bm8_group(
-    std::span<const TiledAffineWeight *const> parts, U32 k) {
+    std::span<const TiledAffineWeight *const> parts, U32 k, U32 bm = 8u) {
   const U32 sk = affine_nax_hybrid_concat4_bm8_sk(k);
-  std::string grp = "hybrid.nax.concat4_bm8_bns16.sk" + std::to_string(sk);
+  std::string grp = "hybrid.nax.concat4_bm" + std::to_string(bm) +
+                    "_bns16.sk" + std::to_string(sk);
   for (const auto *pw : parts) {
     if (pw != nullptr) {
       grp += ".";
@@ -1969,10 +1989,13 @@ inline void linear_affine_nax_hybrid_concat4_bm8(
     }
   }
   const U32 t = explicit_t.value_or(e.profile.capacity);
+  const U32 sel_t = nax_effective_select_t(e, explicit_t);
+  const U32 bm = affine_nax_hybrid_concat4_select_bm(sel_t);
   const U32 sk = affine_nax_hybrid_concat4_bm8_sk(k);
-  const U32 y_tiles = (t + 7u) / 8u;
-  const std::string fn =
-      "omlx_m5_affine_nax_hybrid_concat4_bm8_bns16_sk" + std::to_string(sk);
+  const U32 y_tiles = (t + bm - 1u) / bm;
+  const std::string fn = "omlx_m5_affine_nax_hybrid_concat4_bm" +
+                         std::to_string(bm) + "_bns16_sk" +
+                         std::to_string(sk);
   const MetalDispatchSize grid{.width = U64(x_tiles) * 32u * sk,
                                .height = y_tiles};
   const MetalDispatchSize threads{.width = 32u * sk};
