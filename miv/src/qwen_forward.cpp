@@ -10654,7 +10654,16 @@ public:
         (speculative_enabled ? "1" : "0") + ".ir" +
         (inspect_routes_enabled ? "1" : "0") + ".itw" +
         (inspect_tensors_workspace ? "1" : "0") + ".sa" +
-        (split_attention_enabled ? "1" : "0") + ".taps-" + taps_str + ".ws" +
+        (split_attention_enabled ? "1" : "0") +
+        (detail::forward::env_flag_enabled(
+             "OMLX_M5_ENABLE_MIVFP4_SWIGLU_BM32")
+             ? ".sw32_1"
+             : "") +
+        (detail::forward::env_flag_enabled(
+             "OMLX_M5_DISABLE_MIVFP4_FWHT_BM16_HOIST")
+             ? ".fwh0"
+             : "") +
+        ".taps-" + taps_str + ".ws" +
         wsig.hex();
     if (diagnostic_override) {
       key += ".lin-ab." + diagnostic_override->object + "." +

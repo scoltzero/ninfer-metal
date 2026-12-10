@@ -190,6 +190,24 @@ inline U32 affine_nax_mp(U32 t) { return ((t + 7u) / 8u) * 8u; }
   return true;
 }
 
+[[nodiscard]] inline bool affine_nax_mivfp4_swiglu_bm32_enabled() noexcept {
+  // M5 Ultra verified M=24/32: 78-GPR BM=16 2-pass (18.49 ms) beats 126-GPR
+  // BM=32 1-pass (18.85 ms) via higher CU occupancy + SLC reuse; keep opt-in.
+  if (const char *env = std::getenv("OMLX_M5_ENABLE_MIVFP4_SWIGLU_BM32");
+      env != nullptr && std::string_view(env) == "1") {
+    return true;
+  }
+  return false;
+}
+
+[[nodiscard]] inline bool affine_nax_mivfp4_fwht_bm16_hoist_enabled() noexcept {
+  if (const char *env = std::getenv("OMLX_M5_DISABLE_MIVFP4_FWHT_BM16_HOIST");
+      env != nullptr && std::string_view(env) == "1") {
+    return false;
+  }
+  return true;
+}
+
 [[nodiscard]] inline bool affine_nax_inline_fwht_bm8_enabled() noexcept {
   if (const char *env = std::getenv("OMLX_M5_DISABLE_NAX_INLINE_FWHT_BM8");
       env != nullptr && std::string_view(env) == "1") {
@@ -1219,8 +1237,14 @@ inline std::string affine_nax_group(const Encoder &e,
   }
   if (affine_nax_mivfp4_zram_eligible(e, tw)) {
     const bool is_swi = (peer_group_size != 0u);
-    const U32 bm = is_swi ? ((sel_t <= 8u) ? 8u : 16u)
-                          : ((sel_t <= 8u) ? 8u : ((sel_t <= 16u) ? 16u : 32u));
+    const U32 bm = is_swi
+                       ? ((sel_t <= 8u)
+                              ? 8u
+                              : ((sel_t <= 16u ||
+                                  !affine_nax_mivfp4_swiglu_bm32_enabled())
+                                     ? 16u
+                                     : 32u))
+                       : ((sel_t <= 8u) ? 8u : ((sel_t <= 16u) ? 16u : 32u));
     const U32 sk = affine_nax_mivfp4_zram_sk(tw, bm);
     return "mivfp4.nax." + affine_nax_mode_tag(tw.bits) + "_g64.zram_bm" +
            std::to_string(bm) + "_bns" + std::to_string(tw.bn) + ".sk" +
@@ -1612,20 +1636,20 @@ inline void linear_affine_nax_swiglu(Encoder &e, const TiledAffineWeight &gw,
   if (affine_nax_mivfp4_zram_eligible(e, gw) &&
       affine_nax_mivfp4_zram_eligible(e, uw) && gw.bits == uw.bits &&
       gw.bn == 16u && uw.bn == 16u) {
-    const U32 bm = (sel_t <= 8u) ? 8u : 16u;
     const bool use_sb_tiled =
         (gw.sb_tiled.buffer != nullptr && uw.sb_tiled.buffer != nullptr);
     const Ref g_sb_ref = use_sb_tiled ? gw.sb_tiled : gw.sb;
     const Ref u_sb_ref = use_sb_tiled ? uw.sb_tiled : uw.sb;
     const U32 sb_stride_n = use_sb_tiled ? 0u : gw.padded_n;
     if (fused_fwht_out && (gw.n % 64u) == 0u) {
+      const U32 bm_fwht = (sel_t <= 8u) ? 8u : 16u;
       const U32 sk = ((gw.k / 64u) >= 2u) ? 2u : 1u;
       const U32 th = 4u * sk * 32u;
       const std::string fn = "omlx_m5_affine_nax_" + tag +
-                             "_zram_swiglu64_bm" + std::to_string(bm) +
+                             "_zram_swiglu64_bm" + std::to_string(bm_fwht) +
                              "_sk" + std::to_string(sk) + "_fwht64";
       const MetalDispatchSize grid{.width = U64(gw.n / 64u) * th,
-                                   .height = (t + bm - 1u) / bm};
+                                   .height = (t + bm_fwht - 1u) / bm_fwht};
       const MetalDispatchSize threads{.width = th};
       e.profile.numeric_contract_id = "linear_row_exact_portable_v1";
       auto &d = e.emit("affine_nax", fn, grid, threads,
@@ -1633,6 +1657,12 @@ inline void linear_affine_nax_swiglu(Encoder &e, const TiledAffineWeight &gw,
       e.dynamic(d, 6, words({gw.n, gw.k, mp, t, sb_stride_n, sk}), tokens_patch);
       return;
     }
+    const U32 bm = (sel_t <= 8u)
+                       ? 8u
+                       : ((sel_t <= 16u ||
+                           !affine_nax_mivfp4_swiglu_bm32_enabled())
+                              ? 16u
+                              : 32u);
     const U32 sk = affine_nax_mivfp4_zram_sk(gw, bm);
     const std::string fn = "omlx_m5_affine_nax_" + tag + "_zram_swiglu_bm" +
                            std::to_string(bm) + "_sk" + std::to_string(sk);
@@ -1990,6 +2020,13 @@ inline bool affine_nax_inline_fwht_bm8_eligible(
   if (is_mivfp4_bits(tw.bits)) {
     if (const char *dis = std::getenv("OMLX_M5_DISABLE_MIVFP4_ZRAM");
         dis != nullptr && std::string_view(dis) == "1") {
+      return false;
+    }
+    // [MODEL:Qwen3.8-27B] Hoist single-pass emit_fwht64_bf16 + 53-GPR zram_bm8 /
+    // zram_bm{16,32} when M > 8 (avoids 2x-3x DRAM re-reads) OR wide N >= 4096
+    // (saves -2.97 ms vs 320-384x redundant in-reg H_64 butterflies at M=8).
+    if (affine_nax_mivfp4_fwht_bm16_hoist_enabled() &&
+        (sel_t > 8u || t > 8u || tw.n >= 4096u)) {
       return false;
     }
     return affine_nax_mivfp4_narrow_eligible(tw) &&

@@ -869,7 +869,11 @@ public:
            (bf16_nax_enabled ? "1" : "0") + ".ic" +
            (config.is_causal ? "1" : "0") + ".gas" +
            std::to_string(draft_attn_splits) +
-           (draft_attn_gqa4_t4 ? ".gqa4t4" : "") + ".tl-" + taps + ".ws" +
+           (draft_attn_gqa4_t4 ? ".gqa4t4" : "") +
+           (std::getenv("OMLX_M5_ENABLE_MIVFP4_SWIGLU_BM32") ? ".sw32_1" : "") +
+           (std::getenv("OMLX_M5_DISABLE_MIVFP4_FWHT_BM16_HOIST") ? ".fwh0" : "") +
+           (std::getenv("OMLX_M5_DISABLE_DFLASH_FUSED_SWIGLU64_FWHT") ? ".dfsw64_0" : "") +
+           ".tl-" + taps + ".ws" +
            hex64(wsig) + ".v4";
   }
   U32 dflash_bf16_nax_split_k(U32 n, U32 k, U32 bk, U32 bn, U32 bm,
@@ -1254,7 +1258,12 @@ public:
     const auto *dw = affine_nax_draft_cache->find(dw_v.object_id);
     const U32 sel_t = nax_effective_select_t(e, std::nullopt);
     const auto sel_exp = nax_effective_select_explicit_t(e, std::nullopt);
+    const char *dis_fused_swi_env =
+        std::getenv("OMLX_M5_DISABLE_DFLASH_FUSED_SWIGLU64_FWHT");
+    const bool disable_fused_fwht_out =
+        dis_fused_swi_env != nullptr && std::string_view(dis_fused_swi_env) == "1";
     const bool can_fuse_fwht_out =
+        !disable_fused_fwht_out && sel_t <= 16u &&
         dw != nullptr && dw_v.has_fwht64() && !gw_v.has_fwht64() &&
         !uw_v.has_fwht64() && (config.intermediate_size % 64u) == 0u &&
         dw->n == h && dw->k == config.intermediate_size &&
