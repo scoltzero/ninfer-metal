@@ -317,7 +317,8 @@ public:
   // Optional zero-ULP column concatenation helper for homogeneous sibling
   // projections sharing input x (where each non-final slice has row_count % 16 == 0).
   bool register_concat(U32 concat_id,
-                       std::span<const MaterializedWeightView> parts) {
+                       std::span<const MaterializedWeightView> parts,
+                       bool allow_large_mivfp4 = false) {
     std::lock_guard<std::recursive_mutex> lk(build_mutex_);
     if (parts.size() < 2 || has_entry(concat_id) || seen_.contains(concat_id)) {
       return false;
@@ -347,8 +348,9 @@ public:
     // w4a8_concat3 (M>=48) directly over the original materialized weight
     // planes, eliminating ~1.4-2.1 GiB of duplicate runtime UMA copies.
     // Keep small <=256-row concats (e.g. GDN a+b = 96 rows, ~13 MiB total)
-    // materialized so W4A8 can still fuse non-64-aligned small siblings.
-    if (is_mivfp4_bits(bits) && total_n > 256u) {
+    // materialized so W4A8 can still fuse non-64-aligned small siblings, while
+    // allowing DFlash2 to explicitly opt into 5-layer KV concat (~30 MiB).
+    if (is_mivfp4_bits(bits) && total_n > 256u && !allow_large_mivfp4) {
       return false;
     }
     seen_.insert(concat_id);

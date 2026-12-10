@@ -1077,6 +1077,63 @@ void test_qwen38_flash_next_stage4_dflash2_controller() {
           "Legacy Flash-Next MTP priors must stay unchanged when draft_is_dflash2=false");
 }
 
+void test_qwen38_27b_dense_dflash2_priors_and_curve() {
+  // [MODEL:Qwen3.8-27B] Verify Stage 5 calibrated M5 Ultra priors, M=1..8
+  // verify curve, K=7 invariance at B=1 and B=4, and rollback env flag.
+  auto make_27b_cfg = [&](bool mivfp4, bool q8, std::uint32_t max_slots = 4U) {
+    SpecControllerConfig cfg;
+    cfg.mode = SpecSearchMode::Auto;
+    cfg.max_draft_tokens = 7U;
+    cfg.max_slots = max_slots;
+    cfg.hidden_size = 5120U;
+    cfg.num_layers = 64U;
+    cfg.full_attn_layers = 16U;
+    cfg.num_experts = 0U;
+    cfg.experts_per_token = 0U;
+    cfg.gpu_cores = 80U;
+    cfg.is_qwen4_exp = false;
+    cfg.draft_is_dflash2 = true;
+    cfg.draft_is_mivfp4 = mivfp4;
+    cfg.draft_is_q8 = q8;
+    return cfg;
+  };
+
+  AdaptiveSpecController ctrl_fp4(make_27b_cfg(true, false));
+  AdaptiveSpecController ctrl_q8(make_27b_cfg(false, true));
+  AdaptiveSpecController ctrl_bf16(make_27b_cfg(false, false));
+
+  require(std::abs(ctrl_fp4.ema_ar_base_ms() - 16.32) < 1e-6,
+          "Qwen3.8-27B Stage 5 ema_ar_base_ms must equal 16.32");
+  require(ctrl_fp4.ema_draft_base_ms() < ctrl_q8.ema_draft_base_ms() &&
+              ctrl_q8.ema_draft_base_ms() < ctrl_bf16.ema_draft_base_ms(),
+          "Qwen3.8-27B draft priors must rank MIVFP4 < Q8 < BF16");
+  require(std::abs(ctrl_fp4.verify_cost_multiplier(1U, 1U) - 1.0) < 1e-9 &&
+              std::abs(ctrl_fp4.verify_cost_multiplier(2U, 1U) - 1.202) < 1e-9 &&
+              std::abs(ctrl_fp4.verify_cost_multiplier(8U, 1U) - 1.244) < 1e-9,
+          "Qwen3.8-27B B=1 verify_cost_multiplier must match calibrated curve");
+
+  const auto d1 = ctrl_fp4.select_single_depth(
+      {.slot = 0U, .max_k = 7U, .context_tokens = 4096U, .temperature = 0.6F});
+  require(d1.k == 7U, "Qwen3.8-27B B=1 Auto must keep K=7");
+
+  const std::array<SpecSlotQuery, 4> q_b4{{
+      {0U, 7U, 2048U, 0.0F},
+      {1U, 7U, 2048U, 0.0F},
+      {2U, 7U, 2048U, 0.0F},
+      {3U, 7U, 2048U, 0.0F},
+  }};
+  const auto d_b4 = ctrl_fp4.select_batch_depths(q_b4);
+  for (std::size_t i = 0; i < 4U; ++i) {
+    require(d_b4[i].k == 7U, "Qwen3.8-27B B=4 Auto must keep K=7");
+  }
+
+  setenv("OMLX_M5_DISABLE_Q27B_SPEC_PRIORS", "1", 1);
+  AdaptiveSpecController ctrl_fallback(make_27b_cfg(true, false));
+  unsetenv("OMLX_M5_DISABLE_Q27B_SPEC_PRIORS");
+  require(std::abs(ctrl_fallback.ema_ar_base_ms() - 24.4) < 1e-6,
+          "OMLX_M5_DISABLE_Q27B_SPEC_PRIORS=1 must restore legacy 24.4 ms prior");
+}
+
 } // namespace
 
 int main(int argc, char **argv) {
@@ -1089,6 +1146,7 @@ int main(int argc, char **argv) {
     test_qwen4_35b_dflash2_backoff_and_phase_reset();
     test_qwen4_35b_stage5_b1_dynamic_k();
     test_qwen38_flash_next_stage4_dflash2_controller();
+    test_qwen38_27b_dense_dflash2_priors_and_curve();
     test_option_a_gpu_lossless_rejection_verifier(argc > 0 ? argv[0] : nullptr);
     std::cout << "{\"passed\":true,\"suite\":\"qwen4_spec_controller\"}\n";
     return 0;

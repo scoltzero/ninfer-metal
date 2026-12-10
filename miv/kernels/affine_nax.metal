@@ -7492,13 +7492,16 @@ inline void affine_nax_mivfp4_zram_swiglu64_fwht_impl(
       a2[c] = a02[c]; a2[4u + c] = a12[c];
       a3[c] = a03[c]; a3[4u + c] = a13[c];
     }
-    auto do_half = [&](device const uint2 *c0p, device const uint2 *c1p,
-                       device const uint *s0p, device const uint *s1p,
+    const uint2 gu0 = has_w0 ? gc0[ulong(g) * 64ul] : uint2(0u);
+    const uint2 gu1 = has_w1 ? gc1[ulong(g) * 64ul] : uint2(0u);
+    const uint2 uu0 = has_w0 ? uc0[ulong(g) * 64ul] : uint2(0u);
+    const uint2 uu1 = has_w1 ? uc1[ulong(g) * 64ul] : uint2(0u);
+    const uint gms0 = has_w0 ? gsb0[ulong(g) * swi_sb_stride] : 0u;
+    const uint gms1 = has_w1 ? gsb1[ulong(g) * swi_sb_stride] : 0u;
+    const uint ums0 = has_w0 ? usb0[ulong(g) * swi_sb_stride] : 0u;
+    const uint ums1 = has_w1 ? usb1[ulong(g) * swi_sb_stride] : 0u;
+    auto do_half = [&](uint2 u0, uint2 u1, uint ms0, uint ms1,
                        thread vec<float, 8> &D) {
-      const uint2 u0 = has_w0 ? c0p[ulong(g) * 64ul] : uint2(0u);
-      const uint2 u1 = has_w1 ? c1p[ulong(g) * 64ul] : uint2(0u);
-      const uint ms0 = has_w0 ? s0p[ulong(g) * swi_sb_stride] : 0u;
-      const uint ms1 = has_w1 ? s1p[ulong(g) * swi_sb_stride] : 0u;
       const float4 sc0 =
           omlx_m5_mivfp4_super_scale_f32(ms0) * float4(affine_mivfp4_decode_u4_h4(ms0));
       const float4 sc1 =
@@ -7522,8 +7525,8 @@ inline void affine_nax_mivfp4_zram_swiglu64_fwht_impl(
       nax_mma_16x16x32<bfloat, true>(D, a0, a1, b0, b1);
       nax_mma_16x16x32<bfloat, true>(D, a2, a3, b2, b3);
     };
-    do_half(gc0, gc1, gsb0, gsb1, Dg);
-    do_half(uc0, uc1, usb0, usb1, Du);
+    do_half(gu0, gu1, gms0, gms1, Dg);
+    do_half(uu0, uu1, ums0, ums1, Du);
   }
 
   constexpr uint kRed = (BM == 8u) ? 4u : 8u;

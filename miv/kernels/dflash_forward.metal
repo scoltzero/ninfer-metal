@@ -650,6 +650,103 @@ kernel void omlx_m5_draft_context_rope_cache_append_5layer(
   }
 }
 
+// Packed B>=2 variant of 5-layer context K RMSNorm + RoPE + KV ring-cache
+// append from a shared [total_rows, 5 * 2 * kv] projection output.
+struct ContextRopeAppendOffsetParams {
+  uint tokens;
+  uint kv_heads;
+  uint dim;
+  uint position;
+  uint capacity;
+  float epsilon;
+  float theta;
+  uint src_row_offset;
+};
+
+[[max_total_threads_per_threadgroup(32)]]
+kernel void omlx_m5_draft_context_rope_cache_append_5layer_offset(
+    device const bfloat *context_kv [[buffer(0)]],
+    device const bfloat *k_weight0 [[buffer(1)]],
+    device const bfloat *k_weight1 [[buffer(2)]],
+    device const bfloat *k_weight2 [[buffer(3)]],
+    device const bfloat *k_weight3 [[buffer(4)]],
+    device const bfloat *k_weight4 [[buffer(5)]],
+    device bfloat *ck0 [[buffer(6)]],
+    device bfloat *cv0 [[buffer(7)]],
+    device bfloat *ck1 [[buffer(8)]],
+    device bfloat *cv1 [[buffer(9)]],
+    device bfloat *ck2 [[buffer(10)]],
+    device bfloat *cv2 [[buffer(11)]],
+    device bfloat *ck3 [[buffer(12)]],
+    device bfloat *cv3 [[buffer(13)]],
+    device bfloat *ck4 [[buffer(14)]],
+    device bfloat *cv4 [[buffer(15)]],
+    constant ContextRopeAppendOffsetParams &p [[buffer(16)]],
+    uint lane [[thread_index_in_simdgroup]],
+    uint3 group [[threadgroup_position_in_grid]]) {
+  if (p.capacity == 0u || p.kv_heads == 0u)
+    return;
+  const uint heads5 = 5u * p.kv_heads;
+  const uint t = group.y / heads5;
+  if (t >= p.tokens)
+    return;
+  const uint lh = group.y % heads5;
+  const uint layer = lh / p.kv_heads;
+  const uint head = lh % p.kv_heads;
+
+  device const bfloat *k_weight = k_weight0;
+  device bfloat *cache_keys = ck0;
+  device bfloat *cache_values = cv0;
+  if (layer == 1u) {
+    k_weight = k_weight1;
+    cache_keys = ck1;
+    cache_values = cv1;
+  } else if (layer == 2u) {
+    k_weight = k_weight2;
+    cache_keys = ck2;
+    cache_values = cv2;
+  } else if (layer == 3u) {
+    k_weight = k_weight3;
+    cache_keys = ck3;
+    cache_values = cv3;
+  } else if (layer == 4u) {
+    k_weight = k_weight4;
+    cache_keys = ck4;
+    cache_values = cv4;
+  }
+
+  const ulong kv_width = ulong(p.kv_heads) * p.dim;
+  const ulong src_k = ulong(p.src_row_offset + t) * (10ul * kv_width) +
+                      ulong(layer) * (2ul * kv_width) + ulong(head) * p.dim;
+  const ulong src_v = src_k + kv_width;
+  const uint dst_row = (p.position + t) % p.capacity;
+  const ulong dst_off = ulong(dst_row) * kv_width + ulong(head) * p.dim;
+  const uint half_dim = p.dim >> 1u;
+
+  float square = 0.0f;
+  for (uint f = lane; f < p.dim; f += 32u) {
+    const float kv_f = float(context_kv[src_k + f]);
+    square = fma(kv_f, kv_f, square);
+  }
+  const float inverse = rsqrt(simd_sum(square) / float(p.dim) + p.epsilon);
+  const uint rope_pos = p.position + t;
+  for (uint pair = lane; pair < half_dim; pair += 32u) {
+    const float left = float(bfloat(float(context_kv[src_k + pair]) * inverse *
+                                    float(k_weight[pair])));
+    const float right =
+        float(bfloat(float(context_kv[src_k + half_dim + pair]) * inverse *
+                     float(k_weight[half_dim + pair])));
+    float c = 1.0f;
+    float s = 0.0f;
+    draft_rope_sincos(rope_pos, pair, half_dim, p.theta, c, s);
+    cache_keys[dst_off + pair] = bfloat(left * c - right * s);
+    cache_keys[dst_off + half_dim + pair] = bfloat(left * s + right * c);
+  }
+  for (uint f = lane; f < p.dim; f += 32u) {
+    cache_values[dst_off + f] = context_kv[src_v + f];
+  }
+}
+
 struct Attention {
   uint tokens, context, query_heads, kv_heads, dim, window, capacity;
   uint q_stride, nk_stride, is_causal;
@@ -2676,16 +2773,7 @@ kernel void omlx_m5_draft_context_gather_vec8_offset(
   dst4[col8] = src4[col8];
 }
 
-struct ContextRopeAppendOffsetParams {
-  uint tokens;
-  uint kv_heads;
-  uint dim;
-  uint position;
-  uint capacity;
-  float epsilon;
-  float theta;
-  uint src_row_offset;
-};
+// ContextRopeAppendOffsetParams defined at 5layer_offset.
 
 [[max_total_threads_per_threadgroup(32)]]
 kernel void omlx_m5_draft_context_rope_cache_append_offset(

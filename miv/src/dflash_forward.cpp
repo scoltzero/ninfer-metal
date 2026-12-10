@@ -88,6 +88,15 @@ constexpr U32 selector_max_top_k = 32;
 constexpr U32 kDFlashConcat5LayerKvId = 0xF0000100u;
 constexpr U32 kDFlashConcatLayerQkvBaseId = 0xF0000200u;
 
+[[nodiscard]] bool dflash_mivfp4_5l_kv_disabled() noexcept {
+  const char *v = std::getenv("OMLX_M5_DISABLE_DFLASH_MIVFP4_5L_KV");
+  return v != nullptr && std::string_view(v) == "1";
+}
+[[nodiscard]] bool dflash_packed_5l_kv_disabled() noexcept {
+  const char *v = std::getenv("OMLX_M5_DISABLE_DFLASH_PACKED_5L_KV");
+  return v != nullptr && std::string_view(v) == "1";
+}
+
 bool is_supported_dflash_linear_format(std::string_view fmt) noexcept {
   return fmt == "direct_bf16_v1" || fmt == "mxfp4_e2m1_g32_e8m0_v1" ||
          affine_nax_bits(fmt) != 0u;
@@ -531,6 +540,19 @@ public:
           consider_draft_nax(weight(p + suffix));
         }
       }
+      auto affine_5l_kv_part_eligible = [&](const MaterializedWeightView &cand,
+                                            U32 expected_n, U32 req_bits) {
+        const U32 b = affine_nax_bits(cand.format);
+        const bool bits_ok = (req_bits == 0u)
+                                 ? (b == 8u || (is_mivfp4_bits(b) &&
+                                                !dflash_mivfp4_5l_kv_disabled()))
+                                 : (b == req_bits);
+        return bits_ok && !cand.has_fwht64() && affine_nax_weight_eligible(cand) &&
+               U32(cand.row_count) == expected_n && (expected_n % 16u) == 0u &&
+               U32(cand.in_features) == h &&
+               (linear_policy == LinearNumericPolicy::RowExactPortableV1 ||
+                is_oq_nax_pretiled_layout(cand.layout));
+      };
       auto q8_concat_part_eligible = [&](const MaterializedWeightView &cand,
                                          U32 expected_n) {
         return affine_nax_bits(cand.format) == 8u && !cand.has_fwht64() &&
@@ -540,25 +562,33 @@ public:
                (linear_policy == LinearNumericPolicy::RowExactPortableV1 ||
                 is_oq_nax_pretiled_layout(cand.layout));
       };
-      std::vector<MaterializedWeightView> q8_5layer_kv_parts;
+      std::vector<MaterializedWeightView> affine_5layer_kv_parts;
+      U32 kv_concat_bits = 0u;
       if (config.layer_count == 5u && (kv % 16u) == 0u &&
           U64(kv) * 10ULL < 65536ULL) {
-        bool all_kv_q8 = true;
-        q8_5layer_kv_parts.reserve(10u);
+        bool all_kv_compat = true;
+        affine_5layer_kv_parts.reserve(10u);
         for (U32 layer = 0; layer < 5u; ++layer) {
           const auto p = "layers." + std::to_string(layer) + ".";
           const auto kw = weight(p + "self_attn.k_proj.weight");
           const auto vw = weight(p + "self_attn.v_proj.weight");
-          if (!q8_concat_part_eligible(kw, kv) ||
-              !q8_concat_part_eligible(vw, kv)) {
-            all_kv_q8 = false;
+          if (kv_concat_bits == 0u) {
+            kv_concat_bits = affine_nax_bits(kw.format);
+          }
+          if (!affine_5l_kv_part_eligible(kw, kv, kv_concat_bits) ||
+              !affine_5l_kv_part_eligible(vw, kv, kv_concat_bits)) {
+            all_kv_compat = false;
             break;
           }
-          q8_5layer_kv_parts.push_back(kw);
-          q8_5layer_kv_parts.push_back(vw);
+          affine_5layer_kv_parts.push_back(kw);
+          affine_5layer_kv_parts.push_back(vw);
         }
-        if (!all_kv_q8) {
-          q8_5layer_kv_parts.clear();
+        if (!all_kv_compat ||
+            !(kv_concat_bits == 8u ||
+              (is_mivfp4_bits(kv_concat_bits) &&
+               !dflash_mivfp4_5l_kv_disabled()))) {
+          affine_5layer_kv_parts.clear();
+          kv_concat_bits = 0u;
         }
       }
       std::vector<std::pair<U32, std::array<MaterializedWeightView, 3>>>
@@ -586,8 +616,10 @@ public:
               for (const auto &cand : draft_candidates) {
                 c.register_weight(cand, get("zero"));
               }
-              if (q8_5layer_kv_parts.size() == 10u) {
-                c.register_concat(kDFlashConcat5LayerKvId, q8_5layer_kv_parts);
+              if (affine_5layer_kv_parts.size() == 10u) {
+                c.register_concat(kDFlashConcat5LayerKvId,
+                                  affine_5layer_kv_parts,
+                                  is_mivfp4_bits(kv_concat_bits));
               }
               for (const auto &[cid, parts] : q8_layer_qkv_parts) {
                 c.register_concat(cid, parts);
@@ -873,6 +905,8 @@ public:
            (std::getenv("OMLX_M5_ENABLE_MIVFP4_SWIGLU_BM32") ? ".sw32_1" : "") +
            (std::getenv("OMLX_M5_DISABLE_MIVFP4_FWHT_BM16_HOIST") ? ".fwh0" : "") +
            (std::getenv("OMLX_M5_DISABLE_DFLASH_FUSED_SWIGLU64_FWHT") ? ".dfsw64_0" : "") +
+           (dflash_mivfp4_5l_kv_disabled() ? ".df4k0" : "") +
+           (dflash_packed_5l_kv_disabled() ? ".dfpk0" : "") +
            ".tl-" + taps + ".ws" +
            hex64(wsig) + ".v4";
   }
@@ -1263,7 +1297,7 @@ public:
     const bool disable_fused_fwht_out =
         dis_fused_swi_env != nullptr && std::string_view(dis_fused_swi_env) == "1";
     const bool can_fuse_fwht_out =
-        !disable_fused_fwht_out && sel_t <= 16u &&
+        !disable_fused_fwht_out && sel_t <= 32u &&
         dw != nullptr && dw_v.has_fwht64() && !gw_v.has_fwht64() &&
         !uw_v.has_fwht64() && (config.intermediate_size % 64u) == 0u &&
         dw->n == h && dw->k == config.intermediate_size &&
@@ -1456,18 +1490,20 @@ public:
         }
       }
     }
-    const TiledAffineWeight *q8_all_kv_tw = nullptr;
+    const TiledAffineWeight *affine_all_kv_tw = nullptr;
     if (config.layer_count == 5u &&
         U64(capacity) * 5ULL <= U64(ctx_buf_rows) &&
         affine_nax_draft_active()) {
       if (const auto *tw =
               affine_nax_draft_cache->find(kDFlashConcat5LayerKvId);
-          tw != nullptr && tw->bits == 8u && tw->bn == 16u &&
-          tw->n == 10u * kv && tw->k == h) {
-        q8_all_kv_tw = tw;
+          tw != nullptr &&
+          (tw->bits == 8u ||
+           (is_mivfp4_bits(tw->bits) && !dflash_mivfp4_5l_kv_disabled())) &&
+          tw->bn == 16u && tw->n == 10u * kv && tw->k == h) {
+        affine_all_kv_tw = tw;
       }
     }
-    if (can_fuse_5layer_kv || q8_all_kv_tw != nullptr) {
+    if (can_fuse_5layer_kv || affine_all_kv_tw != nullptr) {
       const auto kw0 = weight("layers.0.self_attn.k_proj.weight");
       const auto vw0 = weight("layers.0.self_attn.v_proj.weight");
       const auto kw1 = weight("layers.1.self_attn.k_proj.weight");
@@ -1485,10 +1521,10 @@ public:
              {vw2, kv}, {kw3, kv}, {vw3, kv}, {kw4, kv}, {vw4, kv}},
             get("context_norm"), ctx_kv, 10u * kv, h);
       } else {
-        linear_affine_nax(e, *q8_all_kv_tw, get("context_norm"), affine_nax_xs,
-                          ctx_kv, std::nullopt, gpu_cores);
+        linear_affine_nax(e, *affine_all_kv_tw, get("context_norm"),
+                          affine_nax_xs, ctx_kv, std::nullopt, gpu_cores);
         const std::string grp =
-            affine_nax_group(e, *q8_all_kv_tw, std::nullopt, gpu_cores);
+            affine_nax_group(e, *affine_all_kv_tw, std::nullopt, gpu_cores);
         for (const auto &pw :
              std::array<MaterializedWeightView, 10>{kw0, vw0, kw1, vw1, kw2,
                                                     vw2, kw3, vw3, kw4, vw4}) {
@@ -1984,6 +2020,7 @@ public:
     Profile profile;
     std::size_t ctx_patch_count = 0;
     std::vector<U64> gather_offsets;
+    std::vector<U64> ctx_append_5layer_offsets;
     std::vector<std::vector<U64>> ctx_append_offsets;
     std::vector<U64> conv_offsets;
     std::vector<U64> conv_add_norm_offsets;
@@ -2122,71 +2159,174 @@ public:
       const Ref ctx_v_fallback{ctx_kv.buffer, ctx_kv.offset + ctx_kv_slice_bytes,
                                ctx_kv_slice_bytes};
       const U32 ring_cap = std::min(max_context, config.sliding_window);
-      out.ctx_append_offsets.assign(config.layer_count, std::vector<U64>(B, 0));
-
-      for (U32 layer = 0; layer < config.layer_count; ++layer) {
-        const auto prefix = "layers." + std::to_string(layer) + ".";
-        const auto kw = weight(prefix + "self_attn.k_proj.weight");
-        const auto vw = weight(prefix + "self_attn.v_proj.weight");
-        if (!is_supported_dflash_linear_format(kw.format) ||
-            !is_supported_dflash_linear_format(vw.format))
-          throw std::invalid_argument(
-              "DFlash incremental KV weight format unsupported");
-        const auto *qkv_entry =
-            (dflash_qkv_cache ? dflash_qkv_cache->find(layer) : nullptr);
-        const std::array<MaterializedWeightView, 2> kv_parts{kw, vw};
-        const std::array<U32, 2> kv_ns{kv, kv};
-        bool fused_kv = false;
-        if (qkv_entry && (!mxfp4_nax_active() ||
-                          (!mxfp4_nax_cache->find(kw.object_id) &&
-                           !mxfp4_nax_cache->find(vw.object_id))) &&
-            (!affine_nax_draft_active() ||
-             (!affine_nax_draft_cache->find(kw.object_id) &&
-              !affine_nax_draft_cache->find(vw.object_id)))) {
-          emit_bf16_nax_fused(e, qkv_entry->kv_data, {{kw, kv}, {vw, kv}},
-                              get("context_norm"), ctx_kv, 2u * kv, h);
-          fused_kv = true;
-        } else if (try_mivfp4_zram_concat(e, kv_parts, kv_ns,
-                                          get("context_norm"), ctx_kv, h)) {
-          fused_kv = true;
-        } else {
-          linear_with_sums(e, prefix + "self_attn.k_proj.weight",
-                           get("context_norm"), ctx_k_fallback, kv, h, sums_ref);
-          linear_with_sums(e, prefix + "self_attn.v_proj.weight",
-                           get("context_norm"), ctx_v_fallback, kv, h, sums_ref);
+      bool can_fuse_5layer_kv =
+          !dflash_packed_5l_kv_disabled() && config.layer_count == 5u &&
+          U64(total_rows) * 5ULL <= U64(ctx_buf_rows) && dflash_qkv_cache &&
+          dflash_qkv_cache->all_kv().buffer != nullptr;
+      if (can_fuse_5layer_kv) {
+        for (U32 layer = 0; layer < 5u; ++layer) {
+          const auto prefix = "layers." + std::to_string(layer) + ".";
+          const auto kw = weight(prefix + "self_attn.k_proj.weight");
+          const auto vw = weight(prefix + "self_attn.v_proj.weight");
+          if ((mxfp4_nax_active() && (mxfp4_nax_cache->find(kw.object_id) ||
+                                      mxfp4_nax_cache->find(vw.object_id))) ||
+              (affine_nax_draft_active() &&
+               (affine_nax_draft_cache->find(kw.object_id) ||
+                affine_nax_draft_cache->find(vw.object_id)))) {
+            can_fuse_5layer_kv = false;
+            break;
+          }
         }
+      }
+      const TiledAffineWeight *affine_all_kv_tw = nullptr;
+      if (!dflash_packed_5l_kv_disabled() && config.layer_count == 5u &&
+          U64(total_rows) * 5ULL <= U64(ctx_buf_rows) &&
+          affine_nax_draft_active()) {
+        if (const auto *tw =
+                affine_nax_draft_cache->find(kDFlashConcat5LayerKvId);
+            tw != nullptr &&
+            (tw->bits == 8u ||
+             (is_mivfp4_bits(tw->bits) && !dflash_mivfp4_5l_kv_disabled())) &&
+            tw->bn == 16u && tw->n == 10u * kv && tw->k == h) {
+          affine_all_kv_tw = tw;
+        }
+      }
+      if (can_fuse_5layer_kv || affine_all_kv_tw != nullptr) {
+        const auto kw0 = weight("layers.0.self_attn.k_proj.weight");
+        const auto vw0 = weight("layers.0.self_attn.v_proj.weight");
+        const auto kw1 = weight("layers.1.self_attn.k_proj.weight");
+        const auto vw1 = weight("layers.1.self_attn.v_proj.weight");
+        const auto kw2 = weight("layers.2.self_attn.k_proj.weight");
+        const auto vw2 = weight("layers.2.self_attn.v_proj.weight");
+        const auto kw3 = weight("layers.3.self_attn.k_proj.weight");
+        const auto vw3 = weight("layers.3.self_attn.v_proj.weight");
+        const auto kw4 = weight("layers.4.self_attn.k_proj.weight");
+        const auto vw4 = weight("layers.4.self_attn.v_proj.weight");
+        if (can_fuse_5layer_kv) {
+          emit_bf16_nax_fused(
+              e, dflash_qkv_cache->all_kv(),
+              {{kw0, kv}, {vw0, kv}, {kw1, kv}, {vw1, kv}, {kw2, kv},
+               {vw2, kv}, {kw3, kv}, {vw3, kv}, {kw4, kv}, {vw4, kv}},
+              get("context_norm"), ctx_kv, 10u * kv, h);
+        } else {
+          linear_affine_nax(e, *affine_all_kv_tw, get("context_norm"),
+                            affine_nax_xs, ctx_kv, std::nullopt, gpu_cores);
+          const std::string grp =
+              affine_nax_group(e, *affine_all_kv_tw, std::nullopt, gpu_cores);
+          for (const auto &pw :
+               std::array<MaterializedWeightView, 10>{kw0, vw0, kw1, vw1, kw2,
+                                                      vw2, kw3, vw3, kw4, vw4}) {
+            e.record_weight(pw, kv, h, "affine_nax_m5_v1", "affine_nax_m5_v1",
+                            {}, "linear_row_exact_portable_v1", grp, true);
+          }
+        }
+        out.ctx_append_5layer_offsets.resize(B);
         for (U32 b = 0; b < B; ++b) {
           const auto &sp = *skey.slots[b];
           const ContextRopeAppendOffsetHost ap{
               .tokens = 0U,
               .kv_heads = config.key_value_heads,
               .dim = config.head_dim,
-              .position = 0xFF000000U | (layer << 8U) | b,
+              .position = 0xFF000000U | b,
               .capacity = ring_cap,
               .epsilon = config.epsilon,
               .theta = config.rope_theta,
               .src_row_offset = 0U};
-          if (fused_kv) {
-            auto &ra = e.emit(
-                "dflash_forward",
-                "omlx_m5_draft_context_rope_cache_append_offset",
-                {.width = 32, .height = U64(8U) * config.key_value_heads},
-                {.width = 32},
-                {ctx_kv, data(prefix + "self_attn.k_norm.weight"),
-                 sp.get("cache_key." + std::to_string(layer)),
-                 sp.get("cache_value." + std::to_string(layer))});
-            out.ctx_append_offsets[layer][b] = e.dynamic(ra, 4, pod_bytes(ap));
+          auto &ra = e.emit(
+              "dflash_forward",
+              "omlx_m5_draft_context_rope_cache_append_5layer_offset",
+              {.width = 32,
+               .height = U64(8U) * 5ULL * config.key_value_heads},
+              {.width = 32},
+              {ctx_kv,
+               data("layers.0.self_attn.k_norm.weight"),
+               data("layers.1.self_attn.k_norm.weight"),
+               data("layers.2.self_attn.k_norm.weight"),
+               data("layers.3.self_attn.k_norm.weight"),
+               data("layers.4.self_attn.k_norm.weight"),
+               sp.get("cache_key.0"),
+               sp.get("cache_value.0"),
+               sp.get("cache_key.1"),
+               sp.get("cache_value.1"),
+               sp.get("cache_key.2"),
+               sp.get("cache_value.2"),
+               sp.get("cache_key.3"),
+               sp.get("cache_value.3"),
+               sp.get("cache_key.4"),
+               sp.get("cache_value.4")},
+              b == 0U);
+          out.ctx_append_5layer_offsets[b] = e.dynamic(ra, 16, pod_bytes(ap));
+        }
+      } else {
+        out.ctx_append_offsets.assign(config.layer_count,
+                                      std::vector<U64>(B, 0));
+
+        for (U32 layer = 0; layer < config.layer_count; ++layer) {
+          const auto prefix = "layers." + std::to_string(layer) + ".";
+          const auto kw = weight(prefix + "self_attn.k_proj.weight");
+          const auto vw = weight(prefix + "self_attn.v_proj.weight");
+          if (!is_supported_dflash_linear_format(kw.format) ||
+              !is_supported_dflash_linear_format(vw.format))
+            throw std::invalid_argument(
+                "DFlash incremental KV weight format unsupported");
+          const auto *qkv_entry =
+              (dflash_qkv_cache ? dflash_qkv_cache->find(layer) : nullptr);
+          const std::array<MaterializedWeightView, 2> kv_parts{kw, vw};
+          const std::array<U32, 2> kv_ns{kv, kv};
+          bool fused_kv = false;
+          if (qkv_entry && (!mxfp4_nax_active() ||
+                            (!mxfp4_nax_cache->find(kw.object_id) &&
+                             !mxfp4_nax_cache->find(vw.object_id))) &&
+              (!affine_nax_draft_active() ||
+               (!affine_nax_draft_cache->find(kw.object_id) &&
+                !affine_nax_draft_cache->find(vw.object_id)))) {
+            emit_bf16_nax_fused(e, qkv_entry->kv_data, {{kw, kv}, {vw, kv}},
+                                get("context_norm"), ctx_kv, 2u * kv, h);
+            fused_kv = true;
+          } else if (try_mivfp4_zram_concat(e, kv_parts, kv_ns,
+                                            get("context_norm"), ctx_kv, h)) {
+            fused_kv = true;
           } else {
-            auto &ra = e.emit(
-                "dflash_forward",
-                "omlx_m5_draft_context_rope_cache_append_split_offset",
-                {.width = 32, .height = U64(8U) * config.key_value_heads},
-                {.width = 32},
-                {ctx_k_fallback, ctx_v_fallback,
-                 data(prefix + "self_attn.k_norm.weight"),
-                 sp.get("cache_key." + std::to_string(layer)),
-                 sp.get("cache_value." + std::to_string(layer))});
-            out.ctx_append_offsets[layer][b] = e.dynamic(ra, 5, pod_bytes(ap));
+            linear_with_sums(e, prefix + "self_attn.k_proj.weight",
+                             get("context_norm"), ctx_k_fallback, kv, h,
+                             sums_ref);
+            linear_with_sums(e, prefix + "self_attn.v_proj.weight",
+                             get("context_norm"), ctx_v_fallback, kv, h,
+                             sums_ref);
+          }
+          for (U32 b = 0; b < B; ++b) {
+            const auto &sp = *skey.slots[b];
+            const ContextRopeAppendOffsetHost ap{
+                .tokens = 0U,
+                .kv_heads = config.key_value_heads,
+                .dim = config.head_dim,
+                .position = 0xFF000000U | (layer << 8U) | b,
+                .capacity = ring_cap,
+                .epsilon = config.epsilon,
+                .theta = config.rope_theta,
+                .src_row_offset = 0U};
+            if (fused_kv) {
+              auto &ra = e.emit(
+                  "dflash_forward",
+                  "omlx_m5_draft_context_rope_cache_append_offset",
+                  {.width = 32, .height = U64(8U) * config.key_value_heads},
+                  {.width = 32},
+                  {ctx_kv, data(prefix + "self_attn.k_norm.weight"),
+                   sp.get("cache_key." + std::to_string(layer)),
+                   sp.get("cache_value." + std::to_string(layer))});
+              out.ctx_append_offsets[layer][b] = e.dynamic(ra, 4, pod_bytes(ap));
+            } else {
+              auto &ra = e.emit(
+                  "dflash_forward",
+                  "omlx_m5_draft_context_rope_cache_append_split_offset",
+                  {.width = 32, .height = U64(8U) * config.key_value_heads},
+                  {.width = 32},
+                  {ctx_k_fallback, ctx_v_fallback,
+                   data(prefix + "self_attn.k_norm.weight"),
+                   sp.get("cache_key." + std::to_string(layer)),
+                   sp.get("cache_value." + std::to_string(layer))});
+              out.ctx_append_offsets[layer][b] = e.dynamic(ra, 5, pod_bytes(ap));
+            }
           }
         }
       }
@@ -3528,7 +3668,7 @@ DFlashPackedBatchResult DFlashForward::propose_packed_batch(
                                        .dst_row_offset = ctx_offs[b]};
       std::memcpy(prof.parameter_data.data() + entry.gather_offsets[b], &gp,
                   sizeof(gp));
-      for (U32 layer = 0; layer < c.layer_count; ++layer) {
+      if (!entry.ctx_append_5layer_offsets.empty()) {
         const ContextRopeAppendOffsetHost ap{
             .tokens = rems[b],
             .kv_heads = c.key_value_heads,
@@ -3539,8 +3679,23 @@ DFlashPackedBatchResult DFlashForward::propose_packed_batch(
             .theta = c.rope_theta,
             .src_row_offset = ctx_offs[b]};
         std::memcpy(
-            prof.parameter_data.data() + entry.ctx_append_offsets[layer][b],
+            prof.parameter_data.data() + entry.ctx_append_5layer_offsets[b],
             &ap, sizeof(ap));
+      } else {
+        for (U32 layer = 0; layer < c.layer_count; ++layer) {
+          const ContextRopeAppendOffsetHost ap{
+              .tokens = rems[b],
+              .kv_heads = c.key_value_heads,
+              .dim = c.head_dim,
+              .position = begins[b] - sp.rope_base,
+              .capacity = ring_cap,
+              .epsilon = c.epsilon,
+              .theta = c.rope_theta,
+              .src_row_offset = ctx_offs[b]};
+          std::memcpy(
+              prof.parameter_data.data() + entry.ctx_append_offsets[layer][b],
+              &ap, sizeof(ap));
+        }
       }
     }
   }

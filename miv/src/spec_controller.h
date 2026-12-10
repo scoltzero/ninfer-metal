@@ -425,6 +425,11 @@ public:
   static constexpr std::uint32_t kFlashNextHighTempProbeInterval = 36U;
   static constexpr std::array<double, 9> kFlashNextDflashB1VerifyMult{
       1.0, 1.0, 1.318, 1.430, 1.590, 1.740, 1.862, 1.981, 2.099};
+  // [MODEL:Qwen3.8-27B] Stage 5.0 empirical B=1 verify curve (vs AR=16.318 ms)
+  // on M5 Ultra 80c (20.301 / 16.318 = 1.244 at M=8; linear M=2..8 slope +0.7%/tok).
+  static constexpr std::array<double, 9> kQwen38_27bB1VerifyMult{
+      1.0, 1.0, 1.202, 1.208, 1.213, 1.222, 1.225, 1.235, 1.244};
+  static constexpr double kQwen38_27bDflashSlotSlope = 0.38;
 
   explicit AdaptiveSpecController(const SpecControllerConfig &cfg = {})
       : cfg_(cfg), slots_(std::max<std::size_t>(1, cfg.max_slots)) {
@@ -465,11 +470,11 @@ public:
       ema_commit_ms_ = 0.75;
     } else if (is_qwen38_27b_dense() && cfg_.draft_is_dflash2 &&
                !q27b_spec_priors_disabled()) {
-      // [MODEL:Qwen3.8-27B] Stage 0 M5 Ultra (80-core) measured priors:
-      // Pure AR = 16.77 ms; standalone DFlash2 MIVFP4=2.84 ms / Q8=3.45 ms / BF16=6.19 ms (base + 0.03*7); commit=0.25 ms.
-      ema_ar_base_ms_ = 16.77;
+      // [MODEL:Qwen3.8-27B] Stage 4/5 M5 Ultra (80-core) calibrated priors:
+      // Pure AR = 16.32 ms; standalone/5L-fused DFlash2 MIVFP4=2.40 ms base / Q8=3.05 ms base / BF16=5.80 ms base (+ 0.030*K); commit=0.25 ms.
+      ema_ar_base_ms_ = 16.32;
       ema_draft_base_ms_ =
-          cfg_.draft_is_mivfp4 ? 2.65 : (cfg_.draft_is_q8 ? 3.25 : 6.00);
+          cfg_.draft_is_mivfp4 ? 2.40 : (cfg_.draft_is_q8 ? 3.05 : 5.80);
       ema_draft_tok_ms_ = 0.030;
       ema_commit_ms_ = 0.25;
     } else {
@@ -595,8 +600,14 @@ public:
     if (total_m <= 1U)
       return 1.0;
     const bool is_moe = cfg_.num_experts > 0U && cfg_.experts_per_token > 0U;
-    if (!is_moe)
+    if (!is_moe) {
+      // [MODEL:Qwen3.8-27B] Use Stage 5 calibrated B=1 verify curve (M=1..8).
+      if (is_qwen38_27b_dense() && cfg_.draft_is_dflash2 &&
+          !q27b_spec_priors_disabled() && active_slots <= 1U && total_m <= 8U) {
+        return kQwen38_27bB1VerifyMult[total_m];
+      }
       return nax_band_factor(total_m);
+    }
     if (cfg_.is_qwen4_exp) {
       if (cfg_.hidden_size <= 2048U) {
         const double u_m = expected_unique_experts(
@@ -1311,8 +1322,12 @@ public:
     const double draft_slot_slope =
         (cfg_.is_qwen4_exp && cfg_.hidden_size <= 2048U)
             ? 0.12
-            : (is_qwen38_flash_next_dflash2() ? kFlashNextDflashSlotSlope
-                                              : 0.35);
+            : (is_qwen38_flash_next_dflash2()
+                   ? kFlashNextDflashSlotSlope
+                   : ((is_qwen38_27b_dense() && cfg_.draft_is_dflash2 &&
+                       !q27b_spec_priors_disabled())
+                          ? kQwen38_27bDflashSlotSlope
+                          : 0.35));
     const double draft_ms =
         active_drafts == 0
             ? 0.0
