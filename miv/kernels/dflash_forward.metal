@@ -5014,6 +5014,7 @@ kernel void omlx_m5_selector_build_hybrid_tree16(
   const uint df_max_d = (raw_dfd > 0u) ? min(raw_dfd, max_d) : max_d;
   const bool disable_short_4gram = ((p.dflash_max_depth & 0x100u) != 0u);
   const bool disable_stage8_tree = ((p.dflash_max_depth & 0x200u) != 0u);
+  const bool disable_wi83_pld = ((p.dflash_max_depth & 0x400u) != 0u);
   const uint max_c = clamp(p.max_children, 1u, 4u);
   const uint pld_n = min(p.pld_count, 15u);
   const bool greedy = (p.temperature <= 0.0f || p.sample_top_k == 1u);
@@ -5356,78 +5357,255 @@ kernel void omlx_m5_selector_build_hybrid_tree16(
           const bool allow_short_prompt_4gram =
               !disable_short_4gram && (p.base_kv_pos <= 8192u) &&
               (p.pld_match_order == 4u) && (p.pld_from_generated == 0u);
-          bool allow_pld = true;
-          float p_pld = 0.0f;
-          if (cur_pld == 0u) {
-            if (greedy) {
-              if (p.pld_match_order >= 10u) {
-                p_pld = 0.94f;
-              } else if (p.pld_match_order >= 6u) {
-                p_pld = (p.pld_from_generated != 0u) ? 0.86f : 0.78f;
-              } else if (p.pld_match_order == 5u) {
-                p_pld = (p.pld_from_generated != 0u) ? 0.55f : 0.40f;
-              } else if (p.pld_from_generated != 0u) {
-                p_pld = 0.25f;
-              } else if (allow_short_prompt_4gram) {
-                p_pld = 0.45f;
+          if (disable_wi83_pld) {
+            bool allow_pld = true;
+            float p_pld = 0.0f;
+            if (cur_pld == 0u) {
+              if (greedy) {
+                if (p.pld_match_order >= 10u) {
+                  p_pld = 0.94f;
+                } else if (p.pld_match_order >= 6u) {
+                  p_pld = (p.pld_from_generated != 0u) ? 0.86f : 0.78f;
+                } else if (p.pld_match_order == 5u) {
+                  p_pld = (p.pld_from_generated != 0u) ? 0.55f : 0.40f;
+                } else if (p.pld_from_generated != 0u) {
+                  p_pld = 0.25f;
+                } else if (allow_short_prompt_4gram) {
+                  p_pld = 0.45f;
+                } else {
+                  allow_pld = false;
+                }
               } else {
-                allow_pld = false;
+                if (p.pld_match_order >= 10u) {
+                  p_pld = 0.65f;
+                } else if (p.pld_from_generated != 0u &&
+                           p.pld_match_order >= 6u) {
+                  p_pld = 0.50f;
+                } else if (allow_short_prompt_4gram &&
+                           p.temperature <= 0.25f) {
+                  p_pld = 0.35f;
+                } else {
+                  allow_pld = false;
+                }
               }
             } else {
-              if (p.pld_match_order >= 10u) {
-                p_pld = 0.65f;
-              } else if (p.pld_from_generated != 0u &&
-                         p.pld_match_order >= 6u) {
-                p_pld = 0.50f;
-              } else if (allow_short_prompt_4gram && p.temperature <= 0.25f) {
-                p_pld = 0.35f;
+              if (greedy) {
+                if (p.pld_match_order >= 10u) {
+                  p_pld = 0.96f;
+                } else if (p.pld_match_order >= 6u) {
+                  p_pld = 0.92f;
+                } else if (p.pld_match_order == 5u) {
+                  p_pld = (p.pld_from_generated != 0u) ? 0.80f : 0.65f;
+                } else if (p.pld_from_generated != 0u) {
+                  p_pld = 0.60f;
+                } else if (allow_short_prompt_4gram) {
+                  p_pld = 0.88f;
+                } else {
+                  allow_pld = false;
+                }
               } else {
-                allow_pld = false;
+                if (p.pld_match_order >= 10u) {
+                  p_pld = 0.82f;
+                } else if (p.pld_from_generated != 0u &&
+                           p.pld_match_order >= 6u) {
+                  p_pld = 0.76f;
+                } else if (allow_short_prompt_4gram &&
+                           p.temperature <= 0.25f) {
+                  p_pld = 0.78f;
+                } else {
+                  allow_pld = false;
+                }
               }
+            }
+            if (allow_pld) {
+              int found_lat = -1;
+              if (cur_d < df_max_d && cur_d < 15u && top_k > 0u) {
+                const uint hit_l = uint(static_cast<simd_vote::vote_t>(
+                    simd_ballot(lane < top_k &&
+                                selector_ids[ulong(cur_d + 1u) * p.top_k + lane] ==
+                                    ptok)));
+                if (hit_l != 0u) {
+                  found_lat = int(ctz(hit_l));
+                }
+              }
+              const float nr = cur_reach * p_pld;
+              const uint next_pld =
+                  (cur_pld + 1u < pld_n) ? (cur_pld + 1u) : 31u;
+              parallel_push(ptok, cur_u, found_lat, next_pld, 1u, nr, nr,
+                            cur_reach);
             }
           } else {
-            if (greedy) {
-              if (p.pld_match_order >= 10u) {
-                p_pld = 0.96f;
-              } else if (p.pld_match_order >= 6u) {
-                p_pld = 0.92f;
-              } else if (p.pld_match_order == 5u) {
-                p_pld = (p.pld_from_generated != 0u) ? 0.80f : 0.65f;
-              } else if (p.pld_from_generated != 0u) {
-                p_pld = 0.60f;
-              } else if (allow_short_prompt_4gram) {
-                p_pld = 0.88f;
-              } else {
-                allow_pld = false;
-              }
-            } else {
-              if (p.pld_match_order >= 10u) {
-                p_pld = 0.82f;
-              } else if (p.pld_from_generated != 0u &&
-                         p.pld_match_order >= 6u) {
-                p_pld = 0.76f;
-              } else if (allow_short_prompt_4gram && p.temperature <= 0.25f) {
-                p_pld = 0.78f;
-              } else {
-                allow_pld = false;
-              }
-            }
-          }
-          if (allow_pld) {
+            // [MODEL:Qwen3.8-27B] Stage 8.2 (Decoupled WI8.3): Early 4-tier PLD
+            // cross-corroboration on top of Stage 7 DFlash2 tree scoring (no WI8.2 decay).
+            const bool in_df_window = (cur_d < df_max_d && cur_d < 15u);
             int found_lat = -1;
-            if (cur_d < df_max_d && cur_d < 15u && top_k > 0u) {
-              const uint hit_l = uint(static_cast<simd_vote::vote_t>(simd_ballot(
-                  lane < top_k &&
-                  selector_ids[ulong(cur_d + 1u) * p.top_k + lane] == ptok)));
+            if (in_df_window && top_k > 0u) {
+              const uint hit_l = uint(static_cast<simd_vote::vote_t>(
+                  simd_ballot(lane < top_k &&
+                              selector_ids[ulong(cur_d + 1u) * p.top_k + lane] ==
+                                  ptok)));
               if (hit_l != 0u) {
                 found_lat = int(ctz(hit_l));
               }
             }
-            const float nr = cur_reach * p_pld;
-            const uint next_pld =
-                (cur_pld + 1u < pld_n) ? (cur_pld + 1u) : 31u;
-            parallel_push(ptok, cur_u, found_lat, next_pld, 1u, nr, nr,
-                          cur_reach);
+            const uint ord = p.pld_match_order;
+            const bool from_gen = (p.pld_from_generated != 0u);
+            const bool pld_in_df_top1 =
+                (tg_push_cnt > 0u) && (found_lat >= 0) && (tg_push_id[0] == ptok);
+            bool allow_pld = false;
+            float p_pld = 0.0f;
+
+            if (in_df_window && found_lat >= 0 && pld_in_df_top1 && ord >= 4u) {
+              allow_pld = true;
+              if (greedy) {
+                p_pld =
+                    (cur_pld == 0u) ? ((ord >= 10u) ? 0.95f : 0.92f) : 0.96f;
+              } else {
+                p_pld = (cur_pld == 0u) ? ((ord >= 6u) ? 0.85f : 0.78f)
+                                        : ((ord >= 6u) ? 0.92f : 0.86f);
+              }
+            } else if (in_df_window && found_lat >= 0 && !pld_in_df_top1 &&
+                       ord >= 4u) {
+              if (!greedy && p.temperature > 0.25f && !from_gen && ord == 4u) {
+                allow_pld = false;
+              } else {
+                allow_pld = true;
+                if (cur_pld == 0u) {
+                  if (greedy) {
+                    p_pld = (ord >= 10u)
+                                ? 0.94f
+                                : ((ord >= 6u)
+                                       ? (from_gen ? 0.88f : 0.82f)
+                                       : ((ord == 5u) ? (from_gen ? 0.72f : 0.65f)
+                                                      : (from_gen ? 0.58f : 0.52f)));
+                  } else {
+                    p_pld = (ord >= 10u)
+                                ? 0.78f
+                                : ((ord >= 6u)
+                                       ? (from_gen ? 0.68f : 0.55f)
+                                       : (from_gen
+                                              ? 0.55f
+                                              : ((p.temperature <= 0.25f) ? 0.42f
+                                                                          : 0.30f)));
+                  }
+                } else {
+                  if (greedy) {
+                    p_pld = (ord >= 10u)
+                                ? 0.96f
+                                : ((ord >= 6u)
+                                       ? 0.93f
+                                       : ((ord == 5u) ? (from_gen ? 0.86f : 0.82f)
+                                                      : (from_gen ? 0.82f : 0.80f)));
+                  } else {
+                    p_pld = (ord >= 10u)
+                                ? 0.88f
+                                : ((ord >= 6u)
+                                       ? (from_gen ? 0.82f : 0.72f)
+                                       : (from_gen
+                                              ? 0.78f
+                                              : ((p.temperature <= 0.25f) ? 0.72f
+                                                                          : 0.55f)));
+                  }
+                }
+              }
+            } else if (in_df_window) {
+              if (cur_pld == 0u) {
+                if (greedy) {
+                  if (ord >= 10u) {
+                    allow_pld = true;
+                    p_pld = 0.94f;
+                  } else if (ord >= 6u) {
+                    allow_pld = true;
+                    p_pld = from_gen ? 0.86f : 0.78f;
+                  } else if (ord == 5u) {
+                    allow_pld = true;
+                    p_pld = from_gen ? 0.55f : 0.40f;
+                  } else if (from_gen) {
+                    allow_pld = true;
+                    p_pld = 0.25f;
+                  } else if (allow_short_prompt_4gram) {
+                    allow_pld = true;
+                    p_pld = 0.45f;
+                  }
+                } else {
+                  if (ord >= 10u) {
+                    allow_pld = true;
+                    p_pld = 0.65f;
+                  } else if (from_gen && ord >= 6u) {
+                    allow_pld = true;
+                    p_pld = 0.50f;
+                  } else if (allow_short_prompt_4gram &&
+                             p.temperature <= 0.25f) {
+                    allow_pld = true;
+                    p_pld = 0.35f;
+                  }
+                }
+              } else {
+                if (greedy) {
+                  if (ord >= 10u) {
+                    allow_pld = true;
+                    p_pld = 0.96f;
+                  } else if (ord >= 6u) {
+                    allow_pld = true;
+                    p_pld = 0.92f;
+                  } else if (ord == 5u) {
+                    allow_pld = true;
+                    p_pld = from_gen ? 0.80f : 0.65f;
+                  } else if (from_gen) {
+                    allow_pld = true;
+                    p_pld = 0.60f;
+                  } else if (allow_short_prompt_4gram) {
+                    allow_pld = true;
+                    p_pld = 0.88f;
+                  }
+                } else {
+                  if (ord >= 10u) {
+                    allow_pld = true;
+                    p_pld = 0.82f;
+                  } else if (from_gen && ord >= 6u) {
+                    allow_pld = true;
+                    p_pld = 0.76f;
+                  } else if (allow_short_prompt_4gram &&
+                             p.temperature <= 0.25f) {
+                    allow_pld = true;
+                    p_pld = 0.78f;
+                  }
+                }
+              }
+            } else if (cur_pld > 0u) {
+              allow_pld = true;
+              if (greedy) {
+                if (ord >= 10u) {
+                  p_pld = 0.96f;
+                } else if (ord >= 6u) {
+                  p_pld = 0.92f;
+                } else if (ord == 5u) {
+                  p_pld = from_gen ? 0.80f : 0.65f;
+                } else if (from_gen) {
+                  p_pld = 0.60f;
+                } else {
+                  p_pld = !disable_short_4gram ? 0.88f : 0.75f;
+                }
+              } else {
+                if (ord >= 10u) {
+                  p_pld = 0.82f;
+                } else if (ord >= 6u) {
+                  p_pld = 0.76f;
+                } else if (ord == 5u || from_gen) {
+                  p_pld = 0.68f;
+                } else {
+                  p_pld = (p.temperature <= 0.25f) ? 0.74f : 0.55f;
+                }
+              }
+            }
+
+            if (allow_pld) {
+              const float nr = cur_reach * p_pld;
+              const uint next_pld =
+                  (cur_pld + 1u < pld_n) ? (cur_pld + 1u) : 31u;
+              parallel_push(ptok, cur_u, found_lat, next_pld, 1u, nr, nr,
+                            cur_reach);
+            }
           }
         }
       }

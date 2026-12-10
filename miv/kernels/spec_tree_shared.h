@@ -51,7 +51,7 @@ struct HybridTreeBuildParams {
   float gumbel_sigma OMLX_ST_INIT(0.85F);
   OMLX_ST_U32 sample_top_k OMLX_ST_INIT(0U);
   // [MODEL:Qwen3.8-27B] Stage 7/8: [0..7]=dflash_max_depth (0->max_depth),
-  // bit8=disable_short_4gram_pld, bit9=disable_stage8_tree
+  // bit8=disable_short_4gram_pld, bit9=disable_stage8_scoring, bit10=disable_wi83_pld
   OMLX_ST_U32 dflash_max_depth OMLX_ST_INIT(0U);
   OMLX_ST_U64 seed OMLX_ST_INIT(0ULL);
   OMLX_ST_U64 purpose OMLX_ST_INIT(0ULL);

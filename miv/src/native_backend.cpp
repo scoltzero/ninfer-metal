@@ -9955,8 +9955,8 @@ private:
       }();
       bp.sample_top_k = sampling_.top_k;
       // [MODEL:Qwen3.8-27B] Stage 7/8 (WI7.2/WI7.5/WI8): Pass active draft max depth (7 for w=8,
-      // 15 for w=16), short-context prompt 4-gram rollback bit8, and opt-in Stage 8 scoring bit9
-      // (WI8.1 </think> -> w=16 stays DEFAULT ON while WI8.2/WI8.3 scoring defaults OFF).
+      // 15 for w=16), short-context prompt 4-gram rollback bit8, opt-in WI8.2 scoring bit9
+      // (DEFAULT OFF), and independent WI8.3 PLD cross-corroboration bit10 (DEFAULT ON).
       const bool disable_short_4gram = []() noexcept {
         const char *v = std::getenv("OMLX_M5_DISABLE_Q27B_PLD_4GRAM_SHORT");
         return v != nullptr && std::string_view(v) == "1";
@@ -9969,10 +9969,19 @@ private:
         const char *on = std::getenv("OMLX_M5_ENABLE_Q27B_STAGE8_SCORING");
         return on != nullptr && std::string_view(on) == "1";
       }();
+      const bool disable_wi83_pld = []() noexcept {
+        const char *off8 = std::getenv("OMLX_M5_DISABLE_Q27B_STAGE8_TREE");
+        if (off8 != nullptr && std::string_view(off8) == "1") {
+          return true;
+        }
+        const char *off = std::getenv("OMLX_M5_DISABLE_Q27B_WI83_PLD");
+        return off != nullptr && std::string_view(off) == "1";
+      }();
       bp.dflash_max_depth =
           std::clamp<std::uint32_t>(ep.width - 1U, 1U, 15U) |
           (disable_short_4gram ? 0x100U : 0U) |
-          (!enable_stage8_scoring ? 0x200U : 0U);
+          (!enable_stage8_scoring ? 0x200U : 0U) |
+          (disable_wi83_pld ? 0x400U : 0U);
       bp.seed = ckey.seed;
       bp.purpose = ckey.purpose;
       std::memcpy(tree_bridge->profile.parameter_data.data() +
