@@ -530,6 +530,22 @@ public:
   [[nodiscard]] MetalIcbProfile *prepare_commit_prefix(std::uint32_t count);
   [[nodiscard]] MetalSubmission finish_commit_prefix(std::uint32_t count,
                                                      bool already_executed);
+  // [MODEL:Qwen3.8-27B] Phase 6B-2 (WI6.6): 16-row hybrid speculative tree verify
+  // and accepted-path-only fold/compaction commit.
+  struct QwenTreeHandoffBuffers {
+    MetalBuffer *tokens = nullptr;
+    MetalBuffer *tree_rows = nullptr;
+    MetalBuffer *rope_positions = nullptr;
+    MetalBuffer *kv_positions = nullptr;
+    MetalBuffer *accepted_path = nullptr;
+  };
+  [[nodiscard]] bool supports_tree_verify() const noexcept;
+  [[nodiscard]] QwenTreeHandoffBuffers tree_handoff_buffers() const noexcept;
+  [[nodiscard]] MetalIcbProfile *
+  prepare_commit_tree_prefix(std::uint32_t count);
+  [[nodiscard]] MetalSubmission
+  finish_commit_tree_prefix(std::uint32_t count, bool already_executed);
+  [[nodiscard]] MetalSubmission commit_tree_prefix(std::uint32_t count);
   void abort_verify();
   [[nodiscard]] const MetalBuffer &feature_history() const;
   [[nodiscard]] std::uint64_t feature_epoch() const noexcept;
@@ -684,6 +700,9 @@ public:
   prepare_verify_gpu_tokens(std::uint32_t count,
                             const GpuSamplingOptions &sampling = {},
                             std::uint32_t *out_capacity = nullptr);
+  [[nodiscard]] MetalIcbProfile *
+  prepare_tree_verify_gpu_tokens(const GpuSamplingOptions &sampling = {},
+                                 std::uint32_t *out_capacity = nullptr);
   [[nodiscard]] QwenForwardResult
   finish_prepared_verify(std::uint32_t count, MetalSubmission submission);
 

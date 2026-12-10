@@ -1,0 +1,75 @@
+#ifndef OMLX_SPEC_TREE_SHARED_H
+#define OMLX_SPEC_TREE_SHARED_H
+
+// [MODEL:Qwen3.8-27B] Shared POD definitions for 16-row hybrid DFlash2 + PLD
+// speculative tree construction, verification, and accepted-path folding.
+
+#ifdef __METAL_VERSION__
+
+#define OMLX_ST_U32 uint
+#define OMLX_ST_U16 ushort
+#define OMLX_ST_U64 ulong
+#define OMLX_ST_INIT(v)
+#define OMLX_ST_INIT_ARR()
+
+#else // !__METAL_VERSION__
+
+#include <cstdint>
+
+namespace omlx::m5 {
+
+#define OMLX_ST_U32 std::uint32_t
+#define OMLX_ST_U16 std::uint16_t
+#define OMLX_ST_U64 std::uint64_t
+#define OMLX_ST_INIT(v) = (v)
+#define OMLX_ST_INIT_ARR() = {}
+
+#endif // __METAL_VERSION__
+
+struct SpecTreeRow {
+  OMLX_ST_U32 anc_mask OMLX_ST_INIT(1U);
+  OMLX_ST_U16 parent OMLX_ST_INIT(0xFFFFU);
+  OMLX_ST_U16 depth OMLX_ST_INIT(0U);
+};
+
+struct HybridTreeBuildParams {
+  OMLX_ST_U32 anchor OMLX_ST_INIT(0U);
+  OMLX_ST_U32 base_rope_pos OMLX_ST_INIT(0U);
+  OMLX_ST_U32 base_kv_pos OMLX_ST_INIT(0U);
+  OMLX_ST_U32 vocab OMLX_ST_INIT(0U);
+  OMLX_ST_U32 top_k OMLX_ST_INIT(16U);
+  OMLX_ST_U32 max_width OMLX_ST_INIT(16U);
+  OMLX_ST_U32 max_depth OMLX_ST_INIT(15U);
+  OMLX_ST_U32 max_children OMLX_ST_INIT(4U);
+  OMLX_ST_U32 pld_count OMLX_ST_INIT(0U);
+  OMLX_ST_U32 pld_match_order OMLX_ST_INIT(0U);
+  OMLX_ST_U32 pld_from_generated OMLX_ST_INIT(0U);
+  OMLX_ST_U32 pld_raw_count OMLX_ST_INIT(0U);
+  float temperature OMLX_ST_INIT(0.0F);
+  float top_p OMLX_ST_INIT(1.0F);
+  float min_p OMLX_ST_INIT(0.0F);
+  float gumbel_sigma OMLX_ST_INIT(0.85F);
+  OMLX_ST_U32 sample_top_k OMLX_ST_INIT(0U);
+  OMLX_ST_U32 pad0 OMLX_ST_INIT(0U);
+  OMLX_ST_U64 seed OMLX_ST_INIT(0ULL);
+  OMLX_ST_U64 purpose OMLX_ST_INIT(0ULL);
+  OMLX_ST_U32 pld_tokens[16] OMLX_ST_INIT_ARR();
+};
+
+#undef OMLX_ST_U32
+#undef OMLX_ST_U16
+#undef OMLX_ST_U64
+#undef OMLX_ST_INIT
+#undef OMLX_ST_INIT_ARR
+
+#ifndef __METAL_VERSION__
+
+static_assert(sizeof(SpecTreeRow) == 8, "SpecTreeRow must be 8 bytes");
+static_assert(sizeof(HybridTreeBuildParams) == 152,
+              "HybridTreeBuildParams must be 152 bytes");
+
+} // namespace omlx::m5
+
+#endif // !__METAL_VERSION__
+
+#endif // OMLX_SPEC_TREE_SHARED_H

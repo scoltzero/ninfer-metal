@@ -562,3 +562,83 @@ omlx_m5_rmsnorm_a16_init_zero_t1(device const bfloat *input [[buffer(0)]],
     }
   }
 }
+
+struct RmsNormInitZeroM16Params {
+  uint input_features;
+  uint rows;
+  float epsilon;
+  float weight_offset;
+  uint num_sq_slots;
+};
+
+// [MODEL:Qwen3.8-27B] Layer-0 M<=16 RMSNorm + one-shot zeroing of rms_sq_buf[0..num_sq_slots-1]
+// so zero-dispatch M=16 layer fusion works cleanly across infinite ICB replays!
+kernel void
+omlx_m5_rmsnorm_a16_init_zero_m16(device const bfloat *input [[buffer(0)]],
+                                  device const bfloat *weight [[buffer(1)]],
+                                  device bfloat *output_a16 [[buffer(2)]],
+                                  device uint *rms_sq_buf [[buffer(3)]],
+                                  constant RmsNormInitZeroM16Params &params [[buffer(4)]],
+                                  uint thread_index [[thread_index_in_threadgroup]],
+                                  uint lane [[thread_index_in_simdgroup]],
+                                  uint simdgroup [[simdgroup_index_in_threadgroup]],
+                                  uint3 tg_position [[threadgroup_position_in_grid]]) {
+  constexpr uint threads = 128;
+  const uint row = tg_position.y;
+  if (row == 0u) {
+    for (uint i = thread_index; i < params.num_sq_slots; i += threads) {
+      rms_sq_buf[i * 2u] = 0u;
+      rms_sq_buf[i * 2u + 1u] = 0u;
+    }
+  }
+  if (row >= params.rows) {
+    return;
+  }
+  threadgroup float simd_sums[4];
+  const ulong row_base = ulong(row) * params.input_features;
+  device const bfloat *in_row = input + row_base;
+  device bfloat *out_row = output_a16 + row_base;
+  float square_sum = 0.0f;
+  if ((params.input_features & 3u) == 0u) {
+    device const bfloat4 *xv = reinterpret_cast<device const bfloat4 *>(in_row);
+    const uint vecs = params.input_features >> 2u;
+    for (uint v = thread_index; v < vecs; v += threads) {
+      const float4 sf = float4(xv[v]);
+      square_sum = fma(sf.x, sf.x, square_sum);
+      square_sum = fma(sf.y, sf.y, square_sum);
+      square_sum = fma(sf.z, sf.z, square_sum);
+      square_sum = fma(sf.w, sf.w, square_sum);
+    }
+  } else {
+    for (uint column = thread_index; column < params.input_features;
+         column += threads) {
+      const float value = float(in_row[column]);
+      square_sum = fma(value, value, square_sum);
+    }
+  }
+  square_sum = simd_sum(square_sum);
+  if (lane == 0u) {
+    simd_sums[simdgroup] = square_sum;
+  }
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  const float total =
+      ((simd_sums[0] + simd_sums[1]) + simd_sums[2]) + simd_sums[3];
+  const float inv =
+      rsqrt(total / float(params.input_features) + params.epsilon);
+  if ((params.input_features & 3u) == 0u) {
+    device const bfloat4 *xv = reinterpret_cast<device const bfloat4 *>(in_row);
+    device const bfloat4 *wv = reinterpret_cast<device const bfloat4 *>(weight);
+    device bfloat4 *ov = reinterpret_cast<device bfloat4 *>(out_row);
+    const uint vecs = params.input_features >> 2u;
+    const float4 off4 = float4(params.weight_offset);
+    for (uint v = thread_index; v < vecs; v += threads) {
+      ov[v] = bfloat4(float4(xv[v]) * inv * (float4(wv[v]) + off4));
+    }
+  } else {
+    for (uint column = thread_index; column < params.input_features;
+         column += threads) {
+      out_row[column] = bfloat(float(in_row[column]) * inv *
+                                 (float(weight[column]) + params.weight_offset));
+    }
+  }
+}

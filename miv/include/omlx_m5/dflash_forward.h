@@ -22,6 +22,7 @@ struct DFlashPreparedProposal {
   bool inspect_tensors = false;
   bool cpu_selector = false;
   bool tokens_only = false;
+  bool tree_mode = false;
 };
 
 class DFlashForward;
@@ -46,6 +47,16 @@ struct DFlashHandoffBuffers {
   const MetalBuffer *sel_probs = nullptr;
   const MetalBuffer *sel_fallback = nullptr;
   std::uint32_t selector_top_k = 0;
+  // [MODEL:Qwen3.8-27B] Additional buffers for 16-row hybrid speculative tree construction.
+  const MetalBuffer *sel_scores = nullptr;
+  const MetalBuffer *sel_projected = nullptr;
+  const MetalBuffer *predecessor_codebook = nullptr;
+  std::uint64_t predecessor_offset = 0;
+  std::uint64_t predecessor_bytes = 0;
+  const MetalBuffer *successor_codebook = nullptr;
+  std::uint64_t successor_offset = 0;
+  std::uint64_t successor_bytes = 0;
+  std::uint32_t selector_rank = 0;
 };
 
 // Real companion execution. The target owns shared embedding/head and the
@@ -77,6 +88,14 @@ public:
                   const SamplingCouplingKey &sampling, bool use_icb = true,
                   bool inspect_tensors = false, bool cpu_selector = false,
                   bool tokens_only = false);
+  // [MODEL:Qwen3.8-27B] Run 5-layer DFlash2 backbone + projection + top-16 chunks/merge
+  // (width = 8) while skipping selector_finish so hybrid tree builder runs downstream.
+  [[nodiscard]] bool supports_tree_draft() const noexcept;
+  [[nodiscard]] DFlashPreparedProposal
+  prepare_propose_tree_draft(std::uint32_t anchor,
+                             std::uint32_t context_tokens,
+                             const SamplingCouplingKey &sampling,
+                             bool use_icb = true);
   [[nodiscard]] DFlash2DraftResult
   finish_propose(DFlashPreparedProposal &&prepared, bool already_executed,
                  MetalSubmission batched_submission = {});

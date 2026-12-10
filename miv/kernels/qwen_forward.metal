@@ -365,6 +365,24 @@ kernel void omlx_m5_forward_copy_rows_ring(
   destination[ulong(dst_row) * p.width + col] = source[i];
 }
 
+// [MODEL:Qwen3.8-27B] Phase 6B-2 (WI6.6): Scatter accepted tree-path feature rows into ring buffer.
+kernel void omlx_m5_forward_copy_tree_rows_ring(
+    device const bfloat *source [[buffer(0)]],
+    device bfloat *destination [[buffer(1)]],
+    device const uint *accepted_path [[buffer(2)]],
+    constant CopyRingRowsParams &p [[buffer(3)]],
+    uint i [[thread_position_in_grid]]) {
+  const ulong total = ulong(p.tokens) * p.width;
+  if (ulong(i) >= total || p.ring_rows == 0u)
+    return;
+  const uint row = i / p.width;
+  const uint col = i % p.width;
+  const uint src_row = accepted_path[row];
+  const uint dst_row = (p.start_position + row) % p.ring_rows;
+  destination[ulong(dst_row) * p.width + col] =
+      source[ulong(src_row) * p.width + col];
+}
+
 // Split a concatenated [tokens, n0 + n1] matrix into [tokens, n0] and [tokens, n1].
 struct Split2ColsParams {
   uint tokens;

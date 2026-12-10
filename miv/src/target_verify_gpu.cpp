@@ -56,7 +56,7 @@ public:
 
   Impl(const MetalContext &selected, const MetalBuffer &target_logits,
        U32 vocabulary,const std::filesystem::path &libraries,SamplingContract contract)
-      : context(selected), logits(target_logits), vocab(vocabulary),contract(contract) {
+      : context(selected), logits(target_logits), vocab(vocabulary),libraries(libraries),contract(contract) {
     (void)sampling_contract_name(contract);
     if(contract==SamplingContract::PositionCoupledV1) {
       if(!vocab || logits.size()<mul(mul(8U,vocab),2U))
@@ -86,6 +86,17 @@ public:
       allocate("proposal_tokens", U64(max_coupled_width - 1U) * 4ULL);
       allocate("licensed", U64(max_coupled_width) * 4ULL);
       allocate("meta", 16ULL);
+      if (max_coupled_width >= 16U && fast_64tg_topk) {
+        allocate("tree_sample_rows", 16ULL * sizeof(PositionSamplingRow));
+        allocate("tree_meta_in", 16ULL);
+        allocate("default_tree_accepted_path", 64ULL);
+        tree_sample_rows_buf =
+            const_cast<MetalBuffer *>(get("tree_sample_rows").buffer);
+        tree_meta_in_buf =
+            const_cast<MetalBuffer *>(get("tree_meta_in").buffer);
+        tree_accepted_path_buf = const_cast<MetalBuffer *>(
+            get("default_tree_accepted_path").buffer);
+      }
       sampled_buf = const_cast<MetalBuffer *>(get("sampled").buffer);
       compact_ids_buf = get("compact_ids").buffer;
       compact_scores_buf = get("compact_scores").buffer;
@@ -538,6 +549,7 @@ public:
   const MetalContext &context;
   const MetalBuffer &logits;
   U32 vocab;
+  std::filesystem::path libraries;
   U32 max_coupled_width = max_coupled_rows;
   bool fast_64tg_topk = false;
   std::vector<std::unique_ptr<MetalBuffer>> buffers;
@@ -550,6 +562,13 @@ public:
   MetalBuffer *proposal_q_buf = nullptr;
   const MetalBuffer *licensed_buf = nullptr;
   const MetalBuffer *meta_buf = nullptr;
+  MetalBuffer *tree_sample_rows_buf = nullptr;
+  MetalBuffer *tree_meta_in_buf = nullptr;
+  MetalBuffer *tree_accepted_path_buf = nullptr;
+  const MetalBuffer *bound_tree_tokens = nullptr;
+  const MetalBuffer *bound_tree_rows = nullptr;
+  Profile tree16_profile;
+  U64 tree16_select_offset = 0;
   Profile profile;
   std::array<CoupledProfile, max_coupled_rows> coupled_profiles{};
   Profile equality_only_profile;
@@ -577,6 +596,208 @@ TargetGpuVerifier::handoff_buffers() const noexcept {
       .proposal_q = p.proposal_q_buf,
       .max_proposal_k = max_proposal_k,
   };
+}
+
+void TargetGpuVerifier::bind_tree_inputs(const MetalBuffer *tree_tokens,
+                                         const MetalBuffer *tree_rows,
+                                         MetalBuffer *accepted_path) {
+  auto &p = *impl_;
+  if (p.contract != SamplingContract::PositionCoupledV1 ||
+      !p.fast_64tg_topk || p.max_coupled_width < 16U ||
+      tree_tokens == nullptr || tree_rows == nullptr) {
+    throw std::invalid_argument("TargetGpuVerifier tree binding unsupported");
+  }
+  if (accepted_path != nullptr) {
+    p.tree_accepted_path_buf = accepted_path;
+  }
+  p.bound_tree_tokens = tree_tokens;
+  p.bound_tree_rows = tree_rows;
+  Encoder e(p.context, p.libraries, 16U,
+            "target.verify.tree16.v1.ls" + std::to_string(p.logits.size()) +
+                ".v" + std::to_string(p.vocab));
+  const Ref logits_ref{&p.logits, 0, p.logits.size()};
+  const auto geom = words({p.vocab, 16U, 16U, 0U});
+  e.begin_stage("sample_logits");
+  auto &s1 = e.emit(
+      "dflash_forward", "omlx_m5_coupled_verify_stage1_dev",
+      {.width = 64U * 256U, .height = 16U}, {.width = 256U},
+      {logits_ref, p.get("parts"), p.get("partial_ids"),
+       p.get("partial_scores"), p.get("tree_sample_rows")});
+  e.constant(s1, 5, geom);
+  auto &s2 = e.emit(
+      "dflash_forward", "omlx_m5_coupled_verify_stage2_dev",
+      {.width = 256U, .height = 16U}, {.width = 256U},
+      {logits_ref, p.get("parts"), p.get("partial_ids"),
+       p.get("partial_scores"), p.get("sampled"), p.get("compact_ids"),
+       p.get("compact_scores"), p.get("tree_sample_rows")});
+  e.constant(s2, 8, geom);
+  e.begin_stage("verify_equality");
+  auto &eq = e.emit(
+      "dflash_forward", "omlx_m5_coupled_verify_select_tree",
+      {.width = 32U}, {.width = 32U},
+      {p.get("sampled"), Ref{p.bound_tree_tokens, 0, p.bound_tree_tokens->size()},
+       Ref{p.bound_tree_rows, 0, p.bound_tree_rows->size()},
+       p.get("tree_meta_in"), p.get("licensed"),
+       Ref{p.tree_accepted_path_buf, 0, 64ULL}, p.get("meta")});
+  p.tree16_select_offset = e.dynamic(eq, 7, words({16U, p.vocab, 0U, 0U}));
+  p.tree16_profile = e.finish(true);
+}
+
+bool TargetGpuVerifier::can_enqueue_tree_select(bool use_icb) const noexcept {
+  const auto &p = *impl_;
+  return use_icb && p.contract == SamplingContract::PositionCoupledV1 &&
+         p.tree16_profile.icb.has_value();
+}
+
+TargetGpuTreeHandoffBuffers
+TargetGpuVerifier::tree_handoff_buffers() const noexcept {
+  const auto &p = *impl_;
+  return TargetGpuTreeHandoffBuffers{
+      .sample_rows = p.tree_sample_rows_buf,
+      .tree_meta = p.tree_meta_in_buf,
+      .accepted_path = p.tree_accepted_path_buf,
+  };
+}
+
+TargetGpuPreparedSelect
+TargetGpuVerifier::prepare_select_tree16(U32 max_emit, bool use_icb) {
+  auto &p = *impl_;
+  if (p.contract != SamplingContract::PositionCoupledV1 ||
+      p.bound_tree_tokens == nullptr || p.bound_tree_rows == nullptr ||
+      !p.tree16_profile.icb.has_value()) {
+    throw std::logic_error("TargetGpuVerifier tree16 profile not bound");
+  }
+  const U32 eff_emit = std::clamp(max_emit, 1U, 16U);
+  const std::array<U32, 4> sp{eff_emit, p.vocab, 0U, 0U};
+  std::memcpy(p.tree16_profile.parameter_data.data() + p.tree16_select_offset,
+              sp.data(), sizeof(sp));
+  p.tree16_profile.parameters.write("step", p.tree16_profile.parameter_data);
+  TargetGpuPreparedSelect prep;
+  prep.width = 16U;
+  prep.proposal_count = eff_emit - 1U;
+  prep.use_icb = use_icb;
+  prep.coupled = true;
+  prep.icb = (use_icb && p.tree16_profile.icb) ? &(*p.tree16_profile.icb)
+                                               : nullptr;
+  return prep;
+}
+
+TargetGpuVerifyDecision TargetGpuVerifier::finish_prepared_select_tree16(
+    TargetGpuPreparedSelect &&prep, bool already_executed,
+    MetalSubmission batched_submission) {
+  auto &p = *impl_;
+  TargetGpuVerifyDecision result;
+  if (already_executed) {
+    result.submission = std::move(batched_submission);
+  } else if (prep.icb) {
+    result.submission = p.context.replay_icb(*prep.icb);
+  } else {
+    const std::array calls{
+        MetalCommandInvocation{.plan = &p.tree16_profile.plan,
+                               .bindings = p.tree16_profile.bindings,
+                               .parameters = &p.tree16_profile.parameters}};
+    result.submission = p.context.execute_batch(calls);
+  }
+  auto read_meta = [&] {
+    auto raw = p.meta_buf->view(0, 16);
+    result.host_read_bytes += 16;
+    std::array<U32, 4> m{};
+    std::memcpy(m.data(), raw.data(), 16);
+    return m;
+  };
+  const auto meta = read_meta();
+  if (meta[3] & 2U)
+    throw std::runtime_error("nonfinite coupled target logits");
+  const U32 eff_emit = std::clamp(prep.proposal_count + 1U, 1U, 16U);
+  if ((meta[3] & 5U) != 0U) {
+    result.compact_cpu_fallback = true;
+    std::array<PositionSamplingRow, 16> srows{};
+    {
+      auto sr = p.tree_sample_rows_buf->view(0, 16ULL * sizeof(PositionSamplingRow));
+      result.host_read_bytes += sr.size();
+      std::memcpy(srows.data(), sr.data(), sr.size());
+    }
+    result.host_read_bytes += p.resolve_coupled_compact_rows(srows);
+
+    std::array<U32, 4> tmeta{};
+    {
+      auto tm = p.tree_meta_in_buf->view(0, 16);
+      result.host_read_bytes += tm.size();
+      std::memcpy(tmeta.data(), tm.data(), 16);
+    }
+    const U32 tree_size = std::min(tmeta[0], 16U);
+    std::array<U32, 16> ttoks{};
+    std::array<SpecTreeRow, 16> trows{};
+    {
+      auto tk = p.bound_tree_tokens->view(0, 16ULL * 4ULL);
+      auto tr = p.bound_tree_rows->view(0, 16ULL * sizeof(SpecTreeRow));
+      result.host_read_bytes += tk.size() + tr.size();
+      std::memcpy(ttoks.data(), tk.data(), 16ULL * 4ULL);
+      std::memcpy(trows.data(), tr.data(), 16ULL * sizeof(SpecTreeRow));
+    }
+    std::array<std::array<U32, 2>, 16> sampled{};
+    {
+      auto sb = p.sampled_buf->view(0, 16ULL * 8ULL);
+      result.host_read_bytes += sb.size();
+      std::memcpy(sampled.data(), sb.data(), sb.size());
+    }
+    if (tree_size == 0U || sampled[0][1] != 0U)
+      throw std::runtime_error("tree16 CPU fallback sampling failed");
+    U32 cur = 0U;
+    std::array<U32, 16> apath{};
+    result.verification.licensed_outputs.push_back(std::int32_t(sampled[0][0]));
+    result.accepted_path.push_back(0U);
+    apath[0] = 0U;
+    bool stopped_early = false;
+    for (U32 step = 1U; step < eff_emit; ++step) {
+      const U32 want_tok = sampled[cur][0];
+      U32 match_row = 0U;
+      bool found = false;
+      bool has_child = false;
+      for (U32 c = cur + 1U; c < tree_size; ++c) {
+        if (U32(trows[c].parent) == cur) {
+          has_child = true;
+          if (ttoks[c] == want_tok) {
+            match_row = c;
+            found = true;
+            break;
+          }
+        }
+      }
+      if (!found) {
+        stopped_early = has_child;
+        break;
+      }
+      if (sampled[match_row][1] != 0U)
+        throw std::runtime_error("tree16 child CPU fallback sampling failed");
+      const U32 plen = U32(result.accepted_path.size());
+      apath[plen] = match_row;
+      result.accepted_path.push_back(match_row);
+      result.verification.licensed_outputs.push_back(
+          std::int32_t(sampled[match_row][0]));
+      ++result.verification.accepted_proposals;
+      cur = match_row;
+    }
+    result.verification.used_correction = stopped_early;
+    p.tree_accepted_path_buf->write(std::as_bytes(
+        std::span(apath).first(result.accepted_path.size())));
+    return result;
+  }
+
+  if (!meta[0] || meta[0] > eff_emit || meta[1] > prep.proposal_count || meta[3])
+    throw std::runtime_error("tree16 verification metadata invalid");
+  auto licensed = p.licensed_buf->view(0, U64(meta[0]) * 4);
+  auto apath_view = p.tree_accepted_path_buf->view(0, U64(meta[0]) * 4);
+  result.host_read_bytes += licensed.size() + apath_view.size();
+  result.verification.licensed_outputs.resize(meta[0]);
+  result.accepted_path.resize(meta[0]);
+  std::memcpy(result.verification.licensed_outputs.data(), licensed.data(),
+              licensed.size());
+  std::memcpy(result.accepted_path.data(), apath_view.data(),
+              apath_view.size());
+  result.verification.accepted_proposals = meta[1];
+  result.verification.used_correction = meta[2] != 0;
+  return result;
 }
 
 TargetGpuPreparedSelect TargetGpuVerifier::prepare_select_gpu_proposals(

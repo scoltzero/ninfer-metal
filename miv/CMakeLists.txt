@@ -475,6 +475,7 @@ function(omlx_m5_compile_metallib target source output_name deployment_target)
             "${CMAKE_CURRENT_SOURCE_DIR}/kernels/gdn_candidate_io.h"
             "${CMAKE_CURRENT_SOURCE_DIR}/kernels/position_sampling_shared.h"
             "${CMAKE_CURRENT_SOURCE_DIR}/kernels/rope_yarn_common.h"
+            "${CMAKE_CURRENT_SOURCE_DIR}/kernels/spec_tree_shared.h"
             ${ARG_EXTRA_DEPENDS}
     COMMENT "Compiling ${source_name}.metal"
     VERBATIM)

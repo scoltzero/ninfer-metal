@@ -1263,12 +1263,449 @@ Json run_p4a_verification(const std::filesystem::path &libs) {
     }
   }
 
+  // 9. [MODEL:Qwen3.8-27B] Phase 6B-2 (WI6.6): 16-node speculative tree verify + fold parity
+  Json wi66_tree = Json::object();
+  {
+    struct TestSpecTreeRow {
+      U32 anc_mask;
+      U16 parent;
+      U16 depth;
+    };
+    constexpr U32 T_tree = 16U;
+    // Balanced multi-branch 16-node tree (depths 0..5):
+    // 0 -> {1, 2}; 1 -> 3 -> 6 -> 9 -> {13, 15};
+    // 2 -> {4 -> 7 -> 10, 5 -> {8 -> 12, 11 -> 14}}
+    const std::array<U16, T_tree> parents{
+        0xFFFFU, 0U, 0U, 1U, 2U, 2U, 3U, 4U,
+        5U,      6U, 7U, 5U, 8U, 9U, 11U, 9U};
+    std::array<TestSpecTreeRow, T_tree> tree_rows{};
+    for (U32 r = 0U; r < T_tree; ++r) {
+      if (r == 0U) {
+        tree_rows[r] = {1U, 0xFFFFU, 0U};
+      } else {
+        const U16 par = parents[r];
+        tree_rows[r] = {tree_rows[par].anc_mask | (1U << r), par,
+                        U16(tree_rows[par].depth + 1U)};
+      }
+    }
+    auto tree_rows_b = ctx.upload(std::as_bytes(std::span(tree_rows)));
+
+    std::vector<std::uint16_t> qkv_t(U64(T_tree) * conv),
+        a_t(U64(T_tree) * hv), b_t(U64(T_tree) * hv), z_t(U64(T_tree) * gv);
+    for (auto &v : qkv_t) v = float_to_bf16_bits(rand_f32(rng, 0.7f));
+    for (auto &v : a_t) v = float_to_bf16_bits(rand_f32(rng, 0.5f) - 1.5f);
+    for (auto &v : b_t) v = float_to_bf16_bits(rand_f32(rng, 0.9f));
+    for (auto &v : z_t) v = float_to_bf16_bits(rand_f32(rng, 1.1f));
+    auto qkv_t_b = ctx.upload(std::as_bytes(std::span(qkv_t)));
+    auto a_t_b = ctx.upload(std::as_bytes(std::span(a_t)));
+    auto b_t_b = ctx.upload(std::as_bytes(std::span(b_t)));
+    auto z_t_b = ctx.upload(std::as_bytes(std::span(z_t)));
+
+    auto out_t_b = ctx.make_buffer(U64(T_tree) * gv * 2ULL);
+    auto out_t_f16_b = ctx.make_buffer(U64(T_tree) * gv * 2ULL);
+    auto out_lin_b = ctx.make_buffer(8ULL * gv * 2ULL);
+    auto rqkv_t_b = ctx.make_buffer(U64(T_tree) * conv * 2ULL);
+    auto rkeys_t_b = ctx.make_buffer(U64(T_tree) * kh * kd * 4ULL);
+    auto rdec_t_b = ctx.make_buffer(U64(T_tree) * hv * 4ULL);
+    auto rdel_t_b = ctx.make_buffer(U64(T_tree) * gv * 4ULL);
+    auto rec_t_b = ctx.make_buffer(U64(hv) * 8ULL * 16ULL * 8ULL * 4ULL);
+    auto done_t_b = ctx.make_buffer(done_p4_bytes);
+    done_t_b.zero();
+
+    auto qkv_p_b = ctx.make_buffer(8ULL * conv * 2ULL);
+    auto a_p_b = ctx.make_buffer(8ULL * hv * 2ULL);
+    auto b_p_b = ctx.make_buffer(8ULL * hv * 2ULL);
+    auto z_p_b = ctx.make_buffer(8ULL * gv * 2ULL);
+    auto rqkv_p_b = ctx.make_buffer(8ULL * conv * 2ULL);
+    auto rkeys_p_b = ctx.make_buffer(8ULL * kh * kd * 4ULL);
+    auto rdec_p_b = ctx.make_buffer(8ULL * hv * 4ULL);
+    auto rdel_p_b = ctx.make_buffer(8ULL * gv * 4ULL);
+    auto apath_b = ctx.make_buffer(U64(T_tree) * 4ULL);
+
+    const auto p_t16 = words({kh, hv, kd, vd, conv, 4U, T_tree, word(1.0e-6f)});
+    const std::vector<std::vector<U32>> test_paths{
+        {0U, 1U, 3U, 6U, 9U, 15U},
+        {0U, 2U, 5U, 11U, 14U},
+        {0U, 2U, 4U, 7U, 10U},
+        {0U},
+    };
+    const U64 fold_state_tgs = (U64(gv) * (kd >> 2U) + 127ULL) >> 7ULL;
+    const U64 fold_hist_tgs = (U64(conv >> 2U) + 127ULL) >> 7ULL;
+
+    for (bool f16_state : {false, true}) {
+      const char *tree_fn = f16_state
+                                ? "omlx_m5_gdn_verify_tree16_s8_mega_f16state"
+                                : "omlx_m5_gdn_verify_tree16_s8_mega";
+      const char *tree_f16_fn =
+          f16_state ? "omlx_m5_gdn_verify_tree16_s8_mega_f16_f16state"
+                    : "omlx_m5_gdn_verify_tree16_s8_mega_f16";
+      const char *lin_fn = f16_state
+                               ? "omlx_m5_gdn_verify_t8_s8_mega_f16state"
+                               : "omlx_m5_gdn_verify_t8_s8_mega";
+      const char *fold_fn = f16_state
+                                ? "omlx_m5_gdn_fold_tree_path_f16state"
+                                : "omlx_m5_gdn_fold_tree_path";
+      const char *rep_fn =
+          f16_state ? "omlx_m5_gdn_replay_prefix_commit_history_f16state"
+                    : "omlx_m5_gdn_replay_prefix_commit_history";
+
+      // Check PSO SRAM limits on both BF16 & F16-output Tree16 kernels.
+      for (const char *kfn : {tree_fn, tree_f16_fn}) {
+        const auto pinfo = ctx.warmup_pipeline(
+            {.key = std::string("wi66.pso.") + kfn,
+             .library_key = "p4a.gdn_layer",
+             .function_name = kfn,
+             .variant = "test",
+             .support_indirect_command_buffers = icb_ok});
+        require(pinfo.max_threads_per_threadgroup >= 128U &&
+                    pinfo.static_threadgroup_memory_bytes <= 16384ULL * sram_scale,
+                std::string(kfn) + ": SRAM/threadgroup limit exceeded");
+      }
+
+      auto &st_tree_b = f16_state ? st_f16_b : st_opt_b;
+      auto st_ref_local_b =
+          ctx.make_buffer(U64(state_elems) * (f16_state ? 2ULL : 4ULL));
+      if (f16_state) {
+        st_tree_b.write(std::as_bytes(std::span(state_f16_bits)));
+      } else {
+        st_tree_b.write(std::as_bytes(std::span(state_f32)));
+      }
+      hist_opt_b.write(std::as_bytes(std::span(hist_h)));
+
+      // 1. Run Tree16 verify (read-only state & history!)
+      {
+        Encoder e(ctx, libs, T_tree, std::string("wi66.tree16.") + (f16_state ? "f16" : "f32"));
+        auto &d = e.emit("gdn_layer", tree_fn,
+                         {.width = 8ULL * 128ULL, .height = hv}, {.width = 128U},
+                         {{&qkv_t_b, 0, qkv_t_b.size()},
+                          {&cw_b, 0, cw_b.size()},
+                          {&hist_opt_b, 0, hist_opt_b.size()},
+                          {&a_t_b, 0, a_t_b.size()},
+                          {&b_t_b, 0, b_t_b.size()},
+                          {&alog_b, 0, alog_b.size()},
+                          {&dt_b, 0, dt_b.size()},
+                          {&st_tree_b, 0, st_tree_b.size()},
+                          {&z_t_b, 0, z_t_b.size()},
+                          {&nw_b, 0, nw_b.size()},
+                          {&out_t_b, 0, out_t_b.size()},
+                          {&rqkv_t_b, 0, rqkv_t_b.size()},
+                          {&rkeys_t_b, 0, rkeys_t_b.size()},
+                          {&rdec_t_b, 0, rdec_t_b.size()},
+                          {&rdel_t_b, 0, rdel_t_b.size()},
+                          {&rec_t_b, 0, rec_t_b.size()},
+                          {&done_t_b, 0, done_t_b.size()},
+                          {&tree_rows_b, 0, tree_rows_b.size()}});
+        e.dynamic(d, 18U, p_t16, 6U);
+        auto prof = e.finish(false);
+        const std::array calls{MetalCommandInvocation{
+            .plan = &prof.plan, .bindings = prof.bindings, .parameters = &prof.parameters}};
+        (void)ctx.execute_batch(calls);
+      }
+      // Verify F16 output variant executes cleanly on live tree buffers too.
+      {
+        Encoder e(ctx, libs, T_tree, std::string("wi66.tree16_f16out.") + (f16_state ? "f16" : "f32"));
+        auto &d = e.emit("gdn_layer", tree_f16_fn,
+                         {.width = 8ULL * 128ULL, .height = hv}, {.width = 128U},
+                         {{&qkv_t_b, 0, qkv_t_b.size()},
+                          {&cw_b, 0, cw_b.size()},
+                          {&hist_opt_b, 0, hist_opt_b.size()},
+                          {&a_t_b, 0, a_t_b.size()},
+                          {&b_t_b, 0, b_t_b.size()},
+                          {&alog_b, 0, alog_b.size()},
+                          {&dt_b, 0, dt_b.size()},
+                          {&st_tree_b, 0, st_tree_b.size()},
+                          {&z_t_b, 0, z_t_b.size()},
+                          {&nw_b, 0, nw_b.size()},
+                          {&out_t_f16_b, 0, out_t_f16_b.size()},
+                          {&rqkv_t_b, 0, rqkv_t_b.size()},
+                          {&rkeys_t_b, 0, rkeys_t_b.size()},
+                          {&rdec_t_b, 0, rdec_t_b.size()},
+                          {&rdel_t_b, 0, rdel_t_b.size()},
+                          {&rec_t_b, 0, rec_t_b.size()},
+                          {&done_t_b, 0, done_t_b.size()},
+                          {&tree_rows_b, 0, tree_rows_b.size()}});
+        e.dynamic(d, 18U, p_t16, 6U);
+        auto prof = e.finish(false);
+        const std::array calls{MetalCommandInvocation{
+            .plan = &prof.plan, .bindings = prof.bindings, .parameters = &prof.parameters}};
+        (void)ctx.execute_batch(calls);
+      }
+
+      // Assert persistent state and history were NOT mutated by Tree16 verify!
+      if (f16_state) {
+        require(read_u16_buf(st_tree_b, state_elems) == state_f16_bits,
+                "WI6.6 Tree16 F16-state verify mutated persistent state0");
+      } else {
+        require(read_f32_buf(st_tree_b, state_elems) == state_f32,
+                "WI6.6 Tree16 FP32-state verify mutated persistent state0");
+      }
+      require(read_u16_buf(hist_opt_b, hist_h.size()) == hist_h,
+              "WI6.6 Tree16 verify mutated persistent history");
+
+      const auto tree_out = read_u16_buf(out_t_b, U64(T_tree) * gv);
+      U32 max_out_ulp = 0U;
+      double max_out_abs = 0.0;
+      double min_out_cos = 1.0;
+      double max_state_diff = 0.0;
+
+      for (const auto &path : test_paths) {
+        const U32 plen = U32(path.size());
+        const auto p_len = words({kh, hv, kd, vd, conv, 4U, plen, word(1.0e-6f)});
+        std::vector<std::uint16_t> qkv_p(U64(plen) * conv), a_p(U64(plen) * hv),
+            b_p(U64(plen) * hv), z_p(U64(plen) * gv);
+        for (U32 s = 0U; s < plen; ++s) {
+          const U32 node = path[s];
+          std::copy_n(qkv_t.begin() + U64(node) * conv, conv,
+                      qkv_p.begin() + U64(s) * conv);
+          std::copy_n(a_t.begin() + U64(node) * hv, hv,
+                      a_p.begin() + U64(s) * hv);
+          std::copy_n(b_t.begin() + U64(node) * hv, hv,
+                      b_p.begin() + U64(s) * hv);
+          std::copy_n(z_t.begin() + U64(node) * gv, gv,
+                      z_p.begin() + U64(s) * gv);
+        }
+        qkv_p_b.write(std::as_bytes(std::span(qkv_p)));
+        a_p_b.write(std::as_bytes(std::span(a_p)));
+        b_p_b.write(std::as_bytes(std::span(b_p)));
+        z_p_b.write(std::as_bytes(std::span(z_p)));
+
+        std::array<U32, T_tree> ap_arr{};
+        std::copy_n(path.begin(), plen, ap_arr.begin());
+        apath_b.write(std::as_bytes(std::span(ap_arr)));
+
+        // Linear reference: verify_t8 + replay_prefix_commit_history
+        if (f16_state) {
+          st_ref_local_b.write(std::as_bytes(std::span(state_f16_bits)));
+          st_tree_b.write(std::as_bytes(std::span(state_f16_bits)));
+        } else {
+          st_ref_local_b.write(std::as_bytes(std::span(state_f32)));
+          st_tree_b.write(std::as_bytes(std::span(state_f32)));
+        }
+        hist_ref_b.write(std::as_bytes(std::span(hist_h)));
+        hist_opt_b.write(std::as_bytes(std::span(hist_h)));
+        {
+          Encoder el(ctx, libs, plen, "wi66.lin_ref");
+          auto &dv = el.emit("gdn_layer", lin_fn,
+                             {.width = 8ULL * 128ULL, .height = hv}, {.width = 128U},
+                             {{&qkv_p_b, 0, qkv_p_b.size()},
+                              {&cw_b, 0, cw_b.size()},
+                              {&hist_ref_b, 0, hist_ref_b.size()},
+                              {&a_p_b, 0, a_p_b.size()},
+                              {&b_p_b, 0, b_p_b.size()},
+                              {&alog_b, 0, alog_b.size()},
+                              {&dt_b, 0, dt_b.size()},
+                              {&st_ref_local_b, 0, st_ref_local_b.size()},
+                              {&z_p_b, 0, z_p_b.size()},
+                              {&nw_b, 0, nw_b.size()},
+                              {&out_lin_b, 0, out_lin_b.size()},
+                              {&rqkv_p_b, 0, rqkv_p_b.size()},
+                              {&rkeys_p_b, 0, rkeys_p_b.size()},
+                              {&rdec_p_b, 0, rdec_p_b.size()},
+                              {&rdel_p_b, 0, rdel_p_b.size()},
+                              {&rec_t_b, 0, rec_t_b.size()},
+                              {&done_t_b, 0, done_t_b.size()}});
+          el.dynamic(dv, 17U, p_len, 6U);
+          auto &dr = el.emit("gdn_layer", rep_fn,
+                             {.width = (fold_state_tgs + fold_hist_tgs) * 128ULL},
+                             {.width = 128U},
+                             {{&st_ref_local_b, 0, st_ref_local_b.size()},
+                              {&rkeys_p_b, 0, rkeys_p_b.size()},
+                              {&rdec_p_b, 0, rdec_p_b.size()},
+                              {&rdel_p_b, 0, rdel_p_b.size()},
+                              {&hist_ref_b, 0, hist_ref_b.size()},
+                              {&rqkv_p_b, 0, rqkv_p_b.size()}});
+          el.dynamic(dr, 6U, p_len, 6U);
+          auto prof = el.finish(false);
+          const std::array calls{MetalCommandInvocation{
+              .plan = &prof.plan, .bindings = prof.bindings, .parameters = &prof.parameters}};
+          (void)ctx.execute_batch(calls);
+        }
+
+        // Tree fold commit on winning path
+        {
+          Encoder ef(ctx, libs, plen, "wi66.tree_fold");
+          auto &df = ef.emit("gdn_layer", fold_fn,
+                             {.width = (fold_state_tgs + fold_hist_tgs) * 128ULL},
+                             {.width = 128U},
+                             {{&st_tree_b, 0, st_tree_b.size()},
+                              {&rkeys_t_b, 0, rkeys_t_b.size()},
+                              {&rdec_t_b, 0, rdec_t_b.size()},
+                              {&rdel_t_b, 0, rdel_t_b.size()},
+                              {&hist_opt_b, 0, hist_opt_b.size()},
+                              {&rqkv_t_b, 0, rqkv_t_b.size()},
+                              {&apath_b, 0, apath_b.size()}});
+          ef.dynamic(df, 7U, p_len, 6U);
+          auto prof = ef.finish(false);
+          const std::array calls{MetalCommandInvocation{
+              .plan = &prof.plan, .bindings = prof.bindings, .parameters = &prof.parameters}};
+          (void)ctx.execute_batch(calls);
+        }
+
+        const auto lin_out = read_u16_buf(out_lin_b, U64(plen) * gv);
+        std::vector<float> vo_tree(U64(plen) * gv), vo_lin(U64(plen) * gv);
+        for (U32 s = 0U; s < plen; ++s) {
+          const U32 node = path[s];
+          for (U32 g = 0U; g < gv; ++g) {
+            const auto tb = tree_out[U64(node) * gv + g];
+            const auto lb = lin_out[U64(s) * gv + g];
+            max_out_ulp = std::max(max_out_ulp, u16_ulp_diff(tb, lb));
+            const float ft = bf16_bits_to_float(tb);
+            const float fl = bf16_bits_to_float(lb);
+            vo_tree[U64(s) * gv + g] = ft;
+            vo_lin[U64(s) * gv + g] = fl;
+            max_out_abs = std::max(max_out_abs, double(std::abs(ft - fl)));
+          }
+        }
+        const double out_cos = cosine_f32(vo_tree, vo_lin);
+        min_out_cos = std::min(min_out_cos, out_cos);
+        require(read_u16_buf(hist_opt_b, hist_h.size()) ==
+                    read_u16_buf(hist_ref_b, hist_h.size()),
+                "WI6.6 Tree16 fold history mismatch");
+        if (f16_state) {
+          const auto st_tree_end = read_f16_as_f32_buf(st_tree_b, state_elems);
+          const auto st_lin_end =
+              read_f16_as_f32_buf(st_ref_local_b, state_elems);
+          const double st_diff = max_abs_diff_f32(st_tree_end, st_lin_end);
+          const double st_cos = cosine_f32(st_tree_end, st_lin_end);
+          max_state_diff = std::max(max_state_diff, st_diff);
+          require(out_cos > 0.9999 && st_cos > 0.9999 && st_diff < 2e-2,
+                  "WI6.6 Tree16 F16-state fold parity exceeded tolerance");
+        } else {
+          const auto st_tree_end = read_f32_buf(st_tree_b, state_elems);
+          const auto st_lin_end = read_f32_buf(st_ref_local_b, state_elems);
+          const double st_diff = max_abs_diff_f32(st_tree_end, st_lin_end);
+          max_state_diff = std::max(max_state_diff, st_diff);
+          require(out_cos > 0.99999 && max_out_abs < 8e-3 && st_diff < 1e-5,
+                  "WI6.6 Tree16 FP32-state verify/fold exceeded tolerance: plen=" +
+                      std::to_string(plen) + " max_out_ulp=" +
+                      std::to_string(max_out_ulp) + " max_out_abs=" +
+                      std::to_string(max_out_abs) + " out_cos=" +
+                      std::to_string(out_cos) + " st_diff=" +
+                      std::to_string(st_diff));
+        }
+      }
+      wi66_tree[f16_state ? "f16_state" : "f32_state"] = {
+          {"max_bf16_ulp", max_out_ulp},
+          {"max_out_abs", max_out_abs},
+          {"min_out_cosine", min_out_cos},
+          {"max_state_diff", max_state_diff},
+          {"history_bit_exact", true},
+          {"passed", true}};
+
+      // 2. Also verify 2-stage decoupled fast kernels (`prep_qk_gram` + `verify_tree16_s8_fast*`)
+      auto prep_b = ctx.make_buffer(73728ULL * 4ULL);
+      const char *fast_fn = f16_state
+                                ? "omlx_m5_gdn_verify_tree16_s8_fast_f16state"
+                                : "omlx_m5_gdn_verify_tree16_s8_fast";
+      const char *fast_f16_fn =
+          f16_state ? "omlx_m5_gdn_verify_tree16_s8_fast_f16_f16state"
+                    : "omlx_m5_gdn_verify_tree16_s8_fast_f16";
+      for (const char *kfn : {"omlx_m5_gdn_tree16_prep_qk_gram", fast_fn, fast_f16_fn}) {
+        const auto pinfo = ctx.warmup_pipeline(
+            {.key = std::string("wi66.fast.pso.") + kfn,
+             .library_key = "p4a.gdn_layer",
+             .function_name = kfn,
+             .variant = "test",
+             .support_indirect_command_buffers = icb_ok});
+        require(pinfo.max_threads_per_threadgroup >= 128U &&
+                    pinfo.static_threadgroup_memory_bytes <= 16384ULL * sram_scale,
+                std::string(kfn) + ": SRAM/threadgroup limit exceeded");
+      }
+      if (f16_state) {
+        st_tree_b.write(std::as_bytes(std::span(state_f16_bits)));
+      } else {
+        st_tree_b.write(std::as_bytes(std::span(state_f32)));
+      }
+      hist_opt_b.write(std::as_bytes(std::span(hist_h)));
+      auto out_fast_b = ctx.make_buffer(U64(T_tree) * gv * 2ULL);
+      auto out_fast_f16_b = ctx.make_buffer(U64(T_tree) * gv * 2ULL);
+      {
+        Encoder e(ctx, libs, T_tree, std::string("wi66.tree16_fast.") + (f16_state ? "f16" : "f32"));
+        auto &dp = e.emit("gdn_layer", "omlx_m5_gdn_tree16_prep_qk_gram",
+                          {.width = 256ULL, .height = kh}, {.width = 256U},
+                          {{&qkv_t_b, 0, qkv_t_b.size()},
+                           {&cw_b, 0, cw_b.size()},
+                           {&hist_opt_b, 0, hist_opt_b.size()},
+                           {&rqkv_t_b, 0, rqkv_t_b.size()},
+                           {&rkeys_t_b, 0, rkeys_t_b.size()},
+                           {&tree_rows_b, 0, tree_rows_b.size()},
+                           {&prep_b, 0, prep_b.size()}});
+        e.dynamic(dp, 7U, p_t16, 6U);
+        auto &df = e.emit("gdn_layer", fast_fn,
+                          {.width = 8ULL * 128ULL, .height = hv}, {.width = 128U},
+                          {{&qkv_t_b, 0, qkv_t_b.size()},
+                           {&cw_b, 0, cw_b.size()},
+                           {&hist_opt_b, 0, hist_opt_b.size()},
+                           {&a_t_b, 0, a_t_b.size()},
+                           {&b_t_b, 0, b_t_b.size()},
+                           {&alog_b, 0, alog_b.size()},
+                           {&dt_b, 0, dt_b.size()},
+                           {&st_tree_b, 0, st_tree_b.size()},
+                           {&z_t_b, 0, z_t_b.size()},
+                           {&nw_b, 0, nw_b.size()},
+                           {&out_fast_b, 0, out_fast_b.size()},
+                           {&rqkv_t_b, 0, rqkv_t_b.size()},
+                           {&rkeys_t_b, 0, rkeys_t_b.size()},
+                           {&rdec_t_b, 0, rdec_t_b.size()},
+                           {&rdel_t_b, 0, rdel_t_b.size()},
+                           {&rec_t_b, 0, rec_t_b.size()},
+                           {&done_t_b, 0, done_t_b.size()},
+                           {&tree_rows_b, 0, tree_rows_b.size()},
+                           {&prep_b, 0, prep_b.size()}});
+        e.dynamic(df, 19U, p_t16, 6U);
+        auto &df16 = e.emit("gdn_layer", fast_f16_fn,
+                            {.width = 8ULL * 128ULL, .height = hv}, {.width = 128U},
+                            {{&qkv_t_b, 0, qkv_t_b.size()},
+                             {&cw_b, 0, cw_b.size()},
+                             {&hist_opt_b, 0, hist_opt_b.size()},
+                             {&a_t_b, 0, a_t_b.size()},
+                             {&b_t_b, 0, b_t_b.size()},
+                             {&alog_b, 0, alog_b.size()},
+                             {&dt_b, 0, dt_b.size()},
+                             {&st_tree_b, 0, st_tree_b.size()},
+                             {&z_t_b, 0, z_t_b.size()},
+                             {&nw_b, 0, nw_b.size()},
+                             {&out_fast_f16_b, 0, out_fast_f16_b.size()},
+                             {&rqkv_t_b, 0, rqkv_t_b.size()},
+                             {&rkeys_t_b, 0, rkeys_t_b.size()},
+                             {&rdec_t_b, 0, rdec_t_b.size()},
+                             {&rdel_t_b, 0, rdel_t_b.size()},
+                             {&rec_t_b, 0, rec_t_b.size()},
+                             {&done_t_b, 0, done_t_b.size()},
+                             {&tree_rows_b, 0, tree_rows_b.size()},
+                             {&prep_b, 0, prep_b.size()}});
+        e.dynamic(df16, 19U, p_t16, 6U);
+        auto prof = e.finish(false);
+        const std::array calls{MetalCommandInvocation{
+            .plan = &prof.plan, .bindings = prof.bindings, .parameters = &prof.parameters}};
+        (void)ctx.execute_batch(calls);
+      }
+      const auto fast_out = read_u16_buf(out_fast_b, U64(T_tree) * gv);
+      std::vector<float> vf_fast(U64(T_tree) * gv), vf_mega(U64(T_tree) * gv);
+      double max_fast_abs = 0.0;
+      for (U64 idx = 0ULL; idx < U64(T_tree) * gv; ++idx) {
+        vf_fast[idx] = bf16_bits_to_float(fast_out[idx]);
+        vf_mega[idx] = bf16_bits_to_float(tree_out[idx]);
+        max_fast_abs = std::max(max_fast_abs, double(std::abs(vf_fast[idx] - vf_mega[idx])));
+      }
+      const double fast_cos = cosine_f32(vf_fast, vf_mega);
+      require(fast_cos > 0.99999 && max_fast_abs < 8e-3,
+              "WI6.6 Tree16 fast verify parity mismatch vs mega: abs=" +
+                  std::to_string(max_fast_abs) + " cos=" + std::to_string(fast_cos));
+      wi66_tree[f16_state ? "f16_state_fast" : "f32_state_fast"] = {
+          {"max_out_abs_vs_mega", max_fast_abs},
+          {"out_cosine_vs_mega", fast_cos},
+          {"passed", true}};
+    }
+  }
+
   return {{"p4a1_max_bf16_ulp", p4a1_max_ulp_all},
           {"p4a1_max_state_diff", p4a1_max_state_diff},
           {"stress100_max_bf16_ulp", stress100_max_ulp},
           {"p4a2_t1_state_max_diff", f16_t1_state_max_diff},
           {"p4a2_t1_out_cosine", f16_t1_out_cos},
           {"p4a2_chunk_nax", chunk_nax_f16_stats},
+          {"wi66_tree16_gdn", wi66_tree},
           {"pso_stats", pso_stats},
           {"bench_36l_icb", bench36},
           {"passed", true}};

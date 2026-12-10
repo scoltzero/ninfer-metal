@@ -336,6 +336,410 @@ Json one_pass_long_hd256(const std::filesystem::path &libs) {
     {"merge_static_tg_bytes",pinfo_merge.static_threadgroup_memory_bytes},
     {"depths",results},{"passed",true}};
 }
+
+Json wi66_tree16_attention(const std::filesystem::path &libs) {
+  const auto affine4_lib = libs / "omlx_m5_attention_affine4.metallib";
+  if (!std::filesystem::is_regular_file(affine4_lib)) {
+    return {{"skipped", "omlx_m5_attention_affine4.metallib missing"},
+            {"passed", true}};
+  }
+  struct TestSpecTreeRow {
+    U32 anc_mask;
+    U16 parent;
+    U16 depth;
+  };
+  constexpr U32 qh = 24, kvh = 4, hd = 256, page_tokens = 64;
+  constexpr U32 repeat = qh / kvh;
+  constexpr U32 tree_n = 16, base_kv_pos = 58, physical_pages = 4;
+  constexpr U32 max_context = physical_pages * page_tokens;
+  const U32 qs = 2 * qh * hd, kw = kvh * hd;
+  const U64 page_bytes = U64(kvh) * (U64(page_tokens) * (hd / 2ULL + 16ULL) + 32ULL);
+
+  auto c = MetalContext::create();
+  if (!c.capabilities().profile.probe.tensor_api ||
+      !c.capabilities().profile.probe.metal4_compiler) {
+    return {{"skipped", "Metal 4 tensor API unavailable"}, {"passed", true}};
+  }
+  c.register_library({.key = "test.attn_aff4", .path = affine4_lib});
+  const auto pinfo_tree = c.warmup_pipeline(
+      {.key = "test.wi66.tree16",
+       .library_key = "test.attn_aff4",
+       .function_name = "omlx_m5_paged_attention_affine4_g128_nax8sg_split_partial_r16_tree_hd256",
+       .variant = "v1",
+       .support_indirect_command_buffers = c.capabilities().profile.compute_icb_eligible});
+  require(pinfo_tree.static_threadgroup_memory_bytes <= 32768,
+          "WI6.6 Tree16 attention exceeded Apple10 32 KiB TG SRAM limit");
+
+  const std::array<U16, tree_n> parents{
+      0xFFFFU, 0U, 0U, 1U, 2U, 2U, 3U, 4U,
+      5U,      6U, 7U, 5U, 8U, 9U, 11U, 9U};
+  std::array<TestSpecTreeRow, tree_n> tree_rows{};
+  for (U32 r = 0; r < tree_n; ++r) {
+    if (r == 0) {
+      tree_rows[r] = {1U, 0xFFFFU, 0U};
+    } else {
+      const U16 par = parents[r];
+      tree_rows[r] = {tree_rows[par].anc_mask | (1U << r), par,
+                      U16(tree_rows[par].depth + 1U)};
+    }
+  }
+  auto tree_rows_b = c.upload(std::as_bytes(std::span(tree_rows)));
+  std::vector<U32> table{2U, 0U, 3U, 1U};
+  auto tb = c.upload(std::as_bytes(std::span(table)));
+
+  std::vector<std::uint16_t> hist_k(U64(base_kv_pos) * kw), hist_v(U64(base_kv_pos) * kw);
+  for (U32 p = 0; p < base_kv_pos; ++p)
+    for (U32 h = 0; h < kvh; ++h)
+      for (U32 d = 0; d < hd; ++d) {
+        hist_k[U64(p) * kw + h * hd + d] = data(p, h, d, 19, 0);
+        hist_v[U64(p) * kw + h * hd + d] = data(p, h, d, 73, 0);
+      }
+  std::vector<std::uint16_t> tree_q(U64(tree_n) * qs),
+      tree_k(U64(tree_n) * kw), tree_v(U64(tree_n) * kw);
+  for (U32 r = 0; r < tree_n; ++r) {
+    for (U32 h = 0; h < qh; ++h)
+      for (U32 d = 0; d < 2 * hd; ++d)
+        tree_q[U64(r) * qs + h * 2 * hd + d] = data(base_kv_pos + r, h, d, 131 + r, 0);
+    for (U32 h = 0; h < kvh; ++h)
+      for (U32 d = 0; d < hd; ++d) {
+        tree_k[U64(r) * kw + h * hd + d] = data(base_kv_pos + r, h, d, 29 + r, 0);
+        tree_v[U64(r) * kw + h * hd + d] = data(base_kv_pos + r, h, d, 89 + r, 0);
+      }
+  }
+
+  auto hist_kb = c.upload(std::as_bytes(std::span(hist_k)));
+  auto hist_vb = c.upload(std::as_bytes(std::span(hist_v)));
+  auto t_qb = c.upload(std::as_bytes(std::span(tree_q)));
+  auto t_kb = c.upload(std::as_bytes(std::span(tree_k)));
+  auto t_vb = c.upload(std::as_bytes(std::span(tree_v)));
+
+  std::vector<U32> tree_pos(tree_n);
+  for (U32 r = 0; r < tree_n; ++r) tree_pos[r] = base_kv_pos + r;
+  auto tree_pb = c.upload(std::as_bytes(std::span(tree_pos)));
+
+  auto state_k = c.make_buffer(U64(physical_pages) * page_bytes);
+  auto state_v = c.make_buffer(U64(physical_pages) * page_bytes);
+  auto ref_state_k = c.make_buffer(U64(physical_pages) * page_bytes);
+  auto ref_state_v = c.make_buffer(U64(physical_pages) * page_bytes);
+
+  const U32 splits = 1U;
+  const U32 n_rblks = (tree_n * repeat + 15U) / 16U; // 6
+  const U32 r_stride = n_rblks * 16U;               // 96
+  const auto align256 = [](U64 x) { return (x + 255ULL) & ~255ULL; };
+  const U64 part_bytes = U64(tree_n) * qh * splits * hd * 2ULL;
+  const U64 q_half_off = align256(part_bytes);
+  const U64 q_half_bytes = U64(kvh) * 2ULL * r_stride * 128ULL * 2ULL;
+  const U64 q_sum_off = align256(q_half_off + q_half_bytes);
+  const U64 q_sum_bytes = U64(kvh) * 2ULL * r_stride * 4ULL;
+
+  auto scratch = c.make_buffer(q_sum_off + q_sum_bytes);
+  auto split_max = c.make_buffer(U64(tree_n) * qh * splits * 4ULL);
+  auto split_sum = c.make_buffer(U64(tree_n) * qh * splits * 4ULL);
+  auto out_tree = c.make_buffer(U64(tree_n) * qh * hd * 2ULL);
+  auto out_lin = c.make_buffer(U64(tree_n) * qh * hd * 2ULL);
+  const auto refs = [](const MetalBuffer &b) { return Ref{&b, 0, b.size()}; };
+  const Ref partial_ref{&scratch, 0, part_bytes};
+  const Ref q_half_ref{&scratch, q_half_off, q_half_bytes};
+  const Ref q_sum_ref{&scratch, q_sum_off, q_sum_bytes};
+
+  // Seed initial 58 history tokens into state_k/state_v & ref_state_k/ref_state_v.
+  auto seed_history = [&](MetalBuffer &sk, MetalBuffer &sv, U32 hist_len) {
+    sk.zero();
+    sv.zero();
+    if (hist_len == 0) return;
+    std::vector<std::uint16_t> hk(U64(hist_len) * kw), hv_vec(U64(hist_len) * kw);
+    for (U32 p = 0; p < hist_len; ++p)
+      for (U32 h = 0; h < kvh; ++h)
+        for (U32 d = 0; d < hd; ++d) {
+          hk[U64(p) * kw + h * hd + d] = data(p, h, d, 19, 0);
+          hv_vec[U64(p) * kw + h * hd + d] = data(p, h, d, 73, 0);
+        }
+    auto hkb = c.upload(std::as_bytes(std::span(hk)));
+    auto hvb = c.upload(std::as_bytes(std::span(hv_vec)));
+    Encoder e(c, libs, hist_len, "wi66.attn.seed_hist");
+    const auto ap = words({qh, kvh, hd, hist_len, 0U, max_context, page_tokens,
+                           physical_pages, qs, 2U * hd, kw, kw, qs, 2U * hd});
+    auto &da = e.emit("attention_affine4", "omlx_m5_paged_kv_append_affine4_g128",
+                      {.width = 32U, .height = U64(hist_len) * kvh}, {.width = 32U},
+                      {refs(hkb), refs(hvb), refs(sk), refs(sv), refs(tb)});
+    e.dynamic(da, 5U, ap);
+    auto prof = e.finish(false);
+    const std::array calls{MetalCommandInvocation{
+        .plan = &prof.plan, .bindings = prof.bindings, .parameters = &prof.parameters}};
+    (void)c.execute_batch(calls);
+  };
+
+  auto p_qb = c.make_buffer(U64(tree_n) * qs * 2ULL);
+  auto p_kb = c.make_buffer(U64(tree_n) * kw * 2ULL);
+  auto p_vb = c.make_buffer(U64(tree_n) * kw * 2ULL);
+  auto p_pb = c.make_buffer(U64(tree_n) * 4ULL);
+  auto run_tree_vs_linear = [&](U32 bpos, bool require_same_page_zero_ulp,
+                                bool use_r32 = false) {
+    seed_history(state_k, state_v, bpos);
+    std::vector<U32> pos_v(tree_n);
+    for (U32 r = 0; r < tree_n; ++r) pos_v[r] = bpos + r;
+    tree_pb.write(std::as_bytes(std::span(pos_v)));
+    {
+      const U32 launch_rblks = use_r32 ? ((tree_n * repeat + 31U) / 32U) : n_rblks;
+      const char *partial_fn =
+          use_r32
+              ? "omlx_m5_paged_attention_affine4_g128_nax8sg_split_partial_r32_tree_hd256"
+              : "omlx_m5_paged_attention_affine4_g128_nax8sg_split_partial_r16_tree_hd256";
+      Encoder e(c, libs, tree_n,
+                std::string(use_r32 ? "wi66.attn.tree16.r32." : "wi66.attn.tree16.") +
+                    std::to_string(bpos));
+      const auto ap = words({qh, kvh, hd, tree_n, bpos, max_context,
+                             page_tokens, physical_pages, qs, 2U * hd, kw, kw,
+                             qs, 2U * hd, splits, 512U});
+      auto &da = e.emit("attention_affine4", "omlx_m5_paged_kv_append_affine4_g128",
+                        {.width = 32U, .height = U64(tree_n) * kvh}, {.width = 32U},
+                        {refs(t_kb), refs(t_vb), refs(state_k), refs(state_v), refs(tb)});
+      e.dynamic(da, 5U, ap);
+      auto &pq = e.emit("attention_affine4", "omlx_m5_pack_q_half_foscar_hd256",
+                        {.width = 32U, .height = U64(kvh) * r_stride}, {.width = 32U},
+                        {refs(t_qb), q_half_ref, q_sum_ref});
+      e.dynamic(pq, 3U, ap);
+      auto &pt = e.emit(
+          "attention_affine4", partial_fn,
+          {.width = U64(splits) * 256ULL, .height = kvh, .depth = launch_rblks},
+          {.width = 256U},
+          {q_half_ref, q_sum_ref, refs(state_k), refs(state_v), refs(split_max),
+           refs(split_sum), partial_ref, refs(tb), refs(tree_pb), refs(tree_rows_b)});
+      e.dynamic(pt, 10U, ap);
+      auto &mg = e.emit(
+          "attention_affine4",
+          "omlx_m5_paged_attention_affine4_g128_split_merge_half_4sg_hd256",
+          {.width = 128U, .height = U64(tree_n) * qh}, {.width = 128U},
+          {sub(refs(t_qb), hd * 2), refs(split_max), refs(split_sum), partial_ref, refs(out_tree)});
+      e.dynamic(mg, 5U, ap);
+      auto prof = e.finish(false);
+      const std::array calls{MetalCommandInvocation{
+          .plan = &prof.plan, .bindings = prof.bindings, .parameters = &prof.parameters}};
+      (void)c.execute_batch(calls);
+    }
+
+    const auto tree_out_u16 = read(out_tree, U64(tree_n) * qh * hd);
+    for (std::uint16_t u : tree_out_u16) {
+      require((u & 0x7F80U) != 0x7F80U, "WI6.6 Tree16 attention produced NaN/Inf");
+    }
+
+    const std::vector<std::vector<U32>> attn_paths{
+        {0U, 1U, 3U, 6U, 9U, 15U},
+        {0U, 2U, 5U, 11U, 14U},
+        {0U, 2U, 5U, 8U, 12U},
+        {0U, 2U, 4U, 7U, 10U},
+    };
+    const auto ord = [](std::uint16_t x) -> int {
+      return (x & 0x8000u) ? -int(x & 0x7fffu) : int(x);
+    };
+    int max_ulp_seen = 0;
+    for (const auto &path : attn_paths) {
+      const U32 plen = U32(path.size());
+      std::vector<std::uint16_t> pq(U64(plen) * qs), pk(U64(plen) * kw), pv(U64(plen) * kw);
+      std::vector<U32> pp(plen);
+      for (U32 s = 0; s < plen; ++s) {
+        const U32 node = path[s];
+        std::copy_n(tree_q.begin() + U64(node) * qs, qs, pq.begin() + U64(s) * qs);
+        std::copy_n(tree_k.begin() + U64(node) * kw, kw, pk.begin() + U64(s) * kw);
+        std::copy_n(tree_v.begin() + U64(node) * kw, kw, pv.begin() + U64(s) * kw);
+        pp[s] = bpos + s;
+      }
+      p_qb.write(std::as_bytes(std::span(pq)));
+      p_kb.write(std::as_bytes(std::span(pk)));
+      p_vb.write(std::as_bytes(std::span(pv)));
+      p_pb.write(std::as_bytes(std::span(pp)));
+      seed_history(ref_state_k, ref_state_v, bpos);
+      const U32 l_rblks = (plen * repeat + 15U) / 16U;
+      const auto ap = words({qh, kvh, hd, plen, bpos, max_context,
+                             page_tokens, physical_pages, qs, 2U * hd, kw, kw,
+                             qs, 2U * hd, splits, 512U});
+      Encoder e(c, libs, plen, "wi66.attn.lin_ref");
+      auto &da = e.emit("attention_affine4", "omlx_m5_paged_kv_append_affine4_g128",
+                        {.width = 32U, .height = U64(plen) * kvh}, {.width = 32U},
+                        {refs(p_kb), refs(p_vb), refs(ref_state_k), refs(ref_state_v), refs(tb)});
+      e.dynamic(da, 5U, ap);
+      auto &pqk = e.emit("attention_affine4", "omlx_m5_pack_q_half_foscar_hd256",
+                         {.width = 32U, .height = U64(kvh) * (l_rblks * 16U)}, {.width = 32U},
+                         {refs(p_qb), q_half_ref, q_sum_ref});
+      e.dynamic(pqk, 3U, ap);
+      auto &pt = e.emit("attention_affine4",
+                        "omlx_m5_paged_attention_affine4_g128_nax8sg_split_partial_r16_hd256",
+                        {.width = U64(splits) * 256ULL, .height = kvh, .depth = l_rblks},
+                        {.width = 256U},
+                        {q_half_ref, q_sum_ref, refs(ref_state_k), refs(ref_state_v),
+                         refs(split_max), refs(split_sum), partial_ref, refs(tb), refs(p_pb)});
+      e.dynamic(pt, 9U, ap);
+      auto &mg = e.emit("attention_affine4",
+                        "omlx_m5_paged_attention_affine4_g128_split_merge_half_4sg_hd256",
+                        {.width = 128U, .height = U64(plen) * qh}, {.width = 128U},
+                        {sub(refs(p_qb), hd * 2), refs(split_max), refs(split_sum),
+                         partial_ref, refs(out_lin)});
+      e.dynamic(mg, 5U, ap);
+      auto prof = e.finish(false);
+      const std::array calls{MetalCommandInvocation{
+          .plan = &prof.plan, .bindings = prof.bindings, .parameters = &prof.parameters}};
+      (void)c.execute_batch(calls);
+      const auto lin_u16 = read(out_lin, U64(plen) * qh * hd);
+      for (U32 s = 0; s < plen; ++s) {
+        const U32 node = path[s];
+        const bool same_page = ((bpos + node) / page_tokens) == ((bpos + s) / page_tokens);
+        float max_abs_row = 0.0f;
+        int max_ulp_row = 0;
+        double dot = 0.0, na = 0.0, nb = 0.0;
+        for (U64 d = 0; d < U64(qh) * hd; ++d) {
+          const auto a = lin_u16[U64(s) * qh * hd + d];
+          const auto b = tree_out_u16[U64(node) * qh * hd + d];
+          const int ulp = std::abs(ord(a) - ord(b));
+          max_ulp_seen = std::max(max_ulp_seen, ulp);
+          max_ulp_row = std::max(max_ulp_row, ulp);
+          const float fa = bf16_to_float(a), fb = bf16_to_float(b);
+          max_abs_row = std::max(max_abs_row, std::abs(fa - fb));
+          dot += double(fa) * double(fb);
+          na += double(fa) * double(fa);
+          nb += double(fb) * double(fb);
+          if (require_same_page_zero_ulp) {
+            if (!use_r32) {
+              require(ulp == 0,
+                      "WI6.6 Tree16 r16 attention 0-ULP mismatch vs linear r16 at bpos=" +
+                          std::to_string(bpos) + " node=" + std::to_string(node) +
+                          " s=" + std::to_string(s) + " ulp=" + std::to_string(ulp));
+            } else {
+              require(ulp <= 1,
+                      "WI6.6 Tree16 r32 attention >1-ULP mismatch vs linear r16 at bpos=" +
+                          std::to_string(bpos) + " node=" + std::to_string(node) +
+                          " s=" + std::to_string(s) + " ulp=" + std::to_string(ulp));
+            }
+          }
+        }
+        const double row_cos =
+            (na > 0.0 && nb > 0.0) ? (dot / std::sqrt(na * nb)) : 1.0;
+        if (!require_same_page_zero_ulp) {
+          require(row_cos > 0.99999 && max_abs_row < 2e-3f,
+                  "WI6.6 Tree16 cross-boundary tolerance exceeded at bpos=" +
+                      std::to_string(bpos) + " node=" + std::to_string(node) +
+                      " s=" + std::to_string(s) + " ulp=" +
+                      std::to_string(max_ulp_row) + " abs=" +
+                      std::to_string(max_abs_row) + " cos=" +
+                      std::to_string(row_cos));
+        } else if (use_r32) {
+          require(row_cos > 0.999995 && max_abs_row < 1e-3f,
+                  "WI6.6 Tree16 r32 row tolerance exceeded vs linear r16 at bpos=" +
+                      std::to_string(bpos) + " node=" + std::to_string(node) +
+                      " s=" + std::to_string(s) + " ulp=" +
+                      std::to_string(max_ulp_row) + " abs=" +
+                      std::to_string(max_abs_row) + " cos=" +
+                      std::to_string(row_cos));
+        }
+      }
+    }
+    return max_ulp_seen;
+  };
+  const int max_ulp_64 = run_tree_vs_linear(64U, true, false);
+  const int max_ulp_58 = run_tree_vs_linear(58U, false, false);
+  const int max_ulp_r32_64 = run_tree_vs_linear(64U, true, true);
+  const int max_ulp_r32_58 = run_tree_vs_linear(58U, false, true);
+  (void)max_ulp_64;
+  (void)max_ulp_58;
+  (void)max_ulp_r32_64;
+  (void)max_ulp_r32_58;
+
+  // Verify KV compaction at both base_kv_pos=58 ([0,3,7,12]) and base_kv_pos=62 ([0,4,9,14], page 0->1)!
+  auto apath_b = c.make_buffer(64ULL);
+  const std::vector<std::pair<U32, std::vector<U32>>> compact_cases{
+      {58U, {0U, 3U, 7U, 12U}},
+      {62U, {0U, 4U, 9U, 14U}},
+  };
+  for (const auto &[bpos, cpath] : compact_cases) {
+    const U32 plen = U32(cpath.size());
+    std::array<U32, 16> ap_arr{};
+    std::copy_n(cpath.begin(), plen, ap_arr.begin());
+    apath_b.write(std::as_bytes(std::span(ap_arr)));
+
+    std::vector<std::uint16_t> pk(U64(plen) * kw), pv(U64(plen) * kw);
+    for (U32 s = 0; s < plen; ++s) {
+      const U32 node = cpath[s];
+      std::copy_n(tree_k.begin() + U64(node) * kw, kw, pk.begin() + U64(s) * kw);
+      std::copy_n(tree_v.begin() + U64(node) * kw, kw, pv.begin() + U64(s) * kw);
+    }
+    p_kb.write(std::as_bytes(std::span(pk)));
+    p_vb.write(std::as_bytes(std::span(pv)));
+
+    // 1) Compacted: seed bpos history -> append 16 tree rows -> compact(cpath)
+    seed_history(state_k, state_v, bpos);
+    {
+      Encoder e(c, libs, plen, "wi66.attn.compact");
+      const auto app_p = words({qh, kvh, hd, tree_n, bpos, max_context,
+                                page_tokens, physical_pages, qs, 2U * hd, kw, kw,
+                                qs, 2U * hd});
+      auto &da = e.emit("attention_affine4", "omlx_m5_paged_kv_append_affine4_g128",
+                        {.width = 32U, .height = U64(tree_n) * kvh}, {.width = 32U},
+                        {refs(t_kb), refs(t_vb), refs(state_k), refs(state_v), refs(tb)});
+      e.dynamic(da, 5U, app_p);
+      const auto cp_p = words({kvh, hd, page_tokens, bpos, plen, 0U, 0U, 0U});
+      auto &dc = e.emit("attention_affine4", "omlx_m5_paged_kv_compact_affine4_g128",
+                        {.width = 32U, .height = kvh}, {.width = 32U},
+                        {refs(state_k), refs(state_v), refs(tb), refs(apath_b)});
+      e.dynamic(dc, 4U, cp_p);
+      auto prof = e.finish(false);
+      const std::array calls{MetalCommandInvocation{
+          .plan = &prof.plan, .bindings = prof.bindings, .parameters = &prof.parameters}};
+      (void)c.execute_batch(calls);
+    }
+
+    // 2) Reference: seed bpos history -> append only plen accepted rows
+    seed_history(ref_state_k, ref_state_v, bpos);
+    {
+      Encoder e(c, libs, plen, "wi66.attn.compact_ref");
+      const auto app_p = words({qh, kvh, hd, plen, bpos, max_context,
+                                page_tokens, physical_pages, qs, 2U * hd, kw, kw,
+                                qs, 2U * hd});
+      auto &da = e.emit("attention_affine4", "omlx_m5_paged_kv_append_affine4_g128",
+                        {.width = 32U, .height = U64(plen) * kvh}, {.width = 32U},
+                        {refs(p_kb), refs(p_vb), refs(ref_state_k), refs(ref_state_v), refs(tb)});
+      e.dynamic(da, 5U, app_p);
+      auto prof = e.finish(false);
+      const std::array calls{MetalCommandInvocation{
+          .plan = &prof.plan, .bindings = prof.bindings, .parameters = &prof.parameters}};
+      (void)c.execute_batch(calls);
+    }
+
+    // Check active tokens [0 .. bpos + plen - 1] are bit-identical in both K & V!
+    const auto cmp_bytes = [&](const MetalBuffer &a, const MetalBuffer &b, const char *tag) {
+      const auto ba = a.read(0, U64(physical_pages) * page_bytes);
+      const auto bb = b.read(0, U64(physical_pages) * page_bytes);
+      const U64 head_code_bytes = U64(page_tokens) * (hd / 2ULL);
+      const U64 all_codes_bytes = U64(kvh) * head_code_bytes;
+      for (U32 pos = 0; pos < bpos + plen; ++pos) {
+        const U32 lp = pos / page_tokens;
+        const U32 w = pos % page_tokens;
+        const U32 pp = table[lp];
+        for (U32 h = 0; h < kvh; ++h) {
+          for (U32 g = 0; g < hd / 128U; ++g) {
+            const U64 off = U64(pp) * page_bytes + U64(h) * head_code_bytes +
+                            (U64(g) * page_tokens + w) * 64ULL;
+            require(std::memcmp(ba.data() + off, bb.data() + off, 64ULL) == 0,
+                    std::string("WI6.6 KV compact code mismatch ") + tag + " pos=" + std::to_string(pos));
+          }
+          const U64 moff = U64(pp) * page_bytes + all_codes_bytes +
+                           (U64(h) * page_tokens + w) * 16ULL;
+          require(std::memcmp(ba.data() + moff, bb.data() + moff, 16ULL) == 0,
+                  std::string("WI6.6 KV compact meta mismatch ") + tag + " pos=" + std::to_string(pos));
+        }
+      }
+    };
+    cmp_bytes(state_k, ref_state_k, bpos == 58U ? "K@58" : "K@62");
+    cmp_bytes(state_v, ref_state_v, bpos == 58U ? "V@58" : "V@62");
+  }
+
+  return {{"query_heads", qh},
+          {"kv_heads", kvh},
+          {"head_dim", hd},
+          {"tree16_static_tg_bytes", pinfo_tree.static_threadgroup_memory_bytes},
+          {"tree_vs_linear_zero_ulp", true},
+          {"r32_tree_max_ulp", std::max(max_ulp_r32_64, max_ulp_r32_58)},
+          {"kv_compact_page_boundary_bit_exact", true},
+          {"passed", true}};
+}
 }
 int main(int argc,char **argv) {
   try {
@@ -348,7 +752,7 @@ int main(int argc,char **argv) {
     Json out={{"schema","omlx-m5-p06-tf-attention-v1"},{"scope",argc==3?"real target geometry, synthetic KV/queries":"small geometry/page/causal operators"},
       {"cases",cases},{"norm",norm(libs,qh,kvh,hd,rotary)},
       {"full_model_exact_qualified",false},{"m5_performance_qualified",false},{"passed",true}};
-    if(argc==2)out["one_pass_long_hd256"]=one_pass_long_hd256(libs);
+    if(argc==2){out["one_pass_long_hd256"]=one_pass_long_hd256(libs);out["wi66_tree16_attention"]=wi66_tree16_attention(libs);}
     std::cout<<out.dump(2)<<'\n';return 0;
   }catch(const std::exception&e){std::cerr<<"P06-TF: "<<e.what()<<'\n';return 1;}
 }

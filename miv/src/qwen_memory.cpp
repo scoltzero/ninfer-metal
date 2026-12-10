@@ -453,9 +453,9 @@ plan_qwen_forward_memory(const QwenModelConfig &c, U32 max_context,
   append("argmax_partials", 1024ULL);
   append("rms_sq_buf",
          std::max<U64>(
-             8192ULL,
+             16384ULL,
              multiply(add(multiply(U64(c.num_hidden_layers), 2ULL), 16ULL),
-                      64ULL)));
+                      128ULL)));
   append("moe_tg_done_buf",
          std::max<U64>(512ULL,
                        multiply(add(U64(c.num_hidden_layers), 16ULL), 32ULL)));

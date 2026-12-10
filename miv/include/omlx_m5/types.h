@@ -16,6 +16,7 @@
 #include <vector>
 
 #include "omlx_m5/kv_accel.h"
+#include "../../kernels/spec_tree_shared.h"
 
 namespace omlx::m5 {
 

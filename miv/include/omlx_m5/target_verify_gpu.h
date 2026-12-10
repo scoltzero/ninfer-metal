@@ -21,6 +21,7 @@ struct TargetGpuVerifyDecision {
   MetalSubmission submission;
   std::uint64_t host_read_bytes = 0;
   bool compact_cpu_fallback = false;
+  std::vector<std::uint32_t> accepted_path;
 };
 
 struct TargetGpuPendingSelect {
@@ -53,6 +54,13 @@ struct TargetGpuVerifyHandoffBuffers {
   std::uint32_t max_proposal_k = 0;
 };
 
+// [MODEL:Qwen3.8-27B] Phase 6B-2 (WI6.6): GPU tree sampling + lossless path select.
+struct TargetGpuTreeHandoffBuffers {
+  MetalBuffer *sample_rows = nullptr;
+  MetalBuffer *tree_meta = nullptr;
+  MetalBuffer *accepted_path = nullptr;
+};
+
 [[nodiscard]] std::uint64_t
 target_gpu_verify_workspace_bytes(std::uint32_t vocabulary,
                                   SamplingContract contract=SamplingContract::LegacyRejectionV1);
@@ -71,6 +79,17 @@ public:
 
   [[nodiscard]] bool can_enqueue_select(bool use_icb = true) const noexcept;
   [[nodiscard]] TargetGpuVerifyHandoffBuffers handoff_buffers() const noexcept;
+  void bind_tree_inputs(const MetalBuffer *tree_tokens,
+                        const MetalBuffer *tree_rows,
+                        MetalBuffer *accepted_path = nullptr);
+  [[nodiscard]] bool can_enqueue_tree_select(bool use_icb = true) const noexcept;
+  [[nodiscard]] TargetGpuTreeHandoffBuffers tree_handoff_buffers() const noexcept;
+  [[nodiscard]] TargetGpuPreparedSelect
+  prepare_select_tree16(std::uint32_t max_emit, bool use_icb = true);
+  [[nodiscard]] TargetGpuVerifyDecision
+  finish_prepared_select_tree16(TargetGpuPreparedSelect &&prepared,
+                                  bool already_executed,
+                                  MetalSubmission batched_submission = {});
 
   [[nodiscard]] TargetGpuPendingSelect
   enqueue_select(std::span<const SelectorStep> proposals,

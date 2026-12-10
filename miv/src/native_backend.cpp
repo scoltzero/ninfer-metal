@@ -3121,6 +3121,113 @@ public:
       }
     }
 
+    // [MODEL:Qwen3.8-27B] Phase 6B-2 (WI6.6): 16-row hybrid DFlash2 + PLD tree builder.
+    if (speculative && context.capabilities().profile.compute_icb_eligible &&
+        std::filesystem::is_regular_file(
+            slot_draft_libraries / "omlx_m5_dflash_forward.metallib")) {
+      slot_tree_bridges.resize(std::size_t(options.max_concurrency));
+      std::size_t tree_ready_slots = 0U;
+      for (std::size_t s = 0; s < slot_tree_bridges.size(); ++s) {
+        auto &qw = program_at(s);
+        auto *df = draft_at(s);
+        auto *vf = verifier_at(s);
+        if (!qw.supports_tree_verify() || df == nullptr ||
+            !df->supports_tree_draft() || vf == nullptr)
+          continue;
+        const auto df_hb = df->handoff_buffers();
+        const auto q_hb = qw.tree_handoff_buffers();
+        if (!df_hb.sel_ids || !df_hb.sel_scores || !df_hb.sel_projected ||
+            !df_hb.predecessor_codebook || !df_hb.successor_codebook ||
+            !q_hb.tokens || !q_hb.tree_rows || !q_hb.rope_positions ||
+            !q_hb.kv_positions || !q_hb.accepted_path ||
+            df_hb.selector_rank == 0 || df_hb.selector_top_k == 0)
+          continue;
+        vf->bind_tree_inputs(q_hb.tokens, q_hb.tree_rows, q_hb.accepted_path);
+        if (!vf->can_enqueue_tree_select(true))
+          continue;
+        const auto vf_hb = vf->tree_handoff_buffers();
+        if (!vf_hb.sample_rows || !vf_hb.tree_meta)
+          continue;
+        SlotTreeBridge tb;
+        tb.selector_rank = df_hb.selector_rank;
+        tb.selector_top_k = df_hb.selector_top_k;
+        const std::uint32_t max_draft_rows = std::clamp<std::uint32_t>(
+            std::uint32_t(df_hb.sel_ids->size() /
+                          (std::max<std::uint64_t>(1ULL, tb.selector_top_k) *
+                           4ULL)),
+            8U, 16U);
+        tb.draft_width = max_draft_rows;
+        tb.edge_energies = std::make_unique<MetalBuffer>(
+            context.make_buffer(15ULL * 16ULL * 16ULL * 4ULL));
+        tb.edge_energies->zero();
+
+        detail::forward::Encoder e(
+            context, slot_draft_libraries, 16U,
+            "dflash.hybrid.tree16.s" + std::to_string(s) + ".w" +
+                std::to_string(max_draft_rows) + ".v" +
+                std::to_string(config.vocab_size));
+        e.begin_stage("selector_tree_edges");
+        const SelectorTreeEdgesParamsHost init_ep{
+            .vocab = std::uint32_t(config.vocab_size),
+            .rank = tb.selector_rank,
+            .top_k = tb.selector_top_k,
+            .width = max_draft_rows,
+        };
+        const auto ep_raw = std::as_bytes(std::span(&init_ep, 1));
+        auto &ed = e.emit(
+            "dflash_forward", "omlx_m5_selector_tree_edges",
+            {.width = 256ULL, .height = std::uint64_t(max_draft_rows - 1U) * 16ULL},
+            {.width = 256ULL},
+            {detail::forward::Ref{df_hb.sel_ids, 0ULL, df_hb.sel_ids->size()},
+             detail::forward::Ref{df_hb.sel_scores, 0ULL,
+                                  df_hb.sel_scores->size()},
+             detail::forward::Ref{df_hb.sel_projected, 0ULL,
+                                  df_hb.sel_projected->size()},
+             detail::forward::Ref{df_hb.predecessor_codebook,
+                                  df_hb.predecessor_offset,
+                                  df_hb.predecessor_bytes},
+             detail::forward::Ref{df_hb.successor_codebook,
+                                  df_hb.successor_offset,
+                                  df_hb.successor_bytes},
+             detail::forward::Ref{tb.edge_energies.get(), 0ULL,
+                                  tb.edge_energies->size()}});
+        tb.edges_params_offset = e.dynamic(
+            ed, 6U, std::vector<std::byte>(ep_raw.begin(), ep_raw.end()));
+
+        e.begin_stage("selector_build_hybrid_tree16");
+        const HybridTreeBuildParams init_bp{};
+        const auto bp_raw = std::as_bytes(std::span(&init_bp, 1));
+        auto &bt = e.emit(
+            "dflash_forward", "omlx_m5_selector_build_hybrid_tree16",
+            {.width = 32ULL, .height = 1ULL}, {.width = 32ULL},
+            {detail::forward::Ref{df_hb.sel_ids, 0ULL, df_hb.sel_ids->size()},
+             detail::forward::Ref{tb.edge_energies.get(), 0ULL,
+                                  tb.edge_energies->size()},
+             detail::forward::Ref{q_hb.tokens, 0ULL, q_hb.tokens->size()},
+             detail::forward::Ref{q_hb.tree_rows, 0ULL, q_hb.tree_rows->size()},
+             detail::forward::Ref{q_hb.rope_positions, 0ULL,
+                                  q_hb.rope_positions->size()},
+             detail::forward::Ref{q_hb.kv_positions, 0ULL,
+                                  q_hb.kv_positions->size()},
+             detail::forward::Ref{vf_hb.sample_rows, 0ULL,
+                                  vf_hb.sample_rows->size()},
+             detail::forward::Ref{vf_hb.tree_meta, 0ULL,
+                                  vf_hb.tree_meta->size()}});
+        tb.build_params_offset = e.dynamic(
+            bt, 8U, std::vector<std::byte>(bp_raw.begin(), bp_raw.end()));
+        tb.profile = e.finish(true);
+        if (tb.profile.icb.has_value()) {
+          slot_tree_bridges[s] = std::move(tb);
+          ++tree_ready_slots;
+        }
+      }
+      if (tree_ready_slots > 0U) {
+        std::fprintf(stderr,
+                     "[miv] WI6.6 hybrid tree16 bridge ready: %zu/%zu slots\n",
+                     tree_ready_slots, slot_tree_bridges.size());
+      }
+    }
+
     if (bypass_lora != nullptr) {
       std::uint64_t scratch_sum = program->lora_scratch_bytes();
       for (const auto &es : extra_slots) {
@@ -3558,6 +3665,33 @@ public:
       return nullptr;
     }
     return &(*slot_spec_bridges[index]);
+  }
+  struct SelectorTreeEdgesParamsHost {
+    std::uint32_t anchor = 0;
+    std::uint32_t vocab = 0;
+    std::uint32_t rank = 0;
+    std::uint32_t top_k = 0;
+    std::uint32_t width = 0;
+    std::uint32_t pad0 = 0;
+    std::uint32_t pad1 = 0;
+    std::uint32_t pad2 = 0;
+  };
+  static_assert(sizeof(SelectorTreeEdgesParamsHost) == 32);
+  struct SlotTreeBridge {
+    detail::forward::Profile profile;
+    std::unique_ptr<MetalBuffer> edge_energies;
+    std::uint64_t edges_params_offset = 0;
+    std::uint64_t build_params_offset = 0;
+    std::uint32_t selector_rank = 0;
+    std::uint32_t selector_top_k = 0;
+    std::uint32_t draft_width = 16;
+  };
+  SlotTreeBridge *tree_bridge_at(std::size_t index) noexcept {
+    if (index >= slot_tree_bridges.size() ||
+        !slot_tree_bridges[index].has_value()) {
+      return nullptr;
+    }
+    return &(*slot_tree_bridges[index]);
   }
   RequestGpuSampler &request_sampler_at(std::size_t index, bool need_penalties) {
     auto &entry = slot_request_samplers.at(index);
@@ -4484,6 +4618,7 @@ public:
   std::optional<detail::forward::Profile> slot0_trunk_save_profile;
   std::optional<detail::forward::Profile> slot0_trunk_restore_profile;
   std::vector<std::optional<SpecBridgeProfile>> slot_spec_bridges;
+  std::vector<std::optional<SlotTreeBridge>> slot_tree_bridges;
   bool disable_spec_chain = false;
   std::shared_ptr<GpuExecutionArbiter> gpu_arbiter;
   std::uint32_t gpu_arbiter_client_id = 0;
@@ -9639,6 +9774,545 @@ private:
       return std::nullopt;
     }
     flush_pending_post_ttft_prefix_save();
+    const bool pt_on = phase_timing::enabled();
+    const bool cpu_sel =
+        owner_.context.capabilities().profile.probe.apple_gpu_family < 9;
+    const bool has_tree_controls =
+        controls_ &&
+        (request_.sampling.has_penalties() ||
+         request_.grammar_constraint != nullptr ||
+         controls_->forced_token().has_value() ||
+         (controls_->in_thinking() &&
+          controls_->needs_intervention_within(16U)));
+    const bool ple_staging_needed = owner_.qwen4_needs_cpu_ple_staging();
+    const std::uint32_t eff_top_k = sampling_.top_k;
+    const auto remaining_new_tokens =
+        std::uint32_t(request_.max_new_tokens) - produced_;
+    const std::uint32_t max_context_u32 =
+        std::uint32_t(backend_.options_.max_context);
+    const std::uint32_t kv_capacity_u32 =
+        (program().kv_page_pool() != nullptr)
+            ? program().kv_page_pool()->capacity_tokens()
+            : max_context_u32;
+    auto *tree_bridge = owner_.tree_bridge_at(slot_);
+    // [MODEL:Qwen3.8-27B] Phase 6B-2 (WI6.6): B=1 16-row hybrid DFlash2+PLD tree.
+    const bool can_tree_spec =
+        owner_.active_occupied_count() == 1U && !use_verify_parity_t1() &&
+        !cpu_sel && !has_tree_controls && !ple_staging_needed &&
+        !owner_.disable_spec_chain && tree_bridge != nullptr &&
+        tree_bridge->profile.icb.has_value() && verifier() != nullptr &&
+        verifier()->can_enqueue_tree_select(true) &&
+        program().supports_tree_verify() && draft() != nullptr &&
+        draft()->supports_tree_draft() &&
+        (sampling_.temperature <= 0.0F || eff_top_k <= 64U) &&
+        remaining_new_tokens >= 2U &&
+        (program().position() + 16U <= max_context_u32) &&
+        (program().active_kv_tokens() + 16U <= kv_capacity_u32);
+
+    if (!can_tree_spec && pt_on && produced_ <= 1U &&
+        []() noexcept {
+          const char *v = std::getenv("OMLX_M5_DEBUG_SPEC_TREE");
+          return v != nullptr && std::string_view(v) == "1";
+        }()) {
+      std::fprintf(stderr,
+                   "[miv] wi66_tree16 OFF slot=%zu occ=%zu p1=%d cpu=%d htc=%d ple=%d dsc=%d tb=%d vfs=%d qtv=%d dtd=%d tk=%u rem=%u\n",
+                   slot_, owner_.active_occupied_count(),
+                   int(use_verify_parity_t1()), int(cpu_sel),
+                   int(has_tree_controls), int(ple_staging_needed),
+                   int(owner_.disable_spec_chain),
+                   int(tree_bridge != nullptr && tree_bridge->profile.icb.has_value()),
+                   int(verifier() != nullptr && verifier()->can_enqueue_tree_select(true)),
+                   int(program().supports_tree_verify()),
+                   int(draft() != nullptr && draft()->supports_tree_draft()),
+                   eff_top_k, remaining_new_tokens);
+    }
+    if (can_tree_spec) {
+      constexpr std::uint32_t kTreeProposals = 15U;
+      constexpr std::uint32_t kTreeRows = 16U;
+      if (pt_on) {
+        ++pt_.k_hist[kTreeProposals];
+      }
+      RoundCostRecorder cost(backend_.backend_stats_, backend_.stats_mutex_,
+                             kTreeProposals);
+      if (deferred_commit_icb_ != nullptr &&
+          (pending_draft_common_end_ != 0U ||
+           !draft()->can_fuse_context_update(program().position(), false))) {
+        flush_in_flight_commit();
+      }
+      const double pt_prep0 = pt_on ? phase_timing::now_us() : 0.0;
+      prepare_draft_target();
+      const double pt_draft0 = pt_on ? phase_timing::now_us() : 0.0;
+      if (pt_on) {
+        pt_.add(phase_timing::sp_prepare_draft, pt_draft0 - pt_prep0);
+        if (pt_.last_verify_end_us > 0.0)
+          pt_.add(phase_timing::sp_verify_to_draft,
+                  pt_draft0 - pt_.last_verify_end_us);
+      }
+      const auto chain_begin = RoundCostRecorder::Clock::now();
+      const std::uint32_t base_rope_pos = program().position();
+      const std::uint32_t base_kv_pos = program().active_kv_tokens();
+
+      auto draft_prep = cost.measure(RoundCostRecorder::draft, [&] {
+        return draft()->prepare_propose_tree_draft(anchor_, base_rope_pos,
+                                                   draft_coupling_key(), true);
+      });
+      std::uint32_t qwen_cap = kTreeRows;
+      MetalIcbProfile *verify_icb = cost.measure(RoundCostRecorder::verify, [&] {
+        return with_page_pressure([&] {
+          return program().prepare_tree_verify_gpu_tokens(sampling_, &qwen_cap);
+        });
+      });
+      struct TreeVerifyAbortGuard {
+        QwenForward &prog;
+        bool active = true;
+        ~TreeVerifyAbortGuard() {
+          if (active)
+            prog.abort_verify();
+        }
+      } tree_verify_guard{program(), true};
+
+      const NativeQwenState::SelectorTreeEdgesParamsHost ep{
+          .anchor = anchor_,
+          .vocab = std::uint32_t(owner_.config.vocab_size),
+          .rank = tree_bridge->selector_rank,
+          .top_k = tree_bridge->selector_top_k,
+          .width = std::clamp<std::uint32_t>(draft_prep.width, 2U,
+                                             tree_bridge->draft_width),
+      };
+      std::memcpy(tree_bridge->profile.parameter_data.data() +
+                      tree_bridge->edges_params_offset,
+                  &ep, sizeof(ep));
+
+      const auto ckey = make_target_coupling_key(
+          sampling_, SamplingContract::PositionCoupledV1);
+      HybridTreeBuildParams bp{};
+      bp.anchor = anchor_;
+      bp.base_rope_pos = base_rope_pos;
+      bp.base_kv_pos = base_kv_pos;
+      bp.vocab = std::uint32_t(owner_.config.vocab_size);
+      bp.top_k = tree_bridge->selector_top_k;
+      bp.max_width = kTreeRows;
+      bp.max_depth = std::min<std::uint32_t>(15U, remaining_new_tokens - 1U);
+      bp.max_children = 4U;
+      if (effective_prompt_lookup_mode() != PromptLookupMode::Off) {
+        auto &pld = owner_.pld_drafter_at(slot_);
+        const std::uint32_t max_pld_k =
+            std::min<std::uint32_t>(15U, remaining_new_tokens - 1U);
+        const auto pld_prop = pld.propose_with_meta(
+            committed_tokens_, anchor_, max_pld_k, pld_draft_);
+        bp.pld_count = std::min<std::uint32_t>(pld_prop.count, 15U);
+        bp.pld_match_order = pld_prop.matched_order;
+        bp.pld_from_generated = pld_prop.from_generated ? 1U : 0U;
+        bp.pld_raw_count = pld_prop.raw_count;
+        for (std::uint32_t i = 0U; i < bp.pld_count; ++i) {
+          bp.pld_tokens[i] = pld_draft_[i];
+        }
+      }
+      bp.temperature = sampling_.temperature;
+      bp.top_p = sampling_.top_p;
+      bp.min_p = sampling_.min_p;
+      bp.gumbel_sigma = []() noexcept {
+        if (const char *v = std::getenv("OMLX_M5_Q27B_TREE_SIGMA")) {
+          const float sv = std::strtof(v, nullptr);
+          if (std::isfinite(sv) && sv >= 0.05F) {
+            return sv;
+          }
+        }
+        return 1.20F;
+      }();
+      bp.sample_top_k = sampling_.top_k;
+      bp.seed = ckey.seed;
+      bp.purpose = ckey.purpose;
+      std::memcpy(tree_bridge->profile.parameter_data.data() +
+                      tree_bridge->build_params_offset,
+                  &bp, sizeof(bp));
+      tree_bridge->profile.parameters.write("step",
+                                            tree_bridge->profile.parameter_data);
+
+      const std::uint32_t max_emit =
+          std::min<std::uint32_t>(kTreeRows, remaining_new_tokens);
+      auto select_prep = cost.measure(RoundCostRecorder::sampling, [&] {
+        return verifier()->prepare_select_tree16(max_emit, true);
+      });
+
+      MetalIcbProfile *commit_icb = std::exchange(deferred_commit_icb_, nullptr);
+      const bool commit_other =
+          std::exchange(deferred_commit_other_timed_, false);
+      const double pt_sub0 = pt_on ? phase_timing::now_us() : 0.0;
+      auto batch_sub =
+          (commit_icb != nullptr)
+              ? owner_.context.replay_icb_batch(
+                    std::array<MetalIcbProfile *, 5>{
+                        commit_icb, draft_prep.icb,
+                        &(*tree_bridge->profile.icb), verify_icb,
+                        select_prep.icb})
+              : owner_.context.replay_icb_batch(
+                    std::array<MetalIcbProfile *, 4>{
+                        draft_prep.icb, &(*tree_bridge->profile.icb),
+                        verify_icb, select_prep.icb});
+      const double pt_sub1 = pt_on ? phase_timing::now_us() : 0.0;
+      flush_in_flight_commit();
+      const double pt_flush1 = pt_on ? phase_timing::now_us() : 0.0;
+
+      const double est_draft_ms =
+          std::max(1.8, owner_.spec_controller.ema_draft_base_ms()) +
+          0.030 * double(draft_prep.draft_tokens);
+      const double est_draft_gpu_ms = std::max(0.10, est_draft_ms - 0.30);
+      const double total_gpu_ms = batch_sub.timing.gpu_ms;
+      const double commit_gpu_share =
+          (commit_icb != nullptr && total_gpu_ms > 0.0)
+              ? std::min(last_commit_gpu_ms_, total_gpu_ms * 0.05)
+              : 0.0;
+      if (commit_icb != nullptr) {
+        if (pt_on) {
+          pt_.add(phase_timing::sp_commit_gpu, commit_gpu_share * 1000.0);
+        }
+        std::scoped_lock lock(backend_.stats_mutex_);
+        auto &stats = backend_.backend_stats_;
+        stats.spec_commit_gpu_ms += commit_gpu_share;
+        if (commit_other && total_gpu_ms > 0.0) {
+          ++stats.spec_gpu_timed_rounds;
+        }
+      }
+      const double batch_wall_ms =
+          pt_on ? ((pt_sub1 - pt_sub0) * 1e-3) : batch_sub.timing.wall_ms;
+      const double avail_gpu_ms = std::max(0.0, total_gpu_ms - commit_gpu_share);
+      const double draft_gpu_share =
+          avail_gpu_ms > 0.0 ? std::min(est_draft_gpu_ms, avail_gpu_ms * 0.45)
+                             : 0.0;
+      const double select_gpu_share =
+          avail_gpu_ms > 0.0
+              ? std::min(0.14, (avail_gpu_ms - draft_gpu_share) * 0.05)
+              : 0.0;
+      const double verify_gpu_share =
+          std::max(0.0, avail_gpu_ms - draft_gpu_share - select_gpu_share);
+
+      MetalSubmission draft_sub{};
+      draft_sub.timing.gpu_ms = draft_gpu_share;
+      draft_sub.dispatch_count = batch_sub.dispatch_count;
+      auto proposal = cost.measure(RoundCostRecorder::draft, [&] {
+        return draft()->finish_propose(std::move(draft_prep), true, draft_sub);
+      });
+
+      const double chained_wall_ms =
+          RoundCostRecorder::milliseconds(chain_begin);
+      const double subtracted_non_verify_ms =
+          avail_gpu_ms > 0.0
+              ? (commit_gpu_share + draft_gpu_share + select_gpu_share)
+              : std::min(est_draft_gpu_ms, chained_wall_ms * 0.45);
+      const double chained_total_batch_ms =
+          est_draft_ms + std::max(0.1, chained_wall_ms - subtracted_non_verify_ms);
+      const double split_draft_ms = std::min(
+          est_draft_ms, std::max(0.05, chained_wall_ms - 0.1));
+      const double cur_draft_ms = cost.phase_ms(RoundCostRecorder::draft);
+      const double added_draft_ms = std::max(0.0, split_draft_ms - cur_draft_ms);
+      if (added_draft_ms > 0.0) {
+        cost.add_draft(added_draft_ms);
+      }
+      cost.add_verify(std::max(0.0, batch_wall_ms - commit_gpu_share -
+                                        draft_gpu_share - select_gpu_share));
+
+      MetalSubmission ver_sub = batch_sub;
+      ver_sub.timing.gpu_ms = verify_gpu_share;
+      step_ = program().finish_prepared_verify(kTreeRows, std::move(ver_sub));
+      tree_verify_guard.active = false;
+      const double pt_sel0 = pt_on ? phase_timing::now_us() : 0.0;
+      TargetGpuVerifyDecision preselected{};
+      if (!is_hard_aborted() && !is_soft_stopped()) {
+        MetalSubmission sel_sub{};
+        sel_sub.timing.gpu_ms = select_gpu_share;
+        try {
+          preselected = cost.measure(RoundCostRecorder::sampling, [&] {
+            return verifier()->finish_prepared_select_tree16(
+                std::move(select_prep), true, std::move(sel_sub));
+          });
+        } catch (...) {
+          program().abort_verify();
+          throw;
+        }
+      }
+      if (pt_on) {
+        const double pt_fin1 = phase_timing::now_us();
+        const double sel_host_us = pt_fin1 - pt_sel0;
+        const double net_host_us =
+            std::max(0.0, (pt_fin1 - pt_draft0) - (pt_flush1 - pt_sub1) -
+                              sel_host_us);
+        const double draft_host_us =
+            std::min(split_draft_ms * 1000.0, net_host_us);
+        pt_.add(phase_timing::sp_draft_host, draft_host_us);
+        pt_.add(phase_timing::sp_draft_gpu,
+                proposal.submission.timing.gpu_ms * 1000.0);
+        pt_.add(phase_timing::sp_verify_host,
+                std::max(0.0, net_host_us - draft_host_us));
+        pt_.add(phase_timing::sp_select, sel_host_us);
+        pt_.add(phase_timing::sp_select_gpu, select_gpu_share * 1000.0);
+        pt_.add(phase_timing::sp_verify_gpu, verify_gpu_share * 1000.0);
+        if (batch_sub.timing.host_commit_s > 0.0 &&
+            batch_sub.timing.gpu_start_s >= batch_sub.timing.host_commit_s) {
+          pt_.add(phase_timing::sp_verify_queue,
+                  (batch_sub.timing.gpu_start_s -
+                   batch_sub.timing.host_commit_s) *
+                      1e6);
+        }
+        if (batch_sub.timing.gpu_end_s > 0.0 &&
+            batch_sub.timing.host_wake_s >= batch_sub.timing.gpu_end_s) {
+          pt_.add(phase_timing::sp_verify_wake,
+                  (batch_sub.timing.host_wake_s - batch_sub.timing.gpu_end_s) *
+                      1e6);
+        }
+        pt_.add(phase_timing::sp_flush_commit, pt_flush1 - pt_sub1);
+        pt_.last_verify_end_us = pt_fin1;
+      }
+      record_spec_step(kTreeProposals, kTreeProposals);
+
+      {
+        std::scoped_lock lock(backend_.stats_mutex_);
+        auto &stats = backend_.backend_stats_;
+        ++stats.spec_rounds;
+        ++stats.spec_target_verify_calls;
+        stats.spec_proposal_tokens += kTreeProposals;
+        stats.short_matrix_calls +=
+            proposal.short_matrix_calls + step_.short_matrix_calls;
+        stats.short_lane_calls +=
+            proposal.short_lane_calls + step_.short_lane_calls;
+        stats.spec_context_rows_projected += proposal.context_rows_projected;
+        stats.spec_context_rows_reused += proposal.context_rows_reused;
+        stats.spec_context_rows_launched += proposal.context_rows_launched;
+        stats.spec_host_read_bytes += step_.host_read_bytes +
+                                      proposal.host_read_bytes +
+                                      preselected.host_read_bytes;
+        stats.spec_draft_gpu_ms += proposal.submission.timing.gpu_ms;
+        stats.spec_verify_gpu_ms += step_.submission.timing.gpu_ms;
+        stats.spec_verify_selector_gpu_ms += preselected.submission.timing.gpu_ms;
+        stats.actual_t = stats.actual_m = kTreeRows;
+        stats.actual_k = kTreeProposals;
+      }
+
+      if (is_hard_aborted()) {
+        program().abort_verify();
+        return ExecutionResult{.kind = EventKind::aborted,
+                               .finish_reason = "cancelled"};
+      }
+      if (is_soft_stopped()) {
+        program().abort_verify();
+        return handle_soft_stop();
+      }
+
+      const auto &verified = preselected.verification;
+      if (bp.pld_count > 0U && !verified.licensed_outputs.empty() &&
+          std::uint32_t(verified.licensed_outputs[0]) != bp.pld_tokens[0] &&
+          slot_ < owner_.slot_pld_drafters.size()) {
+        std::array<std::uint32_t, PromptLookupDrafter::kFallbackN> pld_ctx{};
+        const std::size_t take_n = std::min<std::size_t>(
+            committed_tokens_.size(), PromptLookupDrafter::kFallbackN - 1U);
+        const std::size_t tail_off = committed_tokens_.size() - take_n;
+        for (std::size_t i = 0U; i < take_n; ++i) {
+          pld_ctx[i] = committed_tokens_[tail_off + i];
+        }
+        pld_ctx[take_n] = anchor_;
+        owner_.pld_drafter_at(slot_).record_rejection(
+            std::span<const std::uint32_t>(pld_ctx).first(take_n + 1U),
+            bp.pld_tokens[0]);
+      }
+      const double pt_commit_ms0 = cost.phase_ms(RoundCostRecorder::replay);
+      auto count = publisher_.preview_count(verified.licensed_outputs);
+      if (controls_ && count > 0U) {
+        auto probe_ctrl = *controls_;
+        for (std::size_t i = 0U; i < count; ++i) {
+          probe_ctrl.accept(verified.licensed_outputs[i]);
+          if (probe_ctrl.forced_token().has_value() ||
+              (probe_ctrl.in_thinking() &&
+               probe_ctrl.needs_intervention_within(1U))) {
+            count = i + 1U;
+            break;
+          }
+        }
+      }
+      const bool terminal_round =
+          (count < verified.licensed_outputs.size()) ||
+          (produced_ + count >= std::uint32_t(request_.max_new_tokens));
+      const bool selector_timed = preselected.submission.timing.gpu_ms > 0.0;
+      const bool other_timed =
+          step_.submission.timing.gpu_ms > 0.0 && selector_timed &&
+          proposal.submission.timing.gpu_ms > 0.0;
+      const bool need_kv_evict_sync =
+          owner_.kv_accel_resolution.p1_actkv_enabled &&
+          program().kv_page_pool() != nullptr &&
+          program().kv_page_pool()->active_kv_tokens() + std::uint32_t(count) >
+              owner_.kv_accel_resolution.resolved_budget_tokens;
+      // [MODEL:Qwen3.8-27B] Critical page-release guard: if accepted path stops
+      // in an earlier 64-token page than row 15, finish_commit_tree_prefix
+      // frees the tail page, so KV compaction must complete before page reuse.
+      const bool kv_compact_needs_sync =
+          (count > 1U) &&
+          (((base_kv_pos + std::uint32_t(count) - 1U) >> 6U) <
+           ((base_kv_pos + 15U) >> 6U));
+      const bool single_model_arb =
+          owner_.gpu_arbiter == nullptr ||
+          owner_.gpu_arbiter->registered_model_count() <= 1U;
+      MetalIcbProfile *async_commit_icb = nullptr;
+      if (!terminal_round && !need_kv_evict_sync && !kv_compact_needs_sync &&
+          count > 0 && single_model_arb) {
+        async_commit_icb = cost.measure(RoundCostRecorder::replay, [&] {
+          return program().prepare_commit_tree_prefix(std::uint32_t(count));
+        });
+      }
+      if (async_commit_icb != nullptr) {
+        if (q27b_defer_commit_chain_enabled()) {
+          (void)cost.measure(RoundCostRecorder::replay, [&] {
+            return program().finish_commit_tree_prefix(std::uint32_t(count),
+                                                       true);
+          });
+          deferred_commit_icb_ = async_commit_icb;
+          deferred_commit_other_timed_ = other_timed;
+        } else {
+          auto pend_c = cost.measure(RoundCostRecorder::replay, [&] {
+            return owner_.context.replay_icb_async(*async_commit_icb);
+          });
+          (void)cost.measure(RoundCostRecorder::replay, [&] {
+            return program().finish_commit_tree_prefix(std::uint32_t(count),
+                                                       true);
+          });
+          in_flight_commit_ = InFlightCommit{
+              .pending = std::move(pend_c),
+              .other_phases_gpu_timed = other_timed};
+        }
+        cost.mark_committed(std::uint32_t(count));
+        std::scoped_lock lock(backend_.stats_mutex_);
+        auto &stats = backend_.backend_stats_;
+        ++stats.spec_replay_calls;
+        const std::size_t acc_n =
+            std::min(count, std::size_t(verified.accepted_proposals));
+        stats.spec_accepted_tokens += acc_n;
+        ++stats.spec_accept_hist[std::min<std::size_t>(
+            acc_n, stats.spec_accept_hist.size() - 1U)];
+      } else {
+        auto commit = cost.measure(RoundCostRecorder::replay, [&] {
+          return program().commit_tree_prefix(std::uint32_t(count));
+        });
+        if (commit.timing.gpu_ms > 0.0) {
+          last_commit_gpu_ms_ = commit.timing.gpu_ms;
+        }
+        cost.mark_committed(std::uint32_t(count));
+        std::scoped_lock lock(backend_.stats_mutex_);
+        auto &stats = backend_.backend_stats_;
+        ++stats.spec_replay_calls;
+        if (other_timed && (count == 0 || commit.timing.gpu_ms > 0))
+          ++stats.spec_gpu_timed_rounds;
+        const std::size_t acc_n =
+            std::min(count, std::size_t(verified.accepted_proposals));
+        stats.spec_accepted_tokens += acc_n;
+        ++stats.spec_accept_hist[std::min<std::size_t>(
+            acc_n, stats.spec_accept_hist.size() - 1U)];
+        stats.spec_commit_gpu_ms += commit.timing.gpu_ms;
+        if (pt_on)
+          pt_.add(phase_timing::sp_commit_gpu, commit.timing.gpu_ms * 1000.0);
+      }
+      if (pt_on) {
+        ++pt_.accept_hist[std::min<std::size_t>(
+            std::min(count, std::size_t(verified.accepted_proposals)), 15U)];
+        pt_.add(phase_timing::sp_commit,
+                (cost.phase_ms(RoundCostRecorder::replay) - pt_commit_ms0) *
+                    1000.0);
+      }
+      const double pt_book0 = pt_on ? phase_timing::now_us() : 0.0;
+      const std::size_t acc_n =
+          std::min(count, std::size_t(verified.accepted_proposals));
+      {
+        auto &rstats = request_stats_;
+        const bool eligible =
+            count == verified.licensed_outputs.size() &&
+            (!controls_ || !controls_->needs_intervention_within(16U));
+        if (rstats.draft_proposed == 0U) {
+          rstats.draft_first_projected = proposal.context_rows_projected;
+          rstats.draft_first_reused = proposal.context_rows_reused;
+          rstats.first_draft_positions.observe(kTreeProposals,
+                                               verified.accepted_proposals,
+                                               verified.used_correction,
+                                               eligible);
+        }
+        rstats.draft_positions.observe(kTreeProposals,
+                                       verified.accepted_proposals,
+                                       verified.used_correction, eligible);
+        if (controls_ && controls_->in_thinking()) {
+          rstats.thinking_draft_positions.observe(kTreeProposals,
+                                                  verified.accepted_proposals,
+                                                  verified.used_correction,
+                                                  eligible);
+        }
+        rstats.draft_proposed += kTreeProposals;
+        rstats.draft_accepted += acc_n;
+        rstats.draft_committed += count;
+        rstats.max_verify_rows =
+            std::max<std::uint32_t>(rstats.max_verify_rows, kTreeRows);
+        rstats.async_commits += (async_commit_icb != nullptr);
+        rstats.speculative_wall_ms += cost.wall_ms();
+        rstats.draft_wall_ms += cost.phase_ms(RoundCostRecorder::draft);
+        rstats.verify_wall_ms += cost.phase_ms(RoundCostRecorder::verify);
+        rstats.selector_wall_ms += cost.phase_ms(RoundCostRecorder::sampling);
+        rstats.replay_wall_ms += cost.phase_ms(RoundCostRecorder::replay);
+      }
+
+      std::vector<std::uint32_t> committed_step;
+      committed_step.reserve(count);
+      if (count > 0U) {
+        committed_step.push_back(anchor_);
+        for (std::size_t i = 1U; i < count; ++i) {
+          committed_step.push_back(
+              std::uint32_t(verified.licensed_outputs[i - 1U]));
+        }
+      }
+      on_decode_settled(committed_step,
+                        /*allow_sync_kv_boundary=*/(async_commit_icb == nullptr));
+      const bool unclipped =
+          (count == verified.licensed_outputs.size()) &&
+          (produced_ + count < std::uint32_t(request_.max_new_tokens));
+      const double obs_draft_ms = est_draft_ms;
+      const double obs_verify_ms =
+          std::max(0.1, chained_total_batch_ms - obs_draft_ms);
+      owner_.spec_controller.observe_round(
+          slot_, kTreeProposals, verified.accepted_proposals, unclipped,
+          obs_draft_ms, obs_verify_ms,
+          cost.phase_ms(RoundCostRecorder::sampling) +
+              cost.phase_ms(RoundCostRecorder::replay),
+          kTreeRows, proposal.context_rows_projected > 16U);
+
+      if (is_hard_aborted()) {
+        drain_in_flight_commit();
+        return ExecutionResult{.kind = EventKind::aborted,
+                               .finish_reason = "cancelled"};
+      }
+      if (is_soft_stopped()) {
+        return handle_soft_stop();
+      }
+      const double pt_pub0 = pt_on ? phase_timing::now_us() : 0.0;
+      if (pt_on)
+        pt_.add(phase_timing::sp_bookkeep, pt_pub0 - pt_book0);
+      const bool stopped = cost.measure(RoundCostRecorder::publish, [&] {
+        for (std::size_t i = 0; i < count; ++i)
+          if (!publish_token(verified.licensed_outputs[i]))
+            return true;
+        if (produced_ + count == std::uint32_t(request_.max_new_tokens))
+          publisher_.finish();
+        return false;
+      });
+      if (pt_on)
+        pt_.add(phase_timing::sp_publish, phase_timing::now_us() - pt_pub0);
+      cost.finish(std::uint32_t(count));
+      if (stopped) {
+        flush_in_flight_commit();
+        return ExecutionResult{.finish_reason = "stop"};
+      }
+      produced_ += std::uint32_t(count);
+      anchor_ = std::uint32_t(verified.licensed_outputs.at(count - 1));
+      if (produced_ == std::uint32_t(request_.max_new_tokens)) {
+        flush_in_flight_commit();
+        publisher_.finish();
+        return ExecutionResult{};
+      }
+      return std::nullopt;
+    }
+
     if (!use_verify_parity_t1() &&
         effective_prompt_lookup_mode() != PromptLookupMode::Off &&
         verifier() != nullptr &&
@@ -9650,7 +10324,6 @@ private:
         return pld_out;
       }
     }
-    const bool pt_on = phase_timing::enabled();
     const double pt_ctl0 = pt_on ? phase_timing::now_us() : 0.0;
     const auto spec_query = make_spec_query();
     const auto decision =
@@ -9682,16 +10355,12 @@ private:
     bool pipelined_vs = false;
     double chained_total_batch_ms = 0.0;
 
-    const bool cpu_sel =
-        owner_.context.capabilities().profile.probe.apple_gpu_family < 9;
     const bool tokens_only = k ? dflash_tokens_only() : false;
     const bool has_controls =
         controls_ &&
         (request_.sampling.has_penalties() ||
          request_.grammar_constraint != nullptr ||
          controls_->needs_intervention_within(k + 1U));
-    const bool ple_staging_needed = owner_.qwen4_needs_cpu_ple_staging();
-    const std::uint32_t eff_top_k = sampling_.top_k;
     auto *bridge = owner_.spec_bridge_at(slot_);
     const bool can_chain_spec =
         owner_.active_occupied_count() == 1U && k > 0U && !cpu_sel &&

@@ -320,6 +320,34 @@ inline bool dflash_k15_enabled(const DFlash2ModelConfig &c) noexcept {
          c.layer_count == 5u;
 }
 
+inline bool is_q27b_dflash_cfg(const DFlash2ModelConfig &c) noexcept {
+  return c.hidden_size == 5120u && c.intermediate_size == 17408u &&
+         c.layer_count == 5u;
+}
+
+inline bool dflash_spec_tree_disabled() noexcept {
+  const char *env = std::getenv("OMLX_M5_DISABLE_Q27B_SPEC_TREE");
+  return env != nullptr && std::string_view(env) == "1";
+}
+
+// [MODEL:Qwen3.8-27B] Phase 6B-2 (WI6.6 v2): Unlock depth up to 15 (width=16)
+// for Qwen3.8-27B hybrid DFlash2+PLD tree unless rolled back.
+inline U32 q27b_tree_draft_depth() noexcept {
+  if (const char *env = std::getenv("OMLX_M5_Q27B_TREE_DRAFT_DEPTH")) {
+    const long v = std::strtol(env, nullptr, 10);
+    if (v >= 7L && v <= 15L) {
+      return U32(v);
+    }
+  }
+  return 15U;
+}
+
+inline bool dflash_wide_tree_enabled(const DFlash2ModelConfig &c) noexcept {
+  return dflash_k15_enabled(c) ||
+         (is_q27b_dflash_cfg(c) && !dflash_spec_tree_disabled() &&
+          q27b_tree_draft_depth() > 7U);
+}
+
 QwenForwardMemoryPlan plan_dflash_forward_memory(const DFlash2ModelConfig &c,
                                                  U32 max_context) {
   if (!max_context || !c.hidden_size || c.head_dim > 256 || c.head_dim % 2 ||
@@ -336,7 +364,7 @@ QwenForwardMemoryPlan plan_dflash_forward_memory(const DFlash2ModelConfig &c,
     plan.workspace_bytes += count;
     plan.largest_buffer_bytes = std::max(plan.largest_buffer_bytes, count);
   };
-  const U32 max_w = dflash_k15_enabled(c) ? 16U : 8U;
+  const U32 max_w = dflash_wide_tree_enabled(c) ? 16U : 8U;
   U64 h = c.hidden_size, q = c.query_heads * c.head_dim,
       kv = c.key_value_heads * c.head_dim;
   add("tokens", max_w, 1, 4);
@@ -410,7 +438,7 @@ public:
         linear_policy(linear_policy), sampling_contract(sampling_contract) {
     (void)sampling_contract_name(sampling_contract);
     const auto &cfg = config;
-    max_w = dflash_k15_enabled(cfg) ? 16U : 8U;
+    max_w = dflash_wide_tree_enabled(cfg) ? 16U : 8U;
     h = cfg.hidden_size;
     q = cfg.query_heads * cfg.head_dim;
     kv = cfg.key_value_heads * cfg.head_dim;
@@ -441,6 +469,8 @@ public:
     sel_scores_buf = get("selector_scores").buffer;
     sel_probs_buf = get("selector_probabilities").buffer;
     sel_proj_buf = get("selector_projected").buffer;
+    pred_codebook_ref = data("candidate_selector.predecessor_codebook");
+    succ_codebook_ref = data("candidate_selector.successor_codebook");
     const_cast<MetalBuffer *>(get("zero").buffer)
         ->write(std::vector<std::byte>(256));
     cached_slots.resize(std::min(max_context, cfg.sliding_window));
@@ -791,12 +821,16 @@ public:
     }
 
     // [MODEL:Qwen3.8-27B] Unlock ctx16 fused DFlash2 context projection when max_w > 8
-    // so K=11/15 rounds accepting >= 9 tokens stay inside the single-ICB spec chain.
+    // or when 16-row hybrid speculative tree + same-tree PLD is active.
     const bool disable_ctx16 = []() noexcept {
       const char *v = std::getenv("OMLX_M5_DISABLE_Q27B_DFLASH_FUSED_CTX16");
       return v != nullptr && std::string_view(v) == "1";
     }();
-    const bool allow_ctx16 = (max_w > 8U) && (max_context >= 16U) && !disable_ctx16;
+    const bool tree_draft_enabled =
+        is_q27b_dflash_cfg(cfg) && !dflash_spec_tree_disabled();
+    const bool allow_ctx16 =
+        ((max_w > 8U) || tree_draft_enabled) &&
+        (max_context >= 16U) && !disable_ctx16;
     fused_profiles.reserve(allow_ctx16 ? 5U : 4U);
     fused_cpu_profiles.reserve(allow_ctx16 ? 5U : 4U);
     for (U32 ctx_cap : {1U, 2U, 4U, 8U, 16U}) {
@@ -817,6 +851,16 @@ public:
       install_icb(fused_profiles.back().profile);
       fused_cpu_profiles.push_back(compile_fused(max_small_ctx, false));
       install_icb(fused_cpu_profiles.back().profile);
+    }
+    if (tree_draft_enabled) {
+      tree_profile = compile_tree_draft();
+      install_icb(tree_profile);
+      tree_fused_profiles.reserve(fused_profiles.size());
+      for (const auto &fp : fused_profiles) {
+        tree_fused_profiles.push_back(
+            compile_fused_tree_draft(fp.context_capacity));
+        install_icb(tree_fused_profiles.back().profile);
+      }
     }
   }
   Ref get(const std::string &name) const { return refs.at(name); }
@@ -1639,7 +1683,8 @@ public:
     }
     return gather_offset + 12ULL;
   }
-  U64 encode_backbone_body(Encoder &e, bool gpu_selector) {
+  U64 encode_backbone_body(Encoder &e, bool gpu_selector,
+                           bool skip_selector_finish = false) {
     e.begin_stage("draft_backbone");
     if (spinquant_r1_cache) {
       embedding_lookup(e, embedding, get("tokens"), get("spinquant_tmp"),
@@ -1929,6 +1974,8 @@ public:
         {get("selector_partial_ids"), get("selector_partial_scores"),
          get("selector_ids"), get("selector_scores")});
     e.dynamic(stage2, 4, params);
+    if (skip_selector_finish)
+      return 0;
     e.begin_stage("selector_finish");
     const U64 sel_finish_tptg =
         std::clamp<U64>(U64((config.selector_top_k + 3u) & ~3u) * 32ULL, 256ULL,
@@ -1949,6 +1996,45 @@ public:
       keyed_off = e.dynamic(select, 9,
                             std::vector<std::byte>(sizeof(SelectorPositionKey)));
     return keyed_off;
+  }
+  Profile compile_tree_draft() {
+    Encoder e(
+        context, directory, max_w,
+        std::string("dflash.tree.gpu") +
+            (sampling_contract == SamplingContract::PositionCoupledV1
+                 ? ".position-coupled-v1"
+                 : "") +
+            (linear_policy == LinearNumericPolicy::RowExactPortableV1
+                 ? ".linear-row-exact-v1"
+                 : "") +
+            plan_key_suffix());
+    (void)encode_backbone_body(e, /*gpu_selector=*/true,
+                               /*skip_selector_finish=*/true);
+    return e.finish();
+  }
+  FusedProfile compile_fused_tree_draft(U32 ctx_capacity) {
+    Encoder e(
+        context, directory, ctx_capacity,
+        std::string("dflash.tree.fused.gpu.ctx") +
+            std::to_string(ctx_capacity) +
+            (sampling_contract == SamplingContract::PositionCoupledV1
+                 ? ".position-coupled-v1"
+                 : "") +
+            (linear_policy == LinearNumericPolicy::RowExactPortableV1
+                 ? ".linear-row-exact-v1"
+                 : "") +
+            plan_key_suffix());
+    const U64 gather_ring_off = encode_context_body(e, ctx_capacity);
+    const std::size_t ctx_patches = e.profile.patches.size();
+    e.clear_dynamic_parameter_cache();
+    e.profile.capacity = max_w;
+    (void)encode_backbone_body(e, /*gpu_selector=*/true,
+                               /*skip_selector_finish=*/true);
+    return {.profile = e.finish(),
+            .context_capacity = ctx_capacity,
+            .context_patch_count = ctx_patches,
+            .gather_ring_offset = gather_ring_off,
+            .keyed_sampling_offset = 0ULL};
   }
   Profile compile(bool gpu_selector, U64 &out_keyed_offset) {
     Encoder e(
@@ -2960,6 +3046,7 @@ public:
   const MetalBuffer *sel_scores_buf = nullptr;
   const MetalBuffer *sel_probs_buf = nullptr;
   const MetalBuffer *sel_proj_buf = nullptr;
+  Ref pred_codebook_ref{}, succ_codebook_ref{};
   U32 pb_max_b = 0;
   std::vector<std::unique_ptr<MetalBuffer>> pb_buffers;
   std::map<std::string, Ref> pb_refs;
@@ -2972,10 +3059,11 @@ public:
   const MetalBuffer *pb_sel_proj_buf = nullptr;
   std::deque<PackedDraftProfile> packed_cache_;
   std::vector<float> selector, predecessor, successor;
-  Profile profile, cpu_profile;
+  Profile profile, cpu_profile, tree_profile;
   std::vector<ContextProfile> context_profiles;
   std::vector<FusedProfile> fused_profiles;
   std::vector<FusedProfile> fused_cpu_profiles;
+  std::vector<FusedProfile> tree_fused_profiles;
   struct CachedContextSlot {
     bool valid = false;
     U32 position = 0;
@@ -3061,6 +3149,225 @@ public:
   Ref draft_attn_partial_out;
   Ref draft_attn_partial_lse;
   std::shared_ptr<DFlashSpinQuantR1Cache> spinquant_r1_cache;
+
+  DFlashPreparedProposal prepare_propose_internal(
+      U32 anchor, U32 context_tokens, U32 draft_tokens,
+      const SamplingCouplingKey &sampling, bool use_icb, bool inspect_tensors,
+      bool cpu_selector, bool tokens_only, bool tree_mode) {
+    auto &p = *this;
+    const auto &c = p.config;
+    const float temperature = sampling.temperature;
+    const U64 seed = sampling.seed;
+    if (anchor >= c.vocabulary_size || !context_tokens ||
+        context_tokens > p.max_context || !draft_tokens ||
+        draft_tokens >= p.max_w ||
+        (p.max_w <= 8u && draft_tokens + 1 > c.block_size) ||
+        !std::isfinite(temperature) || temperature < 0)
+      throw std::invalid_argument("DFlash proposal request invalid");
+    if (tree_mode && !p.tree_profile.icb.has_value())
+      throw std::logic_error("DFlash tree draft profile unavailable");
+
+    if (p.context_projection_pending)
+      p.invalidate_projection();
+    const bool use_epoch_fast_path = (p.target_epoch != 0 && !inspect_tensors);
+    if (use_epoch_fast_path) {
+      if (p.cached_epoch != 0 && p.cached_epoch != p.target_epoch) {
+        p.invalidate_projection();
+      }
+      p.cached_epoch = p.target_epoch;
+    }
+    if (context_tokens < p.frontier)
+      throw std::invalid_argument("DFlash context rewound without reset");
+
+    U32 width = draft_tokens + 1;
+    DFlashPreparedProposal prep;
+    prep.anchor = anchor;
+    prep.context_tokens = context_tokens;
+    prep.draft_tokens = draft_tokens;
+    prep.width = width;
+    prep.sampling = sampling;
+    prep.sampling.contract = p.sampling_contract;
+    if (p.sampling_contract == SamplingContract::PositionCoupledV1) {
+      prep.sampling.purpose = target_sampling_purpose;
+    }
+    prep.inspect_tensors = inspect_tensors;
+    prep.cpu_selector = cpu_selector;
+    prep.tokens_only = tokens_only;
+    prep.tree_mode = tree_mode;
+    auto &result = prep.partial;
+    const U32 first = p.first_context_row(context_tokens);
+    p.ensure_local_rope_anchor(context_tokens, first);
+    if (p.cached_begin > first)
+      p.invalidate_projection(first);
+    const U32 local_ctx = context_tokens - p.rope_base;
+    const U64 row_bytes = p.feature_row_bytes;
+    const U32 cache_cap = U32(p.cached_slots.size());
+    const auto physical_row = [&](U32 pos) -> U32 {
+      return p.feature_ring_rows ? (pos % p.feature_ring_rows) : pos;
+    };
+
+    if (!use_epoch_fast_path && p.frontier > first && cache_cap > 0 &&
+        row_bytes > 0) {
+      const U32 verify_end = std::min(p.frontier, context_tokens);
+      for (U32 pos = first; pos < verify_end; ++pos) {
+        const auto &slot = p.cached_slots[pos % cache_cap];
+        const U32 phys = physical_row(pos);
+        const auto row_span = p.features.buffer->view(
+            p.features.offset + U64(phys) * row_bytes, row_bytes);
+        const auto [lo, hi] = hash_feature_row(row_span);
+        if (!slot.valid || slot.position != pos || slot.lo != lo ||
+            slot.hi != hi) {
+          p.frontier = pos;
+          break;
+        }
+      }
+    }
+
+    U32 begin = std::max(first, p.frontier);
+    result.context_rows_projected = context_tokens - begin;
+    result.context_rows_reused = begin - first;
+
+    const auto record_crc_range = [&](U32 start_pos, U32 count) {
+      if (!use_epoch_fast_path && cache_cap > 0 && row_bytes > 0) {
+        for (U32 r = 0; r < count; ++r) {
+          const U32 pos = start_pos + r;
+          const U32 phys = physical_row(pos);
+          const auto row_span = p.features.buffer->view(
+              p.features.offset + U64(phys) * row_bytes, row_bytes);
+          const auto [lo, hi] = hash_feature_row(row_span);
+          p.cached_slots[pos % cache_cap] = {true, pos, lo, hi};
+        }
+      }
+    };
+
+    auto &fused_table = tree_mode
+                            ? p.tree_fused_profiles
+                            : (cpu_selector ? p.fused_cpu_profiles
+                                            : p.fused_profiles);
+    const U32 max_fused_cap =
+        fused_table.empty() ? 0U : fused_table.back().context_capacity;
+    while (begin < context_tokens &&
+           (context_tokens - begin > max_fused_cap || max_fused_cap == 0U)) {
+      const U32 remaining = context_tokens - begin;
+      U32 count = std::min({1024U, remaining, c.sliding_window});
+      p.context_projection_pending = true;
+      auto [submission, capacity] =
+          p.update_context(count, begin, begin - p.rope_base, use_icb);
+      result.submission.timing.gpu_ms += submission.timing.gpu_ms;
+      result.submission.dispatch_count += submission.dispatch_count;
+      result.context_rows_launched += capacity;
+      record_crc_range(begin, count);
+      p.record_projection(begin, begin + count);
+      begin += count;
+    }
+
+    std::array<U32, 16> tokens{};
+    tokens.fill(c.mask_token_id);
+    tokens[0] = anchor;
+    p.tokens_buf->write(std::as_bytes(std::span(tokens).first(p.max_w)));
+
+    SelectorParams selector_params{
+        .vocab = c.vocabulary_size,
+        .hidden = c.hidden_size,
+        .rank = c.selector_rank,
+        .top_k = c.selector_top_k,
+        .blocks =
+            U32((U64(c.vocabulary_size) + selector_chunk - 1) / selector_chunk),
+        .groups = U32((U64(c.vocabulary_size) + selector_chunk * 32 - 1) /
+                      (selector_chunk * 32)),
+        .width = width,
+        .anchor = anchor,
+        .position = context_tokens,
+        .temperature = temperature};
+    for (U32 t = 0; t < draft_tokens; ++t)
+      selector_params.uniforms[t] =
+          float(candidate_selector_uniform(seed, U64(context_tokens) + t));
+
+    if (begin < context_tokens) {
+      const U32 rem = context_tokens - begin;
+      auto found =
+          std::find_if(fused_table.begin(), fused_table.end(),
+                       [rem](const Impl::FusedProfile &fp) {
+                         return rem <= fp.context_capacity;
+                       });
+      if (found == fused_table.end())
+        throw std::out_of_range("DFlash fused context update capacity");
+      auto &fp = *found;
+      auto &fprof = fp.profile;
+      const U64 gather_base_off = fp.gather_ring_offset - 12ULL;
+      const U32 local_begin = begin - p.rope_base;
+      for (std::size_t idx = 0; idx < fp.context_patch_count; ++idx) {
+        const auto &patch = fprof.patches[idx];
+        const U32 value =
+            patch.position
+                ? ((patch.offset == gather_base_off) ? begin : local_begin)
+                : rem * patch.multiplier;
+        std::memcpy(fprof.parameter_data.data() + patch.offset + patch.word * 4,
+                    &value, 4);
+      }
+      std::memcpy(fprof.parameter_data.data() + fp.gather_ring_offset,
+                  &p.feature_ring_rows, 4);
+      for (std::size_t idx = fp.context_patch_count; idx < fprof.patches.size();
+           ++idx) {
+        const auto &patch = fprof.patches[idx];
+        const U32 value = patch.position ? local_ctx : width * patch.multiplier;
+        std::memcpy(fprof.parameter_data.data() + patch.offset + patch.word * 4,
+                    &value, 4);
+      }
+      if (!cpu_selector) {
+        std::memcpy(fprof.parameter_data.data() + fprof.sampling_offset,
+                    &selector_params, sizeof(selector_params));
+        if (!tree_mode &&
+            p.sampling_contract == SamplingContract::PositionCoupledV1) {
+          SelectorPositionKey key = make_selector_position_key(
+              prep.sampling, U64(context_tokens) + 1ULL);
+          key.pad = (tokens_only && !inspect_tensors) ? 1U : 0U;
+          std::memcpy(fprof.parameter_data.data() + fp.keyed_sampling_offset,
+                      &key, sizeof(key));
+        }
+      }
+      fprof.parameters.write("step", fprof.parameter_data);
+      record_crc_range(begin, rem);
+      result.context_rows_launched += fp.context_capacity;
+      prep.context_projection_begin = begin;
+      p.context_projection_pending = true;
+      result.short_matrix_calls = fprof.short_matrix_calls;
+      result.short_lane_calls = fprof.short_lane_calls;
+      prep.execution_profile = &fprof;
+      if (use_icb && fprof.icb) {
+        prep.icb = &(*fprof.icb);
+      }
+      return prep;
+    }
+
+    auto &profile = tree_mode
+                        ? p.tree_profile
+                        : (cpu_selector ? p.cpu_profile : p.profile);
+    for (const auto &patch : profile.patches) {
+      U32 value = patch.position ? local_ctx : width * patch.multiplier;
+      std::memcpy(profile.parameter_data.data() + patch.offset + patch.word * 4,
+                  &value, 4);
+    }
+    if (!cpu_selector)
+      std::memcpy(profile.parameter_data.data() + profile.sampling_offset,
+                  &selector_params, sizeof(selector_params));
+    if (!tree_mode && !cpu_selector &&
+        p.sampling_contract == SamplingContract::PositionCoupledV1) {
+      SelectorPositionKey key =
+          make_selector_position_key(prep.sampling, U64(context_tokens) + 1ULL);
+      key.pad = (tokens_only && !inspect_tensors) ? 1U : 0U;
+      std::memcpy(profile.parameter_data.data() + p.keyed_sampling_offset, &key,
+                  sizeof(key));
+    }
+    profile.parameters.write("step", profile.parameter_data);
+    result.short_matrix_calls = profile.short_matrix_calls;
+    result.short_lane_calls = profile.short_lane_calls;
+    prep.execution_profile = &profile;
+    if (use_icb && profile.icb) {
+      prep.icb = &(*profile.icb);
+    }
+    return prep;
+  }
 };
 std::atomic<U64> DFlashForward::Impl::next_owner_id_{1ULL};
 DFlashForward::DFlashForward(
@@ -3133,222 +3440,37 @@ std::vector<QwenStageTiming> DFlashForward::profile_stages() {
   }
   return timings;
 }
+bool DFlashForward::supports_tree_draft() const noexcept {
+  return impl_->tree_profile.icb.has_value();
+}
+
+DFlashPreparedProposal DFlashForward::prepare_propose_tree_draft(
+    U32 anchor, U32 context_tokens, const SamplingCouplingKey &sampling,
+    bool use_icb) {
+  auto &p = *impl_;
+  const auto &c = p.config;
+  const U32 target_depth = is_q27b_dflash_cfg(c) ? q27b_tree_draft_depth()
+                                                 : (c.block_size - 1U);
+  const U32 draft_tokens = std::min(target_depth, p.max_w - 1U);
+  return p.prepare_propose_internal(anchor, context_tokens, draft_tokens,
+                                    sampling, use_icb,
+                                    /*inspect_tensors=*/false,
+                                    /*cpu_selector=*/false,
+                                    /*tokens_only=*/true,
+                                    /*tree_mode=*/true);
+}
+
 DFlashPreparedProposal DFlashForward::prepare_propose(
     U32 anchor, U32 context_tokens, U32 draft_tokens,
     const SamplingCouplingKey &sampling, bool use_icb, bool inspect_tensors,
     bool cpu_selector, bool tokens_only) {
-  auto &p = *impl_;
-  const auto &c = p.config;
-  const float temperature = sampling.temperature;
-  const U64 seed = sampling.seed;
-  if (anchor >= c.vocabulary_size || !context_tokens ||
-      context_tokens > p.max_context || !draft_tokens ||
-      draft_tokens >= p.max_w ||
-      (p.max_w <= 8u && draft_tokens + 1 > c.block_size) ||
-      !std::isfinite(temperature) ||
-      temperature < 0)
-    throw std::invalid_argument("DFlash proposal request invalid");
-
-  if (p.context_projection_pending)
-    p.invalidate_projection();
-  const bool use_epoch_fast_path = (p.target_epoch != 0 && !inspect_tensors);
-  if (use_epoch_fast_path) {
-    if (p.cached_epoch != 0 && p.cached_epoch != p.target_epoch) {
-      p.invalidate_projection();
-    }
-    p.cached_epoch = p.target_epoch;
-  }
-  if (context_tokens < p.frontier)
-    throw std::invalid_argument("DFlash context rewound without reset");
-
-  U32 width = draft_tokens + 1;
-  DFlashPreparedProposal prep;
-  prep.anchor = anchor;
-  prep.context_tokens = context_tokens;
-  prep.draft_tokens = draft_tokens;
-  prep.width = width;
-  prep.sampling = sampling;
-  prep.sampling.contract = p.sampling_contract;
-  if (p.sampling_contract == SamplingContract::PositionCoupledV1) {
-    prep.sampling.purpose = target_sampling_purpose;
-  }
-  prep.inspect_tensors = inspect_tensors;
-  prep.cpu_selector = cpu_selector;
-  prep.tokens_only = tokens_only;
-  auto &result = prep.partial;
-  const U32 first = p.first_context_row(context_tokens);
-  p.ensure_local_rope_anchor(context_tokens, first);
-  if (p.cached_begin > first)
-    p.invalidate_projection(first);
-  const U32 local_ctx = context_tokens - p.rope_base;
-  const U64 row_bytes = p.feature_row_bytes;
-  const U32 cache_cap = U32(p.cached_slots.size());
-  const auto physical_row = [&](U32 pos) -> U32 {
-    return p.feature_ring_rows ? (pos % p.feature_ring_rows) : pos;
-  };
-
-  if (!use_epoch_fast_path && p.frontier > first && cache_cap > 0 &&
-      row_bytes > 0) {
-    const U32 verify_end = std::min(p.frontier, context_tokens);
-    for (U32 pos = first; pos < verify_end; ++pos) {
-      const auto &slot = p.cached_slots[pos % cache_cap];
-      const U32 phys = physical_row(pos);
-      const auto row_span = p.features.buffer->view(
-          p.features.offset + U64(phys) * row_bytes, row_bytes);
-      const auto [lo, hi] = hash_feature_row(row_span);
-      if (!slot.valid || slot.position != pos || slot.lo != lo ||
-          slot.hi != hi) {
-        p.frontier = pos;
-        break;
-      }
-    }
-  }
-
-  U32 begin = std::max(first, p.frontier);
-  result.context_rows_projected = context_tokens - begin;
-  result.context_rows_reused = begin - first;
-
-  const auto record_crc_range = [&](U32 start_pos, U32 count) {
-    if (!use_epoch_fast_path && cache_cap > 0 && row_bytes > 0) {
-      for (U32 r = 0; r < count; ++r) {
-        const U32 pos = start_pos + r;
-        const U32 phys = physical_row(pos);
-        const auto row_span = p.features.buffer->view(
-            p.features.offset + U64(phys) * row_bytes, row_bytes);
-        const auto [lo, hi] = hash_feature_row(row_span);
-        p.cached_slots[pos % cache_cap] = {true, pos, lo, hi};
-      }
-    }
-  };
-
-  // Drain any cold-start prefix chunks larger than 8 rows; leave a final 1..8
-  // row tail to fuse into the single-ICB (update_context + draft_propose) plan.
-  auto &fused_table = cpu_selector ? p.fused_cpu_profiles : p.fused_profiles;
-  const U32 max_fused_cap =
-      fused_table.empty() ? 0U : fused_table.back().context_capacity;
-  while (begin < context_tokens &&
-         (context_tokens - begin > max_fused_cap || max_fused_cap == 0U)) {
-    const U32 remaining = context_tokens - begin;
-    U32 count = std::min({1024U, remaining, c.sliding_window});
-    if (remaining > 1024U && remaining - count > 0U &&
-        remaining - count <= max_fused_cap) {
-      // Natural leftover <= 8 will be fused below.
-    }
-    p.context_projection_pending = true;
-    auto [submission, capacity] =
-        p.update_context(count, begin, begin - p.rope_base, use_icb);
-    result.submission.timing.gpu_ms += submission.timing.gpu_ms;
-    result.submission.dispatch_count += submission.dispatch_count;
-    result.context_rows_launched += capacity;
-    record_crc_range(begin, count);
-    p.record_projection(begin, begin + count);
-    begin += count;
-  }
-
-  std::array<U32, 16> tokens{};
-  tokens.fill(c.mask_token_id);
-  tokens[0] = anchor;
-  p.tokens_buf->write(std::as_bytes(std::span(tokens).first(p.max_w)));
-
-  SelectorParams selector_params{
-      .vocab = c.vocabulary_size,
-      .hidden = c.hidden_size,
-      .rank = c.selector_rank,
-      .top_k = c.selector_top_k,
-      .blocks =
-          U32((U64(c.vocabulary_size) + selector_chunk - 1) / selector_chunk),
-      .groups = U32((U64(c.vocabulary_size) + selector_chunk * 32 - 1) /
-                    (selector_chunk * 32)),
-      .width = width,
-      .anchor = anchor,
-      .position = context_tokens,
-      .temperature = temperature};
-  for (U32 t = 0; t < draft_tokens; ++t)
-    selector_params.uniforms[t] =
-        float(candidate_selector_uniform(seed, U64(context_tokens) + t));
-
-  if (begin < context_tokens) {
-    const U32 rem = context_tokens - begin;
-    auto found =
-        std::find_if(fused_table.begin(), fused_table.end(),
-                     [rem](const Impl::FusedProfile &fp) {
-                       return rem <= fp.context_capacity;
-                     });
-    if (found == fused_table.end())
-      throw std::out_of_range("DFlash fused context update capacity");
-    auto &fp = *found;
-    auto &fprof = fp.profile;
-    const U64 gather_base_off = fp.gather_ring_offset - 12ULL;
-    const U32 local_begin = begin - p.rope_base;
-    for (std::size_t idx = 0; idx < fp.context_patch_count; ++idx) {
-      const auto &patch = fprof.patches[idx];
-      const U32 value =
-          patch.position
-              ? ((patch.offset == gather_base_off) ? begin : local_begin)
-              : rem * patch.multiplier;
-      std::memcpy(fprof.parameter_data.data() + patch.offset + patch.word * 4,
-                  &value, 4);
-    }
-    std::memcpy(fprof.parameter_data.data() + fp.gather_ring_offset,
-                &p.feature_ring_rows, 4);
-    for (std::size_t idx = fp.context_patch_count; idx < fprof.patches.size();
-         ++idx) {
-      const auto &patch = fprof.patches[idx];
-      const U32 value = patch.position ? local_ctx : width * patch.multiplier;
-      std::memcpy(fprof.parameter_data.data() + patch.offset + patch.word * 4,
-                  &value, 4);
-    }
-    if (!cpu_selector) {
-      std::memcpy(fprof.parameter_data.data() + fprof.sampling_offset,
-                  &selector_params, sizeof(selector_params));
-      if (p.sampling_contract == SamplingContract::PositionCoupledV1) {
-        SelectorPositionKey key =
-            make_selector_position_key(prep.sampling, U64(context_tokens) + 1ULL);
-        key.pad = (tokens_only && !inspect_tensors) ? 1U : 0U;
-        std::memcpy(fprof.parameter_data.data() + fp.keyed_sampling_offset,
-                    &key, sizeof(key));
-      }
-    }
-    fprof.parameters.write("step", fprof.parameter_data);
-    record_crc_range(begin, rem);
-    result.context_rows_launched += fp.context_capacity;
-    prep.context_projection_begin = begin;
-    p.context_projection_pending = true;
-    result.short_matrix_calls = fprof.short_matrix_calls;
-    result.short_lane_calls = fprof.short_lane_calls;
-    prep.execution_profile = &fprof;
-    if (use_icb && fprof.icb) {
-      prep.icb = &(*fprof.icb);
-    }
-    return prep;
-  }
-
-  auto &profile = cpu_selector ? p.cpu_profile : p.profile;
-  for (const auto &patch : profile.patches) {
-    U32 value = patch.position ? local_ctx : width * patch.multiplier;
-    std::memcpy(profile.parameter_data.data() + patch.offset + patch.word * 4,
-                &value, 4);
-  }
-  if (!cpu_selector)
-    std::memcpy(profile.parameter_data.data() + profile.sampling_offset,
-                &selector_params, sizeof(selector_params));
-  if (!cpu_selector &&
-      p.sampling_contract == SamplingContract::PositionCoupledV1) {
-    SelectorPositionKey key =
-        make_selector_position_key(prep.sampling, U64(context_tokens) + 1ULL);
-    key.pad = (tokens_only && !inspect_tensors) ? 1U : 0U;
-    std::memcpy(profile.parameter_data.data() + p.keyed_sampling_offset, &key,
-                sizeof(key));
-  }
-  profile.parameters.write("step", profile.parameter_data);
-  result.short_matrix_calls = profile.short_matrix_calls;
-  result.short_lane_calls = profile.short_lane_calls;
-  prep.execution_profile = &profile;
-  if (use_icb && profile.icb) {
-    prep.icb = &(*profile.icb);
-  }
-  return prep;
+  return impl_->prepare_propose_internal(anchor, context_tokens, draft_tokens,
+                                         sampling, use_icb, inspect_tensors,
+                                         cpu_selector, tokens_only,
+                                         /*tree_mode=*/false);
 }
+
+
 
 DFlash2DraftResult DFlashForward::finish_propose(
     DFlashPreparedProposal &&prep, bool already_executed,
@@ -3367,10 +3489,12 @@ DFlash2DraftResult DFlashForward::finish_propose(
   const bool inspect_tensors = prep.inspect_tensors;
   const bool cpu_selector = prep.cpu_selector;
   const bool tokens_only = prep.tokens_only && !inspect_tensors;
+  const bool tree_mode = prep.tree_mode;
   const auto &exec_profile =
       prep.execution_profile
           ? *static_cast<const Profile *>(prep.execution_profile)
-          : (cpu_selector ? p.cpu_profile : p.profile);
+          : (tree_mode ? p.tree_profile
+                       : (cpu_selector ? p.cpu_profile : p.profile));
   DFlash2DraftResult result = std::move(prep.partial);
   MetalSubmission proposal;
   if (already_executed) {
@@ -3388,15 +3512,18 @@ DFlash2DraftResult DFlashForward::finish_propose(
     p.record_projection(prep.context_projection_begin, context_tokens);
   result.submission.timing.gpu_ms += proposal.timing.gpu_ms;
   result.submission.dispatch_count += proposal.dispatch_count;
-  if (inspect_tensors || cpu_selector) {
-    result.hidden =
-        bf16_values(*p.get("norm").buffer, U64(width) * c.hidden_size);
-    result.logits =
-        bf16_values(*p.get("logits").buffer, U64(width) * c.vocabulary_size);
-    result.host_read_bytes +=
-        U64(width) * (c.hidden_size + c.vocabulary_size) * 2;
-  }
-  if (cpu_selector) {
+  if (tree_mode) {
+    result.gpu_selector = true;
+  } else {
+    if (inspect_tensors || cpu_selector) {
+      result.hidden =
+          bf16_values(*p.get("norm").buffer, U64(width) * c.hidden_size);
+      result.logits =
+          bf16_values(*p.get("logits").buffer, U64(width) * c.vocabulary_size);
+      result.host_read_bytes +=
+          U64(width) * (c.hidden_size + c.vocabulary_size) * 2;
+    }
+    if (cpu_selector) {
     result.host_read_bytes += p.ensure_cpu_selector();
     for (U32 t = 1; t < width; ++t) {
       CandidateRow row;
@@ -3509,6 +3636,7 @@ DFlash2DraftResult DFlashForward::finish_propose(
       }
       result.gpu_selector = true;
     }
+  }
   }
   result.width = width;
   result.draft_dispatches = result.submission.dispatch_count;
@@ -4163,6 +4291,15 @@ DFlashHandoffBuffers DFlashForward::handoff_buffers() const noexcept {
       .sel_probs = p.sel_probs_buf,
       .sel_fallback = p.sel_fallback_buf,
       .selector_top_k = p.config.selector_top_k,
+      .sel_scores = p.sel_scores_buf,
+      .sel_projected = p.sel_proj_buf,
+      .predecessor_codebook = p.pred_codebook_ref.buffer,
+      .predecessor_offset = p.pred_codebook_ref.offset,
+      .predecessor_bytes = p.pred_codebook_ref.bytes,
+      .successor_codebook = p.succ_codebook_ref.buffer,
+      .successor_offset = p.succ_codebook_ref.offset,
+      .successor_bytes = p.succ_codebook_ref.bytes,
+      .selector_rank = p.config.selector_rank,
   };
 }
 } // namespace omlx::m5

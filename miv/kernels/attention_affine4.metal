@@ -11,6 +11,7 @@
 //      exact Law #1 half4(ushort4) nibble unpack + full-rate bfloat*bfloat NAX P@V.
 #include "common_math.h"
 #include "rope_yarn_common.h"
+#include "spec_tree_shared.h"
 #include <metal_simdgroup>
 #include <metal_stdlib>
 #include <MetalPerformancePrimitives/MetalPerformancePrimitives.h>
@@ -266,6 +267,7 @@ struct A5Nax2SgTgStorage {
   float acc_hi[2u][32u][44u];  // 11,264 B: c_acc1 (0..15) + c_acc2 (16..31) + c_acc3[0..11] (32..43)
   float q_sum[2u * R_BLK];
   uint  row_ctx[R_BLK];
+  uint  row_anc_mask[R_BLK];
   float m[R_BLK];
   float l[R_BLK];
   float rs[R_BLK];
@@ -832,6 +834,7 @@ struct A5Nax8SgTgStorage {
   half  p[2u * kRBlkPad * 64u];  // 4,096 B
   float q_sum[2u * R_BLK];
   uint  row_ctx[R_BLK];
+  uint  row_anc_mask[R_BLK];
   float m[R_BLK];
   float l[R_BLK];
   float rs[R_BLK];
@@ -842,7 +845,7 @@ static_assert(sizeof(A5Nax8SgTgStorage<6u>) <= kApple10MaxPrefillTgSramBytes,
 static_assert(sizeof(A5Nax8SgTgStorage<16u>) <= kApple10MaxPrefillTgSramBytes,
               "A5Nax8SgTgStorage<16> exceeds 16,384 B!");
 
-template <uint R_BLK, bool HasCausalPos>
+template <uint R_BLK, bool HasCausalPos, bool IsTree = false>
 AFFINE4_ALWAYS_INLINE
 inline void a5_nax_8sg_phase2_softmax(
     device const KvAffine4VecMeta *v_meta,
@@ -851,7 +854,8 @@ inline void a5_nax_8sg_phase2_softmax(
     uint active_rows,
     uint max_ctx,
     uint p_start,
-    float scale2) {
+    float scale2,
+    uint base_kv_pos = 0u) {
   constexpr uint kRBlkPad = A5Nax8SgTgStorage<R_BLK>::kRBlkPad;
   const uint sub_row = flat_tid >> 2u;  // 0..63
   const uint sub_lane = flat_tid & 3u;  // 0..3
@@ -863,6 +867,8 @@ inline void a5_nax_8sg_phase2_softmax(
     threadgroup half4 *p1_dst = reinterpret_cast<threadgroup half4 *>(
         tg_mem.p + (kRBlkPad * 64u) + sub_row * 64u + c0);
     const uint row_ctx = HasCausalPos ? tg_mem.row_ctx[sub_row] : max_ctx;
+    const bool tree_active = IsTree && (p_start + 64u > base_kv_pos);
+    const uint anc_mask = tree_active ? tg_mem.row_anc_mask[sub_row] : 0u;
     const uint row_valid =
         (row_ctx > p_start) ? min(64u, row_ctx - p_start) : 0u;
     if (row_valid == 0u) {
@@ -884,7 +890,17 @@ inline void a5_nax_8sg_phase2_softmax(
       #pragma clang loop unroll(disable)
       for (uint ch = 0u; ch < 4u; ++ch) {
         float4 sv = sc_row[ch] * scale2;
-        if (row_valid < 64u) {
+        if (tree_active) {
+          const uint base_c = c0 + ch * 4u;
+          const uint4 col = uint4(p_start) + base_c + uint4(0u, 1u, 2u, 3u);
+          const uint4 rel = col - uint4(base_kv_pos);
+          const bool4 vis =
+              (col < uint4(base_kv_pos)) |
+              ((col < uint4(row_ctx)) &
+               (((uint4(anc_mask) >> min(rel, uint4(31u))) & uint4(1u)) !=
+                uint4(0u)));
+          sv = select(float4(kNegInf), sv, vis);
+        } else if (row_valid < 64u) {
           const uint base_c = c0 + ch * 4u;
           const uint4 idx =
               uint4(base_c + 0u, base_c + 1u, base_c + 2u, base_c + 3u);
@@ -895,56 +911,78 @@ inline void a5_nax_8sg_phase2_softmax(
       lmax = max(lmax, simd_shuffle_xor(lmax, ushort(1)));
       lmax = max(lmax, simd_shuffle_xor(lmax, ushort(2)));
 
-      const float prev_m = tg_mem.m[sub_row];
-      const float new_m = max(prev_m, lmax);
-      const float rescale =
-          (prev_m <= kNegInfHalf) ? 0.0f : fast::exp2(prev_m - new_m);
-
-      float4 psum4(0.0f);
-      float lvb0 = 0.0f;
-      float lvb1 = 0.0f;
-      #pragma clang loop unroll(full)
-      for (uint ch = 0u; ch < 4u; ++ch) {
-        const uint base_c = c0 + ch * 4u;
-        float4 pv = fast::exp2(sc_row[ch] * scale2 - new_m);
-        if (row_valid < 64u) {
-          const uint4 idx =
-              uint4(base_c + 0u, base_c + 1u, base_c + 2u, base_c + 3u);
-          pv = select(float4(0.0f), pv, idx < row_valid);
+      if (lmax <= kNegInfHalf) {
+        if (sub_lane == 0u) {
+          tg_mem.rs[sub_row] = 1.0f;
+          tg_mem.vb[sub_row] = 0.0f;
+          tg_mem.vb[R_BLK + sub_row] = 0.0f;
         }
-        psum4 += pv;
-        const KvAffine4VecMeta m0 = v_meta[base_c + 0u];
-        const KvAffine4VecMeta m1 = v_meta[base_c + 1u];
-        const KvAffine4VecMeta m2 = v_meta[base_c + 2u];
-        const KvAffine4VecMeta m3 = v_meta[base_c + 3u];
-        const float4 sv0(float(m0.scale[0]), float(m1.scale[0]),
-                         float(m2.scale[0]), float(m3.scale[0]));
-        const float4 zv0(float(m0.zero[0]), float(m1.zero[0]),
-                         float(m2.zero[0]), float(m3.zero[0]));
-        const float4 sv1(float(m0.scale[1]), float(m1.scale[1]),
-                         float(m2.scale[1]), float(m3.scale[1]));
-        const float4 zv1(float(m0.zero[1]), float(m1.zero[1]),
-                         float(m2.zero[1]), float(m3.zero[1]));
-        p0_dst[ch] = half4(pv * sv0);
-        p1_dst[ch] = half4(pv * sv1);
-        lvb0 += dot(pv, zv0);
-        lvb1 += dot(pv, zv1);
-      }
+        #pragma clang loop unroll(full)
+        for (uint ch = 0u; ch < 4u; ++ch) {
+          p0_dst[ch] = half4(0.0h);
+          p1_dst[ch] = half4(0.0h);
+        }
+      } else {
+        const float prev_m = tg_mem.m[sub_row];
+        const float new_m = max(prev_m, lmax);
+        const float rescale =
+            (prev_m <= kNegInfHalf) ? 0.0f : fast::exp2(prev_m - new_m);
 
-      float lsum = (psum4.x + psum4.y) + (psum4.z + psum4.w);
-      lsum += simd_shuffle_xor(lsum, ushort(1));
-      lsum += simd_shuffle_xor(lsum, ushort(2));
-      lvb0 += simd_shuffle_xor(lvb0, ushort(1));
-      lvb0 += simd_shuffle_xor(lvb0, ushort(2));
-      lvb1 += simd_shuffle_xor(lvb1, ushort(1));
-      lvb1 += simd_shuffle_xor(lvb1, ushort(2));
+        float4 psum4(0.0f);
+        float lvb0 = 0.0f;
+        float lvb1 = 0.0f;
+        #pragma clang loop unroll(full)
+        for (uint ch = 0u; ch < 4u; ++ch) {
+          const uint base_c = c0 + ch * 4u;
+          float4 pv = fast::exp2(sc_row[ch] * scale2 - new_m);
+          if (tree_active) {
+            const uint4 col = uint4(p_start) + base_c + uint4(0u, 1u, 2u, 3u);
+            const uint4 rel = col - uint4(base_kv_pos);
+            const bool4 vis =
+                (col < uint4(base_kv_pos)) |
+                ((col < uint4(row_ctx)) &
+                 (((uint4(anc_mask) >> min(rel, uint4(31u))) & uint4(1u)) !=
+                  uint4(0u)));
+            pv = select(float4(0.0f), pv, vis);
+          } else if (row_valid < 64u) {
+            const uint4 idx =
+                uint4(base_c + 0u, base_c + 1u, base_c + 2u, base_c + 3u);
+            pv = select(float4(0.0f), pv, idx < row_valid);
+          }
+          psum4 += pv;
+          const KvAffine4VecMeta m0 = v_meta[base_c + 0u];
+          const KvAffine4VecMeta m1 = v_meta[base_c + 1u];
+          const KvAffine4VecMeta m2 = v_meta[base_c + 2u];
+          const KvAffine4VecMeta m3 = v_meta[base_c + 3u];
+          const float4 sv0(float(m0.scale[0]), float(m1.scale[0]),
+                           float(m2.scale[0]), float(m3.scale[0]));
+          const float4 zv0(float(m0.zero[0]), float(m1.zero[0]),
+                           float(m2.zero[0]), float(m3.zero[0]));
+          const float4 sv1(float(m0.scale[1]), float(m1.scale[1]),
+                           float(m2.scale[1]), float(m3.scale[1]));
+          const float4 zv1(float(m0.zero[1]), float(m1.zero[1]),
+                           float(m2.zero[1]), float(m3.zero[1]));
+          p0_dst[ch] = half4(pv * sv0);
+          p1_dst[ch] = half4(pv * sv1);
+          lvb0 += dot(pv, zv0);
+          lvb1 += dot(pv, zv1);
+        }
 
-      if (sub_lane == 0u) {
-        tg_mem.rs[sub_row] = rescale;
-        tg_mem.m[sub_row] = new_m;
-        tg_mem.l[sub_row] = fma(tg_mem.l[sub_row], rescale, lsum);
-        tg_mem.vb[sub_row] = lvb0;
-        tg_mem.vb[R_BLK + sub_row] = lvb1;
+        float lsum = (psum4.x + psum4.y) + (psum4.z + psum4.w);
+        lsum += simd_shuffle_xor(lsum, ushort(1));
+        lsum += simd_shuffle_xor(lsum, ushort(2));
+        lvb0 += simd_shuffle_xor(lvb0, ushort(1));
+        lvb0 += simd_shuffle_xor(lvb0, ushort(2));
+        lvb1 += simd_shuffle_xor(lvb1, ushort(1));
+        lvb1 += simd_shuffle_xor(lvb1, ushort(2));
+
+        if (sub_lane == 0u) {
+          tg_mem.rs[sub_row] = rescale;
+          tg_mem.m[sub_row] = new_m;
+          tg_mem.l[sub_row] = fma(tg_mem.l[sub_row], rescale, lsum);
+          tg_mem.vb[sub_row] = lvb0;
+          tg_mem.vb[R_BLK + sub_row] = lvb1;
+        }
       }
     }
   } else if (sub_row < kRBlkPad) {
@@ -961,7 +999,7 @@ inline void a5_nax_8sg_phase2_softmax(
   threadgroup_barrier(mem_flags::mem_threadgroup);
 }
 
-template <uint R_BLK, bool HasCausalPos>
+template <uint R_BLK, bool HasCausalPos, bool IsTree = false>
 AFFINE4_ALWAYS_INLINE
 inline void a5_nax_8sg_core(
     device const half *q_half,
@@ -986,7 +1024,8 @@ inline void a5_nax_8sg_core(
     uint slot_row_off,
     threadgroup A5Nax8SgTgStorage<R_BLK> &tg_mem,
     uint lane,
-    uint sg) {
+    uint sg,
+    device const SpecTreeRow *tree_rows = nullptr) {
   constexpr uint kHeadDim = 256u;
   constexpr uint kRBlkPad = A5Nax8SgTgStorage<R_BLK>::kRBlkPad;
   const uint repeat = query_heads / key_value_heads;
@@ -1003,14 +1042,21 @@ inline void a5_nax_8sg_core(
   const uint active_rows = min(R_BLK, total_active_rows - row_base);
   const uint flat_tid = sg * 32u + lane;
 
+  const uint base_kv_pos = IsTree ? positions[slot_row_off] : 0u;
   uint max_ctx = 0u;
   if constexpr (HasCausalPos) {
     if (flat_tid < R_BLK) {
       if (flat_tid < active_rows) {
         const uint tok = (row_base + flat_tid) / repeat;
         tg_mem.row_ctx[flat_tid] = positions[slot_row_off + tok] + 1u;
+        if constexpr (IsTree) {
+          tg_mem.row_anc_mask[flat_tid] = tree_rows[tok].anc_mask;
+        }
       } else {
         tg_mem.row_ctx[flat_tid] = 0u;
+        if constexpr (IsTree) {
+          tg_mem.row_anc_mask[flat_tid] = 0u;
+        }
       }
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
@@ -1160,8 +1206,9 @@ inline void a5_nax_8sg_core(
             v_page_ptr + ulong(all_codes_bytes_u32)) +
         ulong(kvh) * page_tokens;
 
-    a5_nax_8sg_phase2_softmax<R_BLK, HasCausalPos>(
-        v_meta, tg_mem, flat_tid, active_rows, max_ctx, p_start, scale2);
+    a5_nax_8sg_phase2_softmax<R_BLK, HasCausalPos, IsTree>(
+        v_meta, tg_mem, flat_tid, active_rows, max_ctx, p_start, scale2,
+        base_kv_pos);
 
     device const uchar *v_codes_g =
         v_page_ptr + ulong(kvh * head_code_bytes_u32) +
@@ -1219,7 +1266,7 @@ inline void a5_nax_8sg_core(
   }
 }
 
-template <uint R_BLK, bool HasCausalPos>
+template <uint R_BLK, bool HasCausalPos, bool IsTree = false>
 AFFINE4_ALWAYS_INLINE
 inline void a5_nax_8sg_impl(
     device const half *q_half,
@@ -1236,12 +1283,979 @@ inline void a5_nax_8sg_impl(
     uint lane,
     uint sg,
     uint3 tg,
-    uint3 tgs_per_grid) {
-  a5_nax_8sg_core<R_BLK, HasCausalPos>(
+    uint3 tgs_per_grid,
+    device const SpecTreeRow *tree_rows = nullptr) {
+  a5_nax_8sg_core<R_BLK, HasCausalPos, IsTree>(
       q_half, q_sum, cache_key, cache_value, partial_max, partial_sum,
       partial_output_half, page_table, positions, p.query_heads,
       p.key_value_heads, p.tokens, p.page_tokens, p.split_count, p.split_tokens,
-      tgs_per_grid.z * 16u, tg.x, tg.y, tg.z, 0u, tg_mem, lane, sg);
+      tgs_per_grid.z * 16u, tg.x, tg.y, tg.z, 0u, tg_mem, lane, sg,
+      tree_rows);
+}
+
+// ============================================================================
+// [MODEL:Qwen3.8-27B] Multi-Subtile 8-SG NAX Split-KV (R_TOT=32: 2x16 subtiles)
+// Reuses 4 KiB scores + 4 KiB p SRAM across 2 subtiles so M=16 (96 rows/KVH)
+// cuts n_rblks from 6 -> 3 and halves KV cache DRAM traffic vs r16!
+// Total TG SRAM = 9,152 B (<= 10 KiB, 0 B spill).
+// ============================================================================
+template <uint R_TOT>
+struct A5Nax8SgMultiTgStorage {
+  float scores[16u * 64u];     // 4,096 B
+  half  p[2u * 16u * 64u];     // 4,096 B
+  float q_sum[2u * R_TOT];     //   256 B (R_TOT=32)
+  uint  row_ctx[R_TOT];        //   128 B
+  uint  row_anc_mask[R_TOT];   //   128 B
+  float m[R_TOT];              //   128 B
+  float l[R_TOT];              //   128 B
+  float rs[16u];               //    64 B
+  float vb[2u * 16u];          //   128 B
+};
+static_assert(sizeof(A5Nax8SgMultiTgStorage<32u>) <=
+                  kApple10MaxPrefillTgSramBytes,
+              "A5Nax8SgMultiTgStorage<32> exceeds 16,384 B!");
+
+template <uint R_TOT, bool HasCausalPos, bool IsTree = false>
+AFFINE4_ALWAYS_INLINE
+inline void a5_nax_8sg_phase2_softmax_sub(
+    device const KvAffine4VecMeta *v_meta,
+    threadgroup A5Nax8SgMultiTgStorage<R_TOT> &tg_mem,
+    uint sub_off,
+    uint flat_tid,
+    uint active_sub_rows,
+    uint max_ctx,
+    uint p_start,
+    float scale2,
+    uint base_kv_pos = 0u) {
+  const uint sub_row = flat_tid >> 2u;  // 0..63
+  const uint sub_lane = flat_tid & 3u;  // 0..3
+  const uint c0 = sub_lane * 16u;
+
+  if (sub_row < active_sub_rows) {
+    const uint g_row = sub_off + sub_row;
+    threadgroup half4 *p0_dst =
+        reinterpret_cast<threadgroup half4 *>(tg_mem.p + sub_row * 64u + c0);
+    threadgroup half4 *p1_dst = reinterpret_cast<threadgroup half4 *>(
+        tg_mem.p + (16u * 64u) + sub_row * 64u + c0);
+    const uint row_ctx = HasCausalPos ? tg_mem.row_ctx[g_row] : max_ctx;
+    const bool tree_active = IsTree && (p_start + 64u > base_kv_pos);
+    const uint anc_mask = tree_active ? tg_mem.row_anc_mask[g_row] : 0u;
+    const uint row_valid =
+        (row_ctx > p_start) ? min(64u, row_ctx - p_start) : 0u;
+    if (row_valid == 0u) {
+      if (sub_lane == 0u) {
+        tg_mem.rs[sub_row] = 1.0f;
+        tg_mem.vb[sub_row] = 0.0f;
+        tg_mem.vb[16u + sub_row] = 0.0f;
+      }
+      #pragma clang loop unroll(full)
+      for (uint ch = 0u; ch < 4u; ++ch) {
+        p0_dst[ch] = half4(0.0h);
+        p1_dst[ch] = half4(0.0h);
+      }
+    } else {
+      const threadgroup float4 *sc_row =
+          reinterpret_cast<const threadgroup float4 *>(
+              tg_mem.scores + sub_row * 64u + c0);
+      float lmax = kNegInf;
+      #pragma clang loop unroll(disable)
+      for (uint ch = 0u; ch < 4u; ++ch) {
+        float4 sv = sc_row[ch] * scale2;
+        if (tree_active) {
+          const uint base_c = c0 + ch * 4u;
+          const uint4 col = uint4(p_start) + base_c + uint4(0u, 1u, 2u, 3u);
+          const uint4 rel = col - uint4(base_kv_pos);
+          const bool4 vis =
+              (col < uint4(base_kv_pos)) |
+              ((col < uint4(row_ctx)) &
+               (((uint4(anc_mask) >> min(rel, uint4(31u))) & uint4(1u)) !=
+                uint4(0u)));
+          sv = select(float4(kNegInf), sv, vis);
+        } else if (row_valid < 64u) {
+          const uint base_c = c0 + ch * 4u;
+          const uint4 idx =
+              uint4(base_c + 0u, base_c + 1u, base_c + 2u, base_c + 3u);
+          sv = select(float4(kNegInf), sv, idx < row_valid);
+        }
+        lmax = max(lmax, max(max(sv.x, sv.y), max(sv.z, sv.w)));
+      }
+      lmax = max(lmax, simd_shuffle_xor(lmax, ushort(1)));
+      lmax = max(lmax, simd_shuffle_xor(lmax, ushort(2)));
+
+      if (lmax <= kNegInfHalf) {
+        if (sub_lane == 0u) {
+          tg_mem.rs[sub_row] = 1.0f;
+          tg_mem.vb[sub_row] = 0.0f;
+          tg_mem.vb[16u + sub_row] = 0.0f;
+        }
+        #pragma clang loop unroll(full)
+        for (uint ch = 0u; ch < 4u; ++ch) {
+          p0_dst[ch] = half4(0.0h);
+          p1_dst[ch] = half4(0.0h);
+        }
+      } else {
+        const float prev_m = tg_mem.m[g_row];
+        const float new_m = max(prev_m, lmax);
+        const float rescale =
+            (prev_m <= kNegInfHalf) ? 0.0f : fast::exp2(prev_m - new_m);
+
+        float4 psum4(0.0f);
+        float lvb0 = 0.0f;
+        float lvb1 = 0.0f;
+        #pragma clang loop unroll(full)
+        for (uint ch = 0u; ch < 4u; ++ch) {
+          const uint base_c = c0 + ch * 4u;
+          float4 pv = fast::exp2(sc_row[ch] * scale2 - new_m);
+          if (tree_active) {
+            const uint4 col = uint4(p_start) + base_c + uint4(0u, 1u, 2u, 3u);
+            const uint4 rel = col - uint4(base_kv_pos);
+            const bool4 vis =
+                (col < uint4(base_kv_pos)) |
+                ((col < uint4(row_ctx)) &
+                 (((uint4(anc_mask) >> min(rel, uint4(31u))) & uint4(1u)) !=
+                  uint4(0u)));
+            pv = select(float4(0.0f), pv, vis);
+          } else if (row_valid < 64u) {
+            const uint4 idx =
+                uint4(base_c + 0u, base_c + 1u, base_c + 2u, base_c + 3u);
+            pv = select(float4(0.0f), pv, idx < row_valid);
+          }
+          psum4 += pv;
+          const KvAffine4VecMeta m0 = v_meta[base_c + 0u];
+          const KvAffine4VecMeta m1 = v_meta[base_c + 1u];
+          const KvAffine4VecMeta m2 = v_meta[base_c + 2u];
+          const KvAffine4VecMeta m3 = v_meta[base_c + 3u];
+          const float4 sv0(float(m0.scale[0]), float(m1.scale[0]),
+                           float(m2.scale[0]), float(m3.scale[0]));
+          const float4 zv0(float(m0.zero[0]), float(m1.zero[0]),
+                           float(m2.zero[0]), float(m3.zero[0]));
+          const float4 sv1(float(m0.scale[1]), float(m1.scale[1]),
+                           float(m2.scale[1]), float(m3.scale[1]));
+          const float4 zv1(float(m0.zero[1]), float(m1.zero[1]),
+                           float(m2.zero[1]), float(m3.zero[1]));
+          p0_dst[ch] = half4(pv * sv0);
+          p1_dst[ch] = half4(pv * sv1);
+          lvb0 += dot(pv, zv0);
+          lvb1 += dot(pv, zv1);
+        }
+
+        float lsum = (psum4.x + psum4.y) + (psum4.z + psum4.w);
+        lsum += simd_shuffle_xor(lsum, ushort(1));
+        lsum += simd_shuffle_xor(lsum, ushort(2));
+        lvb0 += simd_shuffle_xor(lvb0, ushort(1));
+        lvb0 += simd_shuffle_xor(lvb0, ushort(2));
+        lvb1 += simd_shuffle_xor(lvb1, ushort(1));
+        lvb1 += simd_shuffle_xor(lvb1, ushort(2));
+
+        if (sub_lane == 0u) {
+          tg_mem.rs[sub_row] = rescale;
+          tg_mem.m[g_row] = new_m;
+          tg_mem.l[g_row] = fma(tg_mem.l[g_row], rescale, lsum);
+          tg_mem.vb[sub_row] = lvb0;
+          tg_mem.vb[16u + sub_row] = lvb1;
+        }
+      }
+    }
+  } else if (sub_row < 16u) {
+    threadgroup half4 *p0_dst =
+        reinterpret_cast<threadgroup half4 *>(tg_mem.p + sub_row * 64u + c0);
+    threadgroup half4 *p1_dst = reinterpret_cast<threadgroup half4 *>(
+        tg_mem.p + (16u * 64u) + sub_row * 64u + c0);
+    #pragma clang loop unroll(full)
+    for (uint ch = 0u; ch < 4u; ++ch) {
+      p0_dst[ch] = half4(0.0h);
+      p1_dst[ch] = half4(0.0h);
+    }
+  }
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+}
+
+template <uint R_TOT, bool HasCausalPos, bool IsTree, typename OpQk, typename OpPv,
+          typename CAcc>
+AFFINE4_ALWAYS_INLINE
+inline void a5_nax_8sg_multi_step_sub(
+    uint sub_off, uint act_sub, uint max_ctx, uint p_start, float scale2,
+    uint base_kv_pos, uint qk_col_off, uint v_g, uint v_q, uint flat_tid, uint sg,
+    device const half *q_half_g0,
+    device const uchar *k_codes_g,
+    device const KvAffine4VecMeta *k_meta,
+    device const uchar *v_codes_g,
+    device const KvAffine4VecMeta *v_meta,
+    threadgroup A5Nax8SgMultiTgStorage<R_TOT> &tg_mem,
+    thread OpQk &op_qk, thread OpPv &op_pv, thread CAcc &c_acc) {
+  {
+    tensor<device half, dextents<int32_t, 2>, tensor_inline> tq_sub(
+        (device half *)(q_half_g0 + ulong(sub_off) * 128ul),
+        dextents<int32_t, 2>(128, 16));
+    tensor<device uint4b_format, dextents<int32_t, 2>, tensor_inline> tk(
+        (device uchar *)(k_codes_g + ulong(qk_col_off) * 64ul),
+        dextents<int32_t, 2>(128, 32));
+    auto c_qk = op_qk.template get_destination_cooperative_tensor<
+        decltype(tq_sub), decltype(tk), float>();
+    if (sg < 4u) {
+      op_qk.run(tq_sub, tk, c_qk);
+    }
+    if (sg < 2u) {
+      AFFINE4_UNROLL
+      for (uint i = 0u; i < c_qk.get_capacity(); ++i) {
+        if (c_qk.is_valid_element(i)) {
+          const auto coord = c_qk.get_multidimensional_index(i);
+          const uint col = qk_col_off + uint(coord[0]);
+          const uint row = uint(coord[1]);
+          if (row < 16u) {
+            const float sk = float(k_meta[col].scale[0]);
+            const float zk = float(k_meta[col].zero[0]);
+            tg_mem.scores[row * 64u + col] =
+                fma(sk, c_qk[i], zk * tg_mem.q_sum[sub_off + row]);
+          }
+        }
+      }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (sg == 2u || sg == 3u) {
+      AFFINE4_UNROLL
+      for (uint i = 0u; i < c_qk.get_capacity(); ++i) {
+        if (c_qk.is_valid_element(i)) {
+          const auto coord = c_qk.get_multidimensional_index(i);
+          const uint col = qk_col_off + uint(coord[0]);
+          const uint row = uint(coord[1]);
+          if (row < 16u) {
+            const float sk = float(k_meta[col].scale[1]);
+            const float zk = float(k_meta[col].zero[1]);
+            tg_mem.scores[row * 64u + col] +=
+                fma(sk, c_qk[i], zk * tg_mem.q_sum[R_TOT + sub_off + row]);
+          }
+        }
+      }
+    }
+  }
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+
+  a5_nax_8sg_phase2_softmax_sub<R_TOT, HasCausalPos, IsTree>(
+      v_meta, tg_mem, sub_off, flat_tid, act_sub, max_ctx, p_start, scale2,
+      base_kv_pos);
+
+  AFFINE4_UNROLL
+  for (uint i = 0u; i < c_acc.get_capacity(); ++i) {
+    if (c_acc.is_valid_element(i)) {
+      const auto coord = c_acc.get_multidimensional_index(i);
+      const uint row = uint(coord[1]);
+      if (row < 16u) {
+        c_acc[i] = fma(c_acc[i], tg_mem.rs[row], tg_mem.vb[v_g * 16u + row]);
+      }
+    }
+  }
+  {
+    tensor<threadgroup half, dextents<int32_t, 2>, tensor_inline> tp_rb(
+        tg_mem.p + v_g * (16u * 64u), dextents<int32_t, 2>(64, 16));
+    tensor<device uint4b_format, dextents<int32_t, 2>, tensor_inline> tv(
+        (device uchar *)v_codes_g, dextents<int32_t, 2>(128, 64));
+    auto tv_sl = tv.slice(int(v_q * 32u), 0);
+    op_pv.run(tp_rb, tv_sl, c_acc);
+  }
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+}
+
+template <uint R_TOT, typename CAcc>
+AFFINE4_ALWAYS_INLINE
+inline void a5_nax_8sg_multi_store_sub(
+    uint sub_off, uint act_sub, uint row_base, uint repeat, uint col_base,
+    uint kvh, uint split, uint query_heads, uint split_count,
+    threadgroup A5Nax8SgMultiTgStorage<R_TOT> &tg_mem,
+    device half *partial_output_half, thread CAcc &c_acc) {
+  constexpr uint kHeadDim = 256u;
+  AFFINE4_UNROLL
+  for (uint i = 0u; i < c_acc.get_capacity(); ++i) {
+    if (c_acc.is_valid_element(i)) {
+      const auto coord = c_acc.get_multidimensional_index(i);
+      const uint col = col_base + uint(coord[0]);
+      const uint row = uint(coord[1]);
+      if (row < act_sub) {
+        const uint g_row = sub_off + row;
+        const uint r_global = row_base + g_row;
+        const uint tok = r_global / repeat;
+        const uint qh = kvh * repeat + (r_global % repeat);
+        const ulong record =
+            (ulong(tok) * query_heads + qh) * split_count + split;
+        partial_output_half[record * kHeadDim + col] =
+            half(c_acc[i] * tg_mem.l[g_row]);
+      }
+    }
+  }
+}
+
+template <uint NUM_SUB, bool HasCausalPos, bool IsTree = false>
+AFFINE4_ALWAYS_INLINE
+inline void a5_nax_8sg_multi_core(
+    device const half *q_half,
+    device const float *q_sum,
+    device const uchar *cache_key,
+    device const uchar *cache_value,
+    device float *partial_max,
+    device float *partial_sum,
+    device half *partial_output_half,
+    device const uint *page_table,
+    device const uint *positions,
+    constant PagedSplitAttentionParams &p,
+    threadgroup A5Nax8SgMultiTgStorage<NUM_SUB * 16u> &tg_mem,
+    uint lane,
+    uint sg,
+    uint3 tg,
+    device const SpecTreeRow *tree_rows = nullptr) {
+  static_assert(NUM_SUB == 2u || NUM_SUB == 3u, "NUM_SUB must be 2 or 3");
+  constexpr uint kHeadDim = 256u;
+  constexpr uint kRBlkTot = NUM_SUB * 16u;
+  const uint repeat = p.query_heads / p.key_value_heads;
+  const uint split = tg.x;
+  const uint kvh = tg.y;
+  const uint rblk = tg.z;
+  if (split >= p.split_count || kvh >= p.key_value_heads || repeat == 0u ||
+      repeat > 16u) {
+    return;
+  }
+
+  const uint total_active_rows = p.tokens * repeat;
+  const uint r_stride = ((total_active_rows + 15u) / 16u) * 16u;
+  const uint row_base = rblk * kRBlkTot;
+  if (row_base >= total_active_rows) {
+    return;
+  }
+  const uint active_rows = min(kRBlkTot, total_active_rows - row_base);
+  const uint flat_tid = sg * 32u + lane;
+
+  const uint base_kv_pos = IsTree ? positions[0] : 0u;
+  uint max_ctx = 0u;
+  if constexpr (HasCausalPos) {
+    if (flat_tid < kRBlkTot) {
+      if (flat_tid < active_rows) {
+        const uint tok = (row_base + flat_tid) / repeat;
+        tg_mem.row_ctx[flat_tid] = positions[tok] + 1u;
+        if constexpr (IsTree) {
+          tg_mem.row_anc_mask[flat_tid] = tree_rows[tok].anc_mask;
+        }
+      } else {
+        tg_mem.row_ctx[flat_tid] = 0u;
+        if constexpr (IsTree) {
+          tg_mem.row_anc_mask[flat_tid] = 0u;
+        }
+      }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    for (uint r = 0u; r < active_rows; ++r) {
+      max_ctx = max(max_ctx, tg_mem.row_ctx[r]);
+    }
+  } else {
+    max_ctx = positions[0] + 1u;
+  }
+
+  const uint pages_per_split = p.split_tokens / p.page_tokens;
+  const uint total_pages = (max_ctx + p.page_tokens - 1u) / p.page_tokens;
+  const uint start_page = split * pages_per_split;
+  const uint end_page = min(total_pages, start_page + pages_per_split);
+
+  if (start_page >= end_page || max_ctx == 0u) {
+    if (flat_tid < active_rows) {
+      const uint r_global = row_base + flat_tid;
+      const uint tok = r_global / repeat;
+      const uint qh = kvh * repeat + (r_global % repeat);
+      const ulong record =
+          (ulong(tok) * p.query_heads + qh) * p.split_count + split;
+      partial_max[record] = kNegInf;
+      partial_sum[record] = 0.0f;
+    }
+    return;
+  }
+
+  if (flat_tid < kRBlkTot) {
+    tg_mem.m[flat_tid] = kNegInf;
+    tg_mem.l[flat_tid] = 0.0f;
+    const bool row_live = (flat_tid < active_rows);
+    const ulong qs_base0 =
+        (ulong(kvh) * 2ul + 0ul) * ulong(r_stride) + ulong(row_base);
+    const ulong qs_base1 =
+        (ulong(kvh) * 2ul + 1ul) * ulong(r_stride) + ulong(row_base);
+    tg_mem.q_sum[flat_tid] = row_live ? q_sum[qs_base0 + flat_tid] : 0.0f;
+    tg_mem.q_sum[kRBlkTot + flat_tid] =
+        row_live ? q_sum[qs_base1 + flat_tid] : 0.0f;
+  }
+  if (flat_tid < 16u) {
+    tg_mem.rs[flat_tid] = 1.0f;
+    tg_mem.vb[flat_tid] = 0.0f;
+    tg_mem.vb[16u + flat_tid] = 0.0f;
+  }
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+
+  const uint page_bytes_u32 =
+      uint(page_byte_stride(p.page_tokens, p.key_value_heads, kHeadDim));
+  const uint head_code_bytes_u32 = p.page_tokens * 128u;
+  const uint all_codes_bytes_u32 = p.key_value_heads * head_code_bytes_u32;
+  const float scale2 = 0.0625f * kLog2e;
+
+  constexpr auto desc_qk = matmul2d_descriptor(
+      16, 32, 128, false, true, false, matmul2d_descriptor::mode::multiply);
+  matmul2d<desc_qk, execution_simdgroup> op_qk;
+
+  constexpr auto desc_pv = matmul2d_descriptor(
+      16, 32, 64, false, false, false,
+      matmul2d_descriptor::mode::multiply_accumulate);
+  matmul2d<desc_pv, execution_simdgroup> op_pv;
+
+  const uint v_g = sg >> 2u; // 0 or 1
+  const uint v_q = sg & 3u;  // 0..3 (32 dims per SG)
+  tensor<threadgroup half, dextents<int32_t, 2>, tensor_inline> tp_init(
+      tg_mem.p, dextents<int32_t, 2>(64, 16));
+  tensor<device uint4b_format, dextents<int32_t, 2>, tensor_inline> tv_init(
+      (device uchar *)cache_value, dextents<int32_t, 2>(128, 64));
+  auto tv_init_sl = tv_init.slice(0, 0);
+
+  auto c_acc0 = op_pv.template get_destination_cooperative_tensor<
+      decltype(tp_init), decltype(tv_init_sl), float>();
+  auto c_acc1 = op_pv.template get_destination_cooperative_tensor<
+      decltype(tp_init), decltype(tv_init_sl), float>();
+  AFFINE4_UNROLL
+  for (uint i = 0u; i < c_acc0.get_capacity(); ++i) {
+    c_acc0[i] = 0.0f;
+    c_acc1[i] = 0.0f;
+  }
+
+  const uint qk_g = (sg < 4u) ? (sg >> 1u) : 0u;
+  const uint qk_col_off = (sg < 4u) ? ((sg & 1u) * 32u) : 0u;
+  device const half *q_half_g0 =
+      q_half +
+      ((ulong(kvh) * 2ul + ulong(qk_g)) * ulong(r_stride) + ulong(row_base)) *
+          128ul;
+
+  const bool has_sub1 = (active_rows > 16u);
+  const uint act0 = min(16u, active_rows);
+  const uint act1 = has_sub1 ? min(16u, active_rows - 16u) : 0u;
+
+  for (uint page = start_page; page < end_page; ++page) {
+    const uint p_start = page * p.page_tokens;
+    const uint phys_page = page_table[page];
+    device const uchar *k_page_ptr =
+        cache_key + ulong(phys_page) * ulong(page_bytes_u32);
+    device const uchar *k_codes_g =
+        k_page_ptr + ulong(kvh * head_code_bytes_u32) +
+        ulong(qk_g) * (64ul * 64ul);
+    device const KvAffine4VecMeta *k_meta =
+        reinterpret_cast<device const KvAffine4VecMeta *>(
+            k_page_ptr + ulong(all_codes_bytes_u32)) +
+        ulong(kvh) * p.page_tokens;
+
+    device const uchar *v_page_ptr =
+        cache_value + ulong(phys_page) * ulong(page_bytes_u32);
+    device const KvAffine4VecMeta *v_meta =
+        reinterpret_cast<device const KvAffine4VecMeta *>(
+            v_page_ptr + ulong(all_codes_bytes_u32)) +
+        ulong(kvh) * p.page_tokens;
+    device const uchar *v_codes_g =
+        v_page_ptr + ulong(kvh * head_code_bytes_u32) +
+        ulong(v_g) * (64ul * 64ul);
+
+    a5_nax_8sg_multi_step_sub<kRBlkTot, HasCausalPos, IsTree>(
+        0u, act0, max_ctx, p_start, scale2, base_kv_pos, qk_col_off, v_g, v_q,
+        flat_tid, sg, q_half_g0, k_codes_g, k_meta, v_codes_g, v_meta, tg_mem,
+        op_qk, op_pv, c_acc0);
+    if (has_sub1) {
+      a5_nax_8sg_multi_step_sub<kRBlkTot, HasCausalPos, IsTree>(
+          16u, act1, max_ctx, p_start, scale2, base_kv_pos, qk_col_off, v_g,
+          v_q, flat_tid, sg, q_half_g0, k_codes_g, k_meta, v_codes_g, v_meta,
+          tg_mem, op_qk, op_pv, c_acc1);
+    }
+  }
+
+  if (flat_tid < active_rows) {
+    const uint r_global = row_base + flat_tid;
+    const uint tok = r_global / repeat;
+    const uint qh = kvh * repeat + (r_global % repeat);
+    const ulong record =
+        (ulong(tok) * p.query_heads + qh) * p.split_count + split;
+    const float l_val = tg_mem.l[flat_tid];
+    partial_max[record] = tg_mem.m[flat_tid];
+    partial_sum[record] = l_val;
+    tg_mem.l[flat_tid] = (l_val > 0.0f) ? (1.0f / l_val) : 0.0f;
+  }
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+
+  const uint col_base = v_g * 128u + v_q * 32u;
+  a5_nax_8sg_multi_store_sub<kRBlkTot>(
+      0u, act0, row_base, repeat, col_base, kvh, split, p.query_heads,
+      p.split_count, tg_mem, partial_output_half, c_acc0);
+  if (has_sub1) {
+    a5_nax_8sg_multi_store_sub<kRBlkTot>(
+        16u, act1, row_base, repeat, col_base, kvh, split, p.query_heads,
+        p.split_count, tg_mem, partial_output_half, c_acc1);
+  }
+}
+
+// ============================================================================
+// [MODEL:Qwen3.8-27B] True-Parallel 8-SG NAX Split-KV (R_TOT=32: 2x16 parallel)
+// All 8 SGs execute QK and PV in parallel (5 barriers/page vs 8 in serial r32)
+// and 128 threads execute softmax in parallel with scores/p aliased in-place.
+// Total TG SRAM = 9,344 B (<= 10 KiB).
+// ============================================================================
+struct A5Nax8SgPar32TgStorage {
+  union {
+    float scores[32u * 64u];   // 8,192 B
+    half p[2u * 32u * 64u];    // 8,192 B
+  } u;
+  float q_sum[2u * 32u];       //   256 B
+  uint row_ctx[32u];           //   128 B
+  uint row_anc_mask[32u];      //   128 B
+  float m[32u];                //   128 B
+  float l[32u];                //   128 B
+  float rs[32u];               //   128 B
+  float vb[2u * 32u];          //   256 B
+};
+static_assert(sizeof(A5Nax8SgPar32TgStorage) <= kApple10MaxPrefillTgSramBytes,
+              "A5Nax8SgPar32TgStorage exceeds 16,384 B!");
+
+template <bool HasCausalPos, bool IsTree = false>
+AFFINE4_ALWAYS_INLINE
+inline void a5_nax_8sg_par32_core(
+    device const half *q_half,
+    device const float *q_sum,
+    device const uchar *cache_key,
+    device const uchar *cache_value,
+    device float *partial_max,
+    device float *partial_sum,
+    device half *partial_output_half,
+    device const uint *page_table,
+    device const uint *positions,
+    constant PagedSplitAttentionParams &p,
+    threadgroup A5Nax8SgPar32TgStorage &tg_mem,
+    uint lane,
+    uint sg,
+    uint3 tg,
+    device const SpecTreeRow *tree_rows = nullptr) {
+  constexpr uint kHeadDim = 256u;
+  constexpr uint kRBlkTot = 32u;
+  const uint repeat = p.query_heads / p.key_value_heads;
+  const uint split = tg.x;
+  const uint kvh = tg.y;
+  const uint rblk = tg.z;
+  if (split >= p.split_count || kvh >= p.key_value_heads || repeat == 0u ||
+      repeat > 16u) {
+    return;
+  }
+
+  const uint total_active_rows = p.tokens * repeat;
+  const uint r_stride = ((total_active_rows + 15u) / 16u) * 16u;
+  const uint row_base = rblk * kRBlkTot;
+  if (row_base >= total_active_rows) {
+    return;
+  }
+  const uint active_rows = min(kRBlkTot, total_active_rows - row_base);
+  const uint flat_tid = sg * 32u + lane;
+
+  const uint base_kv_pos = IsTree ? positions[0] : 0u;
+  uint max_ctx = 0u;
+  if constexpr (HasCausalPos) {
+    if (flat_tid < kRBlkTot) {
+      if (flat_tid < active_rows) {
+        const uint tok = (row_base + flat_tid) / repeat;
+        tg_mem.row_ctx[flat_tid] = positions[tok] + 1u;
+        if constexpr (IsTree) {
+          tg_mem.row_anc_mask[flat_tid] = tree_rows[tok].anc_mask;
+        }
+      } else {
+        tg_mem.row_ctx[flat_tid] = 0u;
+        if constexpr (IsTree) {
+          tg_mem.row_anc_mask[flat_tid] = 0u;
+        }
+      }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    for (uint r = 0u; r < active_rows; ++r) {
+      max_ctx = max(max_ctx, tg_mem.row_ctx[r]);
+    }
+  } else {
+    max_ctx = positions[0] + 1u;
+  }
+
+  const uint pages_per_split = p.split_tokens / p.page_tokens;
+  const uint total_pages = (max_ctx + p.page_tokens - 1u) / p.page_tokens;
+  const uint start_page = split * pages_per_split;
+  const uint end_page = min(total_pages, start_page + pages_per_split);
+
+  if (start_page >= end_page || max_ctx == 0u) {
+    if (flat_tid < active_rows) {
+      const uint r_global = row_base + flat_tid;
+      const uint tok = r_global / repeat;
+      const uint qh = kvh * repeat + (r_global % repeat);
+      const ulong record =
+          (ulong(tok) * p.query_heads + qh) * p.split_count + split;
+      partial_max[record] = kNegInf;
+      partial_sum[record] = 0.0f;
+    }
+    return;
+  }
+
+  if (flat_tid < kRBlkTot) {
+    tg_mem.m[flat_tid] = kNegInf;
+    tg_mem.l[flat_tid] = 0.0f;
+    tg_mem.rs[flat_tid] = 1.0f;
+    tg_mem.vb[flat_tid] = 0.0f;
+    tg_mem.vb[32u + flat_tid] = 0.0f;
+    const bool row_live = (flat_tid < active_rows);
+    const ulong qs_base0 =
+        (ulong(kvh) * 2ul + 0ul) * ulong(r_stride) + ulong(row_base);
+    const ulong qs_base1 =
+        (ulong(kvh) * 2ul + 1ul) * ulong(r_stride) + ulong(row_base);
+    tg_mem.q_sum[flat_tid] = row_live ? q_sum[qs_base0 + flat_tid] : 0.0f;
+    tg_mem.q_sum[kRBlkTot + flat_tid] =
+        row_live ? q_sum[qs_base1 + flat_tid] : 0.0f;
+  }
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+
+  const uint page_bytes_u32 =
+      uint(page_byte_stride(p.page_tokens, p.key_value_heads, kHeadDim));
+  const uint head_code_bytes_u32 = p.page_tokens * 128u;
+  const uint all_codes_bytes_u32 = p.key_value_heads * head_code_bytes_u32;
+  const float scale2 = 0.0625f * kLog2e;
+
+  constexpr auto desc_qk = matmul2d_descriptor(
+      16, 32, 128, false, true, false, matmul2d_descriptor::mode::multiply);
+  matmul2d<desc_qk, execution_simdgroup> op_qk;
+
+  constexpr auto desc_pv = matmul2d_descriptor(
+      16, 32, 64, false, false, false,
+      matmul2d_descriptor::mode::multiply_accumulate);
+  matmul2d<desc_pv, execution_simdgroup> op_pv;
+
+  const uint v_g = sg >> 2u; // 0 or 1
+  const uint v_q = sg & 3u;  // 0..3 (32 dims per SG)
+  tensor<threadgroup half, dextents<int32_t, 2>, tensor_inline> tp_init(
+      tg_mem.u.p, dextents<int32_t, 2>(64, 16));
+  tensor<device uint4b_format, dextents<int32_t, 2>, tensor_inline> tv_init(
+      (device uchar *)cache_value, dextents<int32_t, 2>(128, 64));
+  auto tv_init_sl = tv_init.slice(0, 0);
+
+  auto c_acc0 = op_pv.template get_destination_cooperative_tensor<
+      decltype(tp_init), decltype(tv_init_sl), float>();
+  auto c_acc1 = op_pv.template get_destination_cooperative_tensor<
+      decltype(tp_init), decltype(tv_init_sl), float>();
+  AFFINE4_UNROLL
+  for (uint i = 0u; i < c_acc0.get_capacity(); ++i) {
+    c_acc0[i] = 0.0f;
+    c_acc1[i] = 0.0f;
+  }
+
+  const bool has_sub1 = (active_rows > 16u);
+  const uint act0 = min(16u, active_rows);
+  const uint act1 = has_sub1 ? min(16u, active_rows - 16u) : 0u;
+
+  const uint qk_sub = sg >> 2u;            // 0 (sg 0..3) or 1 (sg 4..7)
+  const uint qk_g = (sg >> 1u) & 1u;       // 0 or 1
+  const uint qk_col_off = (sg & 1u) * 32u; // 0 or 32
+  const bool qk_live = (qk_sub == 0u) || has_sub1;
+  const uint qk_row_off = qk_live ? (qk_sub * 16u) : 0u;
+  device const half *q_half_sub =
+      q_half + ((ulong(kvh) * 2ul + ulong(qk_g)) * ulong(r_stride) +
+                ulong(row_base + qk_row_off)) *
+                   128ul;
+
+  const uint sub_row = flat_tid >> 2u; // 0..63 (active for < 32u)
+  const uint sub_lane = flat_tid & 3u; // 0..3
+  const uint c0 = sub_lane * 16u;
+
+  for (uint page = start_page; page < end_page; ++page) {
+    const uint p_start = page * p.page_tokens;
+    const uint phys_page = page_table[page];
+    device const uchar *k_page_ptr =
+        cache_key + ulong(phys_page) * ulong(page_bytes_u32);
+    device const uchar *k_codes_g =
+        k_page_ptr + ulong(kvh * head_code_bytes_u32) +
+        ulong(qk_g) * (64ul * 64ul);
+    device const KvAffine4VecMeta *k_meta =
+        reinterpret_cast<device const KvAffine4VecMeta *>(
+            k_page_ptr + ulong(all_codes_bytes_u32)) +
+        ulong(kvh) * p.page_tokens;
+
+    {
+      tensor<device half, dextents<int32_t, 2>, tensor_inline> tq_sub(
+          (device half *)q_half_sub, dextents<int32_t, 2>(128, 16));
+      tensor<device uint4b_format, dextents<int32_t, 2>, tensor_inline> tk(
+          (device uchar *)(k_codes_g + ulong(qk_col_off) * 64ul),
+          dextents<int32_t, 2>(128, 32));
+      auto c_qk = op_qk.template get_destination_cooperative_tensor<
+          decltype(tq_sub), decltype(tk), float>();
+      if (qk_live) {
+        op_qk.run(tq_sub, tk, c_qk);
+      }
+      if (qk_live && qk_g == 0u) {
+        AFFINE4_UNROLL
+        for (uint i = 0u; i < c_qk.get_capacity(); ++i) {
+          if (c_qk.is_valid_element(i)) {
+            const auto coord = c_qk.get_multidimensional_index(i);
+            const uint col = qk_col_off + uint(coord[0]);
+            const uint row = uint(coord[1]);
+            if (row < 16u) {
+              const uint g_row = qk_row_off + row;
+              const float sk = float(k_meta[col].scale[0]);
+              const float zk = float(k_meta[col].zero[0]);
+              tg_mem.u.scores[g_row * 64u + col] =
+                  fma(sk, c_qk[i], zk * tg_mem.q_sum[g_row]);
+            }
+          }
+        }
+      }
+      threadgroup_barrier(mem_flags::mem_threadgroup);
+      if (qk_live && qk_g == 1u) {
+        AFFINE4_UNROLL
+        for (uint i = 0u; i < c_qk.get_capacity(); ++i) {
+          if (c_qk.is_valid_element(i)) {
+            const auto coord = c_qk.get_multidimensional_index(i);
+            const uint col = qk_col_off + uint(coord[0]);
+            const uint row = uint(coord[1]);
+            if (row < 16u) {
+              const uint g_row = qk_row_off + row;
+              const float sk = float(k_meta[col].scale[1]);
+              const float zk = float(k_meta[col].zero[1]);
+              tg_mem.u.scores[g_row * 64u + col] +=
+                  fma(sk, c_qk[i], zk * tg_mem.q_sum[32u + g_row]);
+            }
+          }
+        }
+      }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    device const uchar *v_page_ptr =
+        cache_value + ulong(phys_page) * ulong(page_bytes_u32);
+    device const KvAffine4VecMeta *v_meta =
+        reinterpret_cast<device const KvAffine4VecMeta *>(
+            v_page_ptr + ulong(all_codes_bytes_u32)) +
+        ulong(kvh) * p.page_tokens;
+
+    uint2 p0_reg[4];
+    uint2 p1_reg[4];
+    #pragma clang loop unroll(full)
+    for (uint ch = 0u; ch < 4u; ++ch) {
+      p0_reg[ch] = uint2(0u);
+      p1_reg[ch] = uint2(0u);
+    }
+
+    if (sub_row < active_rows) {
+      const uint row_ctx = HasCausalPos ? tg_mem.row_ctx[sub_row] : max_ctx;
+      const bool tree_active = IsTree && (p_start + 64u > base_kv_pos);
+      const uint anc_mask = tree_active ? tg_mem.row_anc_mask[sub_row] : 0u;
+      const uint row_valid =
+          (row_ctx > p_start) ? min(64u, row_ctx - p_start) : 0u;
+      if (row_valid == 0u) {
+        if (sub_lane == 0u) {
+          tg_mem.rs[sub_row] = 1.0f;
+          tg_mem.vb[sub_row] = 0.0f;
+          tg_mem.vb[32u + sub_row] = 0.0f;
+        }
+      } else {
+        const threadgroup float4 *sc_row =
+            reinterpret_cast<const threadgroup float4 *>(
+                tg_mem.u.scores + sub_row * 64u + c0);
+        float lmax = kNegInf;
+        #pragma clang loop unroll(disable)
+        for (uint ch = 0u; ch < 4u; ++ch) {
+          float4 sv = sc_row[ch] * scale2;
+          if (tree_active) {
+            const uint base_c = c0 + ch * 4u;
+            const uint4 col = uint4(p_start) + base_c + uint4(0u, 1u, 2u, 3u);
+            const uint4 rel = col - uint4(base_kv_pos);
+            const bool4 vis =
+                (col < uint4(base_kv_pos)) |
+                ((col < uint4(row_ctx)) &
+                 (((uint4(anc_mask) >> min(rel, uint4(31u))) & uint4(1u)) !=
+                  uint4(0u)));
+            sv = select(float4(kNegInf), sv, vis);
+          } else if (row_valid < 64u) {
+            const uint base_c = c0 + ch * 4u;
+            const uint4 idx =
+                uint4(base_c + 0u, base_c + 1u, base_c + 2u, base_c + 3u);
+            sv = select(float4(kNegInf), sv, idx < row_valid);
+          }
+          lmax = max(lmax, max(max(sv.x, sv.y), max(sv.z, sv.w)));
+        }
+        lmax = max(lmax, simd_shuffle_xor(lmax, ushort(1)));
+        lmax = max(lmax, simd_shuffle_xor(lmax, ushort(2)));
+
+        if (lmax <= kNegInfHalf) {
+          if (sub_lane == 0u) {
+            tg_mem.rs[sub_row] = 1.0f;
+            tg_mem.vb[sub_row] = 0.0f;
+            tg_mem.vb[32u + sub_row] = 0.0f;
+          }
+        } else {
+          const float prev_m = tg_mem.m[sub_row];
+          const float new_m = max(prev_m, lmax);
+          const float rescale =
+              (prev_m <= kNegInfHalf) ? 0.0f : fast::exp2(prev_m - new_m);
+
+          float4 psum4(0.0f);
+          float lvb0 = 0.0f;
+          float lvb1 = 0.0f;
+          #pragma clang loop unroll(disable)
+          for (uint ch = 0u; ch < 4u; ++ch) {
+            const uint base_c = c0 + ch * 4u;
+            float4 pv = fast::exp2(sc_row[ch] * scale2 - new_m);
+            if (tree_active) {
+              const uint4 col = uint4(p_start) + base_c + uint4(0u, 1u, 2u, 3u);
+              const uint4 rel = col - uint4(base_kv_pos);
+              const bool4 vis =
+                  (col < uint4(base_kv_pos)) |
+                  ((col < uint4(row_ctx)) &
+                   (((uint4(anc_mask) >> min(rel, uint4(31u))) & uint4(1u)) !=
+                    uint4(0u)));
+              pv = select(float4(0.0f), pv, vis);
+            } else if (row_valid < 64u) {
+              const uint4 idx =
+                  uint4(base_c + 0u, base_c + 1u, base_c + 2u, base_c + 3u);
+              pv = select(float4(0.0f), pv, idx < row_valid);
+            }
+            psum4 += pv;
+            const KvAffine4VecMeta m0 = v_meta[base_c + 0u];
+            const KvAffine4VecMeta m1 = v_meta[base_c + 1u];
+            const KvAffine4VecMeta m2 = v_meta[base_c + 2u];
+            const KvAffine4VecMeta m3 = v_meta[base_c + 3u];
+            const float4 sv0(float(m0.scale[0]), float(m1.scale[0]),
+                             float(m2.scale[0]), float(m3.scale[0]));
+            const float4 zv0(float(m0.zero[0]), float(m1.zero[0]),
+                             float(m2.zero[0]), float(m3.zero[0]));
+            const float4 sv1(float(m0.scale[1]), float(m1.scale[1]),
+                             float(m2.scale[1]), float(m3.scale[1]));
+            const float4 zv1(float(m0.zero[1]), float(m1.zero[1]),
+                             float(m2.zero[1]), float(m3.zero[1]));
+            p0_reg[ch] = as_type<uint2>(half4(pv * sv0));
+            p1_reg[ch] = as_type<uint2>(half4(pv * sv1));
+            lvb0 += dot(pv, zv0);
+            lvb1 += dot(pv, zv1);
+          }
+
+          float lsum = (psum4.x + psum4.y) + (psum4.z + psum4.w);
+          lsum += simd_shuffle_xor(lsum, ushort(1));
+          lsum += simd_shuffle_xor(lsum, ushort(2));
+          lvb0 += simd_shuffle_xor(lvb0, ushort(1));
+          lvb0 += simd_shuffle_xor(lvb0, ushort(2));
+          lvb1 += simd_shuffle_xor(lvb1, ushort(1));
+          lvb1 += simd_shuffle_xor(lvb1, ushort(2));
+
+          if (sub_lane == 0u) {
+            tg_mem.rs[sub_row] = rescale;
+            tg_mem.m[sub_row] = new_m;
+            tg_mem.l[sub_row] = fma(tg_mem.l[sub_row], rescale, lsum);
+            tg_mem.vb[sub_row] = lvb0;
+            tg_mem.vb[32u + sub_row] = lvb1;
+          }
+        }
+      }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    if (sub_row < 32u) {
+      threadgroup uint2 *p0_dst = reinterpret_cast<threadgroup uint2 *>(
+          tg_mem.u.p + sub_row * 64u + c0);
+      threadgroup uint2 *p1_dst = reinterpret_cast<threadgroup uint2 *>(
+          tg_mem.u.p + (32u * 64u) + sub_row * 64u + c0);
+      #pragma clang loop unroll(full)
+      for (uint ch = 0u; ch < 4u; ++ch) {
+        p0_dst[ch] = p0_reg[ch];
+        p1_dst[ch] = p1_reg[ch];
+      }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    device const uchar *v_codes_g =
+        v_page_ptr + ulong(kvh * head_code_bytes_u32) +
+        ulong(v_g) * (64ul * 64ul);
+    tensor<device uint4b_format, dextents<int32_t, 2>, tensor_inline> tv(
+        (device uchar *)v_codes_g, dextents<int32_t, 2>(128, 64));
+    auto tv_sl = tv.slice(int(v_q * 32u), 0);
+
+    AFFINE4_UNROLL
+    for (uint i = 0u; i < c_acc0.get_capacity(); ++i) {
+      if (c_acc0.is_valid_element(i)) {
+        const auto coord = c_acc0.get_multidimensional_index(i);
+        const uint row = uint(coord[1]);
+        if (row < 16u) {
+          c_acc0[i] = fma(c_acc0[i], tg_mem.rs[row], tg_mem.vb[v_g * 32u + row]);
+        }
+      }
+    }
+    {
+      tensor<threadgroup half, dextents<int32_t, 2>, tensor_inline> tp_sub0(
+          tg_mem.u.p + v_g * (32u * 64u), dextents<int32_t, 2>(64, 16));
+      op_pv.run(tp_sub0, tv_sl, c_acc0);
+    }
+
+    if (has_sub1) {
+      AFFINE4_UNROLL
+      for (uint i = 0u; i < c_acc1.get_capacity(); ++i) {
+        if (c_acc1.is_valid_element(i)) {
+          const auto coord = c_acc1.get_multidimensional_index(i);
+          const uint row = uint(coord[1]);
+          if (row < 16u) {
+            c_acc1[i] = fma(c_acc1[i], tg_mem.rs[16u + row],
+                            tg_mem.vb[v_g * 32u + 16u + row]);
+          }
+        }
+      }
+      tensor<threadgroup half, dextents<int32_t, 2>, tensor_inline> tp_sub1(
+          tg_mem.u.p + v_g * (32u * 64u) + (16u * 64u),
+          dextents<int32_t, 2>(64, 16));
+      op_pv.run(tp_sub1, tv_sl, c_acc1);
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+  }
+
+  if (flat_tid < active_rows) {
+    const uint r_global = row_base + flat_tid;
+    const uint tok = r_global / repeat;
+    const uint qh = kvh * repeat + (r_global % repeat);
+    const ulong record =
+        (ulong(tok) * p.query_heads + qh) * p.split_count + split;
+    const float l_val = tg_mem.l[flat_tid];
+    partial_max[record] = tg_mem.m[flat_tid];
+    partial_sum[record] = l_val;
+    tg_mem.l[flat_tid] = (l_val > 0.0f) ? (1.0f / l_val) : 0.0f;
+  }
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+
+  const uint col_base = v_g * 128u + v_q * 32u;
+  AFFINE4_UNROLL
+  for (uint i = 0u; i < c_acc0.get_capacity(); ++i) {
+    if (c_acc0.is_valid_element(i)) {
+      const auto coord = c_acc0.get_multidimensional_index(i);
+      const uint col = col_base + uint(coord[0]);
+      const uint row = uint(coord[1]);
+      if (row < act0) {
+        const uint r_global = row_base + row;
+        const uint tok = r_global / repeat;
+        const uint qh = kvh * repeat + (r_global % repeat);
+        const ulong record =
+            (ulong(tok) * p.query_heads + qh) * p.split_count + split;
+        partial_output_half[record * kHeadDim + col] =
+            half(c_acc0[i] * tg_mem.l[row]);
+      }
+    }
+  }
+  if (has_sub1) {
+    AFFINE4_UNROLL
+    for (uint i = 0u; i < c_acc1.get_capacity(); ++i) {
+      if (c_acc1.is_valid_element(i)) {
+        const auto coord = c_acc1.get_multidimensional_index(i);
+        const uint col = col_base + uint(coord[0]);
+        const uint row = uint(coord[1]);
+        if (row < act1) {
+          const uint g_row = 16u + row;
+          const uint r_global = row_base + g_row;
+          const uint tok = r_global / repeat;
+          const uint qh = kvh * repeat + (r_global % repeat);
+          const ulong record =
+              (ulong(tok) * p.query_heads + qh) * p.split_count + split;
+          partial_output_half[record * kHeadDim + col] =
+              half(c_acc1[i] * tg_mem.l[g_row]);
+        }
+      }
+    }
+  }
 }
 
 template <uint R_BLK, bool HasCausalPos>
@@ -1841,28 +2855,30 @@ inline void qk_norm_rope_kv_append_affine4_impl(
 
   if (is_query) {
     if constexpr (PackQHalf) {
-      // T == 1, HD == 256 split-KV: pack [KVH, 2, 16, 128] half + q_sum inline!
+      // HD == 256 split-KV: pack [KVH, 2, r_stride, 128] half + q_sum inline!
       simdgroup_barrier(mem_flags::mem_threadgroup);
       const uint repeat = params.query_heads / params.key_value_heads;
       const uint kvh = head / repeat;
-      const uint r = head % repeat;
-      constexpr uint r_stride = 16u;
+      const uint q_in_group = head - kvh * repeat;
+      const uint r = token * repeat + q_in_group;
+      const uint active_rows = params.tokens * repeat;
+      const uint r_stride = ((active_rows + 15u) / 16u) * 16u;
       AFFINE4_UNROLL
       for (uint g = 0u; g < 2u; ++g) {
         threadgroup const bfloat4 *q4 =
             reinterpret_cast<threadgroup const bfloat4 *>(tg_vec + g * 128u);
         const half4 qh4 = half4(float4(q4[lane]));
-        const ulong base_row = (ulong(kvh) * 2ul + g) * r_stride + r;
+        const ulong base_row = (ulong(kvh) * 2ul + g) * ulong(r_stride) + r;
         reinterpret_cast<device half4 *>(q_half + base_row * 128ul)[lane] = qh4;
         const float4 qf = float4(qh4);
         const float s = simd_sum((qf.x + qf.y) + (qf.z + qf.w));
         if (lane == 0u) {
           q_sum[base_row] = s;
         }
-        // Head 0 of each KV group zeroes padding rows [repeat..15].
+        // Row 0 of each KV group zeroes 16-row alignment padding [active_rows..r_stride-1].
         if (r == 0u) {
-          for (uint rr = repeat; rr < r_stride; ++rr) {
-            const ulong pad_row = (ulong(kvh) * 2ul + g) * r_stride + rr;
+          for (uint rr = active_rows; rr < r_stride; ++rr) {
+            const ulong pad_row = (ulong(kvh) * 2ul + g) * ulong(r_stride) + rr;
             reinterpret_cast<device half4 *>(q_half + pad_row * 128ul)[lane] =
                 half4(0.0h);
             if (lane == 0u) {
@@ -2766,6 +3782,80 @@ kernel void omlx_m5_paged_attention_affine4_g128_nax8sg_split_partial_r16_hd256(
       q_half, q_sum, cache_key, cache_value, partial_max, partial_sum,
       partial_output_half, page_table, positions, params, tg_mem, lane, sg, tg,
       tgs_per_grid);
+}
+
+// [MODEL:Qwen3.8-27B] Phase 6B-2 (WI6.6): 16-row tree-masked 8-SG NAX Split-KV
+// partial kernel (`tree_rows` bound at buffer(9), `params` at buffer(10)).
+[[max_total_threads_per_threadgroup(256)]]
+kernel void
+omlx_m5_paged_attention_affine4_g128_nax8sg_split_partial_r16_tree_hd256(
+    device const half *q_half [[buffer(0)]],
+    device const float *q_sum [[buffer(1)]],
+    device const uchar *cache_key [[buffer(2)]],
+    device const uchar *cache_value [[buffer(3)]],
+    device float *partial_max [[buffer(4)]],
+    device float *partial_sum [[buffer(5)]],
+    device half *partial_output_half [[buffer(6)]],
+    device const uint *page_table [[buffer(7)]],
+    device const uint *positions [[buffer(8)]],
+    device const SpecTreeRow *tree_rows [[buffer(9)]],
+    constant PagedSplitAttentionParams &params [[buffer(10)]],
+    uint lane [[thread_index_in_simdgroup]],
+    uint sg [[simdgroup_index_in_threadgroup]],
+    uint3 tg [[threadgroup_position_in_grid]],
+    uint3 tgs_per_grid [[threadgroups_per_grid]]) {
+  alignas(16) threadgroup affine4_kv::A5Nax8SgTgStorage<16u> tg_mem;
+  affine4_kv::a5_nax_8sg_impl<16u, true, true>(
+      q_half, q_sum, cache_key, cache_value, partial_max, partial_sum,
+      partial_output_half, page_table, positions, params, tg_mem, lane, sg, tg,
+      tgs_per_grid, tree_rows);
+}
+
+// [MODEL:Qwen3.8-27B] Phase 6B-2 (WI6.6 v2): R_BLK=32 (2x16 subtile, n_rblks=3
+// at M=16) 8-SG NAX Split-KV partial kernels (0 B spill, 2x less KV DRAM!).
+[[max_total_threads_per_threadgroup(256)]]
+kernel void omlx_m5_paged_attention_affine4_g128_nax8sg_split_partial_r32_hd256(
+    device const half *q_half [[buffer(0)]],
+    device const float *q_sum [[buffer(1)]],
+    device const uchar *cache_key [[buffer(2)]],
+    device const uchar *cache_value [[buffer(3)]],
+    device float *partial_max [[buffer(4)]],
+    device float *partial_sum [[buffer(5)]],
+    device half *partial_output_half [[buffer(6)]],
+    device const uint *page_table [[buffer(7)]],
+    device const uint *positions [[buffer(8)]],
+    constant PagedSplitAttentionParams &params [[buffer(9)]],
+    uint lane [[thread_index_in_simdgroup]],
+    uint sg [[simdgroup_index_in_threadgroup]],
+    uint3 tg [[threadgroup_position_in_grid]]) {
+  alignas(16) threadgroup affine4_kv::A5Nax8SgPar32TgStorage tg_mem;
+  affine4_kv::a5_nax_8sg_par32_core<true, false>(
+      q_half, q_sum, cache_key, cache_value, partial_max, partial_sum,
+      partial_output_half, page_table, positions, params, tg_mem, lane, sg, tg);
+}
+
+[[max_total_threads_per_threadgroup(256)]]
+kernel void
+omlx_m5_paged_attention_affine4_g128_nax8sg_split_partial_r32_tree_hd256(
+    device const half *q_half [[buffer(0)]],
+    device const float *q_sum [[buffer(1)]],
+    device const uchar *cache_key [[buffer(2)]],
+    device const uchar *cache_value [[buffer(3)]],
+    device float *partial_max [[buffer(4)]],
+    device float *partial_sum [[buffer(5)]],
+    device half *partial_output_half [[buffer(6)]],
+    device const uint *page_table [[buffer(7)]],
+    device const uint *positions [[buffer(8)]],
+    device const SpecTreeRow *tree_rows [[buffer(9)]],
+    constant PagedSplitAttentionParams &params [[buffer(10)]],
+    uint lane [[thread_index_in_simdgroup]],
+    uint sg [[simdgroup_index_in_threadgroup]],
+    uint3 tg [[threadgroup_position_in_grid]]) {
+  alignas(16) threadgroup affine4_kv::A5Nax8SgPar32TgStorage tg_mem;
+  affine4_kv::a5_nax_8sg_par32_core<true, true>(
+      q_half, q_sum, cache_key, cache_value, partial_max, partial_sum,
+      partial_output_half, page_table, positions, params, tg_mem, lane, sg, tg,
+      tree_rows);
 }
 
 [[max_total_threads_per_threadgroup(256)]]
@@ -4119,4 +5209,94 @@ kernel void omlx_m5_paged_flash_prefill_gqa_bk16_wn4_affine4_g128_hd256_wm3(
   affine4_kv::paged_flash_prefill_gqa_wn4_affine4_hd256_impl<3u>(
       query, gate, cache_key, cache_value, output, page_table, positions, p,
       tg_mem, lane, sg, tg);
+}
+
+// [MODEL:Qwen3.8-27B] Phase 6B-2 (WI6.6): Accepted-path KV cache compaction
+// (`base_kv_pos + accepted_path[s] -> base_kv_pos + s` for s = 1..count-1).
+struct PagedKvCompactParams {
+  uint kv_heads;
+  uint head_dim;
+  uint page_tokens;
+  uint base_kv_pos;
+  uint count;
+  uint pad0;
+  uint pad1;
+  uint pad2;
+};
+
+[[max_total_threads_per_threadgroup(32)]]
+kernel void omlx_m5_paged_kv_compact_affine4_g128(
+    device uchar *cache_key [[buffer(0)]],
+    device uchar *cache_value [[buffer(1)]],
+    device const uint *page_table [[buffer(2)]],
+    device const uint *accepted_path [[buffer(3)]],
+    constant PagedKvCompactParams &p [[buffer(4)]],
+    uint lane [[thread_index_in_simdgroup]],
+    uint3 tg [[threadgroup_position_in_grid]]) {
+  const uint kvh = tg.y;
+  if (kvh >= p.kv_heads || p.count <= 1u ||
+      (p.head_dim != 256u && p.head_dim != 128u)) {
+    return;
+  }
+  const ulong page_bytes =
+      affine4_kv::page_byte_stride(p.page_tokens, p.kv_heads, p.head_dim);
+  const ulong head_code_bytes =
+      ulong(p.page_tokens) * ulong(p.head_dim / 2u);
+  const ulong all_codes_bytes = ulong(p.kv_heads) * head_code_bytes;
+  const uint max_s = min(p.count, 16u);
+
+  for (uint s = 1u; s < max_s; ++s) {
+    const uint src_row = accepted_path[s];
+    if (src_row == s || src_row >= 16u) {
+      continue;
+    }
+    const uint dst_pos = p.base_kv_pos + s;
+    const uint src_pos = p.base_kv_pos + src_row;
+    const uint dst_lp = dst_pos / p.page_tokens;
+    const uint dst_w = dst_pos - dst_lp * p.page_tokens;
+    const uint dst_pp = page_table[dst_lp];
+    const uint src_lp = src_pos / p.page_tokens;
+    const uint src_w = src_pos - src_lp * p.page_tokens;
+    const uint src_pp = page_table[src_lp];
+
+    device uchar *k_dst_page = cache_key + ulong(dst_pp) * page_bytes;
+    device const uchar *k_src_page = cache_key + ulong(src_pp) * page_bytes;
+    device uchar *v_dst_page = cache_value + ulong(dst_pp) * page_bytes;
+    device const uchar *v_src_page = cache_value + ulong(src_pp) * page_bytes;
+
+    device uchar *k_dst_codes = k_dst_page + ulong(kvh) * head_code_bytes;
+    device const uchar *k_src_codes = k_src_page + ulong(kvh) * head_code_bytes;
+    device uchar *v_dst_codes = v_dst_page + ulong(kvh) * head_code_bytes;
+    device const uchar *v_src_codes = v_src_page + ulong(kvh) * head_code_bytes;
+
+    reinterpret_cast<device ushort *>(k_dst_codes + ulong(dst_w) * 64ul)[lane] =
+        reinterpret_cast<device const ushort *>(
+            k_src_codes + ulong(src_w) * 64ul)[lane];
+    reinterpret_cast<device ushort *>(v_dst_codes + ulong(dst_w) * 64ul)[lane] =
+        reinterpret_cast<device const ushort *>(
+            v_src_codes + ulong(src_w) * 64ul)[lane];
+    if (p.head_dim == 256u) {
+      reinterpret_cast<device ushort *>(
+          k_dst_codes + (ulong(p.page_tokens) + ulong(dst_w)) * 64ul)[lane] =
+          reinterpret_cast<device const ushort *>(
+              k_src_codes + (ulong(p.page_tokens) + ulong(src_w)) * 64ul)[lane];
+      reinterpret_cast<device ushort *>(
+          v_dst_codes + (ulong(p.page_tokens) + ulong(dst_w)) * 64ul)[lane] =
+          reinterpret_cast<device const ushort *>(
+              v_src_codes + (ulong(p.page_tokens) + ulong(src_w)) * 64ul)[lane];
+    }
+    if (lane == 0u) {
+      reinterpret_cast<device KvAffine4VecMeta *>(k_dst_page + all_codes_bytes)
+          [ulong(kvh) * p.page_tokens + dst_w] =
+              reinterpret_cast<device const KvAffine4VecMeta *>(
+                  k_src_page + all_codes_bytes)[ulong(kvh) * p.page_tokens +
+                                                src_w];
+      reinterpret_cast<device KvAffine4VecMeta *>(v_dst_page + all_codes_bytes)
+          [ulong(kvh) * p.page_tokens + dst_w] =
+              reinterpret_cast<device const KvAffine4VecMeta *>(
+                  v_src_page + all_codes_bytes)[ulong(kvh) * p.page_tokens +
+                                                src_w];
+    }
+    simdgroup_barrier(mem_flags::mem_device);
+  }
 }

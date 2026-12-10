@@ -945,7 +945,8 @@ inline void emit_paged_attention_affine4_g128(
     std::vector<std::byte> params, std::optional<U32> tok_word = 3u,
     std::optional<U32> pos_word = 4u,
     std::vector<std::pair<U64, U32>> *pos_patches = nullptr,
-    bool q_prepacked = false, bool use_active_kv_pos = false) {
+    bool q_prepacked = false, bool use_active_kv_pos = false,
+    Ref tree_rows = {}) {
   const U32 qh = U32(c.num_attention_heads);
   const U32 kvh = U32(c.num_key_value_heads);
   const U32 hd = U32(c.head_dim);
@@ -1042,28 +1043,54 @@ inline void emit_paged_attention_affine4_g128(
 
     const bool use_nax8sg =
         (qh == 24u && kvh == 4u && hd == 256u && affine4_nax8sg_enabled());
+    const bool use_tree_nax8sg =
+        use_nax8sg && (t > 1u) && (tree_rows.buffer != nullptr);
+    // [MODEL:Qwen3.8-27B] Phase 6B-2 (WI6.6 v3.1): r16_tree beats r32 across 4K/8K/16K
+    // (-0.21..0.22 ms vs par32; -0.45..0.62 ms vs serial r32). Keep r32 opt-in only.
+    const bool use_r32_nax8sg =
+        use_nax8sg && (t > 8u) &&
+        env_flag_enabled("OMLX_M5_ENABLE_Q27B_ATTN_R32");
+    const U32 launch_rblks =
+        use_r32_nax8sg ? ((t * repeat + 31u) / 32u) : lo.n_rblks;
     const char *partial_fn =
         use_nax8sg
             ? ((t == 1u)
                    ? "omlx_m5_paged_attention_affine4_g128_nax8sg_split_partial_r6_hd256"
-                   : "omlx_m5_paged_attention_affine4_g128_nax8sg_split_partial_r16_hd256")
+                   : (use_r32_nax8sg
+                          ? (use_tree_nax8sg
+                                 ? "omlx_m5_paged_attention_affine4_g128_nax8sg_split_partial_r32_tree_hd256"
+                                 : "omlx_m5_paged_attention_affine4_g128_nax8sg_split_partial_r32_hd256")
+                          : (use_tree_nax8sg
+                                 ? "omlx_m5_paged_attention_affine4_g128_nax8sg_split_partial_r16_tree_hd256"
+                                 : "omlx_m5_paged_attention_affine4_g128_nax8sg_split_partial_r16_hd256")))
             : ((t == 1u && repeat <= 6u)
                    ? "omlx_m5_paged_attention_affine4_g128_nax2sg_split_partial_r6_hd256"
                    : (t == 1u && repeat <= 8u)
                          ? "omlx_m5_paged_attention_affine4_g128_nax2sg_split_partial_r8_hd256"
                          : "omlx_m5_paged_attention_affine4_g128_nax2sg_split_partial_r16_hd256");
-    auto &partial = e.emit(
-        "attention_affine4", partial_fn,
-        {.width = U64(splits) * (use_nax8sg ? 256u : 64u),
-         .height = U64(kvh),
-         .depth = U64(lo.n_rblks)},
-        {.width = use_nax8sg ? 256u : 64u},
-        {q_half_ref, q_sum_ref, state_k, state_v, split_max, split_sum,
-         partial_half_ref, page_table, attention_positions});
+    auto &partial =
+        use_tree_nax8sg
+            ? e.emit("attention_affine4", partial_fn,
+                     {.width = U64(splits) * (use_nax8sg ? 256u : 64u),
+                      .height = U64(kvh),
+                      .depth = U64(launch_rblks)},
+                     {.width = use_nax8sg ? 256u : 64u},
+                     {q_half_ref, q_sum_ref, state_k, state_v, split_max,
+                      split_sum, partial_half_ref, page_table,
+                      attention_positions, tree_rows})
+            : e.emit("attention_affine4", partial_fn,
+                     {.width = U64(splits) * (use_nax8sg ? 256u : 64u),
+                      .height = U64(kvh),
+                      .depth = U64(launch_rblks)},
+                     {.width = use_nax8sg ? 256u : 64u},
+                     {q_half_ref, q_sum_ref, state_k, state_v, split_max,
+                      split_sum, partial_half_ref, page_table,
+                      attention_positions});
     e.profile.attention_kernel = partial_fn;
     e.profile.attention_grid = partial.grid;
-    const U64 off_part = dynamic_attn_pos(e, partial, 9, split_params, tok_word,
-                                          pos_word, use_active_kv_pos);
+    const U64 off_part = dynamic_attn_pos(
+        e, partial, use_tree_nax8sg ? 10U : 9U, split_params, tok_word,
+        pos_word, use_active_kv_pos);
     if (pos_patches) {
       pos_patches->emplace_back(off_part, 4u);
     }
