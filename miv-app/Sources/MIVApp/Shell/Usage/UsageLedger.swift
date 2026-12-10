@@ -16,6 +16,8 @@ struct UsageRecord: Codable, Identifiable, Hashable {
     let durationMs: Double
 
     var newInput: Int { max(0, prompt - cached) }
+    /// Speed is only meaningful for requests with at least 100 output tokens.
+    var speedCounted: Bool { output >= 100 && decodeTps > 0 }
     var clientName: String { CoreModelClient(name: client, activeRequests: nil).displayName }
 }
 

@@ -342,7 +342,7 @@ struct MIVUsageScreen: View {
             case .newInput: return Double(r.newInput)
             case .output: return Double(r.output)
             case .cached: return Double(r.cached)
-            case .speed: return r.decodeTps
+            case .speed: return r.speedCounted ? r.decodeTps : -1
             case .ttft: return r.ttftMs
             case .client, .harness: return 0
             }
@@ -487,15 +487,27 @@ private struct UsageTableHeader: View {
             cell("新增输入", .newInput, width: UsageColumns.number, align: .trailing)
             cell("输出", .output, width: UsageColumns.number, align: .trailing)
             cell("缓存命中", .cached, width: UsageColumns.number, align: .trailing)
-            cell("速度", .speed, width: UsageColumns.speed, align: .trailing)
-            cell("首字时间", .ttft, width: UsageColumns.ttft, align: .trailing)
+            cell("速度", .speed, width: UsageColumns.speed, align: .trailing, info: UsageColumnHelp.speed)
+            cell("首字时间", .ttft, width: UsageColumns.ttft, align: .trailing, info: UsageColumnHelp.ttft)
         }
         .padding(.horizontal, 14)
         .frame(height: MIVUsageScreen.rowHeight)
     }
 
     @ViewBuilder
-    private func cell(_ title: String, _ column: UsageTableSort, width: CGFloat?, align: Alignment) -> some View {
+    private func cell(_ title: String, _ column: UsageTableSort, width: CGFloat?, align: Alignment,
+                      info: (title: String, body: String)? = nil) -> some View {
+        HStack(spacing: 3) {
+            if align == .trailing { Spacer(minLength: 0) }
+            sortButton(title, column, align: align)
+            if let info { InfoTip(title: info.title, message: info.body) }
+            if align == .leading { Spacer(minLength: 0) }
+        }
+        .frame(width: width)
+        .frame(maxWidth: width == nil ? .infinity : nil)
+    }
+
+    private func sortButton(_ title: String, _ column: UsageTableSort, align: Alignment) -> some View {
         Button { onSort(column) } label: {
             HStack(spacing: 3) {
                 if align == .trailing { Spacer(minLength: 0) }
@@ -510,8 +522,48 @@ private struct UsageTableHeader: View {
             .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
-        .frame(width: width)
-        .frame(maxWidth: width == nil ? .infinity : nil)
+        .fixedSize()
+    }
+}
+
+enum UsageColumnHelp {
+    static let speed = (title: "速度怎么算", body: "每秒输出多少 token，从首字算到结束。只算经路由服务、输出不少于 100 token 的请求；思考过程不外露的模型是近似值。带 ≈ 的是没开路由时按会话日志的时间戳估算的：等首字的时间也算在内，所以偏低；只估输出不少于 200 token 的请求。")
+    static let ttft = (title: "首字时间", body: "从路由服务收到请求，到上游开始输出的时间。带 ≈ 的是没开路由时按会话日志的时间戳推出来的：起点是上一条日志写盘的时刻，含客户端组装请求的时间，所以偏高；Claude Code 只有回复以思考开头时推得出，Codex 只有新版日志、而且回复不是一开头就调工具时推得出。")
+}
+
+/// Small "?" badge; hover or click shows the explanation.
+struct InfoTip: View {
+    let title: String
+    let message: String
+    @State private var shown = false
+    @State private var hovering = false
+    @Environment(\.omlxTheme) private var theme
+
+    var body: some View {
+        Image(systemName: "questionmark.circle")
+            .font(.system(size: 10, weight: .medium))
+            .foregroundStyle(hovering || shown ? theme.accent : theme.textTertiary)
+            .contentShape(Circle())
+            .onHover { inside in
+                hovering = inside
+                if inside { shown = true }
+            }
+            .onTapGesture { shown.toggle() }
+            .popover(isPresented: $shown, arrowEdge: .bottom) {
+                VStack(alignment: .leading, spacing: 6) {
+                    Text(title)
+                        .font(.omlxText(DesignTokens.FontSize.body, weight: .semibold))
+                    Text(message)
+                        .font(.omlxText(DesignTokens.FontSize.callout))
+                        .foregroundStyle(theme.textSecondary)
+                        .fixedSize(horizontal: false, vertical: true)
+                        .lineSpacing(2)
+                }
+                .padding(12)
+                .frame(width: 300, alignment: .leading)
+            }
+            .accessibilityLabel(title)
+            .accessibilityHint(message)
     }
 }
 
@@ -547,7 +599,8 @@ private struct UsageTableRow: View {
             num(n(record.newInput), UsageColumns.number)
             num(n(record.output), UsageColumns.number)
             num(n(record.cached), UsageColumns.number, color: record.cached > 0 ? theme.greenDot : theme.textTertiary)
-            num(record.decodeTps > 0 ? String(format: "%.1f t/s", record.decodeTps) : "—", UsageColumns.speed)
+            num(record.speedCounted ? String(format: "%.1f t/s", record.decodeTps) : "—", UsageColumns.speed,
+                color: record.speedCounted ? nil : theme.textTertiary)
             num(record.ttftMs > 0 ? Self.formatMs(record.ttftMs) : "—", UsageColumns.ttft)
         }
         .padding(.horizontal, 14)
