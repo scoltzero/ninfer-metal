@@ -26,6 +26,23 @@ description: >-
 
 ---
 
+## 0、按架构分域加载路由表（防用错 & 防上下文截断）
+
+**请先按目标模型 `num_experts` 识别作用域，再按需读取对应参考文档（严禁把 MoE 与 Dense 专属经验混套）：**
+
+| 作用域标签 | 适用判定条件 | 必读文档 / 禁止混用说明 |
+|---|---|---|
+| **`[通用 / ALL]`** | **全部模型必读** | 本文件 `SKILL.md` + [references/apple10_m5ultra_laws.md](./references/apple10_m5ultra_laws.md) |
+| **`[仅 MoE / MoE-ONLY]`** | `num_experts > 1`（如 `Qwen4-35B-A3B`、`Qwen3.8-Flash-Next`、`DeepSeek`） | 加读 [references/moe_squeeze_playbook.md](./references/moe_squeeze_playbook.md)；**严禁对 Dense 套用本专册** |
+| **`[仅 Dense / DENSE-ONLY]`** | `num_experts <= 1`（如 `Qwen3.8-27B` / `8B–32B` 稠密模型） | 加读 [references/dense_squeeze_playbook.md](./references/dense_squeeze_playbook.md)；**严禁对 MoE 套用本专册** |
+
+| 极易混用红线 | `[仅 MoE / MoE-ONLY]` | `[仅 Dense / DENSE-ONLY]` |
+|---|---|---|
+| **投机深度 `K`** | 必须动态 `K`（`{3,4,5,7}` 跳 `K=6`；`E>=512 T>=0.50` 探针 `K=5` + `1%` 升滞回、`</think>` 反弹 `K=7`） | `M=2..8` 极平缓（仅 `+3.5%`）→ **`B>=2` 与非树线性路径守 `K=7`（严禁照搬 MoE 缩 `K`）**；**`B=1` 单流极限升级为 16-Row 混合推测树（`DFlash2` + 在线 `3..64`-gram SAM PLD + `in_thinking_phase_/saw_thinking_phase_` `w=8/w=16` 双宽切换）突破 `K=7` 截断** |
+| **草稿与算子** | 小隐层推 `DFlash2-Q8 W8A16`；`T=1` 拆 `routed_only_t1 (<=56 GPR)` + `shared_only`；重尾 Prefill `BM=64` | 大隐层（`H>=4096`）推 **`DFlash2-MIVFP4` 双轨 `5L-KV`**；ZRAM 用**无阻塞并行 `uint2`**（禁 `simdgroup_barrier` 强压 `63 GPR`）、48L GDN 锁 `FP32`、`8-SG r6/r16` + `8K concat4`；`M=16` 层融合（`SwiGLU64 SK=1` / `BN=32 K>=4096` / 3-part `concat4_sk2` / `80-split sp=128,256` / `t>16 SK=1 vs B=1 SK=2` / 48L GDN 只读树 `<=62 GPR`） |
+
+---
+
 ## 一、默认硬件环境与安全红线（经环境变量或调用参数配置）
 
 | 参数 | 默认值 / 环境变量 | 备注 |
@@ -66,7 +83,7 @@ description: >-
 ### 交付物 3：M5 Ultra 全维度物理极限压榨（Full-Roofline Squeezing）
 以 M5 Ultra 实测物理标尺（`1,100 GB/s` + 80 核 NAX + Dual-ANE + 256 GiB UMA）逐维压榨，**严禁半途收工**：
 1. **`T=1` 纯 AR Decode**：核验 `ar_async_steps > 0`（防 `pld_needs_verifier` 误锁 `ar_pipe_[0..1]`，`ar_gpu_idle <= 5 us/tok`）+ GPU 端 `PositionCoupledV1` 反馈与 1-step 回退；消除 Launch、跨 Die ICB Barrier（`~8.5 us`/次）、低驻留尾波与重复在线 `FWHT-64`（前移入 `SwiGLU` 只算 1 遍），冲击 **70%–85%+ 真实活跃字节带宽利用率**；
-2. **原生 MTP / DFlash2 投机解码全链路（`T=2..8` Verify + Draft + `SpecController`）**：扁平化 Verify 调度（GDN Verify 合一、NAX 多路混合精度直出 + 内联 `FWHT-64`/`xsum`、`2-line L2/SLC` 转置 + `M=2..8` 共享 QSA 索引器/`8-SG` Split-KV（含无 `acc_hi` 搬运的 `8-SG r6/r16` 零溢出变体，在默认 `ExactNax` 下同样放行）、HC Apple10 NAX `BM=8` / 多行复用 `MAX_ROWS=8`、MoE 共享专家只读 1 遍、`r2_1pass` 减半 WG 读写；禁在 `M<=8` 做路由专家位图去重）；若有 `DFlash2DraftModel`（`BM=8`，先查上游对照真实抽头与 `is_causal`），BF16 满 2048 窗口四件套压至 `~1.5 ms`，有 Q8 时先过 `Stage 6A` 同 seed `AL` 止损门再启用 **`W8A16` 三件套融合**（禁做 `W8A8`，`60–61 GPR` 省 `5× xsum`、`116 -> 78` disp，按上游模型卡核验预期 `is_causal` 布尔值再自动晋级）；**大隐层 Dense 模型（`H >= 4096`，伴生草稿达 `1.27–3.59 GiB`）必做 `DFlash2-MIVFP4` vs `Q8` 双轨 Pareto 评测**——打通 `MIVFP4` `5L-KV`（显式 `allow_large_mivfp4=true`）+ Packed `B>=2` `5layer_offset` 融合 + 并行 `uint2` `zram_swiglu64_fwht`（`sel_t <= 32`）后，草稿减半可省 `~806 MiB/轮`（`0.81 GiB` UMA）端到端胜出 `Q8`；且 Dense Verify `M=2..8` 极平缓（仅 `+3.5%`），**`B=1` 与 `B=4` 应保留 `K=7`（严禁照搬 MoE `T>=0.50` 缩 `K`）**；配合 `B=1` 稳态单 CB **`Draft -> Bridge -> Verify -> Select`**（32t `handoff` 仅 `17 GPR`；必须打通 `top_k == 0` 且避免 `ple_residency="auto"` 在 `B<=4` 安全水位内误降 `mmap` 静默关停单 CB 链）+ 仅对 MoE 解锁 `B=1` 动态 `K`（避开未预编译桶如 `K=6`；陡峭 `E>=512` MoE 在 `T>=0.50` 避开 `K=7` 探针改用甜点桶 + 非对称升级滞回，`</think>` 立刻反弹 `K=7`）+ 3 档动态相变温度（`0.65 / 0.4 / 0.2`，`<tool_call>` `<=0.25` 无损 Auto PLD 须从 `<think>` 预建索引）；
+2. **原生 MTP / DFlash2 投机解码全链路（`T=2..8` Verify + Draft + `SpecController`）**：扁平化 Verify 调度（GDN Verify 合一、NAX 多路混合精度直出 + 内联 `FWHT-64`/`xsum`、`2-line L2/SLC` 转置 + `M=2..8` 共享 QSA 索引器/`8-SG` Split-KV（含无 `acc_hi` 搬运的 `8-SG r6/r16` 零溢出变体，在默认 `ExactNax` 下同样放行）、HC Apple10 NAX `BM=8` / 多行复用 `MAX_ROWS=8`、MoE 共享专家只读 1 遍、`r2_1pass` 减半 WG 读写；禁在 `M<=8` 做路由专家位图去重）；若有 `DFlash2DraftModel`（`BM=8`，先查上游对照真实抽头与 `is_causal`），BF16 满 2048 窗口四件套压至 `~1.5 ms`，有 Q8 时先过 `Stage 6A` 同 seed `AL` 止损门再启用 **`W8A16` 三件套融合**（禁做 `W8A8`，`60–61 GPR` 省 `5× xsum`、`116 -> 78` disp，按上游模型卡核验预期 `is_causal` 布尔值再自动晋级）；**大隐层 Dense 模型（`H >= 4096`，伴生草稿达 `1.27–3.59 GiB`）必做 `DFlash2-MIVFP4` vs `Q8` 双轨 Pareto 评测**——打通 `MIVFP4` `5L-KV`（显式 `allow_large_mivfp4=true`）+ Packed `B>=2` `5layer_offset` 融合 + 并行 `uint2` `zram_swiglu64_fwht`（`sel_t <= 32`）后，草稿减半可省 `~806 MiB/轮`（`0.81 GiB` UMA）端到端胜出 `Q8`；且 Dense Verify `M=2..8` 极平缓（仅 `+3.5%`），**`B>=2` 与非树线性路径应保留 `K=7`（严禁照搬 MoE `T>=0.50` 缩 `K`），而 `B=1` 单流可升级为 16-Row 混合推测树（`DFlash2` + `3..64`-gram 在线 SAM PLD + 4 档 `LookupAgreement` + `in_thinking_phase_/saw_thinking_phase_` `w=8/w=16` 双宽切换 + 单屏障并发 `tree_commit` + 独立 `draft_attn_splits_w8`）**；配合 `B=1` 稳态单 CB **`Draft -> Bridge -> Verify -> Select`**（32t `handoff` 仅 `17 GPR`；必须打通 `top_k == 0` 且避免 `ple_residency="auto"` 在 `B<=4` 安全水位内误降 `mmap` 静默关停单 CB 链）+ 仅对 MoE 解锁 `B=1` 动态 `K`（避开未预编译桶如 `K=6`；陡峭 `E>=512` MoE 在 `T>=0.50` 避开 `K=7` 探针改用甜点桶 + 非对称升级滞回，`</think>` 立刻反弹 `K=7`）+ 3 档动态相变温度（`0.65 / 0.4 / 0.2`，`<tool_call>` `<=0.25` 无损 Auto PLD 须从 `<think>` 预建索引）；
 3. **Prefill 吞吐（`512..270K`）**：吃满 80 核 NAX（`W4A8` 全覆盖含 QSA `index_qk_proj`、Dense `>=192 GiB` UMA 放开 `8192U` 工作区 + Direct-Dest `W4A8 hybrid_concat4` `<=10 KiB` 兼容 `mivfp4+q8` 混编与 `N=48` 尾部、重尾 `E>=512` MoE 保 `BM=64` 注入 `kloop16` + Biased-SWAR LUT + `compact32` 零额外 SRAM 暂存 + `576U/768U` 桶接住协议封装越桶、大 UMA 无抢占时放开 `chunk=8192` + `inline_q4_scores`、GDN Chunked NAX、**精确 FP16/BF16 QSA `G=4` exact-union / `GQA-12 MMA` NAX 在默认 `ExactNax` 下同样放行而仅将近似 INT8 锁在 `Sage2`**、Dual-ANE 协同交点验证）；`max_tokens >= 1` 统一走 post-TTFT 延迟前缀保存 + 同队列异步 UMA 状态拷贝；
 4. **长上下文、滚动前缀与多轮工具流 `PostDecode` 无断崖（`2K..270K`）**：消除长序列注意力/索引断崖，确保多轮 `rolling_prefix_cache`（含 `<1024` 与跨块边界）零重算浪费、L3 助手轮写入/查询统一规范化 + `l3_canonical_index_`（对标 Splash 1.7.7，验证 24 轮 OpenAI 键重排 + Claude Code `tool_result`/`<system-reminder>`/`cache_control` 达 `24/24` `PostDecode` 命中）、原地 `1x` UMA Slab 替换无显存膨胀、ActKV/NVMe 分层无卡顿；
 5. **`B=1..8` 多并发对称冷启动（按 `max_conc` 截断）+ PLE (`resident` vs `mmap`) / ActKV SSD Offload 开关优化**：修复 `skip_initial_512_split` 单槽吃 `4096`、兄弟槽拆 `512` 并在固定下标队列中饥饿的非对称漏洞，统一同步过 chunk 0 并按最小 `offset_` + 轮转游标调度（并发评测必同查 `single` / `agg` / `e2e`）。
@@ -135,7 +152,7 @@ python3 .agents/skills/m5ultra-squeeze/scripts/inspect_and_plan.py \
 - 按零文件重叠原则拆分多路 `workspace:"share"` worker（例：稠密 QMV / MoE 共置内核 / GDN 递推合一 / 长上下文注意力与 QSA 索引器 / Rolling Prefix 与 L3 工具流 `PostDecode`），开动前先直查目标 `.miv` manifest 实际张量布局防静默掉慢核，严格遵守 [apple10_m5ultra_laws.md](./references/apple10_m5ultra_laws.md) 的 17 条铁律（重度编译与 Apple10 `spill_bytes == 0 B` 审计统一放到 M5 Ultra 隔离目录执行，与跑分窗口串行错开，避免占满本机 CPU 或在本地 Apple9 上挂死）。
 - **契约先行零等待并发**：先在共享契约消息中锁定函数签名、buffer 布局与 `#seq` 顺序号；Host 端用 `has_optional_kernel(lib, fn)` 软探测新核，允许 `.metal` 与 Host 并发推进。
 
-### Stage 3：`T=2..8` Verify 扁平化 + `Thinking ON (temp=0.6)` 投机解码压榨 + NAX Prefill / `B=1..8` / Offload（具体配方见 [stage1_to_8_squeeze_playbook.md](./references/stage1_to_8_squeeze_playbook.md)）
+### Stage 3：`T=2..8` Verify 扁平化 + `Thinking ON (temp=0.6)` 投机解码压榨 + NAX Prefill / `B=1..8` / Offload（具体配方见 `[仅 MoE]` [moe_squeeze_playbook.md](./references/moe_squeeze_playbook.md) / `[仅 Dense]` [dense_squeeze_playbook.md](./references/dense_squeeze_playbook.md)）
 - 解锁 `ar_pipe_[0..1]`（排查 `pld_needs_verifier`）与 GPU `PositionCoupledV1` 反馈回退；压平 Verify ICB 链（Hoist 在线 FWHT-64、2-line L2 转置、GDN `in_proj` 合并、`M=2..8` QSA 共享索引/`8-SG` Split-KV）；落实 BF16/Q8 `DFlash2` 融合（禁 `W8A8`、过 Stage 6A 止损门、单 CB `Draft->Bridge->Verify->Select` Handoff）、`B=1` 动态 `K` + 3 档动态相变温度。
 - 压榨 `512..270K` Prefill（`W4A8`、GDN Chunked NAX、QSA `G=4` exact-union 共享 KV NAX、Dual-ANE 交点）与对称冷启动 `B=1..8` 并发及 PLE/ActKV SSD Offload。
 
@@ -174,8 +191,8 @@ python3 .agents/skills/m5ultra-squeeze/scripts/inspect_and_plan.py \
 
 ## 六、配套工具与参考文档索引
 
-- Stage 1–8 压榨全配方、证伪负收益实验、`PositionCoupledV1` 暗坑、`Qwen3.8-Flash-Next`（MoE）与 `Qwen3.8-27B`（Dense 64L）实证收口：[references/stage1_to_8_squeeze_playbook.md](./references/stage1_to_8_squeeze_playbook.md)
-- 物理铁律（17 条）、`Qwen4-35B-A3B`、`Qwen3.8-Flash-Next` 与 `Qwen3.8-27B`（Dense）踩坑排雷录与本地 Worker 挂载：[references/apple10_m5ultra_laws.md](./references/apple10_m5ultra_laws.md)
+- Stage 1–8 压榨全配方、证伪负收益实验、`PositionCoupledV1` 暗坑、`Qwen3.8-Flash-Next`（MoE）与 `Qwen3.8-27B`（Dense 64L）实证收口：`[仅 MoE]` [references/moe_squeeze_playbook.md](./references/moe_squeeze_playbook.md) 与 `[仅 Dense]` [references/dense_squeeze_playbook.md](./references/dense_squeeze_playbook.md)
+`[通用 / ALL]` 物理铁律（17 条）、`Qwen4-35B-A3B`、`Qwen3.8-Flash-Next` 与 `Qwen3.8-27B`（Dense）踩坑排雷录与本地 Worker 挂载：[references/apple10_m5ultra_laws.md](./references/apple10_m5ultra_laws.md)
 - Phase 0 零权重探头与一次性转码蓝图：[scripts/inspect_and_plan.py](./scripts/inspect_and_plan.py)
 - 远端空闲检查 / Diff 奇点与缓存隔离审计 / WIP 抢救 / 状态机更新：[scripts/m5u_ctl.py](./scripts/m5u_ctl.py)
 - 终验全参数矩阵与多轮 `Thinking ON (temp=0.6)` 报告生成器：[scripts/run_final_report.py](./scripts/run_final_report.py)

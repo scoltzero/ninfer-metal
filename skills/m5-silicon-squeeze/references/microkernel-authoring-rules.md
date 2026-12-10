@@ -1,6 +1,8 @@
-# Microkernel Authoring & Contribution Rules (`miv/`)
+# `[Scope: UNIVERSAL / ALL]` Microkernel Authoring & Contribution Rules (`miv/`)
 
 Concise engineering checklist for human contributors and coding agents extending `ninfer-metal`. Full certification specification: [`docs/standards/core-certification-standard.md`](../../../docs/standards/core-certification-standard.md) (v3.0) and [`docs/microkernel-foundry.md`](../../../docs/microkernel-foundry.md).
+
+> **[Scope: UNIVERSAL / ALL]** — Universal Path A/B microkernel rules. Read alongside [apple10-hardware-laws.md](./apple10-hardware-laws.md) plus matching [moe-squeeze-playbook.md](./moe-squeeze-playbook.md) or [dense-squeeze-playbook.md](./dense-squeeze-playbook.md) (the ZRAM/`lm_head` rule under Contract 5 applies specifically to `[DENSE-ONLY]`).
 
 ---
 
@@ -34,6 +36,8 @@ Concise engineering checklist for human contributors and coding agents extending
    - **AGX `8-GPR` Tier Rule**: Inspect `agx_gpr` alongside `0 B` spill — `<= 62 GPR` only clears the `> 64 GPR` cliff (`57–64 GPR` share one allocation bucket); push dominant `T=1` / `M <= 8` bandwidth hot kernels into **`<= 56 GPR`**, and never let `#pragma unroll` bump them into `57–64 GPR`. Exception: Apple10 NAX `matmul2d BK=32` prefill attention uses `~117–123 GPR` (`2 TGs/core, 0 B spill`) to keep Q resident (`KeepQ=false` at `112 GPR` was `-26.8 ms` slower).
    - **Uniform Top-Level `threadgroup_barrier`**: Never place `threadgroup_barrier` inside subgroup-divergent branches (`if (sg < 4u)`) on Apple10 (`cos=0.529` / `NaN` corruption); always hoist barriers to uniform top-level PCs.
    - **ZRAM Memory-Level Parallelism & Wide-Vocab `BN`**: Never insert `simdgroup_barrier` + `unroll(disable)` in ZRAM loops to force `<= 64 GPR` (`+0.35/+2.54/+5.67 ms` MLP loss); prefer non-blocking parallel `uint2` loads (`72–78 GPR, 0 B spill`) and higher-occupancy `78-GPR BM=16` 2-pass over `126-GPR BM=32`. Keep `BN=32` on wide-vocab `lm_head` (`N >= 150K`, never `BN=16`).
+   - **Multi-SG `64-GPR` & `96-GPR` Cliffs + 80-Split Sweet Spot**: Even 1 GPR above `64 GPR` (`65 GPR` caused by private arrays such as `float del[16]`) halves multi-SG occupancy on Apple10 — read directly from TG-SRAM to stay `<= 62 GPR` (`-0.160 ms` on 48L GDN tree verify); likewise avoid crossing the `96-GPR` cliff on wide `BM=16` multi-SG kernels (`concat4_bm16_bn32 @ 100 GPR`, `r16x2/par32 @ 96–116 GPR`). On 80-core Split-KV at `8K–16K`, prefer smaller 80-split tiles (`8K sp=128`, `16K sp=256`, hoisting `!tree_active` and `row_valid == 64u` out of the `8-SG` softmax loop) over `sp=1024/2048` which under-fills 80 cores.
+   - **Cold-DRAM `>= 0.05 ms` Admission Gate & Orthogonal Rollback Switches**: Every new hot kernel or speculative-tree heuristic must clear a fast (`~15 s`) cold-DRAM microbenchmark showing `>= 0.05 ms` net gain with `0 B` spill before full-suite runs, and each orthogonal sub-feature must carry its own `DISABLE` rollback toggle (never bundle unrelated wins and risky heuristics under one flag).
 6. **Zero Dead Code & Clean Diff Audit**:
    - Physically delete losing experimental PSOs, dead branches, and unused env toggles before opening a PR.
    - Run `./scripts/m5_ctl.py --audit-diff --strict` to verify script sync (`packer/` vs `encoder/` vs `tools/`), `plan_key_suffix()` hygiene, and singularity risk.
