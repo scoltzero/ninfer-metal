@@ -284,6 +284,27 @@ namespace {
   return !(env != nullptr && env[0] != '\0' && std::string_view(env) != "0");
 }
 
+// [MODEL:Qwen3.8-27B] Exact architecture+geometry predicate & Stage 1 rollback toggles.
+[[nodiscard]] bool is_qwen38_27b_dense_config(const QwenModelConfig &c) noexcept {
+  return !c.is_qwen4_exp && c.num_experts == 0 && c.hidden_size == 5120 &&
+         c.num_hidden_layers == 64 && c.intermediate_size == 17408;
+}
+
+[[nodiscard]] bool q27b_option_a_disabled() noexcept {
+  const char *env = std::getenv("OMLX_M5_DISABLE_Q27B_OPTION_A");
+  return env != nullptr && env[0] != '\0' && std::string_view(env) != "0";
+}
+
+[[nodiscard]] bool q27b_sym_cold_disabled() noexcept {
+  const char *env = std::getenv("OMLX_M5_DISABLE_Q27B_SYM_COLD");
+  return env != nullptr && env[0] != '\0' && std::string_view(env) != "0";
+}
+
+[[nodiscard]] bool q27b_auto_dflash_disabled() noexcept {
+  const char *env = std::getenv("OMLX_M5_DISABLE_Q27B_AUTO_DFLASH");
+  return env != nullptr && env[0] != '\0' && std::string_view(env) != "0";
+}
+
 bool trace_native_requests() noexcept {
   static const bool enabled = [] {
     const char *value = std::getenv("OMLX_M5_TRACE_REQUESTS");
@@ -1464,20 +1485,24 @@ public:
     std::optional<ArtifactModel> draft_artifact;
     std::optional<ModelMaterializationPlan> draft_materialization;
     bool draft_is_q8 = false;
+    bool draft_is_mivfp4 = false;
     std::uint32_t effective_dflash_draft_tokens =
         options.speculative.draft_tokens;
     std::filesystem::path effective_draft_dir(options.draft_dir);
     if (speculative) {
-      // Prefer sibling fused DFlash2-Q8 companion (`...-DFlash2-Q8`) with smooth
-      // fallback to BF16 (`...-DFlash2`) when `options.draft_dir` is omitted:
-      // - [MODEL:Qwen4-35B-A3B] (`h == 2048, E == 256`) requires `"is_causal": true`.
-      // - [MODEL:Qwen3.8-Flash-Next] (`h == 2560, E == 512`) requires `"is_causal": false`.
+      // Prefer sibling fused DFlash2 companion when `options.draft_dir` is omitted:
+      // - [MODEL:Qwen4-35B-A3B] (`h == 2048, E == 256`) requires `"is_causal": true` (Q8 -> BF16).
+      // - [MODEL:Qwen3.8-Flash-Next] (`h == 2560, E == 512`) requires `"is_causal": false` (Q8 -> BF16).
+      // - [MODEL:Qwen3.8-27B] (`!is_qwen4_exp, E == 0, H == 5120, L == 64`) requires `"is_causal": false` (MIVFP4 -> Q8 -> BF16).
       const auto h = config.hidden_size;
       const bool auto_comp_35b =
           config.is_qwen4_exp && h == 2048 && config.num_experts == 256;
       const bool auto_comp_fn =
           config.is_qwen4_exp && h == 2560 && config.num_experts == 512;
-      if (effective_draft_dir.empty() && (auto_comp_35b || auto_comp_fn)) {
+      const bool auto_comp_27b =
+          is_qwen38_27b_dense_config(config) && !q27b_auto_dflash_disabled();
+      if (effective_draft_dir.empty() &&
+          (auto_comp_35b || auto_comp_fn || auto_comp_27b)) {
         std::error_code df_ec;
         std::filesystem::path norm_dir = model_dir.lexically_normal();
         if (norm_dir.filename().empty() && norm_dir.has_parent_path()) {
@@ -1531,7 +1556,7 @@ public:
               }
             }
           }
-        } else {
+        } else if (auto_comp_fn) {
           // [MODEL:Qwen3.8-Flash-Next]
           const std::array<std::filesystem::path, 4> fn_q8_cands = {
               parent / (base_name + "-DFlash2-Q8"),
@@ -1554,6 +1579,49 @@ public:
                 parent / "Qwen3.8-Flash-Next-DFlash2",
             };
             for (const auto &cand : fn_bf16_cands) {
+              if (has_draft_files(cand) &&
+                  !has_expected_causal(cand / "config.json", true)) {
+                effective_draft_dir = cand;
+                break;
+              }
+            }
+          }
+        } else {
+          // [MODEL:Qwen3.8-27B] Upstream z-lab/Qwen3.8-27B-DFlash2 uses `"is_causal": false`.
+          // Prefer Dense 4-bit MIVFP4 -> Q8 -> BF16 based on Stage 0 Pareto measurements.
+          const std::array<std::filesystem::path, 3> q27b_mivfp4_cands = {
+              parent / (base_name + "-DFlash2-MIVFP4"),
+              parent / "Qwen3.8-27B-MIVFP4e-DFlash2-MIVFP4",
+              parent / "Qwen3.8-27B-DFlash2-MIVFP4",
+          };
+          for (const auto &cand : q27b_mivfp4_cands) {
+            if (has_draft_files(cand) &&
+                has_expected_causal(cand / "config.json", false)) {
+              effective_draft_dir = cand;
+              break;
+            }
+          }
+          if (effective_draft_dir.empty()) {
+            const std::array<std::filesystem::path, 3> q27b_q8_cands = {
+                parent / (base_name + "-DFlash2-Q8"),
+                parent / "Qwen3.8-27B-MIVFP4e-DFlash2-Q8",
+                parent / "Qwen3.8-27B-DFlash2-Q8",
+            };
+            for (const auto &cand : q27b_q8_cands) {
+              if (has_draft_files(cand) &&
+                  has_expected_causal(cand / "config.json", false)) {
+                effective_draft_dir = cand;
+                break;
+              }
+            }
+          }
+          if (effective_draft_dir.empty()) {
+            const std::array<std::filesystem::path, 3> q27b_bf16_cands = {
+                parent / (base_name + "-DFlash2"),
+                parent / "Qwen3.8-27B-MIVFP4e-DFlash2",
+                parent / "Qwen3.8-27B-DFlash2",
+            };
+            for (const auto &cand : q27b_bf16_cands) {
               if (has_draft_files(cand) &&
                   !has_expected_causal(cand / "config.json", true)) {
                 effective_draft_dir = cand;
@@ -1603,13 +1671,16 @@ public:
       for (const auto &obj : draft_artifact->objects()) {
         if (obj.name == "dflash2.fc.weight" || obj.name == "fc.weight") {
           draft_is_q8 = obj.format.starts_with("oq_affine_q8_");
+          draft_is_mivfp4 = obj.format.starts_with("mivfp4_");
           break;
         }
       }
       std::clog << "[miv] DFlash2 companion draft: " << draft_path.string()
                 << " (is_causal="
                 << (draft_config.is_causal ? "true" : "false")
-                << ", q8=" << (draft_is_q8 ? "true" : "false") << ")\n";
+                << ", q8=" << (draft_is_q8 ? "true" : "false")
+                << ", mivfp4=" << (draft_is_mivfp4 ? "true" : "false")
+                << ")\n";
     }
     slot_draft_config = draft_config;
     slot_short_routes = enable_m4_short_routes;
@@ -3261,6 +3332,7 @@ public:
         .qsa_kv_budget =
             config.is_qwen4_exp ? std::uint32_t(config.indexer_budget) : 0U,
         .draft_is_q8 = draft_is_q8,
+        .draft_is_mivfp4 = draft_is_mivfp4,
         // [MODEL:Qwen3.8-Flash-Next] Distinguish DFlash2 vs legacy 1L MTP in SpecController.
         .draft_is_dflash2 = speculative,
     });
@@ -5125,6 +5197,11 @@ public:
            owner_.config.num_experts == 512;
   }
 
+  // [MODEL:Qwen3.8-27B] Exact architecture+geometry predicate (Dense 64L, H=5120, F=17408).
+  [[nodiscard]] bool is_qwen38_27b_dense() const noexcept {
+    return is_qwen38_27b_dense_config(owner_.config);
+  }
+
   [[nodiscard]] bool dflash_auto_pld_allowed() const noexcept {
     // [MODEL:Qwen4-35B-A3B] Allow Auto PLD strictly at greedy (temperature <= 0.0F)
     // or lossless low-temp <tool_call> phase (in_tool_call && temperature <= 0.25F).
@@ -5418,7 +5495,9 @@ public:
     }
     // [MODEL:Qwen3.8-Flash-Next] Stage 4 WI4.3 A/B: Option A beats Coupled by
     // +2.7% on W1 (T=0.2) and +8.6% on W2 (T=0.6) unseeded; enable by default.
-    return is_qwen4_35b_a3b() || is_qwen38_flash_next();
+    // [MODEL:Qwen3.8-27B] Stage 1 WI1.1a: Unlock Option A GPU lossless rejection verify.
+    return is_qwen4_35b_a3b() || is_qwen38_flash_next() ||
+           (is_qwen38_27b_dense() && !q27b_option_a_disabled());
   }
 
   [[nodiscard]] bool dflash_tokens_only() const noexcept {
@@ -7877,8 +7956,10 @@ public:
            owner_.gpu_arbiter->registered_model_count() <= 1U);
       // [MODEL:Qwen3.8-Flash-Next] Enable symmetric cold-start prefill coalescing
       // and single-chunk <=4096 prefill alongside Qwen4-35B-A3B.
+      // [MODEL:Qwen3.8-27B] Stage 1 WI1.1b: Unlock SymCold coalescing for Dense 27B.
       const bool is_q4_sym_cold_model =
-          is_qwen4_35b_a3b() || is_qwen38_flash_next();
+          is_qwen4_35b_a3b() || is_qwen38_flash_next() ||
+          (is_qwen38_27b_dense() && !q27b_sym_cold_disabled());
       const bool sym_cold_prefill =
           is_q4_sym_cold_model && !qwen4_symmetric_cold_prefill_disabled();
       // [MODEL:Qwen4-35B-A3B] Preserve full 2048/4096 prefill chunks
@@ -11087,11 +11168,15 @@ NativeBackend::advance_batch(std::span<BackendTask *const> tasks,
   }
 
   // [MODEL:Qwen3.8-Flash-Next] Also covers Qwen4-35B-A3B under symmetric cold
+  // [MODEL:Qwen3.8-27B] Also covers Qwen3.8-27B Dense under SymCold.
   // prefill: when >=1 coalesced cold slot finishes prefill (produced_ == 0)
   // slightly ahead of comparable cold siblings (<= primary_ws_rows), hold
   // first-token publication at-most-once so the cold burst finishes prefill
   // before anyone enters Decode and avoids Decode-Protect fragmentation.
-  if (!qwen4_symmetric_cold_prefill_disabled() && owner.config.is_qwen4_exp &&
+  if (!qwen4_symmetric_cold_prefill_disabled() &&
+      (owner.config.is_qwen4_exp ||
+       (is_qwen38_27b_dense_config(owner.config) &&
+        !q27b_sym_cold_disabled())) &&
       !decode_slots.empty() && tasks.size() >= 2U) {
     const std::size_t primary_ws_rows =
         owner.program_at(0).memory_plan().workspace_rows;
@@ -11361,7 +11446,8 @@ NativeBackend::advance_batch(std::span<BackendTask *const> tasks,
         any_rem_gt_8 = true;
     }
     if (prefill_group.size() >= 2U &&
-        (any_rem_gt_8 || owner.config.is_qwen4_exp)) {
+        (any_rem_gt_8 || owner.config.is_qwen4_exp ||
+         is_qwen38_27b_dense_config(owner.config))) {
       prefill_step_done = true;
       std::vector<bool> consumed(tasks.size(), false);
       for (const auto &g : prefill_group)

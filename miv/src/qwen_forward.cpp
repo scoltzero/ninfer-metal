@@ -1607,7 +1607,8 @@ public:
       }
     }
 
-    if ((!speculative_enabled || config.is_qwen4_exp) &&
+    if ((!speculative_enabled || config.is_qwen4_exp ||
+         q27b_tdom_t1_enabled()) &&
         (h >= 512U || (any_mivfp4 && h >= 64U)) &&
         has_row_exact_metallib_ && t_domain_active() &&
         pretiled_qmv_t1_enabled()) {
@@ -2522,11 +2523,15 @@ public:
       // [MODEL:Qwen4-35B-A3B] Add 512 (enables 0-scratch t1_single_pass_hd256 under speculative_enabled)
       // and 16384 (tightens 8K..16K QSA 2-pass indexer TGs on W2/W3/W4) split envelopes.
       // [MODEL:Qwen3.8-Flash-Next] Unlock 512 & 16384 split envelopes (eliminates 8K->32K jump on Conc B=1/W1/W2/W3).
-      if (config.is_qwen4_exp &&
-          ((h == 2048U && config.num_experts == 256) ||
-           (h == 2560U && config.num_experts == 512 &&
-            !detail::forward::env_flag_enabled(
-                "OMLX_M5_DISABLE_FLASH_QSA_ENV_512_16K")))) {
+      // [MODEL:Qwen3.8-27B] Unlock 512 & 16384 split envelopes for Dense 64L H=5120.
+      if ((config.is_qwen4_exp &&
+           ((h == 2048U && config.num_experts == 256) ||
+            (h == 2560U && config.num_experts == 512 &&
+             !detail::forward::env_flag_enabled(
+                 "OMLX_M5_DISABLE_FLASH_QSA_ENV_512_16K")))) ||
+          (is_qwen38_27b_dense() &&
+           !detail::forward::env_flag_enabled(
+               "OMLX_M5_DISABLE_Q27B_SPLIT_ENV_512_16K"))) {
         envelopes.push_back(std::min(512U, max_active_env));
         envelopes.push_back(std::min(16384U, max_active_env));
       }
@@ -2980,10 +2985,22 @@ public:
         blocks, [](const Block &b) { return b.ple && !b.ple_resident; });
   }
 
+  // [MODEL:Qwen3.8-27B] Exact architecture+geometry predicate (Dense 64L, H=5120, F=17408).
+  bool is_qwen38_27b_dense() const noexcept {
+    return !config.is_qwen4_exp && config.num_experts == 0 && h == 5120U &&
+           config.num_hidden_layers == 64 && config.intermediate_size == 17408;
+  }
+
+  bool q27b_tdom_t1_enabled() const noexcept {
+    return is_qwen38_27b_dense() &&
+           !detail::forward::env_flag_enabled("OMLX_M5_DISABLE_Q27B_TDOM_T1");
+  }
+
   bool allow_tdom_t1() const noexcept {
     if (compiling_verify_exact_t1_)
       return false;
-    return config.is_qwen4_exp || !batch_enabled || tdom_batch_override_;
+    return config.is_qwen4_exp || q27b_tdom_t1_enabled() || !batch_enabled ||
+           tdom_batch_override_;
   }
 
   bool t_domain_active() const noexcept {
@@ -2993,14 +3010,17 @@ public:
         context.capabilities().device_name.starts_with("Apple M5") ||
         context.capabilities().profile.probe.apple_gpu_family >= 10;
     return t_domain_dispatch_enabled(
-        (!speculative_enabled || config.is_qwen4_exp) && h >= 1024U &&
-        apple10);
+        (!speculative_enabled || config.is_qwen4_exp ||
+         q27b_tdom_t1_enabled()) &&
+        h >= 1024U && apple10);
   }
 
   bool resolve_pretiled_mxfp4_t1(const MaterializedWeightView &w, U32 t,
                                  Ref *out_codes = nullptr,
                                  Ref *out_scales = nullptr) const {
-    if (!(t == 1U && (!speculative_enabled || config.is_qwen4_exp) &&
+    if (!(t == 1U &&
+          (!speculative_enabled || config.is_qwen4_exp ||
+           q27b_tdom_t1_enabled()) &&
           allow_tdom_t1() && t_domain_active() && pretiled_qmv_t1_enabled() &&
           !is_overridden(w) && w.format == "mxfp4_e2m1_g32_e8m0_v1" &&
           w.parent_shape.size() == 2 && w.row_count > 0 && h >= 512U &&
@@ -3041,7 +3061,9 @@ public:
                                   bool *out_lane_v2 = nullptr) const {
     const U32 bits = affine_nax_bits(w.format);
     const U32 min_k = is_mivfp4_bits(bits) ? 64U : 512U;
-    if (!(t == 1U && (!speculative_enabled || config.is_qwen4_exp) &&
+    if (!(t == 1U &&
+          (!speculative_enabled || config.is_qwen4_exp ||
+           q27b_tdom_t1_enabled()) &&
           allow_tdom_t1() && t_domain_active() && pretiled_qmv_t1_enabled() &&
           !is_overridden(w) && bits != 0U && w.parent_shape.size() == 2 &&
           w.row_count > 0 && h >= min_k && w.in_features >= min_k &&
@@ -10715,6 +10737,13 @@ public:
     }
     if (detail::forward::env_flag_enabled("OMLX_M5_DISABLE_GDN_T1_P4")) {
       key += ".gdnp4off";
+    }
+    if (is_qwen38_27b_dense()) {
+      key += q27b_tdom_t1_enabled() ? ".q27td1" : ".q27td0";
+      if (!detail::forward::env_flag_enabled(
+              "OMLX_M5_DISABLE_Q27B_SPLIT_ENV_512_16K")) {
+        key += ".q27e516";
+      }
     }
     if (const char *env_s = std::getenv("OMLX_M5_GDN_T1_SLICES")) {
       key += ".gdnt1s" + std::string(env_s);

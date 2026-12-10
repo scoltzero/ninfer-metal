@@ -1169,10 +1169,11 @@ bool draft_config_json_has_is_causal(const std::filesystem::path &config_path,
          doc.at("is_causal").get<bool>() == expected;
 }
 
-// Prefer sibling fused DFlash2-Q8 companion (`...-DFlash2-Q8`) with smooth
-// fallback to native BF16 (`...-DFlash2`) when `--draft-dir` is not explicitly set:
-// - [MODEL:Qwen4-35B-A3B] (h==2048, E==256) requires `"is_causal": true`.
-// - [MODEL:Qwen3.8-Flash-Next] (h==2560, E==512, incoai upstream) requires `"is_causal": false`.
+// Prefer sibling fused DFlash2 companion with smooth fallback to BF16
+// when `--draft-dir` is not explicitly set:
+// - [MODEL:Qwen4-35B-A3B] (h==2048, E==256) requires `"is_causal": true` (Q8 -> BF16).
+// - [MODEL:Qwen3.8-Flash-Next] (h==2560, E==512, incoai upstream) requires `"is_causal": false` (Q8 -> BF16).
+// - [MODEL:Qwen3.8-27B] (!is_qwen4_exp, E==0, H==5120, L==64, F==17408, z-lab upstream) requires `"is_causal": false` (MIVFP4 -> Q8 -> BF16).
 std::optional<std::filesystem::path>
 find_default_qwen4_35b_a3b_dflash2_dir(
     const std::filesystem::path &raw_model_dir) {
@@ -1190,12 +1191,20 @@ find_default_qwen4_35b_a3b_dflash2_dir(
   }
   bool is_35b = false;
   bool is_flash_next = false;
+  bool is_27b_dense = false;
   try {
     const auto config = load_qwen_model_config(cfg_path);
     const auto h = config.hidden_size;
     is_35b = config.is_qwen4_exp && h == 2048 && config.num_experts == 256;
     is_flash_next = config.is_qwen4_exp && h == 2560 && config.num_experts == 512;
-    if (!is_35b && !is_flash_next) {
+    const char *dis_27b = std::getenv("OMLX_M5_DISABLE_Q27B_AUTO_DFLASH");
+    const bool q27b_auto_disabled =
+        dis_27b != nullptr && dis_27b[0] != '\0' && std::string_view(dis_27b) != "0";
+    is_27b_dense = !q27b_auto_disabled && !config.is_qwen4_exp &&
+                   config.num_experts == 0 && h == 5120 &&
+                   config.num_hidden_layers == 64 &&
+                   config.intermediate_size == 17408;
+    if (!is_35b && !is_flash_next && !is_27b_dense) {
       return std::nullopt;
     }
   } catch (...) {
@@ -1234,6 +1243,58 @@ find_default_qwen4_35b_a3b_dflash2_dir(
       }
       const auto cfg_dir = resolve_draft_config_dir(cand);
       if (std::filesystem::is_regular_file(cfg_dir / "config.json", ec)) {
+        return cand;
+      }
+    }
+    return std::nullopt;
+  }
+
+  if (is_27b_dense) {
+    // [MODEL:Qwen3.8-27B] Upstream z-lab/Qwen3.8-27B-DFlash2 uses `"is_causal": false`.
+    // Prefer Dense 4-bit MIVFP4 -> Q8 -> BF16 based on Stage 0 Pareto measurements.
+    const std::array<std::filesystem::path, 3> q27b_mivfp4_candidates = {
+        parent / (base_name + "-DFlash2-MIVFP4"),
+        parent / "Qwen3.8-27B-MIVFP4e-DFlash2-MIVFP4",
+        parent / "Qwen3.8-27B-DFlash2-MIVFP4",
+    };
+    for (const auto &cand : q27b_mivfp4_candidates) {
+      if (!std::filesystem::is_directory(cand, ec) ||
+          !find_omlxm5_in_dir(cand).has_value()) {
+        continue;
+      }
+      const auto cfg_dir = resolve_draft_config_dir(cand);
+      if (draft_config_json_has_is_causal(cfg_dir / "config.json", false)) {
+        return cand;
+      }
+    }
+    const std::array<std::filesystem::path, 3> q27b_q8_candidates = {
+        parent / (base_name + "-DFlash2-Q8"),
+        parent / "Qwen3.8-27B-MIVFP4e-DFlash2-Q8",
+        parent / "Qwen3.8-27B-DFlash2-Q8",
+    };
+    for (const auto &cand : q27b_q8_candidates) {
+      if (!std::filesystem::is_directory(cand, ec) ||
+          !find_omlxm5_in_dir(cand).has_value()) {
+        continue;
+      }
+      const auto cfg_dir = resolve_draft_config_dir(cand);
+      if (draft_config_json_has_is_causal(cfg_dir / "config.json", false)) {
+        return cand;
+      }
+    }
+    const std::array<std::filesystem::path, 3> q27b_bf16_candidates = {
+        parent / (base_name + "-DFlash2"),
+        parent / "Qwen3.8-27B-MIVFP4e-DFlash2",
+        parent / "Qwen3.8-27B-DFlash2",
+    };
+    for (const auto &cand : q27b_bf16_candidates) {
+      if (!std::filesystem::is_directory(cand, ec) ||
+          !find_omlxm5_in_dir(cand).has_value()) {
+        continue;
+      }
+      const auto cfg_dir = resolve_draft_config_dir(cand);
+      if (std::filesystem::is_regular_file(cfg_dir / "config.json", ec) &&
+          !draft_config_json_has_is_causal(cfg_dir / "config.json", true)) {
         return cand;
       }
     }

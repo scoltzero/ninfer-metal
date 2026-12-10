@@ -136,6 +136,8 @@ struct SpecControllerConfig {
   bool is_qwen4_exp = false;
   std::uint32_t qsa_kv_budget = 0;
   bool draft_is_q8 = false;
+  // [MODEL:Qwen3.8-27B] Stage 1 dual-track DFlash2 MIVFP4 vs Q8 prior selection.
+  bool draft_is_mivfp4 = false;
   // [MODEL:Qwen3.8-Flash-Next] Distinguishes DFlash2 from embedded 1L MTP.
   bool draft_is_dflash2 = false;
 };
@@ -461,6 +463,15 @@ public:
       ema_draft_base_ms_ = 5.4;
       ema_draft_tok_ms_ = 0.03;
       ema_commit_ms_ = 0.75;
+    } else if (is_qwen38_27b_dense() && cfg_.draft_is_dflash2 &&
+               !q27b_spec_priors_disabled()) {
+      // [MODEL:Qwen3.8-27B] Stage 0 M5 Ultra (80-core) measured priors:
+      // Pure AR = 16.77 ms; standalone DFlash2 MIVFP4=2.84 ms / Q8=3.45 ms / BF16=6.19 ms (base + 0.03*7); commit=0.25 ms.
+      ema_ar_base_ms_ = 16.77;
+      ema_draft_base_ms_ =
+          cfg_.draft_is_mivfp4 ? 2.65 : (cfg_.draft_is_q8 ? 3.25 : 6.00);
+      ema_draft_tok_ms_ = 0.030;
+      ema_commit_ms_ = 0.25;
     } else {
       // Priors calibrated from M5 Ultra 64c 27B + DFlash2 parallel block-diffusion:
       // DFlash2 proposes all K<=7 tokens in ONE BM=8 NAX forward (~7.6ms base)
@@ -1330,6 +1341,17 @@ private:
   [[nodiscard]] bool is_qwen38_flash_next_dflash2() const noexcept {
     return cfg_.is_qwen4_exp && cfg_.hidden_size == 2560U &&
            cfg_.num_experts == 512U && cfg_.draft_is_dflash2;
+  }
+
+  // [MODEL:Qwen3.8-27B] Exact architecture+geometry predicate (Dense 64L, H=5120).
+  [[nodiscard]] bool is_qwen38_27b_dense() const noexcept {
+    return !cfg_.is_qwen4_exp && cfg_.num_experts == 0U &&
+           cfg_.hidden_size == 5120U && cfg_.num_layers == 64U;
+  }
+
+  [[nodiscard]] static bool q27b_spec_priors_disabled() noexcept {
+    const char *env = std::getenv("OMLX_M5_DISABLE_Q27B_SPEC_PRIORS");
+    return env != nullptr && env[0] != '\0' && std::string_view(env) != "0";
   }
 
   struct SlotState {
