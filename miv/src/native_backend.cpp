@@ -4901,6 +4901,26 @@ public:
     }
     prompt_owner_ = std::make_shared<const std::vector<std::uint32_t>>(std::move(prompt));
     prompt_ = *prompt_owner_;
+    // [MODEL:Qwen3.8-27B] Stage 8 (WI8.1): Initialize thinking phase unconditionally
+    // whenever think_token_ids are known (including Qwen3.8 prompt tail <think>\n).
+    if (owner_.think_token_ids.has_value()) {
+      if ((controls_ && controls_->in_thinking()) ||
+          request_.sampling.start_in_thinking) {
+        in_thinking_phase_ = true;
+      } else if (!prompt_.empty()) {
+        const auto [open_id, close_id] = *owner_.think_token_ids;
+        const std::size_t tail = std::min<std::size_t>(8U, prompt_.size());
+        bool saw_open = false;
+        for (std::size_t i = prompt_.size() - tail; i < prompt_.size(); ++i) {
+          if (prompt_[i] == open_id) {
+            saw_open = true;
+          } else if (prompt_[i] == close_id) {
+            saw_open = false;
+          }
+        }
+        in_thinking_phase_ = saw_open;
+      }
+    }
     if (slot_ < owner_.slot_pld_drafters.size()) {
       owner_.pld_drafter_at(slot_).set_prompt_boundary(prompt_.size());
     }
@@ -5833,9 +5853,21 @@ public:
     if (continued) {
       const bool exited_controls_thinking =
           was_in_thinking && !controls_->in_thinking();
+      const bool emitted_think_open_token =
+          owner_.think_token_ids.has_value() && token >= 0 &&
+          std::uint32_t(token) == owner_.think_token_ids->first;
       const bool emitted_think_close_token =
           owner_.think_token_ids.has_value() && token >= 0 &&
           std::uint32_t(token) == owner_.think_token_ids->second;
+      // [MODEL:Qwen3.8-27B] Stage 8 (WI8.1): Update unconditional thinking phase state.
+      if (owner_.think_token_ids.has_value()) {
+        if (emitted_think_open_token) {
+          in_thinking_phase_ = true;
+        }
+        if (exited_controls_thinking || emitted_think_close_token) {
+          in_thinking_phase_ = false;
+        }
+      }
       const bool temp_changed = phase_temp_.on_token(
           token, owner_.think_token_ids, owner_.tool_call_token_ids,
           exited_controls_thinking, request_.sampling, sampling_.temperature);
@@ -9854,7 +9886,8 @@ private:
 
       auto draft_prep = cost.measure(RoundCostRecorder::draft, [&] {
         return draft()->prepare_propose_tree_draft(anchor_, base_rope_pos,
-                                                   draft_coupling_key(), true);
+                                                   draft_coupling_key(), true,
+                                                   in_thinking_phase_);
       });
       std::uint32_t qwen_cap = kTreeRows;
       MetalIcbProfile *verify_icb = cost.measure(RoundCostRecorder::verify, [&] {
@@ -9921,15 +9954,20 @@ private:
         return 1.20F;
       }();
       bp.sample_top_k = sampling_.top_k;
-      // [MODEL:Qwen3.8-27B] Stage 7 (WI7.2/WI7.5): Pass active draft max depth (7 for w=8,
-      // 15 for w=16) & short-context prompt 4-gram rollback bit without changing struct size.
+      // [MODEL:Qwen3.8-27B] Stage 7/8 (WI7.2/WI7.5/WI8): Pass active draft max depth (7 for w=8,
+      // 15 for w=16), short-context prompt 4-gram rollback bit8, and Stage 8 rollback bit9.
       const bool disable_short_4gram = []() noexcept {
         const char *v = std::getenv("OMLX_M5_DISABLE_Q27B_PLD_4GRAM_SHORT");
         return v != nullptr && std::string_view(v) == "1";
       }();
+      const bool disable_stage8_tree = []() noexcept {
+        const char *v = std::getenv("OMLX_M5_DISABLE_Q27B_STAGE8_TREE");
+        return v != nullptr && std::string_view(v) == "1";
+      }();
       bp.dflash_max_depth =
           std::clamp<std::uint32_t>(ep.width - 1U, 1U, 15U) |
-          (disable_short_4gram ? 0x100U : 0U);
+          (disable_short_4gram ? 0x100U : 0U) |
+          (disable_stage8_tree ? 0x200U : 0U);
       bp.seed = ckey.seed;
       bp.purpose = ckey.purpose;
       std::memcpy(tree_bridge->profile.parameter_data.data() +
@@ -10243,7 +10281,7 @@ private:
         rstats.draft_positions.observe(kTreeProposals,
                                        verified.accepted_proposals,
                                        verified.used_correction, eligible);
-        if (controls_ && controls_->in_thinking()) {
+        if (in_thinking_phase_ || (controls_ && controls_->in_thinking())) {
           rstats.thinking_draft_positions.observe(kTreeProposals,
                                                   verified.accepted_proposals,
                                                   verified.used_correction,
@@ -11325,6 +11363,9 @@ private:
   GpuSamplingOptions sampling_;
   std::optional<RequestControlState> controls_;
   PhaseTemperatureState phase_temp_{};
+  // [MODEL:Qwen3.8-27B] Stage 8 (WI8.1): Unconditional <think>..</think> phase flag
+  // (works even when controls_ is nullopt) for w=8 -> w=16 tree draft switching.
+  bool in_thinking_phase_ = false;
   QwenForwardResult step_;
   std::shared_ptr<const std::vector<std::uint32_t>> prompt_owner_;
   std::span<const std::uint32_t> prompt_;

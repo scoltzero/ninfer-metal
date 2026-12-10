@@ -95,7 +95,8 @@ public:
   prepare_propose_tree_draft(std::uint32_t anchor,
                              std::uint32_t context_tokens,
                              const SamplingCouplingKey &sampling,
-                             bool use_icb = true);
+                             bool use_icb = true,
+                             bool in_thinking_phase = true);
   [[nodiscard]] DFlash2DraftResult
   finish_propose(DFlashPreparedProposal &&prepared, bool already_executed,
                  MetalSubmission batched_submission = {});

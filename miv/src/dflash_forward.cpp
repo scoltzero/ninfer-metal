@@ -337,6 +337,12 @@ inline bool dflash_dual_width_disabled() noexcept {
   return env != nullptr && std::string_view(env) == "1";
 }
 
+// [MODEL:Qwen3.8-27B] Stage 8 (WI8.1-WI8.3): Single rollback toggle for Stage 8 tree.
+inline bool dflash_stage8_tree_disabled() noexcept {
+  const char *env = std::getenv("OMLX_M5_DISABLE_Q27B_STAGE8_TREE");
+  return env != nullptr && std::string_view(env) == "1";
+}
+
 inline U32 q27b_tree_draft_depth() noexcept {
   if (const char *env = std::getenv("OMLX_M5_Q27B_TREE_DRAFT_DEPTH")) {
     const long v = std::strtol(env, nullptr, 10);
@@ -3498,11 +3504,15 @@ bool DFlashForward::supports_tree_draft() const noexcept {
 
 DFlashPreparedProposal DFlashForward::prepare_propose_tree_draft(
     U32 anchor, U32 context_tokens, const SamplingCouplingKey &sampling,
-    bool use_icb) {
+    bool use_icb, bool in_thinking_phase) {
   auto &p = *impl_;
   const auto &c = p.config;
+  // [MODEL:Qwen3.8-27B] Stage 8 (WI8.1): Use w=8 fast track only during active
+  // thinking phase at T>=0.4; switch to w=16 immediately after </think> closes.
+  const bool stage8_disabled = dflash_stage8_tree_disabled();
   const bool use_w8 = (p.max_w > 8U) && !dflash_dual_width_disabled() &&
                       (sampling.temperature >= 0.4F) &&
+                      (stage8_disabled || in_thinking_phase) &&
                       p.tree_w8_profile.icb.has_value();
   const U32 target_depth = is_q27b_dflash_cfg(c) ? q27b_tree_draft_depth()
                                                  : (c.block_size - 1U);
