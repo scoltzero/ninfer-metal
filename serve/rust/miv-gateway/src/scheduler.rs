@@ -966,7 +966,11 @@ fn inproc_channel(svc: MivScheduler) -> Result<(tonic::transport::Channel, JoinH
     let incoming = tokio_stream::wrappers::UnboundedReceiverStream::new(conn_rx).map(Ok::<_, io::Error>);
     let server = tokio::spawn(async move {
         let _ = tonic::transport::Server::builder()
-            .add_service(SglangSchedulerServer::new(svc))
+            .add_service(
+                SglangSchedulerServer::new(svc)
+                    .max_decoding_message_size(64 * 1024 * 1024)
+                    .max_encoding_message_size(64 * 1024 * 1024),
+            )
             .serve_with_incoming(incoming)
             .await;
     });
