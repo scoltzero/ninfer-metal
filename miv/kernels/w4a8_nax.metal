@@ -724,7 +724,7 @@ inline void w4a8_swiglu_epilogue_fwht64_a8_phase(
 // 8,960 B (8.75 KiB <= 10.0 KiB) SRAM -> 3 TGs/core, 0 spills, 163+ TFLOPS!
 // ============================================================================
 template <uint Mode, uint GroupSize, uint BN_STORED>
-inline void affine_w4a8_nax_linear_impl(
+inline void affine_w4a8_nax_linear_tile_impl(
     device const int8_t *qa,
     device const float *sa,
     device const float *ra,
@@ -732,12 +732,12 @@ inline void affine_w4a8_nax_linear_impl(
     device const uchar *high_plane,
     device const uint *sb,
     device bfloat *y,
-    constant W4A8LinearParams &p,
+    W4A8LinearParams p,
     threadgroup W4A8AffineLinTgStorage &tg_mem,
     uint lane,
     uint sg,
-    uint3 tg,
-    uint3 grid_tgs) {
+    uint rb_tg,
+    uint n0_tg) {
   (void)GroupSize;
   constexpr uint BM_TG = 64u;
   constexpr uint BN_TG = 64u;
@@ -745,9 +745,6 @@ inline void affine_w4a8_nax_linear_impl(
   constexpr uint SN = 32u;
 
   const uint out_stride = (p.out_stride == 0u) ? (p.row_offset + p.n) : p.out_stride;
-  const uint2 pid_nm = w4a8_swizzle_tg_group_m8(tg.xy, grid_tgs.x, grid_tgs.y);
-  const uint rb_tg = pid_nm.y * BM_TG;
-  const uint n0_tg = pid_nm.x * BN_TG;
   if (rb_tg >= p.rows || n0_tg >= p.n) {
     return;
   }
@@ -984,6 +981,27 @@ inline void affine_w4a8_nax_linear_impl(
       }
     }
   }
+}
+
+template <uint Mode, uint GroupSize, uint BN_STORED>
+inline void affine_w4a8_nax_linear_impl(
+    device const int8_t *qa,
+    device const float *sa,
+    device const float *ra,
+    device const uchar *codes,
+    device const uchar *high_plane,
+    device const uint *sb,
+    device bfloat *y,
+    constant W4A8LinearParams &p,
+    threadgroup W4A8AffineLinTgStorage &tg_mem,
+    uint lane,
+    uint sg,
+    uint3 tg,
+    uint3 grid_tgs) {
+  const uint2 pid_nm = w4a8_swizzle_tg_group_m8(tg.xy, grid_tgs.x, grid_tgs.y);
+  affine_w4a8_nax_linear_tile_impl<Mode, GroupSize, BN_STORED>(
+      qa, sa, ra, codes, high_plane, sb, y, p, tg_mem, lane, sg,
+      pid_nm.y * 64u, pid_nm.x * 64u);
 }
 
 // ============================================================================
@@ -5122,6 +5140,99 @@ inline void mivfp4_w4a8_nax_concat3_impl(
       qa, sa, codes, ms, y + out_col_off, lp, tg_mem, lane, sg, rb_tg, local_n0);
 }
 
+struct W4A8HybridConcat4Params {
+  uint n0, n1, n2, n3;     // logical N per part
+  uint pn0, pn1, pn2, pn3; // padded_n per part
+  uint t0, t1, t2, t3;     // ceil(ni / 64) per part (0 if unused)
+  uint modes;              // bit i = 1 -> q8_g64, bit i = 0 -> mivfp4
+  uint k;
+  uint mp;
+  uint rows;               // word 15 (dynamic tokens_patch = 15u)
+};
+
+union W4A8HybridConcat4TgStorage {
+  W4A8Mivfp4LinTgStorage miv; // 9,216 B
+  W4A8AffineLinTgStorage aff; // 8,960 B
+};
+static_assert(sizeof(W4A8HybridConcat4TgStorage) == 9216ul &&
+              sizeof(W4A8HybridConcat4TgStorage) <= kApple10HighOccTgSramBytes,
+              "W4A8HybridConcat4TgStorage must be 9,216 B <= 10.0 KiB");
+
+template <uint MivCodebook>
+inline void w4a8_nax_hybrid_concat4_impl(
+    device const int8_t *qa,
+    device const float *sa,
+    device const float *ra,
+    device const uchar *c0, device const uint *s0,
+    device const uchar *c1, device const uint *s1,
+    device const uchar *c2, device const uint *s2,
+    device const uchar *c3, device const uint *s3,
+    device bfloat *y0,
+    device bfloat *y1,
+    device bfloat *y2,
+    device bfloat *y3,
+    constant W4A8HybridConcat4Params &p,
+    threadgroup W4A8HybridConcat4TgStorage &tg_mem,
+    uint lane,
+    uint sg,
+    uint3 tg,
+    uint3 grid_tgs) {
+  const uint2 pid_nm = w4a8_swizzle_tg_group_m8(tg.xy, grid_tgs.x, grid_tgs.y);
+  const uint rb_tg = pid_nm.y * 64u;
+  const uint tile_x = pid_nm.x;
+  const uint t01 = p.t0 + p.t1;
+  const uint t012 = t01 + p.t2;
+  const uint total_tiles = t012 + p.t3;
+  if (rb_tg >= p.rows || tile_x >= total_tiles) {
+    return;
+  }
+
+  device const uchar *codes = c0;
+  device const uint *sb = s0;
+  device bfloat *y_dst = y0;
+  uint part_n = p.n0;
+  uint part_pn = p.pn0;
+  uint local_n0 = tile_x * 64u;
+  bool is_q8 = (p.modes & 1u) != 0u;
+  if (tile_x < p.t0) {
+    // part 0 selected above
+  } else if (tile_x < t01) {
+    codes = c1;
+    sb = s1;
+    y_dst = y1;
+    part_n = p.n1;
+    part_pn = p.pn1;
+    local_n0 = (tile_x - p.t0) * 64u;
+    is_q8 = (p.modes & 2u) != 0u;
+  } else if (tile_x < t012) {
+    codes = c2;
+    sb = s2;
+    y_dst = y2;
+    part_n = p.n2;
+    part_pn = p.pn2;
+    local_n0 = (tile_x - t01) * 64u;
+    is_q8 = (p.modes & 4u) != 0u;
+  } else {
+    codes = c3;
+    sb = s3;
+    y_dst = y3;
+    part_n = p.n3;
+    part_pn = p.pn3;
+    local_n0 = (tile_x - t012) * 64u;
+    is_q8 = (p.modes & 8u) != 0u;
+  }
+
+  W4A8LinearParams lp{part_n, p.k, p.mp, p.rows, part_pn, 0u, part_n, 0u};
+  if (is_q8) {
+    affine_w4a8_nax_linear_tile_impl<3u, 64u, 16u>(
+        qa, sa, ra, codes, nullptr, sb, y_dst, lp, tg_mem.aff, lane, sg,
+        rb_tg, local_n0);
+    return;
+  }
+  mivfp4_w4a8_nax_linear_tile_impl<MivCodebook, 16u>(
+      qa, sa, codes, sb, y_dst, lp, tg_mem.miv, lane, sg, rb_tg, local_n0);
+}
+
 template <uint Codebook, bool FusedFwht64A8>
 inline void mivfp4_w4a8_nax_swiglu_out64_impl(
     device const int8_t *qa,
@@ -5636,6 +5747,38 @@ OMLX_M5_W4A8_MIVFP4_LINEAR(omlx_m5_affine_w4a8_nax_mivfp4_gauss_g64_bm64_bn64_bn
 OMLX_M5_W4A8_MIVFP4_LINEAR(omlx_m5_affine_w4a8_nax_mivfp4_gauss_g64_bm64_bn64_bns32_sk1, 1u, 32u)
 OMLX_M5_W4A8_MIVFP4_SWIGLU(omlx_m5_affine_w4a8_nax_mivfp4_gauss_g64_swiglu_bm64_bn64_out64_sk1, 1u)
 OMLX_M5_W4A8_MIVFP4_CONCAT3(omlx_m5_affine_w4a8_nax_mivfp4_gauss_g64_concat3_bm64_bn64_bns16_sk1, 1u)
+
+#define OMLX_M5_W4A8_HYBRID_CONCAT4(NAME, MIV_CB)                               \
+  [[max_total_threads_per_threadgroup(128)]]                                    \
+  kernel void NAME(                                                             \
+      device const int8_t *qa [[buffer(0)]],                                    \
+      device const float *sa [[buffer(1)]],                                     \
+      device const float *ra [[buffer(2)]],                                     \
+      device const uchar *c0 [[buffer(3)]],                                     \
+      device const uint *s0 [[buffer(4)]],                                      \
+      device const uchar *c1 [[buffer(5)]],                                     \
+      device const uint *s1 [[buffer(6)]],                                      \
+      device const uchar *c2 [[buffer(7)]],                                     \
+      device const uint *s2 [[buffer(8)]],                                      \
+      device const uchar *c3 [[buffer(9)]],                                     \
+      device const uint *s3 [[buffer(10)]],                                     \
+      device bfloat *y0 [[buffer(11)]],                                         \
+      device bfloat *y1 [[buffer(12)]],                                         \
+      device bfloat *y2 [[buffer(13)]],                                         \
+      device bfloat *y3 [[buffer(14)]],                                         \
+      constant W4A8HybridConcat4Params &p [[buffer(15)]],                       \
+      uint lane [[thread_index_in_simdgroup]],                                  \
+      uint sg [[simdgroup_index_in_threadgroup]],                               \
+      uint3 tg [[threadgroup_position_in_grid]],                                \
+      uint3 grid_tgs [[threadgroups_per_grid]]) {                               \
+    threadgroup W4A8HybridConcat4TgStorage tg_mem;                              \
+    w4a8_nax_hybrid_concat4_impl<MIV_CB>(                                       \
+        qa, sa, ra, c0, s0, c1, s1, c2, s2, c3, s3, y0, y1, y2, y3, p, tg_mem,  \
+        lane, sg, tg, grid_tgs);                                                \
+  }
+
+OMLX_M5_W4A8_HYBRID_CONCAT4(omlx_m5_affine_w4a8_nax_hybrid_concat4_e2m1_bm64_bn64_bns16_sk1, 0u)
+OMLX_M5_W4A8_HYBRID_CONCAT4(omlx_m5_affine_w4a8_nax_hybrid_concat4_gauss_bm64_bn64_bns16_sk1, 1u)
 
 [[max_total_threads_per_threadgroup(128)]]
 kernel void omlx_m5_mxfp4_w4a8_nax_bm64_bn64_bns16_sk1(

@@ -584,14 +584,22 @@ resolve_pretiled_kl32_affine_planes(const MaterializedWeightView &w,
 }
 
 // [MODEL:Qwen3.8-Flash-Next] Allow 8192-row primary prefill workspace on >=192 GiB UMA hosts.
+// [MODEL:Qwen3.8-27B] Unlock 8192-row primary prefill workspace for Dense 27B on >=192 GiB UMA hosts.
 bool qwen_allow_8k_prefill_workspace(
     const QwenModelConfig &config,
     std::uint64_t physical_memory_bytes) noexcept {
   const std::uint64_t eff_phys =
       physical_memory_bytes ? physical_memory_bytes
                             : detect_physical_memory_bytes();
-  return config.is_qwen4_exp && config.hidden_size == 2560 &&
-         config.num_experts == 512 && eff_phys >= (192ULL << 30) &&
+  const bool is_flash_next =
+      config.is_qwen4_exp && config.hidden_size == 2560 &&
+      config.num_experts == 512;
+  const bool is_q27b_dense =
+      !config.is_qwen4_exp && config.num_experts == 0 &&
+      config.hidden_size == 5120 && config.num_hidden_layers == 64 &&
+      config.intermediate_size == 17408 &&
+      !detail::forward::env_flag_enabled("OMLX_M5_DISABLE_Q27B_PREFILL_8K");
+  return (is_flash_next || is_q27b_dense) && eff_phys >= (192ULL << 30) &&
          !detail::forward::env_flag_enabled("OMLX_M5_DISABLE_PREFILL_CHUNK_8K");
 }
 
@@ -599,10 +607,10 @@ U32 resolve_qwen_primary_workspace_rows(
     U32 max_context, bool inspect_tensors, bool sparse_moe,
     PrefillWorkspaceMode workspace_mode, bool allow_8k_workspace) noexcept {
   U32 mode_cap =
-      sparse_moe ? (allow_8k_workspace ? 8192U : 4096U) : 2048U;
+      allow_8k_workspace ? 8192U : (sparse_moe ? 4096U : 2048U);
   switch (workspace_mode) {
   case PrefillWorkspaceMode::Performance:
-    mode_cap = sparse_moe ? (allow_8k_workspace ? 8192U : 4096U) : 2048U;
+    mode_cap = allow_8k_workspace ? 8192U : (sparse_moe ? 4096U : 2048U);
     break;
   case PrefillWorkspaceMode::Balanced:
     mode_cap = sparse_moe ? 2048U : 1024U;
@@ -3930,6 +3938,54 @@ public:
       }
     }
     return false;
+  }
+
+  // [MODEL:Qwen3.8-27B] Direct-dest 2..4-way hybrid (mivfp4 + q8) W4A8 Linear (0 concat_out / 0 emit_split).
+  bool try_hybrid_concat4_w4a8_nax(Encoder &e,
+                                   std::span<const MaterializedWeightView> parts,
+                                   std::span<const U32> part_ns, U32 k,
+                                   Ref x_bf16, std::span<const Ref> outs,
+                                   std::optional<U32> explicit_t = {}) {
+    flush_pending_qsa_idx_proj(&e);
+    if (!w4a8_nax_enabled_ || !w4a8_nax_hybrid_concat4_enabled() ||
+        !affine_nax_active() || a8_qa.buffer == nullptr || parts.size() < 2u ||
+        parts.size() > 4u || parts.size() != part_ns.size() ||
+        parts.size() != outs.size() || (k % 64U) != 0U) {
+      return false;
+    }
+    std::array<const TiledAffineWeight *, 4> tws{};
+    for (std::size_t i = 0; i < parts.size(); ++i) {
+      if (is_overridden(parts[i]) || parts[i].has_fwht64() ||
+          has_bypass_lora(parts[i])) {
+        return false;
+      }
+      const auto *tw = affine_nax_cache->find(parts[i].object_id);
+      if (!tw || tw->n != part_ns[i] || tw->k != k) {
+        return false;
+      }
+      tws[i] = tw;
+    }
+    const auto tw_span =
+        std::span<const TiledAffineWeight *const>(tws.data(), parts.size());
+    U32 miv_bits = 40u;
+    if (!w4a8_nax_hybrid_concat4_eligible(tw_span, &miv_bits)) {
+      return false;
+    }
+    if (!ensure_a8_quant(e, x_bf16, k, explicit_t, /*fwht64=*/false)) {
+      return false;
+    }
+    linear_affine_w4a8_nax_hybrid_concat4(e, tw_span, a8_qa, a8_sa, a8_ra, outs,
+                                          explicit_t);
+    const std::string grp =
+        "oq.w4a8.hybrid_concat4_" +
+        std::string(miv_bits == 41u ? "gauss" : "e2m1") +
+        ".bm64_bn64.sk1.v1";
+    for (std::size_t i = 0; i < parts.size(); ++i) {
+      e.record_weight(parts[i], part_ns[i], k, "affine_w4a8_nax_m5_v1",
+                      "affine_w4a8_nax_m5_v1", {}, "w4a8_prefill_v1", grp,
+                      false, explicit_t);
+    }
+    return true;
   }
 
   bool use_w4a4_for_t(U32 t, bool verify) const noexcept {
@@ -7291,6 +7347,10 @@ public:
                                 h))
         linear_base(e, block.get("attention_v"), norm, value, kv, h);
     } else if (!qkv_emitted && input_is_a8 &&
+               try_hybrid_concat4_w4a8_nax(
+                   e, parts, part_ns, h, norm,
+                   std::array<Ref, 3>{query, key, value})) {
+    } else if (!qkv_emitted && input_is_a8 &&
                try_concat_w4a8_nax(e, block.concat_qkv_id, parts, part_ns, h,
                                    norm, concat_out)) {
       emit_split3(e, concat_out, query, key, value, q_out, kv, kv);
@@ -8329,6 +8389,16 @@ public:
       const std::array<Ref, 4> qkvzab_outs{qkv, z, a, b};
       if (try_hybrid_concat4_bm8_nax(e, qkvzab_parts, qkvzab_ns, h,
                                      input_is_f16, norm, qkvzab_outs)) {
+        fused_qkvzab = true;
+      }
+    }
+    if (!fused_qkvzab && input_is_a8) {
+      const std::array<MaterializedWeightView, 4> qkvzab_parts{
+          qkvz_parts[0], qkvz_parts[1], ab_parts[0], ab_parts[1]};
+      const std::array<U32, 4> qkvzab_ns{conv, gv, hv, hv};
+      const std::array<Ref, 4> qkvzab_outs{qkv, z, a, b};
+      if (try_hybrid_concat4_w4a8_nax(e, qkvzab_parts, qkvzab_ns, h, norm,
+                                      qkvzab_outs)) {
         fused_qkvzab = true;
       }
     }
@@ -10787,6 +10857,16 @@ public:
               "OMLX_M5_DISABLE_Q27B_GDN_VERIFY_MEGA")) {
         key += ".q27vm_0";
       }
+      if (detail::forward::env_flag_enabled("OMLX_M5_DISABLE_Q27B_ATTN_8SG")) {
+        key += ".q27a8_0";
+      }
+      if (detail::forward::env_flag_enabled(
+              "OMLX_M5_DISABLE_Q27B_PREFILL_8K")) {
+        key += ".q27pf8_0";
+      }
+    }
+    if (!w4a8_nax_hybrid_concat4_enabled()) {
+      key += ".w4a8hc4_0";
     }
     if (!affine_nax_hybrid_concat4_bm16_32_enabled()) {
       key += ".hc32_0";

@@ -59,6 +59,11 @@ inline bool strict_two_pass_attention_enabled() {
   return env_flag_enabled("OMLX_M5_STRICT_TWO_PASS_ATTN");
 }
 
+// [MODEL:Qwen3.8-27B] 8-SG zero-SRAM-bounce exact MMA Split-KV (24Q/4KV, GQA=6, hd=256).
+[[nodiscard]] inline bool affine4_nax8sg_enabled() noexcept {
+  return !env_flag_enabled("OMLX_M5_DISABLE_Q27B_ATTN_8SG");
+}
+
 inline U32 exact_attention_split_chunk_tokens(U32 max_context,
                                               U32 target_partitions = 0u) {
   const U32 max_parts =
@@ -770,18 +775,24 @@ inline void emit_batched_attention_affine4_g128(
   attn_w.insert(attn_w.end(), row_offs_8.begin(), row_offs_8.end());
   attn_w.insert(attn_w.end(), widths_8.begin(), widths_8.end());
 
+  const bool use_nax8sg =
+      (qh == 24u && kvh == 4u && hd == 256u && affine4_nax8sg_enabled());
   const char *partial_fn =
-      (all_w_eq_1 && repeat <= 6u)
-          ? "omlx_m5_paged_attention_affine4_g128_nax2sg_batched_split_partial_r6_hd256"
-          : (all_w_eq_1 && repeat <= 8u)
-                ? "omlx_m5_paged_attention_affine4_g128_nax2sg_batched_split_partial_r8_hd256"
-                : "omlx_m5_paged_attention_affine4_g128_nax2sg_batched_split_partial_r16_hd256";
+      use_nax8sg
+          ? (all_w_eq_1
+                 ? "omlx_m5_paged_attention_affine4_g128_nax8sg_batched_split_partial_r6_hd256"
+                 : "omlx_m5_paged_attention_affine4_g128_nax8sg_batched_split_partial_r16_hd256")
+          : ((all_w_eq_1 && repeat <= 6u)
+                 ? "omlx_m5_paged_attention_affine4_g128_nax2sg_batched_split_partial_r6_hd256"
+                 : (all_w_eq_1 && repeat <= 8u)
+                       ? "omlx_m5_paged_attention_affine4_g128_nax2sg_batched_split_partial_r8_hd256"
+                       : "omlx_m5_paged_attention_affine4_g128_nax2sg_batched_split_partial_r16_hd256");
   auto &partial = e.emit(
       "attention_affine4", partial_fn,
-      {.width = U64(split_plan.splits) * 64u,
+      {.width = U64(split_plan.splits) * (use_nax8sg ? 256u : 64u),
        .height = U64(kvh) * split_plan.n_rblks,
        .depth = U64(batch_size)},
-      {.width = 64u},
+      {.width = use_nax8sg ? 256u : 64u},
       {q_half_ref, q_sum_ref, state_k, state_v, split_max, split_sum,
        partial_half_ref, kv_pos_ref, pt[0], pt[1], pt[2], pt[3], pt[4],
        pt[5], pt[6], pt[7]});
@@ -1029,18 +1040,24 @@ inline void emit_paged_attention_affine4_g128(
       }
     }
 
+    const bool use_nax8sg =
+        (qh == 24u && kvh == 4u && hd == 256u && affine4_nax8sg_enabled());
     const char *partial_fn =
-        (t == 1u && repeat <= 6u)
-            ? "omlx_m5_paged_attention_affine4_g128_nax2sg_split_partial_r6_hd256"
-            : (t == 1u && repeat <= 8u)
-                  ? "omlx_m5_paged_attention_affine4_g128_nax2sg_split_partial_r8_hd256"
-                  : "omlx_m5_paged_attention_affine4_g128_nax2sg_split_partial_r16_hd256";
+        use_nax8sg
+            ? ((t == 1u)
+                   ? "omlx_m5_paged_attention_affine4_g128_nax8sg_split_partial_r6_hd256"
+                   : "omlx_m5_paged_attention_affine4_g128_nax8sg_split_partial_r16_hd256")
+            : ((t == 1u && repeat <= 6u)
+                   ? "omlx_m5_paged_attention_affine4_g128_nax2sg_split_partial_r6_hd256"
+                   : (t == 1u && repeat <= 8u)
+                         ? "omlx_m5_paged_attention_affine4_g128_nax2sg_split_partial_r8_hd256"
+                         : "omlx_m5_paged_attention_affine4_g128_nax2sg_split_partial_r16_hd256");
     auto &partial = e.emit(
         "attention_affine4", partial_fn,
-        {.width = U64(splits) * 64u,
+        {.width = U64(splits) * (use_nax8sg ? 256u : 64u),
          .height = U64(kvh),
          .depth = U64(lo.n_rblks)},
-        {.width = 64u},
+        {.width = use_nax8sg ? 256u : 64u},
         {q_half_ref, q_sum_ref, state_k, state_v, split_max, split_sum,
          partial_half_ref, page_table, attention_positions});
     e.profile.attention_kernel = partial_fn;

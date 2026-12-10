@@ -2012,7 +2012,7 @@ public:
     if (const auto sz_it = options.path_overrides.find("prefill_chunk_size");
         sz_it != options.path_overrides.end()) {
       const auto v = std::strtoull(sz_it->second.c_str(), nullptr, 10);
-      if (v >= 64 && v <= 4096) {
+      if (v >= 64 && v <= 8192) {
         eff_cfg_chunk_rows = std::min<std::uint32_t>(
             eff_cfg_chunk_rows, std::uint32_t(v));
       }
@@ -3392,7 +3392,7 @@ public:
     if (const auto sz_it = options.path_overrides.find("prefill_chunk_size");
         sz_it != options.path_overrides.end()) {
       const auto v = std::strtoull(sz_it->second.c_str(), nullptr, 10);
-      if (v >= 64 && v <= 4096) {
+      if (v >= 64 && v <= 8192) {
         configured_prefill_chunk_size = std::uint32_t(v);
       }
     }

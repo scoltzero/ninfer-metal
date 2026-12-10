@@ -281,6 +281,100 @@ inline void linear_mivfp4_w4a8_nax_concat3(
             tokens_patch);
 }
 
+// [MODEL:Qwen3.8-27B] Direct-dest 2..4-way hybrid (mivfp4 + q8) W4A8 Linear (0 concat_out / 0 split).
+[[nodiscard]] inline bool w4a8_nax_hybrid_concat4_enabled() noexcept {
+  if (const char *disable = std::getenv("OMLX_M5_DISABLE_W4A8_HYBRID_CONCAT4");
+      disable && std::string_view(disable) == "1") {
+    return false;
+  }
+  return true;
+}
+
+[[nodiscard]] inline bool w4a8_nax_hybrid_concat4_eligible(
+    std::span<const TiledAffineWeight *const> parts,
+    U32 *out_miv_bits = nullptr) noexcept {
+  if (!w4a8_nax_hybrid_concat4_enabled() || parts.size() < 2u ||
+      parts.size() > 4u || parts[0] == nullptr) {
+    return false;
+  }
+  const U32 k = parts[0]->k;
+  if ((k % 64u) != 0u || k == 0u) {
+    return false;
+  }
+  U32 miv_bits = 0u;
+  for (std::size_t i = 0; i < parts.size(); ++i) {
+    const auto *pw = parts[i];
+    if (pw == nullptr || pw->k != k || pw->bn != 16u || pw->group_size != 64u ||
+        pw->n == 0u || pw->padded_n < pw->n) {
+      return false;
+    }
+    if (is_mivfp4_bits(pw->bits)) {
+      if (miv_bits == 0u) {
+        miv_bits = pw->bits;
+      } else if (pw->bits != miv_bits) {
+        return false;
+      }
+    } else if (pw->bits != 8u) {
+      return false;
+    }
+  }
+  if (out_miv_bits) {
+    *out_miv_bits = (miv_bits != 0u) ? miv_bits : 40u;
+  }
+  return true;
+}
+
+inline void linear_affine_w4a8_nax_hybrid_concat4(
+    Encoder &e, std::span<const TiledAffineWeight *const> parts, Ref qa, Ref sa,
+    Ref ra, std::span<const Ref> outs, std::optional<U32> explicit_t = {},
+    std::optional<U32> mp_override = {}) {
+  U32 miv_bits = 40u;
+  if (parts.size() != outs.size() ||
+      !w4a8_nax_hybrid_concat4_eligible(parts, &miv_bits)) {
+    throw std::invalid_argument(
+        "linear_affine_w4a8_nax_hybrid_concat4 geometry/format unsupported");
+  }
+  const U32 k = parts[0]->k;
+  U32 n_arr[4] = {0u, 0u, 0u, 0u};
+  U32 pn_arr[4] = {0u, 0u, 0u, 0u};
+  U32 t_arr[4] = {0u, 0u, 0u, 0u};
+  U32 modes = 0u;
+  U32 total_x_tiles = 0u;
+  const TiledAffineWeight *p_arr[4] = {parts[0], parts[0], parts[0], parts[0]};
+  Ref y_arr[4] = {outs[0], outs[0], outs[0], outs[0]};
+  for (std::size_t i = 0; i < parts.size(); ++i) {
+    p_arr[i] = parts[i];
+    y_arr[i] = outs[i];
+    n_arr[i] = parts[i]->n;
+    pn_arr[i] = parts[i]->padded_n;
+    t_arr[i] = (parts[i]->n + 63u) / 64u;
+    total_x_tiles += t_arr[i];
+    if (parts[i]->bits == 8u) {
+      modes |= (1u << i);
+    }
+  }
+  const U32 t = explicit_t.value_or(e.profile.capacity);
+  const U32 mp = mp_override.value_or(w4a8_nax_mp(t));
+  const U32 y_tiles = (t + 63u) / 64u;
+  const std::string tag = (miv_bits == 41u) ? "gauss" : "e2m1";
+  const std::string fn = "omlx_m5_affine_w4a8_nax_hybrid_concat4_" + tag +
+                         "_bm64_bn64_bns16_sk1";
+  const std::optional<U32> tokens_patch =
+      explicit_t.has_value() ? std::nullopt : std::optional<U32>(15u);
+  auto &d = e.emit("w4a8_nax", fn,
+                   {.width = U64(total_x_tiles) * 128u, .height = y_tiles},
+                   {.width = 128u},
+                   {qa, sa, ra, p_arr[0]->codes, p_arr[0]->sb, p_arr[1]->codes,
+                    p_arr[1]->sb, p_arr[2]->codes, p_arr[2]->sb,
+                    p_arr[3]->codes, p_arr[3]->sb, y_arr[0], y_arr[1], y_arr[2],
+                    y_arr[3]});
+  e.dynamic(d, 15,
+            words({n_arr[0], n_arr[1], n_arr[2], n_arr[3], pn_arr[0], pn_arr[1],
+                   pn_arr[2], pn_arr[3], t_arr[0], t_arr[1], t_arr[2], t_arr[3],
+                   modes, k, mp, t}),
+            tokens_patch);
+}
+
 // Dense Affine W4A8 Fused Gate + Up + SwiGLU (BM=64, BN_out=64, BK=64, Dual-ANE row_offset).
 inline void linear_affine_w4a8_nax_swiglu(Encoder &e,
                                           const TiledAffineWeight &gw,

@@ -646,8 +646,8 @@ void validate_serve_config(const ServeConfig &config) {
         "--prefill-workspace-mode must be performance, balanced, or memory");
   }
   if (config.prefill_chunk_size.has_value() &&
-      (*config.prefill_chunk_size < 64 || *config.prefill_chunk_size > 4096)) {
-    throw std::invalid_argument("--prefill-chunk-size must be in [64, 4096]");
+      (*config.prefill_chunk_size < 64 || *config.prefill_chunk_size > 8192)) {
+    throw std::invalid_argument("--prefill-chunk-size must be in [64, 8192]");
   }
   if (config.max_audio_upload_mb == 0) {
     throw std::invalid_argument("--max-audio-upload-mb must be positive");

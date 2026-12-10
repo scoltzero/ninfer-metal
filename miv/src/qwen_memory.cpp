@@ -73,8 +73,12 @@ plan_qwen_forward_memory(const QwenModelConfig &c, U32 max_context,
   // [MODEL:Qwen3.8-Flash-Next] Allow 8192-row primary prefill workspace for E=512, H=2560.
   const bool is_flash_next =
       c.is_qwen4_exp && c.hidden_size == 2560 && c.num_experts == 512;
+  // [MODEL:Qwen3.8-27B] Allow 8192-row primary prefill workspace for Dense 27B (H=5120, 64L, F=17408).
+  const bool is_q27b_dense =
+      !c.is_qwen4_exp && c.num_experts == 0 && c.hidden_size == 5120 &&
+      c.num_hidden_layers == 64 && c.intermediate_size == 17408;
   const U32 max_ws_rows =
-      is_flash_next ? 8192U : (c.num_experts > 1 ? 4096U : 2048U);
+      (is_flash_next || is_q27b_dense) ? 8192U : (c.num_experts > 1 ? 4096U : 2048U);
   if (max_context == 0 || workspace_rows == 0 || workspace_rows > max_ws_rows ||
       c.num_hidden_layers <= 0 ||
       c.layer_types.size() != std::size_t(c.num_hidden_layers) ||

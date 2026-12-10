@@ -819,6 +819,486 @@ inline void a5_nax_2sg_batched_impl(
 }
 
 // ============================================================================
+// [MODEL:Qwen3.8-27B] 8-SG (256-thread) Zero-SRAM-Bounce Exact MMA Split-KV
+// - 0 B acc_hi TG SRAM (each SG holds 1 32-dim V-quarter 100% in registers!)
+// - R_BLK=6 (T=1) & R_BLK=16 (T>=2) -> 4.2-4.5 KiB SRAM, 0 B spill!
+// ============================================================================
+template <uint R_BLK>
+struct A5Nax8SgTgStorage {
+  static constexpr constant uint kRBlkPad = ((R_BLK + 15u) / 16u) * 16u;
+  union {
+    float scores[R_BLK * 64u];     // R_BLK=6: 1,536 B; R_BLK=16: 4,096 B
+    half  p[2u * kRBlkPad * 64u];  // 4,096 B
+  } sp;
+  float q_sum[2u * R_BLK];
+  uint  row_ctx[R_BLK];
+  float m[R_BLK];
+  float l[R_BLK];
+  float rs[R_BLK];
+  float vb[2u * R_BLK];
+};
+static_assert(sizeof(A5Nax8SgTgStorage<6u>) <= kApple10MaxPrefillTgSramBytes,
+              "A5Nax8SgTgStorage<6> exceeds 16,384 B!");
+static_assert(sizeof(A5Nax8SgTgStorage<16u>) <= kApple10MaxPrefillTgSramBytes,
+              "A5Nax8SgTgStorage<16> exceeds 16,384 B!");
+
+template <uint R_BLK, bool HasCausalPos>
+AFFINE4_ALWAYS_INLINE
+inline void a5_nax_8sg_phase2_softmax(
+    device const KvAffine4VecMeta *v_meta,
+    threadgroup A5Nax8SgTgStorage<R_BLK> &tg_mem,
+    uint flat_tid,
+    uint active_rows,
+    uint max_ctx,
+    uint p_start,
+    float scale2) {
+  constexpr uint kRBlkPad = A5Nax8SgTgStorage<R_BLK>::kRBlkPad;
+  const uint sub_row = flat_tid >> 2u;  // 0..63
+  const uint sub_lane = flat_tid & 3u;  // 0..3
+  const uint c0 = sub_lane * 16u;
+
+  half4 p0_loc0(0.0h), p0_loc1(0.0h), p0_loc2(0.0h), p0_loc3(0.0h);
+  half4 p1_loc0(0.0h), p1_loc1(0.0h), p1_loc2(0.0h), p1_loc3(0.0h);
+  if (sub_row < active_rows) {
+    const uint row_ctx = HasCausalPos ? tg_mem.row_ctx[sub_row] : max_ctx;
+    const uint row_valid =
+        (row_ctx > p_start) ? min(64u, row_ctx - p_start) : 0u;
+    if (row_valid == 0u) {
+      if (sub_lane == 0u) {
+        tg_mem.rs[sub_row] = 1.0f;
+        tg_mem.vb[sub_row] = 0.0f;
+        tg_mem.vb[R_BLK + sub_row] = 0.0f;
+      }
+    } else {
+      const threadgroup float4 *sc_row =
+          reinterpret_cast<const threadgroup float4 *>(
+              tg_mem.sp.scores + sub_row * 64u + c0);
+      float lmax = kNegInf;
+      #pragma clang loop unroll(disable)
+      for (uint ch = 0u; ch < 4u; ++ch) {
+        float4 sv = sc_row[ch] * scale2;
+        if (row_valid < 64u) {
+          const uint base_c = c0 + ch * 4u;
+          const uint4 idx =
+              uint4(base_c + 0u, base_c + 1u, base_c + 2u, base_c + 3u);
+          sv = select(float4(kNegInf), sv, idx < row_valid);
+        }
+        lmax = max(lmax, max(max(sv.x, sv.y), max(sv.z, sv.w)));
+      }
+      lmax = max(lmax, simd_shuffle_xor(lmax, ushort(1)));
+      lmax = max(lmax, simd_shuffle_xor(lmax, ushort(2)));
+
+      const float prev_m = tg_mem.m[sub_row];
+      const float new_m = max(prev_m, lmax);
+      const float rescale =
+          (prev_m <= kNegInfHalf) ? 0.0f : fast::exp2(prev_m - new_m);
+
+      float4 psum4(0.0f);
+      float lvb0 = 0.0f;
+      float lvb1 = 0.0f;
+      #define A5_8SG_STAGE_P_CHUNK(CH, DST0, DST1)                             \
+        do {                                                                   \
+          const uint base_c = c0 + uint(CH) * 4u;                              \
+          float4 pv = fast::exp2(sc_row[CH] * scale2 - new_m);                 \
+          if (row_valid < 64u) {                                               \
+            const uint4 idx =                                                  \
+                uint4(base_c + 0u, base_c + 1u, base_c + 2u, base_c + 3u);     \
+            pv = select(float4(0.0f), pv, idx < row_valid);                    \
+          }                                                                    \
+          psum4 += pv;                                                         \
+          const KvAffine4VecMeta m0 = v_meta[base_c + 0u];                     \
+          const KvAffine4VecMeta m1 = v_meta[base_c + 1u];                     \
+          const KvAffine4VecMeta m2 = v_meta[base_c + 2u];                     \
+          const KvAffine4VecMeta m3 = v_meta[base_c + 3u];                     \
+          const float4 sv0(float(m0.scale[0]), float(m1.scale[0]),             \
+                           float(m2.scale[0]), float(m3.scale[0]));            \
+          const float4 zv0(float(m0.zero[0]), float(m1.zero[0]),               \
+                           float(m2.zero[0]), float(m3.zero[0]));              \
+          const float4 sv1(float(m0.scale[1]), float(m1.scale[1]),             \
+                           float(m2.scale[1]), float(m3.scale[1]));            \
+          const float4 zv1(float(m0.zero[1]), float(m1.zero[1]),               \
+                           float(m2.zero[1]), float(m3.zero[1]));              \
+          (DST0) = half4(pv * sv0);                                            \
+          (DST1) = half4(pv * sv1);                                            \
+          lvb0 += dot(pv, zv0);                                                \
+          lvb1 += dot(pv, zv1);                                                \
+        } while (false)
+      A5_8SG_STAGE_P_CHUNK(0u, p0_loc0, p1_loc0);
+      A5_8SG_STAGE_P_CHUNK(1u, p0_loc1, p1_loc1);
+      A5_8SG_STAGE_P_CHUNK(2u, p0_loc2, p1_loc2);
+      A5_8SG_STAGE_P_CHUNK(3u, p0_loc3, p1_loc3);
+      #undef A5_8SG_STAGE_P_CHUNK
+
+      float lsum = (psum4.x + psum4.y) + (psum4.z + psum4.w);
+      lsum += simd_shuffle_xor(lsum, ushort(1));
+      lsum += simd_shuffle_xor(lsum, ushort(2));
+      lvb0 += simd_shuffle_xor(lvb0, ushort(1));
+      lvb0 += simd_shuffle_xor(lvb0, ushort(2));
+      lvb1 += simd_shuffle_xor(lvb1, ushort(1));
+      lvb1 += simd_shuffle_xor(lvb1, ushort(2));
+
+      if (sub_lane == 0u) {
+        tg_mem.rs[sub_row] = rescale;
+        tg_mem.m[sub_row] = new_m;
+        tg_mem.l[sub_row] = fma(tg_mem.l[sub_row], rescale, lsum);
+        tg_mem.vb[sub_row] = lvb0;
+        tg_mem.vb[R_BLK + sub_row] = lvb1;
+      }
+    }
+  }
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+
+  if (sub_row < kRBlkPad) {
+    threadgroup half4 *p0_dst =
+        reinterpret_cast<threadgroup half4 *>(tg_mem.sp.p + sub_row * 64u + c0);
+    threadgroup half4 *p1_dst = reinterpret_cast<threadgroup half4 *>(
+        tg_mem.sp.p + (kRBlkPad * 64u) + sub_row * 64u + c0);
+    p0_dst[0] = p0_loc0;
+    p0_dst[1] = p0_loc1;
+    p0_dst[2] = p0_loc2;
+    p0_dst[3] = p0_loc3;
+    p1_dst[0] = p1_loc0;
+    p1_dst[1] = p1_loc1;
+    p1_dst[2] = p1_loc2;
+    p1_dst[3] = p1_loc3;
+  }
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+}
+
+template <uint R_BLK, bool HasCausalPos>
+AFFINE4_ALWAYS_INLINE
+inline void a5_nax_8sg_core(
+    device const half *q_half,
+    device const float *q_sum,
+    device const uchar *cache_key,
+    device const uchar *cache_value,
+    device float *partial_max,
+    device float *partial_sum,
+    device half *partial_output_half,
+    device const uint *page_table,
+    device const uint *positions,
+    uint query_heads,
+    uint key_value_heads,
+    uint tokens,
+    uint page_tokens,
+    uint split_count,
+    uint split_tokens,
+    uint r_stride,
+    uint split,
+    uint kvh,
+    uint rblk,
+    uint slot_row_off,
+    threadgroup A5Nax8SgTgStorage<R_BLK> &tg_mem,
+    uint lane,
+    uint sg) {
+  constexpr uint kHeadDim = 256u;
+  constexpr uint kRBlkPad = A5Nax8SgTgStorage<R_BLK>::kRBlkPad;
+  const uint repeat = query_heads / key_value_heads;
+  if (split >= split_count || kvh >= key_value_heads || repeat == 0u ||
+      repeat > 16u) {
+    return;
+  }
+
+  const uint total_active_rows = tokens * repeat;
+  const uint row_base = rblk * 16u;
+  if (row_base >= total_active_rows) {
+    return;
+  }
+  const uint active_rows = min(R_BLK, total_active_rows - row_base);
+  const uint flat_tid = sg * 32u + lane;
+
+  uint max_ctx = 0u;
+  if constexpr (HasCausalPos) {
+    if (flat_tid < R_BLK) {
+      if (flat_tid < active_rows) {
+        const uint tok = (row_base + flat_tid) / repeat;
+        tg_mem.row_ctx[flat_tid] = positions[slot_row_off + tok] + 1u;
+      } else {
+        tg_mem.row_ctx[flat_tid] = 0u;
+      }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    AFFINE4_UNROLL
+    for (uint r = 0u; r < R_BLK; ++r) {
+      max_ctx = max(max_ctx, tg_mem.row_ctx[r]);
+    }
+  } else {
+    max_ctx = positions[slot_row_off] + 1u;
+  }
+
+  const uint pages_per_split = split_tokens / page_tokens;
+  const uint total_pages = (max_ctx + page_tokens - 1u) / page_tokens;
+  const uint start_page = split * pages_per_split;
+  const uint end_page = min(total_pages, start_page + pages_per_split);
+
+  if (start_page >= end_page || max_ctx == 0u) {
+    if (flat_tid < active_rows) {
+      const uint r_global = row_base + flat_tid;
+      const uint tok = slot_row_off + (r_global / repeat);
+      const uint qh = kvh * repeat + (r_global % repeat);
+      const ulong record =
+          (ulong(tok) * query_heads + qh) * split_count + split;
+      partial_max[record] = kNegInf;
+      partial_sum[record] = 0.0f;
+    }
+    return;
+  }
+
+  if (flat_tid < R_BLK) {
+    tg_mem.m[flat_tid] = kNegInf;
+    tg_mem.l[flat_tid] = 0.0f;
+    tg_mem.rs[flat_tid] = 1.0f;
+    tg_mem.vb[flat_tid] = 0.0f;
+    tg_mem.vb[R_BLK + flat_tid] = 0.0f;
+    const bool row_live = (flat_tid < active_rows);
+    const ulong qs_base0 =
+        (ulong(kvh) * 2ul + 0ul) * ulong(r_stride) + ulong(row_base);
+    const ulong qs_base1 =
+        (ulong(kvh) * 2ul + 1ul) * ulong(r_stride) + ulong(row_base);
+    tg_mem.q_sum[flat_tid] = row_live ? q_sum[qs_base0 + flat_tid] : 0.0f;
+    tg_mem.q_sum[R_BLK + flat_tid] = row_live ? q_sum[qs_base1 + flat_tid] : 0.0f;
+  }
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+
+  const uint page_bytes_u32 =
+      uint(page_byte_stride(page_tokens, key_value_heads, kHeadDim));
+  const uint head_code_bytes_u32 = page_tokens * 128u;
+  const uint all_codes_bytes_u32 = key_value_heads * head_code_bytes_u32;
+  const float scale2 = 0.0625f * kLog2e;
+
+  constexpr auto desc_qk = matmul2d_descriptor(
+      16, 32, 128, false, true, false, matmul2d_descriptor::mode::multiply);
+  matmul2d<desc_qk, execution_simdgroup> op_qk;
+
+  constexpr auto desc_pv = matmul2d_descriptor(
+      16, 32, 64, false, false, false,
+      matmul2d_descriptor::mode::multiply_accumulate);
+  matmul2d<desc_pv, execution_simdgroup> op_pv;
+
+  const uint v_g = sg >> 2u; // 0 or 1
+  const uint v_q = sg & 3u;  // 0..3 (32 dims per SG)
+  tensor<threadgroup half, dextents<int32_t, 2>, tensor_inline> tp_init(
+      tg_mem.sp.p, dextents<int32_t, 2>(64, 16));
+  tensor<device uint4b_format, dextents<int32_t, 2>, tensor_inline> tv_init(
+      (device uchar *)cache_value, dextents<int32_t, 2>(128, 64));
+  auto tv_init_sl = tv_init.slice(0, 0);
+
+  auto c_acc0 = op_pv.template get_destination_cooperative_tensor<
+      decltype(tp_init), decltype(tv_init_sl), float>();
+  AFFINE4_UNROLL
+  for (uint i = 0u; i < c_acc0.get_capacity(); ++i) {
+    c_acc0[i] = 0.0f;
+  }
+
+  const uint qk_g = (sg < 4u) ? (sg >> 1u) : 0u;
+  const uint qk_col_off = (sg < 4u) ? ((sg & 1u) * 32u) : 0u;
+  device const half *q_half_g =
+      q_half +
+      ((ulong(kvh) * 2ul + ulong(qk_g)) * ulong(r_stride) + ulong(row_base)) *
+          128ul;
+  tensor<device half, dextents<int32_t, 2>, tensor_inline> tq(
+      (device half *)q_half_g, dextents<int32_t, 2>(128, 16));
+
+  for (uint page = start_page; page < end_page; ++page) {
+    const uint p_start = page * page_tokens;
+    const uint phys_page = page_table[page];
+    {
+      device const uchar *k_page_ptr =
+          cache_key + ulong(phys_page) * ulong(page_bytes_u32);
+      device const uchar *k_codes_g =
+          k_page_ptr + ulong(kvh * head_code_bytes_u32) +
+          ulong(qk_g) * (64ul * 64ul);
+      device const KvAffine4VecMeta *k_meta =
+          reinterpret_cast<device const KvAffine4VecMeta *>(
+              k_page_ptr + ulong(all_codes_bytes_u32)) +
+          ulong(kvh) * page_tokens;
+
+      tensor<device uint4b_format, dextents<int32_t, 2>, tensor_inline> tk(
+          (device uchar *)(k_codes_g + ulong(qk_col_off) * 64ul),
+          dextents<int32_t, 2>(128, 32));
+      auto c_qk = op_qk.template get_destination_cooperative_tensor<
+          decltype(tq), decltype(tk), float>();
+      if (sg < 4u) {
+        op_qk.run(tq, tk, c_qk);
+      }
+      if (sg < 2u) {
+        AFFINE4_UNROLL
+        for (uint i = 0u; i < c_qk.get_capacity(); ++i) {
+          if (c_qk.is_valid_element(i)) {
+            const auto coord = c_qk.get_multidimensional_index(i);
+            const uint col = qk_col_off + uint(coord[0]);
+            const uint row = uint(coord[1]);
+            if (row < R_BLK) {
+              const float sk = float(k_meta[col].scale[0]);
+              const float zk = float(k_meta[col].zero[0]);
+              tg_mem.sp.scores[row * 64u + col] =
+                  fma(sk, c_qk[i], zk * tg_mem.q_sum[row]);
+            }
+          }
+        }
+      }
+      threadgroup_barrier(mem_flags::mem_threadgroup);
+      if (sg == 2u || sg == 3u) {
+        AFFINE4_UNROLL
+        for (uint i = 0u; i < c_qk.get_capacity(); ++i) {
+          if (c_qk.is_valid_element(i)) {
+            const auto coord = c_qk.get_multidimensional_index(i);
+            const uint col = qk_col_off + uint(coord[0]);
+            const uint row = uint(coord[1]);
+            if (row < R_BLK) {
+              const float sk = float(k_meta[col].scale[1]);
+              const float zk = float(k_meta[col].zero[1]);
+              tg_mem.sp.scores[row * 64u + col] +=
+                  fma(sk, c_qk[i], zk * tg_mem.q_sum[R_BLK + row]);
+            }
+          }
+        }
+      }
+      threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+
+    device const uchar *v_page_ptr =
+        cache_value + ulong(phys_page) * ulong(page_bytes_u32);
+    device const KvAffine4VecMeta *v_meta =
+        reinterpret_cast<device const KvAffine4VecMeta *>(
+            v_page_ptr + ulong(all_codes_bytes_u32)) +
+        ulong(kvh) * page_tokens;
+
+    a5_nax_8sg_phase2_softmax<R_BLK, HasCausalPos>(
+        v_meta, tg_mem, flat_tid, active_rows, max_ctx, p_start, scale2);
+
+    device const uchar *v_codes_g =
+        v_page_ptr + ulong(kvh * head_code_bytes_u32) +
+        ulong(v_g) * (64ul * 64ul);
+    tensor<device uint4b_format, dextents<int32_t, 2>, tensor_inline> tv(
+        (device uchar *)v_codes_g, dextents<int32_t, 2>(128, 64));
+    auto tv_sl = tv.slice(int(v_q * 32u), 0);
+    AFFINE4_UNROLL
+    for (uint i = 0u; i < c_acc0.get_capacity(); ++i) {
+      if (c_acc0.is_valid_element(i)) {
+        const auto coord = c_acc0.get_multidimensional_index(i);
+        const uint row = uint(coord[1]);
+        if (row < R_BLK) {
+          c_acc0[i] = fma(c_acc0[i], tg_mem.rs[row],
+                          tg_mem.vb[v_g * R_BLK + row]);
+        }
+      }
+    }
+    tensor<threadgroup half, dextents<int32_t, 2>, tensor_inline> tp_rb(
+        tg_mem.sp.p + v_g * (kRBlkPad * 64u), dextents<int32_t, 2>(64, 16));
+    op_pv.run(tp_rb, tv_sl, c_acc0);
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+  }
+
+  if (flat_tid < active_rows) {
+    const uint r_global = row_base + flat_tid;
+    const uint tok = slot_row_off + (r_global / repeat);
+    const uint qh = kvh * repeat + (r_global % repeat);
+    const ulong record =
+        (ulong(tok) * query_heads + qh) * split_count + split;
+    const float l_val = tg_mem.l[flat_tid];
+    partial_max[record] = tg_mem.m[flat_tid];
+    partial_sum[record] = l_val;
+    tg_mem.rs[flat_tid] = (l_val > 0.0f) ? (1.0f / l_val) : 0.0f;
+  }
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+
+  const uint col_base = v_g * 128u + v_q * 32u;
+  AFFINE4_UNROLL
+  for (uint i = 0u; i < c_acc0.get_capacity(); ++i) {
+    if (c_acc0.is_valid_element(i)) {
+      const auto coord = c_acc0.get_multidimensional_index(i);
+      const uint col = col_base + uint(coord[0]);
+      const uint row = uint(coord[1]);
+      if (row < active_rows) {
+        const uint r_global = row_base + row;
+        const uint tok = slot_row_off + (r_global / repeat);
+        const uint qh = kvh * repeat + (r_global % repeat);
+        const ulong record =
+            (ulong(tok) * query_heads + qh) * split_count + split;
+        partial_output_half[record * kHeadDim + col] =
+            half(c_acc0[i] * tg_mem.rs[row]);
+      }
+    }
+  }
+}
+
+template <uint R_BLK, bool HasCausalPos>
+AFFINE4_ALWAYS_INLINE
+inline void a5_nax_8sg_impl(
+    device const half *q_half,
+    device const float *q_sum,
+    device const uchar *cache_key,
+    device const uchar *cache_value,
+    device float *partial_max,
+    device float *partial_sum,
+    device half *partial_output_half,
+    device const uint *page_table,
+    device const uint *positions,
+    constant PagedSplitAttentionParams &p,
+    threadgroup A5Nax8SgTgStorage<R_BLK> &tg_mem,
+    uint lane,
+    uint sg,
+    uint3 tg,
+    uint3 tgs_per_grid) {
+  a5_nax_8sg_core<R_BLK, HasCausalPos>(
+      q_half, q_sum, cache_key, cache_value, partial_max, partial_sum,
+      partial_output_half, page_table, positions, p.query_heads,
+      p.key_value_heads, p.tokens, p.page_tokens, p.split_count, p.split_tokens,
+      tgs_per_grid.z * 16u, tg.x, tg.y, tg.z, 0u, tg_mem, lane, sg);
+}
+
+template <uint R_BLK, bool HasCausalPos>
+AFFINE4_ALWAYS_INLINE
+inline void a5_nax_8sg_batched_impl(
+    device const half *q_half,
+    device const float *q_sum,
+    device const uchar *cache_key,
+    device const uchar *cache_value,
+    device float *partial_max,
+    device float *partial_sum,
+    device half *partial_output_half,
+    device const uint *positions,
+    device const uint *pt0, device const uint *pt1,
+    device const uint *pt2, device const uint *pt3,
+    device const uint *pt4, device const uint *pt5,
+    device const uint *pt6, device const uint *pt7,
+    constant BatchedPagedAttentionParams &p,
+    threadgroup A5Nax8SgTgStorage<R_BLK> &tg_mem,
+    uint lane,
+    uint sg,
+    uint3 tg) {
+  const uint slot = tg.z;
+  if (slot >= p.batch_size || p.key_value_heads == 0u) {
+    return;
+  }
+  const uint slot_tokens = p.widths[slot];
+  if (slot_tokens == 0u) {
+    return;
+  }
+  const uint row_off = p.row_offsets[slot];
+  const uint split = tg.x;
+  const uint kvh = tg.y % p.key_value_heads;
+  const uint rblk = tg.y / p.key_value_heads;
+  if (rblk >= p.n_rblks) {
+    return;
+  }
+  device const uint *slot_pt =
+      select_pt8(slot, pt0, pt1, pt2, pt3, pt4, pt5, pt6, pt7);
+  const ulong slot_q_stride =
+      ulong(p.key_value_heads) * 2ul * ulong(p.r_stride);
+  a5_nax_8sg_core<R_BLK, HasCausalPos>(
+      q_half + ulong(slot) * slot_q_stride * 128ul,
+      q_sum + ulong(slot) * slot_q_stride,
+      cache_key, cache_value,
+      partial_max, partial_sum, partial_output_half,
+      slot_pt, positions,
+      p.query_heads, p.key_value_heads, slot_tokens, p.page_tokens,
+      p.split_count, p.split_tokens, p.r_stride, split, kvh, rblk, row_off,
+      tg_mem, lane, sg);
+}
+
+// ============================================================================
 // Register-resident Frag16x16 helpers for c5_aff4_frag64_bfp Flash-Prefill
 // (41.1 TFLOP/s, max_err = 0.001953, 0 alloca, exact Law #1 nibble unpack)
 // ============================================================================
@@ -2236,6 +2716,117 @@ omlx_m5_paged_attention_affine4_g128_nax2sg_batched_split_partial_r16_hd256(
     uint3 tg [[threadgroup_position_in_grid]]) {
   alignas(16) threadgroup affine4_kv::A5Nax2SgTgStorage<16u> tg_mem;
   affine4_kv::a5_nax_2sg_batched_impl<16u, true>(
+      q_half, q_sum, cache_key, cache_value, partial_max, partial_sum,
+      partial_output_half, positions, pt0, pt1, pt2, pt3, pt4, pt5, pt6, pt7,
+      params, tg_mem, lane, sg, tg);
+}
+
+// ============================================================================
+// 3c. [MODEL:Qwen3.8-27B] 8-SG Zero-SRAM-Bounce NAX Split-KV Entrypoints (HD == 256)
+// Single-stream launch: grid = {splits * 256, KVH, n_rblks}, tptg = {256}
+// Batched launch:       grid = {splits * 256, KVH * n_rblks, B}, tptg = {256}
+// ============================================================================
+[[max_total_threads_per_threadgroup(256)]]
+kernel void omlx_m5_paged_attention_affine4_g128_nax8sg_split_partial_r6_hd256(
+    device const half *q_half [[buffer(0)]],
+    device const float *q_sum [[buffer(1)]],
+    device const uchar *cache_key [[buffer(2)]],
+    device const uchar *cache_value [[buffer(3)]],
+    device float *partial_max [[buffer(4)]],
+    device float *partial_sum [[buffer(5)]],
+    device half *partial_output_half [[buffer(6)]],
+    device const uint *page_table [[buffer(7)]],
+    device const uint *positions [[buffer(8)]],
+    constant PagedSplitAttentionParams &params [[buffer(9)]],
+    uint lane [[thread_index_in_simdgroup]],
+    uint sg [[simdgroup_index_in_threadgroup]],
+    uint3 tg [[threadgroup_position_in_grid]],
+    uint3 tgs_per_grid [[threadgroups_per_grid]]) {
+  alignas(16) threadgroup affine4_kv::A5Nax8SgTgStorage<6u> tg_mem;
+  affine4_kv::a5_nax_8sg_impl<6u, false>(
+      q_half, q_sum, cache_key, cache_value, partial_max, partial_sum,
+      partial_output_half, page_table, positions, params, tg_mem, lane, sg, tg,
+      tgs_per_grid);
+}
+
+[[max_total_threads_per_threadgroup(256)]]
+kernel void omlx_m5_paged_attention_affine4_g128_nax8sg_split_partial_r16_hd256(
+    device const half *q_half [[buffer(0)]],
+    device const float *q_sum [[buffer(1)]],
+    device const uchar *cache_key [[buffer(2)]],
+    device const uchar *cache_value [[buffer(3)]],
+    device float *partial_max [[buffer(4)]],
+    device float *partial_sum [[buffer(5)]],
+    device half *partial_output_half [[buffer(6)]],
+    device const uint *page_table [[buffer(7)]],
+    device const uint *positions [[buffer(8)]],
+    constant PagedSplitAttentionParams &params [[buffer(9)]],
+    uint lane [[thread_index_in_simdgroup]],
+    uint sg [[simdgroup_index_in_threadgroup]],
+    uint3 tg [[threadgroup_position_in_grid]],
+    uint3 tgs_per_grid [[threadgroups_per_grid]]) {
+  alignas(16) threadgroup affine4_kv::A5Nax8SgTgStorage<16u> tg_mem;
+  affine4_kv::a5_nax_8sg_impl<16u, true>(
+      q_half, q_sum, cache_key, cache_value, partial_max, partial_sum,
+      partial_output_half, page_table, positions, params, tg_mem, lane, sg, tg,
+      tgs_per_grid);
+}
+
+[[max_total_threads_per_threadgroup(256)]]
+kernel void
+omlx_m5_paged_attention_affine4_g128_nax8sg_batched_split_partial_r6_hd256(
+    device const half *q_half [[buffer(0)]],
+    device const float *q_sum [[buffer(1)]],
+    device const uchar *cache_key [[buffer(2)]],
+    device const uchar *cache_value [[buffer(3)]],
+    device float *partial_max [[buffer(4)]],
+    device float *partial_sum [[buffer(5)]],
+    device half *partial_output_half [[buffer(6)]],
+    device const uint *positions [[buffer(7)]],
+    device const uint *pt0 [[buffer(8)]],
+    device const uint *pt1 [[buffer(9)]],
+    device const uint *pt2 [[buffer(10)]],
+    device const uint *pt3 [[buffer(11)]],
+    device const uint *pt4 [[buffer(12)]],
+    device const uint *pt5 [[buffer(13)]],
+    device const uint *pt6 [[buffer(14)]],
+    device const uint *pt7 [[buffer(15)]],
+    constant BatchedPagedAttentionParams &params [[buffer(16)]],
+    uint lane [[thread_index_in_simdgroup]],
+    uint sg [[simdgroup_index_in_threadgroup]],
+    uint3 tg [[threadgroup_position_in_grid]]) {
+  alignas(16) threadgroup affine4_kv::A5Nax8SgTgStorage<6u> tg_mem;
+  affine4_kv::a5_nax_8sg_batched_impl<6u, false>(
+      q_half, q_sum, cache_key, cache_value, partial_max, partial_sum,
+      partial_output_half, positions, pt0, pt1, pt2, pt3, pt4, pt5, pt6, pt7,
+      params, tg_mem, lane, sg, tg);
+}
+
+[[max_total_threads_per_threadgroup(256)]]
+kernel void
+omlx_m5_paged_attention_affine4_g128_nax8sg_batched_split_partial_r16_hd256(
+    device const half *q_half [[buffer(0)]],
+    device const float *q_sum [[buffer(1)]],
+    device const uchar *cache_key [[buffer(2)]],
+    device const uchar *cache_value [[buffer(3)]],
+    device float *partial_max [[buffer(4)]],
+    device float *partial_sum [[buffer(5)]],
+    device half *partial_output_half [[buffer(6)]],
+    device const uint *positions [[buffer(7)]],
+    device const uint *pt0 [[buffer(8)]],
+    device const uint *pt1 [[buffer(9)]],
+    device const uint *pt2 [[buffer(10)]],
+    device const uint *pt3 [[buffer(11)]],
+    device const uint *pt4 [[buffer(12)]],
+    device const uint *pt5 [[buffer(13)]],
+    device const uint *pt6 [[buffer(14)]],
+    device const uint *pt7 [[buffer(15)]],
+    constant BatchedPagedAttentionParams &params [[buffer(16)]],
+    uint lane [[thread_index_in_simdgroup]],
+    uint sg [[simdgroup_index_in_threadgroup]],
+    uint3 tg [[threadgroup_position_in_grid]]) {
+  alignas(16) threadgroup affine4_kv::A5Nax8SgTgStorage<16u> tg_mem;
+  affine4_kv::a5_nax_8sg_batched_impl<16u, true>(
       q_half, q_sum, cache_key, cache_value, partial_max, partial_sum,
       partial_output_half, positions, pt0, pt1, pt2, pt3, pt4, pt5, pt6, pt7,
       params, tg_mem, lane, sg, tg);
