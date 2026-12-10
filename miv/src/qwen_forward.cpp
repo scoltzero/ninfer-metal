@@ -1743,7 +1743,7 @@ public:
 
       if (c.linear_attention_layers() > 0 && c.linear_num_key_heads > 0 &&
           c.linear_num_key_heads <= 16) {
-        constexpr U64 kGdnTree16PrepBytes = 73728ULL * 4ULL;
+        constexpr U64 kGdnTree16PrepBytes = 89088ULL * 4ULL;
         auto gprep_buf = std::make_unique<MetalBuffer>(
             context.make_private_buffer(kGdnTree16PrepBytes));
         gdn_tree16_prep_buf_ = Ref{gprep_buf.get(), 0, kGdnTree16PrepBytes};
@@ -5514,8 +5514,12 @@ public:
           affine_nax_mivfp4_zram_sk(*tw, 16u) != 8u || (tw->k / 64u) < 8u) {
         return false;
       }
+      // [MODEL:Qwen3.8-27B] Stage 7 (WI7.4): Use inline FWHT-64 in BN=32 when eligible.
+      const bool inline_bn32_fwht =
+          need_fwht && affine_nax_mivfp4_zram_bm16_bn32_match(*tw, 16u, 8u) &&
+          affine_nax_mivfp4_zram_bm16_bn32_inline_fwht_enabled();
       Ref x_in = x;
-      if (need_fwht) {
+      if (need_fwht && !inline_bn32_fwht) {
         if (fwht_scratch.buffer == nullptr ||
             fwht_scratch.bytes < U64(t) * U64(k) * 2ULL) {
           return false;
@@ -5524,7 +5528,7 @@ public:
         x_in = fwht_scratch;
       }
       if (!linear_affine_nax_add_sq_m16(e, *tw, x_in, hidden_io, rms_sq_buf,
-                                        sq_slot_base, false, explicit_t)) {
+                                        sq_slot_base, inline_bn32_fwht, explicit_t)) {
         return false;
       }
     } else {
@@ -8236,6 +8240,9 @@ public:
       const std::string fast_tree_fn =
           std::string("omlx_m5_gdn_verify_tree16_s8_fast") +
           (out_f16 ? "_f16" : "") + (st_f16 ? "_f16state" : "");
+      const std::string fast_tree_v2_fn =
+          std::string("omlx_m5_gdn_verify_tree16_s8_fast_v2") +
+          (out_f16 ? "_f16" : "") + (st_f16 ? "_f16state" : "");
       const bool use_tree_fast =
           use_tree_mega && !nonverify_t8_mega &&
           (gdn_tree16_prep_buf_.buffer != nullptr) &&
@@ -8245,18 +8252,28 @@ public:
           has_optional_kernel("gdn_layer",
                               "omlx_m5_gdn_tree16_prep_qk_gram") &&
           has_optional_kernel("gdn_layer", fast_tree_fn);
+      // [MODEL:Qwen3.8-27B] Stage 7 (WI7.3): Opt-in 80-core prep_v2 + 4-SG fast_v2 (v1 won 1.572 vs 1.610 ms in prof_wi7).
+      const bool use_tree_fast_v2 =
+          use_tree_fast && !st_f16 && (c.linear_num_value_heads <= 48) &&
+          detail::forward::env_flag_enabled("OMLX_M5_ENABLE_Q27B_GDN_TREE_V2") &&
+          has_optional_kernel("gdn_layer",
+                              "omlx_m5_gdn_tree16_prep_qk_gram_v2") &&
+          has_optional_kernel("gdn_layer", fast_tree_v2_fn);
       const std::string mega_fn =
-          use_tree_fast
-              ? fast_tree_fn
-              : (use_tree_mega
-                     ? (std::string("omlx_m5_gdn_verify_tree16_s8_mega") +
-                        (out_f16 ? "_f16" : "") + (st_f16 ? "_f16state" : ""))
-                     : ((t >= 9U)
-                            ? (std::string("omlx_m5_gdn_verify_t16_s8_mega") +
+          use_tree_fast_v2
+              ? fast_tree_v2_fn
+              : (use_tree_fast
+                     ? fast_tree_fn
+                     : (use_tree_mega
+                            ? (std::string("omlx_m5_gdn_verify_tree16_s8_mega") +
                                (out_f16 ? "_f16" : "") +
                                (st_f16 ? "_f16state" : ""))
-                            : detail::forward::gdn_verify_t8_mega_kernel_name(
-                                  slices, q4, sig_gate, out_f16, st_f16)));
+                            : ((t >= 9U)
+                                   ? (std::string("omlx_m5_gdn_verify_t16_s8_mega") +
+                                      (out_f16 ? "_f16" : "") +
+                                      (st_f16 ? "_f16state" : ""))
+                                   : detail::forward::gdn_verify_t8_mega_kernel_name(
+                                         slices, q4, sig_gate, out_f16, st_f16))));
       if (has_optional_kernel("gdn_layer", mega_fn)) {
         ensure_gdn_mega_scratch();
         if (nonverify_t8_mega) {
@@ -8270,7 +8287,16 @@ public:
             nonverify_t8_mega ? gdn_t8_nonverify_decays_ : state_block.replay_decays;
         const Ref rdel =
             nonverify_t8_mega ? gdn_t8_nonverify_deltas_ : state_block.replay_deltas;
-        if (use_tree_fast) {
+        if (use_tree_fast_v2) {
+          auto &prep = e.emit(
+              "gdn_layer", "omlx_m5_gdn_tree16_prep_qk_gram_v2",
+              {.width = 5ULL * 256ULL, .height = U64(c.linear_num_key_heads)},
+              {.width = 256U},
+              {qkv_ref, conv_w, state_block.state1, a_ref, b_ref, a_log,
+               dt_bias, rqkv, rkeys, rdec, tree_rows_buf_,
+               gdn_tree16_prep_buf_});
+          e.dynamic(prep, 12U, params, tok_w6);
+        } else if (use_tree_fast) {
           auto &prep = e.emit(
               "gdn_layer", "omlx_m5_gdn_tree16_prep_qk_gram",
               {.width = 256ULL, .height = U64(c.linear_num_key_heads)},
@@ -11120,13 +11146,38 @@ public:
                                 ? ".ar32_1"
                                 : ".ar32_0") +
                 std::string(detail::forward::env_flag_enabled(
+                                "OMLX_M5_ENABLE_Q27B_ATTN_R16X2")
+                                ? (".r16x2_c" + std::to_string(
+                                       detail::forward::affine4_nax8sg_r16x2_min_ctx()))
+                                : ".r16x2_0") +
+                std::string(detail::forward::env_flag_enabled(
                                 "OMLX_M5_DISABLE_Q27B_GDN_TREE16_FAST")
                                 ? ".gtf0"
                                 : ".gtf1") +
                 std::string(detail::forward::env_flag_enabled(
+                                "OMLX_M5_ENABLE_Q27B_GDN_TREE_V2")
+                                ? ".gtv2_1"
+                                : ".gtv2_0") +
+                std::string(detail::forward::env_flag_enabled(
+                                "OMLX_M5_DISABLE_Q27B_TREE_COMMIT_OVERLAP")
+                                ? ".tco0"
+                                : ".tco1") +
+                std::string(detail::forward::env_flag_enabled(
                                 "OMLX_M5_DISABLE_Q27B_BM16_BN32")
                                 ? ".bn32_0"
                                 : ".bn32_1") +
+                std::string(detail::forward::env_flag_enabled(
+                                "OMLX_M5_DISABLE_Q27B_PROJ_BN32")
+                                ? ".pbn32_0"
+                                : ".pbn32_1") +
+                std::string(detail::forward::env_flag_enabled(
+                                "OMLX_M5_ENABLE_Q27B_BN32_INLINE_FWHT")
+                                ? ".ibf1"
+                                : ".ibf0") +
+                std::string(detail::forward::env_flag_enabled(
+                                "OMLX_M5_DISABLE_Q27B_SWIGLU64_SK1_NORM")
+                                ? ".swsk1_0"
+                                : ".swsk1_1") +
                 std::string(detail::forward::env_flag_enabled(
                                 "OMLX_M5_DISABLE_Q27B_M16_LAYER_FUSE")
                                 ? ".mf16_0"
@@ -12210,6 +12261,20 @@ public:
         has_page_table
             ? Ref{&page_pool->table_buffer(), 0, page_pool->table_buffer().size()}
             : Ref{};
+    // [MODEL:Qwen3.8-27B] Stage 7 (WI7.3): 48 GDN folds + 16 KV compacts + 1 ring copy
+    // share only read-only `tree_accepted_path_buf_` and `table_ref`, so launch all 65 under
+    // a single barrier on the first emit (-0.227 ms in prof_wi7) instead of 65 serialized barriers.
+    const bool overlap_commit =
+        !detail::forward::env_flag_enabled("OMLX_M5_DISABLE_Q27B_TREE_COMMIT_OVERLAP");
+    bool first_commit_emit = true;
+    const auto next_barrier = [&]() -> std::optional<bool> {
+      if (!overlap_commit) {
+        return std::nullopt;
+      }
+      const bool is_first = first_commit_emit;
+      first_commit_emit = false;
+      return std::optional<bool>(is_first);
+    };
     for (const auto &block : blocks) {
       if (block.type == LayerType::linear_attention) {
         auto params = words(
@@ -12235,7 +12300,8 @@ public:
             {.width = (state_tgs + hist_tgs) * 128ULL}, {.width = 128U},
             {block.state0, block.replay_keys, block.replay_decays,
              block.replay_deltas, block.state1, block.replay_qkv,
-             tree_accepted_path_buf_});
+             tree_accepted_path_buf_},
+            next_barrier());
         e.dynamic(fold, 7, params, 6);
       } else if (block.type == LayerType::full_attention && has_page_table &&
                  kv_format_ == KvStorageFormat::Affine4Group128) {
@@ -12244,7 +12310,8 @@ public:
         auto &compact = e.emit(
             "attention_affine4", "omlx_m5_paged_kv_compact_affine4_g128",
             {.width = 32U, .height = U64(kvh)}, {.width = 32U},
-            {block.state0, block.state1, table_ref, tree_accepted_path_buf_});
+            {block.state0, block.state1, table_ref, tree_accepted_path_buf_},
+            next_barrier());
         (void)detail::forward::dynamic_attn_pos(
             e, compact, 4, std::move(compact_params), 4U, 3U,
             /*use_active_kv_pos=*/true);
@@ -12255,7 +12322,8 @@ public:
       auto &d = e.emit("qwen_forward", "omlx_m5_forward_copy_tree_rows_ring",
                        {.width = U64(e.profile.capacity) * width},
                        {.width = 128},
-                       {features, feature_history, tree_accepted_path_buf_});
+                       {features, feature_history, tree_accepted_path_buf_},
+                       next_barrier());
       e.dynamic(d, 3, words({e.profile.capacity, width, 0, feature_ring_rows_}),
                 0, 2);
     }

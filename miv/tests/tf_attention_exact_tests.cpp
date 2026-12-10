@@ -474,20 +474,26 @@ Json wi66_tree16_attention(const std::filesystem::path &libs) {
   auto p_vb = c.make_buffer(U64(tree_n) * kw * 2ULL);
   auto p_pb = c.make_buffer(U64(tree_n) * 4ULL);
   auto run_tree_vs_linear = [&](U32 bpos, bool require_same_page_zero_ulp,
-                                bool use_r32 = false) {
+                                int kernel_mode = 0) {
     seed_history(state_k, state_v, bpos);
     std::vector<U32> pos_v(tree_n);
     for (U32 r = 0; r < tree_n; ++r) pos_v[r] = bpos + r;
     tree_pb.write(std::as_bytes(std::span(pos_v)));
     {
-      const U32 launch_rblks = use_r32 ? ((tree_n * repeat + 31U) / 32U) : n_rblks;
+      const bool use_dual_rblk = (kernel_mode != 0);
+      const U32 launch_rblks =
+          use_dual_rblk ? ((tree_n * repeat + 31U) / 32U) : n_rblks;
       const char *partial_fn =
-          use_r32
+          (kernel_mode == 1)
               ? "omlx_m5_paged_attention_affine4_g128_nax8sg_split_partial_r32_tree_hd256"
-              : "omlx_m5_paged_attention_affine4_g128_nax8sg_split_partial_r16_tree_hd256";
-      Encoder e(c, libs, tree_n,
-                std::string(use_r32 ? "wi66.attn.tree16.r32." : "wi66.attn.tree16.") +
-                    std::to_string(bpos));
+              : (kernel_mode == 2)
+                    ? "omlx_m5_paged_attention_affine4_g128_nax8sg_split_partial_r16x2_tree_hd256"
+                    : "omlx_m5_paged_attention_affine4_g128_nax8sg_split_partial_r16_tree_hd256";
+      const char *mode_tag =
+          (kernel_mode == 1)
+              ? "wi66.attn.tree16.r32."
+              : (kernel_mode == 2) ? "wi71.attn.tree16.r16x2." : "wi66.attn.tree16.";
+      Encoder e(c, libs, tree_n, std::string(mode_tag) + std::to_string(bpos));
       const auto ap = words({qh, kvh, hd, tree_n, bpos, max_context,
                              page_tokens, physical_pages, qs, 2U * hd, kw, kw,
                              qs, 2U * hd, splits, 512U});
@@ -598,14 +604,15 @@ Json wi66_tree16_attention(const std::filesystem::path &libs) {
           na += double(fa) * double(fa);
           nb += double(fb) * double(fb);
           if (require_same_page_zero_ulp) {
-            if (!use_r32) {
+            if (kernel_mode == 0) {
               require(ulp == 0,
                       "WI6.6 Tree16 r16 attention 0-ULP mismatch vs linear r16 at bpos=" +
                           std::to_string(bpos) + " node=" + std::to_string(node) +
                           " s=" + std::to_string(s) + " ulp=" + std::to_string(ulp));
             } else {
-              require(ulp <= 1,
-                      "WI6.6 Tree16 r32 attention >1-ULP mismatch vs linear r16 at bpos=" +
+              const int max_ulp_allowed = (kernel_mode == 2) ? 2 : 1;
+              require(ulp <= max_ulp_allowed,
+                      "Tree16 multi-subtile attention ULP mismatch vs linear r16 at bpos=" +
                           std::to_string(bpos) + " node=" + std::to_string(node) +
                           " s=" + std::to_string(s) + " ulp=" + std::to_string(ulp));
             }
@@ -621,9 +628,9 @@ Json wi66_tree16_attention(const std::filesystem::path &libs) {
                       std::to_string(max_ulp_row) + " abs=" +
                       std::to_string(max_abs_row) + " cos=" +
                       std::to_string(row_cos));
-        } else if (use_r32) {
+        } else if (kernel_mode != 0) {
           require(row_cos > 0.999995 && max_abs_row < 1e-3f,
-                  "WI6.6 Tree16 r32 row tolerance exceeded vs linear r16 at bpos=" +
+                  "Tree16 multi-subtile row tolerance exceeded vs linear r16 at bpos=" +
                       std::to_string(bpos) + " node=" + std::to_string(node) +
                       " s=" + std::to_string(s) + " ulp=" +
                       std::to_string(max_ulp_row) + " abs=" +
@@ -634,14 +641,18 @@ Json wi66_tree16_attention(const std::filesystem::path &libs) {
     }
     return max_ulp_seen;
   };
-  const int max_ulp_64 = run_tree_vs_linear(64U, true, false);
-  const int max_ulp_58 = run_tree_vs_linear(58U, false, false);
-  const int max_ulp_r32_64 = run_tree_vs_linear(64U, true, true);
-  const int max_ulp_r32_58 = run_tree_vs_linear(58U, false, true);
+  const int max_ulp_64 = run_tree_vs_linear(64U, true, 0);
+  const int max_ulp_58 = run_tree_vs_linear(58U, false, 0);
+  const int max_ulp_r32_64 = run_tree_vs_linear(64U, true, 1);
+  const int max_ulp_r32_58 = run_tree_vs_linear(58U, false, 1);
+  const int max_ulp_r16x2_64 = run_tree_vs_linear(64U, true, 2);
+  const int max_ulp_r16x2_58 = run_tree_vs_linear(58U, false, 2);
   (void)max_ulp_64;
   (void)max_ulp_58;
   (void)max_ulp_r32_64;
   (void)max_ulp_r32_58;
+  (void)max_ulp_r16x2_64;
+  (void)max_ulp_r16x2_58;
 
   // Verify KV compaction at both base_kv_pos=58 ([0,3,7,12]) and base_kv_pos=62 ([0,4,9,14], page 0->1)!
   auto apath_b = c.make_buffer(64ULL);
@@ -737,6 +748,7 @@ Json wi66_tree16_attention(const std::filesystem::path &libs) {
           {"tree16_static_tg_bytes", pinfo_tree.static_threadgroup_memory_bytes},
           {"tree_vs_linear_zero_ulp", true},
           {"r32_tree_max_ulp", std::max(max_ulp_r32_64, max_ulp_r32_58)},
+          {"r16x2_tree_max_ulp", std::max(max_ulp_r16x2_64, max_ulp_r16x2_58)},
           {"kv_compact_page_boundary_bit_exact", true},
           {"passed", true}};
 }

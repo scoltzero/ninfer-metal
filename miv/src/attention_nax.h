@@ -64,6 +64,21 @@ inline bool strict_two_pass_attention_enabled() {
   return !env_flag_enabled("OMLX_M5_DISABLE_Q27B_ATTN_8SG");
 }
 
+// [MODEL:Qwen3.8-27B] Stage 7 (WI7.1): Opt-in dual-Q-subtile KV reuse (hoisted r16_tree wins 4K/8K/16K in prof_wi7).
+[[nodiscard]] inline bool affine4_nax8sg_r16x2_enabled() noexcept {
+  return env_flag_enabled("OMLX_M5_ENABLE_Q27B_ATTN_R16X2");
+}
+
+[[nodiscard]] inline U32 affine4_nax8sg_r16x2_min_ctx() noexcept {
+  if (const char *v = std::getenv("OMLX_M5_Q27B_ATTN_R16X2_MIN_CTX")) {
+    const unsigned long parsed = std::strtoul(v, nullptr, 10);
+    if (parsed > 0ul) {
+      return U32(parsed);
+    }
+  }
+  return 8192u;
+}
+
 inline U32 exact_attention_split_chunk_tokens(U32 max_context,
                                               U32 target_partitions = 0u) {
   const U32 max_parts =
@@ -1050,8 +1065,14 @@ inline void emit_paged_attention_affine4_g128(
     const bool use_r32_nax8sg =
         use_nax8sg && (t > 8u) &&
         env_flag_enabled("OMLX_M5_ENABLE_Q27B_ATTN_R32");
+    // [MODEL:Qwen3.8-27B] Stage 7 (WI7.1): r16x2 dual-Q-subtile KV reuse at ctx >= min_ctx.
+    const bool use_r16x2_nax8sg =
+        use_nax8sg && !use_r32_nax8sg && (t > 8u) &&
+        (eff_context_envelope >= affine4_nax8sg_r16x2_min_ctx()) &&
+        affine4_nax8sg_r16x2_enabled();
     const U32 launch_rblks =
-        use_r32_nax8sg ? ((t * repeat + 31u) / 32u) : lo.n_rblks;
+        (use_r32_nax8sg || use_r16x2_nax8sg) ? ((t * repeat + 31u) / 32u)
+                                            : lo.n_rblks;
     const char *partial_fn =
         use_nax8sg
             ? ((t == 1u)
@@ -1060,9 +1081,13 @@ inline void emit_paged_attention_affine4_g128(
                           ? (use_tree_nax8sg
                                  ? "omlx_m5_paged_attention_affine4_g128_nax8sg_split_partial_r32_tree_hd256"
                                  : "omlx_m5_paged_attention_affine4_g128_nax8sg_split_partial_r32_hd256")
-                          : (use_tree_nax8sg
-                                 ? "omlx_m5_paged_attention_affine4_g128_nax8sg_split_partial_r16_tree_hd256"
-                                 : "omlx_m5_paged_attention_affine4_g128_nax8sg_split_partial_r16_hd256")))
+                          : (use_r16x2_nax8sg
+                                 ? (use_tree_nax8sg
+                                        ? "omlx_m5_paged_attention_affine4_g128_nax8sg_split_partial_r16x2_tree_hd256"
+                                        : "omlx_m5_paged_attention_affine4_g128_nax8sg_split_partial_r16x2_hd256")
+                                 : (use_tree_nax8sg
+                                        ? "omlx_m5_paged_attention_affine4_g128_nax8sg_split_partial_r16_tree_hd256"
+                                        : "omlx_m5_paged_attention_affine4_g128_nax8sg_split_partial_r16_hd256"))))
             : ((t == 1u && repeat <= 6u)
                    ? "omlx_m5_paged_attention_affine4_g128_nax2sg_split_partial_r6_hd256"
                    : (t == 1u && repeat <= 8u)

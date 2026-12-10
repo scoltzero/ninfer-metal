@@ -5010,6 +5010,9 @@ kernel void omlx_m5_selector_build_hybrid_tree16(
   const uint top_k = min(p.top_k, 16u);
   const uint max_w = clamp(p.max_width, 1u, 16u);
   const uint max_d = clamp(p.max_depth, 0u, 15u);
+  const uint raw_dfd = p.dflash_max_depth & 0xFFu;
+  const uint df_max_d = (raw_dfd > 0u) ? min(raw_dfd, max_d) : max_d;
+  const bool disable_short_4gram = ((p.dflash_max_depth & 0x100u) != 0u);
   const uint max_c = clamp(p.max_children, 1u, 4u);
   const uint pld_n = min(p.pld_count, 15u);
   const bool greedy = (p.temperature <= 0.0f || p.sample_top_k == 1u);
@@ -5108,7 +5111,7 @@ kernel void omlx_m5_selector_build_hybrid_tree16(
     const int cur_lat = tg_lat_idx[cur_u];
     const uint cur_pld = tg_pld_step[cur_u];
     const float cur_reach = tg_reach[cur_u];
-    const bool expand_dflash = (max_w > 1u) && (cur_d < max_d) &&
+    const bool expand_dflash = (max_w > 1u) && (cur_d < df_max_d) &&
                                (cur_d < 15u) && (cur_lat >= 0) &&
                                (top_k > 0u) && (p.anchor < p.vocab);
 
@@ -5200,10 +5203,17 @@ kernel void omlx_m5_selector_build_hybrid_tree16(
           retained = max(1u, retained);
           const bool in_ret = (lane < retained);
           const uint ret_idx = in_ret ? tg_order[lane] : 0u;
-          const uint eff_mc =
-              (cur_d == 0u && !greedy && p.temperature >= 0.4f)
-                  ? min(5u, retained)
-                  : min(max_c, retained);
+          // [MODEL:Qwen3.8-27B] Stage 7 (WI7.5): Concentrate W2 w=8 branching in cur_d <= 2.
+          uint eff_mc = min(max_c, retained);
+          if (!greedy && p.temperature >= 0.4f) {
+            if (df_max_d <= 7u) {
+              eff_mc = (cur_d == 0u) ? min(5u, retained)
+                                     : ((cur_d <= 2u) ? min(4u, retained)
+                                                      : min(2u, retained));
+            } else if (cur_d == 0u) {
+              eff_mc = min(5u, retained);
+            }
+          }
 
           if (greedy) {
             const float e0 = simd_shuffle(tg_cand_e[ret_idx], ushort(0u));
@@ -5280,6 +5290,9 @@ kernel void omlx_m5_selector_build_hybrid_tree16(
     if ((max_w > 1u) && (cur_d < max_d) && (cur_pld < pld_n)) {
       const uint ptok = p.pld_tokens[cur_pld];
       if (ptok < p.vocab) {
+        const bool allow_short_prompt_4gram =
+            !disable_short_4gram && (p.base_kv_pos <= 8192u) &&
+            (p.pld_match_order == 4u) && (p.pld_from_generated == 0u);
         bool allow_pld = true;
         float p_pld = 0.0f;
         if (cur_pld == 0u) {
@@ -5292,6 +5305,8 @@ kernel void omlx_m5_selector_build_hybrid_tree16(
               p_pld = (p.pld_from_generated != 0u) ? 0.55f : 0.40f;
             } else if (p.pld_from_generated != 0u) {
               p_pld = 0.25f;
+            } else if (allow_short_prompt_4gram) {
+              p_pld = 0.45f;
             } else {
               allow_pld = false;
             }
@@ -5301,6 +5316,8 @@ kernel void omlx_m5_selector_build_hybrid_tree16(
             } else if (p.pld_from_generated != 0u &&
                        p.pld_match_order >= 6u) {
               p_pld = 0.50f;
+            } else if (allow_short_prompt_4gram && p.temperature <= 0.25f) {
+              p_pld = 0.35f;
             } else {
               allow_pld = false;
             }
@@ -5315,6 +5332,8 @@ kernel void omlx_m5_selector_build_hybrid_tree16(
               p_pld = (p.pld_from_generated != 0u) ? 0.80f : 0.65f;
             } else if (p.pld_from_generated != 0u) {
               p_pld = 0.60f;
+            } else if (allow_short_prompt_4gram) {
+              p_pld = 0.88f;
             } else {
               allow_pld = false;
             }
@@ -5324,6 +5343,8 @@ kernel void omlx_m5_selector_build_hybrid_tree16(
             } else if (p.pld_from_generated != 0u &&
                        p.pld_match_order >= 6u) {
               p_pld = 0.76f;
+            } else if (allow_short_prompt_4gram && p.temperature <= 0.25f) {
+              p_pld = 0.78f;
             } else {
               allow_pld = false;
             }
@@ -5331,7 +5352,7 @@ kernel void omlx_m5_selector_build_hybrid_tree16(
         }
         if (allow_pld) {
           int found_lat = -1;
-          if (cur_d < 15u && top_k > 0u) {
+          if (cur_d < df_max_d && cur_d < 15u && top_k > 0u) {
             const uint hit_l = uint(static_cast<simd_vote::vote_t>(simd_ballot(
                 lane < top_k &&
                 selector_ids[ulong(cur_d + 1u) * p.top_k + lane] == ptok)));

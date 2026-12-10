@@ -332,6 +332,11 @@ inline bool dflash_spec_tree_disabled() noexcept {
 
 // [MODEL:Qwen3.8-27B] Phase 6B-2 (WI6.6 v2): Unlock depth up to 15 (width=16)
 // for Qwen3.8-27B hybrid DFlash2+PLD tree unless rolled back.
+inline bool dflash_dual_width_disabled() noexcept {
+  const char *env = std::getenv("OMLX_M5_DISABLE_Q27B_DRAFT_DUAL_WIDTH");
+  return env != nullptr && std::string_view(env) == "1";
+}
+
 inline U32 q27b_tree_draft_depth() noexcept {
   if (const char *env = std::getenv("OMLX_M5_Q27B_TREE_DRAFT_DEPTH")) {
     const long v = std::strtol(env, nullptr, 10);
@@ -765,22 +770,30 @@ public:
       const U32 q_groups =
           use_gqa4_t4 ? (config.key_value_heads * (max_w / 4U))
                       : (config.key_value_heads * g_tiles * (max_w / 2U));
+      const U32 q_groups_w8 =
+          use_gqa4_t4 ? (config.key_value_heads * 2U)
+                      : (config.key_value_heads * g_tiles * 4U);
       // Target 3 waves on 80-core M5 Ultra (240 TGs across 80 cores)
       // and 2 waves on smaller GPUs.
       const U32 target_waves = (gpu_cores >= 80U) ? 3U : 2U;
       U32 splits = std::clamp<U32>(
           (gpu_cores * target_waves + q_groups - 1U) / q_groups, 4U, 64U);
+      U32 splits_w8 = std::clamp<U32>(
+          (gpu_cores * target_waves + q_groups_w8 - 1U) / q_groups_w8, 4U, 64U);
       if (const char *env_sp = std::getenv("OMLX_M5_DRAFT_ATTN_SPLITS")) {
         const unsigned long parsed = std::strtoul(env_sp, nullptr, 10);
         if (parsed <= 64UL) {
           splits = U32(parsed);
+          splits_w8 = U32(parsed);
         }
       }
       if (splits > 0U) {
         draft_attn_splits = splits;
+        draft_attn_splits_w8 = splits_w8;
         draft_attn_gqa4_t4 = use_gqa4_t4;
-        const U64 total_split_rows =
-            mul(U64(max_w), mul(U64(config.query_heads), U64(draft_attn_splits)));
+        const U64 total_split_rows = std::max(
+            mul(U64(max_w), mul(U64(config.query_heads), U64(draft_attn_splits))),
+            mul(8ULL, mul(U64(config.query_heads), U64(draft_attn_splits_w8))));
         const U64 pout_bytes = mul(total_split_rows, 128ULL * 4ULL);
         const U64 plse_bytes = mul(total_split_rows, 8ULL);
         auto pout_buf =
@@ -853,13 +866,25 @@ public:
       install_icb(fused_cpu_profiles.back().profile);
     }
     if (tree_draft_enabled) {
-      tree_profile = compile_tree_draft();
+      tree_profile = compile_tree_draft(max_w);
       install_icb(tree_profile);
       tree_fused_profiles.reserve(fused_profiles.size());
       for (const auto &fp : fused_profiles) {
         tree_fused_profiles.push_back(
-            compile_fused_tree_draft(fp.context_capacity));
+            compile_fused_tree_draft(fp.context_capacity, max_w));
         install_icb(tree_fused_profiles.back().profile);
+      }
+      // [MODEL:Qwen3.8-27B] Stage 7 (WI7.2): Compile native w=8 tree draft fast track
+      // (T >= 0.4 uses w=8 + splits_w8=15; T < 0.4 keeps w=16).
+      if (max_w > 8U && !dflash_dual_width_disabled()) {
+        tree_w8_profile = compile_tree_draft(8U);
+        install_icb(tree_w8_profile);
+        tree_fused_w8_profiles.reserve(fused_profiles.size());
+        for (const auto &fp : fused_profiles) {
+          tree_fused_w8_profiles.push_back(
+              compile_fused_tree_draft(fp.context_capacity, 8U));
+          install_icb(tree_fused_w8_profiles.back().profile);
+        }
       }
     }
   }
@@ -965,13 +990,17 @@ public:
            (m4_short_routes ? "1" : "0") + ".bf16nax" +
            (bf16_nax_enabled ? "1" : "0") + ".ic" +
            (config.is_causal ? "1" : "0") + ".gas" +
-           std::to_string(draft_attn_splits) +
+           std::to_string(draft_attn_splits) + ".gas8_" +
+           std::to_string(draft_attn_splits_w8) +
+           (dflash_dual_width_disabled() ? ".dw0" : ".dw1") +
            (draft_attn_gqa4_t4 ? ".gqa4t4" : "") +
            (std::getenv("OMLX_M5_ENABLE_MIVFP4_SWIGLU_BM32") ? ".sw32_1" : "") +
            (std::getenv("OMLX_M5_DISABLE_MIVFP4_FWHT_BM16_HOIST") ? ".fwh0" : "") +
            (std::getenv("OMLX_M5_DISABLE_DFLASH_FUSED_SWIGLU64_FWHT") ? ".dfsw64_0" : "") +
            (dflash_mivfp4_5l_kv_disabled() ? ".df4k0" : "") +
            (dflash_packed_5l_kv_disabled() ? ".dfpk0" : "") +
+           (affine_nax_mivfp4_zram_bm16_bn32_k4096_enabled() ? ".pbn32_1" : ".pbn32_0") +
+           (affine_nax_mivfp4_zram_bm16_bn32_inline_fwht_enabled() ? ".ibf1" : ".ibf0") +
            ".tl-" + taps + ".ws" +
            hex64(wsig) + ".v5";
   }
@@ -1403,29 +1432,31 @@ public:
     e.dynamic(d, 3, words({h, rows, word(config.epsilon), 0}), 1);
   }
   void conv(Encoder &e, const std::string &name, Ref x, Ref out, U32 half) {
+    const U32 body_w = e.profile.capacity;
     if ((h & 3u) == 0u && (config.conv_group_size & 3u) == 0u) {
       const U32 vec_cols = h >> 2u;
       const U32 grid_x = ((vec_cols + 127u) / 128u) * 128u;
       auto &d = e.emit("dflash_forward", "omlx_m5_draft_conv_vec4",
-                       {.width = grid_x, .height = max_w}, {.width = 128},
+                       {.width = grid_x, .height = body_w}, {.width = 128},
                        {x, get("dynamic"), data(name + ".base_kernel"), out});
-      e.dynamic(d, 4, words({max_w, h, config.conv_group_size, half}), 0);
+      e.dynamic(d, 4, words({body_w, h, config.conv_group_size, half}), 0);
       return;
     }
     auto &d = e.emit("dflash_forward", "omlx_m5_draft_conv",
-                     {.width = U64(max_w) * h}, {.width = 128},
+                     {.width = U64(body_w) * h}, {.width = 128},
                      {x, get("dynamic"), data(name + ".base_kernel"), out});
-    e.dynamic(d, 4, words({max_w, h, config.conv_group_size, half}), 0);
+    e.dynamic(d, 4, words({body_w, h, config.conv_group_size, half}), 0);
   }
   void conv_add_norm(Encoder &e, const std::string &conv_name,
                      const std::string &norm_name, Ref projected, Ref hidden,
                      Ref norm_out) {
+    const U32 body_w = e.profile.capacity;
     auto &d = e.emit("dflash_forward", "omlx_m5_draft_conv_add_rmsnorm",
-                     {.width = 256, .height = max_w}, {.width = 256},
+                     {.width = 256, .height = body_w}, {.width = 256},
                      {projected, get("dynamic"),
                       data(conv_name + ".base_kernel"), hidden,
                       data(norm_name), norm_out});
-    e.dynamic(d, 6, words({max_w, h, config.conv_group_size, word(config.epsilon)}),
+    e.dynamic(d, 6, words({body_w, h, config.conv_group_size, word(config.epsilon)}),
               0);
   }
   void rope(Encoder &e, Ref x, const std::string &name, U32 heads) {
@@ -1440,49 +1471,53 @@ public:
   void emit_draft_backbone_attention(Encoder &e, U32 layer, Ref q_ref,
                                      Ref nk_ref, Ref nv_ref, U32 q_stride_arg,
                                      U32 nk_stride_arg) {
+    const U32 body_w = e.profile.capacity;
+    const U32 eff_splits = (body_w <= 8U && draft_attn_splits_w8 > 0U)
+                               ? draft_attn_splits_w8
+                               : draft_attn_splits;
     const Ref ck_ref = get("cache_key." + std::to_string(layer));
     const Ref cv_ref = get("cache_value." + std::to_string(layer));
     const U32 ring_cap = std::min(max_context, config.sliding_window);
-    if (draft_attn_splits > 0U && draft_attn_partial_out.buffer != nullptr &&
+    if (eff_splits > 0U && draft_attn_partial_out.buffer != nullptr &&
         draft_attn_partial_lse.buffer != nullptr) {
       if (draft_attn_gqa4_t4) {
-        const U64 q_groups = U64(config.key_value_heads) * U64(max_w / 4u);
+        const U64 q_groups = U64(config.key_value_heads) * U64(body_w / 4u);
         auto &sp = e.emit(
             "dflash_forward", "omlx_m5_draft_attention_gqa4_t4_split",
-            {.width = U64(draft_attn_splits) * 256ULL, .height = q_groups},
+            {.width = U64(eff_splits) * 256ULL, .height = q_groups},
             {.width = 256},
             {q_ref, nk_ref, nv_ref, ck_ref, cv_ref, draft_attn_partial_out,
              draft_attn_partial_lse});
         e.dynamic(sp, 7,
-                  words({max_w, 0, config.query_heads, config.key_value_heads,
+                  words({body_w, 0, config.query_heads, config.key_value_heads,
                          config.head_dim, config.sliding_window, ring_cap,
                          q_stride_arg, nk_stride_arg, config.is_causal ? 1U : 0U,
-                         draft_attn_splits, max_w / 4u}),
+                         eff_splits, body_w / 4u}),
                   0, 1);
       } else {
         const U32 gqa = config.query_heads / config.key_value_heads;
         const U32 g_tiles = (gqa + 7U) / 8U;
         const U64 q_groups =
-            U64(config.key_value_heads) * U64(g_tiles) * U64(max_w / 2u);
+            U64(config.key_value_heads) * U64(g_tiles) * U64(body_w / 2u);
         auto &sp = e.emit(
             "dflash_forward", "omlx_m5_draft_attention_gqa_split",
-            {.width = U64(draft_attn_splits) * 256ULL, .height = q_groups},
+            {.width = U64(eff_splits) * 256ULL, .height = q_groups},
             {.width = 256},
             {q_ref, nk_ref, nv_ref, ck_ref, cv_ref, draft_attn_partial_out,
              draft_attn_partial_lse});
         e.dynamic(sp, 7,
-                  words({max_w, 0, config.query_heads, config.key_value_heads,
+                  words({body_w, 0, config.query_heads, config.key_value_heads,
                          config.head_dim, config.sliding_window, ring_cap,
                          q_stride_arg, nk_stride_arg, config.is_causal ? 1U : 0U,
-                         draft_attn_splits, g_tiles | ((max_w / 2u) << 16u)}),
+                         eff_splits, g_tiles | ((body_w / 2u) << 16u)}),
                   0, 1);
       }
-      const U64 merge_tgs = (U64(max_w) * U64(config.query_heads) + 1ULL) / 2ULL;
+      const U64 merge_tgs = (U64(body_w) * U64(config.query_heads) + 1ULL) / 2ULL;
       auto &mg = e.emit(
           "dflash_forward", "omlx_m5_draft_attention_gqa_merge",
           {.width = 64, .height = merge_tgs}, {.width = 64},
           {draft_attn_partial_out, draft_attn_partial_lse, get("attention")});
-      e.dynamic(mg, 3, words({max_w, config.query_heads, draft_attn_splits, 0}), 0);
+      e.dynamic(mg, 3, words({body_w, config.query_heads, eff_splits, 0}), 0);
       return;
     }
     const U64 attn_tg_w =
@@ -1492,11 +1527,11 @@ public:
             : 32ULL;
     auto &a = e.emit(
         "dflash_forward", "omlx_m5_draft_attention",
-        {.width = attn_tg_w, .height = U64(max_w) * config.query_heads},
+        {.width = attn_tg_w, .height = U64(body_w) * config.query_heads},
         {.width = attn_tg_w},
         {q_ref, nk_ref, nv_ref, ck_ref, cv_ref, get("attention")});
     e.dynamic(a, 6,
-              words({max_w, 0, config.query_heads, config.key_value_heads,
+              words({body_w, 0, config.query_heads, config.key_value_heads,
                      config.head_dim, config.sliding_window, ring_cap,
                      q_stride_arg, nk_stride_arg, config.is_causal ? 1U : 0U}),
               0, 1);
@@ -1685,6 +1720,7 @@ public:
   }
   U64 encode_backbone_body(Encoder &e, bool gpu_selector,
                            bool skip_selector_finish = false) {
+    const U32 body_w = e.profile.capacity;
     e.begin_stage("draft_backbone");
     if (spinquant_r1_cache) {
       embedding_lookup(e, embedding, get("tokens"), get("spinquant_tmp"),
@@ -1703,8 +1739,8 @@ public:
       norm(e, "norm.weight", get("hidden"), get("norm"));
     }
     const Ref qkv_buf = get("qkv");
-    const U64 q_slice_bytes = mul(U64(max_w), mul(q, 2ULL));
-    const U64 kv_slice_bytes = mul(U64(max_w), mul(kv, 2ULL));
+    const U64 q_slice_bytes = mul(U64(body_w), mul(q, 2ULL));
+    const U64 kv_slice_bytes = mul(U64(body_w), mul(kv, 2ULL));
     const Ref q_fallback{qkv_buf.buffer, qkv_buf.offset, q_slice_bytes};
     const Ref nk_fallback{qkv_buf.buffer, qkv_buf.offset + q_slice_bytes,
                           kv_slice_bytes};
@@ -1746,7 +1782,7 @@ public:
       }
       if (did_fused_qkv) {
         const U64 total_qk_heads =
-            U64(max_w) * (config.query_heads + config.key_value_heads);
+            U64(body_w) * (config.query_heads + config.key_value_heads);
         const U64 qk_rope_tgs = (total_qk_heads + 3ULL) / 4ULL;
         auto &qk_rope = e.emit(
             "dflash_forward", "omlx_m5_draft_qk_rope_strided",
@@ -1754,7 +1790,7 @@ public:
             {qkv_buf, data(p + "self_attn.q_norm.weight"),
              data(p + "self_attn.k_norm.weight")});
         e.dynamic(qk_rope, 3,
-                  words({max_w, config.query_heads, config.key_value_heads,
+                  words({body_w, config.query_heads, config.key_value_heads,
                          config.head_dim, qkv_stride, 0, word(config.epsilon),
                          word(config.rope_theta)}),
                   0, 5);
@@ -1840,10 +1876,10 @@ public:
                config.intermediate_size, h);
         auto &activation = e.emit(
             "mlp", "omlx_m5_swiglu_a16",
-            {.width = 32, .height = U64(max_w) * config.intermediate_size / 32},
+            {.width = 32, .height = U64(body_w) * config.intermediate_size / 32},
             {.width = 32}, {get("gate"), get("up"), get("product")});
         e.dynamic(activation, 3,
-                  words({max_w, config.intermediate_size,
+                  words({body_w, config.intermediate_size,
                          config.intermediate_size / 32, 0}),
                   0);
         linear(e, p + "mlp.down_proj.weight", get("product"), get("projected"),
@@ -1928,7 +1964,7 @@ public:
                                          .top_k = config.selector_top_k,
                                          .blocks = blocks,
                                          .groups = groups,
-                                         .width = max_w};
+                                         .width = body_w};
     const auto bytes = std::as_bytes(std::span(&selector_params, 1));
     const std::vector<std::byte> params(bytes.begin(), bytes.end());
     // Emit selector_projection immediately after lm_head: it reads `norm`
@@ -1946,10 +1982,10 @@ public:
       auto &project = e.emit(
           "attention_nax_prefill", fn,
           {.width = U64(padded_n / 16u) * 128u,
-           .height = U64((max_w + 7u) / 8u)},
+           .height = U64((body_w + 7u) / 8u)},
           {.width = 128u},
           {get("norm"), plane(proj_w, "data"), get("selector_projected")});
-      e.dynamic(project, 3, words({config.selector_rank, h, max_w, max_w}), 3u);
+      e.dynamic(project, 3, words({config.selector_rank, h, body_w, body_w}), 3u);
     } else {
       auto &project = e.emit(
           "dflash_forward", "omlx_m5_selector_project_hidden",
@@ -1961,7 +1997,7 @@ public:
     e.begin_stage("selector_topk_chunks");
     auto &stage1 = e.emit(
         "dflash_forward", "omlx_m5_selector_topk16_stage1",
-        {.width = selector_stage1_chunks * 256u, .height = U64(max_w - 1u)},
+        {.width = selector_stage1_chunks * 256u, .height = U64(body_w - 1u)},
         {.width = 256u},
         {get("logits"), get("selector_partial_ids"),
          get("selector_partial_scores")});
@@ -1969,7 +2005,7 @@ public:
     e.begin_stage("selector_topk_merge");
     auto &stage2 = e.emit(
         "dflash_forward", "omlx_m5_selector_topk16_stage2",
-        {.width = selector_stage1_chunks, .height = U64(max_w - 1u)},
+        {.width = selector_stage1_chunks, .height = U64(body_w - 1u)},
         {.width = selector_stage1_chunks},
         {get("selector_partial_ids"), get("selector_partial_scores"),
          get("selector_ids"), get("selector_scores")});
@@ -1997,10 +2033,11 @@ public:
                             std::vector<std::byte>(sizeof(SelectorPositionKey)));
     return keyed_off;
   }
-  Profile compile_tree_draft() {
+  Profile compile_tree_draft(U32 draft_w) {
     Encoder e(
-        context, directory, max_w,
+        context, directory, draft_w,
         std::string("dflash.tree.gpu") +
+            (draft_w != max_w ? (".tw" + std::to_string(draft_w)) : std::string{}) +
             (sampling_contract == SamplingContract::PositionCoupledV1
                  ? ".position-coupled-v1"
                  : "") +
@@ -2012,11 +2049,12 @@ public:
                                /*skip_selector_finish=*/true);
     return e.finish();
   }
-  FusedProfile compile_fused_tree_draft(U32 ctx_capacity) {
+  FusedProfile compile_fused_tree_draft(U32 ctx_capacity, U32 draft_w) {
     Encoder e(
         context, directory, ctx_capacity,
         std::string("dflash.tree.fused.gpu.ctx") +
             std::to_string(ctx_capacity) +
+            (draft_w != max_w ? (".tw" + std::to_string(draft_w)) : std::string{}) +
             (sampling_contract == SamplingContract::PositionCoupledV1
                  ? ".position-coupled-v1"
                  : "") +
@@ -2027,7 +2065,7 @@ public:
     const U64 gather_ring_off = encode_context_body(e, ctx_capacity);
     const std::size_t ctx_patches = e.profile.patches.size();
     e.clear_dynamic_parameter_cache();
-    e.profile.capacity = max_w;
+    e.profile.capacity = draft_w;
     (void)encode_backbone_body(e, /*gpu_selector=*/true,
                                /*skip_selector_finish=*/true);
     return {.profile = e.finish(),
@@ -2602,12 +2640,14 @@ public:
           const U64 merge_tgs = (U64(8) * U64(config.query_heads) + 1ULL) / 2ULL;
           for (U32 b = 0; b < B; ++b) {
             const auto &sp = *skey.slots[b];
+            const U32 pb_splits =
+                sp.draft_attn_splits_w8 ? sp.draft_attn_splits_w8 : sp.draft_attn_splits;
             const Ref slot_q = df_row_slice_ref(qkv_buf, 8U * b, 8U, qkv_stride);
             const Ref slot_nk = sub(slot_q, mul(q, 2ULL));
             const Ref slot_nv = sub(slot_q, mul(q + kv, 2ULL));
             auto &sp_d = e.emit(
                 "dflash_forward", "omlx_m5_draft_attention_gqa4_t4_split",
-                {.width = U64(sp.draft_attn_splits) * 256ULL, .height = q_groups},
+                {.width = U64(pb_splits) * 256ULL, .height = q_groups},
                 {.width = 256},
                 {slot_q, slot_nk, slot_nv,
                  sp.get("cache_key." + std::to_string(layer)),
@@ -2621,10 +2661,12 @@ public:
                        config.sliding_window,
                        std::min(max_context, config.sliding_window), qkv_stride,
                        qkv_stride, sp.config.is_causal ? 1U : 0U,
-                       sp.draft_attn_splits, 1U}));
+                       pb_splits, 1U}));
           }
           for (U32 b = 0; b < B; ++b) {
             const auto &sp = *skey.slots[b];
+            const U32 pb_splits =
+                sp.draft_attn_splits_w8 ? sp.draft_attn_splits_w8 : sp.draft_attn_splits;
             const Ref slot_out =
                 df_row_slice_ref(pb_get("pb_attention"), 8U * b, 8U, q);
             auto &mg_d = e.emit(
@@ -2634,7 +2676,7 @@ public:
                 b == 0U);
             out.attn_merge_offsets[layer][b] = e.dynamic(
                 mg_d, 3,
-                words({8U, config.query_heads, sp.draft_attn_splits,
+                words({8U, config.query_heads, pb_splits,
                        0xFE000000U | (layer << 8U) | b}));
           }
         } else {
@@ -2701,9 +2743,11 @@ public:
           const U64 merge_tgs = (U64(8) * U64(config.query_heads) + 1ULL) / 2ULL;
           for (U32 b = 0; b < B; ++b) {
             const auto &sp = *skey.slots[b];
+            const U32 pb_splits =
+                sp.draft_attn_splits_w8 ? sp.draft_attn_splits_w8 : sp.draft_attn_splits;
             auto &sp_d = e.emit(
                 "dflash_forward", "omlx_m5_draft_attention_gqa4_t4_split",
-                {.width = U64(sp.draft_attn_splits) * 256ULL, .height = q_groups},
+                {.width = U64(pb_splits) * 256ULL, .height = q_groups},
                 {.width = 256},
                 {df_row_slice_ref(q_fallback, 8U * b, 8U, q),
                  df_row_slice_ref(nk_fallback, 8U * b, 8U, kv),
@@ -2718,10 +2762,12 @@ public:
                        config.key_value_heads, config.head_dim,
                        config.sliding_window,
                        std::min(max_context, config.sliding_window), q, kv,
-                       sp.config.is_causal ? 1U : 0U, sp.draft_attn_splits, 1U}));
+                       sp.config.is_causal ? 1U : 0U, pb_splits, 1U}));
           }
           for (U32 b = 0; b < B; ++b) {
             const auto &sp = *skey.slots[b];
+            const U32 pb_splits =
+                sp.draft_attn_splits_w8 ? sp.draft_attn_splits_w8 : sp.draft_attn_splits;
             auto &mg_d = e.emit(
                 "dflash_forward", "omlx_m5_draft_attention_gqa_merge",
                 {.width = 64, .height = merge_tgs}, {.width = 64},
@@ -2730,7 +2776,7 @@ public:
                 b == 0U);
             out.attn_merge_offsets[layer][b] = e.dynamic(
                 mg_d, 3,
-                words({8U, config.query_heads, sp.draft_attn_splits,
+                words({8U, config.query_heads, pb_splits,
                        0xFE000000U | (layer << 8U) | b}));
           }
         } else {
@@ -3059,11 +3105,12 @@ public:
   const MetalBuffer *pb_sel_proj_buf = nullptr;
   std::deque<PackedDraftProfile> packed_cache_;
   std::vector<float> selector, predecessor, successor;
-  Profile profile, cpu_profile, tree_profile;
+  Profile profile, cpu_profile, tree_profile, tree_w8_profile;
   std::vector<ContextProfile> context_profiles;
   std::vector<FusedProfile> fused_profiles;
   std::vector<FusedProfile> fused_cpu_profiles;
   std::vector<FusedProfile> tree_fused_profiles;
+  std::vector<FusedProfile> tree_fused_w8_profiles;
   struct CachedContextSlot {
     bool valid = false;
     U32 position = 0;
@@ -3145,6 +3192,7 @@ public:
   Ref fwht_rot_scratch;
   Ref ctx_sums;
   U32 draft_attn_splits = 0u;
+  U32 draft_attn_splits_w8 = 0u;
   bool draft_attn_gqa4_t4 = false;
   Ref draft_attn_partial_out;
   Ref draft_attn_partial_lse;
@@ -3164,7 +3212,10 @@ public:
         (p.max_w <= 8u && draft_tokens + 1 > c.block_size) ||
         !std::isfinite(temperature) || temperature < 0)
       throw std::invalid_argument("DFlash proposal request invalid");
-    if (tree_mode && !p.tree_profile.icb.has_value())
+    const bool use_tree_w8 =
+        tree_mode && (draft_tokens + 1U <= 8U) && p.tree_w8_profile.icb.has_value();
+    if (tree_mode && !(use_tree_w8 ? p.tree_w8_profile.icb.has_value()
+                                   : p.tree_profile.icb.has_value()))
       throw std::logic_error("DFlash tree draft profile unavailable");
 
     if (p.context_projection_pending)
@@ -3240,10 +3291,10 @@ public:
       }
     };
 
-    auto &fused_table = tree_mode
-                            ? p.tree_fused_profiles
-                            : (cpu_selector ? p.fused_cpu_profiles
-                                            : p.fused_profiles);
+    auto &fused_table =
+        tree_mode ? (use_tree_w8 ? p.tree_fused_w8_profiles
+                                 : p.tree_fused_profiles)
+                  : (cpu_selector ? p.fused_cpu_profiles : p.fused_profiles);
     const U32 max_fused_cap =
         fused_table.empty() ? 0U : fused_table.back().context_capacity;
     while (begin < context_tokens &&
@@ -3264,7 +3315,8 @@ public:
     std::array<U32, 16> tokens{};
     tokens.fill(c.mask_token_id);
     tokens[0] = anchor;
-    p.tokens_buf->write(std::as_bytes(std::span(tokens).first(p.max_w)));
+    p.tokens_buf->write(
+        std::as_bytes(std::span(tokens).first(use_tree_w8 ? 8U : p.max_w)));
 
     SelectorParams selector_params{
         .vocab = c.vocabulary_size,
@@ -3341,7 +3393,7 @@ public:
     }
 
     auto &profile = tree_mode
-                        ? p.tree_profile
+                        ? (use_tree_w8 ? p.tree_w8_profile : p.tree_profile)
                         : (cpu_selector ? p.cpu_profile : p.profile);
     for (const auto &patch : profile.patches) {
       U32 value = patch.position ? local_ctx : width * patch.multiplier;
@@ -3449,9 +3501,13 @@ DFlashPreparedProposal DFlashForward::prepare_propose_tree_draft(
     bool use_icb) {
   auto &p = *impl_;
   const auto &c = p.config;
+  const bool use_w8 = (p.max_w > 8U) && !dflash_dual_width_disabled() &&
+                      (sampling.temperature >= 0.4F) &&
+                      p.tree_w8_profile.icb.has_value();
   const U32 target_depth = is_q27b_dflash_cfg(c) ? q27b_tree_draft_depth()
                                                  : (c.block_size - 1U);
-  const U32 draft_tokens = std::min(target_depth, p.max_w - 1U);
+  const U32 cap_w = use_w8 ? 8U : p.max_w;
+  const U32 draft_tokens = std::min(target_depth, cap_w - 1U);
   return p.prepare_propose_internal(anchor, context_tokens, draft_tokens,
                                     sampling, use_icb,
                                     /*inspect_tensors=*/false,
@@ -3493,7 +3549,9 @@ DFlash2DraftResult DFlashForward::finish_propose(
   const auto &exec_profile =
       prep.execution_profile
           ? *static_cast<const Profile *>(prep.execution_profile)
-          : (tree_mode ? p.tree_profile
+          : (tree_mode ? ((width <= 8U && p.tree_w8_profile.icb.has_value())
+                              ? p.tree_w8_profile
+                              : p.tree_profile)
                        : (cpu_selector ? p.cpu_profile : p.profile));
   DFlash2DraftResult result = std::move(prep.partial);
   MetalSubmission proposal;

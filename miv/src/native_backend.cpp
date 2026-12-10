@@ -9921,6 +9921,15 @@ private:
         return 1.20F;
       }();
       bp.sample_top_k = sampling_.top_k;
+      // [MODEL:Qwen3.8-27B] Stage 7 (WI7.2/WI7.5): Pass active draft max depth (7 for w=8,
+      // 15 for w=16) & short-context prompt 4-gram rollback bit without changing struct size.
+      const bool disable_short_4gram = []() noexcept {
+        const char *v = std::getenv("OMLX_M5_DISABLE_Q27B_PLD_4GRAM_SHORT");
+        return v != nullptr && std::string_view(v) == "1";
+      }();
+      bp.dflash_max_depth =
+          std::clamp<std::uint32_t>(ep.width - 1U, 1U, 15U) |
+          (disable_short_4gram ? 0x100U : 0U);
       bp.seed = ckey.seed;
       bp.purpose = ckey.purpose;
       std::memcpy(tree_bridge->profile.parameter_data.data() +

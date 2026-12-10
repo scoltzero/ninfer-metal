@@ -1696,6 +1696,111 @@ Json run_p4a_verification(const std::filesystem::path &libs) {
           {"max_out_abs_vs_mega", max_fast_abs},
           {"out_cosine_vs_mega", fast_cos},
           {"passed", true}};
+
+      // 3. Stage 7 (WI7.3): Verify 80-core prep_v2 + 4-SG fast_v2 is 0-ULP bit-exact vs fast v1.
+      if (!f16_state) {
+        auto prep_v2_b = ctx.make_buffer(89088ULL * 4ULL);
+        const char *fast_v2_fn = "omlx_m5_gdn_verify_tree16_s8_fast_v2";
+        const char *fast_v2_f16_fn = "omlx_m5_gdn_verify_tree16_s8_fast_v2_f16";
+        for (const char *kfn :
+             {"omlx_m5_gdn_tree16_prep_qk_gram_v2", fast_v2_fn, fast_v2_f16_fn}) {
+          const auto pinfo = ctx.warmup_pipeline(
+              {.key = std::string("wi73.fastv2.pso.") + kfn,
+               .library_key = "p4a.gdn_layer",
+               .function_name = kfn,
+               .variant = "test",
+               .support_indirect_command_buffers = icb_ok});
+          require(pinfo.max_threads_per_threadgroup >= 128U &&
+                      pinfo.static_threadgroup_memory_bytes <= 16384ULL * sram_scale,
+                  std::string(kfn) + ": SRAM/threadgroup limit exceeded");
+        }
+        auto rqkv_v2_b = ctx.make_buffer(rqkv_t_b.size());
+        auto rkeys_v2_b = ctx.make_buffer(rkeys_t_b.size());
+        auto rdec_v2_b = ctx.make_buffer(rdec_t_b.size());
+        auto rdel_v2_b = ctx.make_buffer(rdel_t_b.size());
+        auto out_v2_b = ctx.make_buffer(U64(T_tree) * gv * 2ULL);
+        auto out_v2_f16_b = ctx.make_buffer(U64(T_tree) * gv * 2ULL);
+        st_tree_b.write(std::as_bytes(std::span(state_f32)));
+        hist_opt_b.write(std::as_bytes(std::span(hist_h)));
+        {
+          Encoder e(ctx, libs, T_tree, "wi73.tree16_fast_v2.f32");
+          auto &dp = e.emit("gdn_layer", "omlx_m5_gdn_tree16_prep_qk_gram_v2",
+                            {.width = 5ULL * 256ULL, .height = kh}, {.width = 256U},
+                            {{&qkv_t_b, 0, qkv_t_b.size()},
+                             {&cw_b, 0, cw_b.size()},
+                             {&hist_opt_b, 0, hist_opt_b.size()},
+                             {&a_t_b, 0, a_t_b.size()},
+                             {&b_t_b, 0, b_t_b.size()},
+                             {&alog_b, 0, alog_b.size()},
+                             {&dt_b, 0, dt_b.size()},
+                             {&rqkv_v2_b, 0, rqkv_v2_b.size()},
+                             {&rkeys_v2_b, 0, rkeys_v2_b.size()},
+                             {&rdec_v2_b, 0, rdec_v2_b.size()},
+                             {&tree_rows_b, 0, tree_rows_b.size()},
+                             {&prep_v2_b, 0, prep_v2_b.size()}});
+          e.dynamic(dp, 12U, p_t16, 6U);
+          auto &df = e.emit("gdn_layer", fast_v2_fn,
+                            {.width = 8ULL * 128ULL, .height = hv}, {.width = 128U},
+                            {{&qkv_t_b, 0, qkv_t_b.size()},
+                             {&cw_b, 0, cw_b.size()},
+                             {&hist_opt_b, 0, hist_opt_b.size()},
+                             {&a_t_b, 0, a_t_b.size()},
+                             {&b_t_b, 0, b_t_b.size()},
+                             {&alog_b, 0, alog_b.size()},
+                             {&dt_b, 0, dt_b.size()},
+                             {&st_tree_b, 0, st_tree_b.size()},
+                             {&z_t_b, 0, z_t_b.size()},
+                             {&nw_b, 0, nw_b.size()},
+                             {&out_v2_b, 0, out_v2_b.size()},
+                             {&rqkv_v2_b, 0, rqkv_v2_b.size()},
+                             {&rkeys_v2_b, 0, rkeys_v2_b.size()},
+                             {&rdec_v2_b, 0, rdec_v2_b.size()},
+                             {&rdel_v2_b, 0, rdel_v2_b.size()},
+                             {&rec_t_b, 0, rec_t_b.size()},
+                             {&done_t_b, 0, done_t_b.size()},
+                             {&tree_rows_b, 0, tree_rows_b.size()},
+                             {&prep_v2_b, 0, prep_v2_b.size()}});
+          e.dynamic(df, 19U, p_t16, 6U);
+          auto &df16 = e.emit("gdn_layer", fast_v2_f16_fn,
+                              {.width = 8ULL * 128ULL, .height = hv}, {.width = 128U},
+                              {{&qkv_t_b, 0, qkv_t_b.size()},
+                               {&cw_b, 0, cw_b.size()},
+                               {&hist_opt_b, 0, hist_opt_b.size()},
+                               {&a_t_b, 0, a_t_b.size()},
+                               {&b_t_b, 0, b_t_b.size()},
+                               {&alog_b, 0, alog_b.size()},
+                               {&dt_b, 0, dt_b.size()},
+                               {&st_tree_b, 0, st_tree_b.size()},
+                               {&z_t_b, 0, z_t_b.size()},
+                               {&nw_b, 0, nw_b.size()},
+                               {&out_v2_f16_b, 0, out_v2_f16_b.size()},
+                               {&rqkv_v2_b, 0, rqkv_v2_b.size()},
+                               {&rkeys_v2_b, 0, rkeys_v2_b.size()},
+                               {&rdec_v2_b, 0, rdec_v2_b.size()},
+                               {&rdel_v2_b, 0, rdel_v2_b.size()},
+                               {&rec_t_b, 0, rec_t_b.size()},
+                               {&done_t_b, 0, done_t_b.size()},
+                               {&tree_rows_b, 0, tree_rows_b.size()},
+                               {&prep_v2_b, 0, prep_v2_b.size()}});
+          e.dynamic(df16, 19U, p_t16, 6U);
+          auto prof = e.finish(false);
+          const std::array calls{MetalCommandInvocation{
+              .plan = &prof.plan, .bindings = prof.bindings, .parameters = &prof.parameters}};
+          (void)ctx.execute_batch(calls);
+        }
+        const auto v2_out = read_u16_buf(out_v2_b, U64(T_tree) * gv);
+        for (U64 idx = 0ULL; idx < U64(T_tree) * gv; ++idx) {
+          require(u16_ulp_diff(v2_out[idx], fast_out[idx]) == 0U,
+                  "WI7.3 Tree16 fast_v2 out mismatch vs fast v1 at idx=" + std::to_string(idx));
+        }
+        const auto rdec_v1 = read_f32_buf(rdec_t_b, U64(T_tree) * hv);
+        const auto rdec_v2 = read_f32_buf(rdec_v2_b, U64(T_tree) * hv);
+        require(max_abs_diff_f32(rdec_v1, rdec_v2) == 0.0, "WI7.3 replay_decays mismatch");
+        const auto rdel_v1 = read_f32_buf(rdel_t_b, U64(T_tree) * gv);
+        const auto rdel_v2 = read_f32_buf(rdel_v2_b, U64(T_tree) * gv);
+        require(max_abs_diff_f32(rdel_v1, rdel_v2) == 0.0, "WI7.3 replay_deltas mismatch");
+        wi66_tree["f32_state_fast_v2"] = {{"zero_ulp_vs_v1", true}, {"passed", true}};
+      }
     }
   }
 
