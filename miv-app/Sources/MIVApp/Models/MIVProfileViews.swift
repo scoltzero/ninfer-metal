@@ -979,6 +979,9 @@ struct MIVProfilesSubpage: View {
     }
 
     private func applyRef(_ ref: MIVActiveProfileRef) {
+        let modelHint = [draft.apiID, URL(fileURLWithPath: draft.directory).lastPathComponent]
+            .filter { !$0.isEmpty }
+            .joined(separator: " ")
         switch ref.scope {
         case .preset:
             if let preset = MIVBuiltInPreset.lookup(id: ref.id,
@@ -987,7 +990,8 @@ struct MIVProfilesSubpage: View {
                                                     hasEmbeddedMTP: hasEmbeddedMTP) {
                 preset.apply(to: &draft.engine,
                              inherited: inheritedEngine,
-                             preferredDraftDir: preferredCompanionDraftDir)
+                             preferredDraftDir: preferredCompanionDraftDir,
+                             modelName: modelHint)
                 draft.activeProfile = MIVActiveProfileRef(scope: .preset, id: preset.id, name: preset.chipTitle)
                 onPersistModel()
                 onMessage(String(format: String(localized: "settings.miv.kv_accel.preset.applied_msg",
@@ -998,7 +1002,8 @@ struct MIVProfilesSubpage: View {
                              inherited: inheritedEngine,
                              preferredDraftDir: preferredCompanionDraftDir,
                              nativeContextTokens: nativeContextTokens,
-                             hasEmbeddedMTP: hasEmbeddedMTP)
+                             hasEmbeddedMTP: hasEmbeddedMTP,
+                             modelName: modelHint)
                 draft.activeProfile = MIVActiveProfileRef(scope: .preset, id: legacy.rawValue, name: legacy.chipTitle)
                 onPersistModel()
                 onMessage(String(format: String(localized: "settings.miv.kv_accel.preset.applied_msg",

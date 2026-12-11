@@ -779,19 +779,42 @@ enum MIVModelPreset: String, CaseIterable, Identifiable {
         }
     }
 
+    /// Checks whether a candidate `draft_dir` belongs to a compatible model family
+    /// so cross-family drafts (e.g. `Qwen3.8-27B` onto `Flash-Next`) are rejected.
+    static func isDraftDirectoryCompatible(forModelName modelName: String,
+                                           draftDirectory: String) -> Bool {
+        let targetFamily = MIVPresetModelFamily.detect(modelID: modelName)
+        let draftFamily = MIVPresetModelFamily.detect(modelID: "", directory: draftDirectory)
+        if targetFamily != .generic && draftFamily != .generic && targetFamily != draftFamily {
+            return false
+        }
+        return true
+    }
+
     /// Picks the best companion DFlash2 draft directory when `draft_dir` is empty.
-    /// Prefers checkpoints matching the model family, ranking `-DFlash2-MIVFP4` > `-DFlash2-Q8` > `-DFlash2`.
+    /// Requires matching model family and ranks `-DFlash2-MIVFP4` > `-DFlash2-Q8` > `-DFlash2`.
     static func preferredDraftDirectory(forModelName modelName: String,
                                         candidates: [(name: String, directory: String)]) -> String? {
         guard !candidates.isEmpty else { return nil }
         let baseLower = modelName.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
         let baseTokens = baseLower.split(separator: "-").prefix(2)
+        let targetFamily = MIVPresetModelFamily.detect(modelID: modelName)
 
         func rank(_ item: (name: String, directory: String)) -> (family: Int, format: Int) {
             let nameLower = item.name.lowercased()
             let dirLower = URL(fileURLWithPath: item.directory).lastPathComponent.lowercased()
+            let candFamily = MIVPresetModelFamily.detect(modelID: item.name, directory: item.directory)
             let family: Int
-            if !baseLower.isEmpty && (nameLower.hasPrefix(baseLower) || dirLower.hasPrefix(baseLower)) {
+            if targetFamily != .generic {
+                if candFamily == targetFamily {
+                    let prefixHit = !baseLower.isEmpty && (nameLower.hasPrefix(baseLower) || dirLower.hasPrefix(baseLower))
+                    family = prefixHit ? 3 : 2
+                } else {
+                    family = 0
+                }
+            } else if candFamily != .generic {
+                family = 0
+            } else if !baseLower.isEmpty && (nameLower.hasPrefix(baseLower) || dirLower.hasPrefix(baseLower)) {
                 family = 2
             } else if !baseTokens.isEmpty && baseTokens.allSatisfy({ nameLower.contains($0) || dirLower.contains($0) }) {
                 family = 1
@@ -812,7 +835,7 @@ enum MIVModelPreset: String, CaseIterable, Identifiable {
 
         let ranked = candidates
             .map { (item: $0, score: rank($0)) }
-            .filter { $0.score.format > 0 }
+            .filter { $0.score.family > 0 && $0.score.format > 0 }
             .sorted { lhs, rhs in
                 if lhs.score.family != rhs.score.family { return lhs.score.family > rhs.score.family }
                 if lhs.score.format != rhs.score.format { return lhs.score.format > rhs.score.format }
@@ -825,8 +848,19 @@ enum MIVModelPreset: String, CaseIterable, Identifiable {
                inherited: [String: String] = [:],
                preferredDraftDir: String? = nil,
                nativeContextTokens: Int? = nil,
-               hasEmbeddedMTP: Bool = false) {
+               hasEmbeddedMTP: Bool = false,
+               modelName: String? = nil) {
         let resolvedNativeCtx = (nativeContextTokens ?? 0) > 0 ? nativeContextTokens! : 262_144
+
+        func purgeIncompatibleDraftDirIfNeeded() {
+            guard let modelName, !modelName.isEmpty,
+                  let existing = engine["draft_dir"]?.trimmingCharacters(in: .whitespacesAndNewlines),
+                  !existing.isEmpty,
+                  !Self.isDraftDirectoryCompatible(forModelName: modelName, draftDirectory: existing) else {
+                return
+            }
+            engine.removeValue(forKey: "draft_dir")
+        }
 
         func applyLongContextSpecDefaults() {
             let explicitSpec = engine[MIVSpecBackend.key]?.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -842,6 +876,7 @@ enum MIVModelPreset: String, CaseIterable, Identifiable {
                 return
             }
             if existingSpec == MIVSpecBackend.dflash2.rawValue {
+                purgeIncompatibleDraftDirIfNeeded()
                 engine.removeValue(forKey: "mtp_artifact")
                 return
             }
@@ -852,6 +887,7 @@ enum MIVModelPreset: String, CaseIterable, Identifiable {
                 engine["draft_tokens"] = "0"
             } else if let preferredDraftDir,
                       !preferredDraftDir.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                purgeIncompatibleDraftDirIfNeeded()
                 engine.removeValue(forKey: "mtp_artifact")
                 engine[MIVSpecBackend.key] = MIVSpecBackend.dflash2.rawValue
                 engine["draft_tokens"] = "7"
@@ -868,6 +904,7 @@ enum MIVModelPreset: String, CaseIterable, Identifiable {
         switch self {
         case .fullSpeedDFlash2:
             clearPresetTransientKVRopeKeys(in: &engine)
+            purgeIncompatibleDraftDirIfNeeded()
             engine.removeValue(forKey: "mtp_artifact")
             engine["max_context"] = String(resolvedNativeCtx)
             engine["kv_dtype"] = "affine4_g128"
@@ -1000,7 +1037,8 @@ struct MIVBuiltInPreset: Identifiable, Equatable, Sendable {
 
     func apply(to engine: inout [String: String],
                inherited: [String: String] = [:],
-               preferredDraftDir: String? = nil) {
+               preferredDraftDir: String? = nil,
+               modelName: String? = nil) {
         clearPresetTransientKVRopeKeys(in: &engine)
         if clearsConcurrency {
             engine.removeValue(forKey: "max_concurrency")
@@ -1020,6 +1058,12 @@ struct MIVBuiltInPreset: Identifiable, Equatable, Sendable {
             engine[k] = v
         }
         if targetSpec == MIVSpecBackend.dflash2.rawValue {
+            if let modelName, !modelName.isEmpty,
+               let existingDraftDir = engine["draft_dir"]?.trimmingCharacters(in: .whitespacesAndNewlines),
+               !existingDraftDir.isEmpty,
+               !MIVModelPreset.isDraftDirectoryCompatible(forModelName: modelName, draftDirectory: existingDraftDir) {
+                engine.removeValue(forKey: "draft_dir")
+            }
             let hasDraftDir = !(engine["draft_dir"]?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ?? true)
                 || !(inherited["draft_dir"]?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ?? true)
             let hasDraftArtifact = !(engine["draft_artifact"]?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ?? true)

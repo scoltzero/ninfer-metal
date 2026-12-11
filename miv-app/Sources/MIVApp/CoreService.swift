@@ -138,7 +138,22 @@ final class CoreService: ObservableObject {
         return CoreConnection(base: base, key: key, adminToken: sessionAdminToken ?? "")
     }
 
+    func clearNotices() {
+        modelTransitionNotice = nil
+        serviceMessage = nil
+    }
+
     func setPendingTransition(_ transition: CoreModelTransition) {
+        let prefix = transition.id + "\0"
+        reportedTransitionErrors = reportedTransitionErrors.filter { !$0.hasPrefix(prefix) }
+        if serverTransitions[transition.id]?.isFailed == true {
+            serverTransitions.removeValue(forKey: transition.id)
+        }
+        if stderrTransitions[transition.id]?.isFailed == true {
+            stderrTransitions.removeValue(forKey: transition.id)
+        }
+        modelTransitionNotice = nil
+        serviceMessage = nil
         pendingLocalTransitions[transition.id] = transition
         recomputeModelTransitions()
         ensureFastTransitionPolling()
@@ -480,12 +495,29 @@ final class CoreService: ObservableObject {
         }
         process = nil
         if !isStopping {
-            serviceMessage = "核心已退出（\(child.terminationStatus)），详情见运行日志。"
+            if let detail = Self.lastServerErrorDetail(in: logText) {
+                serviceMessage = "核心已退出（\(child.terminationStatus)）：\(detail)"
+            } else {
+                serviceMessage = "核心已退出（\(child.terminationStatus)），详情见运行日志。"
+            }
         }
         isRunning = false
         isStopping = false
         hasBoundListener = false
         invalidateSnapshot()
+    }
+
+    private static func lastServerErrorDetail(in log: String) -> String? {
+        for rawLine in log.split(separator: "\n", omittingEmptySubsequences: true).reversed() {
+            let line = String(rawLine)
+            if let range = line.range(of: " - ERROR - ") {
+                let detail = String(line[range.upperBound...]).trimmingCharacters(in: .whitespacesAndNewlines)
+                if !detail.isEmpty {
+                    return detail
+                }
+            }
+        }
+        return nil
     }
 
     func stop() {

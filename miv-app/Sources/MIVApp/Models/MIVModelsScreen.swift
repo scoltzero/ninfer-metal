@@ -102,7 +102,48 @@ struct MIVModelsScreen: View {
                 inspectedModelView(id: id)
             } else {
                 let entries = activeEntries
+                let activeError = [notice, service.modelTransitionNotice, service.serviceMessage, service.libraryError]
+                    .compactMap { $0?.trimmingCharacters(in: .whitespacesAndNewlines) }
+                    .first { !$0.isEmpty }
                 VStack(alignment: .leading, spacing: 0) {
+                    if let activeError {
+                        HStack(alignment: .center, spacing: 10) {
+                            Image(systemName: "exclamationmark.triangle.fill")
+                                .foregroundStyle(theme.redDot)
+                            Text(activeError)
+                                .font(.omlxText(DesignTokens.FontSize.subheadline))
+                                .foregroundStyle(theme.redDot)
+                                .textSelection(.enabled)
+                                .fixedSize(horizontal: false, vertical: true)
+                            Spacer(minLength: 8)
+                            Button("查看日志") {
+                                navigation.section = .logs
+                            }
+                            .buttonStyle(.omlx(.normal, size: .small))
+                            Button {
+                                notice = nil
+                                service.clearNotices()
+                                service.libraryError = nil
+                            } label: {
+                                Image(systemName: "xmark")
+                                    .font(.system(size: 11, weight: .semibold))
+                            }
+                            .buttonStyle(.omlx(.plain, size: .small))
+                            .help("关闭提示")
+                        }
+                        .padding(.horizontal, 12)
+                        .padding(.vertical, 10)
+                        .background(
+                            RoundedRectangle(cornerRadius: 8)
+                                .fill(theme.warningBg)
+                        )
+                        .overlay(
+                            RoundedRectangle(cornerRadius: 8)
+                                .stroke(theme.redDot.opacity(0.35), lineWidth: 1)
+                        )
+                        .padding(.bottom, 12)
+                    }
+
                     // MARK: Active Models (1:1 oMLX)
                 SectionHeader(
                     String(localized: "models.active.title", defaultValue: "Active Models"),
@@ -219,7 +260,7 @@ struct MIVModelsScreen: View {
                     }
                 }
 
-                FooterBar(error: notice ?? service.modelTransitionNotice ?? service.libraryError)
+                FooterBar()
                 }
             }
         }

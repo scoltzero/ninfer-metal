@@ -495,6 +495,43 @@ final class ModelLibraryTests: XCTestCase {
         )
         XCTAssertNil(MIVModelPreset.preferredDraftDirectory(forModelName: "Qwen3.8-27B-MIVFP4e", candidates: []))
 
+        // Rejects cross-family companion drafts (e.g. 27B draft must never be picked for Flash-Next or Qwen4-35B).
+        let flashNextDraft = (name: "Qwen3.8-Flash-Next-DFlash2-MIVFP4", directory: "/models/Qwen3.8-Flash-Next-DFlash2-MIVFP4")
+        XCTAssertNil(
+            MIVModelPreset.preferredDraftDirectory(forModelName: "Qwen3.8-Flash-Next-MIVFP4e-P3",
+                                                   candidates: [draftMIVFP4, unrelatedMIVFP4])
+        )
+        XCTAssertEqual(
+            MIVModelPreset.preferredDraftDirectory(forModelName: "Qwen3.8-Flash-Next-MIVFP4e-P3",
+                                                   candidates: [draftMIVFP4, flashNextDraft]),
+            flashNextDraft.directory
+        )
+        XCTAssertNil(
+            MIVModelPreset.preferredDraftDirectory(forModelName: "Qwen4-35B-A3B-MIVFP4e",
+                                                   candidates: [draftMIVFP4, flashNextDraft])
+        )
+
+        // Re-applying a built-in DFlash2 preset heals stale cross-family draft_dir values.
+        var mismatchedFlash = MIVLibraryModel(directory: "/models/Qwen3.8-Flash-Next-MIVFP4e-P3")
+        mismatchedFlash.engine["draft_dir"] = draftMIVFP4.directory
+        if let preset = MIVBuiltInPreset.lookup(id: "flash_next_dflash2_1m_kvmem",
+                                                family: .qwen38_flash_next,
+                                                preferredDraftDir: flashNextDraft.directory) {
+            preset.apply(to: &mismatchedFlash.engine,
+                         preferredDraftDir: flashNextDraft.directory,
+                         modelName: "Qwen3.8-Flash-Next-MIVFP4e-P3")
+            XCTAssertEqual(mismatchedFlash.engine["draft_dir"], flashNextDraft.directory)
+
+            var clearedFlash = MIVLibraryModel(directory: "/models/Qwen3.8-Flash-Next-MIVFP4e-P3")
+            clearedFlash.engine["draft_dir"] = draftMIVFP4.directory
+            preset.apply(to: &clearedFlash.engine,
+                         preferredDraftDir: nil,
+                         modelName: "Qwen3.8-Flash-Next-MIVFP4e-P3")
+            XCTAssertNil(clearedFlash.engine["draft_dir"])
+        } else {
+            XCTFail("Expected flash_next_dflash2_1m_kvmem preset")
+        }
+
         // Preset 1: Full-Speed DFlash2 (256K) — auto-fills preferred draft_dir when empty.
         var fullDFlash = MIVLibraryModel(directory: "/models/Qwen3.8-27B-MIVFP4e")
         MIVModelPreset.fullSpeedDFlash2.apply(to: &fullDFlash.engine, preferredDraftDir: draftMIVFP4.directory)
