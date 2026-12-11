@@ -14,7 +14,7 @@ description: >-
 # Apple M5+（`MTLGPUFamilyApple10+`）微内核编写与硅片极限压榨 Skill（v2.0 · 历史细分参考）
 
 > [!IMPORTANT]
-> **已升级至跨 Agent 统一版本**：最新 `v3.0` 通用跨 Agent 压榨 Skill（融合 `Qwen4` QSA/HC/PLE、`MIVFP4e`、几何物理隔离、18 条 Apple10 物理铁律，且支持 **Antigravity、Claude Code、Codex 及任意 Agent** 自动发现）已迁移至 **[`skills/m5-silicon-squeeze/SKILL.md`](../../skills/m5-silicon-squeeze/SKILL.md)**（并平行挂载于 `.agents/skills/`、`.claude/skills/`、`.codex/skills/`）；统一硬件法则总纲见 **[`docs/silicon-guides/m5-series-optimization-playbook.md`](../silicon-guides/m5-series-optimization-playbook.md)**。本文保留 Phase 1–3.1 的细分微内核调优示例作历史参考。
+> **已升级并由新版物理法则替代（v3.1）**：最新跨 Agent 压榨 Skill 已迁移至 **[`skills/m5-silicon-squeeze/SKILL.md`](../../skills/m5-silicon-squeeze/SKILL.md)**（并平行挂载于 `.agents/skills/`、`.claude/skills/`、`.codex/skills/`）；统一硬件法则总纲见 **[`docs/silicon-guides/m5-series-optimization-playbook.md`](../silicon-guides/m5-series-optimization-playbook.md)**。本文仅作 Phase 1–3.1 历史示例参考；其中早期硬性的 **`M=1..2 / M=2..16 / M>=32` 三态绝对切割、全局 `M<=64` 禁用 ANE、默认 `TDom=0` 跨 `M` 锁死 `0-ULP`、`--all` 覆盖全部库以及 `+10%–12%` 专核准入门槛** 均已被新版替代（现行口径：`>= 0.05 ms` 冷 DRAM 准入闸、`M=16..31` 可证伪 `SWI8`/`W4A8` 过渡、非主干 ANE 辅助卸载可证伪、`--discover-all --strict-all-psos` 全库零溢出审计，以及 `PositionCoupledV1` vs `RowExactPortableV1` 双轨契约）。
 
 本技能严格面向搭载**硬件 NAX 矩阵张量单元**（与可选 **Dual-ANE**）的 **Apple M5 系列及后续世代 Apple Silicon（`M5 / M5 Pro / M5 Max / M5 Ultra`，`MTLGPUFamilyApple10+`）**，适用于 `ninfer-metal`（`miv/` 主线 + `packer/` + `encoder/` + `serve/` + `miv-app/` + `omlx-extend/`）的 Path A 主线微内核与 Path B 独立 Sidecar 开发。
 
@@ -32,8 +32,8 @@ description: >-
 
 | 活跃行数 `M` / 场景 | 主物理瓶颈 | 唯一推荐硬件路径 | TG SRAM / 线程 / GPR 红线 | 绝对禁区（实测证伪） |
 |---|---|---|---|---|
-| **`M = 1..2` 纯 AR Decode** | $B_{\text{DRAM}}$ 带宽<br>（`I ≈ 2–8 FLOP/B`） | 合并 `SIMD QMV`（`miv/kernels/row_exact.metal` `*_t1 / *_m2`）+ `0`-dispatch 原子 `add_rmsnorm` + `3`-dispatch `moe9` | `<= 4 KiB`（大多 `0–1 KiB`）；`0 uitofp`、`0 uchar`、`0 alloca` | 禁止 `M=1..2` 走 `BM=8/16` NAX（浪费 `75%–94%` 行）；禁止 `M>=3` 多行标量 PSO（撞 `0.08×` 标量墙） |
-| **`M = 2..16` 投机 Verify / 中并发** | 过渡区 + `0-ULP` 契约 | `W4A16` 硬件固定功能 `cooperative_tensor`（`Q4/MXFP4` `BM=8/16/32 SK=8` + `sb_tiled`）+ `Q5` 1-bit `q5_h1` + `mivfp4` `W4A16` | **Decode/Verify 同样硬封顶 `<= 16.0 KiB`**（`union` 复用 `kloop`/`parts` + `kAOpBM` 子分块），`SK>1 => RF=1` | 禁止 `28 KiB` `BM=32 SK=8 SwiGLU`；禁止 `_rf2/_rf4`（倒退 `20–35%`）；禁止 `M<=64` 卸载 ANE |
+| **`M = 1` 纯 AR Decode** | $B_{\text{DRAM}}$ 带宽<br>（`I ≈ 2–8 FLOP/B`） | 合并 `SIMD QMV`（`miv/kernels/row_exact.metal` `*_t1 / *_m2`）+ `0`-dispatch 原子 `add_rmsnorm` + `3`-dispatch `moe9` | `<= 4 KiB`（大多 `0–1 KiB`）；`0 uitofp`、`0 uchar`、`0 alloca` | 由本机实测 `M*` 决定切换点（避免低波段浪费 NAX 行） |
+| **`M = 2..31` 投机 Verify / 中并发** | 过渡区（`W4A16` 与 `M=16..31` 可证伪 `SWI8`/`W4A8`） | `W4A16` 硬件固定功能 `cooperative_tensor`（`BM=8/16/32 SK=8` + `sb_tiled`）+ `Q5` `q5_h1` + `mivfp4` `W4A16`；`M=16..31` 树/并发验证可实测 `SWI8`/`W4A8` | **Decode/Verify 同样硬封顶 `<= 16.0 KiB`**（`union` 复用 `kloop`/`parts` + `kAOpBM` 子分块），`SK>1 => RF=1` | 禁止 `28 KiB` `BM=32 SK=8 SwiGLU`；禁止 `_rf2/_rf4`（倒退 `20–35%`）；禁止在 ANE 上 `2×` 重读主干权重 |
 | **`M >= 32` Compute-Bound Prefill** | $P_{\text{NAX,I8}}$ 算力<br>（`165–173 TF` @ 80c） | **`.miv v2/v2.1` `W4A8` `INT8×INT8 -> INT32`**（`2× 32×32×32` `oQ4e` / `B1_swar` `MXFP4` / zero-bias `mivfp4`）+ **Zero-DRAM `128t BM=64 SWI8` Mode B** | **`<= 10.0 KiB` (`10,240 B`)**、**`128` 线程（`4` SGs）**、`<= 128` GPRs（`3 TGs/core = 12 SGs/core`）、`0 B` AGX spill | 禁止 `256t` Mode B（撞 Apple10 `96`-GPR 悬崖跌至 `1 TG/core`）；禁止 `W4A4` / `TgMxfp8` / `TgMxfp4` 暴露给用户；禁止 `>16 KiB` `out64` |
 | **长上下文 Prefill 注意力（`8K..256K`）** | $O(L^2)$ 算力 + KV 带宽 | Exact：`BK=16, WN=4` Direct-L1 `Frag16x16` + LPT 逆序；加速：**`WN=4 (D_SLICE=64)` Zero-Spill `SageAttention2`（`FP16 P×V`）+ `MInference`** | Exact **`<= 14.0 KiB`**；`Sage2` **`<= 15.5 KiB`**；`MInference` **`<= 11.0 KiB`**；`0 B` spill；跨步复用 SRAM 必加 `if (step > 0) barrier` | 禁止 `29 KiB` GQA ping-pong（`56 TF < 64 TF`）；禁止 `26.5 KiB` `1 TG/core` `Sage2`；禁止 `MXFP8 P×V`（慢 `3.2×` 且 PPL 差 `9.2×`） |
 | **长上下文 Decode 注意力（`2K..256K`）** | KV DRAM 带宽 + 窄 `kv_heads` | `affine4_g128` `2-SG` `uint4b_format` `s512` NAX Split-KV（`A5Nax2SgTgStorage`）+ `BF16 Frag48`（`T=2..8`） | `<= 15,872 B`（`union scores/p` + `acc_hi[2][32][44]` 显式卸压保 `0 B` spill）+ 纯 FP32 SIMD 零溢出回退（`<= 64 B`） | 禁止单线程串行 `exp()`；禁止 `total_tgs < gpu_cores` 时 GQA 共享；禁止 `-ffast-math` 下 `0x6400` 减法位铸造 |
@@ -60,14 +60,14 @@ description: >-
 ### 1.2 铁律一：冷 DRAM 微探针先行 + 合并前废代码清零
 
 - **怎么执行**：在铺开模板族前，先写 **`~50–100` 行独立单算子微探针**（如 `miv/tests/mxfp4_w4a8_ab_microbench.{mm,metal}`），在 **`>= 3–4 × C_SLC`** 的 `MTLResourceStorageModePrivate` 权重池上轮转派发（取 `>= 30` 次串行屏障中位数），同时验证 **`icb=0` 与 `icb=1`**、`max_abs_diff` / `cos_sim` 与 AGX `spill_bytes == 0`。
-- **真实教训（Phase 3.1 `MXFP4 W4A8` 11 候选海选）**：同样实现 `MXFP4` 解包，`simd_shuffle` 仅 `89.2 TF`、`unpack<fp4>` 仅 `67.5 TF`、`Ws[64×32]` 触发 `32 B` 溢出仅 `140.9 TF`，只有 `B1_swar + OptMode=1`（`512 B` TG SRAM LUT + SWAR 位移）跑出 **`153.15 TF` + `0 B` 溢出**。**仅保留净收益 `>= +10%–12%`（或在 150+ TF 顶部区显著胜出且 `0 B` 溢出）的胜出变体，其余实验 PSO 合并前必须物理删除。**
+- **真实教训（Phase 3.1 `MXFP4 W4A8` 11 候选海选）**：同样实现 `MXFP4` 解包，`simd_shuffle` 仅 `89.2 TF`、`unpack<fp4>` 仅 `67.5 TF`、`Ws[64×32]` 触发 `32 B` 溢出仅 `140.9 TF`，只有 `B1_swar + OptMode=1`（`512 B` TG SRAM LUT + SWAR 位移）跑出 **`153.15 TF` + `0 B` 溢出**。**现行准入门槛已更新为 `>= 0.05 ms/step` 冷 DRAM 净胜（`0 B` 溢出 + 独立 `DISABLE` 开关），淘汰实验 PSO 合并前物理删除。**
 
 ### 1.3 铁律二：Apple10 四层 `<= 16.0 KiB` SRAM & `0 B` AGX 溢出强制审计闭环
 
 > [!CAUTION]
 > **切勿只信 `metal-objdump` 文本搜索 `alloca`！** Phase 2 在真实 M5 Ultra 上发现，Metal `cooperative_tensor` 在 Apple10 AGX 后端（尤其是 `supportIndirectCommandBuffers = YES` 即 `icb=1` 下）会在**没有任何显式局部数组的情况下发生隐式寄存器溢出（stack spill）**，导致性能腰斩却毫无编译警告。
 
-每次修改任意 `.metal` 核后，**必须**通过四层审计工具 `scripts/verify_apple10_sram_spills.py --all`（底层执行 `miv/tests/prefill_sram_spill_audit_tests.mm`）：
+每次修改任意 `.metal` 核后，**必须**通过四层审计工具 `scripts/verify_apple10_sram_spills.py --discover-all --strict-all-psos`（注意 `--all` 仅审默认 15–16 个 Prefill/NAX 库，改动 Decode/Verify/Draft/GDN/QSA/HC 必须加 `--discover-all --strict-all-psos` 或 `--libs`；底层执行 `miv/tests/prefill_sram_spill_audit_tests.mm`）：
 
 1. **Layer 1 — 公开 API 静态 TG SRAM 硬封顶（`icb=0` 与 `icb=1` 双检）**：
    - 全局硬上限（覆盖全部 **15 个 `.metallib`，含 Decode/Verify 混合库**）：`staticThreadgroupMemoryLength <= 16,384 B`（`16.0 KiB`，锁死 `>= 2 TGs/core`）；
@@ -286,7 +286,7 @@ python3 scripts/verify_apple10_sram_spills.py --build-dir build/release --all
 
 ### 5.1 投机解码 `0-ULP` 双轨契约与 `miv-v0.02+` 新突破
 
-1. **双轨绝对隔离**：启用投机时 `TDom=0`（`T=1` 与 `T=2..16` 共享完全相同的 `W4A16` 固定功能 `BM=8/16/32 SK=8` 或 `Q5` `q5_h1` 核 + 相同顺序归约 + 统一 `s512` Split-KV 边界），锁定 **`100%`（`256/256`）`0-ULP`**；真实净加速比分母必须严格取通过 Dim B 的 `PureAR`（严禁用慢速 `coupled_ar` 充当分母）：
+1. **双轨契约（已由新版 `PositionCoupledV1` vs `RowExactPortableV1` 规范替代）**：默认生产 `PositionCoupledV1` 快路径允许跨 `M` 正常 `~1 ULP` 累加序差，验同配置双跑 `0-bit` SHA-256 + 无损 PPL/Passkey；仅在 `RowExactPortableV1` / `verify_parity_t1` 下要求跨 `M` `0-ULP` 逐位一致；真实净加速比分母严格取 `PureAR`：
    $$S_{\text{spec}}(K) = \frac{\mathbb{E}[\tau(K)] \cdot \text{TPOT}_{\text{PureAR}}}{T_{\text{draft}} + T_{\text{verify}} + T_{\text{select}} + T_{\text{commit}} + T_{\text{glue}}}$$
 2. **4-bit 固定功能 vs `Q5` 1-bit 专核分野**：`Q4`/`MXFP4` 在 `BM=8..32` 坚守硬件固定功能 `cooperative_tensor + sb_tiled`（`~98%` $B_{\text{DRAM}}$）；`Q5` 走 1-bit `q5_high1 + 4 KiB XOR Ws` 专核（高位流量 `-50%`、`0` `xsum`、带宽 `+16%–25%`）。
 3. **`DFlash2` 8-SG 协同草稿注意力与跨轮前沿复用（`miv-v0.02`）**：
@@ -304,7 +304,7 @@ python3 scripts/verify_apple10_sram_spills.py --build-dir build/release --all
 
 1. **单次流过权重与四大硬禁区**：
    - `M = 2` 纯 AR 走 `KL32-BM2`（`_m2` + `m2_sq_mul` 原子链）；`M = 9..16 -> BM=16 SK=8`、`M = 17..32 -> BM=32 SK=8`（**均严格封顶 `<= 16.0 KiB` SRAM**），将多流权重读取砍至 `1/2` 与 `1/4`；
-   - **四大禁区**：① 严禁 `M >= 3` 多行标量 PSO；② 严禁 `SK > 1` 叠加 `RF > 1`（`_rf2/_rf4`）；③ 严禁将 `1-SG SK=1` 宽块下探至 `M = 16..32`；④ 严禁在窄批 $M \le 64$ 下把草稿或分批乒乓卸载至 ANE（重读主干 `2×` + 抢占 `10%–15%` 统一内存带宽）。
+   - **边界提醒**：`M <= 64` 仅禁止在 ANE 上 `2×` 重读主干权重；非主干辅助计算/预处理利用闲置 Dual-ANE 仍属可证伪优化。严禁 `SK > 1` 叠加 `RF > 1`（`_rf2/_rf4`）或将 `1-SG SK=1` 宽块盲目下探至未测试区间。
 2. **多槽全打包与单 ICB 原位采样**：
    - `grid.z = B` 多槽并发 GDN 与分页 Attention（含 `affine4_g128` 2-SG `batched`）；
    - `run_packed_batch_and_sample` 在主干同一条 ICB 末尾直接对连续 `primary.logits[0..B-1]` 并行采样（`1` CB/步，`0 B` logits 散射），**必须为每槽初始动态 `SampleParams` 注入唯一槽位标签**（如 `0x51B00000ULL | b_idx`），防止 `Encoder::dynamic` 去重折叠造成跨槽参数串扰；
@@ -346,7 +346,7 @@ python3 scripts/verify_apple10_sram_spills.py --build-dir build/release --all
 
 **合入前 6 项必过自检（Skill Exit Gate）**：
 1. **冷 DRAM 微探针通过**：工作集 `>= 3–4 × C_SLC`，胜出基线且已物理删除全部未达标实验 PSO 与死分支。
-2. **4 层 Apple10 零溢出 CI 全绿**：`python3 scripts/verify_apple10_sram_spills.py --build-dir build/release --all` 返回 `passed == true`（全库 `<= 16.0 KiB`、`W4A8/out64/dv16_flex/ANE <= 10.0 KiB`、`GQA <= 14.0 KiB`、`icb=0/1` 双检 **`0 B` AGX spill**、`MTL_SHADER_VALIDATION=1` 通过）。
+2. **4 层 Apple10 零溢出 CI 全绿**：`python3 scripts/verify_apple10_sram_spills.py --build-dir build/release --discover-all --strict-all-psos` 返回 `passed == true`（全库 `<= 16.0 KiB`、`W4A8/out64/dv16_flex/ANE <= 10.0 KiB`、`GQA <= 14.0 KiB`、`icb=0/1` 双检 **`0 B` AGX spill**、`MTL_SHADER_VALIDATION=1` 通过）。
 3. **无跨周期 SRAM 竞争**：所有循环内复用的 `union` / TG 槽位写入前均已加 `if (step > 0) threadgroup_barrier`。
 4. **数值与精度门禁通过**：Decode/Verify 满足 `100%` `0-ULP`；Prefill `W4A8 / Sage2 / MInference` 满足 `4K/16K` Teacher-Forced PPL 与 `1K–256K` `10%/50%/90%` Multi-Needle NIAH `100%` 通过。
 5. **ANE 缓存键同步**：若 GPU 预填核提速，已递增 `miv/src/ane/ane_dual_offload.mm` 中的 `ane_cal_v*` 命名空间防止旧缓存拖慢。

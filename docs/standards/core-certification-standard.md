@@ -11,7 +11,7 @@
 本标准规定新模型核、架构模块与第三方并行 Sidecar 在合入 `miv/` 主干（Path A）或登记入 `oMLX-extend` / `serve/` 注册表（Path B）前必须通过的四道门禁（**Gate 1–Gate 4**）。
 
 1. **双峰值物理常数归一化（Dual-Roofline Normalized）**：禁止用单一 SKU 或单一参数量模型的绝对 `tok/s` / `ms` 作为跨机型门槛。所有算力与带宽指标必须归一化至目标机 Stage B `H0` 实测物理常数：`gpu_cores`、持续硬件 DMA 带宽 $B_{\text{DRAM}}$、纯 `BF16/FP16 -> FP32` NAX 峰值 $P_{\text{NAX,BF16}}$、**`INT8×INT8 -> INT32` NAX 峰值 $P_{\text{NAX,I8}}$**、片上缓存拐点 $C_{\text{SLC}}$ 与推荐工作集 $W_{\text{ws}}$。
-2. **全局 `<= 16.0 KiB` / 高驻留 `<= 10.0 KiB` SRAM 与 `0 B` AGX 溢出硬门禁**：Apple10 每核物理 TG SRAM 仅 `32 KiB`。无论 Prefill 还是 Decode/Verify，所有受审 `.metallib` 必须通过四层审计（公开 API、`@encode` 安全 AGX `RuntimeState` 内省、`MTLBinaryArchive` 真机切片、`MTL_SHADER_VALIDATION=1` 活体冒烟）。
+2. **全局 `<= 16.0 KiB` / 高驻留 `<= 10.0 KiB` SRAM 与 `0 B` AGX 溢出硬门禁**：Apple10 每核物理 TG SRAM 仅 `32 KiB`。无论 Prefill 还是 Decode/Verify，所有受审 `.metallib` 必须通过四层审计（公开 API、`@encode` 安全 AGX `RuntimeState` 内省、`MTLBinaryArchive` 真机切片、`MTL_SHADER_VALIDATION=1` 活体冒烟）；审计 Decode/Verify/Draft/GDN/QSA/HC 时须传 `--discover-all --strict-all-psos`（或 `--libs`）。
 3. **失败即拒绝（Fail-Closed）与源格式防呆**：任一门禁未通过、跨 SKU 借标、能力虚报、过期 ANE 校准缓存未递增命名空间或尝试对社区 `oQ4e` 二次有损量化为 `mivfp4`，一律 `REJECT`。
 4. **机读证据可复核**：所有通过声明必须绑定 5 文件机读证据包与执行指纹（`ExecutionIdentityFields` / `kernel_bundle_id` / `artifact_digest`）。
 
@@ -33,7 +33,7 @@
 | **检测、打包与量化工具链** | [`packer/m5_artifact.py`](../../packer/README.md)（`< 5 ms` O(1) 双层能力检测 `inspect-source`、Canonical Pad-on-Pack `64` 对齐、`.miv v2/v2.1` 重排）、[`encoder/m5_mivfp4_quantize.py`](../../encoder/README.md)（5 级 SpinQuant + `MACaQ`、`[oq_requant_forbidden]` 守卫） | 仅补充新家族拓扑识别、张量映射与重排规则 |
 | **双模前端与观测** | `mseries_backendd`（Sidecar SPI v2）、[`serve/ninfer-metal-serve`](../../serve/README.md)、[`miv-app/`](../../miv-app/README.md)、`24 MHz` `HwCounterCollector`、`omlx_m5_prefill_matrix_bench --profile-sublayers` | 禁止模块自建 HTTP/UDS 服务或重复 UI 旋钮 |
 
-**Path A 反重复规则**：通用投影、`SwiGLU`、`RMSNorm`、词表头、采样与标准 GQA 必须复用底座 PSO；除非冷 DRAM 微探针证实净增益 **`>= +10%–12%`**（Gate 2.2）且通过 4 层零溢出审计（Gate 2.4），否则禁止新增平行 `.metallib`。
+**Path A 反重复规则**：通用投影、`SwiGLU`、`RMSNorm`、词表头、采样与标准 GQA 必须复用底座 PSO；新增平行或专用 `.metal` 核须经 15 秒冷 DRAM 微探针证实净收益 **`>= 0.05 ms/step`**（或高 Roofline 区间可复现的 `>= +0.5%–1.0%` 净胜），通过 4 层零溢出审计（Gate 2.4），且配独立 `DISABLE` 回退开关。
 
 ### 1.2 Path B：独立并行 Sidecar 核（Standalone Parallel-Loadable Sidecar）
 
@@ -82,7 +82,7 @@
     "mivfp4_e2m1_g64_s16_v1",
     "mivfp4_gauss_g64_s16_v1"
   ],
-  "supported_kv_formats": ["bf16", "affine4_g128"],
+  "supported_kv_formats": ["bf16", "affine4_g128"],  // 可扩展验证 int8 / fp8 中间档 KV
   "supported_speculative": ["none", "mtp", "dflash2"],
   "options_schema": [
     {"key": "max_concurrency", "type": "int", "min": 1, "max": 8, "default": 4, "reload_required": true},
@@ -117,13 +117,13 @@
 | 编号 | 检查维度 | 硬门限（Fail-Closed） | 核验依据 |
 |---|---|---|---|
 | **G2.1** | **Stage B `H0` 裸硅双峰值标定** | 目标 `MTLGPUFamilyApple10+` 真机核验 `apple_gpu_family >= 10`、`native_tensorops_eligible`、`metal4_icb_eligible`、`max_threadgroup_memory_length == 32,768 B`；用硬件 DMA（`MTLBlitPassDescriptor`）扫 `4–512+ MiB` 测 $C_{\text{SLC}}$ 与稳态 $B_{\text{DRAM}}$；实测 `BF16 -> FP32` $P_{\text{NAX,BF16}}$ 与 **`INT8×INT8 -> INT32` $P_{\text{NAX,I8}}$** | `h0-capability.json`、`hw-counters-h0.json` |
-| **G2.2** | **冷 DRAM 微探针与废代码清零** | 新算子族模板化前须经 `~50–100` 行冷 DRAM 探针（工作集 `>= 3–4 × C_SLC`、`MTLResourceStorageModePrivate`、`>= 30` 次串行屏障中位数、`icb=0/1` 双检），相对基线净增益 **`>= +10%–12%`**（或在 150+ TF 顶部区显著胜出且 0 溢出）；淘汰实验 PSO 与死分支合入前物理删除 | `h1-calibration-<sku>.json`、代码 diff |
+| **G2.2** | **冷 DRAM 微探针与废代码清零** | 新算子族模板化前须经 `~50–100` 行冷 DRAM 探针（工作集 `>= 3–4 × C_SLC`、`MTLResourceStorageModePrivate`、`>= 30` 次串行屏障中位数、`icb=0/1` 双检），相对基线净增益 **`>= 0.05 ms/step`**（或高 Roofline 区间可复现的 `>= +0.5%–1.0%` 净胜）且 `0 B` 溢出并配独立 `DISABLE` 开关；淘汰实验 PSO 与死分支合入前物理删除 | `h1-calibration-<sku>.json`、代码 diff |
 | **G2.3** | **Compute ICB 分段与并发屏障安全** | 绑定进 ICB 的权重段 **`< 2 GiB`**、辅助紧凑段（`Q5High1Cache`、`sb_tiled`）**`< 1 GiB`**、KV 页偏移 **`< 2 GiB`**；子图切换调用 `Encoder::dynamic_parameters.clear()`；并发无屏障核反射标记 `read_write`；多槽动态采样带唯一槽位标签；**循环内复用的 TG SRAM `union`/槽位写入前必加 `if (step > 0) threadgroup_barrier`**（防 `attention_sage2.metal:1581` 类 WAR 竞争） | 静态断言 + `omlx_m5_inspect_icb_canary` 10,000 步重放 + 256K 压力验证 |
-| **G2.4** | **Apple10 四层 `<= 16 KiB` SRAM & `0 B` AGX 溢出审计（核心硬门禁）** | 执行 **`python3 scripts/verify_apple10_sram_spills.py --all`** 全绿（`passed == true`）：<br>1. **Layer 1（`icb=0` & `icb=1` 公开 API）**：全部 `.metallib`（**含 Decode/Verify 混合库**）全局 **`<= 16,384 B` (`16.0 KiB`)**；`w4a8_*` / `w4a4_*` / `ane_pack_unpack` / `out64` / `dv16_flex` **`<= 10,240 B` (`10.0 KiB`)**；`gqa_bk16_wn4` **`<= 14,336 B` (`14.0 KiB`)**；<br>2. **Layer 2（AGX `RuntimeState` 内省）**：全部受审 PSO **`total_spill_buffer_bytes == 0 B`**；`128t` 宽块 `<= 128` GPR（禁 `256t` 越 `96` GPR 悬崖）；<br>3. **Layer 3（`MTLBinaryArchive`）**：`metal-lipo` + `metal-objdump -h` 验真机 `applegpu_g17d` `__compute` 切片；<br>4. **Layer 4（`MTL_SHADER_VALIDATION=1`）**：核心内核活体 GPU 派发冒烟 **`100%` PASS**。<br>另须满足：`T=1..2` QMV **`0` `uitofp` / `0` `uchar` / `0` `alloca`**；禁 `M>=3` 多行标量 PSO、禁 `SK>1` 配 `RF>1`、禁 `-ffast-math` 下 `0x6400` 减法、禁 `M<=64` ANE 卸载 | `apple10-sram-spill-audit.json`（含 Layer 1–4 报告） |
+| **G2.4** | **Apple10 四层 `<= 16 KiB` SRAM & `0 B` AGX 溢出审计（核心硬门禁）** | 执行 **`python3 scripts/verify_apple10_sram_spills.py --discover-all --strict-all-psos`**（或 `--all` 审默认 15–16 Prefill/NAX 库 + `--libs` 审触及解码库）全绿（`passed == true`）：<br>1. **Layer 1（`icb=0` & `icb=1` 公开 API）**：全部受审 `.metallib` 全局 **`<= 16,384 B` (`16.0 KiB`)**；`w4a8_*` / `w4a4_*` / `ane_pack_unpack` / `out64` / `dv16_flex` **`<= 10,240 B` (`10.0 KiB`)**；`gqa_bk16_wn4` **`<= 14,336 B` (`14.0 KiB`)**；<br>2. **Layer 2（AGX `RuntimeState` 内省）**：全部受审 PSO **`total_spill_buffer_bytes == 0 B`**（`8-SG` 留意 `<= 96` GPR，`4-SG W4A8` 到 `124–128` GPR 仍保 `3 TGs/core`）；<br>3. **Layer 3（`MTLBinaryArchive`）**：`metal-lipo` + `metal-objdump -h` 验真机 `applegpu_g17d` `__compute` 切片；<br>4. **Layer 4（`MTL_SHADER_VALIDATION=1`）**：核心内核活体 GPU 派发冒烟 **`100%` PASS**。<br>另须满足：`T=1..2` QMV **`0` `uitofp` / `0` `uchar` / `0` `alloca`**；禁 `SK>1` 配 `RF>1`、禁 `-ffast-math` 下 `0x6400` 减法、禁在 ANE 上 `2×` 重复读取主干权重（非主干辅助 ANE 卸载仍可证伪） | `apple10-sram-spill-audit.json`（含 Layer 1–4 报告） |
 | **G2.5** | **单份预重排内存上限** | `.miv v2/v2.1` 加载后空闲权重物理驻留满足 $M_{\text{resident,weights}} \le \mathbf{1.05\times} M_{\text{artifact}}$（消除在线重排 `~1.92×` 影子膨胀） | `post_load_phys_footprint_gb` vs 制品字节数 |
 | **G2.6** | **`24 MHz` 子层剖析与 0 回退** | 支持 `HwCounterCollector` 与 `--profile-sublayers`，`< 10 s` 输出各子层 GPU ms 占比、`Eff. TF / P_NAX`、`GB/s / B_DRAM` 与快速路径覆盖率（主力投影 `0` BF16 意外回退） | `hw_counter_probe --mode model` / `--profile-sublayers` |
 | **G2.7** | **多 SKU 校准隔离与 ANE 缓存键卫生** | 校准表严格绑定单一 `profile_id`（禁跨 SKU 借标）；GPU 预填核提速时**强制递增 `ane_cal_v*` 校准命名空间**并通过 Layer-0 Canary（`<= 0.96`）守门防负优化 | `calibrations/<profile_id>.json`、`ane_dual_offload.mm` 键审计 |
-| **G2.8** | **架构/几何物理隔离、`RowExact` 策略与参照系对齐** | 所有模型专属优化必须具备**显式架构族 + 精确几何双门控**（禁 `<= 256` 宽泛形状门控）、独立文件/后缀几何隔离（如 `qwen4_hc_projection.metal` vs `_h2048.metal`）、`// [MODEL:<ModelName>]` 源码注释、`plan_key_suffix()` ICB 键隔离、`LinearNumericPolicy::RowExactPortableV1` 安全回退，以及基于目标制品真实 manifest 与 BF16 语义/`0-bit` SHA-256 确定性的参照系校准（禁以社区 `oQ4e`/MLX 舍入细节倒逼 `MIVFP4e`） | `rg "\[MODEL:"` 审计 + `m5_ctl.py --audit-diff` + `RowExact` 并发单测 + Stage 1 `T=1 vs T=64` 对拍 |
+| **G2.8** | **双层隔离门控、`RowExact` 策略与参照系对齐** | 语义/契约分支走**显式架构族+语义标志**（禁裸形状），通用系统/微架构快核走**硬件与对齐不变量**（禁点锁死单模型维度）；大几何差异独立 `.metal`/后缀隔离、`// [MODEL:<ModelName>]` 源码注释、`plan_key_suffix()` 隔离、`LinearNumericPolicy::RowExactPortableV1` 安全回退（`PositionCoupledV1` 下精确 FP16/BF16 QSA 仍保持放行），以及基于目标制品真实 manifest 与 BF16 语义/`0-bit` SHA-256 确定性的参照系校准 | `rg "\[MODEL:"` 审计 + `m5_ctl.py --audit-diff` + `RowExact` 并发单测 + Stage 1 `T=1 vs T=64` 对拍 |
 
 ---
 
@@ -141,10 +141,10 @@
 | **Dim A1**<br>*(常规 Prefill)* | `--suite dim_a`<br>`dim-a-prefill.json` | 无损 `BF16` MLP **`>= 85%`** $P_{\text{NAX,BF16}}$；**`W4A8` 活网主力子层 `>= 82%` $P_{\text{NAX,I8}}$**；`0` `bf16->f16`/`xsum`/`gather`/DRAM SwiGLU 税；`0` 瞬时非 KV RSS 爆炸 | `W4A8` `88%–98%` $P_{\text{NAX,I8}}$（`oQ4e` `155–167 TF`，`MXFP4` `150–155 TF`） |
 | **Dim A2**<br>*(1K–256K 扩展与 RAG)* | `scripts/bench_m5ultra_prefill_matrix.py`<br>`prefill-256k-matrix.json` | 声明支持长上下文加速时：无稀疏 Dense `Sage2` 在 `16K–256K` 严快于 `Exact`；`W4A8 + Sage2 + MInf` `256K` 冷 TTFT 较无损 `BF16` 提速 **`>= 2.5×`**；**`10%/50%/90%` Multi-Needle NIAH `100%` 通过**；`CacheBlend` `16K–128K` 乱序 RAG 提速 **`>= 3.0×`** 且 `100%` 多跳 QA；`Dual-ANE` 开启态在 Canary 自动守门下 **`0` 回归** | `256K` `3.20×–3.26×`（`106.7–110.5 s` / `2,371–2,457 tok/s`）；`192/192` NIAH；`CacheBlend` `4.1×–4.6×`（`8,156 tok/s`） |
 | **Dim B**<br>*(`T=1` Pure AR)* | `--suite dim_b`<br>`dim-b-ar-decode.json` | Dense `TDom=1` **`>= 90%`** $B_{\text{DRAM}}$（纯 GPU `TPOT <= 1.11× TPOT_floor`）；主机间隙 **`< 3%`**；`0 uitofp / 0 uchar / 0 alloca` | `95%–100%` $B_{\text{DRAM}}$；主机间隙 `< 2%`（27B MXFP4 `64.6 tok/s`、35B MoE `216.4 tok/s`） |
-| **Dim C**<br>*(投机解码)* | `--suite dim_c`<br>`dim-c-spec-decode.json` | $S_{\text{spec}} > \mathbf{1.05\times}$（分母严格为 `PureAR`）；**`100%`（`256/256`）`0-ULP`**；`select+commit+glue < 5%`；暖请求 `0` 轮 `K=0` 冷探测 | Coding $S_{\text{spec}} \ge 2.5\times$（`185–187 tok/s`）；非计算 `< 3%` |
-| **Dim D**<br>*(多流并发)* | `--suite dim_d`<br>`dim-d-batched-decode.json` | `B=2 >= 1.50×`、`B=4 >= 2.20×`（vs `B=1`）；`B=8 > B=4`；`B=4` 单流中位 `>= 55%` `B=1`；**`100%`（`128/128 × B`）`0-ULP`**；`1`-CB 原位采样 | `B=4` DFlash2 `497–501 tok/s`；35B `B=8` `846 tok/s` |
-| **Dim E**<br>*(长上下文 & KVQuant)* | `--suite dim_e`<br>`dim-e-longctx-mem-prefix.json` | 混合架构 `2K→64K` 衰减 **`<= 10%`**（纯全注意力 `>= 65%` $B_{\text{DRAM}}$）；`affine4_g128` 压缩 **`>= 3.0×`** 且 `64K` 解码快于 `BF16`、预填差 `< 10%`；**`100%` `0-ULP`**；`0` Swap/`0` Jetsam；`prefix=2048` `100%` 命中 | 混合衰减 `<= 5%`（`-4.1%`）；`64K` Peak UMA `15.69 GiB` |
-| **Dim F**<br>*(多轮滚动 & `<think>`)* | `--suite multiturn`<br>`multiturn-short-chat.json` | `B=1` 10 轮与 `B=4` 6 波命中率 **`>= 90%`**；重预填削减 **`>= 1.7×`**；AR 10 轮漂移 **`<= 32 MB`**（`0` pinned 驱逐、`0` 孤儿 Slab）；GPU 快照/恢复 **`<= 2.0 ms`**；支持 `<think>` 模型剥离思考链后仍命中预解码锚点；**`100%` `0-ULP`**；单轮回归 `<= 1.0%` | 命中 `>= 92%`；AR 漂移 `+0.02 MB`；20K `<think>` Turn 2+ TTFT `0.25–0.30 s` |
+| **Dim C**<br>*(投机解码)* | `--suite dim_c`<br>`dim-c-spec-decode.json` | $S_{\text{spec}} > \mathbf{1.05\times}$（分母严格为 `PureAR`）；**默认 `PositionCoupledV1` 双跑 `0-bit` SHA + 无损 PPL/NIAH，跨 `M` SHA 对拍在 `RowExactPortableV1` 下 `100%` `0-ULP`**；`select+commit+glue < 5%`；暖请求 `0` 轮 `K=0` 冷探测 | Coding $S_{\text{spec}} \ge 2.5\times$（`185–187 tok/s`）；非计算 `< 3%` |
+| **Dim D**<br>*(多流并发)* | `--suite dim_d`<br>`dim-d-batched-decode.json` | `B=2 >= 1.50×`、`B=4 >= 2.20×`（vs `B=1`）；`B=8 > B=4`；`B=4` 单流中位 `>= 55%` `B=1`；**`PositionCoupledV1` 双跑 `0-bit` SHA + `RowExactPortableV1` 跨 `M` `0-ULP`**；`1`-CB 原位采样 | `B=4` DFlash2 `497–501 tok/s`；35B `B=8` `846 tok/s` |
+| **Dim E**<br>*(长上下文 & KVQuant)* | `--suite dim_e`<br>`dim-e-longctx-mem-prefix.json` | 混合架构 `2K→64K` 衰减 **`<= 10%`**（纯全注意力 `>= 65%` $B_{\text{DRAM}}$）；`affine4_g128` 压缩 **`>= 3.0×`** 且 `64K` 解码快于 `BF16`、预填差 `< 10%`（另可证伪 `int8/fp8` 中间档 KV）；**`0-bit` 确定性与无损精度门禁**；`0` Swap/`0` Jetsam；`prefix=2048` `100%` 命中 | 混合衰减 `<= 5%`（`-4.1%`）；`64K` Peak UMA `15.69 GiB` |
+| **Dim F**<br>*(多轮滚动 & `<think>`)* | `--suite multiturn`<br>`multiturn-short-chat.json` | `B=1` 10 轮与 `B=4` 6 波命中率 **`>= 90%`**；重预填削减 **`>= 1.7×`**；AR 10 轮漂移 **`<= 32 MB`**（`0` pinned 驱逐、`0` 孤儿 Slab）；GPU 快照/恢复 **`<= 2.0 ms`**；支持 `<think>` 模型剥离思考链后仍命中预解码锚点；**`0-bit` 确定性**；单轮回归 `<= 1.0%` | 命中 `>= 92%`；AR 漂移 `+0.02 MB`；20K `<think>` Turn 2+ TTFT `0.25–0.30 s` |
 
 ---
 

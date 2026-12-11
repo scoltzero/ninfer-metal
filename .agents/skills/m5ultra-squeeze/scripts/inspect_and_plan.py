@@ -179,7 +179,7 @@ def _inspect_miv_manifest(
         ):
             moe_uncolocated += 1
 
-    needs_p3_repack = bool(moe_uncolocated > 0 or (hc_q8 > 0 and hc_mivfp4 == 0))
+    needs_p3_repack = bool(moe_uncolocated > 0)
     return {
         "source_kind": "miv",
         "miv_path": str(miv_path),
@@ -278,6 +278,7 @@ def _estimate_roofline(
     dry_run: dict[str, Any] | None,
     miv_info: dict[str, Any] | None,
     target_bpw: float,
+    kv_format: str = "affine4_g128",
 ) -> dict[str, Any]:
     if not raw_cfg:
         return {"available": False, "reason": "No config.json available for roofline math."}
@@ -324,6 +325,15 @@ def _estimate_roofline(
     tie_embed = bool(_get_field(raw_cfg, "tie_word_embeddings", default=False))
     max_ctx = int(_get_field(raw_cfg, "max_position_embeddings", default=32768) or 32768)
 
+    idx_nh = int(_get_field(raw_cfg, "indexer_n_heads", default=0) or 0)
+    idx_kvh = int(_get_field(raw_cfg, "indexer_kv_heads", default=0) or 0)
+    idx_hd = int(_get_field(raw_cfg, "indexer_head_dim", default=0) or 0)
+    idx_budget = int(_get_field(raw_cfg, "indexer_budget", default=0) or 0)
+    idx_ratio = int(_get_field(raw_cfg, "indexer_compress_ratio", default=4) or 4)
+    ple_layers = _get_field(raw_cfg, "ple_layer_ids", default=None)
+    ple_dim = int(_get_field(raw_cfg, "ple_embed_dim", default=0) or 0)
+    n_ple = len(ple_layers) if isinstance(ple_layers, list) else (1 if ple_dim > 0 else 0)
+
     # Attention / GDN params per layer (active == total for attention/GDN)
     if is_mla:
         attn_p = (
@@ -335,6 +345,9 @@ def _estimate_roofline(
     else:
         q_out = n_heads * head_dim * (2 if _get_field(raw_cfg, "has_attn_output_gate", default=False) else 1)
         attn_p = h * (q_out + 2 * n_kv * head_dim) + (n_heads * head_dim) * h
+
+    qsa_idx_p = n_full * h * ((idx_nh + max(idx_kvh, 0)) * idx_hd) if (idx_nh > 0 and idx_hd > 0) else 0
+    ple_p = n_ple * 2 * h * ple_dim if (n_ple > 0 and ple_dim > 0) else 0
 
     gdn_k = lin_kh * lin_kd
     gdn_v = lin_vh * lin_vd
@@ -350,6 +363,8 @@ def _estimate_roofline(
     total_params = (
         (vocab * h * (1 if tie_embed else 2))
         + n_full * attn_p
+        + qsa_idx_p
+        + ple_p
         + n_gdn * gdn_p
         + n_layers * hc_p
         + n_dense_layers * dense_ffn_p
@@ -358,6 +373,8 @@ def _estimate_roofline(
     active_params = (
         (vocab * h)  # lm_head read per token (embed lookup is O(h))
         + n_full * attn_p
+        + qsa_idx_p
+        + ple_p
         + n_gdn * gdn_p
         + n_layers * hc_p
         + n_dense_layers * dense_ffn_p
@@ -365,7 +382,7 @@ def _estimate_roofline(
     )
 
     # Estimate resident total artifact size & active weight bytes read per T=1 token
-    if dry_run and "pass2_artifact" in dry_run:
+    if dry_run and isinstance(dry_run.get("pass2_artifact"), dict) and "base_payload_bytes" in dry_run["pass2_artifact"]:
         est_artifact_bytes = int(dry_run["pass2_artifact"]["base_payload_bytes"])
         eff_bpw = round((est_artifact_bytes * 8.0) / max(total_params, 1), 3)
     elif miv_info and miv_info.get("payload_bytes"):
@@ -379,39 +396,56 @@ def _estimate_roofline(
     active_bpw = min(max(eff_bpw, 4.2), 6.0) if (eff_bpw > 6.5 and n_exp > 0) else eff_bpw
     active_weight_bytes = int(active_params * (active_bpw / 8.0))
 
+    is_dense_bandwidth = (n_exp == 0) and (active_weight_bytes >= 4 * (1024**3))
+    bw_pct = [85, 95] if is_dense_bandwidth else [70, 85]
+
     # Recurrent state bytes per layer (read + write = 2x for GDN)
     gdn_state_f32_bytes = n_gdn * (lin_vh * lin_kd * lin_vd * 4 + (2 * gdn_k + gdn_v) * lin_conv * 2)
     gdn_state_f16_bytes = n_gdn * (lin_vh * lin_kd * lin_vd * 2 + (2 * gdn_k + gdn_v) * lin_conv * 2)
-    # KV cache bytes per token (BF16 = 2 B)
+    kv_bytes_per_elem = {"affine4_g128": 0.5625, "int8": 1.0, "bf16": 2.0}.get(kv_format, 0.5625)
     kv_bytes_per_tok = (
-        n_full * (kv_lora + qk_rope) * 2 if is_mla else n_full * 2 * n_kv * head_dim * 2
+        n_full * (kv_lora + qk_rope) * kv_bytes_per_elem
+        if is_mla
+        else n_full * 2 * n_kv * head_dim * kv_bytes_per_elem
     )
 
     depths_table: list[dict[str, Any]] = []
     for d in DEFAULT_DEPTHS:
         eff_d = min(d, max_ctx)
-        kv_bytes = eff_d * kv_bytes_per_tok
-        # T=1 total traffic: active weights + KV read + GDN state read+write (FP32 default)
-        t1_bytes = active_weight_bytes + kv_bytes + 2 * gdn_state_f32_bytes
+        kv_bytes = int(round(eff_d * kv_bytes_per_tok))
+        if idx_budget > 0 and n_full > 0:
+            active_kv_bytes = int(round(min(eff_d, idx_budget) * kv_bytes_per_tok))
+            pooled_idx_bytes = n_full * (eff_d // max(idx_ratio, 1)) * max(idx_kvh, 1) * max(idx_hd, 128) * 2
+            active_attn_bytes = active_kv_bytes + pooled_idx_bytes
+        else:
+            active_attn_bytes = kv_bytes
+        # T=1 total traffic: active weights + active KV/index read + GDN state read+write (FP32 default)
+        t1_bytes = active_weight_bytes + active_attn_bytes + 2 * gdn_state_f32_bytes
         t1_ms_100 = (t1_bytes / (M5U_BW_GBS * 1e9)) * 1000.0
         t1_tps_100 = 1000.0 / max(t1_ms_100, 1e-6)
         uma_est_gib = (est_artifact_bytes + kv_bytes + gdn_state_f32_bytes) / (1024.0**3) + 6.0
+        target_range = [round(t1_tps_100 * (bw_pct[0] / 100.0), 1), round(t1_tps_100 * (bw_pct[1] / 100.0), 1)]
         depths_table.append(
             {
                 "requested_depth": d,
                 "effective_depth": eff_d,
                 "clamped": d > max_ctx,
+                "kv_format": kv_format,
                 "kv_gib": round(kv_bytes / (1024.0**3), 3),
                 "t1_active_mb": round(t1_bytes / (1024.0**2), 1),
                 "ar_roofline_ms": round(t1_ms_100, 3),
                 "ar_roofline_tps": round(t1_tps_100, 1),
-                "ar_target_75_85_tps": [round(t1_tps_100 * 0.75, 1), round(t1_tps_100 * 0.85, 1)],
+                "ar_target_bw_pct": bw_pct,
+                "ar_target_tps_range": target_range,
+                "ar_target_75_85_tps": target_range,
                 "uma_est_gib": round(uma_est_gib, 2),
             }
         )
 
     base_2k = depths_table[0]
-    spec_t4_est = round(base_2k["ar_roofline_tps"] * 0.72 * 2.2, 1)
+    ar_mid = base_2k["ar_roofline_tps"] * ((bw_pct[0] + bw_pct[1]) / 200.0)
+    spec_range = [round(ar_mid * 2.4, 1), round(ar_mid * 4.5, 1)]
+    spec_t4_est = round(ar_mid * 3.2, 1)
     max_uma_270k = depths_table[-1]["uma_est_gib"]
     ple_offload_rec = "mmap" if (max_uma_270k > 195.0 or est_artifact_bytes > 175 * (1024**3)) else "resident"
     actkv_rec = "actkv_lite" if (depths_table[-1]["kv_gib"] > 28.0 or max_uma_270k > 205.0) else "off"
@@ -432,6 +466,8 @@ def _estimate_roofline(
             "is_mla": is_mla,
             "hc_count": hc_count,
             "max_position_embeddings": max_ctx,
+            "kv_format": kv_format,
+            "qsa_indexer_budget": idx_budget,
         },
         "total_params_b": round(total_params / 1e9, 3),
         "active_params_b": round(active_params / 1e9, 3),
@@ -440,7 +476,9 @@ def _estimate_roofline(
         "active_weight_gib": round(active_weight_bytes / (1024.0**3), 3),
         "gdn_state_f32_mb": round(gdn_state_f32_bytes / (1024.0**2), 1),
         "gdn_state_f16_mb": round(gdn_state_f16_bytes / (1024.0**2), 1),
-        "kv_bytes_per_tok": kv_bytes_per_tok,
+        "kv_bytes_per_tok": round(kv_bytes_per_tok, 2),
+        "ar_target_bw_pct": bw_pct,
+        "spec_indicative_tps_range": spec_range,
         "spec_t4_indicative_tps": spec_t4_est,
         "narrow_model_barrier_risk": narrow_model_alert,
         "recommended_switches": {
@@ -460,38 +498,66 @@ def _build_transcode_commands(
     dry_run: dict[str, Any] | None,
     miv_info: dict[str, Any] | None,
     remote_out_root: str,
+    raw_cfg: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     out_dir = f"{remote_out_root.rstrip('/')}/{model_slug}-MIVFP4e"
     cmds: dict[str, Any] = {"target_out_dir": out_dir, "primary": "", "variants": []}
     if source_kind == "miv":
         if miv_info and miv_info.get("needs_streaming_repack"):
             cmds["primary"] = (
-                f"/opt/homebrew/bin/python3 tools/repack_qwen4_p3.py "
+                f"python3 tools/repack_qwen4_p3.py "
                 f"--src {shlex.quote(source_label)} --bf16-dir <BF16_SOURCE_DIR> --out {shlex.quote(out_dir + '-p3')}"
             )
         else:
             cmds["primary"] = f"# Artifact already in optimal colocated/pre-tiled layout; verify only:\nomlx_m5_inspect_artifact {shlex.quote(source_label)} --verify-payload"
     elif source_kind in ("mxfp4", "nvfp4", "mxfp4_fp8", "nvfp4_fp8"):
         cmds["primary"] = (
-            f"/opt/homebrew/bin/python3 encoder/m5_mivfp4_quantize.py {shlex.quote(source_label)} "
+            f"python3 encoder/m5_mivfp4_quantize.py {shlex.quote(source_label)} "
             f"--output {shlex.quote(out_dir)} --tier transcode --nax-pretile --colocate-moe-gate-up"
         )
     elif source_kind == "oq_affine":
         miv_out_dir = f"{remote_out_root.rstrip('/')}/{model_slug}-miv"
         cmds["target_out_dir"] = miv_out_dir
         cmds["primary"] = (
-            f"/opt/homebrew/bin/python3 packer/m5_artifact.py convert {shlex.quote(source_label)} "
+            f"python3 packer/m5_artifact.py convert {shlex.quote(source_label)} "
             f"{shlex.quote(miv_out_dir)} --nax-pretile"
         )
     elif source_kind == "dflash2":
-        cmds["primary"] = (
-            f"/opt/homebrew/bin/python3 encoder/m5_mivfp4_quantize.py {shlex.quote(source_label)} "
-            f"--output {shlex.quote(out_dir + '-dflash2')} --dflash2-quant bf16"
-        )
+        hidden_size = int(_get_field(raw_cfg or {}, "hidden_size", default=0) or 0)
+        if hidden_size >= 4096:
+            cmds["target_out_dir"] = out_dir + "-dflash2-mivfp4"
+            cmds["primary"] = (
+                f"python3 encoder/m5_mivfp4_quantize.py {shlex.quote(source_label)} "
+                f"--output {shlex.quote(out_dir + '-dflash2-mivfp4')} --dflash2-quant mivfp4"
+            )
+            cmds["variants"].append(
+                {
+                    "name": "dflash2_q8_dual_track",
+                    "cmd": (
+                        f"python3 encoder/m5_mivfp4_quantize.py {shlex.quote(source_label)} "
+                        f"--output {shlex.quote(out_dir + '-dflash2-q8')} --dflash2-quant q8"
+                    ),
+                }
+            )
+        else:
+            cmds["target_out_dir"] = out_dir + "-dflash2-q8"
+            cmds["primary"] = (
+                f"python3 encoder/m5_mivfp4_quantize.py {shlex.quote(source_label)} "
+                f"--output {shlex.quote(out_dir + '-dflash2-q8')} --dflash2-quant q8"
+            )
+            cmds["variants"].append(
+                {
+                    "name": "dflash2_bf16_reference",
+                    "cmd": (
+                        f"python3 encoder/m5_mivfp4_quantize.py {shlex.quote(source_label)} "
+                        f"--output {shlex.quote(out_dir + '-dflash2-bf16')} --dflash2-quant bf16"
+                    ),
+                }
+            )
     else:
         route = (dry_run or {}).get("route", "mivfp4e")
         cmds["primary"] = (
-            f"/opt/homebrew/bin/python3 encoder/m5_mivfp4_quantize.py {shlex.quote(source_label)} "
+            f"python3 encoder/m5_mivfp4_quantize.py {shlex.quote(source_label)} "
             f"--output {shlex.quote(out_dir)} --tier {route} --closed-loop --nax-pretile "
             f"--colocate-moe-gate-up --fwht64 --keep-mtp-hc-q8 --hc-snr-fallback-db 18.0"
         )
@@ -539,6 +605,7 @@ def main() -> int:
     ap.add_argument("--token", default="")
     ap.add_argument("--tier", choices=("mivfp4e", "mivfp4", "transcode"), default="mivfp4e")
     ap.add_argument("--target-bpw", type=float, default=4.52)
+    ap.add_argument("--kv-format", choices=("affine4_g128", "int8", "bf16"), default="affine4_g128")
     ap.add_argument("--strip-non-text", action="store_true")
     ap.add_argument("--preserve-mtp", action=argparse.BooleanOptionalAction, default=None)
     ap.add_argument("--out-root", "--remote-out-root", dest="remote_out_root", default=os.environ.get("M5_MODELS_DIR", "./models"))
@@ -618,9 +685,11 @@ def main() -> int:
         )
         cls = mq.classify_mivfp4_headers(raw_cfg, src_plan.canonical_tensors)
         source_kind = cls.kind
-        if src_plan.valid:
+        if src_plan.valid and cls.kind != "oq_affine":
             try:
                 eff_tier = "transcode" if cls.kind in ("mxfp4", "nvfp4", "mxfp4_fp8", "nvfp4_fp8") else args.tier
+                h_cfg = int(_get_field(raw_cfg, "hidden_size", default=0) or 0)
+                eff_df_quant = "mivfp4" if h_cfg >= 4096 else "q8"
                 dry_run = mq.plan_mivfp4_encode(
                     src_plan.canonical_tensors,
                     config=raw_cfg,
@@ -629,19 +698,20 @@ def main() -> int:
                     target_bpw=args.target_bpw,
                     strip_non_text=args.strip_non_text,
                     preserve_mtp=args.preserve_mtp,
+                    dflash2_quant=eff_df_quant,
                     source_plan=src_plan,
-                    force_requant_mivfp4=(cls.kind == "oq_affine"),
+                    force_requant_mivfp4=False,
                 )
             except Exception as exc:
                 dry_run_error = str(exc)
-        else:
+        elif not src_plan.valid:
             dry_run_error = src_plan.format_diagnostic_error()
 
     compat = _classify_runtime_compat(raw_cfg, src_plan, source_kind)
-    roofline = _estimate_roofline(raw_cfg, dry_run, miv_info, args.target_bpw)
+    roofline = _estimate_roofline(raw_cfg, dry_run, miv_info, args.target_bpw, kv_format=args.kv_format)
     cmd_input = "<SOURCE_MODEL_DIR>" if args.snapshot or args.config_only else source_label
     commands = _build_transcode_commands(
-        cmd_input, model_slug, source_kind, dry_run, miv_info, args.remote_out_root
+        cmd_input, model_slug, source_kind, dry_run, miv_info, args.remote_out_root, raw_cfg=raw_cfg
     )
     recs = _soft_recommendation_lines(compat, roofline)
     elapsed_ms = round((time.perf_counter() - t0) * 1000.0, 2)
@@ -716,11 +786,13 @@ def main() -> int:
     if roofline.get("available"):
         d2k = roofline["depths"][0]
         d270k = roofline["depths"][-1]
+        bw_lo, bw_hi = roofline["ar_target_bw_pct"]
+        t_lo, t_hi = d2k["ar_target_tps_range"]
         print(
             f"Roofline (M5U 1100 GB/s): total={roofline['total_params_b']}B active={roofline['active_params_b']}B "
             f"bpw={roofline['effective_bpw']} | 2K AR floor={d2k['ar_roofline_ms']}ms ({d2k['ar_roofline_tps']} tok/s, "
-            f"75-85%={d2k['ar_target_75_85_tps'][0]}-{d2k['ar_target_75_85_tps'][1]}) | "
-            f"{d270k['effective_depth']} tok KV={d270k['kv_gib']}GiB UMA~{d270k['uma_est_gib']}GiB "
+            f"{bw_lo}-{bw_hi}%={t_lo}-{t_hi}) | "
+            f"{d270k['effective_depth']} tok {args.kv_format} KV={d270k['kv_gib']}GiB UMA~{d270k['uma_est_gib']}GiB "
             f"switches={roofline['recommended_switches']}"
         )
     print("One-Shot Command:", commands["primary"])

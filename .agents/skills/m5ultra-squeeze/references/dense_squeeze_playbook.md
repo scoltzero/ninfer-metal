@@ -1,8 +1,8 @@
 # `[仅 Dense / DENSE-ONLY]` 稠密与 Dense Hybrid 模型实战压榨专册
 
-> **[Scope: 仅 Dense / DENSE-ONLY]** — 本文件**仅适用于稠密模型（`num_experts <= 1`，如 `Qwen3.8-27B` 及 8B–32B 级稠密/混合稠密模型）**。
-> - 若目标模型为 **MoE 稀疏模型（`num_experts > 1`）**，**严禁套用本文件的 `K=7`、`DFlash2-MIVFP4` 优先或 ZRAM 规则**，请转读 [moe_squeeze_playbook.md](./moe_squeeze_playbook.md)。
-> - 跨架构通用硬件铁律与通用排雷见 [apple10_m5ultra_laws.md](./apple10_m5ultra_laws.md)。
+> **[Scope: 仅 Dense / DENSE-ONLY]** — 本文件收录稠密模型（`num_experts <= 1`，如 `Qwen3.8-27B` 及 8B–32B 级稠密/混合稠密模型）的平缓 Verify、`DFlash2-MIVFP4` 双轨与 ZRAM 实测经验。
+> - 若目标模型为 **MoE 稀疏模型（`num_experts > 1`）**，**严禁直接套用本文件的 `B>=2` 全锁 `K=7`、强制 `DFlash2-MIVFP4`（小隐层 MoE 草稿省量太小）或 Dense ZRAM 规则**，请先查 [moe_squeeze_playbook.md](./moe_squeeze_playbook.md)。
+> - **跨架构共享澄清**：Stage 6–8B 沉淀的 **16-Row 混合推测树 + `3..64`-gram 在线 `TreeSuffixAutomaton` + 无损 `Tree Option A` + `tree_selector_top_k >= sample_top_k`** 已提升为 `[通用 / ALL]` 基础设施，同样可迁移至 MoE 的低熵 / post-`</think>` 场景；通用硬件铁律见 [apple10_m5ultra_laws.md](./apple10_m5ultra_laws.md)。
 
 ---
 
@@ -10,7 +10,7 @@
 
 | 模型形态 | 典型代表 | `T=1` AR 主瓶颈 | `T=2..8` Spec 主瓶颈 | 长上下文 / 并发主瓶颈 | 必查优化抓手 |
 |---|---|---|---|---|---|
-| **中大稠密（24B–32B）** | Qwen3.8-27B | 权重纯带宽墙（`~15 GB` 活跃读）+ 非切片 GDN 波饥饿 | Dense ZRAM + 在线 `FWHT-64` 重读 + `DFlash2` 草稿体积 (`1.3–3.6 GiB`) + `8-SG` Split-KV | `128K..270K` Attention KV + `8K` Prefill 混合四路融合 | 并行 `uint2` ZRAM + `M>8/N>=4096` `FWHT-64` 提升、48L GDN 80 核 `s8/mega`（保 FP32）、`8-SG r6/r16` Exact Split-KV、`8K` 工作区 + Direct-Dest `W4A8 hybrid_concat4`、`DFlash2-MIVFP4 5L-KV` + Packed `5layer_offset` + 保 `K=7` |
+| **中大稠密（24B–32B）** | Qwen3.8-27B | 权重纯带宽墙（`~15 GB` 活跃读）+ 非切片 GDN 波饥饿 | Dense ZRAM + 在线 `FWHT-64` 重读 + `DFlash2` 草稿体积 (`1.3–3.6 GiB`) + `8-SG` Split-KV | `128K..270K` Attention KV（可证伪 `int8/fp8` 中间档）+ `8K` Prefill 混合四路融合 | 并行 `uint2` ZRAM + `M>8/N>=4096` `FWHT-64` 提升、48L GDN 80 核 `s8/mega`（默认 `FP32`，缩放 16-bit 可证伪）、`8-SG r6/r16` Exact Split-KV、`8K` 工作区 + Direct-Dest `W4A8 hybrid_concat4`、`DFlash2-MIVFP4 5L-KV` + Packed `K=7` + 16-Row 混合树 + `Tree Option A` |
 
 ---
 
@@ -27,7 +27,7 @@ Dense 27B 与稀疏 MoE 在物理瓶颈、验证斜率与草稿尺度上截然�
 
 ### Stage 6–8B 续篇：突破 `K=7` 天花板的 16-Row 混合推测树 + `M=16` 单步极限压榨（`a8096fd3 -> 78c7a8da`）
 
-> **作用域精准分工**：**线性投机路径（Packed `B>=2` 与 `B=1` 非树模式）继续守死 `K=7`**；而 **`B=1` 单流极限吞吐**通过升级为 **16-Row 混合推测树（`DFlash2` 多分支 + `3..64`-gram 在线 SAM PLD 同树并枝 + `M=16` 单瓦片验证）**，彻底打破 `K=7` 在 `W1`（37%–41% 轮次）与 `W2`（17% 轮次）上的截断天花板。
+> **作用域精准分工**：**线性投机路径（Packed `B>=2` 与 `B=1` 非树模式）继续守 `K=7`**；而 **`B=1` 单流极限吞吐**通过升级为 **16-Row 混合推测树（`DFlash2` 多分支 + `3..64`-gram 在线 `TreeSuffixAutomaton` + 无损 `Tree Option A` + `tree_selector_top_k >= sample_top_k` + `M=16` 单瓦片验证）** 打破 `K=7` 截断天花板（该树机制已升格为全架构共享底座，亦适用于 MoE 低熵段）。
 
 1. **Stage 6（`a8096fd3` + `7dc944e4`，`WI6.6` 16-Row 混合树 + `M=16` 零调度层融合）**：
    - 再次实证 `DFlash2-MIVFP4`（`W1 210.9 / W2 150.4`）胜 `Q8`（`196.2 / 136.5`）与 `BF16`（`185.8 / 124.4`），以及 `affine4_g128` KV 胜 `BF16` KV（`-2.95 ms @ 8K`, `-5.00 ms @ 16K`）。
@@ -81,9 +81,9 @@ Dense 27B 与稀疏 MoE 在物理瓶颈、验证斜率与草稿尺度上截然�
 
 ---
 
-## 四、`[仅 Dense]` 铁律 5 / 7 / 12 中的 Dense 专属条文原文摘录（防漏读 MoE 专册）
+## 四、`[仅 Dense]` 与 Dense 相关的硬件边界与实测可证伪说明（同步更新自铁律 5 / 7 / 12）
 
-- **头号热核优先压进 `<= 56 GPR`，严禁盲目展开跨档（注意 NAX `matmul2d` 与 ZRAM 并行例外）**：对占时长的主力 `T=1` / `M<=8` 带宽热核（如 MoE `SwiGLU`/`down`、HC 融合投影、主 QMV），压到 `58–62 GPR` 绝不可提前收工，必须通过剥离无关分支/冗余 buffer、收敛变量生命周期继续压进 **`<= 56 GPR`** 才会真正跨上下一档硬件驻留台阶（`Qwen4-35B-A3B` 40 层 `coloc_swiglu_v2_bt` 实测：压至 `<= 56 GPR` 单 token `T=1` 直接快 **`-0.119 ms/tok`**；而停在 `58–59 GPR` + `#pragma unroll` 不仅吃不到这档驻留红利，还会增加指令压力并拖慢 `T=8`）。**严禁**让循环展开把 `<= 56 GPR` 的内核顶回 `57–64 GPR`。**两类实测例外**：① Apple10 `NAX matmul2d BK=32` 的长上下文 Prefill 注意力热核（如 `sage2_fp16_affine4` `122 GPR`、`g4_nax_affine4_planar_hd256` `123 GPR / 14,624 B SRAM`、`g4_nax_bf16_hd256` `117 GPR`）依赖将 `Q` 瓦片常驻寄存器以维持 `2 TGs/core = 16 SGs/core` 与 **`0 B spill`**，强行切 `KeepQ=false` 虽能把寄存器压到 `112 GPR` 却会实测暴慢 **`+26.8 ms`**（Stage 8 实测证伪）；② **Dense ZRAM 核禁止以插 `simdgroup_barrier` + `unroll(disable)` 换取 `63 GPR`**——会彻底杀死内存级并行（MLP，27B Stage 2 实测 `M=8/16/24` 反慢 `+0.35/+2.54/+5.67 ms`），应保留无阻塞并行 `uint2` 访存（`72–78 GPR / 0 B spill`），且高驻留 **`78-GPR BM=16` 两遍** 胜过 `126-GPR BM=32` 单遍（`M=24: 18.49 vs 18.85 ms`）。
-- 仅允许 `FP32` 或 **`IEEE FP16` 存储 + `FP32` 累加**，且启用 `FP16` 档位前**必须**通过 `chunk=512` PPL（`<0.05%` 门禁）+ 32K+ 深层 Passkey Needle——在 `Qwen3.8-27B` 48L Dense GDN 上，开启 `OMLX_M5_GDN_STATE_DTYPE=fp16` 实测 `chunk=512 PPL` 偏移 **`-4.10%`**（`1.829 vs 1.907, cos=0.954, KL=0.210`），故 Dense GDN **默认锁定 `FP32`**。
-- **DFlash2 优先 + 原生 MTP 保底（Q8 `W8A16` vs 大隐层 Dense `MIVFP4` 双轨 Pareto + 单 CB GPU 衔接，禁做 `W8A8`）**：内置 1 层 `MTP`（自回归串行起草，`AL ≈ 2.0–2.5`）在 `A3B` 稀疏 MoE 上因单轮起草/验算串行开销，单流上限锁死在 `~260–313 tok/s`（`temp=0.6` 仅 `185–228 tok/s`），且额外占用大尺寸 BF16 MTP KV 工作区（`270K` 达 `~111 GiB`）。只要 `RadixArk / z-lab / Inco` 存在 `DFlash2DraftModel`（`block_size = 8`），优先启用 **`DFlash2` + 强制 `BF16` 草稿 KV**（`5 KiB/tok`；自动跳过内嵌 `MTP` 省 `15–50 GiB` UMA）。当有现成 **`DFlash2-Q8`（`oq_affine_q8_g64_bf16_v1`）** 时：先过与上游预期 `is_causal` 一致的同 seed `AL` 止损门，因 `B=1 M=8` 草稿仅 `4.1 GOPS` 纯属带宽与 dispatch 受限，**严禁写 `W8A8`**，应走 **`W8A16` 三件套融合**（`5L Context KV` `0xF0000100`、`5L Backbone QKV` `0xF0000200+L`、`q8_zram_swiglu_bm8_bns16_sk8` `60–61 GPR / 0 B spill` 省 `5× xsum`，dispatch 从 `116 -> 78`，UMA 再省 `~242 MiB`；自动晋级 Q8 时**按模型族核验上游预期 `is_causal` 布尔值**——如 SpecForge 验 `true`、incoai/z-lab 27B 验 `false`），并用 32 线程 `omlx_m5_draft_to_verify_handoff`（`17 GPR / 0 B spill / 0 B SRAM`）+ `replay_icb_batch` 把 `B=1` 稳态 `Draft -> Bridge -> Verify -> Select` 合入单 CB 消除 `~0.4–1.1 ms` 同步等待（**必须确保 `top_k == 0` 同样放行 `can_chain_spec`，且 256 GiB 主机 `ple_residency="auto"` 在 `B<=4` 85% 水位内保持常驻 PLE 防静默退回 `mmap` 关死单 CB 链与 async AR**）。**大隐层 Dense 特例（`H >= 4096`，如 `Qwen3.8-27B` 草稿 BF16 `3.59 GiB` / Q8 `2.07 GiB` / MIVFP4 `1.27 GiB`）**：当草稿权重自身占每轮带宽大头时，必须同步评估 **`DFlash2-MIVFP4`** 并为其打通 `5L-KV`（`register_concat` 显式传 `allow_large_mivfp4=true`）+ Packed `B>=2` `5layer_offset`（`35 GPR / 0 B spill`）+ 并行 `uint2` `zram_swiglu64_fwht`（`sel_t <= 32`）；权重再减半省下 **`~806 MiB/轮`（`0.81 GiB` UMA，草稿 `2.33 vs 2.98 ms`）** 的收益全面压过微弱 `AL` 损失，使 **`MIVFP4` 在 `W4`/`W1`/`W2`/`B4` 全胜 `Q8`**。
-- **控制器延迟模型防冷门控悬崖与 Dense vs MoE 动态深度 `K`**：`AdaptiveSpecController` 须消除 `verify_cost_multiplier` 在 `M=8 -> 9` 的 `routed_share` 阶跃悬崖（`is_qwen4_exp && h <= 2048` 保持平滑 `0.22`），将 `auto_qwen4_ultra_bounded` 覆盖到 `B <= 8`（`B >= 5` 压 `K <= 4` 防溢出 `M=48`）；**`B=1` 稀疏 MoE 禁止硬锁 `K=7`**，仅在精确预编译 Verify ICB 桶 `{3,4,5,7}` 内按温度预热（**绝不选未预编译的 `K=6`**）、`on_thinking_phase_exit()` 切出 `</think>` 立刻反弹 `K=7`（`W2 +38.6 tok/s`），且 Q8 草稿须单独挂 `draft_is_q8` 先验；对陡峭 `E>=512` MoE，**`T>=0.50` 高熵段须改用甜点桶探针（如 `K=5`、拉长间隔）与非对称升级滞回（`1%` 升 vs `3%/8%` 降）**，避开 `K=7 (M=8)` 负收益悬崖；`B>=2` 保持并行 `draft_slot_slope = 0.12..0.15`。**反过来，Dense 模型的 Verify 权重每 `BM=8` 瓦片只读 1 遍**：`Qwen3.8-27B` 实测 `M=2..8` 仅 `+3.5%`（`19.61 -> 20.30 ms`, `1.202×..1.244× vs AR`），因此 **`K=7` 在 `B=1` 与 `B=4` 上全面胜出 `K=3/4/5`——严禁把 MoE `T>=0.50 -> K=4` 剪枝直接套到 Dense 模型上**（必先实测 `M` 曲线再校准 `draft_slot_slope ≈ 0.38` 等先验）。
+- **AGX 联合驻留模型（铁律 5）**：Dense ZRAM 核禁止以插 `simdgroup_barrier` + `unroll(disable)` 强压 `63 GPR`（杀死 MLP 实测 `M=8/16/24` 慢 `+0.35/+2.54/+5.67 ms`），应保留无阻塞并行 `uint2` 访存（`72–78 GPR / 0 B spill`）与高驻留 `78-GPR BM=16` 两遍；多 SG `8-SG` 注意勿越 `96 GPR` 悬崖（如 `concat4_bm16_bn32 100 GPR`），单/低 SG 仅在恰好超出台阶 `1–6 GPR` 且不损 MLP 时才缩减（如消除 `float del[16]` `65 -> <= 62 GPR`），一切由 15 秒冷 DRAM 微探针裁决。
+- **GDN 16-bit 状态压缩为可证伪项（铁律 7）**：严禁裸 `BF16` GDN 状态；48L Dense GDN 上实测否决的是**无缩放纯 `IEEE FP16`**（`chunk=512 PPL` 偏移 `-4.10%`），故当前默认锁 `FP32`。**带 per-head/tile 动态缩放的 16-bit 状态**只要能过 `chunk=512 PPL (<0.05%)` + 32K+ Passkey 门禁即可启用。
+- **充裕 UMA 下的 `int8/fp8` KV 与草稿双轨 Pareto（铁律 12）**：大隐层 Dense（`H >= 4096`，草稿 BF16 `3.59 GiB` / Q8 `2.07 GiB` / MIVFP4 `1.27 GiB`）必做 `DFlash2-MIVFP4` vs `Q8` 双轨评测（省 `~806 MiB/轮` 全面压过微弱 `AL` 差；小隐层 MoE 草稿仅 `~400–740 MiB` 时则优先 `Q8`）；同时在 256 GiB 充裕 UMA 上若 `affine4_g128` KV 在 `16K+` 略微压低草稿对齐度，`int8/fp8` KV 中间档为可证伪提速选项。若进入 `Packed B=4..8 (total_m >= 32)` 或大隐层多行草稿算力区，`W8A8` 亦可经冷 DRAM 探针重测。
+- **平缓 Verify 斜率**：Dense 模型 Verify 权重每 `BM=8` 瓦片只读 1 遍（`M=2..8` 仅 `+3.5%`），`B>=2` Packed 守 `K=7`，`B=1` 走 16-Row 混合树 + `Tree Option A` + `tree_selector_top_k >= sample_top_k`。
