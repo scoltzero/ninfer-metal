@@ -62,8 +62,6 @@ enum UsageSeriesMode: String, CaseIterable, Identifiable {
     }
 }
 
-enum UsageTableSort: String { case time, client, harness, newInput, output, cached, speed, ttft }
-
 // MARK: - Screen
 
 struct MIVUsageScreen: View {
@@ -81,11 +79,15 @@ struct MIVUsageScreen: View {
     // Table
     @AppStorage("usage.table.range") private var tableRangeRaw = UsageTimeRange.d7.rawValue
     @AppStorage("usage.table.pageSize") private var pageSize = 0  // 0 = auto (fit window)
+    @AppStorage("usage.table.layout.v1") private var layoutRaw = ""
+    @State private var draftLayout: UsageTableLayout?
+    @State private var showingColumns = false
+    @State private var tableWidth: CGFloat = 900
     @State private var tableKeys: Set<String> = []
     @State private var tableHarnesses: Set<String> = []
     @State private var tableModel = ""
     @State private var page = 0
-    @State private var sort = UsageTableSort.time
+    @State private var sort = UsageColumn.time
     @State private var ascending = false
     @State private var windowHeight: CGFloat = NSApp.keyWindow?.contentLayoutRect.height ?? 760
     @State private var showingClear = false
@@ -239,7 +241,7 @@ struct MIVUsageScreen: View {
                 AxisGridLine().foregroundStyle(theme.separator.opacity(0.5))
                 AxisValueLabel {
                     if let v = value.as(Double.self) {
-                        Text(CountFormat.compact(Int(v))).font(.omlxMono(DesignTokens.FontSize.caption))
+                        Text(CountFormat.si(Int(v))).font(.omlxMono(DesignTokens.FontSize.caption))
                     }
                 }
             }
@@ -255,6 +257,7 @@ struct MIVUsageScreen: View {
     // MARK: Table panel
 
     private func tablePanel(_ all: [UsageRecord], keys: [String], harnesses: [String], models: [String]) -> some View {
+        let layout = draftLayout ?? UsageTableLayout.decode(layoutRaw)
         let start = tableRange.wrappedValue.start
         var rows = all.filter { r in
             (start == nil || r.ts >= start!)
@@ -285,23 +288,73 @@ struct MIVUsageScreen: View {
                     Button("重置筛选") { tableKeys = []; tableHarnesses = []; tableModel = ""; page = 0 }
                         .buttonStyle(.omlx(.plain, size: .small))
                 }
+                Button { showingColumns.toggle() } label: {
+                    Label("列", systemImage: "slider.horizontal.3")
+                }
+                .buttonStyle(.omlx(.plain, size: .small))
+                .help("显示 / 隐藏或拖动调整列顺序")
+                .popover(isPresented: $showingColumns, arrowEdge: .bottom) {
+                    UsageColumnSettings(layout: Binding(
+                        get: { UsageTableLayout.decode(layoutRaw) },
+                        set: { layoutRaw = $0.encoded(); draftLayout = nil }
+                    ))
+                }
             }
             .padding(.horizontal, 14)
             .padding(.vertical, 10)
 
             Divider().overlay(theme.separator)
-            UsageTableHeader(sort: sort, ascending: ascending) { column in
-                if sort == column { ascending.toggle() } else { sort = column; ascending = false }
-                page = 0
+            ScrollView(.horizontal, showsIndicators: true) {
+                VStack(alignment: .leading, spacing: 0) {
+                    UsageTableHeader(
+                        layout: layout,
+                        sort: sort,
+                        ascending: ascending,
+                        onSort: { column in
+                            if sort == column { ascending.toggle() } else { sort = column; ascending = false }
+                            page = 0
+                        },
+                        onResize: { column, newWidth, isFinal in
+                            var next = draftLayout ?? UsageTableLayout.decode(layoutRaw)
+                            next.widths[column.rawValue] = Double(max(column.minWidth, newWidth))
+                            if isFinal {
+                                layoutRaw = next.encoded()
+                                draftLayout = nil
+                            } else {
+                                draftLayout = next
+                            }
+                        },
+                        onResetWidth: { column in
+                            var next = UsageTableLayout.decode(layoutRaw)
+                            next.widths.removeValue(forKey: column.rawValue)
+                            layoutRaw = next.encoded()
+                            draftLayout = nil
+                        },
+                        onToggle: { column in
+                            var next = UsageTableLayout.decode(layoutRaw)
+                            if next.hidden.contains(column) {
+                                next.hidden.remove(column)
+                            } else if next.visible.count > 1 {
+                                next.hidden.insert(column)
+                            }
+                            layoutRaw = next.encoded()
+                            draftLayout = nil
+                        },
+                        onResetLayout: {
+                            layoutRaw = UsageTableLayout.default.encoded()
+                            draftLayout = nil
+                        }
+                    )
+                    Divider().overlay(theme.separator)
+                    ForEach(Array(slice.enumerated()), id: \.element.id) { idx, record in
+                        UsageTableRow(record: record, layout: layout, striped: idx % 2 == 1, numberScale: numberScale)
+                    }
+                }
+                .frame(minWidth: tableWidth, alignment: .leading)
             }
-            Divider().overlay(theme.separator)
             if slice.isEmpty {
                 emptyState(all.isEmpty ? "还没有请求记录。核心更新后，每次推理请求都会出现在这里。" : "没有符合筛选条件的请求")
                     .frame(height: 120)
-            } else {
-                ForEach(Array(slice.enumerated()), id: \.element.id) { idx, record in
-                    UsageTableRow(record: record, striped: idx % 2 == 1, numberScale: numberScale)
-                }
             }
             Divider().overlay(theme.separator)
             HStack(spacing: 10) {
@@ -329,6 +382,7 @@ struct MIVUsageScreen: View {
             .padding(.horizontal, 14)
             .padding(.vertical, 8)
         }
+        .onGeometryChange(for: CGFloat.self) { $0.size.width } action: { tableWidth = $0 }
         .background(theme.groupBg)
         .clipShape(RoundedRectangle(cornerRadius: theme.cornerRadius, style: .continuous))
         .padding(.horizontal, 14)
@@ -336,27 +390,38 @@ struct MIVUsageScreen: View {
     }
 
     private func sorted(_ rows: [UsageRecord]) -> [UsageRecord] {
-        func key(_ r: UsageRecord) -> Double {
+        func text(_ r: UsageRecord) -> String? {
+            switch sort {
+            case .client: return r.clientName
+            case .model: return r.model
+            case .harness: return r.harness
+            case .finish: return r.finish
+            default: return nil
+            }
+        }
+        func numeric(_ r: UsageRecord) -> Double {
             switch sort {
             case .time: return r.ts.timeIntervalSince1970
             case .newInput: return Double(r.newInput)
             case .output: return Double(r.output)
             case .cached: return Double(r.cached)
+            case .totalInput: return Double(r.prompt)
             case .speed: return r.speedCounted ? r.decodeTps : -1
             case .ttft: return r.ttftMs
-            case .client, .harness: return 0
+            case .duration: return r.durationMs
+            case .client, .model, .harness, .finish: return 0
             }
         }
-        switch sort {
-        case .client:
-            return rows.sorted { ascending ? $0.clientName < $1.clientName : $0.clientName > $1.clientName }
-        case .harness:
-            return rows.sorted { ascending ? $0.harness < $1.harness : $0.harness > $1.harness }
-        case .time where !ascending:
+        if sort == .time && !ascending {
             return rows.reversed()
-        default:
-            return rows.sorted { ascending ? key($0) < key($1) : key($0) > key($1) }
         }
+        if sort == .client || sort == .model || sort == .harness || sort == .finish {
+            return rows.sorted { lhs, rhs in
+                let cmp = (text(lhs) ?? "").localizedStandardCompare(text(rhs) ?? "")
+                return ascending ? cmp == .orderedAscending : cmp == .orderedDescending
+            }
+        }
+        return rows.sorted { ascending ? numeric($0) < numeric($1) : numeric($0) > numeric($1) }
     }
 
     // MARK: Pieces
@@ -381,7 +446,9 @@ struct MIVUsageScreen: View {
 
     private func count(_ value: Double) -> String {
         let n = Int(value.rounded())
-        return numberScale == NumberScale.exact.rawValue ? n.formatted() : CountFormat.compact(n)
+        return numberScale == NumberScale.exact.rawValue
+            ? n.formatted(.number.locale(Locale(identifier: "en_US")))
+            : CountFormat.si(n)
     }
 
     private func multiSelect(title: String, options: [String], selection: Binding<Set<String>>,
@@ -462,170 +529,4 @@ struct UsageChartPoint: Identifiable {
     let series: String
     let value: Double
     var id: String { "\(series)-\(date.timeIntervalSince1970)" }
-}
-
-// MARK: - Table rows
-
-private enum UsageColumns {
-    static let time: CGFloat = 116
-    static let number: CGFloat = 84
-    static let speed: CGFloat = 92
-    static let ttft: CGFloat = 80
-}
-
-private struct UsageTableHeader: View {
-    let sort: UsageTableSort
-    let ascending: Bool
-    let onSort: (UsageTableSort) -> Void
-    @Environment(\.omlxTheme) private var theme
-
-    var body: some View {
-        HStack(spacing: 10) {
-            cell("时间", .time, width: UsageColumns.time, align: .leading)
-            cell("来源 Key", .client, width: nil, align: .leading)
-            cell("Harness", .harness, width: nil, align: .leading)
-            cell("新增输入", .newInput, width: UsageColumns.number, align: .trailing)
-            cell("输出", .output, width: UsageColumns.number, align: .trailing)
-            cell("缓存命中", .cached, width: UsageColumns.number, align: .trailing)
-            cell("速度", .speed, width: UsageColumns.speed, align: .trailing, info: UsageColumnHelp.speed)
-            cell("首字时间", .ttft, width: UsageColumns.ttft, align: .trailing, info: UsageColumnHelp.ttft)
-        }
-        .padding(.horizontal, 14)
-        .frame(height: MIVUsageScreen.rowHeight)
-    }
-
-    @ViewBuilder
-    private func cell(_ title: String, _ column: UsageTableSort, width: CGFloat?, align: Alignment,
-                      info: (title: String, body: String)? = nil) -> some View {
-        HStack(spacing: 3) {
-            if align == .trailing { Spacer(minLength: 0) }
-            sortButton(title, column, align: align)
-            if let info { InfoTip(title: info.title, message: info.body) }
-            if align == .leading { Spacer(minLength: 0) }
-        }
-        .frame(width: width)
-        .frame(maxWidth: width == nil ? .infinity : nil)
-    }
-
-    private func sortButton(_ title: String, _ column: UsageTableSort, align: Alignment) -> some View {
-        Button { onSort(column) } label: {
-            HStack(spacing: 3) {
-                if align == .trailing { Spacer(minLength: 0) }
-                Text(title)
-                if sort == column {
-                    Image(systemName: ascending ? "chevron.up" : "chevron.down").font(.system(size: 8, weight: .bold))
-                }
-                if align == .leading { Spacer(minLength: 0) }
-            }
-            .font(.omlxText(DesignTokens.FontSize.subheadline, weight: .semibold))
-            .foregroundStyle(sort == column ? theme.text : theme.textSecondary)
-            .contentShape(Rectangle())
-        }
-        .buttonStyle(.plain)
-        .fixedSize()
-    }
-}
-
-enum UsageColumnHelp {
-    static let speed = (title: "速度怎么算", body: "每秒输出多少 token，从首字算到结束。只算经路由服务、输出不少于 100 token 的请求；思考过程不外露的模型是近似值。带 ≈ 的是没开路由时按会话日志的时间戳估算的：等首字的时间也算在内，所以偏低；只估输出不少于 200 token 的请求。")
-    static let ttft = (title: "首字时间", body: "从路由服务收到请求，到上游开始输出的时间。带 ≈ 的是没开路由时按会话日志的时间戳推出来的：起点是上一条日志写盘的时刻，含客户端组装请求的时间，所以偏高；Claude Code 只有回复以思考开头时推得出，Codex 只有新版日志、而且回复不是一开头就调工具时推得出。")
-}
-
-/// Small "?" badge; hover or click shows the explanation.
-struct InfoTip: View {
-    let title: String
-    let message: String
-    @State private var shown = false
-    @State private var hovering = false
-    @Environment(\.omlxTheme) private var theme
-
-    var body: some View {
-        Image(systemName: "questionmark.circle")
-            .font(.system(size: 10, weight: .medium))
-            .foregroundStyle(hovering || shown ? theme.accent : theme.textTertiary)
-            .contentShape(Circle())
-            .onHover { inside in
-                hovering = inside
-                if inside { shown = true }
-            }
-            .onTapGesture { shown.toggle() }
-            .popover(isPresented: $shown, arrowEdge: .bottom) {
-                VStack(alignment: .leading, spacing: 6) {
-                    Text(title)
-                        .font(.omlxText(DesignTokens.FontSize.body, weight: .semibold))
-                    Text(message)
-                        .font(.omlxText(DesignTokens.FontSize.callout))
-                        .foregroundStyle(theme.textSecondary)
-                        .fixedSize(horizontal: false, vertical: true)
-                        .lineSpacing(2)
-                }
-                .padding(12)
-                .frame(width: 300, alignment: .leading)
-            }
-            .accessibilityLabel(title)
-            .accessibilityHint(message)
-    }
-}
-
-private struct UsageTableRow: View {
-    let record: UsageRecord
-    let striped: Bool
-    let numberScale: String
-    @Environment(\.omlxTheme) private var theme
-    @State private var hovering = false
-
-    private func n(_ v: Int) -> String {
-        numberScale == NumberScale.exact.rawValue ? v.formatted() : CountFormat.compact(v)
-    }
-
-    var body: some View {
-        HStack(spacing: 10) {
-            Text(Self.timeFormatter.string(from: record.ts))
-                .font(.omlxMono(DesignTokens.FontSize.callout))
-                .foregroundStyle(theme.textSecondary)
-                .frame(width: UsageColumns.time, alignment: .leading)
-            HStack(spacing: 5) {
-                Image(systemName: "key.fill").font(.system(size: 9)).foregroundStyle(theme.accent)
-                Text(record.clientName).lineLimit(1).truncationMode(.tail)
-            }
-            .font(.omlxText(DesignTokens.FontSize.callout, weight: .medium))
-            .foregroundStyle(theme.text)
-            .frame(maxWidth: .infinity, alignment: .leading)
-            Text(record.harness)
-                .font(.omlxText(DesignTokens.FontSize.callout))
-                .foregroundStyle(theme.textSecondary)
-                .lineLimit(1)
-                .frame(maxWidth: .infinity, alignment: .leading)
-            num(n(record.newInput), UsageColumns.number)
-            num(n(record.output), UsageColumns.number)
-            num(n(record.cached), UsageColumns.number, color: record.cached > 0 ? theme.greenDot : theme.textTertiary)
-            num(record.speedCounted ? String(format: "%.1f t/s", record.decodeTps) : "—", UsageColumns.speed,
-                color: record.speedCounted ? nil : theme.textTertiary)
-            num(record.ttftMs > 0 ? Self.formatMs(record.ttftMs) : "—", UsageColumns.ttft)
-        }
-        .padding(.horizontal, 14)
-        .frame(height: MIVUsageScreen.rowHeight)
-        .background(hovering ? theme.hoverBg : (striped ? theme.text.opacity(0.03) : .clear))
-        .onHover { hovering = $0 }
-        .help("\(record.model) · \(record.finish) · 总输入 \(record.prompt) · 耗时 \(Self.formatMs(record.durationMs))")
-    }
-
-    private func num(_ text: String, _ width: CGFloat, color: Color? = nil) -> some View {
-        Text(text)
-            .font(.omlxMono(DesignTokens.FontSize.callout))
-            .monospacedDigit()
-            .foregroundStyle(color ?? theme.text)
-            .lineLimit(1)
-            .frame(width: width, alignment: .trailing)
-    }
-
-    static let timeFormatter: DateFormatter = {
-        let f = DateFormatter()
-        f.dateFormat = "MM-dd HH:mm:ss"
-        return f
-    }()
-
-    static func formatMs(_ ms: Double) -> String {
-        ms >= 1000 ? String(format: "%.2f s", ms / 1000) : String(format: "%.0f ms", ms)
-    }
 }

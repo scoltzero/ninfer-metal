@@ -27,6 +27,15 @@ enum CountFormat {
         return compact(value, locale: locale)
     }
 
+    /// Always K/M/B/T regardless of locale (usage page). 842 -> "842", 12_345 -> "12.3K".
+    static func si(_ value: Int) -> String {
+        guard abs(value) >= 1_000 else { return String(value) }
+        return value.formatted(.number
+            .notation(.compactName)
+            .precision(.fractionLength(0...1))
+            .locale(si))
+    }
+
     /// 12,345 -> "1.2万" in Chinese, Japanese and Korean, "12.3K" elsewhere.
     static func compact(_ value: Int, locale: Locale = .current) -> String {
         guard let units = eastAsianUnits(locale) else {
