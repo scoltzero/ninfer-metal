@@ -10510,12 +10510,18 @@ public:
       }
     }
 
-    // [MODEL:Qwen4-35B-A3B] Route E=256, h=2048 MoE to bucketed moe_nax for M>=9 when !RowExactPortableV1.
+    // [MODEL:Qwen4-35B-A3B] Route E=256, h=2048 MoE to bucketed moe_nax for M>=9 when !compiling_verify_exact_t1_.
     // [MODEL:Qwen3.8-Flash-Next] Route E=512, h=2560 MoE to bucketed moe_nax for M>=9 when !compiling_verify_exact_t1_
     // (+4.2%..+15.0% on B=2..4 M=9..24 vs emit_moe9_mivfp4_bt; Stage 2 moe11_q4_flash_v4_bt covers M<=8).
+    const bool disable_q4_s9_m16plus =
+        detail::forward::env_flag_enabled("OMLX_M5_DISABLE_Q4_S9_VERIFY_M16PLUS");
+    const bool q4_35b_bucketed_m9 =
+        (num_exp == 256U && h == 2048U) &&
+        (disable_q4_s9_m16plus
+             ? (linear_policy != LinearNumericPolicy::RowExactPortableV1)
+             : !compiling_verify_exact_t1_);
     const U32 q4_bt_max =
-        ((num_exp == 256U && h == 2048U &&
-          linear_policy != LinearNumericPolicy::RowExactPortableV1) ||
+        (q4_35b_bucketed_m9 ||
          (num_exp == 512U && h == 2560U && !compiling_verify_exact_t1_))
             ? q4_moe9_bt_max_rows(num_exp, h)
             : q4_moe9_bt_max_rows();
@@ -11245,16 +11251,22 @@ public:
                    (config.is_qwen4_exp
                         ? ".q4m9_" +
                               std::to_string(
-                                  ((config.num_experts == 256 &&
-                                    config.hidden_size == 2048 &&
-                                    linear_policy !=
-                                        LinearNumericPolicy::RowExactPortableV1) ||
+                                  (((config.num_experts == 256 &&
+                                     config.hidden_size == 2048) &&
+                                    (!detail::forward::env_flag_enabled(
+                                         "OMLX_M5_DISABLE_Q4_S9_VERIFY_M16PLUS") ||
+                                     linear_policy !=
+                                         LinearNumericPolicy::RowExactPortableV1)) ||
                                    (config.num_experts == 512 &&
                                     config.hidden_size == 2560))
                                       ? q4_moe9_bt_max_rows(
                                             U32(config.num_experts),
                                             U32(config.hidden_size))
                                       : q4_moe9_bt_max_rows()) +
+                              (!detail::forward::env_flag_enabled(
+                                   "OMLX_M5_DISABLE_Q4_S9_VERIFY_M16PLUS")
+                                   ? ".q4s9m16_1"
+                                   : ".q4s9m16_0") +
                               (config.hidden_size == 2560 &&
                                        config.num_experts == 512
                                    ? ".fn_m9_8"
