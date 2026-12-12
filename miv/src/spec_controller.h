@@ -412,6 +412,11 @@ public:
   static constexpr std::uint32_t kQwen4_35bMaxBackoffRounds = 8U;
   static constexpr double kQwen4_35bHysteresisMargin = 0.03;
   static constexpr double kQwen4_35bLowTempDownsizeMargin = 0.08;
+  static constexpr double kQwen4_35bS9LowTempDownsizeMargin = 0.16;
+  static constexpr double kQwen4_35bS9LowTempUpgradeMargin = 0.01;
+  static constexpr double kQwen4_35bS9LowTempHoldPos0Floor = 0.62;
+  static constexpr std::uint32_t kQwen4_35bS9LowTempProbeInterval = 12U;
+  static constexpr double kQwen4_35bS9HighTempPrior = 0.65;
   static constexpr std::uint32_t kQwen4_35bAntiLockProbeInterval = 24U;
   static constexpr double kQwen4_35bSmoothAlpha = 0.06;
   // [MODEL:Qwen3.8-Flash-Next] Stage 5C Phase B.3 post-NAX-HC DFlash2 calibration on M5 Ultra (80c):
@@ -544,9 +549,12 @@ public:
         auto &st = slots_[slot_idx];
         st.backoff_interval = kQwen4_35bInitBackoffRounds;
         if (temperature >= 0.50F) {
-          seed_survival_prior(st, is_qwen38_flash_next_dflash2()
-                                      ? kFlashNextHighTempPrior
-                                      : 0.58);
+          const double hi_prior =
+              is_qwen38_flash_next_dflash2()
+                  ? kFlashNextHighTempPrior
+                  : (q4_s9_spec_policy_disabled() ? 0.58
+                                                  : kQwen4_35bS9HighTempPrior);
+          seed_survival_prior(st, hi_prior);
           st.last_b1_k = is_qwen38_flash_next_dflash2()
                              ? kFlashNextHighTempWarmK
                              : 4U;
@@ -831,16 +839,26 @@ public:
       }
 
       std::uint32_t chosen_k = best_k;
+      const bool s9_low_temp = qwen4_35b_a3b && !q4_s9_spec_policy_disabled() &&
+                               q.temperature >= 0.0F && q.temperature <= 0.25F;
       const double hyst_margin =
           (qwen38_flash_dflash2 && best_k > st.last_b1_k)
               ? kFlashNextUpgradeHysteresisMargin
-              : ((best_k < st.last_b1_k && q.temperature >= 0.0F &&
-                  q.temperature <= 0.25F)
-                     ? kQwen4_35bLowTempDownsizeMargin
-                     : kQwen4_35bHysteresisMargin);
+              : (s9_low_temp
+                     ? ((best_k < st.last_b1_k)
+                            ? kQwen4_35bS9LowTempDownsizeMargin
+                            : kQwen4_35bS9LowTempUpgradeMargin)
+                     : ((best_k < st.last_b1_k && q.temperature >= 0.0F &&
+                         q.temperature <= 0.25F)
+                            ? kQwen4_35bLowTempDownsizeMargin
+                            : kQwen4_35bHysteresisMargin));
       if (prev_valid && best_k != st.last_b1_k &&
           best_g <= prev_g * (1.0 + hyst_margin)) {
         chosen_k = st.last_b1_k;
+      }
+      if (s9_low_temp && st.last_b1_k == limit && chosen_k < limit &&
+          st.smooth_survival[0] >= kQwen4_35bS9LowTempHoldPos0Floor) {
+        chosen_k = limit;
       }
 
       // 4. Periodic anti-lock probe while below probe target so a stream
@@ -853,8 +871,11 @@ public:
       const std::uint32_t probe_target =
           fn_high_temp_probe ? std::min<std::uint32_t>(limit, 5U) : limit;
       const std::uint32_t probe_interval =
-          fn_high_temp_probe ? kFlashNextHighTempProbeInterval
-                             : AdaptiveSpecController::kQwen4_35bAntiLockProbeInterval;
+          fn_high_temp_probe
+              ? kFlashNextHighTempProbeInterval
+              : (s9_low_temp
+                     ? kQwen4_35bS9LowTempProbeInterval
+                     : AdaptiveSpecController::kQwen4_35bAntiLockProbeInterval);
       if (chosen_k < probe_target &&
           probe_target >= (fn_high_temp_probe ? 5U : std::uint32_t(kMaxDepth))) {
         ++st.rounds_below_max_k;
@@ -1048,6 +1069,20 @@ public:
                         (cfg_.max_batch_verify_tokens / queries.size()) - 1U)
                   : 0U;
           limit = std::min<std::uint32_t>({limit, share_cap, 4U});
+        } else if (auto_qwen4_ultra_bounded && qwen4_35b_a3b &&
+                   !q4_s9_spec_policy_disabled() && queries.size() == 4U &&
+                   queries[i].context_tokens >= 4096U) {
+          // [MODEL:Qwen4-35B-A3B] Stage 9 WI9.1a: at B=4 (>=4K ctx), K=7 (M=32)
+          // spills out of M<=24 fast paths (hybrid_concat4 / q8_zram). Cap K<=3
+          // (M=16) for T>=0.50 and K<=4 (M=20 <= 24) for low-T.
+          const std::uint32_t share_cap =
+              (cfg_.max_batch_verify_tokens > queries.size())
+                  ? std::uint32_t(
+                        (cfg_.max_batch_verify_tokens / queries.size()) - 1U)
+                  : 0U;
+          const std::uint32_t b4_cap =
+              (queries[i].temperature >= 0.50F) ? 3U : 4U;
+          limit = std::min<std::uint32_t>({limit, share_cap, b4_cap});
         } else if (auto_qwen4_ultra_bounded && qwen38_flash_dflash2 &&
                    queries.size() >= 2U) {
           // [MODEL:Qwen3.8-Flash-Next] Stage 4 empirical BM8/BM16 caps:
@@ -1511,6 +1546,11 @@ private:
 
   [[nodiscard]] static bool q27b_dyn_k_disabled() noexcept {
     const char *env = std::getenv("OMLX_M5_DISABLE_Q27B_DYN_K");
+    return env != nullptr && env[0] != '\0' && std::string_view(env) != "0";
+  }
+
+  [[nodiscard]] static bool q4_s9_spec_policy_disabled() noexcept {
+    const char *env = std::getenv("OMLX_M5_DISABLE_Q4_S9_SPEC_POLICY");
     return env != nullptr && env[0] != '\0' && std::string_view(env) != "0";
   }
 

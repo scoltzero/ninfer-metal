@@ -785,6 +785,73 @@ void test_qwen4_35b_stage5_b1_dynamic_k() {
                   std::to_string(ctrl_chained.ema_draft_base_ms()));
     }
   }
+
+  // 6. [MODEL:Qwen4-35B-A3B] Stage 9 WI9.1a: W1 T=0.2 moderate-high survival
+  //    (AL~3.5, smooth_survival[0]>=0.62) holds K=7 without premature K=4/5
+  //    downsizing; B=4 (>=4K ctx) caps K<=3 (T>=0.50) / K<=4 (T<0.50); env
+  //    rollback OMLX_M5_DISABLE_Q4_S9_SPEC_POLICY=1 restores legacy B=4 K=7.
+  {
+    unsetenv("OMLX_M5_DISABLE_Q4_S9_SPEC_POLICY");
+    AdaptiveSpecController ctrl(cfg35);
+    ctrl.reset_slot(0U, 0.2F);
+    // Feed mixed code sequence (p0 ~ 0.72, AL ~ 3.5): previously risked
+    // downsizing to K=4/5; Stage 9 WI9.1a must hold K=7 while p0 >= 0.62.
+    const std::array<std::uint32_t, 8> w1_fluct{4U, 2U, 7U, 0U, 5U, 3U, 0U, 7U};
+    for (std::uint32_t r = 0U; r < 24U; ++r) {
+      const auto d = ctrl.select_single_depth({0U, 7U, 8192U, 0.2F});
+      require(!d.gated && d.k == 7U,
+              "Stage 9 WI9.1a W1 T=0.2 fluctuating high survival must hold K=7, got k=" +
+                  std::to_string(d.k));
+      ctrl.observe_round(0U, d.k, w1_fluct[r % w1_fluct.size()], true, 1.63,
+                         9.67, 0.10, d.k + 1U);
+    }
+
+    const std::array<SpecSlotQuery, 4> q_b4_8k_hi{
+        {{0U, 7U, 8192U, 0.6F},
+         {1U, 7U, 8192U, 0.6F},
+         {2U, 7U, 8192U, 0.6F},
+         {3U, 7U, 8192U, 0.6F}}};
+    const auto d_b4_hi = ctrl.select_batch_depths(q_b4_8k_hi);
+    for (const auto &d : d_b4_hi) {
+      require(!d.gated && d.k == 3U,
+              "Stage 9 WI9.1a B=4 8K T=0.6 must cap at K=3 (M=16), got k=" +
+                  std::to_string(d.k));
+    }
+
+    const std::array<SpecSlotQuery, 4> q_b4_8k_lo{
+        {{0U, 7U, 8192U, 0.2F},
+         {1U, 7U, 8192U, 0.2F},
+         {2U, 7U, 8192U, 0.2F},
+         {3U, 7U, 8192U, 0.2F}}};
+    const auto d_b4_lo = ctrl.select_batch_depths(q_b4_8k_lo);
+    for (const auto &d : d_b4_lo) {
+      require(!d.gated && d.k == 4U,
+              "Stage 9 WI9.1a B=4 8K T=0.2 must cap at K=4 (M=20), got k=" +
+                  std::to_string(d.k));
+    }
+
+    const std::array<SpecSlotQuery, 4> q_b4_512{
+        {{0U, 7U, 512U, 0.6F},
+         {1U, 7U, 512U, 0.6F},
+         {2U, 7U, 512U, 0.6F},
+         {3U, 7U, 512U, 0.6F}}};
+    const auto d_b4_512 = ctrl.select_batch_depths(q_b4_512);
+    for (const auto &d : d_b4_512) {
+      require(!d.gated && d.k == 7U,
+              "Stage 9 WI9.1a B=4 512 must keep K=7, got k=" +
+                  std::to_string(d.k));
+    }
+
+    setenv("OMLX_M5_DISABLE_Q4_S9_SPEC_POLICY", "1", 1);
+    AdaptiveSpecController ctrl_off(cfg35);
+    const auto d_b4_off = ctrl_off.select_batch_depths(q_b4_8k_hi);
+    for (const auto &d : d_b4_off) {
+      require(!d.gated && d.k == 7U,
+              "WI9.1a rollback env must restore B=4 K=7, got k=" +
+                  std::to_string(d.k));
+    }
+    unsetenv("OMLX_M5_DISABLE_Q4_S9_SPEC_POLICY");
+  }
 }
 
 void test_option_a_gpu_lossless_rejection_verifier(const char *argv0) {
