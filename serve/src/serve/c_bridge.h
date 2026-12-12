@@ -32,6 +32,7 @@ enum MivBridgeStatus {
   MIV_BRIDGE_ERR_HTTP_STATUS = 2,
   MIV_BRIDGE_ERR_CANCELLED = 3,
   MIV_BRIDGE_ERR_INTERNAL = 4,
+  MIV_BRIDGE_ERR_MODEL_YIELDED = 5,
 };
 
 // Borrowed HTTP header view passed from Rust into C++.
@@ -494,6 +495,14 @@ int32_t miv_bridge_resolve_model(
     char **out_resolved_id,
     size_t *out_resolved_id_len,
     uint8_t *out_priority,
+    MivStructuredErrorOut *out_error) MIV_FFI_NOEXCEPT;
+
+// Wakes a yielded model (checks host memory headroom and reloads it). Safe to
+// call from a blocking worker pool; concurrent calls for the same model coalesce.
+int32_t miv_bridge_wake_yielded_model(
+    MivGatewayContext *ctx,
+    const char *model_id,
+    size_t model_id_len,
     MivStructuredErrorOut *out_error) MIV_FFI_NOEXCEPT;
 
 // Renders the loaded model's C++ chat template. Free out_prompt with

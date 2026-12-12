@@ -81,11 +81,13 @@ struct MivAuxUpstreamInfo {
 
 struct MivResolvedModel {
   std::shared_ptr<ModelInstance> model;
+  std::string yielded_model_id;
   RequestPriority priority = RequestPriority::Normal;
   int error_status = 0;
   std::string error_type;
   std::string error_code;
   std::string error_message;
+  bool retry_after_1s = false;
 };
 
 // In-flight request counts per (model id, API-key name). Reported by /health
@@ -240,15 +242,20 @@ public:
 
   // Resolves a requested model ID / alias / fast_model / fallback policy /
   // Anthropic claude-* alias to a loaded ModelInstance and QoS priority.
+  // When `check_admission` is true, also returns `yielded_model_id` for yielded
+  // models or 503 if `host_->admission_paused()` is active.
   [[nodiscard]] MivResolvedModel resolve_target_model(
       std::string_view requested_model, std::string_view request_path = {},
-      const HeaderValueLookupFn &get_header = {}) const;
+      const HeaderValueLookupFn &get_header = {},
+      bool check_admission = false) const;
 
   [[nodiscard]] RequestPriority classify_request_priority(
       const ModelInstance &target, std::string_view requested_model = {},
       const HeaderValueLookupFn &get_header = {}) const;
 
   [[nodiscard]] nlohmann::json build_model_object(const ModelInstance &m) const;
+  [[nodiscard]] nlohmann::json
+  build_yielded_model_object(const YieldedModelEntry &y) const;
 
   [[nodiscard]] static bool
   constant_time_equals(std::string_view a, std::string_view b) noexcept;

@@ -2211,9 +2211,19 @@ public:
         return UINT64_MAX;
       }
       const auto snap = uma_arbiter->snapshot();
-      return (snap.effective_budget_bytes > snap.pinned_bytes)
-                 ? (snap.effective_budget_bytes - snap.pinned_bytes)
-                 : 0ULL;
+      const std::uint64_t non_pinned =
+          (snap.effective_budget_bytes > snap.pinned_bytes)
+              ? (snap.effective_budget_bytes - snap.pinned_bytes)
+              : 0ULL;
+      if (snap.host_guard_enabled) {
+        if (snap.pressure_level == UmaPressureLevel::Hard ||
+            snap.pressure_level == UmaPressureLevel::Emergency) {
+          return 0ULL;
+        }
+        return std::min<std::uint64_t>(non_pinned,
+                                       snap.host_free_headroom_bytes);
+      }
+      return non_pinned;
     }();
     const std::uint64_t effective_opt_budget_bytes =
         options.memory_budget_bytes > 0ULL
@@ -2762,6 +2772,20 @@ public:
           "native Qwen load exceeds Metal working-set budget: required=" +
           std::to_string(budget.required_bytes) +
           " available=" + std::to_string(budget.available_bytes));
+    if (options.uma_arbiter != nullptr) {
+      const auto host_snap = options.uma_arbiter->snapshot();
+      if (host_snap.host_guard_enabled &&
+          (host_snap.pressure_level == UmaPressureLevel::Hard ||
+           host_snap.pressure_level == UmaPressureLevel::Emergency ||
+           budget.required_bytes > host_snap.host_free_headroom_bytes)) {
+        throw std::runtime_error(
+            "native Qwen load blocked by host UMA memory pressure (" +
+            std::string(uma_pressure_level_name(host_snap.pressure_level)) +
+            "): required=" + std::to_string(budget.required_bytes) +
+            " headroom=" +
+            std::to_string(host_snap.host_free_headroom_bytes));
+      }
+    }
 
     const LoadProgressTracker progress_tracker(options.progress_callback);
     const bool has_companion_artifact =

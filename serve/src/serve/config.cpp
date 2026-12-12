@@ -677,6 +677,16 @@ void validate_serve_config(const ServeConfig &config) {
   if (config.max_output_tokens < 0) {
     throw std::invalid_argument("max_output_tokens must be non-negative");
   }
+  if (!omlx::m5::parse_uma_guard_tier(config.memory_guard_tier).has_value()) {
+    throw std::invalid_argument(
+        "--memory-guard-tier must be safe, balanced, aggressive, or custom");
+  }
+  if (config.memory_guard_custom_ceiling_gb.has_value() &&
+      (*config.memory_guard_custom_ceiling_gb <= 0.0 ||
+       !std::isfinite(*config.memory_guard_custom_ceiling_gb))) {
+    throw std::invalid_argument(
+        "--memory-guard-custom-ceiling-gb must be positive");
+  }
   static_cast<void>(parse_prompt_lookup_mode(config.prompt_lookup));
   for (const auto &[tier, budget] : config.thinking_effort_budgets) {
     if (budget < 0) {
@@ -977,6 +987,9 @@ void apply_model_override(ModelServeConfig &m, const ServeConfig &config,
   }
   if (ov->max_output_tokens.has_value()) {
     m.max_output_tokens = *ov->max_output_tokens;
+  }
+  if (ov->pinned.has_value()) {
+    m.pinned = *ov->pinned;
   }
 }
 
@@ -1573,6 +1586,7 @@ SidecarModelOverride parse_sidecar_model_override(const toml::table &entry,
     }
     ov.max_output_tokens = static_cast<std::int32_t>(*v);
   }
+  read_toml_optional_bool_or_on_off(entry, "pinned", ov.pinned);
   return ov;
 }
 
@@ -1645,6 +1659,9 @@ void apply_library_entry_overrides(ModelServeConfig &m,
   }
   const auto overrides = parse_sidecar_model_override(values, "App model");
   apply_model_override(m, config, &overrides, false);
+  if (entry.contains("pinned") && entry.at("pinned").is_boolean()) {
+    m.pinned = entry.at("pinned").get<bool>();
+  }
   if (const auto path = values["chat_template"].value<std::string>()) {
     m.chat_template = *path;
   }
@@ -2379,6 +2396,19 @@ void apply_serve_toml_table(const toml::table &tbl, ServeConfig &config,
         config.idle_timeout_seconds = static_cast<std::uint64_t>(*v);
       }
     }
+    read_toml_bool_or_on_off(*engine, "memory_guard_enabled",
+                              config.memory_guard_enabled);
+    if (const auto v = read_toml_optional_string(*engine, "memory_guard_tier")) {
+      config.memory_guard_tier = *v;
+    }
+    read_toml_optional_double(*engine, "memory_guard_custom_ceiling_gb",
+                              config.memory_guard_custom_ceiling_gb);
+    if (const auto v =
+            (*engine)["auto_restore_cooldown_seconds"].value<std::int64_t>()) {
+      if (*v >= 0) {
+        config.auto_restore_cooldown_seconds = static_cast<std::uint64_t>(*v);
+      }
+    }
     if (const auto v = (*engine)["initial_cache_blocks"].value<std::int64_t>()) {
       if (*v >= 0) {
         config.initial_cache_blocks = static_cast<std::uint32_t>(*v);
@@ -2864,6 +2894,7 @@ void apply_serve_toml_table(const toml::table &tbl, ServeConfig &config,
                      &m.rope_yarn_beta_slow_explicit);
     read_toml_double(entry, "rope_yarn_mscale", m.rope_yarn_mscale,
                      &m.rope_yarn_mscale_explicit);
+    read_toml_bool_or_on_off(entry, "pinned", m.pinned);
     if (m.model_dir.empty()) {
       throw std::invalid_argument(std::string(section) +
                                   " entry is missing required 'model_dir'");
@@ -3064,6 +3095,16 @@ std::string serialize_serve_config_to_toml(const ServeConfig &config) {
   out << "long_prompt_handling = "
       << escape_toml_string(config.long_prompt_handling) << "\n";
   out << "idle_timeout_seconds = " << config.idle_timeout_seconds << "\n";
+  out << "memory_guard_enabled = "
+      << (config.memory_guard_enabled ? "true" : "false") << "\n";
+  out << "memory_guard_tier = "
+      << escape_toml_string(config.memory_guard_tier) << "\n";
+  if (config.memory_guard_custom_ceiling_gb.has_value()) {
+    out << "memory_guard_custom_ceiling_gb = "
+        << *config.memory_guard_custom_ceiling_gb << "\n";
+  }
+  out << "auto_restore_cooldown_seconds = "
+      << config.auto_restore_cooldown_seconds << "\n";
   out << "initial_cache_blocks = " << config.initial_cache_blocks << "\n";
   out << "embedding_batch_size = " << config.embedding_batch_size << "\n";
   out << "kv_accel_mode = "
@@ -3158,6 +3199,9 @@ std::string serialize_serve_config_to_toml(const ServeConfig &config) {
       out << "rope_scaling_mode = "
           << escape_toml_string(rope_scaling_mode_to_string(m.rope_scaling_mode))
           << "\n";
+      if (m.pinned) {
+        out << "pinned = true\n";
+      }
       if (m.rope_yarn_factor > 0.0) {
         out << "rope_yarn_factor = " << m.rope_yarn_factor << "\n";
       }
@@ -3544,6 +3588,15 @@ ServeConfig parse_serve_config(int argc, char **argv) {
       config.cli_prefill_workspace_mode_override = true;
     } else if (flag == "--idle-timeout") {
       config.idle_timeout_seconds = static_cast<std::uint64_t>(parse_u32_arg(next_val(), flag));
+    } else if (flag == "--memory-guard") {
+      config.memory_guard_enabled = parse_on_off(next_val(), flag);
+    } else if (flag == "--memory-guard-tier") {
+      config.memory_guard_tier = std::string(next_val());
+    } else if (flag == "--memory-guard-custom-ceiling-gb") {
+      config.memory_guard_custom_ceiling_gb = parse_double_arg(next_val(), flag);
+    } else if (flag == "--auto-restore-cooldown-seconds") {
+      config.auto_restore_cooldown_seconds =
+          static_cast<std::uint64_t>(parse_u32_arg(next_val(), flag));
     } else if (flag == "--initial-cache-blocks") {
       config.initial_cache_blocks = parse_u32_arg(next_val(), flag);
     } else if (flag == "--embedding-batch-size") {

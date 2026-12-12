@@ -523,4 +523,8 @@ private:
   std::unique_ptr<Impl> impl_;
 };
 
+// Queries MTLCreateSystemDefaultDevice().recommendedMaxWorkingSetSize once
+// without creating a full MetalContext. Returns 0 when no Metal device exists.
+[[nodiscard]] std::uint64_t query_metal_recommended_max_working_set_bytes() noexcept;
+
 } // namespace omlx::m5

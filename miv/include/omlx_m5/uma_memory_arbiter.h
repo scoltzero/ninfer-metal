@@ -1,12 +1,15 @@
 #pragma once
 
 #include <atomic>
+#include <chrono>
 #include <condition_variable>
 #include <cstdint>
 #include <functional>
 #include <memory>
 #include <mutex>
+#include <optional>
 #include <string>
+#include <string_view>
 #include <thread>
 #include <unordered_map>
 
@@ -29,6 +32,51 @@ namespace omlx::m5 {
 // on macOS as a real-world OS safety guard alongside ledger accounting.
 [[nodiscard]] std::uint64_t process_physical_footprint_bytes() noexcept;
 
+enum class UmaGuardTier : std::uint8_t {
+  Safe = 0,
+  Balanced = 1,
+  Aggressive = 2,
+  Custom = 3,
+};
+
+enum class UmaPressureLevel : std::uint8_t {
+  Ok = 0,
+  Soft = 1,
+  Hard = 2,
+  Emergency = 3,
+};
+
+[[nodiscard]] const char *uma_guard_tier_name(UmaGuardTier tier) noexcept;
+[[nodiscard]] std::optional<UmaGuardTier>
+parse_uma_guard_tier(std::string_view name) noexcept;
+[[nodiscard]] const char *uma_pressure_level_name(UmaPressureLevel level) noexcept;
+
+struct HostMemoryStats {
+  std::uint64_t total_ram_bytes = 0;
+  std::uint64_t free_bytes = 0;
+  std::uint64_t inactive_bytes = 0;
+  std::uint64_t external_bytes = 0;
+  std::uint64_t active_bytes = 0;
+  std::uint64_t wired_bytes = 0;
+  std::uint64_t compressed_bytes = 0;
+  std::uint64_t own_phys_footprint_bytes = 0;
+  std::uint64_t own_graphics_footprint_bytes = 0;
+  std::uint64_t metal_cap_bytes = 0;
+  int os_memory_pressure_level = 0; // 0=normal, 1=warn, 2=critical
+  bool valid = false;
+};
+
+using HostMemorySampler = std::function<HostMemoryStats()>;
+
+[[nodiscard]] HostMemoryStats sample_host_memory_stats() noexcept;
+
+struct UmaHostGuardConfig {
+  bool enabled = false;
+  UmaGuardTier tier = UmaGuardTier::Balanced;
+  std::optional<std::uint64_t> custom_ceiling_bytes;
+  HostMemorySampler sampler; // empty => real sample_host_memory_stats()
+};
+
 struct UmaMemorySnapshot {
   std::uint64_t total_budget_bytes = 0;
   std::uint64_t effective_budget_bytes = 0;
@@ -39,6 +87,20 @@ struct UmaMemorySnapshot {
   std::uint64_t free_headroom_bytes = 0;
   std::uint64_t process_footprint_bytes = 0;
   bool above_high_watermark = false;
+
+  // Dynamic 3-ceiling host guard telemetry (populated when host_guard_enabled).
+  std::uint64_t static_ceiling_bytes = 0;
+  std::uint64_t dynamic_ceiling_bytes = 0;
+  std::uint64_t metal_cap_effective_bytes = 0;
+  std::uint64_t abort_limit_bytes = 0;
+  std::uint64_t own_phys_footprint_bytes = 0;
+  std::uint64_t own_graphics_footprint_bytes = 0;
+  std::uint64_t release_credit_bytes = 0;
+  std::uint64_t host_free_headroom_bytes = 0;
+  UmaPressureLevel pressure_level = UmaPressureLevel::Ok;
+  int os_pressure_level = 0;
+  bool host_guard_enabled = false;
+  UmaGuardTier tier = UmaGuardTier::Balanced;
 };
 
 struct UmaMemoryClientCallbacks {
@@ -108,6 +170,21 @@ public:
     return low_watermark_bytes_;
   }
 
+  // Configures the host-level 3-ceiling dynamic guard & hysteresis.
+  void configure_host_guard(UmaHostGuardConfig config);
+  void record_memory_release(std::uint64_t freed_bytes) noexcept;
+  void set_pressure_callback(std::function<void(UmaPressureLevel, int)> cb);
+  void start_os_pressure_monitor();
+  void stop_os_pressure_monitor();
+
+  // Evaluates current host pressure (updates hysteresis state such as
+  // consecutive over-abort counts and release credit decay).
+  [[nodiscard]] UmaPressureLevel
+  evaluate_pressure(UmaMemorySnapshot *out_snapshot = nullptr);
+  [[nodiscard]] UmaPressureLevel last_pressure_level() const noexcept {
+    return last_pressure_level_.load(std::memory_order_acquire);
+  }
+
   [[nodiscard]] UmaMemorySnapshot snapshot() const noexcept;
   [[nodiscard]] bool above_high_watermark() const noexcept {
     return snapshot().above_high_watermark;
@@ -144,6 +221,9 @@ public:
     return reserve_reclaim_events_.load(std::memory_order_relaxed);
   }
 
+  struct PressureMonitorState;
+  void on_os_pressure_event(int os_level) noexcept;
+
 private:
   struct ClientEntry {
     std::uint32_t id = 0;
@@ -151,12 +231,34 @@ private:
     UmaMemoryClientCallbacks callbacks;
   };
 
+  struct HostGuardMetrics {
+    std::uint64_t static_ceiling_bytes = 0;
+    std::uint64_t dynamic_ceiling_bytes = 0;
+    std::uint64_t metal_cap_effective_bytes = 0;
+    std::uint64_t effective_budget_bytes = 0;
+    std::uint64_t abort_limit_bytes = 0;
+    std::uint64_t own_phys_footprint_bytes = 0;
+    std::uint64_t own_graphics_footprint_bytes = 0;
+    std::uint64_t release_credit_bytes = 0;
+    std::uint64_t host_free_headroom_bytes = 0;
+    UmaPressureLevel pressure_level = UmaPressureLevel::Ok;
+    int os_pressure_level = 0;
+    UmaGuardTier tier = UmaGuardTier::Balanced;
+    bool valid = false;
+  };
+
+  [[nodiscard]] HostGuardMetrics
+  compute_host_guard_metrics(std::uint64_t tracked_used,
+                             bool update_hysteresis) const noexcept;
+
   [[nodiscard]] UmaMemorySnapshot
-  snapshot_with_transient(std::uint64_t transient) const noexcept;
+  snapshot_with_transient(std::uint64_t transient,
+                          bool update_hysteresis = false) const noexcept;
   void release_transient_pinned(std::uint64_t bytes) noexcept;
   void drain_worker_loop();
 
   std::uint64_t total_budget_bytes_ = 0;
+  bool explicit_budget_ = false;
   std::uint64_t physical_ram_bytes_ = 0;
   std::uint64_t high_watermark_bytes_ = 0;
   std::uint64_t low_watermark_bytes_ = 0;
@@ -164,6 +266,21 @@ private:
   mutable std::mutex mu_;
   std::unordered_map<std::uint32_t, std::shared_ptr<const ClientEntry>> clients_;
   std::uint32_t next_client_id_ = 1;
+
+  mutable std::mutex guard_mu_;
+  UmaHostGuardConfig host_guard_;
+  mutable std::uint64_t release_credit_bytes_ = 0;
+  std::chrono::steady_clock::time_point release_credit_ts_{};
+  mutable std::uint64_t release_credit_baseline_phys_ = 0;
+  mutable std::uint64_t last_own_phys_bytes_ = 0;
+  mutable std::uint32_t consecutive_over_abort_ = 0;
+  std::function<void(UmaPressureLevel, int)> pressure_callback_;
+
+  std::atomic<int> os_pressure_level_{0};
+  mutable std::atomic<UmaPressureLevel> last_pressure_level_{UmaPressureLevel::Ok};
+
+  std::mutex monitor_mu_;
+  std::shared_ptr<PressureMonitorState> monitor_state_;
 
   std::atomic<std::uint32_t> registered_clients_{0};
   std::atomic<std::uint64_t> transient_pinned_bytes_{0};

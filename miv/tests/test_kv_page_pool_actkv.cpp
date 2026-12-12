@@ -1117,11 +1117,130 @@ void test_concurrent_pinned_reservations() {
   expect(arbiter.snapshot().pinned_bytes == 0, "reservation and client fully released");
 }
 
+void test_uma_host_guard_three_ceilings_and_pressure() {
+  constexpr std::uint64_t kGiB = 1ULL << 30;
+  struct MockHost {
+    HostMemoryStats stats{};
+  } mock;
+  mock.stats.total_ram_bytes = 256ULL * kGiB;
+  mock.stats.metal_cap_bytes = 243ULL * kGiB;
+  mock.stats.valid = true;
+
+  // Verify Safe / Balanced / Aggressive / Custom static reserves.
+  {
+    UmaMemoryArbiter arb;
+    arb.configure_host_guard(UmaHostGuardConfig{
+        .enabled = true,
+        .tier = UmaGuardTier::Safe,
+        .sampler = [&] { return mock.stats; },
+    });
+    mock.stats.own_phys_footprint_bytes = 10ULL * kGiB;
+    mock.stats.free_bytes = 240ULL * kGiB;
+    const auto s_safe = arb.snapshot();
+    expect(s_safe.static_ceiling_bytes == 240ULL * kGiB,
+           "Safe tier reserves max 16 GiB on 256 GiB host");
+
+    arb.configure_host_guard(UmaHostGuardConfig{
+        .enabled = true,
+        .tier = UmaGuardTier::Aggressive,
+        .sampler = [&] { return mock.stats; },
+    });
+    const auto s_agg = arb.snapshot();
+    expect(s_agg.static_ceiling_bytes == 252ULL * kGiB,
+           "Aggressive tier reserves max 4 GiB on 256 GiB host");
+
+    arb.configure_host_guard(UmaHostGuardConfig{
+        .enabled = true,
+        .tier = UmaGuardTier::Custom,
+        .custom_ceiling_bytes = 200ULL * kGiB,
+        .sampler = [&] { return mock.stats; },
+    });
+    const auto s_custom = arb.snapshot();
+    expect(s_custom.static_ceiling_bytes == 200ULL * kGiB,
+           "Custom tier respects explicit ceiling");
+  }
+
+  // Verify dynamic ceiling drops under external pressure, release credit
+  // gives temporary headroom & decays, and Emergency requires 3 consecutive
+  // over-abort polls or OS CRITICAL.
+  UmaMemoryArbiter arb;
+  arb.configure_host_guard(UmaHostGuardConfig{
+      .enabled = true,
+      .tier = UmaGuardTier::Balanced, // 8 GiB reserve, 0.25 active reclaim
+      .sampler = [&] { return mock.stats; },
+  });
+
+  // Balanced pressure transitions:
+  mock.stats.own_phys_footprint_bytes = 92ULL * kGiB;
+  mock.stats.own_graphics_footprint_bytes = 88ULL * kGiB; // own_cpu = 4 GiB
+  mock.stats.free_bytes = 15ULL * kGiB;
+  mock.stats.inactive_bytes = 2ULL * kGiB;
+  mock.stats.external_bytes = 2ULL * kGiB;
+  mock.stats.active_bytes = 4ULL * kGiB; // own_cpu=4 => other active = 0
+  // dynamic = 92 + 15 + 2 - 8 = 101 GiB => 92/101 = 91.1% => Soft
+  UmaMemorySnapshot snap{};
+  auto lvl = arb.evaluate_pressure(&snap);
+  expect(snap.dynamic_ceiling_bytes == 101ULL * kGiB,
+         "dynamic_ceiling matches 3-ceiling formula");
+  expect(snap.metal_cap_effective_bytes == (243ULL + 4ULL) * kGiB,
+         "metal_cap_effective adds own_cpu to metal cap");
+  expect(lvl == UmaPressureLevel::Soft, "91% usage hits Soft pressure");
+
+  // Push free down to 4 GiB -> dynamic = 92 + 4 + 2 - 8 = 90 GiB -> Hard, NOT Emergency
+  mock.stats.free_bytes = 4ULL * kGiB;
+  lvl = arb.evaluate_pressure(&snap);
+  expect(lvl == UmaPressureLevel::Hard,
+         "dynamic ceiling contraction alone stops at Hard, not Emergency");
+
+  // Record 20 GiB release: temporarily adds +20 GiB credit while own_phys lags
+  arb.record_memory_release(20ULL * kGiB);
+  lvl = arb.evaluate_pressure(&snap);
+  expect(snap.release_credit_bytes == 20ULL * kGiB &&
+             snap.dynamic_ceiling_bytes == 110ULL * kGiB &&
+             lvl == UmaPressureLevel::Ok,
+         "release_credit grants temporary headroom until kernel accounting catches up");
+
+  // Kernel catches up by 15 GiB (92 -> 77 GiB): credit decays from 20 -> 5 GiB
+  mock.stats.own_phys_footprint_bytes = 77ULL * kGiB;
+  lvl = arb.evaluate_pressure(&snap);
+  expect(snap.release_credit_bytes == 5ULL * kGiB,
+         "release_credit decays proportionally as phys_footprint drops");
+
+  // Hysteresis for abort_limit breach: 3 consecutive polls required at exact
+  // abort_limit (243 GiB), whereas +1 GiB (> 512 MiB margin) escalates immediately.
+  mock.stats.own_phys_footprint_bytes = 50ULL * kGiB;
+  mock.stats.own_graphics_footprint_bytes = 50ULL * kGiB;
+  mock.stats.free_bytes = 243ULL * kGiB;
+  expect(arb.evaluate_pressure(&snap) == UmaPressureLevel::Ok, "reset streak");
+  mock.stats.own_phys_footprint_bytes = 243ULL * kGiB;
+  mock.stats.own_graphics_footprint_bytes = 243ULL * kGiB;
+  expect(arb.evaluate_pressure(&snap) == UmaPressureLevel::Hard,
+         "poll 1 at abort_limit is Hard");
+  expect(arb.evaluate_pressure(&snap) == UmaPressureLevel::Hard,
+         "poll 2 at abort_limit is Hard");
+  expect(arb.evaluate_pressure(&snap) == UmaPressureLevel::Emergency,
+         "poll 3 consecutive at abort_limit escalates to Emergency");
+  mock.stats.own_phys_footprint_bytes = 50ULL * kGiB;
+  mock.stats.own_graphics_footprint_bytes = 50ULL * kGiB;
+  expect(arb.evaluate_pressure(&snap) == UmaPressureLevel::Ok, "reset streak 2");
+  mock.stats.own_phys_footprint_bytes = 244ULL * kGiB;
+  mock.stats.own_graphics_footprint_bytes = 244ULL * kGiB;
+  expect(arb.evaluate_pressure(&snap) == UmaPressureLevel::Emergency,
+         "spike above abort_limit + margin escalates to Emergency immediately");
+
+  // OS CRITICAL escalates immediately
+  mock.stats.own_phys_footprint_bytes = 50ULL * kGiB;
+  mock.stats.os_memory_pressure_level = 2;
+  expect(arb.evaluate_pressure(&snap) == UmaPressureLevel::Emergency,
+         "OS CRITICAL immediately triggers Emergency");
+}
+
 } // namespace
 
 int main() {
   try {
     test_concurrent_pinned_reservations();
+    test_uma_host_guard_three_ceilings_and_pressure();
     auto ctx = MetalContext::create();
     test_decoupled_compaction_and_tail_invariance(ctx, KvStorageFormat::BFloat16);
     test_decoupled_compaction_and_tail_invariance(

@@ -24,6 +24,13 @@ pub struct MivStreamHandle {
 }
 
 pub const MIV_BRIDGE_OK: i32 = 0;
+pub const MIV_BRIDGE_ERR_MODEL_YIELDED: i32 = 5;
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ResolveModelOutcome {
+    Loaded(String),
+    Yielded(String),
+}
 
 #[repr(C)]
 pub struct MivHeaderPair {
@@ -368,6 +375,12 @@ extern "C" {
         out_resolved_id: *mut *mut c_char,
         out_resolved_id_len: *mut usize,
         out_priority: *mut u8,
+        out_error: *mut MivStructuredErrorOut,
+    ) -> i32;
+    fn miv_bridge_wake_yielded_model(
+        ctx: *mut MivGatewayContext,
+        model_id: *const c_char,
+        model_id_len: usize,
         out_error: *mut MivStructuredErrorOut,
     ) -> i32;
     fn miv_bridge_models_generation(ctx: *const MivGatewayContext) -> u64;
@@ -905,8 +918,8 @@ impl Bridge {
     }
 
     /// Resolves a requested model name (aliases, fast_model, fallback file,
-    /// single-model default, `claude-*` on /v1/messages) to a loaded model id.
-    pub fn resolve_model(&self, requested: &str, path: &str, headers: &http::HeaderMap) -> Result<String, StructuredError> {
+    /// single-model default, `claude-*` on /v1/messages) to a loaded or yielded model id.
+    pub fn resolve_model(&self, requested: &str, path: &str, headers: &http::HeaderMap) -> Result<ResolveModelOutcome, StructuredError> {
         let hp = HeaderPairs::from_http(headers);
         let mut out: *mut c_char = ptr::null_mut();
         let mut len = 0usize;
@@ -928,8 +941,29 @@ impl Bridge {
             )
         };
         let id = unsafe { take_c_string(out, len) };
+        if rc == MIV_BRIDGE_ERR_MODEL_YIELDED {
+            unsafe { miv_structured_error_out_free(&mut err) };
+            return id
+                .map(ResolveModelOutcome::Yielded)
+                .ok_or_else(StructuredError::internal);
+        }
         unsafe { finish_submit(rc, MivPreparedSubmitOut::default(), ptr::null_mut(), err) }?;
-        id.ok_or_else(StructuredError::internal)
+        id.map(ResolveModelOutcome::Loaded)
+            .ok_or_else(StructuredError::internal)
+    }
+
+    pub fn wake_yielded_model(&self, model_id: &str) -> Result<(), StructuredError> {
+        let mut err = MivStructuredErrorOut::default();
+        let rc = unsafe {
+            miv_bridge_wake_yielded_model(
+                self.ctx,
+                model_id.as_ptr().cast(),
+                model_id.len(),
+                &mut err,
+            )
+        };
+        unsafe { finish_submit(rc, MivPreparedSubmitOut::default(), ptr::null_mut(), err) }?;
+        Ok(())
     }
 
     pub fn models_generation(&self) -> u64 {
@@ -1086,7 +1120,7 @@ impl Bridge {
 }
 
 impl StructuredError {
-    fn internal() -> Self {
+    pub fn internal() -> Self {
         Self {
             http_status: 500,
             error_type: "server_error".into(),

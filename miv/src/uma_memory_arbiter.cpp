@@ -1,24 +1,121 @@
 #include "omlx_m5/uma_memory_arbiter.h"
+#include "omlx_m5/metal.h"
 
 #ifdef __APPLE__
+#include <dispatch/dispatch.h>
 #include <mach/mach.h>
 #include <sys/sysctl.h>
 #endif
 
 #include <algorithm>
+#include <cctype>
 #include <cmath>
+#include <limits>
 #include <utility>
 #include <vector>
 
 namespace omlx::m5 {
 
+namespace {
+
+[[nodiscard]] constexpr std::uint64_t sat_sub(std::uint64_t a,
+                                              std::uint64_t b) noexcept {
+  return (a > b) ? (a - b) : 0ULL;
+}
+
+[[nodiscard]] constexpr std::uint64_t sat_add(std::uint64_t a,
+                                              std::uint64_t b) noexcept {
+  constexpr std::uint64_t kMax = std::numeric_limits<std::uint64_t>::max();
+  return (b > kMax - a) ? kMax : (a + b);
+}
+
+[[nodiscard]] bool ascii_iequals(std::string_view a,
+                                 std::string_view b) noexcept {
+  if (a.size() != b.size()) {
+    return false;
+  }
+  for (std::size_t i = 0; i < a.size(); ++i) {
+    if (std::tolower(static_cast<unsigned char>(a[i])) !=
+        std::tolower(static_cast<unsigned char>(b[i]))) {
+      return false;
+    }
+  }
+  return true;
+}
+
+#ifdef __APPLE__
+[[nodiscard]] std::optional<std::uint64_t>
+query_sysctl_u64(const char *name) noexcept {
+  std::uint64_t val64 = 0ULL;
+  std::size_t len = sizeof(val64);
+  if (::sysctlbyname(name, &val64, &len, nullptr, 0) == 0) {
+    if (len == sizeof(std::uint64_t)) {
+      return val64;
+    }
+    if (len == sizeof(std::uint32_t)) {
+      std::uint32_t val32 = 0U;
+      std::size_t len32 = sizeof(val32);
+      if (::sysctlbyname(name, &val32, &len32, nullptr, 0) == 0) {
+        return static_cast<std::uint64_t>(val32);
+      }
+    }
+  }
+  return std::nullopt;
+}
+#endif
+
+} // namespace
+
+struct UmaMemoryArbiter::PressureMonitorState {
+  std::mutex mu;
+  UmaMemoryArbiter *arbiter = nullptr;
+#ifdef __APPLE__
+  dispatch_source_t source = nullptr;
+#endif
+};
+
+namespace {
+
+#ifdef __APPLE__
+struct PressureMonitorContext {
+  std::shared_ptr<UmaMemoryArbiter::PressureMonitorState> state;
+};
+
+void pressure_monitor_event_handler(void *raw_ctx) {
+  auto *ctx = static_cast<PressureMonitorContext *>(raw_ctx);
+  if (ctx == nullptr || ctx->state == nullptr) {
+    return;
+  }
+  unsigned long flags = 0UL;
+  {
+    std::scoped_lock lock(ctx->state->mu);
+    if (ctx->state->arbiter == nullptr || ctx->state->source == nullptr) {
+      return;
+    }
+    flags = dispatch_source_get_data(ctx->state->source);
+    int lvl = 0;
+    if ((flags & DISPATCH_MEMORYPRESSURE_CRITICAL) != 0UL) {
+      lvl = 2;
+    } else if ((flags & DISPATCH_MEMORYPRESSURE_WARN) != 0UL) {
+      lvl = 1;
+    } else if ((flags & DISPATCH_MEMORYPRESSURE_NORMAL) != 0UL) {
+      lvl = 0;
+    }
+    ctx->state->arbiter->on_os_pressure_event(lvl);
+  }
+}
+
+void pressure_monitor_finalizer(void *raw_ctx) {
+  delete static_cast<PressureMonitorContext *>(raw_ctx);
+}
+#endif
+
+} // namespace
+
 std::uint64_t detect_physical_memory_bytes() noexcept {
 #ifdef __APPLE__
-  std::uint64_t memsize = 0;
-  std::size_t len = sizeof(memsize);
-  if (::sysctlbyname("hw.memsize", &memsize, &len, nullptr, 0) == 0 &&
-      memsize > 0ULL) {
-    return memsize;
+  if (const auto v = query_sysctl_u64("hw.memsize"); v.has_value() && *v > 0ULL) {
+    return *v;
   }
 #endif
   return 0ULL;
@@ -65,6 +162,112 @@ std::uint64_t process_physical_footprint_bytes() noexcept {
   return 0ULL;
 }
 
+const char *uma_guard_tier_name(UmaGuardTier tier) noexcept {
+  switch (tier) {
+  case UmaGuardTier::Safe:
+    return "safe";
+  case UmaGuardTier::Balanced:
+    return "balanced";
+  case UmaGuardTier::Aggressive:
+    return "aggressive";
+  case UmaGuardTier::Custom:
+    return "custom";
+  }
+  return "balanced";
+}
+
+std::optional<UmaGuardTier>
+parse_uma_guard_tier(std::string_view name) noexcept {
+  if (ascii_iequals(name, "safe")) {
+    return UmaGuardTier::Safe;
+  }
+  if (ascii_iequals(name, "balanced")) {
+    return UmaGuardTier::Balanced;
+  }
+  if (ascii_iequals(name, "aggressive")) {
+    return UmaGuardTier::Aggressive;
+  }
+  if (ascii_iequals(name, "custom")) {
+    return UmaGuardTier::Custom;
+  }
+  return std::nullopt;
+}
+
+const char *uma_pressure_level_name(UmaPressureLevel level) noexcept {
+  switch (level) {
+  case UmaPressureLevel::Ok:
+    return "ok";
+  case UmaPressureLevel::Soft:
+    return "soft";
+  case UmaPressureLevel::Hard:
+    return "hard";
+  case UmaPressureLevel::Emergency:
+    return "emergency";
+  }
+  return "ok";
+}
+
+HostMemoryStats sample_host_memory_stats() noexcept {
+  HostMemoryStats stats{};
+#ifdef __APPLE__
+  stats.total_ram_bytes = detect_physical_memory_bytes();
+  if (stats.total_ram_bytes == 0ULL) {
+    return stats;
+  }
+
+  vm_statistics64_data_t vm{};
+  mach_msg_type_number_t count = HOST_VM_INFO64_COUNT;
+  if (::host_statistics64(::mach_host_self(), HOST_VM_INFO64,
+                          reinterpret_cast<host_info64_t>(&vm),
+                          &count) == KERN_SUCCESS) {
+    const std::uint64_t page_size =
+        static_cast<std::uint64_t>(vm_kernel_page_size);
+    stats.free_bytes = static_cast<std::uint64_t>(vm.free_count) * page_size;
+    stats.inactive_bytes =
+        static_cast<std::uint64_t>(vm.inactive_count) * page_size;
+    stats.external_bytes =
+        static_cast<std::uint64_t>(vm.external_page_count) * page_size;
+    stats.active_bytes =
+        static_cast<std::uint64_t>(vm.active_count) * page_size;
+    stats.wired_bytes = static_cast<std::uint64_t>(vm.wire_count) * page_size;
+    stats.compressed_bytes =
+        static_cast<std::uint64_t>(vm.compressor_page_count) * page_size;
+    stats.valid = true;
+  }
+
+  task_vm_info_data_t vm_info{};
+  mach_msg_type_number_t task_count = TASK_VM_INFO_COUNT;
+  if (::task_info(::mach_task_self(), TASK_VM_INFO,
+                  reinterpret_cast<task_info_t>(&vm_info),
+                  &task_count) == KERN_SUCCESS) {
+    stats.own_phys_footprint_bytes =
+        static_cast<std::uint64_t>(vm_info.phys_footprint);
+    stats.own_graphics_footprint_bytes =
+        static_cast<std::uint64_t>(vm_info.ledger_tag_graphics_footprint);
+  }
+
+  if (const auto wired_limit_mb = query_sysctl_u64("iogpu.wired_limit_mb");
+      wired_limit_mb.has_value() && *wired_limit_mb > 0ULL) {
+    stats.metal_cap_bytes = *wired_limit_mb * (1ULL << 20);
+  } else {
+    stats.metal_cap_bytes = query_metal_recommended_max_working_set_bytes();
+  }
+
+  if (const auto vm_lvl =
+          query_sysctl_u64("kern.memorystatus_vm_pressure_level");
+      vm_lvl.has_value()) {
+    if (*vm_lvl >= 4ULL) {
+      stats.os_memory_pressure_level = 2;
+    } else if (*vm_lvl >= 2ULL) {
+      stats.os_memory_pressure_level = 1;
+    } else {
+      stats.os_memory_pressure_level = 0;
+    }
+  }
+#endif
+  return stats;
+}
+
 UmaMemoryArbiter::PinnedReservation::PinnedReservation(
     UmaMemoryArbiter *arbiter, std::uint64_t bytes, bool granted) noexcept
     : arbiter_(arbiter), bytes_(bytes), granted_(granted) {}
@@ -101,7 +304,8 @@ void UmaMemoryArbiter::PinnedReservation::release() noexcept {
 UmaMemoryArbiter::UmaMemoryArbiter(std::uint64_t total_budget_bytes,
                                    double high_watermark_ratio,
                                    double low_watermark_ratio)
-    : physical_ram_bytes_(detect_physical_memory_bytes()) {
+    : explicit_budget_(total_budget_bytes > 0ULL),
+      physical_ram_bytes_(detect_physical_memory_bytes()) {
   total_budget_bytes_ = (total_budget_bytes > 0ULL)
                             ? total_budget_bytes
                             : default_uma_memory_budget_bytes();
@@ -127,6 +331,7 @@ UmaMemoryArbiter::UmaMemoryArbiter(std::uint64_t total_budget_bytes,
 }
 
 UmaMemoryArbiter::~UmaMemoryArbiter() {
+  stop_os_pressure_monitor();
   {
     std::scoped_lock lock(drain_mu_);
     stopping_ = true;
@@ -135,6 +340,318 @@ UmaMemoryArbiter::~UmaMemoryArbiter() {
   if (drain_thread_.joinable()) {
     drain_thread_.join();
   }
+}
+
+void UmaMemoryArbiter::configure_host_guard(UmaHostGuardConfig config) {
+  std::scoped_lock lock(guard_mu_);
+  host_guard_ = std::move(config);
+  release_credit_bytes_ = 0ULL;
+  release_credit_ts_ = {};
+  release_credit_baseline_phys_ = 0ULL;
+  last_own_phys_bytes_ = 0ULL;
+  consecutive_over_abort_ = 0U;
+  last_pressure_level_.store(UmaPressureLevel::Ok, std::memory_order_release);
+}
+
+void UmaMemoryArbiter::record_memory_release(std::uint64_t freed_bytes) noexcept {
+  if (freed_bytes == 0ULL) {
+    return;
+  }
+  std::scoped_lock lock(guard_mu_);
+  if (!host_guard_.enabled) {
+    return;
+  }
+  release_credit_bytes_ = sat_add(release_credit_bytes_, freed_bytes);
+  release_credit_ts_ = std::chrono::steady_clock::now();
+  release_credit_baseline_phys_ = last_own_phys_bytes_;
+}
+
+void UmaMemoryArbiter::set_pressure_callback(
+    std::function<void(UmaPressureLevel, int)> cb) {
+  std::scoped_lock lock(guard_mu_);
+  pressure_callback_ = std::move(cb);
+}
+
+void UmaMemoryArbiter::on_os_pressure_event(int os_level) noexcept {
+  os_pressure_level_.store(os_level, std::memory_order_release);
+  UmaMemorySnapshot snap{};
+  const auto level = evaluate_pressure(&snap);
+  std::function<void(UmaPressureLevel, int)> cb;
+  {
+    std::scoped_lock lock(guard_mu_);
+    cb = pressure_callback_;
+  }
+  if (cb) {
+    try {
+      cb(level, os_level);
+    } catch (...) {
+    }
+  }
+}
+
+void UmaMemoryArbiter::start_os_pressure_monitor() {
+#ifdef __APPLE__
+  std::scoped_lock lock(monitor_mu_);
+  if (monitor_state_ != nullptr) {
+    return;
+  }
+  auto state = std::make_shared<PressureMonitorState>();
+  state->arbiter = this;
+  const unsigned long mask = DISPATCH_MEMORYPRESSURE_NORMAL |
+                             DISPATCH_MEMORYPRESSURE_WARN |
+                             DISPATCH_MEMORYPRESSURE_CRITICAL;
+  dispatch_source_t src = dispatch_source_create(
+      DISPATCH_SOURCE_TYPE_MEMORYPRESSURE, 0, mask,
+      dispatch_get_global_queue(QOS_CLASS_UTILITY, 0));
+  if (src == nullptr) {
+    return;
+  }
+  state->source = src;
+  auto *ctx = new PressureMonitorContext{state};
+  dispatch_set_context(src, ctx);
+  dispatch_source_set_event_handler_f(src, &pressure_monitor_event_handler);
+  dispatch_set_finalizer_f(src, &pressure_monitor_finalizer);
+  dispatch_resume(src);
+  monitor_state_ = std::move(state);
+#endif
+}
+
+void UmaMemoryArbiter::stop_os_pressure_monitor() {
+#ifdef __APPLE__
+  std::shared_ptr<PressureMonitorState> state;
+  {
+    std::scoped_lock lock(monitor_mu_);
+    state = std::move(monitor_state_);
+  }
+  if (state != nullptr) {
+    dispatch_source_t src = nullptr;
+    {
+      std::scoped_lock state_lock(state->mu);
+      state->arbiter = nullptr;
+      src = state->source;
+      state->source = nullptr;
+    }
+    if (src != nullptr) {
+      dispatch_source_cancel(src);
+      dispatch_release(src);
+    }
+  }
+#endif
+}
+
+UmaPressureLevel
+UmaMemoryArbiter::evaluate_pressure(UmaMemorySnapshot *out_snapshot) {
+  const auto snap = snapshot_with_transient(
+      transient_pinned_bytes_.load(std::memory_order_acquire),
+      /*update_hysteresis=*/true);
+  if (out_snapshot != nullptr) {
+    *out_snapshot = snap;
+  }
+  return snap.pressure_level;
+}
+
+UmaMemoryArbiter::HostGuardMetrics
+UmaMemoryArbiter::compute_host_guard_metrics(
+    std::uint64_t tracked_used, bool update_hysteresis) const noexcept {
+  HostGuardMetrics out{};
+  UmaHostGuardConfig cfg;
+  {
+    std::scoped_lock lock(guard_mu_);
+    cfg = host_guard_;
+  }
+  if (!cfg.enabled) {
+    return out;
+  }
+
+  HostMemoryStats stats{};
+  try {
+    stats = cfg.sampler ? cfg.sampler() : sample_host_memory_stats();
+  } catch (...) {
+    return out;
+  }
+  if (!stats.valid || stats.total_ram_bytes == 0ULL) {
+    return out;
+  }
+
+  const std::uint64_t total_ram = stats.total_ram_bytes;
+  constexpr std::uint64_t kGiB = 1ULL << 30;
+  double share = 0.08;
+  std::uint64_t min_reserve = 3ULL * kGiB;
+  std::uint64_t max_reserve = 8ULL * kGiB;
+  double active_reclaim_ratio = 0.25;
+
+  switch (cfg.tier) {
+  case UmaGuardTier::Safe:
+    share = 0.20;
+    min_reserve = 6ULL * kGiB;
+    max_reserve = 16ULL * kGiB;
+    active_reclaim_ratio = 0.00;
+    break;
+  case UmaGuardTier::Balanced:
+    share = 0.08;
+    min_reserve = 3ULL * kGiB;
+    max_reserve = 8ULL * kGiB;
+    active_reclaim_ratio = 0.25;
+    break;
+  case UmaGuardTier::Aggressive:
+    share = 0.02;
+    min_reserve = (3ULL * kGiB) / 2ULL; // 1.5 GiB
+    max_reserve = 4ULL * kGiB;
+    active_reclaim_ratio = 0.50;
+    break;
+  case UmaGuardTier::Custom:
+    share = 0.0;
+    min_reserve = 2ULL * kGiB;
+    max_reserve = 2ULL * kGiB;
+    active_reclaim_ratio = 0.25;
+    break;
+  }
+
+  const std::uint64_t raw_share_reserve =
+      static_cast<std::uint64_t>(static_cast<double>(total_ram) * share);
+  std::uint64_t tier_reserve =
+      (cfg.tier == UmaGuardTier::Custom)
+          ? (2ULL * kGiB)
+          : std::clamp(raw_share_reserve, min_reserve, max_reserve);
+  if (tier_reserve > total_ram / 2ULL) {
+    tier_reserve = total_ram / 2ULL;
+  }
+
+  std::uint64_t static_ceiling = sat_sub(total_ram, tier_reserve);
+  if (cfg.tier == UmaGuardTier::Custom && cfg.custom_ceiling_bytes.has_value() &&
+      *cfg.custom_ceiling_bytes > 0ULL) {
+    const std::uint64_t custom_cap_guard = sat_sub(total_ram, 2ULL * kGiB);
+    static_ceiling = std::min(*cfg.custom_ceiling_bytes,
+                              custom_cap_guard > 0ULL ? custom_cap_guard
+                                                      : total_ram);
+  }
+
+  const std::uint64_t own_phys = stats.own_phys_footprint_bytes;
+  const std::uint64_t own_gfx = stats.own_graphics_footprint_bytes;
+  const std::uint64_t own_cpu = sat_sub(own_phys, own_gfx);
+  const std::uint64_t extra_external =
+      sat_sub(stats.external_bytes, stats.inactive_bytes);
+  const std::uint64_t reclaimable_file =
+      sat_add(stats.inactive_bytes, extra_external);
+  const std::uint64_t file_active =
+      std::min(stats.active_bytes, extra_external);
+  const std::uint64_t other_active_anon =
+      sat_sub(sat_sub(stats.active_bytes, file_active), own_cpu);
+  const std::uint64_t reclaimable_other_active = static_cast<std::uint64_t>(
+      static_cast<double>(other_active_anon) * active_reclaim_ratio);
+
+  std::uint64_t credit = 0ULL;
+  {
+    std::scoped_lock lock(guard_mu_);
+    last_own_phys_bytes_ = own_phys;
+    if (release_credit_bytes_ > 0ULL) {
+      const auto now = std::chrono::steady_clock::now();
+      if (now - release_credit_ts_ >= std::chrono::seconds(5)) {
+        if (update_hysteresis) {
+          release_credit_bytes_ = 0ULL;
+        }
+        credit = 0ULL;
+      } else {
+        std::uint64_t adjusted = release_credit_bytes_;
+        if (own_phys < release_credit_baseline_phys_) {
+          const std::uint64_t kernel_caught_up =
+              release_credit_baseline_phys_ - own_phys;
+          adjusted = sat_sub(adjusted, kernel_caught_up);
+          if (update_hysteresis) {
+            release_credit_bytes_ = adjusted;
+            release_credit_baseline_phys_ = own_phys;
+          }
+        }
+        credit = adjusted;
+      }
+    }
+  }
+
+  const std::uint64_t raw_dynamic = sat_add(
+      sat_add(sat_add(own_phys, stats.free_bytes),
+              sat_add(reclaimable_file, reclaimable_other_active)),
+      credit);
+  const std::uint64_t dynamic_ceiling = sat_sub(raw_dynamic, tier_reserve);
+
+  const std::uint64_t metal_cap_effective =
+      (stats.metal_cap_bytes > 0ULL)
+          ? sat_add(stats.metal_cap_bytes, own_cpu)
+          : total_ram;
+
+  std::uint64_t eff_budget =
+      std::min({static_ceiling, dynamic_ceiling, metal_cap_effective});
+  if (explicit_budget_ && !cfg.sampler && total_budget_bytes_ > 0ULL) {
+    eff_budget = std::min(eff_budget, total_budget_bytes_);
+  }
+
+  const std::uint64_t abort_limit =
+      std::min(static_ceiling, metal_cap_effective);
+  const std::uint64_t current_usage = std::max(own_phys, tracked_used);
+  const std::uint64_t host_headroom = sat_sub(eff_budget, current_usage);
+
+  const int eff_os_level = std::max(
+      stats.os_memory_pressure_level,
+      cfg.sampler ? 0 : os_pressure_level_.load(std::memory_order_acquire));
+
+  const std::uint64_t soft_threshold =
+      static_cast<std::uint64_t>(static_cast<double>(eff_budget) * 0.85);
+  const std::uint64_t hard_threshold =
+      static_cast<std::uint64_t>(static_cast<double>(eff_budget) * 0.95);
+  const std::uint64_t emergency_margin =
+      std::min<std::uint64_t>(512ULL << 20,
+                              std::max<std::uint64_t>(1ULL << 20,
+                                                      abort_limit / 50ULL));
+
+  std::uint32_t over_abort_streak = 0U;
+  {
+    std::scoped_lock lock(guard_mu_);
+    if (update_hysteresis) {
+      if (current_usage >= abort_limit && abort_limit > 0ULL) {
+        consecutive_over_abort_ =
+            std::min<std::uint32_t>(consecutive_over_abort_ + 1U, 100U);
+      } else {
+        consecutive_over_abort_ = 0U;
+      }
+      over_abort_streak = consecutive_over_abort_;
+    } else {
+      over_abort_streak = (current_usage >= abort_limit && abort_limit > 0ULL)
+                              ? std::max<std::uint32_t>(consecutive_over_abort_,
+                                                          1U)
+                              : 0U;
+    }
+  }
+
+  UmaPressureLevel level = UmaPressureLevel::Ok;
+  if (eff_os_level >= 2 ||
+      (abort_limit > 0ULL &&
+       current_usage >= sat_add(abort_limit, emergency_margin)) ||
+      (abort_limit > 0ULL && current_usage >= abort_limit &&
+       over_abort_streak >= 3U)) {
+    level = UmaPressureLevel::Emergency;
+  } else if (current_usage >= hard_threshold || current_usage >= eff_budget) {
+    level = UmaPressureLevel::Hard;
+  } else if (eff_os_level == 1 || current_usage >= soft_threshold) {
+    level = UmaPressureLevel::Soft;
+  }
+
+  if (update_hysteresis) {
+    last_pressure_level_.store(level, std::memory_order_release);
+  }
+
+  out.static_ceiling_bytes = static_ceiling;
+  out.dynamic_ceiling_bytes = dynamic_ceiling;
+  out.metal_cap_effective_bytes = metal_cap_effective;
+  out.effective_budget_bytes = eff_budget;
+  out.abort_limit_bytes = abort_limit;
+  out.own_phys_footprint_bytes = own_phys;
+  out.own_graphics_footprint_bytes = own_gfx;
+  out.release_credit_bytes = credit;
+  out.host_free_headroom_bytes = host_headroom;
+  out.pressure_level = level;
+  out.os_pressure_level = eff_os_level;
+  out.tier = cfg.tier;
+  out.valid = true;
+  return out;
 }
 
 std::uint32_t UmaMemoryArbiter::register_client(
@@ -178,11 +695,12 @@ void UmaMemoryArbiter::release_transient_pinned(std::uint64_t bytes) noexcept {
 
 UmaMemorySnapshot UmaMemoryArbiter::snapshot() const noexcept {
   return snapshot_with_transient(
-      transient_pinned_bytes_.load(std::memory_order_acquire));
+      transient_pinned_bytes_.load(std::memory_order_acquire),
+      /*update_hysteresis=*/false);
 }
 
 UmaMemorySnapshot UmaMemoryArbiter::snapshot_with_transient(
-    std::uint64_t transient) const noexcept {
+    std::uint64_t transient, bool update_hysteresis) const noexcept {
   std::vector<std::shared_ptr<const ClientEntry>> local_clients;
   {
     std::scoped_lock lock(mu_);
@@ -210,41 +728,70 @@ UmaMemorySnapshot UmaMemoryArbiter::snapshot_with_transient(
   }
 
   const std::uint64_t proc_fp = process_physical_footprint_bytes();
+  const std::uint64_t used = pinned + warm;
+  const HostGuardMetrics hg =
+      compute_host_guard_metrics(used, update_hysteresis);
+
   std::uint64_t eff_budget = total_budget_bytes_;
-  // Safety guard: if host physical RAM is known and non-tracked allocations push
-  // process phys_footprint near 92% of physical RAM, tighten effective headroom
-  // when total_budget_bytes_ >= default host scale (never interfere with small
-  // synthetic unit-test budgets).
-  if (physical_ram_bytes_ > 0ULL && proc_fp > 0ULL &&
-      total_budget_bytes_ >= (physical_ram_bytes_ / 2ULL)) {
+  std::uint64_t eff_high = std::min(high_watermark_bytes_, eff_budget);
+  std::uint64_t eff_low = std::min(low_watermark_bytes_, eff_high);
+  std::uint64_t headroom = (eff_budget > used) ? (eff_budget - used) : 0ULL;
+
+  if (hg.valid) {
+    eff_budget = hg.effective_budget_bytes;
+    eff_high =
+        static_cast<std::uint64_t>(static_cast<double>(eff_budget) * 0.85);
+    eff_low =
+        static_cast<std::uint64_t>(static_cast<double>(eff_budget) * 0.75);
+    headroom = hg.host_free_headroom_bytes;
+  } else if (physical_ram_bytes_ > 0ULL && proc_fp > 0ULL &&
+             total_budget_bytes_ >= (physical_ram_bytes_ / 2ULL)) {
+    // Safety guard: if host physical RAM is known and non-tracked allocations push
+    // process phys_footprint near 92% of physical RAM, tighten effective headroom
+    // when total_budget_bytes_ >= default host scale (never interfere with small
+    // synthetic unit-test budgets).
     const std::uint64_t os_safe_cap = static_cast<std::uint64_t>(
         static_cast<double>(physical_ram_bytes_) * 0.92);
-    const std::uint64_t tracked = pinned + warm;
-    if (proc_fp > tracked) {
-      const std::uint64_t untracked_overhead = proc_fp - tracked;
+    if (proc_fp > used) {
+      const std::uint64_t untracked_overhead = proc_fp - used;
       const std::uint64_t phys_remaining =
           (os_safe_cap > untracked_overhead)
               ? (os_safe_cap - untracked_overhead)
               : 0ULL;
       eff_budget = std::min(eff_budget, phys_remaining);
+      eff_high = std::min(high_watermark_bytes_, eff_budget);
+      eff_low = std::min(low_watermark_bytes_, eff_high);
+      headroom = (eff_budget > used) ? (eff_budget - used) : 0ULL;
     }
   }
 
-  const std::uint64_t used = pinned + warm;
-  const std::uint64_t eff_high = std::min(high_watermark_bytes_, eff_budget);
-  const std::uint64_t headroom =
-      (eff_budget > used) ? (eff_budget - used) : 0ULL;
-
   UmaMemorySnapshot snap{};
-  snap.total_budget_bytes = total_budget_bytes_;
+  snap.total_budget_bytes = hg.valid ? eff_budget : total_budget_bytes_;
   snap.effective_budget_bytes = eff_budget;
   snap.high_watermark_bytes = eff_high;
-  snap.low_watermark_bytes = std::min(low_watermark_bytes_, eff_high);
+  snap.low_watermark_bytes = eff_low;
   snap.pinned_bytes = pinned;
   snap.warm_reclaimable_bytes = warm;
   snap.free_headroom_bytes = headroom;
-  snap.process_footprint_bytes = proc_fp;
+  snap.process_footprint_bytes =
+      hg.valid && hg.own_phys_footprint_bytes > 0ULL ? hg.own_phys_footprint_bytes
+                                                    : proc_fp;
   snap.above_high_watermark = (warm > 0ULL && used > eff_high);
+
+  if (hg.valid) {
+    snap.host_guard_enabled = true;
+    snap.tier = hg.tier;
+    snap.static_ceiling_bytes = hg.static_ceiling_bytes;
+    snap.dynamic_ceiling_bytes = hg.dynamic_ceiling_bytes;
+    snap.metal_cap_effective_bytes = hg.metal_cap_effective_bytes;
+    snap.abort_limit_bytes = hg.abort_limit_bytes;
+    snap.own_phys_footprint_bytes = hg.own_phys_footprint_bytes;
+    snap.own_graphics_footprint_bytes = hg.own_graphics_footprint_bytes;
+    snap.release_credit_bytes = hg.release_credit_bytes;
+    snap.host_free_headroom_bytes = hg.host_free_headroom_bytes;
+    snap.pressure_level = hg.pressure_level;
+    snap.os_pressure_level = hg.os_pressure_level;
+  }
   return snap;
 }
 
@@ -304,6 +851,7 @@ std::uint64_t UmaMemoryArbiter::reclaim_warm(std::uint64_t target_bytes,
 
   if (total_freed > 0ULL) {
     total_reclaimed_bytes_.fetch_add(total_freed, std::memory_order_relaxed);
+    record_memory_release(total_freed);
   }
   return total_freed;
 }
@@ -316,6 +864,9 @@ UmaMemoryArbiter::reserve_pinned(std::uint64_t bytes,
   }
 
   UmaMemorySnapshot snap = snapshot();
+  if (snap.host_guard_enabled && bytes > snap.free_headroom_bytes + snap.warm_reclaimable_bytes) {
+    return PinnedReservation{};
+  }
   if (snap.pinned_bytes > snap.effective_budget_bytes ||
       bytes > snap.effective_budget_bytes - snap.pinned_bytes) {
     return PinnedReservation{};
@@ -357,6 +908,9 @@ UmaMemoryArbiter::reserve_pinned(std::uint64_t bytes,
   auto transient = transient_pinned_bytes_.load(std::memory_order_acquire);
   for (;;) {
     snap = snapshot_with_transient(transient);
+    if (snap.host_guard_enabled && bytes > snap.free_headroom_bytes) {
+      return PinnedReservation{};
+    }
     if (snap.pinned_bytes > snap.effective_budget_bytes ||
         bytes > snap.effective_budget_bytes - snap.pinned_bytes) {
       return PinnedReservation{};

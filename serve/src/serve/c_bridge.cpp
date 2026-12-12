@@ -3453,7 +3453,9 @@ uint64_t miv_bridge_models_generation(const MivGatewayContext *ctx) noexcept {
   }
   try {
     const auto models = ctx->host->models();
-    std::uint64_t h = 0xcbf29ce484222325ULL ^ models.size();
+    const auto yielded = ctx->host->yielded_models();
+    std::uint64_t h =
+        0xcbf29ce484222325ULL ^ (models.size() + (yielded.size() << 16));
     for (const auto &m : models) {
       if (!m) continue;
       for (const unsigned char c : m->id) {
@@ -3722,11 +3724,21 @@ int32_t miv_bridge_resolve_model(
     const auto resolved = ctx->control_plane.resolve_target_model(
         sv_from_c(requested_model, requested_model_len),
         sv_from_c(request_path, request_path_len),
-        make_header_lookup(headers, headers_count));
+        make_header_lookup(headers, headers_count),
+        /*check_admission=*/true);
     if (resolved.model == nullptr) {
+      if (!resolved.yielded_model_id.empty()) {
+        *out_resolved_id =
+            alloc_c_string(resolved.yielded_model_id, out_resolved_id_len);
+        if (out_priority != nullptr) {
+          *out_priority = static_cast<uint8_t>(resolved.priority);
+        }
+        return MIV_BRIDGE_ERR_MODEL_YIELDED;
+      }
       populate_structured_error(out_error, resolved.error_status,
                                 resolved.error_type, resolved.error_code, {},
-                                resolved.error_message);
+                                resolved.error_message,
+                                resolved.retry_after_1s);
       return MIV_BRIDGE_ERR_HTTP_STATUS;
     }
     *out_resolved_id =
@@ -3735,6 +3747,49 @@ int32_t miv_bridge_resolve_model(
       *out_priority = static_cast<uint8_t>(resolved.priority);
     }
     return MIV_BRIDGE_OK;
+  } catch (const std::exception &err) {
+    populate_structured_error(out_error, 500, "server_error", {}, {},
+                              err.what());
+    return MIV_BRIDGE_ERR_INTERNAL;
+  } catch (...) {
+    return MIV_BRIDGE_ERR_INTERNAL;
+  }
+}
+
+int32_t miv_bridge_wake_yielded_model(
+    MivGatewayContext *ctx, const char *model_id, size_t model_id_len,
+    MivStructuredErrorOut *out_error) noexcept {
+  if (out_error != nullptr) {
+    *out_error = MivStructuredErrorOut{};
+  }
+  if (ctx == nullptr || ctx->host == nullptr || model_id == nullptr ||
+      model_id_len == 0) {
+    populate_structured_error(out_error, 400, "invalid_request_error",
+                              "missing_model", "model",
+                              "model id is required to wake yielded model");
+    return MIV_BRIDGE_ERR_INVALID_ARG;
+  }
+  try {
+    const std::string id(model_id, model_id_len);
+    std::string err_msg;
+    int http_status = 500;
+    if (ctx->host->wake_yielded_model(id, &err_msg, &http_status)) {
+      return MIV_BRIDGE_OK;
+    }
+    const int safe_status = http_status >= 400 ? http_status : 503;
+    const std::string_view code =
+        safe_status == 503
+            ? std::string_view("memory_pressure_yielded")
+            : (safe_status == 404 ? std::string_view("model_not_found")
+                                  : std::string_view("model_wake_failed"));
+    const std::string_view err_type =
+        safe_status == 404 ? std::string_view("invalid_request_error")
+                           : std::string_view("server_error");
+    populate_structured_error(out_error, safe_status, err_type, code, {},
+                              err_msg.empty() ? "failed to wake yielded model"
+                                              : err_msg,
+                              safe_status == 503);
+    return MIV_BRIDGE_ERR_HTTP_STATUS;
   } catch (const std::exception &err) {
     populate_structured_error(out_error, 500, "server_error", {}, {},
                               err.what());

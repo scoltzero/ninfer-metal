@@ -1791,17 +1791,59 @@ std::shared_ptr<ModelInstance> MivControlPlane::resolve_model_candidate(
 
 MivResolvedModel MivControlPlane::resolve_target_model(
     std::string_view requested_model, std::string_view request_path,
-    const HeaderValueLookupFn &get_header) const {
+    const HeaderValueLookupFn &get_header, bool check_admission) const {
   (void)request_path;
   const std::string_view requested = trim_ascii_sv(requested_model);
+  const bool paused = check_admission && host_->admission_paused();
+
+  auto check_loaded_admission =
+      [&](std::shared_ptr<ModelInstance> found,
+          std::string_view match_key) -> MivResolvedModel {
+    if (paused) {
+      return MivResolvedModel{
+          .error_status = 503,
+          .error_type = "server_error",
+          .error_code = "memory_pressure_paused",
+          .error_message =
+              "Server temporarily paused new admissions due to host memory pressure",
+          .retry_after_1s = true,
+      };
+    }
+    return MivResolvedModel{
+        .model = found,
+        .priority = classify_request_priority(*found, match_key, get_header),
+    };
+  };
+
+  auto check_yielded_admission =
+      [&](const YieldedModelEntry &y) -> MivResolvedModel {
+    if (paused) {
+      return MivResolvedModel{
+          .error_status = 503,
+          .error_type = "server_error",
+          .error_code = "memory_pressure_yielded",
+          .error_message =
+              "Model '" + y.id +
+              "' is currently yielded under host memory pressure",
+          .retry_after_1s = true,
+      };
+    }
+    return MivResolvedModel{
+        .yielded_model_id = y.id,
+        .priority = RequestPriority::Normal,
+    };
+  };
+
   if (requested.empty()) {
     const auto all = host_->models();
     if (all.size() == 1U) {
-      return MivResolvedModel{
-          .model = all.front(),
-          .priority =
-              classify_request_priority(*all.front(), requested, get_header),
-      };
+      return check_loaded_admission(all.front(), requested);
+    }
+    if (check_admission && all.empty()) {
+      const auto yielded = host_->yielded_models();
+      if (yielded.size() == 1U) {
+        return check_yielded_admission(yielded.front());
+      }
     }
     return MivResolvedModel{
         .error_status = 400,
@@ -1814,10 +1856,7 @@ MivResolvedModel MivControlPlane::resolve_target_model(
 
   const auto policy = read_fallback_policy();
   if (auto found = resolve_model_candidate(requested, policy); found != nullptr) {
-    return MivResolvedModel{
-        .model = found,
-        .priority = classify_request_priority(*found, requested, get_header),
-    };
+    return check_loaded_admission(std::move(found), requested);
   }
 
   // (d) <provider>/<model> prefix stripping: strip first segment and retry (a)-(c)
@@ -1828,19 +1867,19 @@ MivResolvedModel MivControlPlane::resolve_target_model(
     if (!stripped.empty()) {
       if (auto found = resolve_model_candidate(stripped, policy);
           found != nullptr) {
-        return MivResolvedModel{
-            .model = found,
-            .priority = classify_request_priority(*found, stripped, get_header),
-        };
+        return check_loaded_admission(std::move(found), stripped);
       }
     }
   }
 
+  if (check_admission) {
+    if (const auto y = host_->find_yielded_model(requested); y.has_value()) {
+      return check_yielded_admission(*y);
+    }
+  }
+
   if (auto fallback = fallback_model(policy); fallback != nullptr) {
-    return MivResolvedModel{
-        .model = fallback,
-        .priority = classify_request_priority(*fallback, requested, get_header),
-    };
+    return check_loaded_admission(std::move(fallback), requested);
   }
 
   return MivResolvedModel{
@@ -1862,6 +1901,8 @@ nlohmann::json MivControlPlane::build_model_object(const ModelInstance &m) const
       {"alias", m.api_alias},
       {"created", created_ts_},
       {"owned_by", "ninfer-metal"},
+      {"status", "loaded"},
+      {"pinned", m.pinned},
       {"max_model_len", m.max_context},
       {"max_context", m.max_context},
       {"max_concurrency", m.max_concurrency},
@@ -1960,6 +2001,29 @@ nlohmann::json MivControlPlane::build_model_object(const ModelInstance &m) const
   return result;
 }
 
+nlohmann::json MivControlPlane::build_yielded_model_object(
+    const YieldedModelEntry &y) const {
+  return Json{
+      {"id", y.id},
+      {"object", "model"},
+      {"alias", y.api_alias},
+      {"created", created_ts_},
+      {"owned_by", "ninfer-metal"},
+      {"status", "yielded"},
+      {"pinned", y.pinned},
+      {"kvmem_persisted", y.kvmem_persisted},
+      {"auto_restore_eligible", y.auto_restore_eligible},
+      {"yielded_reason", y.reason},
+      {"yielded_at_ms", y.yielded_at_ms},
+      {"estimated_resident_bytes", y.estimated_resident_bytes},
+      {"max_model_len", y.config.max_context},
+      {"max_context", y.config.max_context},
+      {"max_concurrency", y.config.max_concurrency},
+      {"provider_id", y.config.provider},
+      {"model_type", "llm"},
+  };
+}
+
 MivControlResponse
 MivControlPlane::handle_list_models(const MivControlRequest &req) const {
   Json data = Json::array();
@@ -1975,6 +2039,23 @@ MivControlPlane::handle_list_models(const MivControlRequest &req) const {
       alias_obj["id"] = m->api_alias;
       alias_obj["alias_of"] = m->id;
       existing_ids.insert(m->api_alias);
+      data.push_back(std::move(alias_obj));
+    }
+  }
+
+  for (const auto &y : host_->yielded_models()) {
+    if (existing_ids.contains(y.id)) {
+      continue;
+    }
+    Json obj = build_yielded_model_object(y);
+    existing_ids.insert(y.id);
+    data.push_back(obj);
+    if (!y.api_alias.empty() && y.api_alias != y.id &&
+        !existing_ids.contains(y.api_alias)) {
+      Json alias_obj = obj;
+      alias_obj["id"] = y.api_alias;
+      alias_obj["alias_of"] = y.id;
+      existing_ids.insert(y.api_alias);
       data.push_back(std::move(alias_obj));
     }
   }
@@ -2060,14 +2141,14 @@ MivControlPlane::handle_list_models(const MivControlRequest &req) const {
 
 MivControlResponse MivControlPlane::handle_models_status() const {
   Json models = Json::array();
-  const bool pinned_default = (config_.idle_timeout_seconds == 0);
   for (const auto &m : host_->models()) {
     if (m == nullptr) continue;
     const Json obj = build_model_object(*m);
     models.push_back(Json{
         {"id", m->id},
         {"loaded", true},
-        {"pinned", pinned_default},
+        {"status", "loaded"},
+        {"pinned", m->pinned},
         {"model_type", obj.at("model_type")},
         {"max_context_window", obj.at("max_context")},
         {"max_tokens", obj.at("max_tokens")},
@@ -2075,6 +2156,29 @@ MivControlResponse MivControlPlane::handle_models_status() const {
         {"enable_thinking", obj.at("enable_thinking")},
         {"model_alias",
          m->api_alias.empty() ? Json(nullptr) : Json(m->api_alias)},
+    });
+  }
+  for (const auto &y : host_->yielded_models()) {
+    const std::int32_t max_out =
+        y.config.max_output_tokens > 0
+            ? std::min(y.config.max_output_tokens, y.config.max_context)
+            : std::min<std::int32_t>(
+                  32768, std::max<std::int32_t>(1, y.config.max_context / 2));
+    models.push_back(Json{
+        {"id", y.id},
+        {"loaded", false},
+        {"status", "yielded"},
+        {"pinned", y.pinned},
+        {"kvmem_persisted", y.kvmem_persisted},
+        {"auto_restore_eligible", y.auto_restore_eligible},
+        {"yielded_reason", y.reason},
+        {"model_type", "llm"},
+        {"max_context_window", y.config.max_context},
+        {"max_tokens", max_out},
+        {"reasoning_levels", Json::array()},
+        {"enable_thinking", false},
+        {"model_alias",
+         y.api_alias.empty() ? Json(nullptr) : Json(y.api_alias)},
     });
   }
   const auto snap = get_aux_snapshot();
@@ -2170,6 +2274,9 @@ MivControlPlane::handle_get_model(std::string_view requested_id) const {
       }
     }
     return make_json_response(200, build_model_object(*resolved_model));
+  }
+  if (const auto y = host_->find_yielded_model(trimmed); y.has_value()) {
+    return make_json_response(200, build_yielded_model_object(*y));
   }
   return make_openai_error_response(404, "Model '" + decoded + "' not found",
                                     "invalid_request_error", "model_not_found");
@@ -2871,6 +2978,37 @@ MivControlResponse MivControlPlane::handle_health() const {
     }
     models_json.back()["clients"] = std::move(clients_json);
   }
+  Json yielded_json = Json::array();
+  for (const auto &y : host_->yielded_models()) {
+    yielded_json.push_back({
+        {"id", y.id},
+        {"pinned", y.pinned},
+        {"kvmem_persisted", y.kvmem_persisted},
+        {"auto_restore_eligible", y.auto_restore_eligible},
+        {"reason", y.reason},
+        {"yielded_at_ms", y.yielded_at_ms},
+        {"estimated_resident_bytes", y.estimated_resident_bytes},
+    });
+  }
+  UmaMemorySnapshot uma_snap{};
+  if (const auto uma_arb = host_->uma_arbiter(); uma_arb != nullptr) {
+    uma_snap = uma_arb->snapshot();
+  }
+  Json memory_pressure_json = {
+      {"enabled", uma_snap.host_guard_enabled},
+      {"tier", omlx::m5::uma_guard_tier_name(uma_snap.tier)},
+      {"level", omlx::m5::uma_pressure_level_name(uma_snap.pressure_level)},
+      {"os_pressure_level", uma_snap.os_pressure_level},
+      {"static_ceiling_bytes", uma_snap.static_ceiling_bytes},
+      {"dynamic_ceiling_bytes", uma_snap.dynamic_ceiling_bytes},
+      {"metal_cap_effective_bytes", uma_snap.metal_cap_effective_bytes},
+      {"effective_budget_bytes", uma_snap.effective_budget_bytes},
+      {"abort_limit_bytes", uma_snap.abort_limit_bytes},
+      {"own_phys_footprint_bytes", uma_snap.own_phys_footprint_bytes},
+      {"own_graphics_footprint_bytes", uma_snap.own_graphics_footprint_bytes},
+      {"free_headroom_bytes", uma_snap.free_headroom_bytes},
+      {"release_credit_bytes", uma_snap.release_credit_bytes},
+  };
   const int http_status = unhealthy_count == 0 ? 200 : 503;
   const char *health_status =
       unhealthy_count == 0 ? "ok"
@@ -2888,12 +3026,15 @@ MivControlResponse MivControlPlane::handle_health() const {
        {"max_concurrency", total_max_concurrency},
        {"active_requests", total_active},
        {"gpu_contended", host_->is_gpu_contended()},
+       {"admission_paused", host_->admission_paused()},
        {"memory_budget_bytes", host_->total_memory_budget_bytes()},
+       {"memory_pressure", std::move(memory_pressure_json)},
        {"lora_adapter", primary_lora_adapter},
        {"lora_mode", primary_lora_mode},
        {"lora_buffer_bytes", total_lora_buffer_bytes},
        {"lora_adapted_layers", total_lora_adapted_layers},
        {"models", std::move(models_json)},
+       {"yielded_models", std::move(yielded_json)},
        {"loading_models", std::move(loading_models_json)}});
 }
 
@@ -3419,7 +3560,35 @@ MivControlResponse MivControlPlane::handle_metrics() const {
       << "# HELP ninfer_metal_uma_high_watermark_drains_total Total async high-watermark UMA drain cycles.\n"
       << "# TYPE ninfer_metal_uma_high_watermark_drains_total counter\n"
       << "ninfer_metal_uma_high_watermark_drains_total " << uma_hwm_drains_total
-      << "\n";
+      << "\n"
+      << "# HELP ninfer_metal_uma_static_ceiling_bytes Host guard static RAM ceiling bytes.\n"
+      << "# TYPE ninfer_metal_uma_static_ceiling_bytes gauge\n"
+      << "ninfer_metal_uma_static_ceiling_bytes "
+      << uma_snap.static_ceiling_bytes << "\n"
+      << "# HELP ninfer_metal_uma_dynamic_ceiling_bytes Host guard dynamic RAM ceiling bytes.\n"
+      << "# TYPE ninfer_metal_uma_dynamic_ceiling_bytes gauge\n"
+      << "ninfer_metal_uma_dynamic_ceiling_bytes "
+      << uma_snap.dynamic_ceiling_bytes << "\n"
+      << "# HELP ninfer_metal_uma_metal_cap_effective_bytes Effective Metal wired limit cap bytes.\n"
+      << "# TYPE ninfer_metal_uma_metal_cap_effective_bytes gauge\n"
+      << "ninfer_metal_uma_metal_cap_effective_bytes "
+      << uma_snap.metal_cap_effective_bytes << "\n"
+      << "# HELP ninfer_metal_uma_effective_budget_bytes Effective three-ceiling UMA budget bytes.\n"
+      << "# TYPE ninfer_metal_uma_effective_budget_bytes gauge\n"
+      << "ninfer_metal_uma_effective_budget_bytes "
+      << uma_snap.effective_budget_bytes << "\n"
+      << "# HELP ninfer_metal_uma_pressure_level Current UMA memory pressure level (0=ok, 1=soft, 2=hard, 3=emergency).\n"
+      << "# TYPE ninfer_metal_uma_pressure_level gauge\n"
+      << "ninfer_metal_uma_pressure_level "
+      << static_cast<unsigned>(uma_snap.pressure_level) << "\n"
+      << "# HELP ninfer_metal_uma_admission_paused Whether new inference admissions are paused due to memory pressure.\n"
+      << "# TYPE ninfer_metal_uma_admission_paused gauge\n"
+      << "ninfer_metal_uma_admission_paused "
+      << (host_->admission_paused() ? 1 : 0) << "\n"
+      << "# HELP ninfer_metal_yielded_models_count Current number of yielded standby models.\n"
+      << "# TYPE ninfer_metal_yielded_models_count gauge\n"
+      << "ninfer_metal_yielded_models_count "
+      << host_->yielded_models().size() << "\n";
 
   return MivControlResponse{
       .status = 200,

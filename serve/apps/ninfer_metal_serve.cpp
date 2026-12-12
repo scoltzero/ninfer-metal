@@ -346,6 +346,26 @@ int main(int argc, char **argv) {
       std::cerr << "[ninfer-metal-serve] Idle model unload enabled: "
                 << config.idle_timeout_seconds << "s\n";
     }
+    if (config.memory_guard_enabled) {
+      omlx::m5::serve::MemoryGuardOptions guard_opts;
+      guard_opts.enabled = true;
+      guard_opts.tier =
+          omlx::m5::parse_uma_guard_tier(config.memory_guard_tier)
+              .value_or(omlx::m5::UmaGuardTier::Balanced);
+      if (config.memory_guard_custom_ceiling_gb.has_value()) {
+        guard_opts.custom_ceiling_bytes = static_cast<std::uint64_t>(
+            *config.memory_guard_custom_ceiling_gb *
+            static_cast<double>(1ULL << 30));
+      }
+      guard_opts.auto_restore_cooldown_seconds =
+          config.auto_restore_cooldown_seconds;
+      guard_opts.provider_registry = registry;
+      host->start_memory_guard(std::move(guard_opts));
+      std::cerr << "[ninfer-metal-serve] Memory guard enabled (tier="
+                << omlx::m5::uma_guard_tier_name(guard_opts.tier)
+                << ", auto_restore_cooldown="
+                << config.auto_restore_cooldown_seconds << "s)\n";
+    }
 
     omlx::m5::serve::ServeHttpServer http_server(config, host, registry);
     const int bound_port = http_server.bind();

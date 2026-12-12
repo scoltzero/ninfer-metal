@@ -10,9 +10,11 @@
 #include "serve/tokenizer.h"
 
 #include <atomic>
+#include <chrono>
 #include <condition_variable>
 #include <cstdint>
 #include <deque>
+#include <functional>
 #include <map>
 #include <memory>
 #include <mutex>
@@ -30,8 +32,8 @@ struct ModelTransitionState {
   std::string id;
   std::string api_alias;
   std::string model_dir;
-  std::string state;            // "loading" | "unloading" | "failed"
-  std::string phase;            // "preparing" | "verifying" | "uploading" | "initializing" | "draft_verifying" | "draft_uploading" | "unloading"
+  std::string state;            // "loading" | "unloading" | "failed" | "yielded"
+  std::string phase;            // "preparing" | "verifying" | "uploading" | "initializing" | "draft_verifying" | "draft_uploading" | "unloading" | "yielded"
   std::uint64_t bytes_done = 0;
   std::uint64_t bytes_total = 0;
   double progress = 0.0;        // 0.0 ... 1.0
@@ -52,6 +54,9 @@ struct ModelInstance {
   std::int32_t max_context = 32768;
   std::int32_t max_concurrency = 1;
   std::uint64_t allocated_budget_bytes = 0;
+  std::uint64_t estimated_resident_bytes_override = 0;
+  bool pinned = false;
+  bool kvmem_persisted_capable = false;
   std::string lora_adapter;
   std::string lora_mode = "merge";
   std::optional<PrefillAneMode> configured_ane_mode;
@@ -67,12 +72,39 @@ struct ModelInstance {
   omlx::m5::QwenVisionConfig vision_config{};
 };
 
+struct YieldedModelEntry {
+  std::string id;
+  std::string api_alias;
+  ModelServeConfig config;
+  bool pinned = false;
+  bool kvmem_persisted = false;
+  bool auto_restore_eligible = false;
+  std::uint64_t estimated_resident_bytes = 0;
+  std::string reason; // "hard_memory_pressure" | "emergency_memory_pressure"
+  std::int64_t yielded_at_ms = 0;
+};
+
+struct MemoryGuardOptions {
+  bool enabled = true;
+  omlx::m5::UmaGuardTier tier = omlx::m5::UmaGuardTier::Balanced;
+  std::optional<std::uint64_t> custom_ceiling_bytes;
+  std::uint64_t auto_restore_cooldown_seconds = 90;
+  std::uint32_t auto_restore_cooldown_ms_override = 0; // 0 => seconds * 1000
+  std::uint32_t active_poll_interval_ms = 1000;
+  std::uint32_t idle_poll_interval_ms = 3000;
+  bool enable_os_pressure_monitor = true;
+  omlx::m5::HostMemorySampler sampler;
+  ProviderRegistry provider_registry;
+};
+
 using omlx::m5::compute_default_uma_memory_budget_bytes;
 using omlx::m5::default_uma_memory_budget_bytes;
 using omlx::m5::detect_physical_memory_bytes;
 
 class MultiModelHost final {
 public:
+  using ModelInstanceFactory = std::function<ModelInstance(const ModelServeConfig &)>;
+
   // If total_memory_budget_bytes == 0, defaults to
   // default_uma_memory_budget_bytes() (tiered 65%-81% of physical RAM).
   explicit MultiModelHost(std::uint64_t total_memory_budget_bytes = 0);
@@ -93,6 +125,9 @@ public:
   // wrappers and tests) and wires contention coordination onto its router.
   std::shared_ptr<ModelInstance> add_model(ModelInstance instance);
 
+  // Injects a synthetic ModelInstance factory for deterministic tests.
+  void set_model_instance_factory_for_testing(ModelInstanceFactory factory);
+
   [[nodiscard]] std::shared_ptr<ModelInstance>
   find_model(std::string_view model_id) const;
 
@@ -108,6 +143,10 @@ public:
   // reclaimed (or all idle backends have been trimmed). Returns total bytes
   // reported freed.
   std::uint64_t trim_idle_caches(std::uint64_t target_free_bytes);
+
+  // Triggers Soft-tier KV hibernation / warm cache trim on idle loaded models
+  // (using Module F.3 NVMe offload when kvmem/spill is configured on the model).
+  std::uint64_t hibernate_idle_models_for_pressure();
 
   // Trims cache on a specific loaded model.
   TrimCacheReport trim_model_cache(std::string_view model_id,
@@ -171,6 +210,21 @@ public:
   // of zero active requests (0 disables automatic unloading).
   void start_idle_reaper(std::uint64_t idle_timeout_seconds);
 
+  // Background host memory pressure guard: Soft KV hibernation, Hard non-Pinned
+  // yield, Emergency Pinned yield + cooldown auto-restore, and lazy on-demand wake.
+  void start_memory_guard(MemoryGuardOptions options);
+  void stop_memory_guard();
+  void notify_memory_pressure();
+  [[nodiscard]] bool admission_paused() const noexcept {
+    return admission_paused_.load(std::memory_order_acquire);
+  }
+  [[nodiscard]] std::vector<YieldedModelEntry> yielded_models() const;
+  [[nodiscard]] std::optional<YieldedModelEntry>
+  find_yielded_model(std::string_view key) const;
+  bool wake_yielded_model(const std::string &model_id,
+                          std::string *error_out = nullptr,
+                          int *http_status_out = nullptr);
+
   // Cleanly stops all routers and shuts down all inproc and sidecar backends.
   void stop_all();
 
@@ -185,12 +239,29 @@ private:
     bool force = false;
   };
 
+  struct WakeCoalesceState {
+    std::mutex mu;
+    std::condition_variable cv;
+    bool done = false;
+    bool ok = false;
+    int http_status = 500;
+    std::string error;
+  };
+
   std::uint64_t compute_model_load_budget(const ModelServeConfig &model_cfg);
   void set_transition_state(ModelTransitionState state);
   void clear_transition_state(std::string_view model_id);
   void ensure_lifecycle_worker_locked();
   void lifecycle_worker_loop();
   void idle_reaper_loop();
+  void memory_guard_loop();
+  bool yield_model_for_pressure(const std::string &model_id,
+                                std::string_view reason,
+                                bool auto_restore_eligible);
+  [[nodiscard]] std::optional<std::string>
+  select_pressure_victim_id(bool include_pinned) const;
+  bool erase_yielded_model_locked(std::string_view key,
+                                  std::string *erased_id_out = nullptr);
 
   struct PrefixCacheShareMeta {
     bool explicit_gb = false;
@@ -205,8 +276,12 @@ private:
   mutable std::mutex models_mutex_;
   std::unordered_map<std::string, std::shared_ptr<ModelInstance>> models_by_id_;
   std::unordered_map<std::string, std::int64_t> last_activity_epoch_s_;
+  std::unordered_map<std::string, std::int64_t> last_hibernated_activity_s_;
   std::unordered_map<std::string, PrefixCacheShareMeta> prefix_cache_meta_;
   std::vector<std::shared_ptr<ModelInstance>> model_order_;
+  std::unordered_map<std::string, YieldedModelEntry> yielded_models_;
+  std::vector<std::string> yielded_order_;
+  ModelInstanceFactory test_model_factory_;
 
   mutable std::mutex transitions_mutex_;
   std::unordered_map<std::string, ModelTransitionState> transitions_;
@@ -217,16 +292,29 @@ private:
   std::deque<LifecycleJob> lifecycle_queue_;
   std::thread lifecycle_thread_;
 
+  std::mutex wake_mutex_;
+  std::unordered_map<std::string, std::shared_ptr<WakeCoalesceState>>
+      in_flight_wakes_;
+
   std::mutex coord_mutex_;
   std::unordered_map<std::string, SchedulerHint> last_scheduler_hint_;
   std::atomic<bool> gpu_contended_{false};
   std::atomic<std::uint64_t> contention_transitions_{0};
   std::atomic<bool> stopping_{false};
+  std::atomic<bool> admission_paused_{false};
 
   std::mutex reaper_mutex_;
   std::condition_variable reaper_cv_;
   std::uint64_t idle_timeout_seconds_ = 0;
   std::thread reaper_thread_;
+
+  std::mutex guard_mutex_;
+  std::condition_variable guard_cv_;
+  MemoryGuardOptions guard_options_{};
+  bool guard_stopping_ = false;
+  bool guard_wakeup_requested_ = false;
+  std::optional<std::chrono::steady_clock::time_point> headroom_ok_since_;
+  std::thread guard_thread_;
 };
 
 } // namespace omlx::m5::serve

@@ -780,10 +780,10 @@ async fn intercept_tokenize_or_detokenize(
         .unwrap_or("")
         .trim()
         .to_string();
-    let resolved_id = match state.bridge.resolve_model(&requested, &path, &parts.headers) {
+    let resolved_id = match resolve_or_wake_model(&state, &requested, &path, &parts.headers).await {
         Ok(id) => id,
         Err(err) => {
-            if requested.is_empty() {
+            if requested.is_empty() && err.http_status != 503 {
                 if let Some(primary) = state.primary_or_first_model_id() {
                     primary
                 } else {
@@ -911,6 +911,26 @@ fn merge_mcp_tools(state: &GatewayAppState, path: &str, body: &mut Value) {
             RESPONSES_PATH => json!({"type": "function", "name": name, "description": desc, "parameters": params}),
             _ => t.clone(),
         });
+    }
+}
+
+async fn resolve_or_wake_model(
+    state: &Arc<GatewayAppState>,
+    requested: &str,
+    path: &str,
+    headers: &http::HeaderMap,
+) -> Result<String, StructuredError> {
+    match state.bridge.resolve_model(requested, path, headers)? {
+        crate::ffi::ResolveModelOutcome::Loaded(id) => Ok(id),
+        crate::ffi::ResolveModelOutcome::Yielded(canonical_id) => {
+            let bridge = state.bridge.clone();
+            let wake_id = canonical_id.clone();
+            tokio::task::spawn_blocking(move || bridge.wake_yielded_model(&wake_id))
+                .await
+                .map_err(|_| StructuredError::internal())??;
+            state.sync_models().await;
+            Ok(canonical_id)
+        }
     }
 }
 
@@ -1157,7 +1177,7 @@ pub async fn inference_ctx_layer(
         // Route by MIV's model resolution so smg sees the canonical loaded id,
         // while preserving `requested` to echo back to strict clients.
         let requested = obj.get("model").and_then(Value::as_str).unwrap_or("").to_string();
-        match state.bridge.resolve_model(&requested, &path, &parts.headers) {
+        match resolve_or_wake_model(&state, &requested, &path, &parts.headers).await {
             Ok(id) => {
                 if state.is_echoable_alias(&requested, &id) {
                     display_model = requested.clone();
@@ -2004,7 +2024,7 @@ pub async fn handle_count_tokens(State(state): State<Arc<GatewayAppState>>, req:
     let mut resolved_model_id = String::new();
     if let Some(obj) = json.as_object_mut() {
         let requested = obj.get("model").and_then(Value::as_str).unwrap_or("").to_string();
-        match state.bridge.resolve_model(&requested, gen_path, &parts.headers) {
+        match resolve_or_wake_model(&state, &requested, gen_path, &parts.headers).await {
             Ok(id) => {
                 if id != requested {
                     obj.insert("model".into(), Value::String(id.clone()));
@@ -2404,5 +2424,37 @@ mod tests {
         assert_eq!(smg_chat["stop"], json!(["a", "b", "c", "d"]));
         assert_eq!(smg_chat["presence_penalty"], -2.0);
         assert_eq!(chat_stops["stop"].as_array().unwrap().len(), 6);
+    }
+
+    #[test]
+    fn memory_pressure_yield_error_sets_503_and_retry_after() {
+        assert_eq!(crate::ffi::MIV_BRIDGE_ERR_MODEL_YIELDED, 5);
+        let err = StructuredError {
+            http_status: 503,
+            error_type: "server_error".to_string(),
+            error_code: "memory_pressure_yielded".to_string(),
+            error_param: String::new(),
+            message: "Model is currently yielded under host memory pressure".to_string(),
+            retry_after_1s: true,
+        };
+        let resp_openai = miv_error_response(CHAT_PATH, &err);
+        assert_eq!(resp_openai.status(), StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(
+            resp_openai
+                .headers()
+                .get(header::RETRY_AFTER)
+                .and_then(|v| v.to_str().ok()),
+            Some("1")
+        );
+
+        let resp_anth = miv_error_response(MESSAGES_PATH, &err);
+        assert_eq!(resp_anth.status(), StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(
+            resp_anth
+                .headers()
+                .get(header::RETRY_AFTER)
+                .and_then(|v| v.to_str().ok()),
+            Some("1")
+        );
     }
 }

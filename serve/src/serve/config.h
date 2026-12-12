@@ -128,6 +128,7 @@ struct ModelServeConfig {
   bool prefix_cache_persist_on_shutdown_explicit = false;
   std::string prompt_lookup = "auto";
   std::int32_t max_output_tokens = 0; // 0 = default min(32768, max_context / 2)
+  bool pinned = false;
   std::map<std::string, std::int32_t> thinking_effort_budgets = {
       {"minimal", 512}, {"low", 1024}, {"medium", 4096},
       {"high", 16384},  {"xhigh", 0},  {"max", 0},
@@ -189,6 +190,7 @@ struct SidecarModelOverride {
   std::optional<bool> prefix_cache_persist_on_shutdown;
   std::optional<std::string> prompt_lookup;
   std::optional<std::int32_t> max_output_tokens;
+  std::optional<bool> pinned;
 };
 
 struct ServeConfig {
@@ -308,6 +310,10 @@ struct ServeConfig {
   std::string long_prompt_handling = "context"; // "context" | "speed"
   std::string prefill_workspace_mode = "performance"; // "performance" | "balanced" | "memory"
   std::uint64_t idle_timeout_seconds = 0;       // 0 = disabled
+  bool memory_guard_enabled = true;
+  std::string memory_guard_tier = "balanced";   // "safe" | "balanced" | "aggressive" | "custom"
+  std::optional<double> memory_guard_custom_ceiling_gb;
+  std::uint64_t auto_restore_cooldown_seconds = 90; // 0 = lazy wake only
   std::uint32_t initial_cache_blocks = 0;       // 0 = auto
   std::uint32_t embedding_batch_size = 32;
 

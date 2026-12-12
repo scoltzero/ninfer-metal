@@ -10799,6 +10799,463 @@ void test_rolling_prefix_cache_default_budget_resolution() {
   }
 }
 
+void test_memory_pressure_yield_lazy_wake_and_pinned_autorestore() {
+  // 1) TOML & CLI config parsing for memory guard & pinned model flag
+  {
+    const std::string toml = R"(
+[engine]
+memory_guard_enabled = false
+memory_guard_tier = "safe"
+memory_guard_custom_ceiling_gb = 180.5
+auto_restore_cooldown_seconds = 120
+
+[[models]]
+id = "pinned-core"
+model_dir = "/tmp/nonexistent-pinned"
+pinned = true
+)";
+    const ServeConfig cfg = parse_serve_toml_string(toml);
+    check(!cfg.memory_guard_enabled, "TOML memory_guard_enabled=false parsed");
+    check(cfg.memory_guard_tier == "safe", "TOML memory_guard_tier=safe parsed");
+    check(cfg.memory_guard_custom_ceiling_gb.has_value() &&
+              std::abs(*cfg.memory_guard_custom_ceiling_gb - 180.5) < 1e-6,
+          "TOML memory_guard_custom_ceiling_gb parsed");
+    check(cfg.auto_restore_cooldown_seconds == 120ULL,
+          "TOML auto_restore_cooldown_seconds=120 parsed");
+    check(cfg.models.size() == 1U && cfg.models[0].pinned,
+          "TOML [[models]].pinned=true parsed");
+
+    const char *argv[] = {"ninfer-metal-serve",
+                          "--no-default-config",
+                          "--allow-empty",
+                          "--memory-guard",
+                          "off",
+                          "--memory-guard-tier",
+                          "aggressive",
+                          "--memory-guard-custom-ceiling-gb",
+                          "200",
+                          "--auto-restore-cooldown-seconds",
+                          "45"};
+    const ServeConfig cli_cfg =
+        parse_serve_config(static_cast<int>(std::size(argv)),
+                           const_cast<char **>(argv));
+    check(!cli_cfg.memory_guard_enabled &&
+              cli_cfg.memory_guard_tier == "aggressive" &&
+              cli_cfg.memory_guard_custom_ceiling_gb.has_value() &&
+              std::abs(*cli_cfg.memory_guard_custom_ceiling_gb - 200.0) < 1e-6 &&
+              cli_cfg.auto_restore_cooldown_seconds == 45ULL,
+          "CLI memory-guard flags parsed accurately");
+  }
+
+  // 2) Full Gateway + ControlPlane + MultiModelHost memory pressure lifecycle
+  constexpr std::uint64_t kGiB = 1ULL << 30;
+  const auto assets = build_synthetic_assets();
+
+  struct MockHostState {
+    std::mutex mu;
+    HostMemoryStats stats{};
+  };
+  auto mock = std::make_shared<MockHostState>();
+  {
+    std::lock_guard lk(mock->mu);
+    mock->stats.total_ram_bytes = 256ULL * kGiB;
+    mock->stats.metal_cap_bytes = 243ULL * kGiB;
+    mock->stats.own_phys_footprint_bytes = 50ULL * kGiB;
+    mock->stats.own_graphics_footprint_bytes = 46ULL * kGiB; // own_cpu = 4 GiB
+    mock->stats.free_bytes = 150ULL * kGiB;
+    mock->stats.inactive_bytes = 10ULL * kGiB;
+    mock->stats.external_bytes = 10ULL * kGiB;
+    mock->stats.active_bytes = 4ULL * kGiB;
+    mock->stats.os_memory_pressure_level = 0;
+    mock->stats.valid = true;
+  }
+
+  std::atomic<int> load_count{0};
+  std::atomic<int> load_delay_ms{0};
+
+  auto host = std::make_shared<MultiModelHost>();
+  host->set_model_instance_factory_for_testing(
+      [&](const ModelServeConfig &mcfg) {
+        const int d = load_delay_ms.load(std::memory_order_acquire);
+        if (d > 0) {
+          std::this_thread::sleep_for(std::chrono::milliseconds(d));
+        }
+        load_count.fetch_add(1, std::memory_order_acq_rel);
+
+        LoadOptions load_opts;
+        load_opts.max_concurrency = 1;
+        load_opts.max_context = 512;
+        load_opts.sampling_contract = "legacy_rejection_v1";
+        FakeBackendOptions fake_opts;
+        fake_opts.vocab_size = assets.vocab_size;
+        std::shared_ptr<Engine> engine(
+            Engine::create_fake(load_opts, fake_opts));
+
+        ModelInstance inst;
+        inst.id = mcfg.id;
+        inst.api_alias = mcfg.api_alias;
+        inst.pinned = mcfg.pinned;
+        inst.estimated_resident_bytes_override =
+            mcfg.pinned ? (30ULL * kGiB) : (20ULL * kGiB);
+        inst.router = std::make_shared<EngineRouter>(engine, assets.eos_ids);
+        inst.tokenizer = assets.tokenizer;
+        inst.chat_template = assets.chat_template;
+        inst.max_context = 512;
+        inst.max_concurrency = 1;
+        inst.source_config = mcfg;
+        return inst;
+      });
+
+  ModelServeConfig worker_cfg;
+  worker_cfg.id = "worker-model";
+  worker_cfg.model_dir = "/tmp/nonexistent-worker";
+  worker_cfg.pinned = false;
+  worker_cfg.kv_accel_mode = KvAccelMode::kvmem;
+
+  ModelServeConfig core_cfg;
+  core_cfg.id = "core-model";
+  core_cfg.model_dir = "/tmp/nonexistent-core";
+  core_cfg.pinned = true;
+  core_cfg.kv_accel_mode = KvAccelMode::kvmem;
+
+  static_cast<void>(host->load_model(worker_cfg, ProviderRegistry{}));
+  static_cast<void>(host->load_model(core_cfg, ProviderRegistry{}));
+  check(load_count.load() == 2, "expected 2 initial factory loads");
+
+  MemoryGuardOptions guard_opts;
+  guard_opts.enabled = true;
+  guard_opts.tier = UmaGuardTier::Balanced; // 8 GiB reserve
+  guard_opts.auto_restore_cooldown_ms_override = 250;
+  guard_opts.active_poll_interval_ms = 20;
+  guard_opts.idle_poll_interval_ms = 30;
+  guard_opts.enable_os_pressure_monitor = false;
+  guard_opts.sampler = [mock]() {
+    std::lock_guard lk(mock->mu);
+    return mock->stats;
+  };
+  host->start_memory_guard(guard_opts);
+
+  ::setenv("MIV_ADMIN_TOKEN", "e2e-mem-admin", 1);
+  struct UnsetGuard {
+    ~UnsetGuard() { ::unsetenv("MIV_ADMIN_TOKEN"); }
+  } unset_guard;
+
+  ServeConfig config;
+  config.host = "127.0.0.1";
+  config.port = 0;
+  config.allow_empty = true;
+  config.api_key = "test-mem-key";
+
+  ServeHttpServer server(config, host);
+  const int port = server.bind();
+  check(port > 0, "memory pressure e2e bind failed");
+  std::thread server_thread([&] { server.listen_after_bind(); });
+  const auto cleanup = [&] {
+    server.stop();
+    if (server_thread.joinable()) {
+      server_thread.join();
+    }
+    host->stop_all();
+  };
+
+  auto poll_health_until = [&](const std::function<bool(const Json &)> &pred,
+                               const std::string &desc, int max_ms = 2000) {
+    httplib::Client hc("127.0.0.1", port);
+    hc.set_read_timeout(10, 0);
+    const auto deadline =
+        std::chrono::steady_clock::now() + std::chrono::milliseconds(max_ms);
+    Json last;
+    while (std::chrono::steady_clock::now() < deadline) {
+      auto res = hc.Get("/health");
+      if (res && res->status == 200) {
+        last = Json::parse(res->body, nullptr, false);
+        if (last.is_object() && pred(last)) {
+          return last;
+        }
+      }
+      std::this_thread::sleep_for(std::chrono::milliseconds(20));
+    }
+    throw std::runtime_error("TEST FAILURE: timed out waiting for " + desc +
+                             "; last /health=" + last.dump());
+  };
+
+  try {
+    httplib::Client client("127.0.0.1", port);
+    client.set_read_timeout(15, 0);
+    const httplib::Headers user_auth = {{"Authorization", "Bearer test-mem-key"}};
+    const httplib::Headers admin_auth = {{"X-MIV-Admin-Token", "e2e-mem-admin"}};
+
+    // A) Soft pressure -> admission_paused=true, weights kept, new request gets 503
+    {
+      {
+        std::lock_guard lk(mock->mu);
+        mock->stats.own_phys_footprint_bytes = 92ULL * kGiB;
+        mock->stats.own_graphics_footprint_bytes = 88ULL * kGiB;
+        mock->stats.free_bytes = 15ULL * kGiB;
+        mock->stats.inactive_bytes = 2ULL * kGiB;
+        mock->stats.external_bytes = 2ULL * kGiB;
+        mock->stats.active_bytes = 4ULL * kGiB;
+      }
+      host->notify_memory_pressure();
+      const Json h = poll_health_until(
+          [](const Json &j) {
+            return j.contains("memory_pressure") &&
+                   j.at("memory_pressure").value("level", "") == "soft" &&
+                   j.value("admission_paused", false);
+          },
+          "soft pressure pause");
+      check(h.at("models").size() == 2U && h.at("yielded_models").empty(),
+            "Soft pressure must keep model weights loaded");
+
+      auto r503 = client.Post(
+          "/v1/chat/completions", user_auth,
+          R"({"model":"worker-model","messages":[{"role":"user","content":"hi"}],"max_tokens":4})",
+          "application/json");
+      check(r503 && r503->status == 503,
+            "Soft pressure pause must return HTTP 503 for new admission");
+      check(r503->get_header_value("Retry-After") == "1",
+            "503 response must include Retry-After: 1");
+      const Json err = Json::parse(r503->body);
+      check(err.at("error").value("code", "") == "memory_pressure_paused",
+            "Expected memory_pressure_paused code, got: " + r503->body);
+    }
+
+    // B) Hard pressure -> yield non-Pinned worker-model while keeping Pinned core-model
+    {
+      {
+        std::lock_guard lk(mock->mu);
+        mock->stats.free_bytes = 4ULL * kGiB;
+        mock->stats.inactive_bytes = 1ULL * kGiB;
+        mock->stats.external_bytes = 1ULL * kGiB;
+      }
+      host->notify_memory_pressure();
+      const Json h = poll_health_until(
+          [](const Json &j) {
+            return j.at("yielded_models").size() == 1U &&
+                   j.at("models").size() == 1U;
+          },
+          "Hard pressure yielding worker-model");
+      check(h.at("models")[0].value("id", "") == "core-model",
+            "Pinned core-model must stay loaded during Hard pressure");
+      const auto &ym = h.at("yielded_models")[0];
+      check(ym.value("id", "") == "worker-model" &&
+                !ym.value("pinned", true) &&
+                ym.value("kvmem_persisted", false) &&
+                !ym.value("auto_restore_eligible", true) &&
+                ym.value("reason", "") == "hard_memory_pressure",
+            "Yielded worker-model metadata mismatch: " + ym.dump());
+
+      auto rm = client.Get("/v1/models", user_auth);
+      check(rm && rm->status == 200, "/v1/models failed while yielded");
+      const Json mj = Json::parse(rm->body);
+      bool saw_yielded = false;
+      for (const auto &entry : mj.at("data")) {
+        if (entry.value("id", "") == "worker-model") {
+          saw_yielded = (entry.value("status", "") == "yielded");
+        }
+      }
+      check(saw_yielded, "/v1/models must show worker-model status=yielded");
+
+      auto rms = client.Get("/v1/models/status", user_auth);
+      check(rms && rms->status == 200, "/v1/models/status failed");
+      const Json msj = Json::parse(rms->body);
+      bool saw_status_yielded = false;
+      for (const auto &entry : msj.at("models")) {
+        if (entry.value("id", "") == "worker-model") {
+          saw_status_yielded = (!entry.value("loaded", true) &&
+                                entry.value("status", "") == "yielded");
+        }
+      }
+      check(saw_status_yielded,
+            "/v1/models/status must expose yielded status and loaded=false");
+
+      auto rmetrics = client.Get("/metrics");
+      check(rmetrics && rmetrics->status == 200 &&
+                rmetrics->body.find("ninfer_metal_yielded_models_count 1") !=
+                    std::string::npos &&
+                rmetrics->body.find("ninfer_metal_uma_dynamic_ceiling_bytes") !=
+                    std::string::npos,
+            "/metrics must expose yielded count and UMA ceiling gauges");
+    }
+
+    // C) Lazy wake blocked with 503 if pressure is Ok but free headroom < 20 GiB
+    {
+      {
+        std::lock_guard lk(mock->mu);
+        mock->stats.own_phys_footprint_bytes = 90ULL * kGiB;
+        mock->stats.own_graphics_footprint_bytes = 86ULL * kGiB;
+        mock->stats.free_bytes = 5ULL * kGiB;
+        mock->stats.inactive_bytes = 2ULL * kGiB;
+        mock->stats.external_bytes = 2ULL * kGiB;
+        mock->stats.active_bytes = 4ULL * kGiB;
+        // With 18 GiB remaining release_credit: dynamic = 90+5+2+18-8 = 107 GiB
+        // (84.1% -> Ok, headroom = 17 GiB < 20 GiB required by worker-model)
+      }
+      host->notify_memory_pressure();
+      poll_health_until(
+          [](const Json &j) {
+            return !j.value("admission_paused", true) &&
+                   j.at("yielded_models").size() == 1U;
+          },
+          "pressure Ok with tight headroom");
+      const int before_loads = load_count.load();
+      auto r503 = client.Post(
+          "/v1/chat/completions", user_auth,
+          R"({"model":"worker-model","messages":[{"role":"user","content":"wake"}],"max_tokens":4})",
+          "application/json");
+      check(r503 && r503->status == 503,
+            "Lazy wake must fail closed with 503 when headroom < model size; got status=" +
+                std::to_string(r503 ? r503->status : -1) + " body=" +
+                (r503 ? r503->body : "<null>"));
+      const Json err = Json::parse(r503->body);
+      check(err.at("error").value("code", "") == "memory_pressure_yielded",
+            "Expected memory_pressure_yielded code, got: " + r503->body);
+      check(load_count.load() == before_loads,
+            "Blocked lazy wake must not invoke model loader");
+    }
+
+    // D) Generous headroom: concurrent single-flight lazy wake + non-blocking /health
+    {
+      {
+        std::lock_guard lk(mock->mu);
+        mock->stats.own_phys_footprint_bytes = 45ULL * kGiB;
+        mock->stats.own_graphics_footprint_bytes = 41ULL * kGiB;
+        mock->stats.free_bytes = 150ULL * kGiB;
+        mock->stats.inactive_bytes = 10ULL * kGiB;
+        mock->stats.external_bytes = 10ULL * kGiB;
+        mock->stats.active_bytes = 4ULL * kGiB;
+      }
+      host->notify_memory_pressure();
+      load_delay_ms.store(180, std::memory_order_release);
+      const int before_loads = load_count.load();
+
+      std::atomic<int> st1{0};
+      std::atomic<int> st2{0};
+      auto req_fn = [&](std::atomic<int> &out_st) {
+        httplib::Client wc("127.0.0.1", port);
+        wc.set_read_timeout(15, 0);
+        auto r = wc.Post(
+            "/v1/chat/completions", user_auth,
+            R"({"model":"worker-model","messages":[{"role":"user","content":"<|trig_plain|>"}],"max_tokens":4})",
+            "application/json");
+        out_st.store(r ? r->status : -1, std::memory_order_release);
+      };
+      std::thread t1([&] { req_fn(st1); });
+      std::thread t2([&] { req_fn(st2); });
+
+      std::this_thread::sleep_for(std::chrono::milliseconds(30));
+      const auto h_t0 = std::chrono::steady_clock::now();
+      auto rh = client.Get("/health");
+      const auto h_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+                            std::chrono::steady_clock::now() - h_t0)
+                            .count();
+      check(rh && rh->status == 200 && h_ms < 120,
+            "/health during wake must stay non-blocking on Tokio runtime");
+
+      t1.join();
+      t2.join();
+      load_delay_ms.store(0, std::memory_order_release);
+
+      check(st1.load() == 200 && st2.load() == 200,
+            "Concurrent lazy wake requests must both succeed with HTTP 200");
+      check(load_count.load() == before_loads + 1,
+            "Concurrent lazy wakes must coalesce into a single model load");
+      check(host->yielded_models().empty() && host->model_count() == 2U,
+            "Woken worker-model must return to loaded models");
+    }
+
+    // E) Manual unload dismisses yielded model so it never returns
+    {
+      {
+        std::lock_guard lk(mock->mu);
+        mock->stats.own_phys_footprint_bytes = 98ULL * kGiB;
+        mock->stats.own_graphics_footprint_bytes = 94ULL * kGiB;
+        mock->stats.free_bytes = 4ULL * kGiB;
+        mock->stats.inactive_bytes = 1ULL * kGiB;
+        mock->stats.external_bytes = 1ULL * kGiB;
+      }
+      host->notify_memory_pressure();
+      poll_health_until(
+          [](const Json &j) { return j.at("yielded_models").size() == 1U; },
+          "second Hard yield of worker-model");
+
+      auto ru = client.Post("/v1/models/unload", admin_auth,
+                            R"({"model":"worker-model"})", "application/json");
+      check(ru && ru->status == 202,
+            "Manual unload of yielded model must return 202 Accepted");
+      check(host->yielded_models().empty(),
+            "Manual unload must remove worker-model from yielded_models");
+    }
+
+    // F) Emergency yields Pinned core-model + Cooldown Auto-Restore with debounce reset
+    {
+      {
+        std::lock_guard lk(mock->mu);
+        mock->stats.os_memory_pressure_level = 2;
+      }
+      host->notify_memory_pressure();
+      const Json h = poll_health_until(
+          [](const Json &j) {
+            return j.at("models").empty() &&
+                   j.at("yielded_models").size() == 1U;
+          },
+          "Emergency yielding Pinned core-model");
+      check(h.at("yielded_models")[0].value("id", "") == "core-model" &&
+                h.at("yielded_models")[0].value("pinned", false) &&
+                h.at("yielded_models")[0].value("auto_restore_eligible", false),
+            "Pinned core-model must be marked auto_restore_eligible");
+
+      // Hold generous headroom briefly (< 250ms cooldown), then dip headroom to verify debounce resets
+      {
+        std::lock_guard lk(mock->mu);
+        mock->stats.os_memory_pressure_level = 0;
+        mock->stats.own_phys_footprint_bytes = 25ULL * kGiB;
+        mock->stats.own_graphics_footprint_bytes = 21ULL * kGiB;
+        mock->stats.free_bytes = 190ULL * kGiB;
+        mock->stats.inactive_bytes = 10ULL * kGiB;
+        mock->stats.external_bytes = 10ULL * kGiB;
+      }
+      host->notify_memory_pressure();
+      std::this_thread::sleep_for(std::chrono::milliseconds(100));
+      check(host->model_count() == 0U && host->yielded_models().size() == 1U,
+            "core-model must NOT restore before cooldown completes");
+
+      // Brief dip below core-model's 30 GiB requirement resets cooldown timer
+      {
+        std::lock_guard lk(mock->mu);
+        mock->stats.own_phys_footprint_bytes = 90ULL * kGiB;
+        mock->stats.free_bytes = 10ULL * kGiB;
+      }
+      host->notify_memory_pressure();
+      std::this_thread::sleep_for(std::chrono::milliseconds(60));
+      check(host->model_count() == 0U && host->yielded_models().size() == 1U,
+            "Headroom dip must reset cooldown timer");
+
+      // Hold generous headroom longer than 250ms cooldown -> auto-restore triggers
+      {
+        std::lock_guard lk(mock->mu);
+        mock->stats.own_phys_footprint_bytes = 25ULL * kGiB;
+        mock->stats.own_graphics_footprint_bytes = 21ULL * kGiB;
+        mock->stats.free_bytes = 190ULL * kGiB;
+      }
+      host->notify_memory_pressure();
+      const Json restored = poll_health_until(
+          [](const Json &j) {
+            return j.at("models").size() == 1U &&
+                   j.at("yielded_models").empty();
+          },
+          "Pinned core-model cooldown auto-restore");
+      check(restored.at("models")[0].value("id", "") == "core-model",
+            "Expected core-model restored cleanly after cooldown");
+    }
+
+    cleanup();
+  } catch (...) {
+    cleanup();
+    throw;
+  }
+}
+
 } // namespace
 
 int main(int argc, char **argv) {
@@ -10902,6 +11359,10 @@ int main(int argc, char **argv) {
     test_dynamic_model_lifecycle_and_health_transitions();
     std::cout << "[serve_e2e] PASS: Dynamic hot-unload/load endpoints, "
                  "X-MIV-Admin-Token enforcement & /health loading_models telemetry\n";
+
+    test_memory_pressure_yield_lazy_wake_and_pinned_autorestore();
+    std::cout << "[serve_e2e] PASS: Memory pressure 3-ceiling guard, Soft/Hard "
+                 "yield, single-flight lazy wake & Pinned cooldown auto-restore\n";
 
     test_qwen4_multiturn_tool_l3_postdecode_splice_e2e();
     std::cout << "[serve_e2e] PASS: Qwen4/Flash-Next multi-turn XML tool_call "

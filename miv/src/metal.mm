@@ -4007,4 +4007,18 @@ std::uint64_t MetalContext::submit_classic_async(
   }
 }
 
+std::uint64_t query_metal_recommended_max_working_set_bytes() noexcept {
+  static std::uint64_t cached = 0ULL;
+  static std::once_flag once;
+  std::call_once(once, []() noexcept {
+    @autoreleasepool {
+      id<MTLDevice> device = MTLCreateSystemDefaultDevice();
+      if (device != nil) {
+        cached = static_cast<std::uint64_t>(device.recommendedMaxWorkingSetSize);
+      }
+    }
+  });
+  return cached;
+}
+
 } // namespace omlx::m5
