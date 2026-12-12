@@ -11576,6 +11576,10 @@ public:
       key += ".m9dr20";
     if (detail::forward::moe9_down_r2_forced())
       key += ".m9dr21";
+    if (detail::forward::env_flag_enabled("OMLX_M5_DISABLE_Q4_S9_VERIFY_M8"))
+      key += ".q4m8off";
+    if (detail::forward::env_flag_enabled("OMLX_M5_DISABLE_Q4_S9_HC_NAX_BM8"))
+      key += ".q4hcnax0";
     if (detail::forward::env_flag_enabled("OMLX_M5_DISABLE_QMV_BN16_R1"))
       key += ".qmvr10";
     if (const char *env_qr = std::getenv("OMLX_M5_QMV_H2048_R"))

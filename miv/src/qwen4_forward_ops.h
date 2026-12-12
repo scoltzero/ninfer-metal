@@ -846,6 +846,21 @@ void hc_read(Encoder &e, const MaterializedWeightView &nw,
           can_fuse_mean_tap_base
               ? "omlx_m5_qwen4_hc_all_mivfp4_fwht_mean_tap_nax_bm8_t256"
               : "omlx_m5_qwen4_hc_all_mivfp4_fwht_nax_bm8_t256";
+      // [MODEL:Qwen4-35B-A3B] Apple10 NAX BM=8 1-dispatch HC mega-kernel for H=2048, R=256, T=2..8.
+      const bool use_q4_35b_hc_nax_bm8 =
+          is_qwen4_35b_a3b && rank == 256U &&
+          (pure_miv_fwht || mixed_miv_fwht_down_q8_nax_up) && t >= 2u &&
+          t <= 8u && hc_fwht.bytes >= 165888ULL &&
+          affine_nax_apple10_or_forced(e) &&
+          !detail::forward::env_flag_enabled("OMLX_M5_DISABLE_Q4_S9_HC_NAX_BM8");
+      const char *q4_nax_hc_fn =
+          pure_miv_fwht
+              ? (can_fuse_tap_base
+                     ? "omlx_m5_qwen4_hc_all_mivfp4_fwht_tap_h2048_r256_nax_bm8_t256"
+                     : "omlx_m5_qwen4_hc_all_mivfp4_fwht_h2048_r256_nax_bm8_t256")
+              : (can_fuse_tap_base
+                     ? "omlx_m5_qwen4_hc_all_mivfp4_down_q8_up_tap_h2048_r256_nax_bm8_t256"
+                     : "omlx_m5_qwen4_hc_all_mivfp4_down_q8_up_h2048_r256_nax_bm8_t256");
       if (use_flash_hc_nax_bm8 &&
           has_optional_kernel("affine_nax", nax_hc_fn)) {
         if (can_fuse_mean_tap_base) {
@@ -872,6 +887,40 @@ void hc_read(Encoder &e, const MaterializedWeightView &nw,
                hc_down, hc_inject, norm, ensure_hc_sync_buf(), hc_normed,
                hc_fwht});
           e.dynamic(all, 19, bt_words, tok_w0);
+        }
+      } else if (use_q4_35b_hc_nax_bm8 &&
+                 has_optional_kernel("affine_nax", q4_nax_hc_fn)) {
+        const U32 nax_q4_tgs =
+            hc_all_select_grid_tgs(silicon_tuning.gpu_cores, 64u);
+        const auto nax_q4_words = words(
+            {t, U32(injection != nullptr), U32(deferred),
+             flags | (can_fuse_tap_base ? tap_flags : 0u), U32(eff_k(up_w)),
+             nax_q4_tgs, inj_in_off, inj_out_off,
+             word(float(config.rms_norm_eps)), sync_slot});
+        if (can_fuse_tap_base) {
+          auto &all = e.emit(
+              "affine_nax", q4_nax_hc_fn,
+              {.width = 32, .height = U64(nax_q4_tgs) * 8ULL, .depth = 1},
+              {.width = 32, .height = 8},
+              {hc_src, delta, direct(nw, w), hc_dst, hc_code(down),
+               hc_scale(down), hc_bias(down), hc_code(inj), hc_scale(inj),
+               hc_bias(inj), hc_code(up_w), hc_scale(up_w), hc_bias(up_w),
+               hc_down, hc_inject, norm, ensure_hc_sync_buf(), hc_normed,
+               hc_fwht, tap_features});
+          e.dynamic(all, 20, nax_q4_words, tok_w0);
+          if (tap_fused_out != nullptr)
+            *tap_fused_out = true;
+        } else {
+          auto &all = e.emit(
+              "affine_nax", q4_nax_hc_fn,
+              {.width = 32, .height = U64(nax_q4_tgs) * 8ULL, .depth = 1},
+              {.width = 32, .height = 8},
+              {hc_src, delta, direct(nw, w), hc_dst, hc_code(down),
+               hc_scale(down), hc_bias(down), hc_code(inj), hc_scale(inj),
+               hc_bias(inj), hc_code(up_w), hc_scale(up_w), hc_bias(up_w),
+               hc_down, hc_inject, norm, ensure_hc_sync_buf(), hc_normed,
+               hc_fwht});
+          e.dynamic(all, 19, nax_q4_words, tok_w0);
         }
       } else if (fuse_bt_tap) {
         auto &all = e.emit(
