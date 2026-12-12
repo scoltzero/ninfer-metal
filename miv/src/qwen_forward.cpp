@@ -6901,7 +6901,7 @@ public:
             emit_paged_flash_prefill_affine4_g128(
                 e, c, t, q_ref, gate_ref, state_block.state0,
                 state_block.state1, mix_ref, table_ref, kv_pos_ref,
-                std::move(params), decoupled);
+                std::move(params), decoupled, gate);
           } else {
             emit_paged_attention_affine4_g128(
                 e, c, t, /*split=*/false, context_envelope, slot_max_context,
@@ -19343,7 +19343,8 @@ public:
                                                     U32(c.head_dim))) {
         emit_paged_flash_prefill_affine4_g128(
             e, c, m_rows, query, gate_ref, block.state0, block.state1, mixer,
-            table_ref, attn_pos_ref, std::move(params));
+            table_ref, attn_pos_ref, std::move(params),
+            /*use_active_kv_pos=*/false, gate);
       } else {
         emit_paged_attention_affine4_g128(
             e, c, m_rows, /*split=*/false, eff_env, max_context,

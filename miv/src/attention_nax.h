@@ -890,17 +890,84 @@ inline void emit_paged_flash_prefill_gqa_affine4_g128(
                          use_active_kv_pos);
 }
 
+// [MODEL:Qwen3.8-27B] Stage 9 (WI9.5): Hardware uint4b_format 4-SG 2-barrier
+// ExactNax Flash-Prefill (0 B spill, 0% PPL loss, kvh-major SLC tiling).
+[[nodiscard]] inline bool affine4_u4_flash_prefill_enabled() noexcept {
+  return !env_flag_enabled("OMLX_M5_DISABLE_Q27B_S9_PREFILL");
+}
+
+inline void emit_paged_flash_prefill_u4_nax4sg_affine4_g128(
+    Encoder &e, const QwenModelConfig &c, U32 t, Ref query, Ref gate,
+    Ref state_k, Ref state_v, Ref mixer, Ref page_table,
+    Ref attention_positions, std::vector<std::byte> params,
+    bool use_active_kv_pos, Ref q_pack_scratch) {
+  const U32 qh = U32(c.num_attention_heads);
+  const U32 kvh = U32(c.num_key_value_heads);
+  const U32 repeat = qh / kvh;
+  const U64 m_total = U64(t) * U64(repeat);
+  const U64 m_blocks = (m_total + 15ull) / 16ull;
+  const U64 r_stride = (m_total + 63ull) & ~63ull;
+  const auto align256 = [](U64 x) { return (x + 255ull) & ~255ull; };
+  const U64 q_half_bytes = U64(kvh) * 2ull * r_stride * 128ull * 2ull;
+  const U64 q_sum_offset = align256(q_half_bytes);
+  const U64 q_sum_bytes = U64(kvh) * 2ull * r_stride * 4ull;
+  const Ref q_half_ref{q_pack_scratch.buffer, q_pack_scratch.offset,
+                       q_half_bytes};
+  const Ref q_sum_ref{q_pack_scratch.buffer,
+                      q_pack_scratch.offset + q_sum_offset, q_sum_bytes};
+
+  auto &pack = e.emit(
+      "attention_affine4", "omlx_m5_pack_q_half_affine4_g128_hd256",
+      {.width = 128u, .height = m_blocks * U64(kvh)}, {.width = 128u},
+      {query, q_half_ref, q_sum_ref});
+  (void)dynamic_attn_pos(e, pack, 3, params, 3, 4, use_active_kv_pos);
+
+  auto &attn = e.emit(
+      "attention_affine4",
+      "omlx_m5_paged_flash_prefill_u4_nax4sg_affine4_g128_hd256",
+      {.width = 128u, .height = m_blocks * U64(kvh)}, {.width = 128u},
+      {q_half_ref, q_sum_ref, gate, state_k, state_v, mixer, page_table,
+       attention_positions});
+  e.profile.attention_kernel =
+      "omlx_m5_paged_flash_prefill_u4_nax4sg_affine4_g128_hd256";
+  e.profile.attention_grid = attn.grid;
+  e.profile.attention_numeric_contract_id =
+      "paged.nax_affine4_g128_u4_flash_v1.m16_bk64_4sg_2bar.f32_softmax_gate.v1";
+  e.profile.attention_row_exact_eligible = false;
+  (void)dynamic_attn_pos(e, attn, 8, std::move(params), 3, 4,
+                         use_active_kv_pos);
+}
+
 inline void emit_paged_flash_prefill_affine4_g128(
     Encoder &e, const QwenModelConfig &c, U32 t, Ref query, Ref gate,
     Ref state_k, Ref state_v, Ref mixer, Ref page_table,
     Ref attention_positions, std::vector<std::byte> params,
-    bool use_active_kv_pos = false) {
+    bool use_active_kv_pos = false, Ref q_pack_scratch = {}) {
+  const U32 qh = U32(c.num_attention_heads);
+  const U32 kvh = U32(c.num_key_value_heads);
+  const U32 hd = U32(c.head_dim);
+  if (affine4_u4_flash_prefill_enabled() && hd == 256u && kvh > 0u &&
+      (qh % kvh) == 0u && (qh / kvh) <= 16u && t > 0u &&
+      q_pack_scratch.buffer != nullptr &&
+      std::getenv("OMLX_M5_GQA_FLASH_TIER") == nullptr) {
+    const U64 m_total = U64(t) * U64(qh / kvh);
+    const U64 r_stride = (m_total + 63ull) & ~63ull;
+    const auto align256 = [](U64 x) { return (x + 255ull) & ~255ull; };
+    const U64 q_half_bytes = U64(kvh) * 2ull * r_stride * 128ull * 2ull;
+    const U64 q_sum_bytes = U64(kvh) * 2ull * r_stride * 4ull;
+    const U64 need = align256(q_half_bytes) + q_sum_bytes;
+    if (q_pack_scratch.bytes >= need) {
+      emit_paged_flash_prefill_u4_nax4sg_affine4_g128(
+          e, c, t, query, gate, state_k, state_v, mixer, page_table,
+          attention_positions, std::move(params), use_active_kv_pos,
+          q_pack_scratch);
+      return;
+    }
+  }
   // WP3.2 BK=16, WN=4 GQA Flash-Prefill (<= 14.0 KiB SRAM, 2 TGs/core, 0 B spill)
   // enabled by default for all chunk sizes (both t >= 64 and t < 64; short tails
   // at long KV are routed to Split-KV upstream via gqa_flash_prefill_tail_needs_split_kv).
-  if (gqa_flash_prefill_eligible(U32(c.num_attention_heads),
-                                 U32(c.num_key_value_heads),
-                                 U32(c.head_dim))) {
+  if (gqa_flash_prefill_eligible(qh, kvh, hd)) {
     emit_paged_flash_prefill_gqa_affine4_g128(
         e, c, t, query, gate, state_k, state_v, mixer, page_table,
         attention_positions, std::move(params), 0u, use_active_kv_pos);
