@@ -129,6 +129,7 @@ kernel void omlx_m5_position_sample_logits(
   threadgroup uint shared_bad[1];
   threadgroup float values[256];
   threadgroup uint ids[256];
+  threadgroup float prob[256];
 
   float v0 = -INFINITY, v1 = -INFINITY, v2 = -INFINITY, v3 = -INFINITY;
   uint i0 = g.vocab, i1 = g.vocab, i2 = g.vocab, i3 = g.vocab;
@@ -298,7 +299,6 @@ kernel void omlx_m5_position_sample_logits(
   }
 
   if (tid) return;
-  float prob[256];
   float sub_total = 0.0f;
   const float max_val = values[0];
   for (uint i = 0; i < extracted_k; ++i) {
@@ -836,6 +836,7 @@ kernel void omlx_m5_position_sample_logits_stage2(
   threadgroup uint sg_bad[8];
   threadgroup float values[256];
   threadgroup uint ids[256];
+  threadgroup float prob[256];
 
   if (greedy) {
     float win_v = -INFINITY;
@@ -981,7 +982,6 @@ kernel void omlx_m5_position_sample_logits_stage2(
     }
   }
   if (tid) return;
-  float prob[256];
   float sub_total = 0.0f;
   const float max_val = values[0];
   for (uint i = 0u; i < extracted_k; ++i) {
@@ -1215,6 +1215,7 @@ kernel void omlx_m5_position_sample_logits_feed_full(
   threadgroup uint sg_bad[8];
   threadgroup float values[256];
   threadgroup uint ids[256];
+  threadgroup float prob[256];
 
   float v0 = -INFINITY, v1 = -INFINITY, v2 = -INFINITY, v3 = -INFINITY;
   uint i0 = g.vocab, i1 = g.vocab, i2 = g.vocab, i3 = g.vocab;
@@ -1392,7 +1393,6 @@ kernel void omlx_m5_position_sample_logits_feed_full(
     }
   }
   if (tid) return;
-  float prob[256];
   float sub_total = 0.0f;
   const float max_val = values[0];
   for (uint i = 0u; i < extracted_k; ++i) {
@@ -1510,6 +1510,7 @@ kernel void omlx_m5_position_sample_logits_feed_full_stage2(
   threadgroup uint sg_bad[8];
   threadgroup float values[256];
   threadgroup uint ids[256];
+  threadgroup float prob[256];
 
   if (greedy) {
     float win_v = -INFINITY;
@@ -1658,7 +1659,6 @@ kernel void omlx_m5_position_sample_logits_feed_full_stage2(
     }
   }
   if (tid) return;
-  float prob[256];
   float sub_total = 0.0f;
   const float max_val = values[0];
   for (uint i = 0u; i < extracted_k; ++i) {

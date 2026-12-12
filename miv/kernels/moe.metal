@@ -44,7 +44,9 @@ template <uint MaxK>
 inline void moe_route_probabilities(device const bfloat *probabilities,
                                     device uint *indices, device bfloat *scores,
                                     constant MoeParams &params, uint lane,
-                                    uint3 tg_position) {
+                                    uint3 tg_position,
+                                    threadgroup float *selected_values,
+                                    threadgroup uint *selected_indices) {
   const uint top_k = MaxK == 8 ? 8u : params.top_k;
   const uint token = tg_position.y;
   if (token >= params.tokens)
@@ -52,20 +54,20 @@ inline void moe_route_probabilities(device const bfloat *probabilities,
   const uint per_lane = min((params.experts + 31u) / 32u, MaxK);
   device const bfloat *row = probabilities + ulong(token) * params.experts;
   float values[MaxK];
-  bool taken[MaxK];
+  uint taken_mask = 0u;
   for (uint index = 0; index < per_lane; ++index) {
     uint id = lane * per_lane + index;
-    taken[index] = id >= params.experts;
-    values[index] = taken[index] ? -INFINITY : float(row[id]);
+    const bool oob = (id >= params.experts);
+    if (oob)
+      taken_mask |= (1u << index);
+    values[index] = oob ? -INFINITY : float(row[id]);
   }
-  float selected_values[MaxK];
-  uint selected_indices[MaxK];
   for (uint selected = 0; selected < top_k; ++selected) {
     int tier = -1;
     float best = -INFINITY;
     uint best_local = 0;
     for (uint index = 0; index < per_lane; ++index) {
-      if (taken[index])
+      if ((taken_mask & (1u << index)) != 0u)
         continue;
       const int candidate_tier = isnan(values[index]) ? 0 : 1;
       const float candidate_val =
@@ -79,8 +81,10 @@ inline void moe_route_probabilities(device const bfloat *probabilities,
     }
     const int global_tier = simd_max(tier);
     if (global_tier < 0) {
-      selected_values[selected] = 0.0f;
-      selected_indices[selected] = 0u;
+      if (lane == 0) {
+        selected_values[selected] = 0.0f;
+        selected_indices[selected] = 0u;
+      }
       continue;
     }
     const bool in_tier = (tier == global_tier);
@@ -89,10 +93,12 @@ inline void moe_route_probabilities(device const bfloat *probabilities,
     const uint best_index = lane * per_lane + best_local;
     const uint global_index = simd_max(is_best ? best_index : 0u);
     if (is_best && best_index == global_index) {
-      taken[best_local] = true;
+      taken_mask |= (1u << best_local);
     }
-    selected_values[selected] = global_tier == 1 ? global_best : 0.0f;
-    selected_indices[selected] = global_index;
+    if (lane == 0) {
+      selected_values[selected] = global_tier == 1 ? global_best : 0.0f;
+      selected_indices[selected] = global_index;
+    }
   }
   if (lane == 0) {
     float total = 0.0f;
@@ -119,8 +125,10 @@ kernel void omlx_m5_moe_router_top8(device const bfloat *probabilities
                                     uint lane [[thread_index_in_simdgroup]],
                                     uint3 tg_position
                                     [[threadgroup_position_in_grid]]) {
+  threadgroup float selected_values[8];
+  threadgroup uint selected_indices[8];
   moe_route_probabilities<8>(probabilities, indices, scores, params, lane,
-                             tg_position);
+                             tg_position, selected_values, selected_indices);
 }
 
 kernel void omlx_m5_moe_router_topk(device const bfloat *probabilities
@@ -131,8 +139,10 @@ kernel void omlx_m5_moe_router_topk(device const bfloat *probabilities
                                     uint lane [[thread_index_in_simdgroup]],
                                     uint3 tg_position
                                     [[threadgroup_position_in_grid]]) {
+  threadgroup float selected_values[16];
+  threadgroup uint selected_indices[16];
   moe_route_probabilities<16>(probabilities, indices, scores, params, lane,
-                              tg_position);
+                              tg_position, selected_values, selected_indices);
 }
 
 template <uint GroupSize>

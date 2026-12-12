@@ -10,6 +10,47 @@ struct VerifyParams {
 inline bool better(float score, uint id, float other, uint other_id) {
   return score > other || (score == other && id < other_id);
 }
+
+inline void target_topk_init_slice(device uint *ids_buf,
+                                   device float *scores_buf, uint base,
+                                   uint topk) {
+  for (uint i = 0u; i < topk; ++i) {
+    ids_buf[base + i] = 0xffffffffu;
+    scores_buf[base + i] = -INFINITY;
+  }
+}
+
+inline void target_topk_insert_slice(device uint *ids_buf,
+                                     device float *scores_buf, uint base,
+                                     uint topk, float value, uint token,
+                                     thread float &worst_val,
+                                     thread uint &worst_id) {
+  if (!better(value, token, worst_val, worst_id)) {
+    return;
+  }
+  uint place = topk - 1u;
+  while (place > 0u &&
+         better(value, token, scores_buf[base + place - 1u],
+                ids_buf[base + place - 1u])) {
+    scores_buf[base + place] = scores_buf[base + place - 1u];
+    ids_buf[base + place] = ids_buf[base + place - 1u];
+    --place;
+  }
+  scores_buf[base + place] = value;
+  ids_buf[base + place] = token;
+  worst_val = scores_buf[base + topk - 1u];
+  worst_id = ids_buf[base + topk - 1u];
+}
+
+inline void target_topk_poison_slice(device uint *ids_buf,
+                                     device float *scores_buf, uint base,
+                                     uint topk) {
+  for (uint i = 0u; i < topk; ++i) {
+    ids_buf[base + i] = 0xffffffffu;
+    scores_buf[base + i] = NAN;
+  }
+}
+
 kernel void
 omlx_m5_target_topk_chunks(device const bfloat *logits [[buffer(0)]],
                            device uint *partial_ids [[buffer(1)]],
@@ -44,16 +85,15 @@ omlx_m5_target_topk_chunks(device const bfloat *logits [[buffer(0)]],
     partial_scores[base] = has_nan ? NAN : best_val;
     return;
   }
-  float values[64];
-  uint ids[64];
-  for (uint i = 0; i < p.topk; ++i) {
-    values[i] = -INFINITY;
-    ids[i] = 0xffffffffu;
-  }
+  const uint topk = min(p.topk, 64u);
+  const uint base = (row * p.blocks + block) * 64u;
+  target_topk_init_slice(partial_ids, partial_scores, base, topk);
+  float worst_val = -INFINITY;
+  uint worst_id = 0xffffffffu;
   bool has_nan = false;
-  for (uint token = block * 256; token < min((block + 1) * 256, p.vocab);
+  for (uint token = block * 256u; token < min((block + 1u) * 256u, p.vocab);
        ++token) {
-    float value = float(logits[ulong(row) * p.vocab + token]);
+    const float value = float(logits[ulong(row) * p.vocab + token]);
     if (!isfinite(value)) {
       if (isnan(value) || value > 0.0f) {
         has_nan = true;
@@ -61,28 +101,11 @@ omlx_m5_target_topk_chunks(device const bfloat *logits [[buffer(0)]],
       }
       continue;
     }
-    if (!better(value, token, values[p.topk - 1], ids[p.topk - 1]))
-      continue;
-    uint place = p.topk - 1;
-    while (place && better(value, token, values[place - 1], ids[place - 1])) {
-      values[place] = values[place - 1];
-      ids[place] = ids[place - 1];
-      --place;
-    }
-    values[place] = value;
-    ids[place] = token;
+    target_topk_insert_slice(partial_ids, partial_scores, base, topk, value,
+                             token, worst_val, worst_id);
   }
-  uint base = (row * p.blocks + block) * 64;
   if (has_nan) {
-    for (uint i = 0; i < p.topk; ++i) {
-      partial_ids[base + i] = 0xffffffffu;
-      partial_scores[base + i] = NAN;
-    }
-  } else {
-    for (uint i = 0; i < p.topk; ++i) {
-      partial_ids[base + i] = ids[i];
-      partial_scores[base + i] = values[i];
-    }
+    target_topk_poison_slice(partial_ids, partial_scores, base, topk);
   }
 }
 kernel void
@@ -118,49 +141,32 @@ omlx_m5_target_topk_reduce32(device const uint *partial_ids [[buffer(0)]],
     group_scores[base] = has_nan ? NAN : best_val;
     return;
   }
-  float values[64];
-  uint ids[64];
-  for (uint i = 0; i < p.topk; ++i) {
-    values[i] = -INFINITY;
-    ids[i] = 0xffffffffu;
-  }
+  const uint topk = min(p.topk, 64u);
+  const uint dst_base = (row * p.groups + group) * 64u;
+  target_topk_init_slice(group_ids, group_scores, dst_base, topk);
+  float worst_val = -INFINITY;
+  uint worst_id = 0xffffffffu;
   bool has_nan = false;
-  for (uint block = group * 32; block < min((group + 1) * 32, p.blocks);
+  for (uint block = group * 32u; block < min((group + 1u) * 32u, p.blocks);
        ++block) {
-    uint base = (row * p.blocks + block) * 64;
-    for (uint candidate = 0; candidate < p.topk; ++candidate) {
-      uint token = partial_ids[base + candidate];
-      float value = partial_scores[base + candidate];
+    const uint src_base = (row * p.blocks + block) * 64u;
+    for (uint candidate = 0u; candidate < topk; ++candidate) {
+      const uint token = partial_ids[src_base + candidate];
+      const float value = partial_scores[src_base + candidate];
       if (isnan(value)) {
         has_nan = true;
         break;
       }
-      if (token == 0xffffffffu ||
-          !better(value, token, values[p.topk - 1], ids[p.topk - 1]))
+      if (token == 0xffffffffu)
         continue;
-      uint place = p.topk - 1;
-      while (place && better(value, token, values[place - 1], ids[place - 1])) {
-        values[place] = values[place - 1];
-        ids[place] = ids[place - 1];
-        --place;
-      }
-      values[place] = value;
-      ids[place] = token;
+      target_topk_insert_slice(group_ids, group_scores, dst_base, topk, value,
+                               token, worst_val, worst_id);
     }
     if (has_nan)
       break;
   }
-  uint base = (row * p.groups + group) * 64;
   if (has_nan) {
-    for (uint i = 0; i < p.topk; ++i) {
-      group_ids[base + i] = 0xffffffffu;
-      group_scores[base + i] = NAN;
-    }
-  } else {
-    for (uint i = 0; i < p.topk; ++i) {
-      group_ids[base + i] = ids[i];
-      group_scores[base + i] = values[i];
-    }
+    target_topk_poison_slice(group_ids, group_scores, dst_base, topk);
   }
 }
 kernel void omlx_m5_target_topk_merge(device const uint *group_ids
@@ -195,48 +201,31 @@ kernel void omlx_m5_target_topk_merge(device const uint *group_ids
     scores_out[base] = has_nan ? NAN : best_val;
     return;
   }
-  float values[64];
-  uint ids[64];
-  for (uint i = 0; i < p.topk; ++i) {
-    values[i] = -INFINITY;
-    ids[i] = 0xffffffffu;
-  }
+  const uint topk = min(p.topk, 64u);
+  const uint dst_base = row * 64u;
+  target_topk_init_slice(ids_out, scores_out, dst_base, topk);
+  float worst_val = -INFINITY;
+  uint worst_id = 0xffffffffu;
   bool has_nan = false;
-  for (uint group = 0; group < p.groups; ++group) {
-    uint base = (row * p.groups + group) * 64;
-    for (uint candidate = 0; candidate < p.topk; ++candidate) {
-      uint token = group_ids[base + candidate];
-      float value = group_scores[base + candidate];
+  for (uint group = 0u; group < p.groups; ++group) {
+    const uint src_base = (row * p.groups + group) * 64u;
+    for (uint candidate = 0u; candidate < topk; ++candidate) {
+      const uint token = group_ids[src_base + candidate];
+      const float value = group_scores[src_base + candidate];
       if (isnan(value)) {
         has_nan = true;
         break;
       }
-      if (token == 0xffffffffu ||
-          !better(value, token, values[p.topk - 1], ids[p.topk - 1]))
+      if (token == 0xffffffffu)
         continue;
-      uint place = p.topk - 1;
-      while (place && better(value, token, values[place - 1], ids[place - 1])) {
-        values[place] = values[place - 1];
-        ids[place] = ids[place - 1];
-        --place;
-      }
-      values[place] = value;
-      ids[place] = token;
+      target_topk_insert_slice(ids_out, scores_out, dst_base, topk, value,
+                               token, worst_val, worst_id);
     }
     if (has_nan)
       break;
   }
-  uint base = row * 64;
   if (has_nan) {
-    for (uint i = 0; i < p.topk; ++i) {
-      ids_out[base + i] = 0xffffffffu;
-      scores_out[base + i] = NAN;
-    }
-  } else {
-    for (uint i = 0; i < p.topk; ++i) {
-      ids_out[base + i] = ids[i];
-      scores_out[base + i] = values[i];
-    }
+    target_topk_poison_slice(ids_out, scores_out, dst_base, topk);
   }
 }
 
@@ -250,12 +239,15 @@ omlx_m5_target_verify_select(device const uint *ids [[buffer(0)]],
                              device uint *meta [[buffer(6)]],
                              constant VerifyParams &p [[buffer(7)]],
                              uint tid [[thread_position_in_grid]]) {
+  threadgroup float distribution[64];
+  threadgroup float raw[64];
+  threadgroup float correction[64];
+  threadgroup uint order[64];
   if (tid)
     return;
   uint accepted = 0;
   meta[3] = 0; // numerical boundary: reconstruct from compact top-k on host
   for (uint row = 0; row < p.width; ++row) {
-    float distribution[64];
     uint retained = p.topk;
     if (p.temperature <= 0.0f) {
       if (ids[row * 64] >= p.vocab || !isfinite(scores[row * 64]))
@@ -263,7 +255,7 @@ omlx_m5_target_verify_select(device const uint *ids [[buffer(0)]],
       distribution[0] = 1.0f;
       retained = 1;
     } else {
-      float raw[64], total = 0.0f;
+      float total = 0.0f;
       float maximum = scores[row * 64];
       if (ids[row * 64] >= p.vocab || !isfinite(maximum))
         meta[3] = 1;
@@ -340,7 +332,7 @@ omlx_m5_target_verify_select(device const uint *ids [[buffer(0)]],
       if (p.temperature <= 0.0f) {
         licensed[row] = ids[row * 64];
       } else {
-        float correction[64], sum = 0.0f;
+        float sum = 0.0f;
         for (uint i = 0; i < retained; ++i) {
           float value = distribution[i];
           for (uint j = 0; j < p.proposal_k; ++j)
@@ -351,7 +343,6 @@ omlx_m5_target_verify_select(device const uint *ids [[buffer(0)]],
         }
         if (!(sum > 0.0f))
           meta[3] = 1;
-        uint order[64];
         for (uint i = 0; i < retained; ++i) {
           uint place = i;
           while (place &&
@@ -384,7 +375,6 @@ omlx_m5_target_verify_select(device const uint *ids [[buffer(0)]],
     if (p.temperature <= 0.0f) {
       licensed[row] = ids[row * 64];
     } else {
-      uint order[64];
       for (uint i = 0; i < retained; ++i) {
         uint place = i;
         while (place && ids[row * 64 + order[place - 1]] > ids[row * 64 + i]) {

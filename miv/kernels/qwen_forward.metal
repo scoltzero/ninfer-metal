@@ -85,8 +85,9 @@ kernel void omlx_m5_forward_router_top8_logits(
   for (uint i = 0; i < 8; ++i) {
     local_nan |= ((raw[i] & 0x7FFFu) > 0x7F80u);
   }
-  float selected[8];
-  uint ids[8];
+  threadgroup float selected[8];
+  threadgroup uint ids[8];
+  threadgroup float probabilities[8];
   if (!simd_any(local_nan)) {
     uint packed[8];
 #pragma clang loop unroll(full)
@@ -105,25 +106,32 @@ kernel void omlx_m5_forward_router_top8_logits(
       const uint win_key16 = win_p >> 16u;
       const uint orig_bf = (win_key16 & 0x8000u) ? (win_key16 & 0x7FFFu)
                                                  : ((~win_key16) & 0xFFFFu);
-      selected[k] = as_type<float>(orig_bf << 16u);
-      ids[k] = winner;
+      if (lane == 0u) {
+        selected[k] = as_type<float>(orig_bf << 16u);
+        ids[k] = winner;
+      }
       if ((winner >> 3u) == lane) {
-        packed[winner & 7u] = 0u;
+        const uint win_bit = winner & 7u;
+#pragma clang loop unroll(full)
+        for (uint i = 0u; i < 8u; ++i) {
+          if (i == win_bit) {
+            packed[i] = 0u;
+          }
+        }
       }
     }
   } else {
     float values[8];
-    bool taken[8];
+    uint taken_mask = 0u;
     for (uint i = 0; i < 8; ++i) {
       values[i] = as_type<float>(uint(raw[i]) << 16u);
-      taken[i] = false;
     }
     for (uint k = 0; k < 8; ++k) {
       int tier = -1;
       float best = -INFINITY;
       uint best_local = 0;
       for (uint i = 0; i < 8; ++i) {
-        if (taken[i])
+        if ((taken_mask & (1u << i)) != 0u)
           continue;
         const int candidate_tier = isnan(values[i]) ? 0 : 1;
         const float candidate_val = candidate_tier == 1 ? values[i] : -INFINITY;
@@ -136,8 +144,10 @@ kernel void omlx_m5_forward_router_top8_logits(
       }
       const int global_tier = simd_max(tier);
       if (global_tier < 0) {
-        selected[k] = -INFINITY;
-        ids[k] = 0u;
+        if (lane == 0u) {
+          selected[k] = -INFINITY;
+          ids[k] = 0u;
+        }
         continue;
       }
       const bool in_tier = (tier == global_tier);
@@ -146,14 +156,15 @@ kernel void omlx_m5_forward_router_top8_logits(
       const uint id = lane * 8 + best_local;
       const uint winner = simd_max(is_best ? id : 0u);
       if (is_best && id == winner)
-        taken[best_local] = true;
-      selected[k] = global_tier == 1 ? maximum : -INFINITY;
-      ids[k] = winner;
+        taken_mask |= (1u << best_local);
+      if (lane == 0u) {
+        selected[k] = global_tier == 1 ? maximum : -INFINITY;
+        ids[k] = winner;
+      }
     }
   }
   if (lane == 0) {
     float sum = 0.0f;
-    float probabilities[8];
     const float max_logit = selected[0];
     for (uint k = 0; k < 8; ++k) {
       if (max_logit == -INFINITY || isnan(max_logit) || isnan(selected[k])) {
@@ -204,12 +215,10 @@ kernel void omlx_m5_forward_router_topk_logits(
       avail[i] = false;
     }
   }
-  float selected[8];
-  uint ids[8];
-  for (uint k = 0; k < 8u; ++k) {
-    selected[k] = -INFINITY;
-    ids[k] = 0u;
-  }
+  threadgroup float selected[8];
+  threadgroup uint ids[8];
+  threadgroup float probabilities[8];
+  float max_selected0 = -INFINITY;
   if (!simd_any(local_nan)) {
     uint packed[8];
 #pragma clang loop unroll(full)
@@ -229,33 +238,51 @@ kernel void omlx_m5_forward_router_topk_logits(
               max(max(packed[4], packed[5]), max(packed[6], packed[7])));
       const uint win_p = simd_max(best_p);
       if ((win_p & 0x0100u) == 0u) {
-        selected[k] = -INFINITY;
-        ids[k] = 0u;
+        if (k == 0u) {
+          max_selected0 = -INFINITY;
+        }
+        if (lane == 0u) {
+          selected[k] = -INFINITY;
+          ids[k] = 0u;
+        }
         continue;
       }
       const uint winner = win_p & 0xFFu;
       const uint win_key16 = win_p >> 16u;
       const uint orig_bf = (win_key16 & 0x8000u) ? (win_key16 & 0x7FFFu)
                                                  : ((~win_key16) & 0xFFFFu);
-      selected[k] = as_type<float>(orig_bf << 16u);
-      ids[k] = winner;
+      const float sel_val = as_type<float>(orig_bf << 16u);
+      if (k == 0u) {
+        max_selected0 = sel_val;
+      }
+      if (lane == 0u) {
+        selected[k] = sel_val;
+        ids[k] = winner;
+      }
       if ((winner >> 3u) == lane) {
-        packed[winner & 7u] = 0u;
+        const uint win_bit = winner & 7u;
+#pragma clang loop unroll(full)
+        for (uint i = 0u; i < 8u; ++i) {
+          if (i == win_bit) {
+            packed[i] = 0u;
+          }
+        }
       }
     }
   } else {
     float values[8];
-    bool taken[8];
+    uint taken_mask = 0u;
     for (uint i = 0; i < 8u; ++i) {
       values[i] = avail[i] ? as_type<float>(uint(raw[i]) << 16u) : -INFINITY;
-      taken[i] = !avail[i];
+      if (!avail[i])
+        taken_mask |= (1u << i);
     }
     for (uint k = 0; k < top_k; ++k) {
       int tier = -1;
       float best = -INFINITY;
       uint best_local = 0;
       for (uint i = 0; i < 8u; ++i) {
-        if (taken[i])
+        if ((taken_mask & (1u << i)) != 0u)
           continue;
         const int candidate_tier = isnan(values[i]) ? 0 : 1;
         const float candidate_val = candidate_tier == 1 ? values[i] : -INFINITY;
@@ -268,8 +295,13 @@ kernel void omlx_m5_forward_router_topk_logits(
       }
       const int global_tier = simd_max(tier);
       if (global_tier < 0) {
-        selected[k] = -INFINITY;
-        ids[k] = 0u;
+        if (k == 0u) {
+          max_selected0 = -INFINITY;
+        }
+        if (lane == 0u) {
+          selected[k] = -INFINITY;
+          ids[k] = 0u;
+        }
         continue;
       }
       const bool in_tier = (tier == global_tier);
@@ -278,15 +310,21 @@ kernel void omlx_m5_forward_router_topk_logits(
       const uint id = lane * 8u + best_local;
       const uint winner = simd_max(is_best ? id : 0u);
       if (is_best && id == winner)
-        taken[best_local] = true;
-      selected[k] = global_tier == 1 ? maximum : -INFINITY;
-      ids[k] = winner;
+        taken_mask |= (1u << best_local);
+      const float sel_val = global_tier == 1 ? maximum : -INFINITY;
+      if (k == 0u) {
+        max_selected0 = sel_val;
+      }
+      if (lane == 0u) {
+        selected[k] = sel_val;
+        ids[k] = winner;
+      }
     }
   }
 
   float full_denom = 0.0f;
   if (p.norm_topk_prob == 0u) {
-    const float max_l = simd_broadcast_first(selected[0]);
+    const float max_l = simd_broadcast_first(max_selected0);
     float local_sum = 0.0f;
     for (uint i = 0; i < 8u; ++i) {
       if (!avail[i])
@@ -305,7 +343,6 @@ kernel void omlx_m5_forward_router_topk_logits(
 
   if (lane == 0u) {
     float sum = 0.0f;
-    float probabilities[8];
     const float max_logit = selected[0];
     for (uint k = 0; k < top_k; ++k) {
       if (max_logit == -INFINITY || isnan(max_logit) || isnan(selected[k])) {
@@ -1223,6 +1260,9 @@ kernel void omlx_m5_forward_router_deepseek_sigmoid_grouped(
   }
   threadgroup float tg_s[256];
   threadgroup float tg_c[256];
+  threadgroup float g_scores[32];
+  threadgroup uint win_ids[8];
+  threadgroup float win_s[8];
   device const bfloat *row_logits = logits + ulong(row) * p.num_experts;
   for (uint e = lane; e < p.num_experts; e += 32u) {
     const float lv = float(row_logits[e]);
@@ -1237,10 +1277,8 @@ kernel void omlx_m5_forward_router_deepseek_sigmoid_grouped(
     if (p.n_group > 1u && p.topk_group > 0u && p.topk_group < p.n_group &&
         (p.num_experts % p.n_group) == 0u && p.n_group <= 32u) {
       const uint gsize = p.num_experts / p.n_group;
-      float g_scores[32];
-      bool g_keep[32];
+      uint g_keep_mask = 0u;
       for (uint g = 0u; g < p.n_group; ++g) {
-        g_keep[g] = false;
         float m1 = -INFINITY;
         float m2 = -INFINITY;
         const uint base = g * gsize;
@@ -1259,15 +1297,15 @@ kernel void omlx_m5_forward_router_deepseek_sigmoid_grouped(
         uint best_g = 0u;
         float best_v = -INFINITY;
         for (uint g = 0u; g < p.n_group; ++g) {
-          if (!g_keep[g] && g_scores[g] > best_v) {
+          if ((g_keep_mask & (1u << g)) == 0u && g_scores[g] > best_v) {
             best_v = g_scores[g];
             best_g = g;
           }
         }
-        g_keep[best_g] = true;
+        g_keep_mask |= (1u << best_g);
       }
       for (uint g = 0u; g < p.n_group; ++g) {
-        if (!g_keep[g]) {
+        if ((g_keep_mask & (1u << g)) == 0u) {
           const uint base = g * gsize;
           for (uint j = 0u; j < gsize; ++j) {
             tg_c[base + j] = -INFINITY;
@@ -1277,8 +1315,6 @@ kernel void omlx_m5_forward_router_deepseek_sigmoid_grouped(
     }
 
     const uint top_k = min(p.top_k, p.num_experts);
-    uint win_ids[8];
-    float win_s[8];
     float sum_s = 0.0f;
     for (uint k = 0u; k < top_k; ++k) {
       uint best_e = 0u;

@@ -226,59 +226,83 @@ kernel void omlx_m5_qwen_ar_sample(device const float *logits [[buffer(0)]],
   }
 
   const uint count = min(min(sampling.top_k, config.vocabulary_size), 64U);
-  thread uint ids[64];
-  thread float values[64];
-  for (uint index = 0; index < count; ++index) {
-    ids[index] = UINT_MAX;
-    values[index] = -INFINITY;
-  }
-  for (uint token = 0; token < config.vocabulary_size; ++token) {
-    const float value = logits[logits_base + token];
-    for (uint slot = 0; slot < count; ++slot) {
-      if (value > values[slot] ||
-          (value == values[slot] && token < ids[slot])) {
-        for (uint shift = count - 1; shift > slot; --shift) {
-          values[shift] = values[shift - 1];
-          ids[shift] = ids[shift - 1];
-        }
-        values[slot] = value;
-        ids[slot] = token;
-        break;
+  // Register-only iterative top-k selection (0 thread-local arrays, 0 B spill)
+  // maintaining 0-ULP equivalence with the top-64 insertion sort.
+  const auto next_ranked_logit = [&](float prev_val, uint prev_id,
+                                     bool has_prev, thread float &out_val,
+                                     thread uint &out_id) {
+    float cand_val = -INFINITY;
+    uint cand_id = UINT_MAX;
+    for (uint token = 0; token < config.vocabulary_size; ++token) {
+      const float value = logits[logits_base + token];
+      if (has_prev &&
+          (value > prev_val || (value == prev_val && token <= prev_id))) {
+        continue;
+      }
+      if (cand_id == UINT_MAX || value > cand_val ||
+          (value == cand_val && token < cand_id)) {
+        cand_val = value;
+        cand_id = token;
       }
     }
-  }
-  thread float probabilities[64];
+    out_val = cand_val;
+    out_id = cand_id;
+  };
+
+  float top0_val = -INFINITY;
   float probability_sum = 0.0f;
-  for (uint index = 0; index < count; ++index) {
-    probabilities[index] =
-        exp((values[index] - values[0]) / sampling.temperature);
-    probability_sum += probabilities[index];
+  float prev_val = 0.0f;
+  uint prev_id = 0u;
+  for (uint rank = 0; rank < count; ++rank) {
+    float rv = -INFINITY;
+    uint rid = UINT_MAX;
+    next_ranked_logit(prev_val, prev_id, rank > 0u, rv, rid);
+    if (rank == 0u) {
+      top0_val = rv;
+    }
+    probability_sum += exp((rv - top0_val) / sampling.temperature);
+    prev_val = rv;
+    prev_id = rid;
   }
   const float nucleus = clamp(sampling.top_p, 0.0f, 1.0f);
   float prefix = 0.0f;
   uint kept = count;
-  if (nucleus < 1.0f) {
-    for (uint index = 0; index < count; ++index) {
-      prefix += probabilities[index] / probability_sum;
+  float kept_sum = 0.0f;
+  prev_val = 0.0f;
+  prev_id = 0u;
+  for (uint rank = 0; rank < count; ++rank) {
+    float rv = -INFINITY;
+    uint rid = UINT_MAX;
+    next_ranked_logit(prev_val, prev_id, rank > 0u, rv, rid);
+    const float p = exp((rv - top0_val) / sampling.temperature);
+    kept_sum += p;
+    if (nucleus < 1.0f) {
+      prefix += p / probability_sum;
       if (prefix >= nucleus) {
-        kept = index + 1;
+        kept = rank + 1u;
         break;
       }
     }
-  }
-  float kept_sum = 0.0f;
-  for (uint index = 0; index < kept; ++index) {
-    kept_sum += probabilities[index];
+    prev_val = rv;
+    prev_id = rid;
   }
   const uint random_bits =
       qwen_ar_mix(sampling.seed ^ positions[row] ^ config.model_seed);
   const float draw = float(random_bits & 0x00FFFFFFU) * (1.0f / 16777216.0f);
   float cumulative = 0.0f;
-  for (uint index = 0; index < kept; ++index) {
-    cumulative += probabilities[index] / kept_sum;
-    if (draw < cumulative || index + 1 == kept) {
-      sampled_tokens[row] = ids[index];
+  prev_val = 0.0f;
+  prev_id = 0u;
+  for (uint rank = 0; rank < kept; ++rank) {
+    float rv = -INFINITY;
+    uint rid = UINT_MAX;
+    next_ranked_logit(prev_val, prev_id, rank > 0u, rv, rid);
+    const float p = exp((rv - top0_val) / sampling.temperature);
+    cumulative += p / kept_sum;
+    if (draw < cumulative || rank + 1u == kept) {
+      sampled_tokens[row] = rid;
       return;
     }
+    prev_val = rv;
+    prev_id = rid;
   }
 }

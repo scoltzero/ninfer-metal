@@ -517,7 +517,7 @@ inline void sample_logits_parallel(device const bfloat *logits,
     *out_token = sp.vocabulary;
     return;
   }
-  float probabilities[256];
+  threadgroup float *probabilities = top_values;
   float total = 0.0f;
   const float max_logit = top_values[0];
   uint valid_count = 0;
@@ -525,9 +525,9 @@ inline void sample_logits_parallel(device const bfloat *logits,
     if (top_indices[index] >= sp.vocabulary || !isfinite(top_values[index])) {
       break;
     }
-    probabilities[index] =
-        exp((top_values[index] - max_logit) / sp.temperature);
-    total += probabilities[index];
+    const float p = exp((top_values[index] - max_logit) / sp.temperature);
+    probabilities[index] = p;
+    total += p;
     ++valid_count;
   }
   if (valid_count == 0 || !(total > 0.0f) || !isfinite(total)) {
