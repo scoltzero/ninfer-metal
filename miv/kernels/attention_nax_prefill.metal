@@ -3102,3 +3102,336 @@ kernel void omlx_m5_draft_attention_gqa4_t16_nax_split(
     if (tv1) partial_lse[s1_slot] = float2(m1_nat, sum_s1);
   }
 }
+
+// ============================================================================
+// [MODEL:Qwen4-35B-A3B] Stage 9 (WI9.2b): NAX 8-tok x 8-GQA-head Split-KV
+// Attention for 5L DFlash2 w<=8 (`16Q/2KV`, `GQA=8`): 4 pairs of SGs own the
+// 8 Q heads per KV head across all <=8 tokens (top half = head0, bottom half =
+// head1) -> 4x KV bandwidth reduction vs 2-tok gqa_split, full NAX QK^T & P@V.
+// ============================================================================
+[[max_total_threads_per_threadgroup(256)]]
+kernel void omlx_m5_draft_attention_gqa8_t8_nax_split(
+    device const bfloat *q [[buffer(0)]],
+    device const bfloat *nk [[buffer(1)]],
+    device const bfloat *nv [[buffer(2)]],
+    device const bfloat *ck [[buffer(3)]],
+    device const bfloat *cv [[buffer(4)]],
+    device float4 *partial_out [[buffer(5)]],
+    device float2 *partial_lse [[buffer(6)]],
+    constant DraftAttnNaxSplitParams &p [[buffer(7)]],
+    ushort lane [[thread_index_in_simdgroup]],
+    ushort sg [[simdgroup_index_in_threadgroup]],
+    uint3 tg [[threadgroup_position_in_grid]]) {
+  threadgroup float xchg[4u * 2u * 8u * 32u]; // 8,192 B (4 pairs x 2 D-parts x 8 floats x 32 lanes)
+  const uint split_id = tg.x;
+  const uint kv = tg.y;
+  if (split_id >= p.num_splits || kv >= p.kv_heads || p.tokens == 0u ||
+      p.tokens > 8u || p.query_heads != p.kv_heads * 8u) {
+    return;
+  }
+  const uint pair_idx = uint(sg >> 1u);
+  const uint d_part = uint(sg & 1u);
+  const uint head0 = kv * 8u + pair_idx * 2u;
+  const uint head1 = head0 + 1u;
+  const uint d_offset = d_part * 64u;
+
+  uint u_first = 0xffffffffu;
+  uint u_end = 0u;
+  uint max_first_all = 0u;
+  uint min_end_all = 0xffffffffu;
+  for (uint qt = 0u; qt < p.tokens; ++qt) {
+    const uint rf_q =
+        (p.context + qt >= p.window) ? (p.context + qt - p.window + 1u) : 0u;
+    const uint fq = (p.is_causal != 0u) ? rf_q : min(p.context, rf_q);
+    const uint eq = (p.is_causal != 0u)
+                        ? min(p.context + p.tokens, p.context + qt + 1u)
+                        : (p.context + p.tokens);
+    if (eq > fq) {
+      u_first = min(u_first, fq);
+      u_end = max(u_end, eq);
+      max_first_all = max(max_first_all, fq);
+      min_end_all = min(min_end_all, eq);
+    } else {
+      min_end_all = 0u;
+    }
+  }
+
+  const uint u_total = (u_end > u_first) ? (u_end - u_first) : 0u;
+  const uint chunk = (u_total + p.num_splits - 1u) / p.num_splits;
+  const uint s_beg = (u_total > 0u) ? min(u_end, u_first + split_id * chunk) : 0u;
+  const uint s_end = (u_total > 0u) ? min(u_end, s_beg + chunk) : 0u;
+
+  const short2 sc = flash_nax::Frag16x16::get_coord(lane);
+  const uint t = uint(sc.y);
+  const bool tv = t < p.tokens;
+
+  if (s_beg >= s_end) {
+    if (d_part == 0u && sc.x == 0 && tv) {
+      const ulong l0 = (ulong(t) * p.query_heads + ulong(head0)) * p.num_splits + split_id;
+      const ulong l1 = (ulong(t) * p.query_heads + ulong(head1)) * p.num_splits + split_id;
+      partial_lse[l0] = float2(-INFINITY, 0.0f);
+      partial_lse[l1] = float2(-INFINITY, 0.0f);
+    }
+    return;
+  }
+
+  uint first_t = 0u;
+  uint end_t = 0u;
+  if (tv) {
+    const uint rf_t = (p.context + t >= p.window) ? (p.context + t - p.window + 1u) : 0u;
+    first_t = (p.is_causal != 0u) ? rf_t : min(p.context, rf_t);
+    end_t = (p.is_causal != 0u) ? min(p.context + p.tokens, p.context + t + 1u)
+                                : (p.context + p.tokens);
+  }
+
+  const ulong qw = ulong(p.query_heads) * 128ul;
+  const ulong kw = ulong(p.kv_heads) * 128ul;
+  const ulong q_row_stride = p.q_stride ? ulong(p.q_stride) : qw;
+  const ulong nk_row_stride = p.nk_stride ? ulong(p.nk_stride) : kw;
+
+  using BF8 = flash_nax::Frag16x16::frag_t<bfloat>;
+  using F8 = flash_nax::Frag16x16::frag_t<float>;
+
+  BF8 Q0(bfloat(0.0f)), Q1(bfloat(0.0f)), Q2(bfloat(0.0f)), Q3(bfloat(0.0f));
+  device const bfloat *q_ptr0 = q + ulong(head0) * 128ul + d_offset + ulong(t) * q_row_stride + ulong(sc.x);
+  device const bfloat *q_ptr1 = q + ulong(head1) * 128ul + d_offset + ulong(t) * q_row_stride + ulong(sc.x);
+  auto load_q_pair = [&](thread BF8 &qreg, short off_c) {
+    if (!tv) {
+      qreg = BF8(bfloat(0.0f));
+      return;
+    }
+    const bfloat4 v0 = flash_nax::Frag16x16::clean_bf4(*reinterpret_cast<device const bfloat4 *>(q_ptr0 + off_c));
+    const bfloat4 v1 = flash_nax::Frag16x16::clean_bf4(*reinterpret_cast<device const bfloat4 *>(q_ptr1 + off_c));
+    qreg = BF8(v0.x, v0.y, v0.z, v0.w, v1.x, v1.y, v1.z, v1.w);
+  };
+  load_q_pair(Q0, 0);
+  load_q_pair(Q1, 16);
+  load_q_pair(Q2, 32);
+  load_q_pair(Q3, 48);
+
+  F8 O0(0.0f), O1(0.0f), O2(0.0f), O3(0.0f);
+  float max_s0 = flash_nax::kNegInf;
+  float max_s1 = flash_nax::kNegInf;
+  float sum_s0 = 0.0f;
+  float sum_s1 = 0.0f;
+  const float scale2 = rsqrt(128.0f) * flash_nax::kLog2e;
+  const ulong kv_head_off = ulong(kv) * 128ul + d_offset;
+  threadgroup float4 *slot = reinterpret_cast<threadgroup float4 *>(
+      xchg + pair_idx * (2u * 8u * 32u) + uint(lane) * 16u);
+
+  for (uint batch = s_beg; batch < s_end; batch += 32u) {
+    const uint cnt = min(32u, s_end - batch);
+    const bool in_cache = (batch + cnt <= p.context);
+    const bool in_noise = (batch >= p.context);
+    const uint cache_row0 = p.capacity ? (batch % p.capacity) : 0u;
+    const bool contig_cache = in_cache && (p.capacity != 0u) && (cache_row0 + cnt <= p.capacity);
+    const bool fast_contig = (cnt == 32u) && (contig_cache || in_noise);
+    const bool full_unmasked = fast_contig && (batch >= max_first_all) && (batch + 32u <= min_end_all);
+
+    F8 S0(0.0f), S1(0.0f);
+    if (fast_contig) {
+      const ulong k_stride = in_noise ? nk_row_stride : kw;
+      device const bfloat *K_kb =
+          (in_noise ? (nk + ulong(batch - p.context) * nk_row_stride)
+                    : (ck + ulong(cache_row0) * kw)) +
+          kv_head_off;
+      auto qk_fast = [&](const thread BF8 &qreg, short off_c) {
+        BF8 K0, K1;
+        flash_nax::Frag16x16::load_bf4(K0, K_kb, k_stride, off_c, sc);
+        flash_nax::Frag16x16::load_bf4(K1, K_kb + 16ul * k_stride, k_stride, off_c, sc);
+        flash_nax::Frag16x16::mma_1x2_bf16<true>(S0, S1, qreg, K0, K1);
+      };
+      qk_fast(Q0, 0); qk_fast(Q1, 16); qk_fast(Q2, 32); qk_fast(Q3, 48);
+    } else {
+      auto row_k_ptr = [&](uint r) -> device const bfloat * {
+        if (r >= cnt) return nullptr;
+        const uint idx = batch + r;
+        const bool noise = (idx >= p.context);
+        const uint pr = noise ? (idx - p.context) : (p.capacity ? (idx % p.capacity) : 0u);
+        return (noise ? (nk + ulong(pr) * nk_row_stride) : (ck + ulong(pr) * kw)) + kv_head_off + ulong(sc.x);
+      };
+      device const bfloat *kp0 = row_k_ptr(uint(sc.y));
+      device const bfloat *kp1 = row_k_ptr(uint(sc.y) + 8u);
+      device const bfloat *kp2 = row_k_ptr(uint(sc.y) + 16u);
+      device const bfloat *kp3 = row_k_ptr(uint(sc.y) + 24u);
+      auto qk_safe = [&](const thread BF8 &qreg, short off_c) {
+        const bfloat4 a0 = kp0 ? *reinterpret_cast<device const bfloat4 *>(kp0 + off_c) : bfloat4(bfloat(0.0f));
+        const bfloat4 a1 = kp1 ? *reinterpret_cast<device const bfloat4 *>(kp1 + off_c) : bfloat4(bfloat(0.0f));
+        const bfloat4 a2 = kp2 ? *reinterpret_cast<device const bfloat4 *>(kp2 + off_c) : bfloat4(bfloat(0.0f));
+        const bfloat4 a3 = kp3 ? *reinterpret_cast<device const bfloat4 *>(kp3 + off_c) : bfloat4(bfloat(0.0f));
+        const BF8 K0(a0.x, a0.y, a0.z, a0.w, a1.x, a1.y, a1.z, a1.w);
+        const BF8 K1(a2.x, a2.y, a2.z, a2.w, a3.x, a3.y, a3.z, a3.w);
+        flash_nax::Frag16x16::mma_1x2_bf16<true>(S0, S1, qreg, K0, K1);
+      };
+      qk_safe(Q0, 0); qk_safe(Q1, 16); qk_safe(Q2, 32); qk_safe(Q3, 48);
+    }
+
+    if (d_part == 1u) {
+      slot[0] = float4(S0[0], S0[1], S0[2], S0[3]);
+      slot[1] = float4(S0[4], S0[5], S0[6], S0[7]);
+      slot[2] = float4(S1[0], S1[1], S1[2], S1[3]);
+      slot[3] = float4(S1[4], S1[5], S1[6], S1[7]);
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (d_part == 0u) {
+      const float4 p0 = slot[0], p1 = slot[1], p2 = slot[2], p3 = slot[3];
+      S0 += F8(p0.x, p0.y, p0.z, p0.w, p1.x, p1.y, p1.z, p1.w);
+      S1 += F8(p2.x, p2.y, p2.z, p2.w, p3.x, p3.y, p3.z, p3.w);
+      slot[0] = float4(S0[0], S0[1], S0[2], S0[3]);
+      slot[1] = float4(S0[4], S0[5], S0[6], S0[7]);
+      slot[2] = float4(S1[0], S1[1], S1[2], S1[3]);
+      slot[3] = float4(S1[4], S1[5], S1[6], S1[7]);
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (d_part == 1u) {
+      const float4 s00 = slot[0], s01 = slot[1], s10 = slot[2], s11 = slot[3];
+      S0 = F8(s00.x, s00.y, s00.z, s00.w, s01.x, s01.y, s01.z, s01.w);
+      S1 = F8(s10.x, s10.y, s10.z, s10.w, s11.x, s11.y, s11.z, s11.w);
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    if (full_unmasked) {
+      S0 *= scale2;
+      S1 *= scale2;
+    } else {
+      const uint4 c0_abs = uint4(batch + uint(sc.x)) + uint4(0u, 1u, 2u, 3u);
+      const uint4 c1_abs = c0_abs + uint4(16u);
+      const bool4 ok0 = tv && (c0_abs < s_end) && (c0_abs >= first_t) && (c0_abs < end_t);
+      const bool4 ok1 = tv && (c1_abs < s_end) && (c1_abs >= first_t) && (c1_abs < end_t);
+      const float4 s00 = select(float4(flash_nax::kNegInf), float4(S0[0], S0[1], S0[2], S0[3]) * scale2, ok0);
+      const float4 s01 = select(float4(flash_nax::kNegInf), float4(S0[4], S0[5], S0[6], S0[7]) * scale2, ok0);
+      const float4 s10 = select(float4(flash_nax::kNegInf), float4(S1[0], S1[1], S1[2], S1[3]) * scale2, ok1);
+      const float4 s11 = select(float4(flash_nax::kNegInf), float4(S1[4], S1[5], S1[6], S1[7]) * scale2, ok1);
+      S0 = F8(s00.x, s00.y, s00.z, s00.w, s01.x, s01.y, s01.z, s01.w);
+      S1 = F8(s10.x, s10.y, s10.z, s10.w, s11.x, s11.y, s11.z, s11.w);
+    }
+
+    float m0 = max(max(max(S0[0], S0[1]), max(S0[2], S0[3])),
+                   max(max(S1[0], S1[1]), max(S1[2], S1[3])));
+    m0 = max(m0, simd_shuffle_xor(m0, ushort(1)));
+    m0 = max(m0, simd_shuffle_xor(m0, ushort(8)));
+    const float new_m0 = max(max_s0, m0);
+
+    float m1 = max(max(max(S0[4], S0[5]), max(S0[6], S0[7])),
+                   max(max(S1[4], S1[5]), max(S1[6], S1[7])));
+    m1 = max(m1, simd_shuffle_xor(m1, ushort(1)));
+    m1 = max(m1, simd_shuffle_xor(m1, ushort(8)));
+    const float new_m1 = max(max_s1, m1);
+
+    const float fac0 = (max_s0 <= flash_nax::kNegInfHalf) ? 0.0f : fast::exp2(max_s0 - new_m0);
+    const float fac1 = (max_s1 <= flash_nax::kNegInfHalf) ? 0.0f : fast::exp2(max_s1 - new_m1);
+    max_s0 = new_m0;
+    max_s1 = new_m1;
+    sum_s0 *= fac0;
+    sum_s1 *= fac1;
+
+    float4 p00, p01, p10, p11;
+    if (full_unmasked) {
+      p00 = fast::exp2(float4(S0[0], S0[1], S0[2], S0[3]) - new_m0);
+      p01 = fast::exp2(float4(S0[4], S0[5], S0[6], S0[7]) - new_m1);
+      p10 = fast::exp2(float4(S1[0], S1[1], S1[2], S1[3]) - new_m0);
+      p11 = fast::exp2(float4(S1[4], S1[5], S1[6], S1[7]) - new_m1);
+    } else {
+      const bool emp0 = (new_m0 <= flash_nax::kNegInfHalf);
+      const bool emp1 = (new_m1 <= flash_nax::kNegInfHalf);
+      const float4 s00(S0[0], S0[1], S0[2], S0[3]);
+      const float4 s01(S0[4], S0[5], S0[6], S0[7]);
+      const float4 s10(S1[0], S1[1], S1[2], S1[3]);
+      const float4 s11(S1[4], S1[5], S1[6], S1[7]);
+      p00 = select(fast::exp2(s00 - new_m0), float4(0.0f), emp0 || (s00 <= flash_nax::kNegInfHalf));
+      p01 = select(fast::exp2(s01 - new_m1), float4(0.0f), emp1 || (s01 <= flash_nax::kNegInfHalf));
+      p10 = select(fast::exp2(s10 - new_m0), float4(0.0f), emp0 || (s10 <= flash_nax::kNegInfHalf));
+      p11 = select(fast::exp2(s11 - new_m1), float4(0.0f), emp1 || (s11 <= flash_nax::kNegInfHalf));
+    }
+
+    const float4 ps0 = p00 + p10;
+    float tsum0 = (ps0.x + ps0.y) + (ps0.z + ps0.w);
+    tsum0 += simd_shuffle_xor(tsum0, ushort(1));
+    tsum0 += simd_shuffle_xor(tsum0, ushort(8));
+    sum_s0 += tsum0;
+
+    const float4 ps1 = p01 + p11;
+    float tsum1 = (ps1.x + ps1.y) + (ps1.z + ps1.w);
+    tsum1 += simd_shuffle_xor(tsum1, ushort(1));
+    tsum1 += simd_shuffle_xor(tsum1, ushort(8));
+    sum_s1 += tsum1;
+
+    const bfloat4 bp00 = bfloat4(p00);
+    const bfloat4 bp01 = bfloat4(p01);
+    const bfloat4 bp10 = bfloat4(p10);
+    const bfloat4 bp11 = bfloat4(p11);
+    const BF8 P0(bp00.x, bp00.y, bp00.z, bp00.w, bp01.x, bp01.y, bp01.z, bp01.w);
+    const BF8 P1(bp10.x, bp10.y, bp10.z, bp10.w, bp11.x, bp11.y, bp11.z, bp11.w);
+
+    const F8 fac_vec(fac0, fac0, fac0, fac0, fac1, fac1, fac1, fac1);
+    O0 *= fac_vec; O1 *= fac_vec; O2 *= fac_vec; O3 *= fac_vec;
+    simdgroup_barrier(mem_flags::mem_none);
+
+    if (fast_contig) {
+      const ulong v_stride = in_noise ? nk_row_stride : kw;
+      device const bfloat *V_kb =
+          (in_noise ? (nv + ulong(batch - p.context) * nk_row_stride)
+                    : (cv + ulong(cache_row0) * kw)) +
+          kv_head_off;
+      auto pv_fast = [&](thread F8 &oa, thread F8 &ob, short c0, short c1) {
+        BF8 V0, V1;
+        flash_nax::Frag16x16::load_bf4(V0, V_kb, v_stride, c0, sc);
+        flash_nax::Frag16x16::load_bf4(V1, V_kb, v_stride, c1, sc);
+        flash_nax::Frag16x16::mma_1x2_bf16<false>(oa, ob, P0, V0, V1);
+        flash_nax::Frag16x16::load_bf4(V0, V_kb + 16ul * v_stride, v_stride, c0, sc);
+        flash_nax::Frag16x16::load_bf4(V1, V_kb + 16ul * v_stride, v_stride, c1, sc);
+        flash_nax::Frag16x16::mma_1x2_bf16<false>(oa, ob, P1, V0, V1);
+      };
+      pv_fast(O0, O1, 0, 16);
+      pv_fast(O2, O3, 32, 48);
+    } else {
+      auto row_v_ptr = [&](uint r) -> device const bfloat * {
+        if (r >= cnt) return nullptr;
+        const uint idx = batch + r;
+        const bool noise = (idx >= p.context);
+        const uint pr = noise ? (idx - p.context) : (p.capacity ? (idx % p.capacity) : 0u);
+        return (noise ? (nv + ulong(pr) * nk_row_stride) : (cv + ulong(pr) * kw)) + kv_head_off + ulong(sc.x);
+      };
+      device const bfloat *vp0 = row_v_ptr(uint(sc.y));
+      device const bfloat *vp1 = row_v_ptr(uint(sc.y) + 8u);
+      device const bfloat *vp2 = row_v_ptr(uint(sc.y) + 16u);
+      device const bfloat *vp3 = row_v_ptr(uint(sc.y) + 24u);
+      auto pv_safe = [&](thread F8 &oa, thread F8 &ob, short c0, short c1) {
+        const bfloat4 v00 = vp0 ? *reinterpret_cast<device const bfloat4 *>(vp0 + c0) : bfloat4(bfloat(0.0f));
+        const bfloat4 v01 = vp1 ? *reinterpret_cast<device const bfloat4 *>(vp1 + c0) : bfloat4(bfloat(0.0f));
+        const bfloat4 v10 = vp0 ? *reinterpret_cast<device const bfloat4 *>(vp0 + c1) : bfloat4(bfloat(0.0f));
+        const bfloat4 v11 = vp1 ? *reinterpret_cast<device const bfloat4 *>(vp1 + c1) : bfloat4(bfloat(0.0f));
+        const BF8 V00(v00.x, v00.y, v00.z, v00.w, v01.x, v01.y, v01.z, v01.w);
+        const BF8 V10(v10.x, v10.y, v10.z, v10.w, v11.x, v11.y, v11.z, v11.w);
+        flash_nax::Frag16x16::mma_1x2_bf16<false>(oa, ob, P0, V00, V10);
+        const bfloat4 v02 = vp2 ? *reinterpret_cast<device const bfloat4 *>(vp2 + c0) : bfloat4(bfloat(0.0f));
+        const bfloat4 v03 = vp3 ? *reinterpret_cast<device const bfloat4 *>(vp3 + c0) : bfloat4(bfloat(0.0f));
+        const bfloat4 v12 = vp2 ? *reinterpret_cast<device const bfloat4 *>(vp2 + c1) : bfloat4(bfloat(0.0f));
+        const bfloat4 v13 = vp3 ? *reinterpret_cast<device const bfloat4 *>(vp3 + c1) : bfloat4(bfloat(0.0f));
+        const BF8 V01(v02.x, v02.y, v02.z, v02.w, v03.x, v03.y, v03.z, v03.w);
+        const BF8 V11(v12.x, v12.y, v12.z, v12.w, v13.x, v13.y, v13.z, v13.w);
+        flash_nax::Frag16x16::mma_1x2_bf16<false>(oa, ob, P1, V01, V11);
+      };
+      pv_safe(O0, O1, 0, 16);
+      pv_safe(O2, O3, 32, 48);
+    }
+  }
+
+  constexpr float kLn2 = 0.6931471805599453f;
+  if (tv) {
+    const ulong s0_slot = (ulong(t) * p.query_heads + ulong(head0)) * p.num_splits + split_id;
+    const ulong s1_slot = (ulong(t) * p.query_heads + ulong(head1)) * p.num_splits + split_id;
+    const uint vec_col_off = (d_offset + uint(sc.x)) >> 2u;
+    auto store_o = [&](const thread F8 &o, uint vec_base) {
+      partial_out[s0_slot * 32ul + vec_base + vec_col_off] = float4(o[0], o[1], o[2], o[3]);
+      partial_out[s1_slot * 32ul + vec_base + vec_col_off] = float4(o[4], o[5], o[6], o[7]);
+    };
+    store_o(O0, 0u); store_o(O1, 4u); store_o(O2, 8u); store_o(O3, 12u);
+    if (d_part == 0u && sc.x == 0) {
+      const float m0_nat = (max_s0 <= flash_nax::kNegInfHalf || sum_s0 <= 0.0f) ? -INFINITY : (max_s0 * kLn2);
+      const float m1_nat = (max_s1 <= flash_nax::kNegInfHalf || sum_s1 <= 0.0f) ? -INFINITY : (max_s1 * kLn2);
+      partial_lse[s0_slot] = float2(m0_nat, sum_s0);
+      partial_lse[s1_slot] = float2(m1_nat, sum_s1);
+    }
+  }
+}

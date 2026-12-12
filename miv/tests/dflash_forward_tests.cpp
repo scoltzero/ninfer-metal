@@ -1410,6 +1410,260 @@ int main(int argc, char **argv) {
       report["wi92a_gqa8_pb_min_cos"] = min_cos;
       report["wi92a_gqa8_pb_worst_max_abs"] = worst_max_abs;
     }
+    // WI9.2b kernel parity test: omlx_m5_draft_attention_gqa8_t8_nax_split
+    // (16Q/2KV GQA=8, T<=8) vs omlx_m5_draft_attention reference when Apple10
+    // NAX + omlx_m5_attention_nax_prefill.metallib are present.
+    {
+      const std::filesystem::path lib_dir(argv[3]);
+      const std::filesystem::path nax_lib =
+          lib_dir / "omlx_m5_attention_nax_prefill.metallib";
+      const auto &caps = context.capabilities();
+      const bool apple10_nax =
+          (caps.device_name.starts_with("Apple M5") ||
+           caps.profile.probe.apple_gpu_family >= 10) &&
+          caps.profile.probe.runtime_os_major >= 27 &&
+          caps.profile.probe.metal4_compiler && caps.profile.probe.tensor_api;
+      if (apple10_nax && std::filesystem::is_regular_file(nax_lib)) {
+        context.register_library(
+            {.key = "test.wi92b.dflash_forward",
+             .path = lib_dir / "omlx_m5_dflash_forward.metallib"});
+        context.register_library(
+            {.key = "test.wi92b.attention_nax_prefill", .path = nax_lib});
+        static_cast<void>(context.warmup_pipeline(
+            {.key = "test.wi92b.ref",
+             .library_key = "test.wi92b.dflash_forward",
+             .function_name = "omlx_m5_draft_attention",
+             .variant = "test",
+             .support_indirect_command_buffers = false}));
+        static_cast<void>(context.warmup_pipeline(
+            {.key = "test.wi92b.split",
+             .library_key = "test.wi92b.attention_nax_prefill",
+             .function_name = "omlx_m5_draft_attention_gqa8_t8_nax_split",
+             .variant = "test",
+             .support_indirect_command_buffers = false}));
+        static_cast<void>(context.warmup_pipeline(
+            {.key = "test.wi92b.merge",
+             .library_key = "test.wi92b.dflash_forward",
+             .function_name = "omlx_m5_draft_attention_gqa_merge",
+             .variant = "test",
+             .support_indirect_command_buffers = false}));
+
+        struct RefAttnParamsHost {
+          std::uint32_t tokens, context, query_heads, kv_heads, dim, window,
+              capacity, q_stride, nk_stride, is_causal;
+        };
+        struct SplitAttnParamsHost {
+          std::uint32_t tokens, context, query_heads, kv_heads, dim, window,
+              capacity, q_stride, nk_stride, is_causal, num_splits, g_tiles;
+        };
+        struct MergeAttnParamsHost {
+          std::uint32_t tokens, query_heads, num_splits, pad;
+        };
+
+        constexpr std::uint32_t kMaxTok = 8U;
+        constexpr std::uint32_t kQHeads = 16U;
+        constexpr std::uint32_t kKvHeads = 2U;
+        constexpr std::uint32_t kDim = 128U;
+        constexpr std::uint32_t kWin = 2048U;
+        constexpr std::uint32_t kCap = 2048U;
+        constexpr std::uint32_t kSplits = 32U;
+        constexpr std::uint32_t kQStride = kQHeads * kDim;
+        constexpr std::uint32_t kKvStride = kKvHeads * kDim;
+
+        auto make_bf16 = [](std::size_t n, std::uint32_t seed) {
+          std::vector<std::uint16_t> out(n);
+          for (std::size_t i = 0; i < n; ++i) {
+            seed = seed * 1664525U + 1013904223U;
+            const float f =
+                (float((seed >> 16U) & 0xFFU) / 255.0F - 0.5F) * 1.5F;
+            std::uint32_t u = 0;
+            std::memcpy(&u, &f, 4);
+            out[i] = std::uint16_t(u >> 16U);
+          }
+          return out;
+        };
+        auto bf16_to_float = [](std::uint16_t v) {
+          const std::uint32_t u = std::uint32_t(v) << 16U;
+          float f = 0.0F;
+          std::memcpy(&f, &u, 4);
+          return f;
+        };
+
+        auto q_h = make_bf16(kMaxTok * kQStride, 19U);
+        auto nk_h = make_bf16(kMaxTok * kKvStride, 47U);
+        auto nv_h = make_bf16(kMaxTok * kKvStride, 71U);
+        auto ck_h = make_bf16(kCap * kKvStride, 103U);
+        auto cv_h = make_bf16(kCap * kKvStride, 137U);
+
+        auto b_q = context.make_buffer(q_h.size() * 2ULL);
+        auto b_nk = context.make_buffer(nk_h.size() * 2ULL);
+        auto b_nv = context.make_buffer(nv_h.size() * 2ULL);
+        auto b_ck = context.make_buffer(ck_h.size() * 2ULL);
+        auto b_cv = context.make_buffer(cv_h.size() * 2ULL);
+        auto b_pout = context.make_buffer(
+            std::size_t(kMaxTok) * kQHeads * kSplits * kDim * sizeof(float));
+        auto b_plse = context.make_buffer(
+            std::size_t(kMaxTok) * kQHeads * kSplits * 2ULL * sizeof(float));
+        auto b_out_ref = context.make_buffer(kMaxTok * kQStride * 2ULL);
+        auto b_out_nax = context.make_buffer(kMaxTok * kQStride * 2ULL);
+        b_q.write(std::as_bytes(std::span(q_h)));
+        b_nk.write(std::as_bytes(std::span(nk_h)));
+        b_nv.write(std::as_bytes(std::span(nv_h)));
+        b_ck.write(std::as_bytes(std::span(ck_h)));
+        b_cv.write(std::as_bytes(std::span(cv_h)));
+
+        auto ref_plan = context.prepare_command_plan({
+            .key = "test.wi92b.ref.plan",
+            .icb_qualified = false,
+            .dispatches = {MetalDispatchDescriptor{
+                .pipeline_key = "test.wi92b.ref",
+                .kind = MetalDispatchKind::threadgroups,
+                .barrier_before = false,
+                .grid = {.width = 1U,
+                         .height = std::uint64_t(kMaxTok) * kQHeads},
+                .threads_per_threadgroup = {.width = 256U},
+                .resources = {{0, 0, 8},
+                              {1, 1, 8},
+                              {2, 2, 8},
+                              {3, 3, 8},
+                              {4, 4, 8},
+                              {5, 5, 16}},
+                .dynamic_arguments = {{6, 0, sizeof(RefAttnParamsHost)}},
+            }},
+        });
+        auto nax_plan = context.prepare_command_plan({
+            .key = "test.wi92b.nax.plan",
+            .icb_qualified = false,
+            .dispatches = {
+                MetalDispatchDescriptor{
+                    .pipeline_key = "test.wi92b.split",
+                    .kind = MetalDispatchKind::threadgroups,
+                    .barrier_before = false,
+                    .grid = {.width = kSplits, .height = kKvHeads},
+                    .threads_per_threadgroup = {.width = 256U},
+                    .resources = {{0, 0, 8},
+                                  {1, 1, 8},
+                                  {2, 2, 8},
+                                  {3, 3, 8},
+                                  {4, 4, 8},
+                                  {5, 5, 16},
+                                  {6, 6, 16}},
+                    .dynamic_arguments = {{7, 0, sizeof(SplitAttnParamsHost)}},
+                },
+                MetalDispatchDescriptor{
+                    .pipeline_key = "test.wi92b.merge",
+                    .kind = MetalDispatchKind::threadgroups,
+                    .barrier_before = true,
+                    .grid = {.width = 1U,
+                             .height =
+                                 (std::uint64_t(kMaxTok) * kQHeads + 1ULL) /
+                                 2ULL},
+                    .threads_per_threadgroup = {.width = 64U},
+                    .resources = {{0, 5, 16}, {1, 6, 8}, {2, 7, 16}},
+                    .dynamic_arguments = {
+                        {3, 256, sizeof(MergeAttnParamsHost)}},
+                },
+            },
+        });
+        auto p_ref_tab = context.make_parameter_table({
+            .key = "test.wi92b.ref.params",
+            .byte_size = 256,
+            .fields = {{.key = "step",
+                        .offset = 0,
+                        .size = sizeof(RefAttnParamsHost),
+                        .alignment = 4}},
+        });
+        auto p_nax_tab = context.make_parameter_table({
+            .key = "test.wi92b.nax.params",
+            .byte_size = 512,
+            .fields = {
+                {.key = "step", .offset = 0, .size = 512, .alignment = 4}},
+        });
+
+        double min_cos = 1.0;
+        double worst_max_abs = 0.0;
+        for (const bool causal : {false, true}) {
+          for (const std::uint32_t tok : {1U, 2U, 3U, 4U, 5U, 7U, 8U}) {
+            for (const std::uint32_t ctx : {0U, 17U, 63U, 2048U, 2500U}) {
+              const RefAttnParamsHost rp{tok,      ctx,       kQHeads,
+                                         kKvHeads, kDim,      kWin,
+                                         kCap,     kQStride,  kKvStride,
+                                         causal ? 1U : 0U};
+              const SplitAttnParamsHost sp{tok,      ctx,       kQHeads,
+                                           kKvHeads, kDim,      kWin,
+                                           kCap,     kQStride,  kKvStride,
+                                           causal ? 1U : 0U,    kSplits,
+                                           1U};
+              const MergeAttnParamsHost mp{tok, kQHeads, kSplits, 0U};
+              p_ref_tab.write("step", std::as_bytes(std::span(&rp, 1)));
+              std::vector<std::byte> nax_bytes(512, std::byte{0});
+              std::memcpy(nax_bytes.data() + 0U, &sp, sizeof(sp));
+              std::memcpy(nax_bytes.data() + 256U, &mp, sizeof(mp));
+              p_nax_tab.write("step", nax_bytes);
+
+              const std::vector<MetalBufferBinding> ref_bind{
+                  MetalBufferBinding{0, &b_q, 0},
+                  MetalBufferBinding{1, &b_nk, 0},
+                  MetalBufferBinding{2, &b_nv, 0},
+                  MetalBufferBinding{3, &b_ck, 0},
+                  MetalBufferBinding{4, &b_cv, 0},
+                  MetalBufferBinding{5, &b_out_ref, 0},
+              };
+              const std::vector<MetalBufferBinding> nax_bind{
+                  MetalBufferBinding{0, &b_q, 0},
+                  MetalBufferBinding{1, &b_nk, 0},
+                  MetalBufferBinding{2, &b_nv, 0},
+                  MetalBufferBinding{3, &b_ck, 0},
+                  MetalBufferBinding{4, &b_cv, 0},
+                  MetalBufferBinding{5, &b_pout, 0},
+                  MetalBufferBinding{6, &b_plse, 0},
+                  MetalBufferBinding{7, &b_out_nax, 0},
+              };
+              static_cast<void>(context.execute_batch(std::array{
+                  MetalCommandInvocation{&ref_plan, ref_bind, &p_ref_tab},
+                  MetalCommandInvocation{&nax_plan, nax_bind, &p_nax_tab},
+              }));
+
+              const std::size_t elems = std::size_t(tok) * kQStride;
+              const auto ref_b = b_out_ref.read(0, elems * 2ULL);
+              const auto got_b = b_out_nax.read(0, elems * 2ULL);
+              std::vector<std::uint16_t> ref_u16(elems), got_u16(elems);
+              std::memcpy(ref_u16.data(), ref_b.data(), elems * 2ULL);
+              std::memcpy(got_u16.data(), got_b.data(), elems * 2ULL);
+
+              double dot = 0.0, nr = 0.0, ng = 0.0, mabs = 0.0;
+              for (std::size_t i = 0; i < elems; ++i) {
+                const double a = bf16_to_float(ref_u16[i]);
+                const double g = bf16_to_float(got_u16[i]);
+                if (!std::isfinite(a) || !std::isfinite(g)) {
+                  throw std::runtime_error("wi92b gqa8_t8_nax nonfinite output");
+                }
+                dot += a * g;
+                nr += a * a;
+                ng += g * g;
+                mabs = std::max(mabs, std::abs(a - g));
+              }
+              const double cos_sim =
+                  (nr > 0.0 && ng > 0.0) ? (dot / std::sqrt(nr * ng)) : 1.0;
+              min_cos = std::min(min_cos, cos_sim);
+              worst_max_abs = std::max(worst_max_abs, mabs);
+              if (cos_sim < 0.99999 || mabs > 1.0e-2) {
+                throw std::runtime_error(
+                    "WI9.2b gqa8_t8_nax parity failed (causal=" +
+                    std::to_string(causal ? 1 : 0) +
+                    " tok=" + std::to_string(tok) +
+                    " ctx=" + std::to_string(ctx) +
+                    " cos=" + std::to_string(cos_sim) +
+                    " max_abs=" + std::to_string(mabs) + ")");
+              }
+            }
+          }
+        }
+        report["wi92b_gqa8_t8_nax_checked"] = true;
+        report["wi92b_gqa8_t8_nax_min_cos"] = min_cos;
+        report["wi92b_gqa8_t8_nax_worst_max_abs"] = worst_max_abs;
+      }
+    }
     std::ofstream(std::filesystem::path(argv[2]) / "native-traces.json")
         << traces.dump();
     report["passed"] = passed;
