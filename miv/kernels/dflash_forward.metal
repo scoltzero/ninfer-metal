@@ -1858,33 +1858,33 @@ omlx_m5_selector_topk_chunks(device const bfloat *logits [[buffer(0)]],
                              constant SelectorParams &p [[buffer(3)]],
                              uint2 index [[thread_position_in_grid]]) {
   uint block = index.x, row = index.y;
-  if (block >= p.blocks || row == 0 || row >= p.width)
+  if (block >= p.blocks || row == 0 || row >= p.width || p.top_k == 0u)
     return;
-  float scores[32];
-  uint ids[32];
+  ulong base = (ulong(row) * p.blocks + block) * p.top_k;
+  device uint *out_ids = partial_ids + base;
+  device float *out_scores = partial_scores + base;
   for (uint i = 0; i < p.top_k; ++i) {
-    scores[i] = -INFINITY;
-    ids[i] = 0xffffffffu;
+    out_scores[i] = -INFINITY;
+    out_ids[i] = 0xffffffffu;
   }
+  float worst_s = -INFINITY;
+  uint worst_id = 0xffffffffu;
   for (uint token = block * 256; token < min((block + 1) * 256, p.vocab);
        ++token) {
     float value = float(logits[ulong(row) * p.vocab + token]);
-    if (!selector_better(value, token, scores[p.top_k - 1], ids[p.top_k - 1]))
+    if (!selector_better(value, token, worst_s, worst_id))
       continue;
     uint position = p.top_k - 1;
-    while (position && selector_better(value, token, scores[position - 1],
-                                       ids[position - 1])) {
-      scores[position] = scores[position - 1];
-      ids[position] = ids[position - 1];
+    while (position && selector_better(value, token, out_scores[position - 1],
+                                       out_ids[position - 1])) {
+      out_scores[position] = out_scores[position - 1];
+      out_ids[position] = out_ids[position - 1];
       --position;
     }
-    scores[position] = value;
-    ids[position] = token;
-  }
-  ulong base = (ulong(row) * p.blocks + block) * p.top_k;
-  for (uint i = 0; i < p.top_k; ++i) {
-    partial_ids[base + i] = ids[i];
-    partial_scores[base + i] = scores[i];
+    out_scores[position] = value;
+    out_ids[position] = token;
+    worst_s = out_scores[p.top_k - 1];
+    worst_id = out_ids[p.top_k - 1];
   }
 }
 kernel void
@@ -1895,14 +1895,17 @@ omlx_m5_selector_topk_reduce32(device const uint *partial_ids [[buffer(0)]],
                                constant SelectorParams &p [[buffer(4)]],
                                uint2 index [[thread_position_in_grid]]) {
   uint group = index.x, row = index.y;
-  if (group >= p.groups || row == 0 || row >= p.width)
+  if (group >= p.groups || row == 0 || row >= p.width || p.top_k == 0u)
     return;
-  float scores[32];
-  uint ids[32];
+  ulong out_base = (ulong(row) * p.groups + group) * p.top_k;
+  device uint *out_ids = group_ids + out_base;
+  device float *out_scores = group_scores + out_base;
   for (uint i = 0; i < p.top_k; ++i) {
-    scores[i] = -INFINITY;
-    ids[i] = 0xffffffffu;
+    out_scores[i] = -INFINITY;
+    out_ids[i] = 0xffffffffu;
   }
+  float worst_s = -INFINITY;
+  uint worst_id = 0xffffffffu;
   for (uint block = group * 32; block < min((group + 1) * 32, p.blocks);
        ++block) {
     ulong base = (ulong(row) * p.blocks + block) * p.top_k;
@@ -1910,23 +1913,20 @@ omlx_m5_selector_topk_reduce32(device const uint *partial_ids [[buffer(0)]],
       uint token = partial_ids[base + candidate];
       float value = partial_scores[base + candidate];
       if (token == 0xffffffffu ||
-          !selector_better(value, token, scores[p.top_k - 1], ids[p.top_k - 1]))
+          !selector_better(value, token, worst_s, worst_id))
         continue;
       uint position = p.top_k - 1;
-      while (position && selector_better(value, token, scores[position - 1],
-                                         ids[position - 1])) {
-        scores[position] = scores[position - 1];
-        ids[position] = ids[position - 1];
+      while (position && selector_better(value, token, out_scores[position - 1],
+                                         out_ids[position - 1])) {
+        out_scores[position] = out_scores[position - 1];
+        out_ids[position] = out_ids[position - 1];
         --position;
       }
-      scores[position] = value;
-      ids[position] = token;
+      out_scores[position] = value;
+      out_ids[position] = token;
+      worst_s = out_scores[p.top_k - 1];
+      worst_id = out_ids[p.top_k - 1];
     }
-  }
-  ulong base = (ulong(row) * p.groups + group) * p.top_k;
-  for (uint i = 0; i < p.top_k; ++i) {
-    group_ids[base + i] = ids[i];
-    group_scores[base + i] = scores[i];
   }
 }
 kernel void
@@ -1936,37 +1936,37 @@ omlx_m5_selector_topk_merge(device const uint *partial_ids [[buffer(0)]],
                             device float *scores_out [[buffer(3)]],
                             constant SelectorParams &p [[buffer(4)]],
                             uint row [[thread_position_in_grid]]) {
-  if (row == 0 || row >= p.width)
+  if (row == 0 || row >= p.width || p.top_k == 0u)
     return;
-  float scores[32];
-  uint ids[32];
+  ulong out_base = ulong(row) * p.top_k;
+  device uint *out_ids = ids_out + out_base;
+  device float *out_scores = scores_out + out_base;
   for (uint i = 0; i < p.top_k; ++i) {
-    scores[i] = -INFINITY;
-    ids[i] = 0xffffffffu;
+    out_scores[i] = -INFINITY;
+    out_ids[i] = 0xffffffffu;
   }
+  float worst_s = -INFINITY;
+  uint worst_id = 0xffffffffu;
   for (uint block = 0; block < p.groups; ++block) {
     ulong base = (ulong(row) * p.groups + block) * p.top_k;
     for (uint candidate = 0; candidate < p.top_k; ++candidate) {
       uint token = partial_ids[base + candidate];
       float value = partial_scores[base + candidate];
       if (token == 0xffffffffu ||
-          !selector_better(value, token, scores[p.top_k - 1], ids[p.top_k - 1]))
+          !selector_better(value, token, worst_s, worst_id))
         continue;
       uint position = p.top_k - 1;
-      while (position && selector_better(value, token, scores[position - 1],
-                                         ids[position - 1])) {
-        scores[position] = scores[position - 1];
-        ids[position] = ids[position - 1];
+      while (position && selector_better(value, token, out_scores[position - 1],
+                                         out_ids[position - 1])) {
+        out_scores[position] = out_scores[position - 1];
+        out_ids[position] = out_ids[position - 1];
         --position;
       }
-      scores[position] = value;
-      ids[position] = token;
+      out_scores[position] = value;
+      out_ids[position] = token;
+      worst_s = out_scores[p.top_k - 1];
+      worst_id = out_ids[p.top_k - 1];
     }
-  }
-  ulong base = ulong(row) * p.top_k;
-  for (uint i = 0; i < p.top_k; ++i) {
-    ids_out[base + i] = ids[i];
-    scores_out[base + i] = scores[i];
   }
 }
 
@@ -2306,9 +2306,9 @@ kernel void omlx_m5_selector_finish(device const uint *ids [[buffer(0)]],
 inline uint selector_choose_position_coupled(
     device const uint *row_ids, device const float *row_unary,
     threadgroup const float *tg_energies, threadgroup float *tg_values,
-    device float *row_probs, constant SelectorParams &p,
-    constant SelectorPositionKey &key, uint row, float maximum,
-    thread uint &out_fallback) {
+    threadgroup uint *order, device float *row_probs,
+    constant SelectorParams &p, constant SelectorPositionKey &key, uint row,
+    float maximum, thread uint &out_fallback) {
   (void)row_unary;
   const bool rejection_draft_mode = (key.sample_top_k & 0x80000000u) != 0u;
   const uint sample_top_k = key.sample_top_k & 0x7fffffffu;
@@ -2375,7 +2375,6 @@ inline uint selector_choose_position_coupled(
     // Rank candidates directly by conditional energy (unary + predecessor
     // interaction) so top_k / top_p / min_p truncation aligns with the Target
     // conditional distribution along the drafted prefix.
-    uint order[32];
     uint valid_n = 0u;
     const uint cap = min(p.top_k, 32u);
     for (uint i = 0u; i < cap; ++i) {
@@ -2416,7 +2415,7 @@ inline uint selector_choose_position_coupled(
       return top_cond_idx;
     }
 
-    float sub_prob[32];
+    threadgroup float *sub_prob = tg_values;
     float sub_total = 0.0f;
     for (uint j = 0u; j < eff_k; ++j) {
       sub_prob[j] = exp((tg_energies[order[j]] - max_e) * inv_eff_temp);
@@ -2557,7 +2556,6 @@ inline uint selector_choose_position_coupled(
     return chosen;
   }
 
-  uint order[32];
   uint valid_n = 0u;
   const uint cap = min(p.top_k, 32u);
   for (uint i = 0u; i < cap; ++i) {
@@ -2587,7 +2585,7 @@ inline uint selector_choose_position_coupled(
   const uint eff_k =
       (sample_top_k == 0u) ? valid_n : min(sample_top_k, valid_n);
   const float max_e = tg_energies[order[0]];
-  float sub_prob[32];
+  threadgroup float *sub_prob = tg_values;
   float sub_total = 0.0f;
   for (uint j = 0u; j < eff_k; ++j) {
     sub_prob[j] = exp((tg_energies[order[j]] - max_e) / p.temperature);
@@ -2683,6 +2681,7 @@ kernel void omlx_m5_selector_finish_position(
   }
   threadgroup float tg_energies[32];
   threadgroup float tg_values[32];
+  threadgroup uint tg_order[32];
   threadgroup float tg_pred_proj[512];
   threadgroup uint tg_previous;
   if (tid == 0u) {
@@ -2712,7 +2711,7 @@ kernel void omlx_m5_selector_finish_position(
           maximum = max(maximum, tg_energies[i]);
       }
       const uint chosen = selector_choose_position_coupled(
-          ids + row_off, unary + row_off, tg_energies, tg_values,
+          ids + row_off, unary + row_off, tg_energies, tg_values, tg_order,
           probabilities + row_off, p, key, row, maximum, fb);
       if (fb)
         fallback[0] = 1u;
@@ -3605,6 +3604,7 @@ kernel void omlx_m5_selector_finish_position_batched(
   device float *s_probs = probabilities + ulong(slot * 8u) * p.top_k;
   threadgroup float tg_energies[32];
   threadgroup float tg_values[32];
+  threadgroup uint tg_order[32];
   threadgroup float tg_pred_proj[512];
   threadgroup uint tg_previous;
   if (tid == 0u) {
@@ -3634,7 +3634,7 @@ kernel void omlx_m5_selector_finish_position_batched(
           maximum = max(maximum, tg_energies[i]);
       }
       const uint chosen = selector_choose_position_coupled(
-          s_ids + row_off, s_unary + row_off, tg_energies, tg_values,
+          s_ids + row_off, s_unary + row_off, tg_energies, tg_values, tg_order,
           s_probs + row_off, p, key, row, maximum, fb);
       if (fb)
         fallback[slot] = 1u;
@@ -4100,10 +4100,9 @@ inline void coupled_verify_reduce_argmax_256(
 inline void coupled_verify_finalize_sample(
     uint row, uint extracted_k, bool exhausted_finite, bool unlimited_k,
     float full_vocab_z, threadgroup const float *values,
-    threadgroup const uint *ids, CoupledVerifyRow p, uint vocab,
-    device uint2 *result, device uint *compact_ids,
+    threadgroup const uint *ids, threadgroup float *prob, CoupledVerifyRow p,
+    uint vocab, device uint2 *result, device uint *compact_ids,
     device float *compact_scores) {
-  float prob[256];
   float sub_total = 0.0f;
   const float max_val = values[0];
   for (uint i = 0u; i < extracted_k; ++i) {
@@ -4206,6 +4205,7 @@ struct CoupledVerifyStage2Tg {
   uint sg_bad[8];
   float values[256];
   uint ids[256];
+  float prob[256];
   float sg_v2[2][2];
   uint sg_i2[2][2];
   uint shared_bad[1];
@@ -4381,8 +4381,8 @@ inline void coupled_verify_stage2_impl(
       return;
     }
     coupled_verify_finalize_sample(row, extracted_k, exhausted_finite, false,
-                                   0.0f, tg_s2.values, tg_s2.ids, p, g.vocab,
-                                   result, compact_ids, compact_scores);
+                                   0.0f, tg_s2.values, tg_s2.ids, tg_s2.prob, p,
+                                   g.vocab, result, compact_ids, compact_scores);
     return;
   }
 
@@ -4538,8 +4538,8 @@ inline void coupled_verify_stage2_impl(
     return;
   coupled_verify_finalize_sample(row, extracted_k, exhausted_finite,
                                  unlimited_k, full_vocab_z, tg_s2.values,
-                                 tg_s2.ids, p, g.vocab, result, compact_ids,
-                                 compact_scores);
+                                 tg_s2.ids, tg_s2.prob, p, g.vocab, result,
+                                 compact_ids, compact_scores);
 }
 
 [[max_total_threads_per_threadgroup(256)]]

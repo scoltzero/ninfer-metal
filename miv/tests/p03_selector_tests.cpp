@@ -22,9 +22,9 @@ namespace {
 struct SelectorParams {
   U32 vocab, hidden, rank, top_k, blocks, groups, width, anchor, position;
   float temperature;
-  float uniforms[7];
+  float uniforms[15];
 };
-static_assert(sizeof(SelectorParams) == 68);
+static_assert(sizeof(SelectorParams) == 100);
 
 void check_ties(const std::filesystem::path &libraries, U32 vocabulary) {
   constexpr U32 rows = 8, top_k = 8;

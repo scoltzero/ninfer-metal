@@ -345,7 +345,13 @@ inline bool dflash_dual_width_disabled(const DFlash2ModelConfig &c) noexcept {
   return false;
 }
 
-// [MODEL:Qwen3.8-27B] Stage 8 (WI8.1): Independent rollback toggle for </think> -> w=16 switching
+// [MODEL:Qwen3.8-27B] Stage 9 (WI9.3a): M=16 DFlash2 route tuning
+// (conv bf16_nax sk4->sk8, draft attention gqa4_t16_nax_split).
+// Rollback: OMLX_M5_DISABLE_Q27B_S9_DRAFT16=1.
+inline bool dflash_q27b_s9_draft16_enabled() noexcept {
+  const char *dis = std::getenv("OMLX_M5_DISABLE_Q27B_S9_DRAFT16");
+  return !(dis != nullptr && std::string_view(dis) == "1");
+}
 // (also respects legacy OMLX_M5_DISABLE_Q27B_STAGE8_TREE=1).
 inline bool dflash_think_w16_switch_disabled() noexcept {
   const char *w16_off = std::getenv("OMLX_M5_DISABLE_Q27B_THINK_W16_SWITCH");
@@ -806,13 +812,31 @@ public:
           splits_w8 = U32(parsed);
         }
       }
+      const bool disable_gqa4_t16_nax = []() noexcept {
+        const char *v = std::getenv("OMLX_M5_DISABLE_DRAFT_ATTN_GQA4_T16_NAX");
+        return v != nullptr && std::string_view(v) == "1";
+      }();
+      const bool use_gqa4_t16_nax =
+          use_gqa4_t4 && !config.is_causal && config.head_dim == 128U &&
+          max_w > 8U && max_w <= 16U && gpu_cores >= 80U &&
+          dflash_q27b_s9_draft16_enabled() &&
+          std::getenv("OMLX_M5_DRAFT_ATTN_SPLITS") == nullptr &&
+          !disable_gqa4_t16_nax;
       if (splits > 0U) {
         draft_attn_splits = splits;
         draft_attn_splits_w8 = splits_w8;
         draft_attn_gqa4_t4 = use_gqa4_t4;
+        draft_attn_gqa4_t16_nax = use_gqa4_t16_nax;
+        draft_attn_splits_t16_nax = use_gqa4_t16_nax ? 20U : 0U;
+        const U64 max_t16_rows =
+            draft_attn_gqa4_t16_nax
+                ? mul(U64(max_w),
+                      mul(U64(config.query_heads), U64(draft_attn_splits_t16_nax)))
+                : 0ULL;
         const U64 total_split_rows = std::max(
-            mul(U64(max_w), mul(U64(config.query_heads), U64(draft_attn_splits))),
-            mul(8ULL, mul(U64(config.query_heads), U64(draft_attn_splits_w8))));
+            max_t16_rows,
+            std::max(mul(U64(max_w), mul(U64(config.query_heads), U64(draft_attn_splits))),
+                     mul(8ULL, mul(U64(config.query_heads), U64(draft_attn_splits_w8)))));
         const U64 pout_bytes = mul(total_split_rows, 128ULL * 4ULL);
         const U64 plse_bytes = mul(total_split_rows, 8ULL);
         auto pout_buf =
@@ -1013,6 +1037,8 @@ public:
            std::to_string(draft_attn_splits_w8) +
            (dflash_dual_width_disabled(config) ? ".dw0" : ".dw1") +
            (draft_attn_gqa4_t4 ? ".gqa4t4" : "") +
+           (draft_attn_gqa4_t16_nax ? ".gqa4t16nax" : "") +
+           (dflash_q27b_s9_draft16_enabled() ? ".s9d16_1" : ".s9d16_0") +
            (std::getenv("OMLX_M5_ENABLE_MIVFP4_SWIGLU_BM32") ? ".sw32_1" : "") +
            (std::getenv("OMLX_M5_DISABLE_MIVFP4_FWHT_BM16_HOIST") ? ".fwh0" : "") +
            (std::getenv("OMLX_M5_DISABLE_DFLASH_FUSED_SWIGLU64_FWHT") ? ".dfsw64_0" : "") +
@@ -1039,6 +1065,30 @@ public:
     const U32 sel_t = nax_effective_select_t(e, explicit_t);
     const U32 bk = bf16_nax_bk(k);
     const U32 bn = bf16_nax_bn(n, bk);
+    if (dflash_q27b_s9_draft16_enabled() && gpu_cores >= 80u && sel_t > 8u &&
+        sel_t <= 16u && bn == 16u && bk == 128u && n <= 2048u &&
+        (k / bk) >= 8u && !explicit_t.has_value() &&
+        std::getenv("OMLX_M5_BF16_NAX_BN") == nullptr &&
+        std::getenv("OMLX_M5_BF16_NAX_SK") == nullptr) {
+      const U32 t = explicit_t.value_or(e.profile.capacity);
+      const U32 mp = bf16_nax_mp(t);
+      const std::optional<U32> tokens_patch = std::optional<U32>(3u);
+      const U32 sk = 8u;
+      const U32 padded_n = ((n + bn - 1u) / bn) * bn;
+      const U32 x_tiles = padded_n / bn;
+      const U32 y_tiles = (t + 15u) / 16u;
+      const MetalDispatchSize grid{.width = U64(x_tiles) * 32u * sk,
+                                   .height = y_tiles};
+      const MetalDispatchSize threads{.width = 32u * sk};
+      e.profile.numeric_contract_id = "linear_row_exact_portable_v1";
+      auto &d = e.emit("bf16_nax", "omlx_m5_bf16_nax_bk128_bm16_n16_sk8",
+                       grid, threads, {x, plane(w, "data"), y});
+      e.dynamic(d, 3, words({n, k, mp, t}), tokens_patch);
+      e.record_weight(w, n, k, "bf16_nax_m5_v1", "bf16_nax_m5_v1", {},
+                      "linear_row_exact_portable_v1",
+                      "bf16.nax.bk128.n16.sk8.v1", true, explicit_t);
+      return;
+    }
     if (!(gpu_cores >= 80u && sel_t <= 8u && bn == 16u && bk == 128u &&
           n < 65536u && (k / bk) >= 8u &&
           std::getenv("OMLX_M5_BF16_NAX_BN") == nullptr &&
@@ -1491,15 +1541,33 @@ public:
                                      Ref nk_ref, Ref nv_ref, U32 q_stride_arg,
                                      U32 nk_stride_arg) {
     const U32 body_w = e.profile.capacity;
-    const U32 eff_splits = (body_w <= 8U && draft_attn_splits_w8 > 0U)
-                               ? draft_attn_splits_w8
-                               : draft_attn_splits;
+    const bool use_t16_nax =
+        draft_attn_gqa4_t16_nax && body_w > 8U && body_w <= 16U;
+    const U32 eff_splits =
+        use_t16_nax ? draft_attn_splits_t16_nax
+                    : ((body_w <= 8U && draft_attn_splits_w8 > 0U)
+                           ? draft_attn_splits_w8
+                           : draft_attn_splits);
     const Ref ck_ref = get("cache_key." + std::to_string(layer));
     const Ref cv_ref = get("cache_value." + std::to_string(layer));
     const U32 ring_cap = std::min(max_context, config.sliding_window);
     if (eff_splits > 0U && draft_attn_partial_out.buffer != nullptr &&
         draft_attn_partial_lse.buffer != nullptr) {
-      if (draft_attn_gqa4_t4) {
+      if (use_t16_nax) {
+        auto &sp = e.emit(
+            "attention_nax_prefill", "omlx_m5_draft_attention_gqa4_t16_nax_split",
+            {.width = U64(eff_splits) * 256ULL,
+             .height = U64(config.key_value_heads)},
+            {.width = 256},
+            {q_ref, nk_ref, nv_ref, ck_ref, cv_ref, draft_attn_partial_out,
+             draft_attn_partial_lse});
+        e.dynamic(sp, 7,
+                  words({body_w, 0, config.query_heads, config.key_value_heads,
+                         config.head_dim, config.sliding_window, ring_cap,
+                         q_stride_arg, nk_stride_arg, config.is_causal ? 1U : 0U,
+                         eff_splits, 1u}),
+                  0, 1);
+      } else if (draft_attn_gqa4_t4) {
         const U64 q_groups = U64(config.key_value_heads) * U64(body_w / 4u);
         auto &sp = e.emit(
             "dflash_forward", "omlx_m5_draft_attention_gqa4_t4_split",
@@ -3213,6 +3281,8 @@ public:
   U32 draft_attn_splits = 0u;
   U32 draft_attn_splits_w8 = 0u;
   bool draft_attn_gqa4_t4 = false;
+  bool draft_attn_gqa4_t16_nax = false;
+  U32 draft_attn_splits_t16_nax = 0u;
   Ref draft_attn_partial_out;
   Ref draft_attn_partial_lse;
   std::shared_ptr<DFlashSpinQuantR1Cache> spinquant_r1_cache;

@@ -1249,7 +1249,17 @@ inline bool affine_nax_q4_zram_n32_eligible(const Encoder &e,
          row_offset == 0u && out_stride == 0u && slice_n == 0u;
 }
 
-inline U32 affine_nax_q4_zram_n32_sk(const TiledAffineWeight &tw) {
+// [MODEL:Qwen3.8-27B] Stage 9 (WI9.3a): M=16 DFlash2 + shared LM-head route tuning
+// (Q4_ZRAM N32 sk4->sk2, 5L MLP SwiGLU64 + Down _v2). Rollback: OMLX_M5_DISABLE_Q27B_S9_DRAFT16=1.
+inline bool affine_nax_q27b_s9_draft16_enabled() noexcept {
+  const char *dis = std::getenv("OMLX_M5_DISABLE_Q27B_S9_DRAFT16");
+  return !(dis != nullptr && std::string_view(dis) == "1");
+}
+
+inline U32 affine_nax_q4_zram_n32_sk(const TiledAffineWeight &tw, U32 bm = 8u) {
+  if (bm == 16u && tw.n >= 65536u && affine_nax_q27b_s9_draft16_enabled()) {
+    return 2u;
+  }
   const U32 groups = tw.k / 64u;
   return (groups >= 4u) ? 4u : 2u;
 }
@@ -1345,8 +1355,8 @@ inline std::string affine_nax_group(const Encoder &e,
   }
   if (peer_group_size == 0u &&
       affine_nax_q4_zram_n32_eligible(e, tw, sel_t, t)) {
-    const U32 sk = affine_nax_q4_zram_n32_sk(tw);
     const U32 bm = (sel_t <= 8u) ? 8u : 16u;
+    const U32 sk = affine_nax_q4_zram_n32_sk(tw, bm);
     return "oq.nax.q4_g64.zram_bm" + std::to_string(bm) + "_n32.sk" +
            std::to_string(sk) + ".v1";
   }
@@ -1466,10 +1476,15 @@ inline void linear_affine_nax(Encoder &e, const TiledAffineWeight &tw, Ref x,
     const U32 x_tiles =
         use_bn32 ? ((tw.padded_n + 31u) / 32u) : ((tw.padded_n + 15u) / 16u);
     const U32 y_tiles = (t + bm - 1u) / bm;
-    const std::string fn = "omlx_m5_affine_nax_" + tag + "_zram_bm" +
-                           std::to_string(bm) + (use_bn32 ? "_bn32" : "") +
-                           "_bns" + std::to_string(tw.bn) + "_sk" +
-                           std::to_string(sk);
+    std::string fn = "omlx_m5_affine_nax_" + tag + "_zram_bm" +
+                     std::to_string(bm) + (use_bn32 ? "_bn32" : "") +
+                     "_bns" + std::to_string(tw.bn) + "_sk" +
+                     std::to_string(sk);
+    if (tw.bits == 41u && bm == 16u && use_bn32 && sk == 8u &&
+        tw.n == 5120u && tw.k == 17408u &&
+        affine_nax_q27b_s9_draft16_enabled()) {
+      fn += "_v2";
+    }
     const MetalDispatchSize grid{.width = U64(x_tiles) * 32u * sk,
                                  .height = y_tiles};
     const MetalDispatchSize threads{.width = 32u * sk};
@@ -1547,8 +1562,8 @@ inline void linear_affine_nax(Encoder &e, const TiledAffineWeight &tw, Ref x,
   }
   if (affine_nax_q4_zram_n32_eligible(e, tw, sel_t, t, row_offset, out_stride,
                                       slice_n)) {
-    const U32 sk = affine_nax_q4_zram_n32_sk(tw);
     const U32 bm = (sel_t <= 8u) ? 8u : 16u;
+    const U32 sk = affine_nax_q4_zram_n32_sk(tw, bm);
     const std::string fn = "omlx_m5_affine_nax_q4_zram_bm" +
                            std::to_string(bm) + "_n32_sk" + std::to_string(sk);
     const U32 y_tiles = (t + bm - 1u) / bm;
@@ -1756,9 +1771,13 @@ inline void linear_affine_nax_swiglu(Encoder &e, const TiledAffineWeight &gw,
                 std::getenv("OMLX_M5_DISABLE_Q27B_SWIGLU64_SK1_NORM")) == "1");
       const U32 sk = use_sk1_packed ? 1u : (((gw.k / 64u) >= 2u) ? 2u : 1u);
       const U32 th = 4u * sk * 32u;
-      const std::string fn = "omlx_m5_affine_nax_" + tag +
-                             "_zram_swiglu64_bm" + std::to_string(bm_fwht) +
-                             "_sk" + std::to_string(sk) + "_fwht64";
+      std::string fn = "omlx_m5_affine_nax_" + tag +
+                       "_zram_swiglu64_bm" + std::to_string(bm_fwht) +
+                       "_sk" + std::to_string(sk) + "_fwht64";
+      if (gw.bits == 41u && gw.n == 17408u && gw.k == 5120u &&
+          bm_fwht == 16u && sk == 2u && affine_nax_q27b_s9_draft16_enabled()) {
+        fn += "_v2";
+      }
       const MetalDispatchSize grid{.width = U64(gw.n / 64u) * th,
                                    .height = (t + bm_fwht - 1u) / bm_fwht};
       const MetalDispatchSize threads{.width = th};
