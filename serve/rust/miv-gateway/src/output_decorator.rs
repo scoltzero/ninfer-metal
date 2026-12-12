@@ -477,11 +477,17 @@ impl ReasoningParser for MivQwen3ReasoningParser {
                     self.trim_normal_lead = false;
                     break;
                 } else if let Some((end_idx, close_tag)) = close_hit {
-                    let r_piece = self.buf[..end_idx].trim_end_matches(['\r', '\n']);
+                    let raw_before = &self.buf[..end_idx];
+                    let r_piece = raw_before.trim_end_matches(['\r', '\n']);
+                    let after_has_content = !self.buf[end_idx + close_tag.len()..]
+                        .trim_start_matches(['\r', '\n'])
+                        .is_empty();
                     let was_empty = !self.emitted_reasoning && r_piece.trim().is_empty();
                     if !r_piece.is_empty() {
                         self.emitted_reasoning = true;
                         reasoning_out.push_str(r_piece);
+                    } else if self.emitted_reasoning && !raw_before.is_empty() && !after_has_content {
+                        reasoning_out.push_str(raw_before);
                     }
                     self.buf.drain(..end_idx + close_tag.len());
                     self.in_reasoning = false;

@@ -1426,6 +1426,42 @@ mod tests {
         assert_eq!(utf8_incomplete_suffix_len(&"😀".as_bytes()[..3]), 3);
     }
 
+    #[test]
+    fn reasoning_decorator_avoids_silent_gap_on_close_and_newline_chunks() {
+        // 1. Standalone `\n</think>` + `\n\nAnswer` must never emit an empty transition round.
+        let mut r1 = MivQwen3ReasoningParser::new();
+        r1.mark_reasoning_started();
+        let s1 = r1.parse_reasoning_streaming_incremental("thought").unwrap();
+        assert_eq!(s1.reasoning_text, "thought");
+        let s2 = r1.parse_reasoning_streaming_incremental("\n</think>").unwrap();
+        assert_eq!(s2.reasoning_text, "\n");
+        assert_eq!(s2.normal_text, "");
+        let s3 = r1.parse_reasoning_streaming_incremental("\n\nAnswer").unwrap();
+        assert_eq!(s3.normal_text, "Answer");
+
+        // 2. Standalone `\n\n` chunk right after `</think>` trims cleanly without leaking a leading newline,
+        //    and `\n</think>` emits the pre-close newline inside reasoning_text.
+        let mut r2 = MivQwen3ReasoningParser::new();
+        r2.mark_reasoning_started();
+        let p1 = r2.parse_reasoning_streaming_incremental("thought").unwrap();
+        assert_eq!(p1.reasoning_text, "thought");
+        let p2 = r2.parse_reasoning_streaming_incremental("\n</think>").unwrap();
+        assert_eq!(p2.reasoning_text, "\n");
+        let p3 = r2.parse_reasoning_streaming_incremental("\n\n").unwrap();
+        assert_eq!(p3.normal_text, "");
+        let p4 = r2.parse_reasoning_streaming_incremental("Answer").unwrap();
+        assert_eq!(p4.normal_text, "Answer");
+
+        // 3. Same-chunk forced transition emits reasoning + stripped answer together.
+        let mut r3 = MivQwen3ReasoningParser::new();
+        r3.mark_reasoning_started();
+        let f1 = r3
+            .parse_reasoning_streaming_incremental("thought\n</think>\n\nAnswer")
+            .unwrap();
+        assert_eq!(f1.reasoning_text, "thought");
+        assert_eq!(f1.normal_text, "Answer");
+    }
+
     #[tokio::test]
     async fn miv_qwen_tool_parser_streams_write_file_string_params_incrementally() {
         let tools = vec![Tool {

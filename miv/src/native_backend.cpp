@@ -7800,6 +7800,7 @@ public:
                   draft_coupling_key(), true, false, cpu_sel, tokens_only);
             });
       }
+      inject_forced_draft_tokens(pending_proposal_);
       pending_input_.push_back(anchor_);
       pending_input_.insert(pending_input_.end(),
                             pending_proposal_.selection.tokens.begin(),
@@ -7808,8 +7809,38 @@ public:
     return std::nullopt;
   }
 
+  void inject_forced_draft_tokens(DFlash2DraftResult &proposal) const {
+    static const bool disabled = []() noexcept {
+      const char *v = std::getenv("OMLX_M5_DISABLE_Q27B_S9_FORCED_DRAFT");
+      return v != nullptr && std::string_view(v) == "1";
+    }();
+    if (disabled || !controls_ || proposal.selection.tokens.empty() ||
+        !controls_->needs_intervention_within(
+            proposal.selection.tokens.size() + 1U)) {
+      return;
+    }
+    auto trial = *controls_;
+    for (std::size_t i = 0; i < proposal.selection.tokens.size(); ++i) {
+      if (const auto forced = trial.forced_token()) {
+        proposal.selection.tokens[i] = *forced;
+        if (i < proposal.selection.steps.size()) {
+          proposal.selection.steps[i].token = std::int32_t(*forced);
+          if (!proposal.selection.steps[i].candidate_ids.empty()) {
+            proposal.selection.steps[i].candidate_ids = {
+                std::int32_t(*forced)};
+            proposal.selection.steps[i].probabilities = {1.0F};
+          }
+        }
+        trial.accept(std::int32_t(*forced));
+      } else {
+        trial.accept(std::int32_t(proposal.selection.tokens[i]));
+      }
+    }
+  }
+
   void apply_draft_result(DFlash2DraftResult &&proposal) {
     pending_proposal_ = std::move(proposal);
+    inject_forced_draft_tokens(pending_proposal_);
     pending_input_.push_back(anchor_);
     pending_input_.insert(pending_input_.end(),
                           pending_proposal_.selection.tokens.begin(),
@@ -10861,6 +10892,7 @@ private:
                 phase_timing::now_us() - pt_flush0);
       }
     }
+    inject_forced_draft_tokens(proposal);
     std::vector<std::uint32_t> input{anchor_};
     input.insert(input.end(), proposal.selection.tokens.begin(),
                  proposal.selection.tokens.end());
@@ -11340,6 +11372,7 @@ private:
 
     // ICB #2: Target QwenForward::verify([anchor, d_1..d_k]) + fused single-ICB
     // TargetGpuVerifier (64xT-TG sample + verify_equality) + pipelined commit_prefix
+    inject_forced_draft_tokens(proposal);
     std::vector<std::uint32_t> input{anchor_};
     input.insert(input.end(), proposal.selection.tokens.begin(),
                  proposal.selection.tokens.end());
