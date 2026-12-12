@@ -5922,3 +5922,80 @@ kernel void omlx_m5_paged_kv_compact_affine4_g128(
     simdgroup_barrier(mem_flags::mem_device);
   }
 }
+
+// ============================================================================
+// 8. [MODEL:Qwen3.8-27B] Stage 9 (WI9.4): GridOrder=2 ((kvh, rblk) innermost)
+//    8-SG NAX Split-KV entrypoints delegating to a5_nax_8sg_core<16u, true>
+//    (8,768 B TG SRAM, 112 GPR, 0 B spill; 6 row-blocks/KVH share L2/SLC KV).
+//    Launch: grid = {KVH * launch_rblks * 256, splits, 1}, tptg = {256}.
+// ============================================================================
+[[max_total_threads_per_threadgroup(256)]]
+kernel void omlx_m5_paged_attention_affine4_g128_nax8sg_split_partial_r16_g2_hd256(
+    device const half *q_half [[buffer(0)]],
+    device const float *q_sum [[buffer(1)]],
+    device const uchar *cache_key [[buffer(2)]],
+    device const uchar *cache_value [[buffer(3)]],
+    device float *partial_max [[buffer(4)]],
+    device float *partial_sum [[buffer(5)]],
+    device half *partial_output_half [[buffer(6)]],
+    device const uint *page_table [[buffer(7)]],
+    device const uint *positions [[buffer(8)]],
+    constant PagedSplitAttentionParams &p [[buffer(9)]],
+    uint lane [[thread_index_in_simdgroup]],
+    uint sg [[simdgroup_index_in_threadgroup]],
+    uint3 tg [[threadgroup_position_in_grid]],
+    uint3 tgs_per_grid [[threadgroups_per_grid]]) {
+  if (p.key_value_heads == 0u) {
+    return;
+  }
+  const uint launch_rblks = tgs_per_grid.x / p.key_value_heads;
+  if (launch_rblks == 0u) {
+    return;
+  }
+  const uint kvh = tg.x / launch_rblks;
+  const uint rblk = tg.x - kvh * launch_rblks;
+  const uint split = tg.y;
+  alignas(16) threadgroup affine4_kv::A5Nax8SgTgStorage<16u> tg_mem;
+  affine4_kv::a5_nax_8sg_core<16u, true, false>(
+      q_half, q_sum, cache_key, cache_value, partial_max, partial_sum,
+      partial_output_half, page_table, positions, p.query_heads,
+      p.key_value_heads, p.tokens, p.page_tokens, p.split_count,
+      p.split_tokens, launch_rblks * 16u, split, kvh, rblk, 0u, tg_mem,
+      lane, sg, nullptr);
+}
+
+[[max_total_threads_per_threadgroup(256)]]
+kernel void omlx_m5_paged_attention_affine4_g128_nax8sg_split_partial_r16_g2_tree_hd256(
+    device const half *q_half [[buffer(0)]],
+    device const float *q_sum [[buffer(1)]],
+    device const uchar *cache_key [[buffer(2)]],
+    device const uchar *cache_value [[buffer(3)]],
+    device float *partial_max [[buffer(4)]],
+    device float *partial_sum [[buffer(5)]],
+    device half *partial_output_half [[buffer(6)]],
+    device const uint *page_table [[buffer(7)]],
+    device const uint *positions [[buffer(8)]],
+    device const SpecTreeRow *tree_rows [[buffer(9)]],
+    constant PagedSplitAttentionParams &p [[buffer(10)]],
+    uint lane [[thread_index_in_simdgroup]],
+    uint sg [[simdgroup_index_in_threadgroup]],
+    uint3 tg [[threadgroup_position_in_grid]],
+    uint3 tgs_per_grid [[threadgroups_per_grid]]) {
+  if (p.key_value_heads == 0u) {
+    return;
+  }
+  const uint launch_rblks = tgs_per_grid.x / p.key_value_heads;
+  if (launch_rblks == 0u) {
+    return;
+  }
+  const uint kvh = tg.x / launch_rblks;
+  const uint rblk = tg.x - kvh * launch_rblks;
+  const uint split = tg.y;
+  alignas(16) threadgroup affine4_kv::A5Nax8SgTgStorage<16u> tg_mem;
+  affine4_kv::a5_nax_8sg_core<16u, true, true>(
+      q_half, q_sum, cache_key, cache_value, partial_max, partial_sum,
+      partial_output_half, page_table, positions, p.query_heads,
+      p.key_value_heads, p.tokens, p.page_tokens, p.split_count,
+      p.split_tokens, launch_rblks * 16u, split, kvh, rblk, 0u, tg_mem,
+      lane, sg, tree_rows);
+}

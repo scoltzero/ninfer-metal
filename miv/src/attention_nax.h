@@ -928,24 +928,38 @@ inline void emit_paged_kv_append_affine4_g128(
   }
 }
 
+inline bool affine4_q27b_s9_attn16_enabled() {
+  return !env_flag_enabled("OMLX_M5_DISABLE_Q27B_S9_ATTN16");
+}
+
 inline U32 affine4_short_tail_split_tokens(
     U32 t, U32 qh, U32 kvh, U32 context_envelope, U64 split_max_bytes,
     U64 split_sum_bytes, U64 split_output_bytes) {
   if (t == 0u || qh == 0u || kvh == 0u || context_envelope == 0u) {
     return 0u;
   }
-  // [MODEL:Qwen3.8-27B] Stage 8B (WI8B.5): 80-split sweet spot on M=16 Affine4 attention
-  // (prof_sp_all: 8K sp=128 -0.246 ms, 16K sp=256 -0.190 ms; <=4K & >32K keep 512).
+  // [MODEL:Qwen3.8-27B] Stage 9 (WI9.4): r16_g2 optimal split schedule across
+  // 2K..32K+ (sp=256 @ 2K..4K, sp=512 @ 5K..12K & >=24K, sp=384 @ 16K..20K).
+  const bool enable_s9_attn16 =
+      (t > 8u && qh == 24u && kvh == 4u && affine4_nax8sg_enabled() &&
+       affine4_q27b_s9_attn16_enabled());
+  // [MODEL:Qwen3.8-27B] Stage 8B (WI8B.5): fallback when WI9.4 is disabled.
   const bool enable_fine_split =
-      (t > 8u && qh == 24u && kvh == 4u &&
+      (!enable_s9_attn16 && t > 8u && qh == 24u && kvh == 4u &&
        context_envelope >= 8192u && context_envelope <= 32768u &&
        !env_flag_enabled("OMLX_M5_DISABLE_Q27B_ATTN_SPLIT256"));
   const std::array<U32, 7> candidates =
-      (enable_fine_split && context_envelope <= 12288u)
-          ? std::array<U32, 7>{128u, 256u, 512u, 1024u, 2048u, 4096u, 8192u}
-          : (enable_fine_split
+      enable_s9_attn16
+          ? ((context_envelope >= 2048u && context_envelope <= 4096u)
                  ? std::array<U32, 7>{256u, 512u, 1024u, 2048u, 4096u, 8192u, 8192u}
-                 : std::array<U32, 7>{512u, 1024u, 2048u, 4096u, 8192u, 8192u, 8192u});
+                 : ((context_envelope >= 16384u && context_envelope <= 20480u)
+                        ? std::array<U32, 7>{384u, 512u, 1024u, 2048u, 4096u, 8192u, 8192u}
+                        : std::array<U32, 7>{512u, 1024u, 2048u, 4096u, 8192u, 8192u, 8192u}))
+          : ((enable_fine_split && context_envelope <= 12288u)
+                 ? std::array<U32, 7>{128u, 256u, 512u, 1024u, 2048u, 4096u, 8192u}
+                 : (enable_fine_split
+                        ? std::array<U32, 7>{256u, 512u, 1024u, 2048u, 4096u, 8192u, 8192u}
+                        : std::array<U32, 7>{512u, 1024u, 2048u, 4096u, 8192u, 8192u, 8192u}));
   for (U32 split_tokens : candidates) {
     if (t <= 8u && split_tokens != 512u) {
       break;
@@ -1082,6 +1096,9 @@ inline void emit_paged_attention_affine4_g128(
         use_nax8sg && !use_r32_nax8sg && (t > 8u) &&
         (eff_context_envelope >= affine4_nax8sg_r16x2_min_ctx()) &&
         affine4_nax8sg_r16x2_enabled();
+    const bool use_q27b_s9_attn16 =
+        use_nax8sg && !use_r32_nax8sg && !use_r16x2_nax8sg && (t > 8u) &&
+        affine4_q27b_s9_attn16_enabled();
     const U32 launch_rblks =
         (use_r32_nax8sg || use_r16x2_nax8sg) ? ((t * repeat + 31u) / 32u)
                                             : lo.n_rblks;
@@ -1097,29 +1114,35 @@ inline void emit_paged_attention_affine4_g128(
                                  ? (use_tree_nax8sg
                                         ? "omlx_m5_paged_attention_affine4_g128_nax8sg_split_partial_r16x2_tree_hd256"
                                         : "omlx_m5_paged_attention_affine4_g128_nax8sg_split_partial_r16x2_hd256")
-                                 : (use_tree_nax8sg
-                                        ? "omlx_m5_paged_attention_affine4_g128_nax8sg_split_partial_r16_tree_hd256"
-                                        : "omlx_m5_paged_attention_affine4_g128_nax8sg_split_partial_r16_hd256"))))
+                                 : (use_q27b_s9_attn16
+                                        ? (use_tree_nax8sg
+                                               ? "omlx_m5_paged_attention_affine4_g128_nax8sg_split_partial_r16_g2_tree_hd256"
+                                               : "omlx_m5_paged_attention_affine4_g128_nax8sg_split_partial_r16_g2_hd256")
+                                        : (use_tree_nax8sg
+                                               ? "omlx_m5_paged_attention_affine4_g128_nax8sg_split_partial_r16_tree_hd256"
+                                               : "omlx_m5_paged_attention_affine4_g128_nax8sg_split_partial_r16_hd256")))))
             : ((t == 1u && repeat <= 6u)
                    ? "omlx_m5_paged_attention_affine4_g128_nax2sg_split_partial_r6_hd256"
                    : (t == 1u && repeat <= 8u)
                          ? "omlx_m5_paged_attention_affine4_g128_nax2sg_split_partial_r8_hd256"
                          : "omlx_m5_paged_attention_affine4_g128_nax2sg_split_partial_r16_hd256");
+    const U64 grid_w =
+        use_q27b_s9_attn16 ? (U64(kvh) * U64(launch_rblks) * 256u)
+                           : (U64(splits) * (use_nax8sg ? 256u : 64u));
+    const U64 grid_h = use_q27b_s9_attn16 ? U64(splits) : U64(kvh);
+    const U64 grid_d = use_q27b_s9_attn16 ? 1u : U64(launch_rblks);
+    const U64 tg_w = use_nax8sg ? 256u : 64u;
     auto &partial =
         use_tree_nax8sg
             ? e.emit("attention_affine4", partial_fn,
-                     {.width = U64(splits) * (use_nax8sg ? 256u : 64u),
-                      .height = U64(kvh),
-                      .depth = U64(launch_rblks)},
-                     {.width = use_nax8sg ? 256u : 64u},
+                     {.width = grid_w, .height = grid_h, .depth = grid_d},
+                     {.width = tg_w},
                      {q_half_ref, q_sum_ref, state_k, state_v, split_max,
                       split_sum, partial_half_ref, page_table,
                       attention_positions, tree_rows})
             : e.emit("attention_affine4", partial_fn,
-                     {.width = U64(splits) * (use_nax8sg ? 256u : 64u),
-                      .height = U64(kvh),
-                      .depth = U64(launch_rblks)},
-                     {.width = use_nax8sg ? 256u : 64u},
+                     {.width = grid_w, .height = grid_h, .depth = grid_d},
+                     {.width = tg_w},
                      {q_half_ref, q_sum_ref, state_k, state_v, split_max,
                       split_sum, partial_half_ref, page_table,
                       attention_positions});
