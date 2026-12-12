@@ -1,4 +1,4 @@
-use std::fmt::Write as _;
+use std::{fmt::Write as _, sync::OnceLock};
 
 use async_trait::async_trait;
 use openai_protocol::common::Tool;
@@ -10,6 +10,18 @@ use crate::{
     traits::ToolParser,
     types::{FunctionCall, StreamingParseResult, ToolCall, ToolCallItem},
 };
+
+fn q4_s9_stream_xml_tool_disabled() -> bool {
+    static DISABLED: OnceLock<bool> = OnceLock::new();
+    *DISABLED.get_or_init(|| {
+        std::env::var("OMLX_M5_DISABLE_Q4_S9_STREAM_XML_TOOL")
+            .ok()
+            .is_some_and(|v| {
+                let t = v.trim();
+                !t.is_empty() && t != "0" && !t.eq_ignore_ascii_case("false")
+            })
+    })
+}
 
 /// State for an open `<parameter=KEY>...</parameter>` inside a streaming function call.
 enum ActiveParam {
@@ -26,7 +38,14 @@ enum ActiveParam {
         /// Raw unescaped string content emitted so far (for `prev_tool_call_arr` parity).
         accumulated_value: String,
     },
-    /// Non-string (`integer`, `number`, `boolean`, `array`, `object`), untyped,
+    /// Declared scalar (`integer`, `number`, `boolean`) parameter whose JSON key
+    /// is streamed immediately upon `<parameter=key>` and whose value is emitted
+    /// immediately upon `</parameter>` without waiting for the next tag prefix.
+    StreamingScalar {
+        key: String,
+        declared_type: Option<String>,
+    },
+    /// Non-string (`array`, `object`, or scalar when disabled), untyped,
     /// empty-key, or duplicate-key parameter buffered until depth-0 `</parameter>`.
     Buffered {
         key: String,
@@ -193,6 +212,19 @@ fn check_after_param_close(after_close: &str, is_eof: bool) -> Option<bool> {
     let rem = &after_close[ws..];
     if rem.is_empty() {
         return if is_eof { Some(true) } else { None };
+    }
+    if !q4_s9_stream_xml_tool_disabled() {
+        if rem.starts_with("<param") || rem.starts_with("</func") || rem.starts_with("</tool") {
+            return Some(true);
+        }
+        if !is_eof
+            && ("<param".starts_with(rem)
+                || "</func".starts_with(rem)
+                || "</tool".starts_with(rem))
+        {
+            return None;
+        }
+        return Some(false);
     }
     if rem.starts_with("<parameter=")
         || rem.starts_with("</function>")
@@ -670,6 +702,17 @@ impl QwenXmlParser {
         }
     }
 
+    fn param_prefix(&self, tool_index: usize) -> &'static str {
+        let actual = self.streamed_args_for_tool[tool_index].as_str();
+        if actual.is_empty() {
+            "{"
+        } else if actual == "{" {
+            ""
+        } else {
+            ", "
+        }
+    }
+
     fn commit_completed_param(&mut self, key: String, value: Value) {
         self.current_parameters.insert(key, value);
         let tool_index = self.current_tool_id as usize;
@@ -915,6 +958,9 @@ impl ToolParser for QwenXmlParser {
                         }
                         self.buffer.drain(..body_start);
                         calls.push(self.begin_streaming_function(&fn_name, tools));
+                        if !q4_s9_stream_xml_tool_disabled() {
+                            self.push_param_fragment(&mut calls, "{");
+                        }
                         continue;
                     }
                     (Some(_), _) => unreachable!(),
@@ -966,6 +1012,9 @@ impl ToolParser for QwenXmlParser {
                         break;
                     }
                     calls.push(self.begin_streaming_function(&raw_name, tools));
+                    if !q4_s9_stream_xml_tool_disabled() {
+                        self.push_param_fragment(&mut calls, "{");
+                    }
                     continue;
                 }
                 if self.tool_call_end_token.starts_with(&self.buffer)
@@ -1051,6 +1100,26 @@ impl ToolParser for QwenXmlParser {
                                 }
                             }
                         }
+                        ActiveParam::StreamingScalar {
+                            key,
+                            declared_type,
+                        } => {
+                            if let Some(close_pos) = self.buffer.find("</parameter>") {
+                                let json_value = coerce_value(
+                                    &self.buffer[..close_pos],
+                                    declared_type.as_deref(),
+                                );
+                                let value_json =
+                                    serde_json::to_string(&json_value).unwrap_or_default();
+                                let completed_key = std::mem::take(key);
+                                self.buffer.drain(..close_pos + "</parameter>".len());
+                                self.push_param_fragment(&mut calls, &value_json);
+                                self.commit_completed_param(completed_key, json_value);
+                                continue;
+                            }
+                            self.active_param = Some(active);
+                            break;
+                        }
                         ActiveParam::Buffered {
                             key,
                             declared_type,
@@ -1070,12 +1139,7 @@ impl ToolParser for QwenXmlParser {
                                     let value_json =
                                         serde_json::to_string(&json_value).unwrap_or_default();
                                     let tool_index = self.current_tool_id as usize;
-                                    let prefix =
-                                        if self.streamed_args_for_tool[tool_index].is_empty() {
-                                            "{"
-                                        } else {
-                                            ", "
-                                        };
+                                    let prefix = self.param_prefix(tool_index);
                                     let frag = format!("{prefix}{key_json}: {value_json}");
                                     let completed_key = std::mem::take(key);
                                     self.push_param_fragment(&mut calls, &frag);
@@ -1129,11 +1193,7 @@ impl ToolParser for QwenXmlParser {
                         let key_json = serde_json::to_string(&key)
                             .unwrap_or_else(|_| format!("\"{key}\""));
                         let tool_index = self.current_tool_id as usize;
-                        let prefix = if self.streamed_args_for_tool[tool_index].is_empty() {
-                            "{"
-                        } else {
-                            ", "
-                        };
+                        let prefix = self.param_prefix(tool_index);
                         let open_frag = format!("{prefix}{key_json}: \"");
                         self.push_param_fragment(&mut calls, &open_frag);
                         self.active_param = Some(ActiveParam::StreamingString {
@@ -1142,6 +1202,23 @@ impl ToolParser for QwenXmlParser {
                             depth: 0,
                             in_cdata: false,
                             accumulated_value: String::new(),
+                        });
+                    } else if !skip_emit
+                        && !q4_s9_stream_xml_tool_disabled()
+                        && matches!(
+                            declared_type.as_deref(),
+                            Some("integer" | "number" | "boolean")
+                        )
+                    {
+                        let key_json = serde_json::to_string(&key)
+                            .unwrap_or_else(|_| format!("\"{key}\""));
+                        let tool_index = self.current_tool_id as usize;
+                        let prefix = self.param_prefix(tool_index);
+                        let open_frag = format!("{prefix}{key_json}: ");
+                        self.push_param_fragment(&mut calls, &open_frag);
+                        self.active_param = Some(ActiveParam::StreamingScalar {
+                            key,
+                            declared_type,
                         });
                     } else {
                         self.active_param = Some(ActiveParam::Buffered {
@@ -1209,6 +1286,22 @@ impl ToolParser for QwenXmlParser {
                     return None;
                 }
                 ActiveParam::StreamingString { .. } => return None,
+                ActiveParam::StreamingScalar { declared_type, .. } => {
+                    if let Some(close_pos) = self.buffer.find("</parameter>") {
+                        let json_value = coerce_value(
+                            &self.buffer[..close_pos],
+                            declared_type.as_deref(),
+                        );
+                        let value_json =
+                            serde_json::to_string(&json_value).unwrap_or_default();
+                        return Some(vec![ToolCallItem {
+                            tool_index,
+                            name: None,
+                            parameters: format!("{value_json}}}"),
+                        }]);
+                    }
+                    return None;
+                }
                 ActiveParam::Buffered {
                     key,
                     declared_type,
@@ -1223,7 +1316,7 @@ impl ToolParser for QwenXmlParser {
                             .unwrap_or_else(|_| format!("\"{key}\""));
                         let value_json =
                             serde_json::to_string(&json_value).unwrap_or_default();
-                        let prefix = if actual.is_empty() { "{" } else { ", " };
+                        let prefix = self.param_prefix(tool_index);
                         return Some(vec![ToolCallItem {
                             tool_index,
                             name: None,
@@ -1884,5 +1977,106 @@ mod tests {
         let v5: Value = serde_json::from_str(&acc5).unwrap();
         assert_eq!(v5["path"], "ok.rs");
         assert_eq!(v5["offset"], 7);
+    }
+
+    #[tokio::test]
+    async fn test_incremental_streaming_early_open_and_scalar_params() {
+        let tools = vec![Tool {
+            tool_type: "function".to_string(),
+            function: Function {
+                name: "read_file".to_string(),
+                description: None,
+                parameters: serde_json::json!({
+                    "type": "object",
+                    "properties": {
+                        "path": {"type": "string"},
+                        "start_line": {"type": "integer"},
+                        "end_line": {"type": "integer"},
+                        "raw": {"type": "boolean"}
+                    }
+                }),
+                strict: None,
+            },
+        }];
+
+        let mut parser = QwenXmlParser::new();
+        let mut streamed = String::new();
+
+        // 1. Opening `<function=read_file>` emits `{` immediately before any `<parameter=...>`.
+        let r_fn = parser
+            .parse_incremental("<tool_call>\n<function=read_file>\n", &tools)
+            .await
+            .unwrap();
+        assert_eq!(r_fn.calls.len(), 2);
+        assert_eq!(r_fn.calls[0].name.as_deref(), Some("read_file"));
+        assert_eq!(r_fn.calls[0].parameters, "");
+        assert_eq!(r_fn.calls[1].name, None);
+        assert_eq!(r_fn.calls[1].parameters, "{");
+        streamed.push_str(&r_fn.calls[1].parameters);
+
+        // 2. `<parameter=path>a.rs</parameter>\n<param` closes `path` on shortened `<param` prefix!
+        let r_path = parser
+            .parse_incremental("<parameter=path>\na.rs\n</parameter>\n<param", &tools)
+            .await
+            .unwrap();
+        for c in r_path.calls {
+            streamed.push_str(&c.parameters);
+        }
+        assert_eq!(streamed, r#"{"path": "a.rs""#);
+
+        // 3. `eter=start_line>` emits `, "start_line": ` immediately BEFORE value arrives.
+        let r_skey = parser.parse_incremental("eter=start_line>\n", &tools).await.unwrap();
+        for c in r_skey.calls {
+            streamed.push_str(&c.parameters);
+        }
+        assert_eq!(streamed, r#"{"path": "a.rs", "start_line": "#);
+
+        // 4. Value + `</parameter>` emits `1` immediately WITHOUT waiting for `<parameter=end_line>`.
+        let r_sval = parser.parse_incremental("1\n</parameter>", &tools).await.unwrap();
+        for c in r_sval.calls {
+            streamed.push_str(&c.parameters);
+        }
+        assert_eq!(streamed, r#"{"path": "a.rs", "start_line": 1"#);
+
+        // 5. Finish remaining scalars and closing tags.
+        let r_rest = parser
+            .parse_incremental(
+                "\n<parameter=end_line>80</parameter>\n<parameter=raw>true</parameter>\n</function>\n</tool_call>",
+                &tools,
+            )
+            .await
+            .unwrap();
+        for c in r_rest.calls {
+            streamed.push_str(&c.parameters);
+        }
+        let parsed: Value = serde_json::from_str(&streamed).unwrap();
+        assert_eq!(parsed["path"], "a.rs");
+        assert_eq!(parsed["start_line"], 1);
+        assert_eq!(parsed["end_line"], 80);
+        assert_eq!(parsed["raw"], true);
+
+        // 6. EOF recovery after scalar `</parameter>` without `</function>`, and None on truncated scalar.
+        let mut p_eof = QwenXmlParser::new();
+        let mut eof_acc = String::new();
+        let r_eof = p_eof
+            .parse_incremental("<tool_call><function=read_file><parameter=start_line>42</parameter>", &tools)
+            .await
+            .unwrap();
+        for c in r_eof.calls {
+            eof_acc.push_str(&c.parameters);
+        }
+        let flush = p_eof.get_unstreamed_tool_args().unwrap();
+        for c in flush {
+            eof_acc.push_str(&c.parameters);
+        }
+        let v_eof: Value = serde_json::from_str(&eof_acc).unwrap();
+        assert_eq!(v_eof["start_line"], 42);
+
+        let mut p_trunc = QwenXmlParser::new();
+        let _ = p_trunc
+            .parse_incremental("<tool_call><function=read_file><parameter=start_line>42", &tools)
+            .await
+            .unwrap();
+        assert!(p_trunc.get_unstreamed_tool_args().is_none());
     }
 }
