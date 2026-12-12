@@ -2136,6 +2136,16 @@ inline void linear_affine_nax_hybrid_concat4_bm8(
 //   1. linear_affine_nax_add_sq_m16: hidden += x @ W^T + per-row 64-bit rms_sq
 //   2. linear_affine_nax_hybrid_concat4_norm_m16: fused RMSNorm + 2..4-way Q8/MIVFP4 QKV(ZAB)
 //   3. linear_affine_nax_swiglu64_fwht_norm_m16: fused RMSNorm + SwiGLU + FWHT64
+inline bool affine_nax_q27b_s9_mlp16_enabled() noexcept {
+  const char *dis = std::getenv("OMLX_M5_DISABLE_Q27B_S9_MLP16");
+  return !(dis != nullptr && std::string_view(dis) == "1");
+}
+
+inline bool affine_nax_q27b_s9_gdn16_enabled() noexcept {
+  const char *dis = std::getenv("OMLX_M5_DISABLE_Q27B_S9_GDN16");
+  return !(dis != nullptr && std::string_view(dis) == "1");
+}
+
 inline bool linear_affine_nax_add_sq_m16(Encoder &e, const TiledAffineWeight &tw,
                                          Ref x, Ref hidden_io, Ref rms_sq_buf,
                                          U32 sq_slot_base, bool inline_fwht = false,
@@ -2164,11 +2174,21 @@ inline bool linear_affine_nax_add_sq_m16(Encoder &e, const TiledAffineWeight &tw
       return false;
     }
     const std::string tag = affine_nax_mode_tag(tw.bits);
+    const bool use_s9_mlp_down_v2 =
+        !inline_fwht && use_bn32 && tw.bits == 41u && tw.n == 5120u &&
+        tw.k == 17408u && affine_nax_q27b_s9_mlp16_enabled();
+    const bool use_s9_gdn_out_v2 =
+        !inline_fwht && use_bn32 && tw.bits == 41u && tw.n == 5120u &&
+        tw.k == 6144u && affine_nax_q27b_s9_gdn16_enabled();
     const std::string fn =
-        use_bn32
-            ? ("omlx_m5_affine_nax_" + tag + "_zram_bm16_bn32_bns16_sk8" +
-               (inline_fwht ? "_fwht64_add_sq" : "_add_sq"))
-            : ("omlx_m5_affine_nax_" + tag + "_zram_bm16_bns16_sk8_add_sq");
+        (use_s9_mlp_down_v2 || use_s9_gdn_out_v2)
+            ? "omlx_m5_affine_nax_mivfp4_gauss_zram_bm16_bn32_bns16_sk8_add_sq_v2"
+            : (use_bn32
+                   ? ("omlx_m5_affine_nax_" + tag +
+                      "_zram_bm16_bn32_bns16_sk8" +
+                      (inline_fwht ? "_fwht64_add_sq" : "_add_sq"))
+                   : ("omlx_m5_affine_nax_" + tag +
+                      "_zram_bm16_bns16_sk8_add_sq"));
     const U32 x_tiles =
         use_bn32 ? ((tw.padded_n + 31u) / 32u) : ((tw.padded_n + 15u) / 16u);
     const MetalDispatchSize grid{.width = U64(x_tiles) * 32u * sk, .height = 1u};
@@ -2215,12 +2235,15 @@ inline bool linear_affine_nax_swiglu64_fwht_norm_m16(
     return false;
   }
   const U32 mp = affine_nax_mp(t);
+  const bool use_s9_mlp_swi_v2 =
+      gw.bits == 41u && gw.n == 17408u && gw.k == 5120u &&
+      affine_nax_q27b_s9_mlp16_enabled();
   // [MODEL:Qwen3.8-27B] Stage 7 (WI7.4): Default ON SK=1 SwiGLU64+norm (-0.717 ms MLP in hw_counter_probe).
-  const bool use_sk1 = []() noexcept {
+  const bool use_sk1 = !use_s9_mlp_swi_v2 && []() noexcept {
     const char *dis = std::getenv("OMLX_M5_DISABLE_Q27B_SWIGLU64_SK1_NORM");
     return !(dis != nullptr && std::string_view(dis) == "1");
   }();
-  const U32 sk = use_sk1 ? 1u : 2u;
+  const U32 sk = use_s9_mlp_swi_v2 ? 2u : (use_sk1 ? 1u : 2u);
   const U32 th = 4u * sk * 32u;
   const bool use_sb_tiled =
       (gw.sb_tiled.buffer != nullptr && uw.sb_tiled.buffer != nullptr);
@@ -2228,8 +2251,11 @@ inline bool linear_affine_nax_swiglu64_fwht_norm_m16(
   const Ref u_sb_ref = use_sb_tiled ? uw.sb_tiled : uw.sb;
   const U32 sb_stride_n = use_sb_tiled ? 0u : gw.padded_n;
   const std::string tag = affine_nax_mode_tag(gw.bits);
-  const std::string fn = "omlx_m5_affine_nax_" + tag + "_zram_swiglu64_bm16_sk" +
-                         std::to_string(sk) + "_fwht64_norm";
+  const std::string fn =
+      use_s9_mlp_swi_v2
+          ? "omlx_m5_affine_nax_mivfp4_gauss_zram_swiglu64_bm16_sk2_fwht64_norm_v2"
+          : ("omlx_m5_affine_nax_" + tag + "_zram_swiglu64_bm16_sk" +
+             std::to_string(sk) + "_fwht64_norm");
   const MetalDispatchSize grid{.width = U64(gw.n / 64u) * th, .height = 1u};
   const MetalDispatchSize threads{.width = th};
   const std::optional<U32> tokens_patch =

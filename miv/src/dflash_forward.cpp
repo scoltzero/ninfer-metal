@@ -330,11 +330,19 @@ inline bool dflash_spec_tree_disabled() noexcept {
   return env != nullptr && std::string_view(env) == "1";
 }
 
-// [MODEL:Qwen3.8-27B] Phase 6B-2 (WI6.6 v2): Unlock depth up to 15 (width=16)
-// for Qwen3.8-27B hybrid DFlash2+PLD tree unless rolled back.
-inline bool dflash_dual_width_disabled() noexcept {
-  const char *env = std::getenv("OMLX_M5_DISABLE_Q27B_DRAFT_DUAL_WIDTH");
-  return env != nullptr && std::string_view(env) == "1";
+// [MODEL:Qwen3.8-27B] Stage 9 (WI9.1a): Default to full w=16 tree draft on
+// Qwen3.8-27B (eliminates w=8 thinking & Conc B=1 truncation: +0.33 ms GPU
+// buys +5.1% AL and +6.0% W2 tok/s). Rollback: OMLX_M5_DISABLE_Q27B_S9_FULL_W16=1.
+inline bool dflash_dual_width_disabled(const DFlash2ModelConfig &c) noexcept {
+  const char *legacy_dis = std::getenv("OMLX_M5_DISABLE_Q27B_DRAFT_DUAL_WIDTH");
+  if (legacy_dis != nullptr && std::string_view(legacy_dis) == "1") {
+    return true;
+  }
+  if (is_q27b_dflash_cfg(c)) {
+    const char *dis_s9 = std::getenv("OMLX_M5_DISABLE_Q27B_S9_FULL_W16");
+    return !(dis_s9 != nullptr && std::string_view(dis_s9) == "1");
+  }
+  return false;
 }
 
 // [MODEL:Qwen3.8-27B] Stage 8 (WI8.1): Independent rollback toggle for </think> -> w=16 switching
@@ -887,7 +895,7 @@ public:
       }
       // [MODEL:Qwen3.8-27B] Stage 7 (WI7.2): Compile native w=8 tree draft fast track
       // (T >= 0.4 uses w=8 + splits_w8=15; T < 0.4 keeps w=16).
-      if (max_w > 8U && !dflash_dual_width_disabled()) {
+      if (max_w > 8U && !dflash_dual_width_disabled(config)) {
         tree_w8_profile = compile_tree_draft(8U);
         install_icb(tree_w8_profile);
         tree_fused_w8_profiles.reserve(fused_profiles.size());
@@ -1003,7 +1011,7 @@ public:
            (config.is_causal ? "1" : "0") + ".gas" +
            std::to_string(draft_attn_splits) + ".gas8_" +
            std::to_string(draft_attn_splits_w8) +
-           (dflash_dual_width_disabled() ? ".dw0" : ".dw1") +
+           (dflash_dual_width_disabled(config) ? ".dw0" : ".dw1") +
            (draft_attn_gqa4_t4 ? ".gqa4t4" : "") +
            (std::getenv("OMLX_M5_ENABLE_MIVFP4_SWIGLU_BM32") ? ".sw32_1" : "") +
            (std::getenv("OMLX_M5_DISABLE_MIVFP4_FWHT_BM16_HOIST") ? ".fwh0" : "") +
@@ -3515,7 +3523,7 @@ DFlashPreparedProposal DFlashForward::prepare_propose_tree_draft(
   // [MODEL:Qwen3.8-27B] Stage 8 (WI8.1): Use w=8 fast track only during active
   // thinking phase at T>=0.4; switch to w=16 immediately after </think> closes.
   const bool w16_switch_disabled = dflash_think_w16_switch_disabled();
-  const bool use_w8 = (p.max_w > 8U) && !dflash_dual_width_disabled() &&
+  const bool use_w8 = (p.max_w > 8U) && !dflash_dual_width_disabled(c) &&
                       (sampling.temperature >= 0.4F) &&
                       (w16_switch_disabled || in_thinking_phase) &&
                       p.tree_w8_profile.icb.has_value();
