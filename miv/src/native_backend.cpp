@@ -3199,7 +3199,7 @@ public:
         auto &ed = e.emit(
             "dflash_forward", "omlx_m5_selector_tree_edges",
             {.width = 256ULL,
-             .height = std::uint64_t(max_draft_rows - 1U) * edge_stride},
+             .height = std::uint64_t(max_draft_rows - 1U) * 16ULL},
             {.width = 256ULL},
             {detail::forward::Ref{df_hb.sel_ids, 0ULL, df_hb.sel_ids->size()},
              detail::forward::Ref{df_hb.sel_scores, 0ULL,
