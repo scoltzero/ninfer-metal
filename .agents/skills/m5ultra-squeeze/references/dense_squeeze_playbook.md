@@ -47,6 +47,17 @@ Dense 27B 与稀疏 MoE 在物理瓶颈、验证斜率与草稿尺度上截然�
    - ⑤ **`saw_thinking_phase_` 保纯非思考高温流走 `w=8` 快轨（`Conc B=1 163.42 -> 188.59`）** + **非 norm `linear_affine_nax_swiglu` 精准分流为 `t > 16 SK=1`（保 `Conc B=4 281.50 agg`）vs `t <= 16 SK=2`（护 `B=1 DFlash2` 免 `+0.56 ms` 退化）**。
    - **终局洁净 `PT=0` 全维实测（`78c7a8da` vs Splash 1.7.7）**：**`W1 252.40`**（胜 Splash `238.81`）、**`W2 151.12`**（`think 142.54 / ans 181.58`, `PT=1 156.30`）、**`W3 501.70 ms p50 / 36.3 s / 11/11`**（胜 Splash `560.54 ms / 38.9 s`）、**`W4 280.01`**（`w4_4k 387–395` 胜 Splash `376`）、**`Conc B=1 188.59` / `Conc B=4 281.50 agg (4.96× Splash)`**、**`Peak UMA 57.17–65.34 GiB`**（省 `~33 GiB`）、`chunk=512 PPL 1.907194004`、`Passkey 9/9`、`4,074+ PSOs 0 B spill`。
 
+### Stage 9 实证进展（`WI9.1–WI9.3`，`Qwen3.8-27B-MIVFP4e-heretic-mlx` + `DFlash2-MIVFP4`）
+
+1. **WI9.1a（默认完整 `w=16` 树草稿，KEEP）**：当 `B=1` 每轮本就验证 `16-row` 树时，思考段取消 `w=8` 截断直接发满 `w=16`（开关 `OMLX_M5_DISABLE_Q27B_S9_FULL_W16=1`）净胜截断路径（`AL 3.92 -> 4.12`、`W2 12-samp 148.09 -> 153.22`、`W1 208.25 -> 219.05`、`W3 35.8 -> 33.4s`、`Conc B=4 276.64 -> 326.95`）；同期对比证明 **WI9.1b（`T>0.25` 收紧 SAM/PLD 门控）** 在 `PT=1` 同形消融 `AL` 仅 `+0.0066` 却拉低 `W2 12-samp 153.22 -> 150.12`，已淘汰回滚。
+2. **WI9.2（`M=16` 64L MLP & 62L Out/O `_v2`，`b1c3dc36`，KEEP）**：
+   - 预加载 + `K32` 拆分消除循环内部尾波停顿：`64L SwiGLU64 bm16 sk2 fwht64_norm_v2`（`4160 B SRAM, 100 GPR, 0 B spill`, 冷 DRAM `7.45–7.70 -> 6.69–6.72 ms @ 955–960 GB/s`）+ `64L MLP Down bm16_bn32_bns16_sk8_add_sq_v2`（4-barrier `7168 B SRAM, 87 GPR`, `3.744 -> 3.260–3.265 ms @ 983–984 GB/s`），随后（**WI9.2b**）将 `0-ULP` `bn32_sk8_add_sq_v2` 扩展至 `62L K=6144` GDN `Out` + Attn `O`（`1.501 -> 1.315 ms @ 834 GB/s`）。
+   - `hw_counter_probe` `verify_t16` `20.179 -> 19.272 ms`（`-0.907 ms`, `0-ULP` parity, `c16 PPL=7.254764`），`W1 245.14`、`W2 pt0 164.63 / 12-samp 161.84`、`W2_EXTRA sse_gap_p95 = 26.66 ms`；同轮证伪淘汰 `concat4 sk8->sk2`（`c16 PPL -> 7.304` 且真机 GDN 反慢 `+0.046 ms`）、`14.3 KiB` 2-barrier `bn32`（`3.58 -> 3.99 ms`）、`simd_shuffle` MIVFP4 解包（`13–65 ms`）与 `gdn tree16 float4->SMEM` 重排（`2.513 vs 0.833 ms`）。
+3. **WI9.3（5L DFlash2 `w=16` 算子 + `M=16 lm_head sk2` + `dflash_forward.metallib` 全量 0 B spill，KEEP）**：
+   - **WI9.3a（`OMLX_M5_DISABLE_Q27B_S9_DRAFT16=1`）**：① `M=16` 共享宽 `lm_head`（`N=248320 Q4 ZRAM N32`, 保 `BN=32`）由 `sk4 -> sk2`（冷 DRAM `0.8022 -> 0.6691 ms, 1068.9 GB/s`），覆盖草稿与主模型 `verify_t16`（`19.3305 -> 19.2705 ms`）；② `10× conv bf16_nax sk4->sk8`（整 80 TG，`0.2587 -> 0.1875 ms`）；③ 5L 非 norm/non-`add_sq` 变体 `swiglu64_*_v2`（`0.6731 -> 0.5031 ms @ 996.5 GB/s`）与 `bn32_*_v2`（`0.2875 -> 0.2484 ms @ 1009.3 GB/s`）；④ 在 `-std=metal4.0` 的 `attention_nax_prefill.metallib` 实现 `omlx_m5_draft_attention_gqa4_t16_nax_split`（`WN=2, 256t, 8192 B SRAM, 0 B spill, splits=20` 达成 **`0.1325 vs 0.6521 ms, 4.92×` 提速**，淘汰 `WN=1 126 GPR / 368 B spill`）并独立 `draft_attn_splits_t16_nax`。
+   - **WI9.3b（`dflash_forward.metal` 全部 7 个 spill kernel / 14 PSOs 清零）**：消除 `coupled_verify_stage2(_dev)`（`1040 B`）、`selector_finish_position(_batched)`（`272 B`）与 `selector_topk_{chunks,reduce32,merge}`（`272 B`）栈溢出，`dflash_forward.metallib` `--strict-all-psos` **`0 B`**（`50 kernels / 100 PSOs`），`--discover-all` 违规 `82 -> 68`，7/7 CTest（含同步 `100B` 参数后的 `p03_selector`）全绿。
+   - **WI9.3 实测**：`W2_EXTRA sse_gap_p95` 从 WI9.2 **`26.66 ms`** → WI9.3a **`25.85 ms`**（`-0.81 ms/round`）→ WI9.3b **`25.02 ms`**（再 `-0.83 ms/round`，累计 **`-1.64 ms/round`**）；`W2_EXTRA` 6 样本升至 **`161.53 med / 172.60 mean`**，`W1` **`252.73 tok/s`**，`W4_SPLIT` `4K/16K novel` **`205.24 / 193.43`**（`copy 366.35 / 253.38`），**`Conc B=4 agg 311.14 tok/s`**（`CONC_EXTRA` 稳态 `312.46`），`UMA 65.35 GiB`。
+
 ---
 
 ## 三、`[仅 Dense]` 已证伪负收益实验与 Dense 专属踩坑排雷录（原文归类）
@@ -65,13 +76,16 @@ Dense 27B 与稀疏 MoE 在物理瓶颈、验证斜率与草稿尺度上截然�
 | Dense 27B `16K` Attn `split_tokens=1024/2048` | `2.165 -> 2.715 ms` | `4` KV heads 下增大 `split_tokens` 使总 TG `< 80` 核饿死；改 `8K sp=128 / 16K sp=256`（`-0.246/-0.190 ms`） |
 | Dense 27B 非 norm `linear_affine_nax_swiglu` 全局 `SK=1` 或全局关 `SK=1` | 全局 `SK=1`：`B=1 DFlash2 w=16 +0.56 ms` (`2.63 -> 3.19`)；全关 `SK=1`：`Conc B=4 -14 tok/s` (`272.34 -> 258.75`) | 仅主干融合 `swiglu64_bm16_sk1_fwht64_norm` 全局走 `SK=1`；非 norm 核按 `t > 16 SK=1`（`B=4 t=32` 544 TG）vs `t <= 16 SK=2`（`B=1`）分流 |
 | Dense 27B `WI8.2` 逻辑斯蒂/残差扣减树打分（`T=0` 场景） | `W4 275.36 -> 151.38 tok/s`, `W1 246.70 -> 232.24` | 在 `T=0` 过度抑制高置信深链；降级为 opt-in OFF，改用 `TreeSuffixAutomaton` + 4 档 `LookupAgreement` |
+| Dense 27B `WI9.1b` `T>0.25` PLD/SAM 阈值门控 | `W2 12-samp 153.22 -> 150.12`（`PT=1 AL` 仅 `+0.0066`） | 无实质接受长度提升且伤及思考段，彻底回滚；保留 `WI9.1a` 完整 `w=16` 默认树草稿 |
+| Dense 27B `M=16` `concat4 sk8->sk2`（WI9.2b v1） | `GDN +0.046 ms`、`c16 PPL 7.255 -> 7.304`、`W1 245->198` | Q8 `in_proj_a/b=48` 尾 tile 膨胀 + 破 `0-ULP`；移除该路由，仅保 `0-ULP` `bn32_sk8_add_sq_v2` |
+| Dense 27B `14.3 KiB bn32_sk8` & `simd_shuffle` ZRAM & `WN=1` 草稿注意力 | `bn32 3.58->3.99 ms`; `shuffle 13–65 ms`; `WN=1 368 B spill` | SMEM 翻倍减半驻留 / 破坏 LUT2 / `126 GPR` 溢出；用 `7.2 KiB bn32_v2` + `WN=2 (8192 B, 0 B spill)` |
 
 ### Dense 专属排雷实战表
 
 | 踩坑现象 | 根因定位 | 根治方案与防复发守则 |
 |---|---|---|
 | **Dense ZRAM 循环插 `simdgroup_barrier` 强压 `63 GPR` 反暴慢，及 `126-GPR BM=32` 输给 `BM=16` 两遍** | `simdgroup_barrier` + `unroll(disable)` 杀死 Apple10 内存级并行（MLP：`M=8/16/24` 慢 `+0.35/+2.54/+5.67 ms`）；`126-GPR BM=32` 压低驻留低于 `78-GPR BM=16` | ZRAM 保留无阻塞并行 `uint2` 访存（`72–78 GPR / 0 B spill`）；默认走高驻留 `78-GPR BM=16` 两遍吃 SLC 复用，`BM=32` 仅留 opt-in。 |
-| **`lm_head` (`N=248320`) 换 `BN=16 q4_zram` 掉速，及宽投影/`M>8` 内联 `FWHT-64` 重复蝴蝶计算** | `BN=16` 令 TG 数与激活重读翻倍（`B=1 +0.27 ms` / `B=4 -8.3 agg`）远超省掉 `0.02 ms xsum`；`M>8` 或 `N>=4096` 内联 `zram_bm8_fwht64` 造成 `320–384×` 冗余蝴蝶与 `2×–3×` DRAM 重读 | 宽词表 `lm_head` 锁定 `BN=32` (`oq.nax.q4_n32_sk4`)；`M>8` 或 `N>=4096` 将 `emit_fwht64_bf16` 提至外层走单遍 `zram_bm{16,32}`（`mlp_down M=24` 骤降 `-11.54 ms`）。 |
+| **`lm_head` (`N=248320`) 换 `BN=16 q4_zram` 掉速，及宽投影/`M>8` 内联 `FWHT-64` 重复蝴蝶计算** | `BN=16` 令 TG 数与激活重读翻倍（`B=1 +0.27 ms` / `B=4 -8.3 agg`）远超省掉 `0.02 ms xsum`；`M>8` 或 `N>=4096` 内联 `zram_bm8_fwht64` 造成 `320–384×` 冗余蝴蝶与 `2×–3×` DRAM 重读 | 宽词表 `lm_head` 锁定 `BN=32`（`BM=8` 用 `oq.nax.q4_g64.zram_bm8_n32.sk4`，**`BM=16` 用 `sk2` 达 `1068.9 GB/s` 降 `-0.133 ms`**）；`M>8` 或 `N>=4096` 将 `emit_fwht64_bf16` 提至外层走单遍 `zram_bm{16,32}`（`mlp_down M=24` 骤降 `-11.54 ms`）。 |
 | **48L Dense GDN 开启 `FP16` 递推状态导致 `chunk=512 PPL` 偏移 `-4.10%`** | Dense 48 层长链 `GDN` 累加对 10-bit 尾数累积误差极敏感（`1.829 vs 1.907, cos=0.9538, KL=0.2095`） | 遵守**铁律 7**：新模型启用 `GDN_STATE_DTYPE=fp16` 前必先过 `chunk=512 PPL (<0.05%)` 门禁；Dense 48L GDN **默认锁死 `FP32`**。 |
 | **`8-SG` Split-KV `r48` 溢出 `128–144 B` 及 `if (sg < 4u)` 分支内屏障导致 `cos=0.529 / NaN`** | 持有 `48` 个 float 累加器突破 Apple10 128-GPR 上限；子组分支内部调 `threadgroup_barrier` 在 Apple10 触发发散屏障死锁/错算 | 改用零溢出零 `acc_hi` 搬运的 **`8-SG r6/r16`（`114–121 GPR, 4.3–4.6 KiB SRAM, 0 B spill`）**，并将所有 `threadgroup_barrier` **提升至顶层统一 PC 执行**（`cos=1.0, max_abs=0.0`）。 |
 | **对平缓 Dense 模型照搬 MoE 缩 `K`、误读 `CHAIN=1 sp_draft_gpu` 或漏对齐 `--mode ppl` 开关** | ① Dense Verify `M=2..8` 仅 `+3.5%`，MoE 缩 `K` 规则会直接掉速；② `CHAIN=1` 下 `sp_draft_gpu` 按 `ema_draft_base_ms_` 估算而非直接计核；③ `ppl` 默认与显式 `w4a8+exact_nax` 基线不同 | ① Dense `B>=2` 并发与线性路径必先实测 `M` 曲线并守住 `K=7`，`B=1` 单流极限走 16-Row 混合树；② 用 `vg+dg`（`sp_interval`）+ `OMLX_M5_DISABLE_SPEC_CHAIN=1` 核实草稿绝对耗时；③ `ppl` 对拍确保 `--prefill-linear-mode` 与 `--prefill-attention-mode` 完全同源。 |
