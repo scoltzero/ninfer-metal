@@ -284,6 +284,7 @@ struct QwenContinuation {
   std::string payload_digest;
   std::uint64_t owner_id = 0;
   std::uint32_t position = 0;
+  std::int64_t mrope_position_delta = 0;
   std::uint64_t kv_lease = 0;
   std::vector<std::vector<std::byte>> recurrent;
   std::vector<std::byte> feature_history;
@@ -300,6 +301,7 @@ struct QwenUmaContinuation {
   std::uint64_t uma_epoch_id = 0;
   std::uint64_t source_feature_epoch = 0;
   std::uint32_t position = 0;
+  std::int64_t mrope_position_delta = 0;
   std::uint32_t active_kv_tokens = 0;
   bool dense_history = true;
   std::uint64_t kv_lease = 0;
@@ -317,6 +319,7 @@ struct QwenUmaContinuation {
 struct QwenSharedPrefixState {
   std::string execution_identity;
   std::uint32_t position = 0;
+  std::int64_t mrope_position_delta = 0;
   std::vector<std::uint32_t> kv_pages;
   std::vector<std::vector<std::byte>> kv_blocks;
   std::vector<std::vector<std::byte>> recurrent;
@@ -439,6 +442,20 @@ public:
                                       bool use_icb = true,
                                       bool profile_stages = false,
                                       bool verify_parity_t1 = false);
+  struct QwenMultimodalPrefillInput {
+    const MetalBuffer *vision_embeds = nullptr;
+    std::uint32_t total_visual_tokens = 0;
+    std::span<const std::int32_t> chunk_vision_token_idx{};
+    std::span<const std::int32_t> full_mrope_pos_3xt{};
+    std::uint32_t full_prompt_tokens = 0;
+  };
+  [[nodiscard]] QwenForwardResult run_multimodal_prefill_chunk(
+      std::span<const std::uint32_t> tokens,
+      const QwenMultimodalPrefillInput &mm,
+      const GpuSamplingOptions &sampling = {}, bool trunk_only = false);
+  void set_mrope_position_delta(std::int64_t delta) noexcept;
+  [[nodiscard]] std::int64_t mrope_position_delta() const noexcept;
+
   [[nodiscard]] QwenForwardResult
   run_trunk(std::span<const std::uint32_t> tokens, bool use_icb = true);
   [[nodiscard]] QwenForwardResult run_blend_prefill(

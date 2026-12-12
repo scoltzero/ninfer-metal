@@ -406,39 +406,45 @@ fn extract_completion_token_prompt(smg_json: &mut Value) -> Result<Option<Vec<i3
     Ok(ids)
 }
 
+fn sanitize_media_parts(parts: &mut [Value], mutated: &mut bool) {
+    for p in parts.iter_mut() {
+        let ptype = p.get("type").and_then(Value::as_str);
+        if matches!(
+            ptype,
+            Some(
+                "input_image"
+                    | "input_file"
+                    | "file"
+                    | "image_url"
+                    | "image"
+                    | "input_audio"
+                    | "audio_url"
+                    | "video"
+                    | "video_url"
+                    | "document"
+            )
+        ) {
+            *p = json!({"type": "text", "text": ""});
+            *mutated = true;
+        } else if ptype == Some("tool_result") {
+            if let Some(Value::Array(sub_parts)) = p.get_mut("content") {
+                sanitize_media_parts(sub_parts, mutated);
+            }
+        }
+    }
+}
+
 /// Strips non-text multimodal parts (`image_url`, `image`, `input_audio`, `video`, `file`)
 /// from the JSON copy handed to `smg` so `smg` never attempts external media
 /// fetches; C++ `miv_bridge_submit_chat` still inspects the untouched raw body to
-/// strip historical media (`X-MIV-Media-Stripped`) and reject active-turn media.
+/// handle native vision / strip historical media (`X-MIV-Media-Stripped`) / reject unsupported media.
 fn strip_media_for_smg(path: &str, smg_json: &mut Value) -> bool {
     let mut mutated = false;
-    let sanitize_parts = |parts: &mut Vec<Value>, mutated: &mut bool| {
-        for p in parts.iter_mut() {
-            if matches!(
-                p.get("type").and_then(Value::as_str),
-                Some(
-                    "input_image"
-                        | "input_file"
-                        | "file"
-                        | "image_url"
-                        | "image"
-                        | "input_audio"
-                        | "audio_url"
-                        | "video"
-                        | "video_url"
-                        | "document"
-                )
-            ) {
-                *p = json!({"type": "text", "text": ""});
-                *mutated = true;
-            }
-        }
-    };
     if matches!(path, CHAT_PATH | MESSAGES_PATH) {
         if let Some(Value::Array(msgs)) = smg_json.get_mut("messages") {
             for m in msgs {
                 if let Some(Value::Array(parts)) = m.get_mut("content") {
-                    sanitize_parts(parts, &mut mutated);
+                    sanitize_media_parts(parts, &mut mutated);
                 }
             }
         }
@@ -1516,6 +1522,40 @@ impl ChatParams {
     }
 }
 
+fn is_image_content_part(part: &Value) -> bool {
+    matches!(
+        part.get("type").and_then(Value::as_str),
+        Some("input_image" | "image_url" | "image")
+    )
+}
+
+fn content_parts_preserving_images(content: &Value, is_tool_output: bool) -> Value {
+    if let Value::Array(parts) = content {
+        if parts.iter().any(is_image_content_part) {
+            let mut normalized = Vec::with_capacity(parts.len());
+            for p in parts {
+                if is_image_content_part(p) {
+                    normalized.push(p.clone());
+                } else if let Some(text) = p
+                    .get("text")
+                    .or_else(|| p.get("refusal"))
+                    .and_then(Value::as_str)
+                {
+                    if !text.is_empty() {
+                        normalized.push(json!({"type": "text", "text": text}));
+                    }
+                }
+            }
+            return Value::Array(normalized);
+        }
+    }
+    if is_tool_output {
+        tool_output_text_of_parts(content)
+    } else {
+        text_of_parts(content)
+    }
+}
+
 fn text_of_parts(content: &Value) -> Value {
     match content {
         Value::Array(parts) => Value::String(
@@ -1649,14 +1689,14 @@ pub fn responses_input_to_messages(input: &Value) -> Value {
                     out.push(json!({
                         "role": "tool",
                         "tool_call_id": it["call_id"],
-                        "content": tool_output_text_of_parts(output),
+                        "content": content_parts_preserving_images(output, true),
                     }));
                 }
             }
             Some("function_call_output" | "custom_tool_call_output") => out.push(json!({
                 "role": "tool",
                 "tool_call_id": it.get("call_id"),
-                "content": tool_output_text_of_parts(it.get("output").unwrap_or(&Value::Null)),
+                "content": content_parts_preserving_images(it.get("output").unwrap_or(&Value::Null), true),
             })),
             Some("reasoning") => {
                 if let Some(r_text) = extract_reasoning_item_text(it) {
@@ -1682,7 +1722,10 @@ pub fn responses_input_to_messages(input: &Value) -> Value {
             }
             _ => {
                 if let Some(role) = it.get("role").and_then(Value::as_str) {
-                    let content = text_of_parts(it.get("content").unwrap_or(&Value::Null));
+                    let content = content_parts_preserving_images(
+                        it.get("content").unwrap_or(&Value::Null),
+                        false,
+                    );
                     if role == "assistant" {
                         if let Some(m) = out.last_mut().filter(|m| {
                             m.get("role").and_then(Value::as_str) == Some("assistant")
@@ -2139,6 +2182,50 @@ mod tests {
     use smg::openai_protocol::responses::ResponsesRequest;
 
     #[test]
+    fn messages_strip_media_sanitizes_nested_tool_result_images() {
+        let mut body = json!({
+            "model": "test",
+            "max_tokens": 64,
+            "messages": [
+                {
+                    "role": "user",
+                    "content": [
+                        {"type": "text", "text": "check screenshot"},
+                        {"type": "image", "source": {"type": "base64", "media_type": "image/png", "data": "iVBORw0KGgo="}}
+                    ]
+                },
+                {
+                    "role": "assistant",
+                    "content": [
+                        {"type": "tool_use", "id": "tu_1", "name": "read_file", "input": {"path": "a.png"}}
+                    ]
+                },
+                {
+                    "role": "user",
+                    "content": [
+                        {
+                            "type": "tool_result",
+                            "tool_use_id": "tu_1",
+                            "content": [
+                                {"type": "text", "text": "file contents:"},
+                                {"type": "image", "source": {"type": "base64", "media_type": "image/png", "data": "iVBORw0KGgo="}}
+                            ]
+                        }
+                    ]
+                }
+            ]
+        });
+        assert!(strip_media_for_smg(MESSAGES_PATH, &mut body));
+        assert_eq!(body["messages"][0]["content"][1], json!({"type": "text", "text": ""}));
+        assert_eq!(
+            body["messages"][2]["content"][0]["content"][1],
+            json!({"type": "text", "text": ""})
+        );
+        assert!(!strip_media_for_smg(MESSAGES_PATH, &mut body));
+        assert!(serde_json::from_value::<smg::openai_protocol::messages::CreateMessageRequest>(body).is_ok());
+    }
+
+    #[test]
     fn responses_media_filter_preserves_codex_tool_turn() {
         let mut body = json!({"model":"test","store":false,"stream":true,"input":[
             {"type":"message","role":"user","content":[
@@ -2237,11 +2324,15 @@ mod tests {
         );
 
         // 2. `responses_input_to_messages` joins text parts with `\n`, extracts `summary[]`
-        // fallback on `reasoning`, and preserves `[image attachment]` on tool output.
+        // fallback on `reasoning`, and preserves image parts for C++ VLM / text-only policy handling.
         let msgs = responses_input_to_messages(&json!([
             {"type": "message", "role": "user", "content": [
                 {"type": "input_text", "text": "line 1"},
                 {"type": "input_text", "text": "line 2"}
+            ]},
+            {"type": "message", "role": "user", "content": [
+                {"type": "input_text", "text": "see image"},
+                {"type": "input_image", "image_url": "data:image/png;base64,BBBB"}
             ]},
             {"type": "reasoning", "summary": [{"type": "summary_text", "text": "thought via summary"}], "content": []},
             {"type": "function_call", "call_id": "c1", "name": "snap", "arguments": "{}"},
@@ -2251,8 +2342,21 @@ mod tests {
             ]}
         ]));
         assert_eq!(msgs[0]["content"], "line 1\nline 2");
-        assert_eq!(msgs[1]["reasoning_content"], "thought via summary");
-        assert_eq!(msgs[2]["content"], "done\n[image attachment]");
+        assert_eq!(
+            msgs[1]["content"],
+            json!([
+                {"type": "text", "text": "see image"},
+                {"type": "input_image", "image_url": "data:image/png;base64,BBBB"}
+            ])
+        );
+        assert_eq!(msgs[2]["reasoning_content"], "thought via summary");
+        assert_eq!(
+            msgs[3]["content"],
+            json!([
+                {"type": "text", "text": "done"},
+                {"type": "input_image", "image_url": "data:image/png;base64,AAAA"}
+            ])
+        );
 
         // 3. `smg_request_body` sets `max_tokens: 32768`, `adaptive` thinking on thinking models
         // (respecting explicit `enable_thinking: false`), defaults `budget_tokens: 1024` on

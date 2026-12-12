@@ -67,6 +67,8 @@ struct ModelServeConfig {
   std::string sampling_contract = kDefaultServingSamplingContract;
   std::optional<bool> rolling_prefix_cache;
   std::optional<double> prefix_cache_gb;
+  std::optional<std::int64_t> vision_max_pixels;
+  bool vision_max_pixels_explicit = false;
   std::optional<std::string> batch_mode;
   std::optional<double> memory_budget_gb;
   std::uint64_t memory_budget_bytes = 0;
@@ -157,6 +159,7 @@ struct SidecarModelOverride {
   std::optional<std::string> sampling_contract;
   std::optional<bool> rolling_prefix_cache;
   std::optional<double> prefix_cache_gb;
+  std::optional<std::int64_t> vision_max_pixels;
   std::optional<std::string> batch_mode;
   std::optional<double> memory_budget_gb;
   std::optional<std::uint64_t> memory_budget_bytes;
@@ -246,6 +249,7 @@ struct ServeConfig {
   bool cli_draft_tokens_override = false;
   bool cli_rolling_prefix_cache_override = false;
   bool cli_prefix_cache_gb_override = false;
+  bool cli_vision_max_pixels_override = false;
   bool cli_sampling_contract_override = false;
   bool cli_artifact_override = false;
   bool cli_draft_dir_override = false;
@@ -293,6 +297,8 @@ struct ServeConfig {
   std::string sampling_contract = kDefaultServingSamplingContract;
   std::optional<bool> rolling_prefix_cache;
   std::optional<double> prefix_cache_gb;
+  std::optional<std::int64_t> vision_max_pixels;
+  bool vision_max_pixels_explicit = false;
   std::optional<std::string> batch_mode;
   std::optional<double> engine_memory_budget_gb;
   std::uint64_t memory_budget_bytes = 0;

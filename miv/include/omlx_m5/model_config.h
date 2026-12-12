@@ -7,6 +7,8 @@
 #include <unordered_map>
 #include <vector>
 
+#include "omlx_m5/vision.h"
+
 namespace omlx::m5 {
 
 class ArtifactModel;
@@ -77,6 +79,16 @@ struct QwenModelConfig {
   std::vector<LayerType> layer_types;
   QuantizationSpec default_quantization;
   std::unordered_map<std::string, QuantizationSpec> quantization_overrides;
+  // [VISION:Qwen-VL] Vision encoder, token boundaries, MRoPE sections, and
+  // pixel budget configuration.
+  QwenVisionConfig vision_config;
+
+  [[nodiscard]] bool has_vision() const noexcept {
+    return vision_config.enabled && vision_config.image_token_id >= 0 &&
+           vision_config.vision_start_token_id >= 0 &&
+           vision_config.vision_end_token_id >= 0 &&
+           vision_config.out_hidden_size > 0;
+  }
 
   [[nodiscard]] QuantizationSpec
   quantization_for(std::string_view module_name) const;
@@ -87,6 +99,8 @@ struct QwenModelConfig {
 
 [[nodiscard]] QwenModelConfig
 load_qwen_model_config(const std::filesystem::path &config_path);
+void apply_qwen_preprocessor_config(QwenModelConfig &config,
+                                    const std::filesystem::path &model_dir);
 void reconcile_qwen_config_with_artifact(QwenModelConfig &config,
                                          const ArtifactModel &artifact);
 void validate_qwen38_27b_target(const QwenModelConfig &config);

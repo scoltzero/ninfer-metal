@@ -47,6 +47,7 @@ const std::vector<std::string> kAllPrefillLibs = {
     "omlx_m5_mxfp4_nax.metallib",
     "omlx_m5_moe_nax.metallib",
     "omlx_m5_bf16_nax.metallib",
+    "omlx_m5_qwen_vision.metallib",
     "omlx_m5_w4a8_nax.metallib",
     "omlx_m5_w4a8_moe_nax.metallib",
     "omlx_m5_w4a4_nax.metallib",

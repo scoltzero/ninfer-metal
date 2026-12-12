@@ -2,8 +2,10 @@
 
 #include "omlx_m5/request_stats_json.h"
 #include "omlx_m5/types.h"
+#include "omlx_m5/vision.h"
 #include "omlx_m5/vocab.h"
 #include "serve/chat_template.h"
+#include "vision_preprocess.h"
 #include "serve/config.h"
 #include "serve/engine_router.h"
 #include "serve/miv_control_plane.h"
@@ -826,6 +828,332 @@ std::uint32_t sanitize_messages_for_text_only_model(
     }
   }
   return stripped_count;
+}
+
+// [VISION:Qwen-VL] Extract inline base64 images from OpenAI Chat (`image_url`),
+// OpenAI Responses (`input_image`), and Anthropic Messages (`image`, including
+// nested `tool_result.content[]`), reject remote HTTP(S) URLs with HTTP 400,
+// and replace each image part in-place with a content-addressed marker framed by
+// `<|vision_start|>...<|vision_end|>`. Non-image media (`audio`/`video`) is
+// handled according to `policy`.
+std::uint32_t extract_vision_images_with_placeholders(
+    OrderedJson &messages, const QwenVisionConfig &vcfg,
+    std::int64_t max_pixels, UnsupportedMediaPolicy policy,
+    VisionRequestInput &out_vis, std::vector<std::string> &out_markers) {
+  std::uint32_t stripped_non_image_count = 0;
+  if (!messages.is_array()) {
+    return stripped_non_image_count;
+  }
+  std::optional<std::size_t> last_assistant_idx;
+  for (std::size_t i = 0; i < messages.size(); ++i) {
+    const auto &msg = messages[i];
+    if (msg.is_object() && msg.value("role", "") == "assistant") {
+      last_assistant_idx = i;
+    }
+  }
+  auto is_remote_http_url = [](std::string_view s) {
+    auto trim = [](std::string_view v) {
+      while (!v.empty() &&
+             (v.front() == ' ' || v.front() == '\t' || v.front() == '\n' ||
+              v.front() == '\r')) {
+        v.remove_prefix(1);
+      }
+      return v;
+    };
+    const std::string_view t = trim(s);
+    auto ieq_prefix = [&](std::string_view p) {
+      if (t.size() < p.size())
+        return false;
+      for (std::size_t i = 0; i < p.size(); ++i) {
+        char a = t[i];
+        if (a >= 'A' && a <= 'Z')
+          a = static_cast<char>(a - 'A' + 'a');
+        if (a != p[i])
+          return false;
+      }
+      return true;
+    };
+    return ieq_prefix("http://") || ieq_prefix("https://");
+  };
+  auto extract_url_field = [](const OrderedJson &node) -> std::string {
+    if (node.is_string()) {
+      return node.get<std::string>();
+    }
+    if (node.is_object()) {
+      if (node.contains("url") && node.at("url").is_string()) {
+        return node.at("url").get<std::string>();
+      }
+    }
+    return {};
+  };
+  auto handle_part = [&](OrderedJson &part, bool is_historical) {
+    if (!part.is_object()) {
+      return;
+    }
+    const std::string type = part.value("type", "");
+    const bool is_image =
+        (type == "image_url" || type == "input_image" || type == "image");
+    if (!is_image) {
+      if (!is_unsupported_media_part_type(type)) {
+        return;
+      }
+      const bool should_strip =
+          policy == UnsupportedMediaPolicy::PlaceholderAll ||
+          (policy == UnsupportedMediaPolicy::StripHistorical && is_historical);
+      if (should_strip) {
+        part = OrderedJson{
+            {"type", "text"},
+            {"text", "[" + media_modality_label(type) +
+                         " omitted: unsupported modality]"},
+        };
+        ++stripped_non_image_count;
+        return;
+      }
+      throw BridgeHttpError(
+          400, "invalid_request_error", "unsupported_media_in_active_turn",
+          "messages",
+          "unsupported_content_part: media content part '" + type +
+              "' is not supported");
+    }
+
+    std::string payload;
+    if (type == "image_url") {
+      if (part.contains("image_url")) {
+        payload = extract_url_field(part.at("image_url"));
+      }
+    } else if (type == "input_image") {
+      if (part.contains("image_url")) {
+        payload = extract_url_field(part.at("image_url"));
+      } else if (part.contains("b64_json") && part.at("b64_json").is_string()) {
+        payload = part.at("b64_json").get<std::string>();
+      } else if (part.contains("data") && part.at("data").is_string()) {
+        payload = part.at("data").get<std::string>();
+      }
+    } else if (type == "image") {
+      if (part.contains("source") && part.at("source").is_object()) {
+        const auto &src = part.at("source");
+        const std::string src_type = src.value("type", "");
+        if (src_type == "url") {
+          throw BridgeHttpError(
+              400, "invalid_request_error", "unsupported_image_url",
+              "messages",
+              "Remote image URLs are not supported; provide inline base64 or "
+              "data:image/...;base64,... image data.");
+        }
+        if (src_type == "base64" && src.contains("data") &&
+            src.at("data").is_string()) {
+          payload = src.at("data").get<std::string>();
+        }
+      } else if (part.contains("image_url")) {
+        payload = extract_url_field(part.at("image_url"));
+      } else if (part.contains("data") && part.at("data").is_string()) {
+        payload = part.at("data").get<std::string>();
+      }
+    }
+    if (is_remote_http_url(payload)) {
+      throw BridgeHttpError(
+          400, "invalid_request_error", "unsupported_image_url", "messages",
+          "Remote image URLs are not supported; provide inline base64 or "
+          "data:image/...;base64,... image data.");
+    }
+    if (payload.empty()) {
+      throw BridgeHttpError(
+          400, "invalid_request_error", "invalid_image", "messages",
+          "Image content block is missing inline base64 or data URI payload.");
+    }
+
+    PreprocessedVisionImage pre;
+    try {
+      pre = omlx::m5::preprocess_vision_image_base64(payload, vcfg, max_pixels);
+    } catch (const std::exception &err) {
+      throw BridgeHttpError(400, "invalid_request_error", "invalid_image",
+                            "messages",
+                            std::string("Invalid image payload: ") + err.what());
+    }
+    const std::size_t img_idx = out_vis.images.size();
+    static constexpr char kHex[] = "0123456789abcdef";
+    std::string sha8;
+    sha8.reserve(8);
+    for (std::size_t i = 0; i < 4U; ++i) {
+      const std::uint8_t b = pre.sha256[i];
+      sha8.push_back(kHex[(b >> 4) & 0xFU]);
+      sha8.push_back(kHex[b & 0xFU]);
+    }
+    const std::string marker =
+        "<<<MIV_IMG_" + std::to_string(img_idx) + "_" + sha8 + ">>>";
+    out_vis.images.push_back(std::move(pre));
+    out_markers.push_back(marker);
+    part = OrderedJson{
+        {"type", "text"},
+        {"text", marker},
+    };
+  };
+
+  for (std::size_t idx = 0; idx < messages.size(); ++idx) {
+    auto &msg = messages[idx];
+    if (!msg.is_object() || !msg.contains("content") ||
+        !msg.at("content").is_array()) {
+      continue;
+    }
+    const bool is_historical =
+        last_assistant_idx.has_value() && idx <= *last_assistant_idx;
+    for (auto &part : msg.at("content")) {
+      if (!part.is_object()) {
+        continue;
+      }
+      if (part.value("type", "") == "tool_result" &&
+          part.contains("content") && part.at("content").is_array()) {
+        for (auto &sub : part.at("content")) {
+          handle_part(sub, is_historical);
+        }
+      } else {
+        handle_part(part, is_historical);
+      }
+    }
+  }
+  return stripped_non_image_count;
+}
+
+// Clones cached `plan.prompt_tokens`, expands each `[vision_start, marker,
+// vision_end]` placeholder to `vis_tokens` copies of `image_token_id`, populates
+// `vis.spans`, and shifts checkpoint offsets & `pregen_history_token_offset`.
+void expand_vision_placeholders_in_plan(
+    PreparedPromptPlan &plan, VisionRequestInput &vis,
+    const QwenVisionConfig &vcfg, const Tokenizer &tok,
+    const std::vector<std::string> &markers) {
+  if (vis.images.empty() || !plan.prompt_tokens) {
+    return;
+  }
+  const int vis_start_id =
+      vcfg.vision_start_token_id >= 0
+          ? vcfg.vision_start_token_id
+          : tok.lookup_token_id("<|vision_start|>").value_or(-1);
+  const int vis_end_id =
+      vcfg.vision_end_token_id >= 0
+          ? vcfg.vision_end_token_id
+          : tok.lookup_token_id("<|vision_end|>").value_or(-1);
+  const int img_tok_id =
+      vcfg.image_token_id >= 0
+          ? vcfg.image_token_id
+          : tok.lookup_token_id("<|image_pad|>").value_or(-1);
+  if (vis_start_id < 0 || vis_end_id < 0 || img_tok_id < 0) {
+    throw BridgeHttpError(
+        500, "server_error", "invalid_vision_tokenizer", {},
+        "Tokenizer is missing vision boundary/pad special tokens");
+  }
+  const auto &src = *plan.prompt_tokens;
+  std::string stream_bytes;
+  stream_bytes.reserve(src.size() * 4U);
+  std::vector<std::size_t> tok_beg(src.size());
+  std::vector<std::size_t> tok_end(src.size());
+  for (std::size_t k = 0; k < src.size(); ++k) {
+    tok_beg[k] = stream_bytes.size();
+    const DecodedTokenView view = tok.decoded_token(src[k]);
+    if (!view.special && !view.bytes.empty()) {
+      stream_bytes.append(view.bytes);
+    }
+    tok_end[k] = stream_bytes.size();
+  }
+
+  std::vector<std::int32_t> expanded;
+  expanded.reserve(src.size() + vis.images.size() * 256U);
+  vis.spans.clear();
+  vis.spans.reserve(markers.size());
+
+  std::vector<std::pair<std::size_t, std::int64_t>> shifts;
+  shifts.reserve(markers.size());
+
+  const EncodeOptions raw_lit_opts{.parse_added_tokens = false};
+  std::size_t cursor = 0;
+  std::size_t byte_cursor = 0;
+  for (std::size_t i = 0; i < markers.size(); ++i) {
+    const std::size_t found = stream_bytes.find(markers[i], byte_cursor);
+    if (found == std::string::npos) {
+      throw std::runtime_error(
+          "failed to locate rendered vision placeholder in prompt tokens");
+    }
+    const std::size_t found_end = found + markers[i].size();
+    std::size_t t_start = cursor;
+    while (t_start < src.size() && tok_end[t_start] <= found) {
+      ++t_start;
+    }
+    std::size_t t_end = t_start;
+    while (t_end < src.size() && tok_beg[t_end] < found_end) {
+      ++t_end;
+    }
+    if (t_start >= t_end || tok_beg[t_start] > found ||
+        tok_end[t_end - 1U] < found_end) {
+      throw std::runtime_error(
+          "rendered vision placeholder token span alignment failed");
+    }
+
+    expanded.insert(expanded.end(),
+                    src.begin() + static_cast<std::ptrdiff_t>(cursor),
+                    src.begin() + static_cast<std::ptrdiff_t>(t_start));
+
+    std::size_t inserted = 0U;
+    if (found > tok_beg[t_start]) {
+      const auto leading = std::string_view(stream_bytes)
+                               .substr(tok_beg[t_start], found - tok_beg[t_start]);
+      const auto l_ids = tok.encode(leading, raw_lit_opts);
+      for (const int id : l_ids) {
+        expanded.push_back(static_cast<std::int32_t>(id));
+      }
+      inserted += l_ids.size();
+    }
+
+    expanded.push_back(vis_start_id);
+    const std::size_t vis_tokens =
+        vis.images[i].num_visual_tokens(vcfg.spatial_merge_size);
+    const std::size_t pad_offset = expanded.size();
+    expanded.insert(expanded.end(), vis_tokens, img_tok_id);
+    expanded.push_back(vis_end_id);
+    inserted += 2U + vis_tokens;
+
+    if (tok_end[t_end - 1U] > found_end) {
+      const auto trailing = std::string_view(stream_bytes)
+                                .substr(found_end, tok_end[t_end - 1U] - found_end);
+      const auto r_ids = tok.encode(trailing, raw_lit_opts);
+      for (const int id : r_ids) {
+        expanded.push_back(static_cast<std::int32_t>(id));
+      }
+      inserted += r_ids.size();
+    }
+
+    vis.spans.push_back(VisionImageSpan{
+        .image_index = i,
+        .token_offset = pad_offset,
+        .token_count = vis_tokens,
+    });
+    const std::int64_t delta =
+        static_cast<std::int64_t>(inserted) -
+        static_cast<std::int64_t>(t_end - t_start);
+    shifts.emplace_back(t_end, delta);
+    cursor = t_end;
+    byte_cursor = tok_end[t_end - 1U];
+  }
+  expanded.insert(expanded.end(),
+                  src.begin() + static_cast<std::ptrdiff_t>(cursor),
+                  src.end());
+
+  auto shift_offset = [&](std::size_t orig) -> std::size_t {
+    std::int64_t signed_off = static_cast<std::int64_t>(orig);
+    for (const auto &[orig_end, d] : shifts) {
+      if (orig >= orig_end) {
+        signed_off += d;
+      } else {
+        break;
+      }
+    }
+    return static_cast<std::size_t>(std::max<std::int64_t>(0, signed_off));
+  };
+  for (auto &cp : plan.checkpoint_targets) {
+    cp.token_offset = shift_offset(cp.token_offset);
+  }
+  plan.pregen_history_token_offset =
+      shift_offset(plan.pregen_history_token_offset);
+  plan.prompt_tokens =
+      std::make_shared<const std::vector<std::int32_t>>(std::move(expanded));
 }
 
 std::string extract_cleaned_system_message_text(const OrderedJson &msg) {
@@ -2178,6 +2506,7 @@ struct PreparedChatInternal {
   std::int32_t clamped_max_tokens = -1;
   std::int32_t clamped_top_k = -1;
   std::uint32_t media_stripped_count = 0;
+  std::shared_ptr<const VisionRequestInput> vision_input;
   RequestIntentProfile intent;
   std::string supersede_key;
 };
@@ -2293,6 +2622,9 @@ PreparedChatInternal prepare_chat_internal(MivGatewayContext &ctx,
   bool system_pinned = params.system_pinned;
   bool tools_pinned = params.tools_pinned;
 
+  VisionRequestInput extracted_vision;
+  std::vector<std::string> vision_markers;
+
   const std::string_view extra_inst_sv =
       sv_from_c(params.extra_instructions, params.extra_instructions_len);
   const std::string_view explicit_msgs_sv =
@@ -2305,8 +2637,15 @@ PreparedChatInternal prepare_chat_internal(MivGatewayContext &ctx,
                             "messages",
                             "messages must be a non-empty JSON array");
     }
-    out.media_stripped_count = sanitize_messages_for_text_only_model(
-        normalized_msgs, ctx.config.unsupported_media_policy);
+    out.media_stripped_count =
+        target->vision_enabled
+            ? extract_vision_images_with_placeholders(
+                  normalized_msgs, target->vision_config,
+                  target->vision_max_pixels,
+                  ctx.config.unsupported_media_policy, extracted_vision,
+                  vision_markers)
+            : sanitize_messages_for_text_only_model(
+                  normalized_msgs, ctx.config.unsupported_media_policy);
     if (params.cache_control_msg_indices != nullptr &&
         params.cache_control_msg_indices_len > 0U) {
       cache_indices.reserve(params.cache_control_msg_indices_len);
@@ -2328,8 +2667,15 @@ PreparedChatInternal prepare_chat_internal(MivGatewayContext &ctx,
     }
   } else if (params.is_anthropic) {
     if (body.contains("messages")) {
-      out.media_stripped_count = sanitize_messages_for_text_only_model(
-          body.at("messages"), ctx.config.unsupported_media_policy);
+      out.media_stripped_count =
+          target->vision_enabled
+              ? extract_vision_images_with_placeholders(
+                    body.at("messages"), target->vision_config,
+                    target->vision_max_pixels,
+                    ctx.config.unsupported_media_policy, extracted_vision,
+                    vision_markers)
+              : sanitize_messages_for_text_only_model(
+                    body.at("messages"), ctx.config.unsupported_media_policy);
     }
     auto conv = convert_anthropic_messages_to_openai(body);
     normalized_msgs = std::move(conv.messages);
@@ -2342,8 +2688,15 @@ PreparedChatInternal prepare_chat_internal(MivGatewayContext &ctx,
                             "messages",
                             "messages must be a non-empty JSON array");
     }
-    out.media_stripped_count = sanitize_messages_for_text_only_model(
-        body.at("messages"), ctx.config.unsupported_media_policy);
+    out.media_stripped_count =
+        target->vision_enabled
+            ? extract_vision_images_with_placeholders(
+                  body.at("messages"), target->vision_config,
+                  target->vision_max_pixels,
+                  ctx.config.unsupported_media_policy, extracted_vision,
+                  vision_markers)
+            : sanitize_messages_for_text_only_model(
+                  body.at("messages"), ctx.config.unsupported_media_policy);
     normalized_msgs = body.at("messages");
   }
 
@@ -2561,6 +2914,13 @@ PreparedChatInternal prepare_chat_internal(MivGatewayContext &ctx,
   if (!out.prompt_plan.prompt_tokens ||
       out.prompt_plan.prompt_tokens->empty()) {
     throw std::invalid_argument("rendered prompt produced zero tokens");
+  }
+  if (!extracted_vision.images.empty()) {
+    expand_vision_placeholders_in_plan(out.prompt_plan, extracted_vision,
+                                       target->vision_config,
+                                       *target->tokenizer, vision_markers);
+    out.vision_input =
+        std::make_shared<const VisionRequestInput>(std::move(extracted_vision));
   }
   if (sid_info.explicit_session_id.empty()) {
     const std::string inherited = get_header("x-miv-inherited-session");
@@ -3644,6 +4004,7 @@ int32_t miv_bridge_submit_chat(MivGatewayContext *ctx,
     submit_req.grammar_constraint = std::move(grammar_holder);
     submit_req.prompt_lookup = prep.prompt_lookup;
     submit_req.stop_token_seqs = std::move(prep.stop_token_seqs);
+    submit_req.vision_input = prep.vision_input;
 
     RequestStream req_stream = [&]() {
       try {

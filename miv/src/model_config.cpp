@@ -541,6 +541,14 @@ load_qwen_model_config(const std::filesystem::path &config_path) {
           !rope_ptr->at("mrope_interleaved").is_null()) {
         config.rope_interleaved = rope_ptr->at("mrope_interleaved").get<bool>();
       }
+      if (rope_ptr->contains("mrope_section") &&
+          rope_ptr->at("mrope_section").is_array() &&
+          rope_ptr->at("mrope_section").size() == 3) {
+        for (std::size_t idx = 0; idx < 3; ++idx) {
+          config.vision_config.mrope_section[idx] =
+              rope_ptr->at("mrope_section").at(idx).get<std::int32_t>();
+        }
+      }
     } else if (const Json *rs_ptr =
                    find_nonnull_field(text, root, "rope_scaling");
                rs_ptr != nullptr && rs_ptr->is_object()) {
@@ -632,10 +640,111 @@ load_qwen_model_config(const std::filesystem::path &config_path) {
                              std::string::npos));
       }
     }
+    // [VISION:Qwen-VL] Parse multimodal token IDs and vision_config if present.
+    config.vision_config.image_token_id =
+        optional_i32_fallback(root, text, "image_token_id", -1);
+    config.vision_config.vision_start_token_id =
+        optional_i32_fallback(root, text, "vision_start_token_id", -1);
+    config.vision_config.vision_end_token_id =
+        optional_i32_fallback(root, text, "vision_end_token_id", -1);
+    if (const auto vc_it = root.find("vision_config");
+        vc_it != root.end() && vc_it->is_object()) {
+      const Json &vc = *vc_it;
+      auto &v = config.vision_config;
+      v.enabled = true;
+      v.hidden_size = optional_i32_fallback(vc, vc, "hidden_size", v.hidden_size);
+      v.intermediate_size = optional_i32_fallback(
+          vc, vc, "intermediate_size", v.intermediate_size);
+      v.num_heads = optional_i32_fallback(vc, vc, "num_heads", v.num_heads);
+      v.depth = optional_i32_fallback(vc, vc, "depth", v.depth);
+      v.in_channels = optional_i32_fallback(vc, vc, "in_channels", v.in_channels);
+      v.patch_size = optional_i32_fallback(vc, vc, "patch_size", v.patch_size);
+      v.temporal_patch_size = optional_i32_fallback(
+          vc, vc, "temporal_patch_size", v.temporal_patch_size);
+      v.spatial_merge_size = optional_i32_fallback(
+          vc, vc, "spatial_merge_size", v.spatial_merge_size);
+      v.num_position_embeddings = optional_i32_fallback(
+          vc, vc, "num_position_embeddings", v.num_position_embeddings);
+      v.out_hidden_size = optional_i32_fallback(
+          vc, vc, "out_hidden_size",
+          config.hidden_size > 0 ? config.hidden_size : v.out_hidden_size);
+      v.norm_eps =
+          optional_double_fallback(vc, vc, "layer_norm_eps", v.norm_eps);
+      v.use_postshuffle_norm = optional_bool_fallback(
+          vc, vc, "use_postshuffle_norm", v.use_postshuffle_norm);
+      if (v.hidden_size <= 0 || v.intermediate_size <= 0 || v.num_heads <= 0 ||
+          v.depth <= 0 || v.in_channels <= 0 || v.patch_size <= 0 ||
+          v.temporal_patch_size <= 0 || v.spatial_merge_size <= 0 ||
+          v.num_position_embeddings <= 0 || v.out_hidden_size <= 0 ||
+          (v.hidden_size % v.num_heads) != 0) {
+        throw std::runtime_error(
+            "invalid vision_config geometry in config.json");
+      }
+    }
     return config;
   } catch (const Json::exception &error) {
     throw std::runtime_error("invalid model config JSON: " +
                              std::string(error.what()));
+  }
+}
+
+void apply_qwen_preprocessor_config(QwenModelConfig &config,
+                                    const std::filesystem::path &model_dir) {
+  const auto pp_path = model_dir / "preprocessor_config.json";
+  std::ifstream in(pp_path);
+  if (!in.is_open()) {
+    return;
+  }
+  const std::string json_text((std::istreambuf_iterator<char>(in)),
+                              std::istreambuf_iterator<char>());
+  if (json_text.empty()) {
+    return;
+  }
+  try {
+    const Json root = Json::parse(json_text);
+    if (!root.is_object()) {
+      return;
+    }
+    auto &v = config.vision_config;
+    v.patch_size = optional_i32_fallback(root, root, "patch_size", v.patch_size);
+    v.temporal_patch_size = optional_i32_fallback(
+        root, root, "temporal_patch_size", v.temporal_patch_size);
+    v.spatial_merge_size =
+        optional_i32_fallback(root, root, "merge_size", v.spatial_merge_size);
+    if (const auto size_it = root.find("size");
+        size_it != root.end() && size_it->is_object()) {
+      if (const auto s_it = size_it->find("shortest_edge");
+          s_it != size_it->end() && s_it->is_number_integer()) {
+        const auto val = s_it->get<std::int64_t>();
+        if (val >= 65536LL && val <= 16777216LL) {
+          v.min_pixels = val;
+        }
+      }
+    }
+    if (const auto mp_it = root.find("min_pixels");
+        mp_it != root.end() && mp_it->is_number_integer()) {
+      const auto val = mp_it->get<std::int64_t>();
+      if (val >= 65536LL && val <= 16777216LL) {
+        v.min_pixels = val;
+      }
+    }
+    // Intentionally keep default max_pixels = 2073600 even when
+    // preprocessor_config.json specifies longest_edge = 16777216; only
+    // explicit LoadOptions::vision_max_pixels overrides up to 16777216.
+    auto parse_vec3 = [&](std::string_view key, std::array<float, 3> &dst) {
+      if (const auto it = root.find(key);
+          it != root.end() && it->is_array() && it->size() == 3) {
+        for (std::size_t i = 0; i < 3; ++i) {
+          if (it->at(i).is_number()) {
+            dst[i] = it->at(i).get<float>();
+          }
+        }
+      }
+    };
+    parse_vec3("image_mean", v.image_mean);
+    parse_vec3("image_std", v.image_std);
+  } catch (const Json::exception &) {
+    // Malformed optional preprocessor_config.json falls back cleanly to defaults.
   }
 }
 

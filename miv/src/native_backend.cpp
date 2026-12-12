@@ -2,10 +2,12 @@
 #include "chunk_blend_cache.h"
 #include "native_backend.h"
 #include "nvme_kv_tier.h"
+#include "qwen_vision.h"
 #include "round_cost.h"
 #include "shared_prefix_cache.h"
 #include "silicon_tuning.h"
 #include "spec_controller.h"
+#include "vision_mrope.h"
 
 #include <algorithm>
 #if defined(__APPLE__)
@@ -1281,6 +1283,11 @@ public:
         prefix_cache(prefix_budget(options)),
         context(MetalContext::create()),
         config(load_qwen_model_config(model_dir / "config.json")) {
+    apply_qwen_preprocessor_config(config, model_dir);
+    if (options.vision_max_pixels > 0) {
+      config.vision_config.max_pixels =
+          std::clamp<std::int64_t>(options.vision_max_pixels, 65536LL, 16777216LL);
+    }
     sampling_contract = parse_sampling_contract(options.sampling_contract);
     const std::string effective_lora_mode =
         options.lora_mode.empty() ? std::string("merge") : options.lora_mode;
@@ -2092,6 +2099,10 @@ public:
     std::uint64_t mtp_state_per_slot = 0;
     std::uint64_t mtp_verify_ws_per_slot = 0;
     std::uint64_t companion_weights = 0;
+    const std::uint64_t vision_weight_est_bytes =
+        (config.has_vision() && has_vision_weights(*artifact))
+            ? estimate_vision_weight_bytes(*artifact)
+            : 0ULL;
     bool mtp_decouple = false;
     std::uint32_t planned_mtp_kv_pages = 0u;
     if (speculative) {
@@ -2312,7 +2323,8 @@ public:
           std::size_t(std::strtoull(pmc_it->second.c_str(), nullptr, 10)));
     }
     const std::uint64_t ple_runtime_overhead_bytes =
-        memory.buffer_bytes() + companion_weights + est_lora_bytes +
+        memory.buffer_bytes() + companion_weights + vision_weight_est_bytes +
+        est_lora_bytes +
         std::uint64_t(options.max_concurrency) *
             QwenLoadBudget{}.runtime_reserve_bytes;
     const std::uint64_t effective_ple_uma_budget = [&]() noexcept {
@@ -2360,7 +2372,8 @@ public:
     }
 
     auto base_budget = qwen_load_budget(
-        planned_weights.resident_bytes + companion_weights + est_lora_bytes,
+        planned_weights.resident_bytes + companion_weights +
+            vision_weight_est_bytes + est_lora_bytes,
         memory, effective_ws_limit, context.current_allocated_bytes());
     std::uint64_t base_required_bytes =
         base_budget.required_bytes +
@@ -2379,7 +2392,8 @@ public:
         effective_ple_residency = "mmap";
         planned_weights = std::move(mmap_weights);
         base_budget = qwen_load_budget(
-            planned_weights.resident_bytes + companion_weights + est_lora_bytes,
+            planned_weights.resident_bytes + companion_weights +
+                vision_weight_est_bytes + est_lora_bytes,
             memory, effective_ws_limit, context.current_allocated_bytes());
         base_required_bytes =
             base_budget.required_bytes +
@@ -2453,7 +2467,8 @@ public:
         }
         append_qwen4_hc_and_batch_workspaces(memory);
         base_budget = qwen_load_budget(
-            planned_weights.resident_bytes + companion_weights + est_lora_bytes,
+            planned_weights.resident_bytes + companion_weights +
+                vision_weight_est_bytes + est_lora_bytes,
             memory, effective_ws_limit, context.current_allocated_bytes());
         base_required_bytes =
             base_budget.required_bytes +
@@ -2675,7 +2690,8 @@ public:
     if (memory.largest_buffer_bytes > context.capabilities().max_buffer_length)
       throw std::invalid_argument("Qwen planned buffer exceeds device limit");
     auto budget = qwen_load_budget(
-        planned_weights.resident_bytes + companion_weights + est_lora_bytes,
+        planned_weights.resident_bytes + companion_weights +
+            vision_weight_est_bytes + est_lora_bytes,
         memory, effective_ws_limit, context.current_allocated_bytes());
     budget.required_bytes +=
         std::uint64_t(options.max_concurrency - 1) *
@@ -2695,7 +2711,8 @@ public:
         effective_ple_residency = "mmap";
         planned_weights = std::move(mmap_weights);
         budget = qwen_load_budget(
-            planned_weights.resident_bytes + companion_weights + est_lora_bytes,
+            planned_weights.resident_bytes + companion_weights +
+                vision_weight_est_bytes + est_lora_bytes,
             memory, effective_ws_limit, context.current_allocated_bytes());
         budget.required_bytes +=
             std::uint64_t(options.max_concurrency - 1) *
@@ -2732,9 +2749,9 @@ public:
                                       .require_verified_payload = false,
                                       .ple_residency = effective_ple_residency,
                                       .memory_budget_bytes = per_model_budget_bytes});
-      budget = qwen_load_budget(ar_weights.resident_bytes + est_lora_bytes,
-                                memory, effective_ws_limit,
-                                context.current_allocated_bytes());
+      budget = qwen_load_budget(
+          ar_weights.resident_bytes + vision_weight_est_bytes + est_lora_bytes,
+          memory, effective_ws_limit, context.current_allocated_bytes());
       budget.required_bytes +=
           std::uint64_t(options.max_concurrency - 1) *
           budget.runtime_reserve_bytes;
@@ -2801,6 +2818,10 @@ public:
     const auto model_digest = execution_artifact_digest(*artifact);
     artifact_file_path = artifact->path();
     artifact_summary = artifact->summary();
+    if (vision_weight_est_bytes > 0ULL) {
+      vision_engine = QwenVisionEngine::create(context, *artifact, config,
+                                               model_dir, libraries);
+    }
     artifact.reset();
 
     if (mount_nvme_tier) {
@@ -3164,7 +3185,8 @@ public:
         detail::forward::Encoder e(
             context, slot_draft_libraries, 16U,
             "dflash.hybrid.tree16.s" + std::to_string(s) + ".w" +
-                std::to_string(max_draft_rows) + ".v" +
+                std::to_string(max_draft_rows) + ".k" +
+                std::to_string(tb.selector_top_k) + ".v" +
                 std::to_string(config.vocab_size));
         e.begin_stage("selector_tree_edges");
         const SelectorTreeEdgesParamsHost init_ep{
@@ -3176,7 +3198,8 @@ public:
         const auto ep_raw = std::as_bytes(std::span(&init_ep, 1));
         auto &ed = e.emit(
             "dflash_forward", "omlx_m5_selector_tree_edges",
-            {.width = 256ULL, .height = std::uint64_t(max_draft_rows - 1U) * 16ULL},
+            {.width = 256ULL,
+             .height = std::uint64_t(max_draft_rows - 1U) * edge_stride},
             {.width = 256ULL},
             {detail::forward::Ref{df_hb.sel_ids, 0ULL, df_hb.sel_ids->size()},
              detail::forward::Ref{df_hb.sel_scores, 0ULL,
@@ -4568,6 +4591,7 @@ public:
   std::unique_ptr<QwenForward> program;
   std::unique_ptr<DFlashForward> draft;
   std::unique_ptr<MtpForward> mtp;
+  std::unique_ptr<QwenVisionEngine> vision_engine;
   std::vector<MtpDepthController> mtp_controllers;
   std::unique_ptr<TargetGpuVerifier> gpu_verifier;
 
@@ -4891,16 +4915,41 @@ public:
     program().abort_verify();
 
     std::vector<std::uint32_t> prompt;
-    if (pre_matched.has_value() &&
-        pre_matched->prompt_u32.size() == request_.prompt_tokens.size()) {
-      prompt = std::move(pre_matched->prompt_u32);
-    } else {
-      prompt.reserve(request_.prompt_tokens.size());
-      for (auto token : request_.prompt_tokens)
-        prompt.push_back(std::uint32_t(token));
-    }
+    prompt.reserve(request_.prompt_tokens.size());
+    for (auto token : request_.prompt_tokens)
+      prompt.push_back(std::uint32_t(token));
     prompt_owner_ = std::make_shared<const std::vector<std::uint32_t>>(std::move(prompt));
     prompt_ = *prompt_owner_;
+
+    has_vision_input_ = request_.vision_input != nullptr &&
+                        !request_.vision_input->images.empty();
+    if (has_vision_input_) {
+      if (owner_.vision_engine == nullptr) {
+        throw std::invalid_argument(
+            "Model does not have vision weights for image request");
+      }
+      vision_mrope_ = compute_qwen_mrope_positions(
+          request_.prompt_tokens, owner_.config.vision_config,
+          *request_.vision_input);
+      for (const auto &sp : request_.vision_input->spans) {
+        vision_last_end_offset_ = std::max<std::size_t>(
+            vision_last_end_offset_, sp.token_offset + sp.token_count);
+      }
+      if (pre_matched.has_value() &&
+          pre_matched->prompt_u32.size() == request_.prompt_tokens.size()) {
+        prefix_key_owner_ = std::make_shared<const std::vector<std::uint32_t>>(
+            std::move(pre_matched->prompt_u32));
+      } else {
+        prefix_key_owner_ =
+            std::make_shared<const std::vector<std::uint32_t>>(
+                build_prefix_cache_tokens(request_.prompt_tokens,
+                                          request_.vision_input.get()));
+      }
+      prefix_key_ = *prefix_key_owner_;
+    } else {
+      prefix_key_owner_ = prompt_owner_;
+      prefix_key_ = prompt_;
+    }
     // [MODEL:Qwen3.8-27B] Stage 8 (WI8.1): Initialize thinking phase unconditionally
     // whenever think_token_ids are known (including Qwen3.8 prompt tail <think>\n).
     if (owner_.think_token_ids.has_value()) {
@@ -4980,33 +5029,41 @@ public:
             match->entry_index = *idx;
           } else {
             match = owner_.prefix_cache.find_best_prehashed(
-                session_execution_identity_, prompt_, pre_matched->page_hashes,
-                owner_.effective_prefill_contract(),
-                owner_.mtp_shared_kv_pages != 0U);
+                session_execution_identity_, prefix_key_,
+                pre_matched->page_hashes, owner_.effective_prefill_contract(),
+                !has_vision_input_ && owner_.mtp_shared_kv_pages != 0U);
           }
         }
         if (pre_matched->cold_match.has_value()) {
           cold_match = pre_matched->cold_match;
         } else if (owner_.prefix_cache.nvme_tier_active()) {
           cold_match = owner_.prefix_cache.find_best_cold_prehashed(
-              session_execution_identity_, prompt_, pre_matched->page_hashes,
-              owner_.effective_prefill_contract(),
-              owner_.mtp_shared_kv_pages != 0U);
+              session_execution_identity_, prefix_key_,
+              pre_matched->page_hashes, owner_.effective_prefill_contract(),
+              !has_vision_input_ && owner_.mtp_shared_kv_pages != 0U);
         }
         pre_matched_page_hashes_ = std::move(pre_matched->page_hashes);
       } else {
-        auto page_hashes = prefix_detail::compute_page_hashes(prompt_);
+        auto page_hashes = prefix_detail::compute_page_hashes(prefix_key_);
         match = owner_.prefix_cache.find_best_prehashed(
-            session_execution_identity_, prompt_, page_hashes,
+            session_execution_identity_, prefix_key_, page_hashes,
             owner_.effective_prefill_contract(),
-            owner_.mtp_shared_kv_pages != 0U);
+            !has_vision_input_ && owner_.mtp_shared_kv_pages != 0U);
         if (owner_.prefix_cache.nvme_tier_active()) {
           cold_match = owner_.prefix_cache.find_best_cold_prehashed(
-              session_execution_identity_, prompt_, page_hashes,
+              session_execution_identity_, prefix_key_, page_hashes,
               owner_.effective_prefill_contract(),
-              owner_.mtp_shared_kv_pages != 0U);
+              !has_vision_input_ && owner_.mtp_shared_kv_pages != 0U);
         }
         pre_matched_page_hashes_ = std::move(page_hashes);
+      }
+      if (match.has_value() &&
+          is_strictly_inside_image_span(match->matched_tokens)) {
+        match.reset();
+      }
+      if (cold_match.has_value() &&
+          is_strictly_inside_image_span(cold_match->matched_tokens)) {
+        cold_match.reset();
       }
       bool restored_from_cold = false;
       if (cold_match.has_value() &&
@@ -5096,8 +5153,8 @@ public:
           prefix_detail::PayloadLock::Unlocked unlocked(&cache_lock,
                                                        "hot_restore_payload");
           // The matched prefix was compared token-for-token with this request.
-          committed_tokens_.assign(prompt_.begin(),
-                                   prompt_.begin() + std::ptrdiff_t(offset_));
+          committed_tokens_.assign(prefix_key_.begin(),
+                                   prefix_key_.begin() + std::ptrdiff_t(offset_));
           unlocked.finish_phase("restore_committed_tokens");
           if (!restored_is_pinned)
             restored_evicted_summaries = hit.continuation.kv_evicted_summaries;
@@ -5125,7 +5182,8 @@ public:
         matched_entry_id_ = 0;
         committed_tokens_.clear();
         owner_.prefix_cache.record_miss(
-            prefix_detail::finish_prompt_hash(prompt_, pre_matched_page_hashes_));
+            prefix_detail::finish_prompt_hash(prefix_key_,
+                                              pre_matched_page_hashes_));
         std::scoped_lock lock(backend_.stats_mutex_);
         ++backend_.backend_stats_.prefix_misses;
       }
@@ -5159,6 +5217,23 @@ public:
         owner_.slot_last_session_hash[slot_] = effective_session_id_hash_;
       }
     }
+    if (has_vision_input_) {
+      if (auto *df = owner_.draft_at(slot_); df != nullptr) {
+        if (slot_ < owner_.slot_dflash_prefix.size()) {
+          owner_.slot_dflash_prefix[slot_] = {};
+        }
+        df->reset();
+      }
+      if (offset_ >= vision_last_end_offset_) {
+        program().set_mrope_position_delta(vision_mrope_.mrope_position_delta);
+      } else {
+        vision_encoded_ = owner_.vision_engine->encode_images(
+            request_.vision_input->images);
+        if (offset_ == 0U) {
+          program().set_mrope_position_delta(0);
+        }
+      }
+    }
     plan_checkpoint_targets();
     request_stats_.slot_id = static_cast<std::int32_t>(slot_);
     request_stats_.prefix_restored_tokens = matched_tokens_;
@@ -5186,7 +5261,7 @@ public:
       if (pending_draft_common_end_ == 0U)
         draft()->reset();
     }
-    if (mtp() && !is_structured_classifier()) {
+    if (!has_vision_input_ && mtp() && !is_structured_classifier()) {
       if (auto *mc = mtp_controller())
         mc->on_new_request(std::uint32_t(prompt_.size()), sampling_.temperature);
       bool reused_mtp_kv = restored_mtp_prefix;
@@ -5305,7 +5380,7 @@ public:
       program().reset();
       if (mtp() && !is_structured_classifier()) {
         const bool keep_mtp =
-            owner_.mtp_shared_kv_pages == 0U &&
+            !has_vision_input_ && owner_.mtp_shared_kv_pages == 0U &&
             !unwinding && !hard_aborted &&
             owner_.prefix_cache.enabled() &&
             slot_ < owner_.slot_mtp_post_frontier.size() &&
@@ -6066,7 +6141,7 @@ public:
         {
           std::scoped_lock cache_lock(owner_.prefix_cache_mutex);
           dyn_lcp = owner_.prefix_cache.compute_dynamic_lcp_anchor(
-              effective_session_id_hash_, prompt_, matched_tokens_,
+              effective_session_id_hash_, prefix_key_, matched_tokens_,
               history_len);
         }
         if (dyn_lcp.has_value() && *dyn_lcp > matched_tokens_ &&
@@ -6138,8 +6213,8 @@ public:
           if (global_anchor_tok >= 1024U &&
               global_anchor_tok < prompt_.size()) {
             already_covered = owner_.prefix_cache.has_shared_pinned_covering(
-                session_execution_identity_, prompt_, pre_matched_page_hashes_,
-                global_anchor_tok);
+                session_execution_identity_, prefix_key_,
+                pre_matched_page_hashes_, global_anchor_tok);
           }
         }
       }
@@ -6183,6 +6258,9 @@ public:
     std::vector<PrefixCheckpointTarget> deduped;
     deduped.reserve(planned_checkpoint_targets_.size());
     for (const auto &t : planned_checkpoint_targets_) {
+      if (is_strictly_inside_image_span(t.token_offset)) {
+        continue;
+      }
       if (!deduped.empty() && deduped.back().token_offset == t.token_offset) {
         auto &prev = deduped.back();
         prev.pin = prev.pin || t.pin;
@@ -6255,7 +6333,8 @@ public:
         !owner_.prefix_cache.nvme_tier_active() && pool->free_pages() < 4U) {
       return;
     }
-    const auto sub = std::span<const std::uint32_t>(prompt_).first(offset_);
+    const auto sub =
+        std::span<const std::uint32_t>(prefix_key_).first(offset_);
     const auto *pool = program().kv_page_pool();
     const bool pin_entry = (!pool || pool->dense_history()) &&
         (target.pin || target.kind == PrefixCheckpointKind::SharedPinned ||
@@ -6284,7 +6363,7 @@ public:
           [&](std::size_t s) -> QwenForward & { return owner_.program_at(s); },
           &inserted, /*supersede_entry_id=*/0ULL, checkpoint_mtp(offset_),
           effective_kind, effective_session_id_hash_, evicted_sums, &cache_lock,
-          prompt_owner_);
+          prefix_key_owner_);
       inserted_id = owner_.prefix_cache.last_inserted_id();
       pinned_after = owner_.prefix_cache.pinned_count();
       owner_.refresh_prefix_uma_accounting_locked();
@@ -6331,6 +6410,9 @@ public:
   }
 
   void maybe_save_sparse_anchor() {
+    if (is_strictly_inside_image_span(offset_)) {
+      return;
+    }
     if (const auto target = find_checkpoint_target_at(offset_)) {
       save_checkpoint_target(*target);
       return;
@@ -6367,7 +6449,8 @@ public:
   }
 
   void save_rolling_thinking_anchor(std::size_t prefix_len) {
-    const auto sub = std::span<const std::uint32_t>(prompt_).first(prefix_len);
+    const auto sub =
+        std::span<const std::uint32_t>(prefix_key_).first(prefix_len);
     const auto evicted_sums = snapshot_evicted_summaries_for_checkpoint(
         /*pin_entry=*/false, prefix_len);
     bool inserted = false;
@@ -6384,7 +6467,7 @@ public:
           [&](std::size_t s) -> QwenForward & { return owner_.program_at(s); },
           &inserted, /*supersede_entry_id=*/0ULL, checkpoint_mtp(prefix_len),
           PrefixCheckpointKind::PreGenHistory, effective_session_id_hash_,
-          evicted_sums, &cache_lock, prompt_owner_);
+          evicted_sums, &cache_lock, prefix_key_owner_);
       inserted_id = owner_.prefix_cache.last_inserted_id();
       pinned_after = owner_.prefix_cache.pinned_count();
       owner_.refresh_prefix_uma_accounting_locked();
@@ -6514,12 +6597,12 @@ public:
           owner_.prefix_payload_mutex, owner_.prefix_cache_mutex, "save_prefix",
           slot_, &request_stats_.prefix_payload_cpu_ms);
       evicted = owner_.prefix_cache.insert_checkpoint(
-          slot_, session_execution_identity_, prompt_,
+          slot_, session_execution_identity_, prefix_key_,
           make_sampling_key(request_.sampling), step_.token, true, pin_entry,
           [&](std::size_t s) -> QwenForward & { return owner_.program_at(s); },
           nullptr, /*supersede_entry_id=*/0ULL, checkpoint_mtp(offset_),
           save_kind, effective_session_id_hash_, evicted_sums, &cache_lock,
-          prompt_owner_);
+          prefix_key_owner_);
       pinned_after = owner_.prefix_cache.pinned_count();
       owner_.refresh_prefix_uma_accounting_locked();
     }
@@ -6812,8 +6895,15 @@ public:
   void on_prefill_chunk(std::span<const std::uint32_t> chunk,
                         bool is_last_chunk, bool save_final_prefix) {
     if (!chunk.empty()) {
-      committed_tokens_.insert(committed_tokens_.end(), chunk.begin(),
-                               chunk.end());
+      const std::size_t chunk_start = committed_tokens_.size();
+      if (chunk_start + chunk.size() <= prefix_key_.size()) {
+        const auto key_chunk = prefix_key_.subspan(chunk_start, chunk.size());
+        committed_tokens_.insert(committed_tokens_.end(), key_chunk.begin(),
+                                 key_chunk.end());
+      } else {
+        committed_tokens_.insert(committed_tokens_.end(), chunk.begin(),
+                                 chunk.end());
+      }
       if (should_index_prompt_lookup()) {
         owner_.pld_drafter_at(slot_).ingest(committed_tokens_);
       }
@@ -7191,7 +7281,12 @@ public:
           if (slot_ < owner_.slot_kv_active_ceiling_pages.size()) {
             owner_.slot_kv_active_ceiling_pages[slot_] = budget_pages;
           }
-          if (draft()) {
+          if (has_vision_input_ && owner_.draft_at(slot_) != nullptr) {
+          if (slot_ < owner_.slot_dflash_prefix.size())
+            owner_.slot_dflash_prefix[slot_] = {};
+          owner_.draft_at(slot_)->reset();
+        }
+        if (draft()) {
             draft()->align_after_target_kv_update(program().position(),
                                                   program().feature_epoch());
           }
@@ -7425,7 +7520,12 @@ public:
                       std::max<std::uint32_t>(budget_pages,
                                               pool->active_pages() + hysteresis));
             }
-            if (draft()) {
+            if (has_vision_input_ && owner_.draft_at(slot_) != nullptr) {
+          if (slot_ < owner_.slot_dflash_prefix.size())
+            owner_.slot_dflash_prefix[slot_] = {};
+          owner_.draft_at(slot_)->reset();
+        }
+        if (draft()) {
               draft()->align_after_target_kv_update(program().position(),
                                                     program().feature_epoch());
             }
@@ -8079,7 +8179,7 @@ public:
       flush_in_flight_commit();
     }
     if (offset_ < prompt_.size()) {
-      if (!blend_attempted_ && owner_.blend_cache &&
+      if (!has_vision_input_ && !blend_attempted_ && owner_.blend_cache &&
           owner_.blend_cache->enabled() && program().cache_blend_eligible() &&
           (prompt_.size() - offset_) >= detail::kBlendDefaultMinSuffixTokens &&
           !had_active_decodes && owner_.active_occupied_count() == 1U &&
@@ -8214,6 +8314,13 @@ public:
       } else if (mid_target.has_value() &&
                  offset_ + count > std::size_t(mid_target->token_offset)) {
         count = std::size_t(mid_target->token_offset) - offset_;
+      }
+      const bool chunk_needs_vision_mrope =
+          has_vision_input_ && (offset_ < vision_last_end_offset_);
+      const std::size_t max_mm_ws =
+          std::size_t(program().memory_plan().workspace_rows);
+      if (chunk_needs_vision_mrope && max_mm_ws > 0U && count > max_mm_ws) {
+        count = max_mm_ws;
       }
       const auto chunk_span = std::span(prompt_).subspan(offset_, count);
       if (owner_.config.is_qwen4_exp && offset_ + count < prompt_.size()) {
@@ -8422,8 +8529,8 @@ public:
       // are admitted before slot 0 pipelines chunk 1 into Decode phase.
       const bool hold_first_chunk_for_conc =
           sym_cold_prefill && was_first_chunk && owner_.occupied.size() > 1U;
-      if (!is_last_chunk && !had_active_decodes && single_model_arb &&
-          !hold_first_chunk_for_conc &&
+      if (!chunk_needs_vision_mrope && !is_last_chunk && !had_active_decodes &&
+          single_model_arb && !hold_first_chunk_for_conc &&
           (!owner_.prefix_cache.enabled() || skip_initial_512_split ||
            offset_ >= matched_tokens_ + 1024U) &&
           owner_.active_occupied_count() == 1U && mtp_pipe_ok &&
@@ -8478,108 +8585,129 @@ public:
       const auto pf_begin = RoundCostRecorder::Clock::now();
       MetalSubmission mtp_prime_sub{};
       bool split_for_token0_recall = false;
-      if (is_last_chunk && count > 1U &&
-          owner_.kv_accel_resolution.p1_actkv_enabled &&
-          program().kv_arch_adapter().allows_intra_session_cold_kv_recall() &&
-          slot_ < owner_.slot_actkv_managers.size() &&
-          owner_.slot_actkv_managers[slot_] != nullptr) {
-        bool has_cold_pages = owner_.has_pending_cold_page_writes(slot_);
-        if (!has_cold_pages) {
-          std::scoped_lock lock(owner_.kv_accel_cold_mutex);
-          has_cold_pages =
-              owner_.slot_actkv_managers[slot_]->cold_page_count() > 0U;
+      if (chunk_needs_vision_mrope) {
+        QwenForward::QwenMultimodalPrefillInput mm;
+        mm.vision_embeds =
+            vision_encoded_.has_value() ? &(*vision_encoded_) : nullptr;
+        mm.total_visual_tokens =
+            static_cast<std::uint32_t>(vision_mrope_.total_visual_tokens);
+        mm.chunk_vision_token_idx =
+            std::span<const std::int32_t>(vision_mrope_.vision_token_idx)
+                .subspan(offset_, count);
+        mm.full_mrope_pos_3xt = vision_mrope_.pos_3xt;
+        mm.full_prompt_tokens = static_cast<std::uint32_t>(prompt_.size());
+        step_ = with_page_pressure([&] {
+          return program().run_multimodal_prefill_chunk(
+              chunk_span, mm, sampling_, /*trunk_only=*/!is_last_chunk);
+        });
+        if (offset_ + count >= vision_last_end_offset_) {
+          program().set_mrope_position_delta(vision_mrope_.mrope_position_delta);
+          vision_encoded_.reset();
         }
-        split_for_token0_recall = has_cold_pages;
-      }
+      } else {
+        if (is_last_chunk && count > 1U &&
+            owner_.kv_accel_resolution.p1_actkv_enabled &&
+            program().kv_arch_adapter().allows_intra_session_cold_kv_recall() &&
+            slot_ < owner_.slot_actkv_managers.size() &&
+            owner_.slot_actkv_managers[slot_] != nullptr) {
+          bool has_cold_pages = owner_.has_pending_cold_page_writes(slot_);
+          if (!has_cold_pages) {
+            std::scoped_lock lock(owner_.kv_accel_cold_mutex);
+            has_cold_pages =
+                owner_.slot_actkv_managers[slot_]->cold_page_count() > 0U;
+          }
+          split_for_token0_recall = has_cold_pages;
+        }
 
-      {
-        // Delegated prefill on a secondary slot executes inside slot 0's shared
-        // workspace (clobbering slot 0's trunk_hidden_buffer). Preserve slot 0's
-        // post-verify trunk rows via GPU-side copy (0 CPU readback/writeback).
-        struct PrimaryTrunkGuard {
-          NativeQwenState *owner = nullptr;
-          bool active = false;
-          ~PrimaryTrunkGuard() {
-            if (active && owner != nullptr) {
-              owner->restore_slot0_trunk_gpu();
+        {
+          // Delegated prefill on a secondary slot executes inside slot 0's shared
+          // workspace (clobbering slot 0's trunk_hidden_buffer). Preserve slot 0's
+          // post-verify trunk rows via GPU-side copy (0 CPU readback/writeback).
+          struct PrimaryTrunkGuard {
+            NativeQwenState *owner = nullptr;
+            bool active = false;
+            ~PrimaryTrunkGuard() {
+              if (active && owner != nullptr) {
+                owner->restore_slot0_trunk_gpu();
+              }
             }
+          } primary_trunk_guard;
+          if (slot_ != 0U && count > program().memory_plan().workspace_rows &&
+              owner_.mtp != nullptr && owner_.occupied.at(0) &&
+              !owner_.mtp->has_pending_trunk() &&
+              owner_.program_at(0).position() > 0U &&
+              owner_.slot0_trunk_save_profile.has_value()) {
+            owner_.save_slot0_trunk_gpu();
+            primary_trunk_guard.owner = &owner_;
+            primary_trunk_guard.active = true;
           }
-        } primary_trunk_guard;
-        if (slot_ != 0U && count > program().memory_plan().workspace_rows &&
-            owner_.mtp != nullptr && owner_.occupied.at(0) &&
-            !owner_.mtp->has_pending_trunk() &&
-            owner_.program_at(0).position() > 0U &&
-            owner_.slot0_trunk_save_profile.has_value()) {
-          owner_.save_slot0_trunk_gpu();
-          primary_trunk_guard.owner = &owner_;
-          primary_trunk_guard.active = true;
-        }
-        if (split_for_token0_recall) {
-          // Prefill count - 1 tokens so question tail queries populate
-          // kv_tail_q_ring, run PrefillEnd eviction + Quest cold-page recall,
-          // then evaluate the final prompt token so Token 0 & the final GDN
-          // step directly attend to recalled NVMe pages.
-          const auto head_span = chunk_span.first(count - 1U);
-          const auto tail_tok = chunk_span.last(1U);
-          auto head_step = with_page_pressure(
-              [&] { return program().run_trunk(head_span, true); });
-          if (mtp_active()) {
-            mtp_prime_sub =
-                mtp()->prime_prefill_chunk(head_span, was_first_chunk, true);
-          }
-          prefill_kv_boundary_done_ = true;
-          maybe_run_kv_accel_boundary(KvEvictionBoundary::PrefillEnd);
-          step_ = with_page_pressure([&] {
-            return program().run(tail_tok, sampling_, false, true, false,
-                                 use_verify_parity_t1());
-          });
-          if (mtp_active()) {
-            const auto tail_mtp = mtp()->prime_prefill_chunk(
-                tail_tok, /*is_first_chunk=*/false, true);
-            mtp_prime_sub.dispatch_count += tail_mtp.dispatch_count;
-            mtp_prime_sub.timing.gpu_ms += tail_mtp.timing.gpu_ms;
-            mtp_prime_sub.timing.wall_ms += tail_mtp.timing.wall_ms;
-          }
-          step_.tokens += head_step.tokens;
-          step_.executed_layers += head_step.executed_layers;
-          step_.short_matrix_calls += head_step.short_matrix_calls;
-          step_.short_lane_calls += head_step.short_lane_calls;
-          step_.host_read_bytes += head_step.host_read_bytes;
-          step_.submission.dispatch_count +=
-              head_step.submission.dispatch_count;
-          step_.submission.timing.gpu_ms += head_step.submission.timing.gpu_ms;
-          step_.submission.timing.wall_ms +=
-              head_step.submission.timing.wall_ms;
-          step_.prefill_delta.prefill_w4a8_tokens +=
-              head_step.prefill_delta.prefill_w4a8_tokens;
-          step_.prefill_delta.prefill_w4a4_tokens +=
-              head_step.prefill_delta.prefill_w4a4_tokens;
-          step_.prefill_delta.prefill_sage2_tokens +=
-              head_step.prefill_delta.prefill_sage2_tokens;
-          step_.prefill_delta.prefill_minference_blocks_skipped +=
-              head_step.prefill_delta.prefill_minference_blocks_skipped;
-          step_.prefill_delta.prefill_minference_blocks_total +=
-              head_step.prefill_delta.prefill_minference_blocks_total;
-          step_.prefill_delta.prefill_cache_blend_hit_tokens +=
-              head_step.prefill_delta.prefill_cache_blend_hit_tokens;
-          step_.prefill_delta.prefill_cache_blend_recomputed_tokens +=
-              head_step.prefill_delta.prefill_cache_blend_recomputed_tokens;
-          step_.prefill_delta.prefill_ane_offload_tokens +=
-              head_step.prefill_delta.prefill_ane_offload_tokens;
-          step_.prefill_delta.prefill_ane_fallback_tokens +=
-              head_step.prefill_delta.prefill_ane_fallback_tokens;
-        } else {
-          step_ = with_page_pressure([&] {
-            return is_last_chunk
-                       ? program().run(chunk_span, sampling_, false, true,
-                                       false,
-                                       chunk_span.size() == 1U &&
-                                           use_verify_parity_t1())
-                       : program().run_trunk(chunk_span, true);
-          });
-          if (mtp_active()) {
-            mtp_prime_sub =
-                mtp()->prime_prefill_chunk(chunk_span, was_first_chunk, true);
+          if (split_for_token0_recall) {
+            // Prefill count - 1 tokens so question tail queries populate
+            // kv_tail_q_ring, run PrefillEnd eviction + Quest cold-page recall,
+            // then evaluate the final prompt token so Token 0 & the final GDN
+            // step directly attend to recalled NVMe pages.
+            const auto head_span = chunk_span.first(count - 1U);
+            const auto tail_tok = chunk_span.last(1U);
+            auto head_step = with_page_pressure(
+                [&] { return program().run_trunk(head_span, true); });
+            if (mtp_active()) {
+              mtp_prime_sub =
+                  mtp()->prime_prefill_chunk(head_span, was_first_chunk, true);
+            }
+            prefill_kv_boundary_done_ = true;
+            maybe_run_kv_accel_boundary(KvEvictionBoundary::PrefillEnd);
+            step_ = with_page_pressure([&] {
+              return program().run(tail_tok, sampling_, false, true, false,
+                                   use_verify_parity_t1());
+            });
+            if (mtp_active()) {
+              const auto tail_mtp = mtp()->prime_prefill_chunk(
+                  tail_tok, /*is_first_chunk=*/false, true);
+              mtp_prime_sub.dispatch_count += tail_mtp.dispatch_count;
+              mtp_prime_sub.timing.gpu_ms += tail_mtp.timing.gpu_ms;
+              mtp_prime_sub.timing.wall_ms += tail_mtp.timing.wall_ms;
+            }
+            step_.tokens += head_step.tokens;
+            step_.executed_layers += head_step.executed_layers;
+            step_.short_matrix_calls += head_step.short_matrix_calls;
+            step_.short_lane_calls += head_step.short_lane_calls;
+            step_.host_read_bytes += head_step.host_read_bytes;
+            step_.submission.dispatch_count +=
+                head_step.submission.dispatch_count;
+            step_.submission.timing.gpu_ms += head_step.submission.timing.gpu_ms;
+            step_.submission.timing.wall_ms +=
+                head_step.submission.timing.wall_ms;
+            step_.prefill_delta.prefill_w4a8_tokens +=
+                head_step.prefill_delta.prefill_w4a8_tokens;
+            step_.prefill_delta.prefill_w4a4_tokens +=
+                head_step.prefill_delta.prefill_w4a4_tokens;
+            step_.prefill_delta.prefill_sage2_tokens +=
+                head_step.prefill_delta.prefill_sage2_tokens;
+            step_.prefill_delta.prefill_minference_blocks_skipped +=
+                head_step.prefill_delta.prefill_minference_blocks_skipped;
+            step_.prefill_delta.prefill_minference_blocks_total +=
+                head_step.prefill_delta.prefill_minference_blocks_total;
+            step_.prefill_delta.prefill_cache_blend_hit_tokens +=
+                head_step.prefill_delta.prefill_cache_blend_hit_tokens;
+            step_.prefill_delta.prefill_cache_blend_recomputed_tokens +=
+                head_step.prefill_delta.prefill_cache_blend_recomputed_tokens;
+            step_.prefill_delta.prefill_ane_offload_tokens +=
+                head_step.prefill_delta.prefill_ane_offload_tokens;
+            step_.prefill_delta.prefill_ane_fallback_tokens +=
+                head_step.prefill_delta.prefill_ane_fallback_tokens;
+          } else {
+            step_ = with_page_pressure([&] {
+              return is_last_chunk
+                         ? program().run(chunk_span, sampling_, false, true,
+                                         false,
+                                         chunk_span.size() == 1U &&
+                                             use_verify_parity_t1())
+                         : program().run_trunk(chunk_span, true);
+            });
+            if (mtp_active()) {
+              mtp_prime_sub =
+                  mtp()->prime_prefill_chunk(chunk_span, was_first_chunk, true);
+            }
           }
         }
       }
@@ -8830,17 +8958,33 @@ private:
       record_ar_step();
   }
 
+  [[nodiscard]] bool is_strictly_inside_image_span(std::size_t pos) const noexcept {
+    if (!has_vision_input_ || request_.vision_input == nullptr) {
+      return false;
+    }
+    for (const auto &sp : request_.vision_input->spans) {
+      if (sp.token_offset < pos && pos < sp.token_offset + sp.token_count) {
+        return true;
+      }
+    }
+    return false;
+  }
+
   QwenForward &program() { return owner_.program_at(slot_); }
   const QwenForward &program() const { return owner_.program_at(slot_); }
-  DFlashForward *draft() { return owner_.draft_at(slot_); }
-  const DFlashForward *draft() const { return owner_.draft_at(slot_); }
+  DFlashForward *draft() {
+    return has_vision_input_ ? nullptr : owner_.draft_at(slot_);
+  }
+  const DFlashForward *draft() const {
+    return has_vision_input_ ? nullptr : owner_.draft_at(slot_);
+  }
   MtpForward *mtp() { return owner_.mtp_at(slot_); }
   const MtpForward *mtp() const { return owner_.mtp_at(slot_); }
   MtpDepthController *mtp_controller() {
     return owner_.mtp_controller_at(slot_);
   }
   [[nodiscard]] bool mtp_active() const noexcept {
-    return mtp() != nullptr && mtp_primed_ && !mtp_exited_;
+    return !has_vision_input_ && mtp() != nullptr && mtp_primed_ && !mtp_exited_;
   }
   TargetGpuVerifier *verifier() { return owner_.verifier_at(slot_); }
   const TargetGpuVerifier *verifier() const { return owner_.verifier_at(slot_); }
@@ -11443,6 +11587,12 @@ private:
   QwenForwardResult step_;
   std::shared_ptr<const std::vector<std::uint32_t>> prompt_owner_;
   std::span<const std::uint32_t> prompt_;
+  std::shared_ptr<const std::vector<std::uint32_t>> prefix_key_owner_;
+  std::span<const std::uint32_t> prefix_key_;
+  bool has_vision_input_ = false;
+  std::size_t vision_last_end_offset_ = 0U;
+  QwenMropePositions vision_mrope_{};
+  std::optional<MetalBuffer> vision_encoded_;
   std::vector<std::uint32_t> pending_input_, mtp_committed_tokens_,
       last_mtp_round_committed_, committed_tokens_, pld_draft_,
       deferred_pld_tokens_;
@@ -11784,7 +11934,9 @@ NativeBackend::start(SubmitRequest request,
         request.prompt_tokens.size(), request.max_new_tokens);
     const auto start_exec_id =
         owner.session_execution_identity_for(start_rope);
-    auto prepared = owner.prefix_cache.prepare_match(request.prompt_tokens);
+    const auto key_tokens =
+        build_prefix_cache_tokens(request.prompt_tokens, request.vision_input.get());
+    auto prepared = owner.prefix_cache.prepare_match_u32(key_tokens);
     {
       std::scoped_lock payload_lock(owner.prefix_payload_mutex);
       owner.prefix_cache.drain_completed_archives();
@@ -14279,6 +14431,18 @@ void NativeBackend::populate_stats(StatsReport &stats) const {
   stats.mtp_shared_kv_pages =
       ar_program_ != nullptr ? std::uint64_t(ar_program_->mtp_shared_kv_pages)
                              : 0ULL;
+  if (ar_program_ != nullptr) {
+    stats.vision_max_pixels = ar_program_->config.vision_config.max_pixels;
+    stats.image_token_id = ar_program_->config.vision_config.image_token_id;
+    stats.vision_start_token_id =
+        ar_program_->config.vision_config.vision_start_token_id;
+    stats.vision_end_token_id =
+        ar_program_->config.vision_config.vision_end_token_id;
+    if (ar_program_->vision_engine != nullptr) {
+      stats.has_vision = true;
+      stats.vision_weight_bytes = ar_program_->vision_engine->weight_bytes();
+    }
+  }
 }
 
 std::uint64_t NativeBackend::resident_memory_bytes() const {

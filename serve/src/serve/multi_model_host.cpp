@@ -3,6 +3,7 @@
 #include "omlx_m5/artifact.h"
 #include "omlx_m5/engine.h"
 #include "omlx_m5/materialization.h"
+#include "omlx_m5/model_config.h"
 #include "serve/serve_backend.h"
 #include "serve/uds_sidecar_backend.h"
 
@@ -765,6 +766,32 @@ MultiModelHost::load_model(const ModelServeConfig &model_cfg,
     auto router = std::make_shared<EngineRouter>(
         backend, chat_template->metadata().eos_token_ids);
 
+    omlx::m5::QwenVisionConfig resolved_vision_cfg;
+    try {
+      auto qcfg = omlx::m5::load_qwen_model_config(model_dir / "config.json");
+      omlx::m5::apply_qwen_preprocessor_config(qcfg, model_dir);
+      resolved_vision_cfg = qcfg.vision_config;
+    } catch (...) {
+    }
+    StatsReport loaded_stats{};
+    try {
+      loaded_stats = backend->stats();
+    } catch (...) {
+    }
+    const bool vision_enabled = loaded_stats.has_vision;
+    std::int64_t resolved_vision_max_pixels = 2073600;
+    if (model_cfg.vision_max_pixels.has_value()) {
+      resolved_vision_max_pixels = std::clamp<std::int64_t>(
+          *model_cfg.vision_max_pixels, 65536LL, 16777216LL);
+    } else if (loaded_stats.vision_max_pixels > 0) {
+      resolved_vision_max_pixels = std::clamp<std::int64_t>(
+          loaded_stats.vision_max_pixels, 65536LL, 16777216LL);
+    } else if (resolved_vision_cfg.max_pixels > 0) {
+      resolved_vision_max_pixels = std::clamp<std::int64_t>(
+          resolved_vision_cfg.max_pixels, 65536LL, 16777216LL);
+    }
+    resolved_vision_cfg.max_pixels = resolved_vision_max_pixels;
+
     ModelInstance inst;
     inst.id = model_id;
     inst.api_alias = model_cfg.api_alias;
@@ -786,6 +813,9 @@ MultiModelHost::load_model(const ModelServeConfig &model_cfg,
     inst.thinking_effort_budgets = model_cfg.thinking_effort_budgets;
     inst.scale_profile = scale_profile;
     inst.source_config = model_cfg;
+    inst.vision_enabled = vision_enabled;
+    inst.vision_max_pixels = resolved_vision_max_pixels;
+    inst.vision_config = resolved_vision_cfg;
     auto added = add_model(std::move(inst));
     {
       std::lock_guard lock(models_mutex_);

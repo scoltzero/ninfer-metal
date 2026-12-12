@@ -2,6 +2,7 @@
 
 #include "omlx_m5/gpu_arbiter.h"
 #include "omlx_m5/uma_memory_arbiter.h"
+#include "omlx_m5/vision.h"
 #include "serve/chat_template.h"
 #include "serve/config.h"
 #include "serve/engine_router.h"
@@ -60,6 +61,10 @@ struct ModelInstance {
   std::map<std::string, std::int32_t> thinking_effort_budgets;
   ModelScaleProfile scale_profile{};
   ModelServeConfig source_config{};
+  // [VISION:Qwen-VL] Resolved multimodal capability and pixel budget.
+  bool vision_enabled = false;
+  std::int64_t vision_max_pixels = 2073600;
+  omlx::m5::QwenVisionConfig vision_config{};
 };
 
 using omlx::m5::compute_default_uma_memory_budget_bytes;

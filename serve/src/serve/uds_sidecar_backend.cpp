@@ -1,5 +1,6 @@
 #include "serve/uds_sidecar_backend.h"
 #include "omlx_m5/request_stats_json.h"
+#include "omlx_m5/vision_ipc.h"
 
 #include <nlohmann/json.hpp>
 
@@ -690,6 +691,7 @@ struct UdsSidecarBackend::Impl {
         {"spec_search", lo.spec_search},
         {"sampling_contract", lo.sampling_contract},
         {"memory_budget_bytes", lo.memory_budget_bytes},
+        {"vision_max_pixels", lo.vision_max_pixels},
         {"lora_adapter", lo.lora_adapter},
         {"lora_mode",
          lo.lora_mode.empty() ? std::string("merge") : lo.lora_mode},
@@ -1101,6 +1103,12 @@ std::uint64_t UdsSidecarBackend::submit(SubmitRequest request) {
         {"force_token_ids", budget->force_token_ids},
     };
   }
+  omlx::m5::vision_ipc::ScopedTempVisionFile vision_temp;
+  if (request.vision_input != nullptr && !request.vision_input->images.empty()) {
+    vision_temp = omlx::m5::vision_ipc::write_vision_payload_temp_file(
+        *request.vision_input);
+    params["vision_payload_path"] = vision_temp.path;
+  }
   const Json result = impl_->control_call("submit", params);
   const auto req_id = result.at("request_id").get<std::uint64_t>();
   {
@@ -1359,6 +1367,12 @@ StatsReport UdsSidecarBackend::stats() const {
       has_u64_field("kv_logical_max_pages");
   st.kv_physical_pool_pages = read_u64_field(res, "kv_physical_pool_pages");
   st.kv_logical_max_pages = read_u64_field(res, "kv_logical_max_pages");
+  st.has_vision = res.value("has_vision", false);
+  if (const auto it = res.find("vision_max_pixels");
+      it != res.end() && it->is_number_integer()) {
+    st.vision_max_pixels = it->get<std::int64_t>();
+  }
+  st.vision_weight_bytes = read_u64_field(res, "vision_weight_bytes");
   return st;
 }
 

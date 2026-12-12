@@ -40,6 +40,7 @@
 
 #include "omlx_m5/engine.h"
 #include "omlx_m5/request_stats_json.h"
+#include "omlx_m5/vision_ipc.h"
 
 #ifndef NINFER_METAL_DISPLAY_VERSION
 #define NINFER_METAL_DISPLAY_VERSION "miv-v0.02"
@@ -814,6 +815,20 @@ omlx::m5::LoadOptions load_options(const Json &value,
   parse_double_field("rope_yarn_mscale", result.rope_yarn_mscale);
   omlx::m5::check_rope_scaling_config(
       omlx::m5::load_options_rope_scaling_config(result));
+  if (value.contains("vision_max_pixels") &&
+      !value.at("vision_max_pixels").is_null()) {
+    const auto &node = value.at("vision_max_pixels");
+    if (!node.is_number_integer()) {
+      throw std::invalid_argument("vision_max_pixels must be an integer");
+    }
+    result.vision_max_pixels = node.get<std::int64_t>();
+    if (result.vision_max_pixels != 0 &&
+        (result.vision_max_pixels < 65536 ||
+         result.vision_max_pixels > 16777216)) {
+      throw std::invalid_argument(
+          "vision_max_pixels must be 0 or in [65536, 16777216]");
+    }
+  }
   return result;
 }
 
@@ -878,6 +893,13 @@ omlx::m5::SubmitRequest submit_request(const Json &value) {
   result.stop_token_seqs =
       value.value("stop_token_seqs", std::vector<std::vector<std::int32_t>>{});
   result.pin_prefix = value.value("pin_prefix", false);
+  if (const auto it = value.find("vision_payload_path");
+      it != value.end() && it->is_string() &&
+      !it->get_ref<const std::string &>().empty()) {
+    result.vision_input =
+        omlx::m5::vision_ipc::read_and_unlink_vision_payload_file(
+            it->get_ref<const std::string &>());
+  }
   return result;
 }
 
@@ -1044,6 +1066,9 @@ Json stats_json(const omlx::m5::StatsReport &value) {
       {"rope_yarn_active", value.rope_yarn_active},
       {"kv_physical_pool_pages", value.kv_physical_pool_pages},
       {"kv_logical_max_pages", value.kv_logical_max_pages},
+      {"has_vision", value.has_vision},
+      {"vision_max_pixels", value.vision_max_pixels},
+      {"vision_weight_bytes", value.vision_weight_bytes},
   };
 }
 
@@ -1438,7 +1463,8 @@ bool base_load_options_equal(const omlx::m5::LoadOptions &a,
              b.rope_yarn_original_max_position_embeddings &&
          a.rope_yarn_beta_fast == b.rope_yarn_beta_fast &&
          a.rope_yarn_beta_slow == b.rope_yarn_beta_slow &&
-         a.rope_yarn_mscale == b.rope_yarn_mscale;
+         a.rope_yarn_mscale == b.rope_yarn_mscale &&
+         a.vision_max_pixels == b.vision_max_pixels;
 }
 
 class Session final {

@@ -61,6 +61,7 @@ REQUIRED_METALLIBS = (
     "omlx_m5_qwen_forward.metallib",
     "omlx_m5_attention_exact.metallib",
     "omlx_m5_mtp_forward.metallib",
+    "omlx_m5_qwen_vision.metallib",
 )
 
 REQUIRED_NAX_METALLIBS = (

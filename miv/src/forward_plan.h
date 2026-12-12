@@ -31,6 +31,8 @@ enum class PatchPositionKind : std::uint8_t {
   LogicalRope = 0,
   ActiveKv = 1,
   ActiveKvEnd = 2,
+  RopeCoord = 3,
+  MropeDelta = 4,
 };
 struct Patch {
   U64 offset;
@@ -41,7 +43,8 @@ struct Patch {
 };
 inline U32 resolve_patch_value(const Patch &patch, U32 tokens,
                                U32 logical_rope_pos,
-                               U32 active_kv_pos) noexcept {
+                               U32 active_kv_pos,
+                               std::int64_t mrope_delta = 0) noexcept {
   if (!patch.position) {
     return tokens * patch.multiplier;
   }
@@ -52,6 +55,13 @@ inline U32 resolve_patch_value(const Patch &patch, U32 tokens,
     return active_kv_pos;
   case PatchPositionKind::ActiveKvEnd:
     return active_kv_pos + tokens;
+  case PatchPositionKind::RopeCoord: {
+    const std::int64_t v =
+        static_cast<std::int64_t>(logical_rope_pos) + mrope_delta;
+    return static_cast<U32>(v > 0 ? v : 0);
+  }
+  case PatchPositionKind::MropeDelta:
+    return static_cast<U32>(static_cast<std::int32_t>(mrope_delta));
   }
   return logical_rope_pos;
 }
@@ -535,10 +545,13 @@ public:
               std::vector<std::byte> value, std::optional<U32> tokens_word = {},
               std::optional<U32> position_word = {}, U32 multiplier = 1,
               std::optional<U32> active_kv_word = {},
-              std::optional<U32> active_kv_end_word = {}) {
+              std::optional<U32> active_kv_end_word = {},
+              std::optional<U32> rope_coord_word = {},
+              std::optional<U32> mrope_delta_word = {}) {
     const auto key = std::make_tuple(value, tokens_word, position_word,
                                      multiplier, active_kv_word,
-                                     active_kv_end_word);
+                                     active_kv_end_word, rope_coord_word,
+                                     mrope_delta_word);
     if (const auto found = dynamic_parameters.find(key);
         found != dynamic_parameters.end()) {
       command.dynamic_arguments.push_back(
@@ -563,6 +576,12 @@ public:
       profile.patches.push_back(
           {offset, *active_kv_end_word, true, 1,
            PatchPositionKind::ActiveKvEnd});
+    if (rope_coord_word)
+      profile.patches.push_back(
+          {offset, *rope_coord_word, true, 1, PatchPositionKind::RopeCoord});
+    if (mrope_delta_word)
+      profile.patches.push_back(
+          {offset, *mrope_delta_word, true, 1, PatchPositionKind::MropeDelta});
     return offset;
   }
 
@@ -640,6 +659,7 @@ private:
   std::unordered_map<BindingKey, U32, BindingKeyHash> binding_slots_;
   std::map<std::tuple<std::vector<std::byte>, std::optional<U32>,
                       std::optional<U32>, U32, std::optional<U32>,
+                      std::optional<U32>, std::optional<U32>,
                       std::optional<U32>>,
            U64>
       dynamic_parameters;

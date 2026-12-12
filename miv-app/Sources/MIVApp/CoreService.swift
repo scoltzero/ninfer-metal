@@ -53,6 +53,7 @@ final class CoreService: ObservableObject {
     private var fastPollTask: Task<Void, Never>?
     private var auxWarmupTask: Task<Void, Never>?
     private var generation = 0
+    private var inFlightRefresh: (version: Int, task: Task<Void, Never>)?
     private var lastSample: (time: TimeInterval, tokens: Double)?
     private static let defaultsKey = "coreSettings"
 
@@ -112,6 +113,8 @@ final class CoreService: ObservableObject {
 
     private func invalidateSnapshot(preservePendingTransitions: Bool = false) {
         generation += 1
+        inFlightRefresh?.task.cancel()
+        inFlightRefresh = nil
         health = nil
         models = []
         metrics = [:]
@@ -263,68 +266,85 @@ final class CoreService: ObservableObject {
             readLog()
             guard let process, process.isRunning, !isStopping, hasBoundListener else { return }
         }
+        if let active = inFlightRefresh, active.version == generation {
+            await active.task.value
+            if settings.mode == .managed { readLog() }
+            return
+        }
         guard !isRefreshing, let base = browserURL else { return }
         isRefreshing = true
         let version = generation
-        let key = settings.mode == .managed && apiKey.isEmpty ? MIVManagement.localMasterKey() : apiKey
-        let client = CoreConnection(base: base, key: key)
-        async let healthResult = result { try await client.health() }
-        async let modelsResult = result { try await client.models() }
-        async let metricsResult = result { try await client.metricsSnapshot() }
-        async let hasDashboard = client.dashboardAvailable()
-        let (h, m, stats, dashboard) = await (healthResult, modelsResult, metricsResult, hasDashboard)
-        guard generation == version else { return }
-        (health, healthError) = h
-        models = m.0 ?? []
-        modelsError = m.1
-        if let loading = h.0?.loadingModels {
-            var nextServer: [String: CoreModelTransition] = [:]
-            for item in loading {
-                nextServer[item.id] = item
-                if item.isActive || item.isFailed {
-                    pendingLocalTransitions.removeValue(forKey: item.id)
+        let task = Task { @MainActor [weak self] in
+            guard let self else { return }
+            defer {
+                if self.inFlightRefresh?.version == version {
+                    self.inFlightRefresh = nil
+                }
+                if self.generation == version {
+                    self.isRefreshing = false
                 }
             }
-            serverTransitions = nextServer
-            // Clear completed optimistic or stderr transitions once the HTTP snapshot reflects final state.
-            let liveIDs = Set(models.map(\.id))
-            let serverIDs = Set(nextServer.keys)
-            for (id, pending) in pendingLocalTransitions {
-                if pending.isLoading && liveIDs.contains(id) {
-                    pendingLocalTransitions.removeValue(forKey: id)
-                } else if pending.isUnloading && !liveIDs.contains(id) && !serverIDs.contains(id) {
-                    pendingLocalTransitions.removeValue(forKey: id)
-                }
-            }
-            for (id, st) in stderrTransitions {
-                if !serverIDs.contains(id) {
-                    if (st.isLoading || st.state == "ready") && liveIDs.contains(id) {
-                        stderrTransitions.removeValue(forKey: id)
-                    } else if st.isUnloading && !liveIDs.contains(id) {
-                        stderrTransitions.removeValue(forKey: id)
+            let key = self.settings.mode == .managed && self.apiKey.isEmpty ? MIVManagement.localMasterKey() : self.apiKey
+            let client = CoreConnection(base: base, key: key)
+            async let healthResult = self.result { try await client.health() }
+            async let modelsResult = self.result { try await client.models() }
+            async let metricsResult = self.result { try await client.metricsSnapshot() }
+            async let hasDashboard = client.dashboardAvailable()
+            let (h, m, stats, dashboard) = await (healthResult, modelsResult, metricsResult, hasDashboard)
+            guard !Task.isCancelled, self.generation == version else { return }
+            (self.health, self.healthError) = h
+            self.models = m.0 ?? []
+            self.modelsError = m.1
+            if let loading = h.0?.loadingModels {
+                var nextServer: [String: CoreModelTransition] = [:]
+                for item in loading {
+                    nextServer[item.id] = item
+                    if item.isActive || item.isFailed {
+                        self.pendingLocalTransitions.removeValue(forKey: item.id)
                     }
                 }
+                self.serverTransitions = nextServer
+                // Clear completed optimistic or stderr transitions once the HTTP snapshot reflects final state.
+                let liveIDs = Set(self.models.map(\.id))
+                let serverIDs = Set(nextServer.keys)
+                for (id, pending) in self.pendingLocalTransitions {
+                    if pending.isLoading && liveIDs.contains(id) {
+                        self.pendingLocalTransitions.removeValue(forKey: id)
+                    } else if pending.isUnloading && !liveIDs.contains(id) && !serverIDs.contains(id) {
+                        self.pendingLocalTransitions.removeValue(forKey: id)
+                    }
+                }
+                for (id, st) in self.stderrTransitions {
+                    if !serverIDs.contains(id) {
+                        if (st.isLoading || st.state == "ready") && liveIDs.contains(id) {
+                            self.stderrTransitions.removeValue(forKey: id)
+                        } else if st.isUnloading && !liveIDs.contains(id) {
+                            self.stderrTransitions.removeValue(forKey: id)
+                        }
+                    }
+                }
+                self.recomputeModelTransitions()
+                if !self.modelTransitions.isEmpty {
+                    self.ensureFastTransitionPolling()
+                }
             }
-            recomputeModelTransitions()
-            if !modelTransitions.isEmpty {
-                ensureFastTransitionPolling()
+            self.metrics = stats.0?.total ?? [:]
+            self.modelUsageCounters = stats.0?.perModel ?? [:]
+            self.metricsError = stats.1
+            let now = ProcessInfo.processInfo.systemUptime
+            self.outputRate = nil
+            if let tokens = self.metrics["ninfer_metal_generated_tokens_total"] {
+                if let previous = self.lastSample, tokens >= previous.tokens, now > previous.time {
+                    self.outputRate = (tokens - previous.tokens) / (now - previous.time)
+                }
+                self.lastSample = (now, tokens)
+            } else {
+                self.lastSample = nil
             }
+            self.dashboardAvailable = dashboard
         }
-        metrics = stats.0?.total ?? [:]
-        modelUsageCounters = stats.0?.perModel ?? [:]
-        metricsError = stats.1
-        let now = ProcessInfo.processInfo.systemUptime
-        outputRate = nil
-        if let tokens = metrics["ninfer_metal_generated_tokens_total"] {
-            if let previous = lastSample, tokens >= previous.tokens, now > previous.time {
-                outputRate = (tokens - previous.tokens) / (now - previous.time)
-            }
-            lastSample = (now, tokens)
-        } else {
-            lastSample = nil
-        }
-        dashboardAvailable = dashboard
-        isRefreshing = false
+        inFlightRefresh = (version, task)
+        await task.value
     }
 
     private func result<T>(_ load: () async throws -> T) async -> (T?, String?) {
@@ -815,6 +835,9 @@ extension CoreService {
             }
             if let kv = item.engine["kv_dtype"], !kv.isEmpty {
                 lines.append("kv_dtype = \"\(kv)\"")
+            }
+            if let vp = item.engine["vision_max_pixels"], let v = Int(vp) {
+                lines.append("vision_max_pixels = \(v)")
             }
         }
         lines.append("")

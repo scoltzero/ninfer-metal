@@ -1913,7 +1913,15 @@ struct ModelField: Identifiable {
                             ("resident", String(localized: "settings.engram.resident", defaultValue: "常驻统一内存"))]))
     ]
 
-    static let engine = overviewLoading + acceleration + kvAccel + advanced + miv
+    static let visionMaxPixelsField = ModelField(
+        "vision_max_pixels",
+        String(localized: "settings.miv.vision.field.max_pixels.label", defaultValue: "视觉输入最大像素"),
+        String(localized: "settings.miv.vision.field.max_pixels.detail", defaultValue: "控制单张图片预处理后的最大像素预算（65,536 – 16,777,216，默认 2,073,600）。像素越低视觉 token 越少、速度越快；越高细节越清晰。"),
+        .integer(65536...16777216)
+    )
+    static let overviewVision = [visionMaxPixelsField]
+
+    static let engine = overviewLoading + overviewVision + acceleration + kvAccel + advanced + miv
 
     static func typed(_ input: [String: String], fields: [ModelField]) throws -> [String: Any] {
         var result: [String: Any] = [:]
@@ -1991,4 +1999,27 @@ struct ModelField: Identifiable {
         }
         return result
     }
+}
+
+enum MIVVisionMaxPixelsPreset: Int, CaseIterable, Identifiable {
+    case p512K = 524_288
+    case p1M = 1_048_576
+    case p2M = 2_073_600
+    case p4M = 4_194_304
+
+    static let defaultPixels = MIVVisionMaxPixelsPreset.p2M.rawValue
+    static let validRange = 65_536...16_777_216
+
+    var id: Int { rawValue }
+
+    var title: String {
+        switch self {
+        case .p512K: return "512K"
+        case .p1M: return "1M"
+        case .p2M: return "2M（默认）"
+        case .p4M: return "4M"
+        }
+    }
+
+    var stringValue: String { String(rawValue) }
 }

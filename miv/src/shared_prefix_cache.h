@@ -1195,6 +1195,14 @@ public:
     return out;
   }
 
+  [[nodiscard]] static PreMatchedPrefix
+  prepare_match_u32(std::span<const std::uint32_t> prompt_u32) {
+    PreMatchedPrefix out;
+    out.prompt_u32.assign(prompt_u32.begin(), prompt_u32.end());
+    out.page_hashes = prefix_detail::compute_page_hashes(out.prompt_u32);
+    return out;
+  }
+
   [[nodiscard]] PreMatchedPrefix
   pre_match(std::string_view execution_identity, PreMatchedPrefix out,
             SamplingContract contract, bool prefer_mtp = false,

@@ -104,11 +104,13 @@ add_library(
   src/qwen4_ple.cpp
   src/qwen_memory.cpp
   src/qwen_program.cpp
+  src/qwen_vision.cpp
   src/safetensors.cpp
   src/state.cpp
   src/target_verify_gpu.cpp
   src/topology_profile.cpp
-  src/uma_memory_arbiter.cpp)
+  src/uma_memory_arbiter.cpp
+  src/vision_preprocess.mm)
 target_include_directories(
   omlx_m5_core_runtime
   PUBLIC
@@ -137,6 +139,9 @@ target_compile_options(
 target_link_libraries(
   omlx_m5_core_runtime
   PUBLIC
+  "-framework Accelerate"
+  "-framework CoreGraphics"
+  "-framework ImageIO"
   "-framework IOSurface"
   "-framework CoreFoundation"
   "-framework Foundation"
@@ -706,6 +711,14 @@ omlx_m5_compile_metallib(
     -Wno-c++17-extensions
   EXTRA_DEPENDS
     "${CMAKE_CURRENT_SOURCE_DIR}/kernels/rope_yarn_common.h")
+
+omlx_m5_compile_metallib(
+  omlx_m5_qwen_vision_metallib
+  "${CMAKE_CURRENT_SOURCE_DIR}/kernels/qwen_vision.metal"
+  "omlx_m5_qwen_vision.metallib"
+  "15.0"
+  EXTRA_FLAGS
+    -Wno-c++17-extensions)
 
 omlx_m5_compile_metallib(
   omlx_m5_attention_split_kv_metallib
@@ -2173,6 +2186,7 @@ add_dependencies(omlx_m5_qwen_forward_resources
   omlx_m5_qwen_forward_metallib omlx_m5_vocab_metallib omlx_m5_qmv_t1_metallib
   omlx_m5_qmm_small_t_metallib omlx_m5_qmm_broad_metallib omlx_m5_mxfp4_small_t_metallib
   omlx_m5_rmsnorm_projection_metallib omlx_m5_attention_postprocess_metallib
+  omlx_m5_qwen_vision_metallib
   omlx_m5_gdn_layer_metallib omlx_m5_mlp_metallib omlx_m5_moe_metallib)
 if(TARGET omlx_m5_mxfp4_nax_metallib)
   add_dependencies(omlx_m5_qwen_forward_resources omlx_m5_mxfp4_nax_metallib)
@@ -3030,6 +3044,7 @@ if(OMLX_M5_BUILD_NAX_METALLIB AND
      TARGET omlx_m5_mxfp4_nax_metallib AND
      TARGET omlx_m5_moe_nax_metallib AND
      TARGET omlx_m5_bf16_nax_metallib AND
+     TARGET omlx_m5_qwen_vision_metallib AND
      TARGET omlx_m5_w4a8_nax_metallib AND
      TARGET omlx_m5_w4a8_moe_nax_metallib AND
      TARGET omlx_m5_w4a4_nax_metallib AND
@@ -3068,6 +3083,7 @@ if(OMLX_M5_BUILD_NAX_METALLIB AND
       omlx_m5_mxfp4_nax_metallib
       omlx_m5_moe_nax_metallib
       omlx_m5_bf16_nax_metallib
+      omlx_m5_qwen_vision_metallib
       omlx_m5_w4a8_nax_metallib
       omlx_m5_w4a8_moe_nax_metallib
       omlx_m5_w4a4_nax_metallib
@@ -3318,4 +3334,63 @@ if(BUILD_TESTING AND TARGET omlx_m5_qwen_forward_metallib)
   add_dependencies(omlx_m5_qwen4_hc_ple_opt_tests omlx_m5_qwen_forward_metallib)
   add_test(NAME omlx_m5_qwen4_hc_ple_opt COMMAND omlx_m5_qwen4_hc_ple_opt_tests
     "${omlx_m5_qwen_forward_metallib_PATH}")
+endif()
+
+if(BUILD_TESTING AND TARGET omlx_m5_core_runtime)
+  add_executable(omlx_m5_vision_config_tests tests/vision_config_tests.cpp)
+  target_include_directories(omlx_m5_vision_config_tests PRIVATE
+    ${CMAKE_CURRENT_SOURCE_DIR}/src
+    ${OMLX_M5_THIRD_PARTY_INCLUDE_DIR})
+  target_compile_options(omlx_m5_vision_config_tests PRIVATE -Wall -Wextra -Wpedantic -Werror)
+  target_link_libraries(omlx_m5_vision_config_tests PRIVATE omlx_m5_core_runtime)
+  add_test(NAME omlx_m5_vision_config COMMAND omlx_m5_vision_config_tests)
+
+  add_executable(omlx_m5_vision_preprocess_tests tests/vision_preprocess_tests.mm)
+  target_include_directories(omlx_m5_vision_preprocess_tests PRIVATE
+    ${CMAKE_CURRENT_SOURCE_DIR}/src)
+  target_compile_options(omlx_m5_vision_preprocess_tests PRIVATE -fobjc-arc -Wall -Wextra -Wpedantic -Werror)
+  target_link_libraries(omlx_m5_vision_preprocess_tests PRIVATE
+    omlx_m5_core_runtime
+    "-framework CoreFoundation"
+    "-framework CoreGraphics"
+    "-framework ImageIO"
+    "-framework UniformTypeIdentifiers")
+  add_test(NAME omlx_m5_vision_preprocess COMMAND omlx_m5_vision_preprocess_tests)
+endif()
+
+if(BUILD_TESTING AND TARGET omlx_m5_qwen_vision_metallib)
+  add_executable(omlx_m5_qwen_vision_tests tests/qwen_vision_tests.cpp)
+  target_include_directories(omlx_m5_qwen_vision_tests PRIVATE
+    ${CMAKE_CURRENT_SOURCE_DIR}/src
+    ${OMLX_M5_THIRD_PARTY_INCLUDE_DIR})
+  target_compile_options(omlx_m5_qwen_vision_tests PRIVATE -Wall -Wextra -Wpedantic -Werror)
+  target_link_libraries(omlx_m5_qwen_vision_tests PRIVATE omlx_m5_core_runtime)
+  add_dependencies(omlx_m5_qwen_vision_tests omlx_m5_qwen_vision_metallib)
+  add_test(NAME omlx_m5_qwen_vision COMMAND omlx_m5_qwen_vision_tests
+    "${OMLX_M5_METAL_OUTPUT_DIR}")
+endif()
+
+if(BUILD_TESTING AND TARGET omlx_m5_qwen_forward_metallib AND
+   TARGET omlx_m5_attention_exact_metallib AND TARGET omlx_m5_qwen_vision_metallib)
+  add_executable(omlx_m5_vision_mrope_tests
+    tests/vision_mrope_tests.mm
+    ../serve/src/serve/tokenizer.cpp
+    ../serve/src/serve/unicode.cpp
+    third_party/utf8proc/utf8proc.c)
+  target_include_directories(omlx_m5_vision_mrope_tests PRIVATE
+    ${CMAKE_CURRENT_SOURCE_DIR}/src
+    ${CMAKE_SOURCE_DIR}/serve/src
+    ${OMLX_M5_THIRD_PARTY_INCLUDE_DIR})
+  target_compile_options(omlx_m5_vision_mrope_tests PRIVATE
+    -fobjc-arc -Wall -Wextra -Werror)
+  target_link_libraries(omlx_m5_vision_mrope_tests PRIVATE
+    omlx_m5_core_runtime
+    "-framework Foundation"
+    "-framework Metal")
+  add_dependencies(omlx_m5_vision_mrope_tests
+    omlx_m5_qwen_forward_metallib
+    omlx_m5_attention_exact_metallib
+    omlx_m5_qwen_vision_metallib)
+  add_test(NAME omlx_m5_vision_mrope COMMAND omlx_m5_vision_mrope_tests
+    "${OMLX_M5_METAL_OUTPUT_DIR}")
 endif()

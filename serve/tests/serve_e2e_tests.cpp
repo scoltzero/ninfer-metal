@@ -1,5 +1,6 @@
 #include "omlx_m5/engine.h"
 #include "omlx_m5/request_stats_json.h"
+#include "omlx_m5/vision_ipc.h"
 #include "serve/chat_template.h"
 #include "serve/c_bridge.h"
 #include "serve/config.h"
@@ -9882,6 +9883,404 @@ void test_qwen4_multiturn_tool_l3_postdecode_splice_e2e() {
   cleanup();
 }
 
+std::string make_tiny_png_b64_e2e() {
+  constexpr int W = 32, H = 32;
+  std::vector<std::uint8_t> raw;
+  raw.reserve(H * (1 + W * 3));
+  for (int y = 0; y < H; ++y) {
+    raw.push_back(0);
+    for (int x = 0; x < W; ++x) {
+      raw.push_back(220);
+      raw.push_back(40);
+      raw.push_back(40);
+    }
+  }
+  std::vector<std::uint8_t> zdata;
+  zdata.push_back(0x78);
+  zdata.push_back(0x01);
+  const std::uint16_t len = static_cast<std::uint16_t>(raw.size());
+  const std::uint16_t nlen = static_cast<std::uint16_t>(~len);
+  zdata.push_back(0x01); // BFINAL=1, BTYPE=00 (stored)
+  zdata.push_back(static_cast<std::uint8_t>(len & 0xFF));
+  zdata.push_back(static_cast<std::uint8_t>((len >> 8) & 0xFF));
+  zdata.push_back(static_cast<std::uint8_t>(nlen & 0xFF));
+  zdata.push_back(static_cast<std::uint8_t>((nlen >> 8) & 0xFF));
+  zdata.insert(zdata.end(), raw.begin(), raw.end());
+  std::uint32_t s1 = 1, s2 = 0;
+  for (std::uint8_t b : raw) {
+    s1 = (s1 + b) % 65521U;
+    s2 = (s2 + s1) % 65521U;
+  }
+  const std::uint32_t adler = (s2 << 16) | s1;
+  for (int s = 24; s >= 0; s -= 8)
+    zdata.push_back(static_cast<std::uint8_t>((adler >> s) & 0xFF));
+
+  std::vector<std::uint8_t> png = {0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A};
+  auto push_be32 = [&](std::vector<std::uint8_t> &dst, std::uint32_t v) {
+    for (int s = 24; s >= 0; s -= 8)
+      dst.push_back(static_cast<std::uint8_t>((v >> s) & 0xFF));
+  };
+  auto crc32 = [](const std::uint8_t *p, std::size_t n) {
+    std::uint32_t c = 0xFFFFFFFFU;
+    for (std::size_t i = 0; i < n; ++i) {
+      c ^= p[i];
+      for (int k = 0; k < 8; ++k)
+        c = (c & 1U) ? ((c >> 1) ^ 0xEDB88320U) : (c >> 1);
+    }
+    return c ^ 0xFFFFFFFFU;
+  };
+  auto add_chunk = [&](const char tag[4], const std::vector<std::uint8_t> &d) {
+    push_be32(png, static_cast<std::uint32_t>(d.size()));
+    const std::size_t ts = png.size();
+    png.insert(png.end(), tag, tag + 4);
+    png.insert(png.end(), d.begin(), d.end());
+    push_be32(png, crc32(png.data() + ts, 4 + d.size()));
+  };
+  std::vector<std::uint8_t> ihdr;
+  push_be32(ihdr, W);
+  push_be32(ihdr, H);
+  ihdr.push_back(8);
+  ihdr.push_back(2);
+  ihdr.push_back(0);
+  ihdr.push_back(0);
+  ihdr.push_back(0);
+  add_chunk("IHDR", ihdr);
+  add_chunk("IDAT", zdata);
+  add_chunk("IEND", {});
+
+  static constexpr char kB64[] =
+      "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+  std::string b64;
+  b64.reserve(((png.size() + 2) / 3) * 4);
+  for (std::size_t i = 0; i < png.size(); i += 3) {
+    const std::uint32_t v =
+        (std::uint32_t(png[i]) << 16) |
+        (i + 1 < png.size() ? (std::uint32_t(png[i + 1]) << 8) : 0U) |
+        (i + 2 < png.size() ? std::uint32_t(png[i + 2]) : 0U);
+    b64.push_back(kB64[(v >> 18) & 63U]);
+    b64.push_back(kB64[(v >> 12) & 63U]);
+    b64.push_back(i + 1 < png.size() ? kB64[(v >> 6) & 63U] : '=');
+    b64.push_back(i + 2 < png.size() ? kB64[v & 63U] : '=');
+  }
+  return b64;
+}
+
+void test_qwen_vl_multimodal_bridge_and_config() {
+  // 1) vision_max_pixels CLI + TOML validation and LoadOptions forwarding
+  {
+    std::string argv0 = "ninfer-metal-serve";
+    std::string f1 = "--no-default-config";
+    std::string f2 = "--model-dir";
+    std::string f3 = "/tmp";
+    std::string f4 = "--vision-max-pixels";
+    std::string f5 = "1048576";
+    char *argv[] = {argv0.data(), f1.data(), f2.data(), f3.data(), f4.data(), f5.data()};
+    const auto cfg = parse_serve_config(6, argv);
+    check(cfg.vision_max_pixels == 1048576, "CLI --vision-max-pixels not parsed");
+    check(to_load_options(cfg).vision_max_pixels == 1048576,
+          "LoadOptions::vision_max_pixels mismatch");
+
+    auto toml_ok = parse_serve_toml_string(
+        "[[models]]\nid = \"vlm\"\nmodel_dir = \"/tmp\"\nvision_max_pixels = 4194304\n");
+    check(toml_ok.models.size() == 1U &&
+              toml_ok.models[0].vision_max_pixels == 4194304,
+          "TOML vision_max_pixels mismatch");
+
+    for (const char *bad : {"65535", "16777217"}) {
+      bool threw = false;
+      try {
+        (void)parse_serve_toml_string(
+            std::string("[[models]]\nid = \"vlm\"\nmodel_dir = \"/tmp\"\n"
+                        "vision_max_pixels = ") + bad + "\n");
+      } catch (const std::invalid_argument &) {
+        threw = true;
+      }
+      check(threw, "out-of-range vision_max_pixels must throw");
+    }
+  }
+
+  // 2) vision_ipc binary serialize/deserialize + immediate unlink cleanup
+  {
+    VisionRequestInput vin;
+    PreprocessedVisionImage im;
+    im.sha256.fill(0x5AU);
+    im.grid_t = 1;
+    im.grid_h = 2;
+    im.grid_w = 2;
+    im.patches_bf16 = {0x3C00U, 0x4000U, 0x4200U, 0x4400U};
+    vin.images.push_back(im);
+    vin.spans.push_back(VisionImageSpan{0U, 10U, 4U});
+    auto tmp = omlx::m5::vision_ipc::write_vision_payload_temp_file(vin);
+    const std::string p = tmp.path;
+    check(std::filesystem::exists(p), "vision_ipc temp file not created");
+    auto loaded = omlx::m5::vision_ipc::read_and_unlink_vision_payload_file(p);
+    check(!std::filesystem::exists(p),
+          "vision_ipc reader must immediately unlink temp file");
+    tmp.release();
+    check(loaded != nullptr && loaded->images.size() == 1U &&
+              loaded->images[0].sha256 == im.sha256 &&
+              loaded->images[0].patches_bf16 == im.patches_bf16 &&
+              loaded->spans.size() == 1U && loaded->spans[0].token_offset == 10U,
+          "vision_ipc roundtrip mismatch");
+  }
+
+  // 3) Full ServeHttpServer multimodal bridge across all 3 APIs + 400 URL check
+  Json vocab = Json::object();
+  for (int b = 0; b < 256; ++b) vocab[byte_to_gpt2_utf8(b)] = b;
+  vocab[byte_to_gpt2_utf8('\n') + byte_to_gpt2_utf8('\n')] = 300;
+  auto mk_added = [](int id, const char *c) {
+    return Json{{"id", id}, {"content", c}, {"single_word", false},
+                {"lstrip", false}, {"rstrip", false}, {"normalized", false},
+                {"special", true}};
+  };
+  Json tok_json = {
+      {"version", "1.0"},
+      {"normalizer", {{"type", "NFC"}}},
+      {"pre_tokenizer",
+       {{"type", "Sequence"},
+        {"pretokenizers",
+         Json::array(
+             {{{"type", "Split"},
+               {"pattern",
+                {{"Regex",
+                  R"((?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\r\n\p{L}\p{N}]?[\p{L}\p{M}]+|\p{N}| ?[^\s\p{L}\p{M}\p{N}]+[\r\n]*|\s*[\r\n]+|\s+(?!\S)|\s+)"}}},
+               {"behavior", "Isolated"},
+               {"invert", false}},
+              {{"type", "ByteLevel"},
+               {"add_prefix_space", false},
+               {"trim_offsets", true},
+               {"use_regex", false}}})}}},
+      {"decoder", {{"type", "ByteLevel"}}},
+      {"post_processor", nullptr},
+      {"added_tokens", Json::array({mk_added(290, "<|im_start|>"), mk_added(291, "<|im_end|>"),
+                                    mk_added(292, "<|vision_start|>"), mk_added(293, "<|vision_end|>"),
+                                    mk_added(294, "<|image_pad|>"), mk_added(301, "ok")})},
+      {"model",
+       {{"type", "BPE"},
+        {"dropout", nullptr},
+        {"unk_token", nullptr},
+        {"continuing_subword_prefix", ""},
+        {"end_of_word_suffix", ""},
+        {"byte_fallback", false},
+        {"ignore_merges", false},
+        {"vocab", std::move(vocab)},
+        {"merges", Json::array()}}},
+  };
+  auto tokenizer = std::make_shared<Tokenizer>(TokenizerResources{
+      .tokenizer_json = tok_json.dump(),
+      .tokenizer_config_json = "{}",
+  });
+  const std::string tmpl_src =
+      "{%- for m in messages -%}"
+      "<|im_start|>{{ m.role }}\n"
+      "{%- if m.content is string -%}{{ m.content }}"
+      "{%- else -%}{%- for p in m.content -%}{{ p.text or '' }}{%- endfor -%}{%- endif -%}"
+      "<|im_end|>\n"
+      "{%- endfor -%}"
+      "{%- if add_generation_prompt -%}<|im_start|>assistant\n{%- endif -%}";
+  ChatTemplateMetadata meta;
+  meta.source_name = "vlm_test_tmpl";
+  meta.eos_token = "<|im_end|>";
+  meta.eos_token_ids = {291};
+  meta.max_position_embeddings = 8192;
+  auto chat_tmpl = std::make_shared<ChatTemplate>(
+      ChatTemplate::from_source(tmpl_src, meta.source_name, meta));
+
+  auto backend = std::make_shared<RecordingServeBackend>();
+  auto host = std::make_shared<MultiModelHost>(8ULL << 30);
+  QwenVisionConfig vcfg;
+  vcfg.enabled = true;
+  vcfg.spatial_merge_size = 2;
+  vcfg.patch_size = 16;
+  vcfg.temporal_patch_size = 2;
+  vcfg.min_pixels = 65536;
+  vcfg.max_pixels = 2073600;
+  vcfg.vision_start_token_id = 292;
+  vcfg.vision_end_token_id = 293;
+  vcfg.image_token_id = 294;
+  host->add_model(ModelInstance{
+      .id = "qwen3.8-27b-vlm",
+      .provider_id = "io.ninfer.metal",
+      .backend_mode = "inproc",
+      .router = std::make_shared<EngineRouter>(backend, std::vector<std::int32_t>{291}),
+      .tokenizer = tokenizer,
+      .chat_template = chat_tmpl,
+      .max_context = 8192,
+      .max_concurrency = 2,
+      .vision_enabled = true,
+      .vision_max_pixels = 2073600,
+      .vision_config = vcfg,
+  });
+
+  ServeConfig scfg;
+  scfg.host = "127.0.0.1";
+  scfg.port = 0;
+  ServeHttpServer server(scfg, host);
+  const int port = server.bind();
+  check(port > 0, "vlm serve bind failed");
+  std::thread th([&] { server.listen_after_bind(); });
+  const auto cleanup = [&] {
+    server.stop();
+    if (th.joinable()) th.join();
+    host->stop_all();
+  };
+
+  try {
+    httplib::Client client("127.0.0.1", port);
+    client.set_read_timeout(15, 0);
+
+    // A) /v1/models advertises VLM capability & vision_max_pixels
+    auto rm = client.Get("/v1/models");
+    check(rm && rm->status == 200, "GET /v1/models failed");
+    const Json mlist = Json::parse(rm->body);
+    const Json &mobj = mlist.at("data").at(0);
+    check(mobj.value("model_type", "") == "vlm" &&
+              mobj.value("vision_enabled", false) &&
+              mobj.value("vision_max_pixels", 0LL) == 2073600LL &&
+              mobj.at("modalities").at("input") == Json::array({"text", "image"}),
+          "/v1/models did not advertise VLM modalities and vision_max_pixels");
+
+    const std::string png_b64 = make_tiny_png_b64_e2e();
+    const std::string data_uri = "data:image/png;base64," + png_b64;
+
+    auto assert_has_vision_tokens = [&](const SubmitRequest &req, const char *label) {
+      check(req.vision_input != nullptr && req.vision_input->images.size() == 1U &&
+                req.vision_input->spans.size() == 1U,
+            std::string(label) + ": missing vision_input or span");
+      const auto &sp = req.vision_input->spans[0];
+      check(sp.token_count >= 16U && sp.token_offset > 0U &&
+                sp.token_offset + sp.token_count < req.prompt_tokens.size(),
+            std::string(label) + ": invalid visual span bounds");
+      check(req.prompt_tokens[sp.token_offset - 1U] == 292 &&
+                req.prompt_tokens[sp.token_offset + sp.token_count] == 293,
+            std::string(label) + ": missing <|vision_start|>/<|vision_end|> framing");
+      for (std::size_t k = 0; k < sp.token_count; ++k) {
+        check(req.prompt_tokens[sp.token_offset + k] == 294,
+              std::string(label) + ": expected <|image_pad|> inside span");
+      }
+    };
+
+    // B) OpenAI /v1/chat/completions with data:image/png;base64,...
+    {
+      Json req = {
+          {"model", "qwen3.8-27b-vlm"},
+          {"messages", Json::array({
+              {{"role", "user"},
+               {"content", Json::array({
+                   {{"type", "image_url"}, {"image_url", {{"url", data_uri}}}},
+                   {{"type", "text"}, {"text", "Describe"}}
+               })}}
+          })},
+      };
+      auto r = client.Post("/v1/chat/completions", req.dump(), "application/json");
+      check(r && r->status == 200,
+            "VLM /v1/chat/completions failed status=" +
+                (r ? std::to_string(r->status) : std::string("null")) +
+                " body=" + (r ? r->body : std::string{}));
+      const auto recs = backend->recorded();
+      check(recs.size() == 1U, "expected 1 recorded request");
+      assert_has_vision_tokens(recs.back(), "/v1/chat/completions");
+    }
+
+    // C) Anthropic /v1/messages with nested tool_result image + cache_control
+    {
+      Json req = {
+          {"model", "qwen3.8-27b-vlm"},
+          {"max_tokens", 128},
+          {"messages", Json::array({
+              {{"role", "user"}, {"content", "Call view"}},
+              {{"role", "assistant"},
+               {"content", Json::array({
+                   {{"type", "tool_use"}, {"id", "tu1"}, {"name", "view"}, {"input", Json::object()}}
+               })}},
+              {{"role", "user"},
+               {"content", Json::array({
+                   {{"type", "tool_result"},
+                    {"tool_use_id", "tu1"},
+                    {"content", Json::array({
+                        {{"type", "text"}, {"text", "Screenshot:"}},
+                        {{"type", "image"},
+                         {"source", {{"type", "base64"}, {"media_type", "image/png"}, {"data", png_b64}}}}
+                    })},
+                    {"cache_control", {{"type", "ephemeral"}}}}
+               })}}
+          })},
+      };
+      auto r = client.Post("/v1/messages", req.dump(), "application/json");
+      check(r && r->status == 200, "VLM /v1/messages nested tool_result failed");
+      const auto recs = backend->recorded();
+      check(recs.size() == 2U, "expected 2 recorded requests");
+      assert_has_vision_tokens(recs.back(), "/v1/messages tool_result");
+      // Checkpoint offset must lie strictly AFTER the expanded visual span!
+      const auto &sp = recs.back().vision_input->spans[0];
+      check(!recs.back().checkpoint_targets.empty(),
+            "/v1/messages cache_control missing checkpoint");
+      for (const auto &cp : recs.back().checkpoint_targets) {
+        if (cp.token_offset > 0) {
+          check(cp.token_offset > sp.token_offset + sp.token_count,
+                "checkpoint offset was not shifted past expanded image span");
+        }
+      }
+    }
+
+    // D) OpenAI /v1/responses with input_image
+    {
+      Json req = {
+          {"model", "qwen3.8-27b-vlm"},
+          {"input", Json::array({
+              {{"type", "message"},
+               {"role", "user"},
+               {"content", Json::array({
+                   {{"type", "input_text"}, {"text", "What is in this image?"}},
+                   {{"type", "input_image"}, {"image_url", data_uri}}
+               })}}
+          })},
+      };
+      auto r = client.Post("/v1/responses", req.dump(), "application/json");
+      check(r && r->status == 200, "VLM /v1/responses failed");
+      const auto recs = backend->recorded();
+      check(recs.size() == 3U, "expected 3 recorded requests");
+      assert_has_vision_tokens(recs.back(), "/v1/responses");
+    }
+
+    // E) Remote https:// URL & Anthropic url source -> HTTP 400 unsupported_image_url
+    {
+      Json chat_url = {
+          {"model", "qwen3.8-27b-vlm"},
+          {"messages", Json::array({
+              {{"role", "user"},
+               {"content", Json::array({
+                   {{"type", "image_url"}, {"image_url", {{"url", "https://example.com/a.png"}}}}
+               })}}
+          })},
+      };
+      auto r1 = client.Post("/v1/chat/completions", chat_url.dump(), "application/json");
+      check(r1 && r1->status == 400 &&
+                r1->body.find("unsupported_image_url") != std::string::npos,
+            "Chat remote URL must return HTTP 400 unsupported_image_url");
+
+      Json anth_url = {
+          {"model", "qwen3.8-27b-vlm"},
+          {"max_tokens", 64},
+          {"messages", Json::array({
+              {{"role", "user"},
+               {"content", Json::array({
+                   {{"type", "image"}, {"source", {{"type", "url"}, {"url", "https://example.com/a.png"}}}}
+               })}}
+          })},
+      };
+      auto r2 = client.Post("/v1/messages", anth_url.dump(), "application/json");
+      check(r2 && r2->status == 400 &&
+                r2->body.find("unsupported_image_url") != std::string::npos,
+            "Anthropic URL source must return HTTP 400 unsupported_image_url");
+    }
+  } catch (...) {
+    cleanup();
+    throw;
+  }
+  cleanup();
+}
+
 void test_codex_claude_high_compat_e2e() {
   auto assets = build_synthetic_assets();
   auto backend = std::make_shared<RecordingServeBackend>();
@@ -10507,6 +10906,11 @@ int main(int argc, char **argv) {
     test_qwen4_multiturn_tool_l3_postdecode_splice_e2e();
     std::cout << "[serve_e2e] PASS: Qwen4/Flash-Next multi-turn XML tool_call "
                  "L3 canonical splice + <system-reminder> PostDecode 100% prefix parity\n";
+
+    test_qwen_vl_multimodal_bridge_and_config();
+    std::cout << "[serve_e2e] PASS: Qwen-VL multimodal bridge (/v1/models, "
+                 "/v1/chat/completions, /v1/messages + nested tool_result, "
+                 "/v1/responses, HTTP 400 remote URL, vision_max_pixels & vision_ipc)\n";
 
     if (argc > 2 && std::string_view(argv[2]).size() > 0) {
       const std::filesystem::path mock_bin(argv[2]);

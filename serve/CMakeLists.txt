@@ -149,7 +149,8 @@ target_include_directories(
   ${CMAKE_CURRENT_SOURCE_DIR}/src
   PRIVATE
   ${CMAKE_CURRENT_BINARY_DIR}/generated
-  ${CMAKE_CURRENT_SOURCE_DIR}/rust/miv-gateway/include)
+  ${CMAKE_CURRENT_SOURCE_DIR}/rust/miv-gateway/include
+  ${_miv_root}/src)
 target_include_directories(
   omlx_m5_serve_lib
   SYSTEM PUBLIC

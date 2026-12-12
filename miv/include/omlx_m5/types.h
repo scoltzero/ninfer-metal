@@ -16,6 +16,7 @@
 #include <vector>
 
 #include "omlx_m5/kv_accel.h"
+#include "omlx_m5/vision.h"
 #include "../../kernels/spec_tree_shared.h"
 
 namespace omlx::m5 {
@@ -409,6 +410,8 @@ struct LoadOptions {
 
   bool prefix_cache_nvme_spill = true;
   bool prefix_cache_persist_on_shutdown = true;
+  // [VISION:Qwen-VL] Per-model maximum input pixel budget (0 = model default 2073600).
+  std::int64_t vision_max_pixels = 0;
   std::shared_ptr<GpuExecutionArbiter> gpu_arbiter;
   std::shared_ptr<UmaMemoryArbiter> uma_arbiter;
 };
@@ -559,6 +562,8 @@ struct SubmitRequest {
   std::vector<PrefixCheckpointTarget> checkpoint_targets;
   std::shared_ptr<GrammarConstraint> grammar_constraint;
   std::optional<PromptLookupMode> prompt_lookup;
+  // [VISION:Qwen-VL] Preprocessed images + prompt token spans (nullptr for text-only).
+  std::shared_ptr<const VisionRequestInput> vision_input;
 };
 
 struct DraftPositionStats {
@@ -811,6 +816,14 @@ struct StatsReport {
   std::uint64_t uma_pinned_bytes = 0;
   std::uint64_t uma_warm_reclaimable_bytes = 0;
   std::uint64_t uma_free_headroom_bytes = 0;
+
+  // [VISION:Qwen-VL] Multimodal capability and per-model pixel budget.
+  bool has_vision = false;
+  std::int64_t vision_max_pixels = 0;
+  std::uint64_t vision_weight_bytes = 0;
+  std::int32_t image_token_id = -1;
+  std::int32_t vision_start_token_id = -1;
+  std::int32_t vision_end_token_id = -1;
 };
 
 using RuntimeStats = StatsReport;

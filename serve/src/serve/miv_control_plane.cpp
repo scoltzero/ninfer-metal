@@ -491,6 +491,13 @@ void add_runtime_settings(Json &model, const StatsReport &stats) {
     model["max_context"] =
         std::min(model.at("max_context").get<int>(), stats.max_context);
   }
+  model["vision_enabled"] = stats.has_vision;
+  if (stats.vision_max_pixels > 0) {
+    model["vision_max_pixels"] = stats.vision_max_pixels;
+  }
+  if (stats.vision_weight_bytes > 0) {
+    model["vision_weight_bytes"] = stats.vision_weight_bytes;
+  }
 }
 
 Json transition_object(const ModelTransitionState &t) {
@@ -1903,11 +1910,14 @@ nlohmann::json MivControlPlane::build_model_object(const ModelInstance &m) const
   const ThinkingCapabilities thinking_caps = resolve_thinking_capabilities(m);
   const std::string lower_provider = to_lower_ascii(m.provider_id);
   const bool is_vlm =
+      m.vision_enabled ||
       (m.generation_defaults.is_object() &&
        m.generation_defaults.value("model_type", "") == "vlm") ||
       (m.backend_mode == "sidecar" &&
        (lower_provider.find("vlm") != std::string::npos ||
         lower_provider.find("vision") != std::string::npos));
+  result["vision_enabled"] = is_vlm;
+  result["vision_max_pixels"] = m.vision_max_pixels;
   result["model_type"] = is_vlm ? "vlm" : "llm";
   result["modalities"] = {
       {"input", is_vlm ? Json::array({"text", "image"}) : Json::array({"text"})},
@@ -2356,6 +2366,9 @@ MivControlResponse MivControlPlane::handle_validate_config_toml(
       };
       if (m.prefix_cache_gb.has_value()) {
         entry["prefix_cache_gb"] = *m.prefix_cache_gb;
+      }
+      if (m.vision_max_pixels.has_value()) {
+        entry["vision_max_pixels"] = *m.vision_max_pixels;
       }
       models_preview.push_back(std::move(entry));
     }

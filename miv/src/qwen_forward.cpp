@@ -1754,14 +1754,14 @@ public:
 
     if (attention_positions.buffer == nullptr && c.full_attention_layers() > 0 &&
         (sage2_enabled_ || prefill_options_.cache_blend ||
-         kv_accel_decoupled_ || tree_verify_enabled_)) {
+         kv_accel_decoupled_ || tree_verify_enabled_ || c.has_vision())) {
       const U64 ap_bytes = mul(workspace_rows_, 4U);
       auto ap_buf = std::make_unique<MetalBuffer>(context.make_buffer(ap_bytes));
       attention_positions = Ref{ap_buf.get(), 0, ap_bytes};
       track_extra_workspace("prefill_attention_positions", *ap_buf);
       buffers.push_back(std::move(ap_buf));
     }
-    if ((kv_accel_decoupled_ || tree_verify_enabled_) &&
+    if ((kv_accel_decoupled_ || tree_verify_enabled_ || c.has_vision()) &&
         c.full_attention_layers() > 0) {
       const U64 ap_bytes = mul(workspace_rows_, 4U);
       auto akv_buf = std::make_unique<MetalBuffer>(context.make_buffer(ap_bytes));
@@ -2503,6 +2503,34 @@ public:
       ap.profiles.clear();
     for (auto &pp : prefill_pipe_)
       pp.profiles.clear();
+    mm_profiles_.clear();
+    mm_trunk_profiles_.clear();
+    if (mm_vision_idx_buf_.buffer == nullptr && config.has_vision() &&
+        std::filesystem::is_regular_file(libraries /
+                                         "omlx_m5_qwen_vision.metallib")) {
+      auto vidx_buf = std::make_unique<MetalBuffer>(
+          context.make_buffer(mul(workspace_rows_, 4U)));
+      vidx_buf->zero();
+      mm_vision_idx_buf_ = Ref{vidx_buf.get(), 0, mul(workspace_rows_, 4U)};
+      track_extra_workspace("mm_vision_token_idx", *vidx_buf);
+      buffers.push_back(std::move(vidx_buf));
+
+      auto mcfg_buf = std::make_unique<MetalBuffer>(context.make_buffer(16ULL));
+      mcfg_buf->zero();
+      mm_mrope_cfg_buf_ = Ref{mcfg_buf.get(), 0, 16ULL};
+      track_extra_workspace("mm_mrope_cfg", *mcfg_buf);
+      buffers.push_back(std::move(mcfg_buf));
+
+      auto vph_buf = std::make_unique<MetalBuffer>(context.make_buffer(64ULL));
+      vph_buf->zero();
+      mm_vision_placeholder_ = Ref{vph_buf.get(), 0, 64ULL};
+      buffers.push_back(std::move(vph_buf));
+
+      auto mph_buf = std::make_unique<MetalBuffer>(context.make_buffer(64ULL));
+      mph_buf->zero();
+      mm_mrope_pos_placeholder_ = Ref{mph_buf.get(), 0, 64ULL};
+      buffers.push_back(std::move(mph_buf));
+    }
 
     for (U32 capacity : {1U, 2U, 4U, 8U, 12U, 16U, 24U, 32U, 64U, 128U, 256U,
                          512U, 576U, 768U, 1024U, 2048U, 4096U, 8192U}) {
@@ -2848,6 +2876,32 @@ public:
                             /*include_pipe_slot1=*/false);
             }
           }
+        }
+      }
+    }
+    if (mm_vision_idx_buf_.buffer != nullptr) {
+      const U32 mm_max_cap = std::min(max_context, workspace_rows_);
+      std::vector<U32> mm_caps;
+      for (U32 c_cand : {8U, 64U, 256U, 1024U, mm_max_cap}) {
+        const U32 cap = std::min(c_cand, mm_max_cap);
+        if (cap > 0U &&
+            (mm_caps.empty() || mm_caps.back() != cap)) {
+          mm_caps.push_back(cap);
+        }
+      }
+      if (mm_caps.empty() && mm_max_cap > 0U) {
+        mm_caps.push_back(mm_max_cap);
+      }
+      for (const U32 cap : mm_caps) {
+        mm_profiles_.push_back(compile(cap, false, false, 0U, false, {}, {},
+                                       {}, ".mm", /*trunk_only=*/false, {},
+                                       std::nullopt, {}, nullptr, false, {}, {},
+                                       false, /*multimodal=*/true));
+        if (cap >= 64U || cap == mm_max_cap) {
+          mm_trunk_profiles_.push_back(compile(
+              cap, false, false, 0U, false, {}, {}, {}, ".mm.trunk",
+              /*trunk_only=*/true, {}, std::nullopt, {}, nullptr, false, {}, {},
+              false, /*multimodal=*/true));
         }
       }
     }
@@ -6185,17 +6239,21 @@ public:
     const bool exact_attention =
         attention_policy == omlx::m5::AttentionNumericPolicy::RowExactV1;
     const bool decoupled = kv_accel_decoupled_ || compiling_tree_verify_;
+    const bool decoupled_rope_kv =
+        decoupled ||
+        (c.has_vision() && (custom_active_kv_pos.buffer != nullptr ||
+                            active_kv_positions.buffer != nullptr));
     const Ref yarn_ref = custom_rope_yarn_table.buffer ? custom_rope_yarn_table
                                                        : rope_yarn_table_ref_;
     const bool use_yarn = rope_yarn_enabled_ && (yarn_ref.buffer != nullptr);
     const Ref kv_pos_ref =
-        decoupled
+        decoupled_rope_kv
             ? (custom_active_kv_pos.buffer ? custom_active_kv_pos
                                            : active_kv_positions)
             : attn_pos_ref;
     auto *kv_pos_patches =
-        (decoupled && active_kv_patches != nullptr) ? active_kv_patches
-                                                    : pos_patches;
+        (decoupled_rope_kv && active_kv_patches != nullptr) ? active_kv_patches
+                                                            : pos_patches;
     const U32 pos_init = pos_placeholder.value_or(0U);
     const std::optional<U32> tok_word_post =
         dynamic_tokens ? std::optional<U32>{4U} : std::optional<U32>{};
@@ -6229,21 +6287,24 @@ public:
                                     U32(c.num_key_value_heads),
                                     U32(c.head_dim));
     const bool fuse_qk_kv_append_t1 =
-        !compiling_verify_exact_t1_ && !c.is_qwen4_exp && (t == 1U) &&
-        dynamic_tokens && !pos_placeholder.has_value() && exact_attention &&
+        !compiling_multimodal_ && !compiling_verify_exact_t1_ &&
+        !c.is_qwen4_exp && (t == 1U) && dynamic_tokens &&
+        !pos_placeholder.has_value() && exact_attention &&
         (slot_kv_fmt == KvStorageFormat::BFloat16) &&
         (attn_pos_ref.buffer != nullptr) &&
-        (!decoupled || kv_pos_ref.buffer != nullptr) &&
+        (!decoupled_rope_kv || kv_pos_ref.buffer != nullptr) &&
         !inspect_tensors_workspace && ((c.head_dim % 2U) == 0U);
     const bool fuse_qk_kv_append_affine4_tree =
-        compiling_tree_verify_ && !compiling_verify_exact_t1_ &&
-        !c.is_qwen4_exp && affine4_nax_ok && (t <= 16U) && dynamic_tokens &&
-        !pos_placeholder.has_value() && (kv_pos_ref.buffer != nullptr) &&
-        !inspect_tensors_workspace && (c.head_dim == 256);
+        !compiling_multimodal_ && compiling_tree_verify_ &&
+        !compiling_verify_exact_t1_ && !c.is_qwen4_exp && affine4_nax_ok &&
+        (t <= 16U) && dynamic_tokens && !pos_placeholder.has_value() &&
+        (kv_pos_ref.buffer != nullptr) && !inspect_tensors_workspace &&
+        (c.head_dim == 256);
     const bool fuse_qk_kv_append_affine4_t1 =
-        (!compiling_verify_exact_t1_ && !c.is_qwen4_exp && affine4_nax_ok &&
-         (t == 1U) && dynamic_tokens && !pos_placeholder.has_value() &&
-         exact_attention && (!decoupled || kv_pos_ref.buffer != nullptr) &&
+        (!compiling_multimodal_ && !compiling_verify_exact_t1_ &&
+         !c.is_qwen4_exp && affine4_nax_ok && (t == 1U) && dynamic_tokens &&
+         !pos_placeholder.has_value() && exact_attention &&
+         (!decoupled_rope_kv || kv_pos_ref.buffer != nullptr) &&
          !inspect_tensors_workspace &&
          (c.head_dim == 256 || c.head_dim == 128)) ||
         fuse_qk_kv_append_affine4_tree;
@@ -6257,7 +6318,8 @@ public:
           context_envelope <= U32(c.indexer_budget)) ||
          slot_max_context <= U32(c.indexer_budget));
     const bool fuse_qwen4_qk_kv =
-        c.is_qwen4_exp && (!decoupled || qsa_logical_table) &&
+        !compiling_multimodal_ && c.is_qwen4_exp &&
+        (!decoupled || qsa_logical_table) &&
         !pos_placeholder.has_value() && !inspect_tensors_workspace &&
         (!qsa_affine || c.head_dim == 256 || c.head_dim == 128);
     if (c.is_qwen4_exp) {
@@ -6270,40 +6332,7 @@ public:
                           state_owner ? *state_owner : *this);
       }
       U64 off_post = 0;
-      if (fuse_qwen4_qk_kv) {
-        // Short-ctx and long-ctx QSA both route through QSA's own vectorized
-        // hd==256 kernels (never FOSCAR), so skip unneeded Q->half packing.
-        auto post_kv_words = words(
-            {U32(c.num_attention_heads), U32(c.num_key_value_heads),
-             U32(c.head_dim),
-             U32(std::llround(c.head_dim * c.partial_rotary_factor)), t, q_out,
-             q_head_stride, kv, U32(c.head_dim), pos_init, eps_word,
-             word(float(c.rope_theta)), word(normalization_weight_offset), kv,
-             64U, qsa_kv_mode, 0U});
-        if (use_yarn) {
-          auto &post = e.emit(
-              "qwen_forward", "qwen4_qk_rope_kv_append_yarn",
-              {.width = 64,
-               .height =
-                   U64(t) * (c.num_attention_heads + c.num_key_value_heads)},
-              {.width = 64},
-              {q_ref, k_ref, v_ref, q_norm_ref, k_norm_ref, state_block.state0,
-               state_block.state1, qsa_table_ref, yarn_ref});
-          off_post = e.dynamic(post, 9, std::move(post_kv_words), tok_word_post,
-                               pos_word_post);
-        } else {
-          auto &post = e.emit(
-              "qwen_forward", "qwen4_qk_rope_kv_append",
-              {.width = 64,
-               .height =
-                   U64(t) * (c.num_attention_heads + c.num_key_value_heads)},
-              {.width = 64},
-              {q_ref, k_ref, v_ref, q_norm_ref, k_norm_ref, state_block.state0,
-               state_block.state1, qsa_table_ref});
-          off_post = e.dynamic(post, 8, std::move(post_kv_words), tok_word_post,
-                               pos_word_post);
-        }
-      } else {
+      if (compiling_multimodal_) {
         auto post_words = words(
             {U32(c.num_attention_heads), U32(c.num_key_value_heads),
              U32(c.head_dim),
@@ -6312,23 +6341,114 @@ public:
              word(float(c.rope_theta)), word(normalization_weight_offset)});
         if (use_yarn) {
           auto &post = e.emit(
-              "qwen_forward", "qwen4_qk_rope_yarn",
+              "qwen_forward", "qwen4_qk_rope_mrope_yarn",
+              {.width = 64,
+               .height =
+                   U64(t) * (c.num_attention_heads + c.num_key_value_heads)},
+              {.width = 64},
+              {q_ref, k_ref, q_norm_ref, k_norm_ref, mm_mrope_pos_placeholder_,
+               yarn_ref, mm_mrope_cfg_buf_});
+          off_post = e.dynamic(post, 7, std::move(post_words), tok_word_post,
+                               pos_word_post);
+        } else {
+          auto &post = e.emit(
+              "qwen_forward", "qwen4_qk_rope_mrope",
+              {.width = 64,
+               .height =
+                   U64(t) * (c.num_attention_heads + c.num_key_value_heads)},
+              {.width = 64},
+              {q_ref, k_ref, q_norm_ref, k_norm_ref, mm_mrope_pos_placeholder_,
+               mm_mrope_cfg_buf_});
+          off_post = e.dynamic(post, 6, std::move(post_words), tok_word_post,
+                               pos_word_post);
+        }
+      } else if (fuse_qwen4_qk_kv) {
+        // Short-ctx and long-ctx QSA both route through QSA's own vectorized
+        // hd==256 kernels (never FOSCAR), so skip unneeded Q->half packing.
+        const bool q4_delta = c.has_vision() && pos_word_post.has_value();
+        const std::optional<U32> dw_q4kv =
+            q4_delta ? std::optional<U32>{17U} : std::nullopt;
+        auto post_kv_words =
+            q4_delta
+                ? words({U32(c.num_attention_heads), U32(c.num_key_value_heads),
+                         U32(c.head_dim),
+                         U32(std::llround(c.head_dim * c.partial_rotary_factor)),
+                         t, q_out, q_head_stride, kv, U32(c.head_dim), pos_init,
+                         eps_word, word(float(c.rope_theta)),
+                         word(normalization_weight_offset), kv, 64U,
+                         qsa_kv_mode, 0U, 0U})
+                : words({U32(c.num_attention_heads), U32(c.num_key_value_heads),
+                         U32(c.head_dim),
+                         U32(std::llround(c.head_dim * c.partial_rotary_factor)),
+                         t, q_out, q_head_stride, kv, U32(c.head_dim), pos_init,
+                         eps_word, word(float(c.rope_theta)),
+                         word(normalization_weight_offset), kv, 64U,
+                         qsa_kv_mode, 0U});
+        if (use_yarn) {
+          auto &post = e.emit(
+              "qwen_forward",
+              q4_delta ? "qwen4_qk_rope_kv_append_delta_yarn"
+                       : "qwen4_qk_rope_kv_append_yarn",
+              {.width = 64,
+               .height =
+                   U64(t) * (c.num_attention_heads + c.num_key_value_heads)},
+              {.width = 64},
+              {q_ref, k_ref, v_ref, q_norm_ref, k_norm_ref, state_block.state0,
+               state_block.state1, qsa_table_ref, yarn_ref});
+          off_post = e.dynamic(post, 9, std::move(post_kv_words), tok_word_post,
+                               pos_word_post, 1U, {}, {}, {}, dw_q4kv);
+        } else {
+          auto &post = e.emit(
+              "qwen_forward",
+              q4_delta ? "qwen4_qk_rope_kv_append_delta"
+                       : "qwen4_qk_rope_kv_append",
+              {.width = 64,
+               .height =
+                   U64(t) * (c.num_attention_heads + c.num_key_value_heads)},
+              {.width = 64},
+              {q_ref, k_ref, v_ref, q_norm_ref, k_norm_ref, state_block.state0,
+               state_block.state1, qsa_table_ref});
+          off_post = e.dynamic(post, 8, std::move(post_kv_words), tok_word_post,
+                               pos_word_post, 1U, {}, {}, {}, dw_q4kv);
+        }
+      } else {
+        const bool q4_delta = c.has_vision() && pos_word_post.has_value();
+        const std::optional<U32> dw_q4 =
+            q4_delta ? std::optional<U32>{13U} : std::nullopt;
+        auto post_words =
+            q4_delta
+                ? words({U32(c.num_attention_heads), U32(c.num_key_value_heads),
+                         U32(c.head_dim),
+                         U32(std::llround(c.head_dim * c.partial_rotary_factor)),
+                         t, q_out, q_head_stride, kv, U32(c.head_dim), pos_init,
+                         eps_word, word(float(c.rope_theta)),
+                         word(normalization_weight_offset), 0U})
+                : words({U32(c.num_attention_heads), U32(c.num_key_value_heads),
+                         U32(c.head_dim),
+                         U32(std::llround(c.head_dim * c.partial_rotary_factor)),
+                         t, q_out, q_head_stride, kv, U32(c.head_dim), pos_init,
+                         eps_word, word(float(c.rope_theta)),
+                         word(normalization_weight_offset)});
+        if (use_yarn) {
+          auto &post = e.emit(
+              "qwen_forward",
+              q4_delta ? "qwen4_qk_rope_delta_yarn" : "qwen4_qk_rope_yarn",
               {.width = 64,
                .height =
                    U64(t) * (c.num_attention_heads + c.num_key_value_heads)},
               {.width = 64},
               {q_ref, k_ref, q_norm_ref, k_norm_ref, yarn_ref});
           off_post = e.dynamic(post, 5, std::move(post_words), tok_word_post,
-                               pos_word_post);
+                               pos_word_post, 1U, {}, {}, {}, dw_q4);
         } else {
           auto &post = e.emit(
-              "qwen_forward", "qwen4_qk_rope",
+              "qwen_forward", q4_delta ? "qwen4_qk_rope_delta" : "qwen4_qk_rope",
               {.width = 64,
                .height =
                    U64(t) * (c.num_attention_heads + c.num_key_value_heads)},
               {.width = 64}, {q_ref, k_ref, q_norm_ref, k_norm_ref});
           off_post = e.dynamic(post, 4, std::move(post_words), tok_word_post,
-                               pos_word_post);
+                               pos_word_post, 1U, {}, {}, {}, dw_q4);
         }
       }
       if (pos_patches)
@@ -6356,7 +6476,7 @@ public:
                       pos_word_post);
         if (pos_patches)
           pos_patches->emplace_back(off_post, 9U);
-      } else if (decoupled) {
+      } else if (decoupled_rope_kv) {
         auto &post_kv = e.emit(
             "attention_exact",
             "omlx_m5_attention_qk_norm_rope_kv_append_exact_decoupled",
@@ -6432,7 +6552,7 @@ public:
                                          tok_word_post, pos_word_post);
           if (pos_patches)
             pos_patches->emplace_back(off_post, 9U);
-        } else if (decoupled) {
+        } else if (decoupled_rope_kv) {
           auto &post_kv = e.emit(
               "attention_affine4",
               "omlx_m5_attention_qk_norm_rope_kv_append_pack_q_affine4_g128_decoupled",
@@ -6480,7 +6600,7 @@ public:
                                          tok_word_post, pos_word_post);
           if (pos_patches)
             pos_patches->emplace_back(off_post, 9U);
-        } else if (decoupled) {
+        } else if (decoupled_rope_kv) {
           auto &post_kv = e.emit(
               "attention_affine4",
               "omlx_m5_attention_qk_norm_rope_kv_append_affine4_g128_decoupled",
@@ -6510,6 +6630,37 @@ public:
             pos_patches->emplace_back(off_post, 9U);
         }
       }
+    } else if (compiling_multimodal_) {
+      auto &post =
+          use_yarn
+              ? e.emit("attention_postprocess",
+                       "omlx_m5_attention_qk_norm_rope_mrope_yarn",
+                       {.width = 32,
+                        .height = U64(t) * (c.num_attention_heads +
+                                            c.num_key_value_heads)},
+                       {.width = 32},
+                       {q_ref, k_ref, q_norm_ref, k_norm_ref,
+                        mm_mrope_pos_placeholder_, yarn_ref, mm_mrope_cfg_buf_})
+              : e.emit("attention_postprocess",
+                       "omlx_m5_attention_qk_norm_rope_mrope",
+                       {.width = 32,
+                        .height = U64(t) * (c.num_attention_heads +
+                                            c.num_key_value_heads)},
+                       {.width = 32},
+                       {q_ref, k_ref, q_norm_ref, k_norm_ref,
+                        mm_mrope_pos_placeholder_, mm_mrope_cfg_buf_});
+      const U32 post_param_idx = use_yarn ? 7U : 6U;
+      const U64 off_post = e.dynamic(
+          post, post_param_idx,
+          words({U32(c.num_attention_heads), U32(c.num_key_value_heads),
+                 U32(c.head_dim),
+                 U32(std::llround(c.head_dim * c.partial_rotary_factor)), t,
+                 q_out, q_head_stride, kv, U32(c.head_dim), pos_init, eps_word,
+                 word(float(c.rope_theta)),
+                 word(normalization_weight_offset)}),
+          tok_word_post, pos_word_post);
+      if (pos_patches)
+        pos_patches->emplace_back(off_post, 9U);
     } else {
       auto &post =
           use_yarn
@@ -6547,6 +6698,12 @@ public:
                               {q_ref, k_ref, q_norm_ref, k_norm_ref}));
       const U32 post_param_idx =
           (exact_attention ? 5U : 4U) + (use_yarn ? 1U : 0U);
+      const std::optional<U32> eff_pos_w =
+          (!exact_attention && c.has_vision()) ? std::optional<U32>{}
+                                               : pos_word_post;
+      const std::optional<U32> eff_rc_w =
+          (!exact_attention && c.has_vision()) ? pos_word_post
+                                               : std::optional<U32>{};
       const U64 off_post = e.dynamic(
           post, post_param_idx,
           words({U32(c.num_attention_heads), U32(c.num_key_value_heads),
@@ -6555,7 +6712,7 @@ public:
                  q_out, q_head_stride, kv, U32(c.head_dim), pos_init, eps_word,
                  word(float(c.rope_theta)),
                  word(normalization_weight_offset)}),
-          tok_word_post, pos_word_post);
+          tok_word_post, eff_pos_w, 1U, {}, {}, eff_rc_w);
       if (pos_patches)
         pos_patches->emplace_back(off_post, 9U);
     }
@@ -7835,7 +7992,10 @@ public:
                      index_scores, index_selected, 0, 1,
                      rope_yarn_enabled_ ? so.rope_yarn_table_ref_ : Ref{},
                      Ref{}, qsa_pages_ref, page_scores_ref, 64U,
-                     use_route_b_nax, allow_q4_shared_bt8);
+                     use_route_b_nax, allow_q4_shared_bt8,
+                     compiling_multimodal_ ? mm_mrope_pos_placeholder_ : Ref{},
+                     compiling_multimodal_ ? mm_mrope_cfg_buf_ : Ref{},
+                     !compiling_multimodal_ && config.has_vision());
   }
 
   bool has_optional_kernel(const std::string &lib, const std::string &fn) {
@@ -11443,7 +11603,8 @@ public:
                   bool verify_exact_t1 = false,
                   Ref custom_position_ids = {},
                   Ref custom_position_scores = {},
-                  bool tree_verify = false) {
+                  bool tree_verify = false,
+                  bool multimodal = false) {
     struct ScopedFlag {
       bool &slot;
       bool prev;
@@ -11453,11 +11614,13 @@ public:
     ScopedFlag verify_guard{compiling_verify_, verify};
     ScopedFlag exact_t1_guard{compiling_verify_exact_t1_, verify_exact_t1};
     ScopedFlag tree_guard{compiling_tree_verify_, tree_verify};
+    ScopedFlag mm_guard{compiling_multimodal_, multimodal};
     Encoder e(
         context, libraries, t,
         (verify ? "qwen.verify" : "qwen.forward") +
             std::string(verify_exact_t1 ? ".verify-parity-t1" : "") +
             std::string(tree_verify ? ".stree" : "") +
+            std::string(multimodal ? ".mm" : "") +
             std::string(linear_policy == LinearNumericPolicy::RowExactPortableV1
                             ? ".linear-row-exact-v1"
                             : "") +
@@ -11490,6 +11653,14 @@ public:
     embedding_lookup(e, embedding,
                      custom_token_ids.buffer ? custom_token_ids : token_ids,
                      hidden, zero, v, h);
+    if (compiling_multimodal_) {
+      auto &vscatter = e.emit(
+          "qwen_vision", "omlx_m5_embed_vision_scatter_bf16",
+          {.width = h, .height = t},
+          {.width = std::min<U32>(h, 256U), .height = 1U},
+          {hidden, mm_vision_placeholder_, mm_vision_idx_buf_});
+      e.dynamic(vscatter, 3, words({t, h}), 0U);
+    }
     const bool extract_last_row_head =
         !verify && !defer_sample &&
         (state_owner != nullptr || (!inspect_tensors_workspace && t > 8U));
@@ -11527,14 +11698,14 @@ public:
       e.profile.used_w4a8 = true;
     }
     const bool allow_t1_fused_norms =
-        (t == 1U && !verify && !verify_exact_t1 && !defer_sample && !trunk_only &&
-         !speculative_enabled && allow_tdom_t1() && t_domain_active() &&
-         pretiled_qmv_t1_enabled() && !inspect_tensors_workspace &&
-         rms_sq_buf.buffer != nullptr && moe_tg_done_buf.buffer != nullptr &&
-         h < 65536U);
+        (!compiling_multimodal_ && t == 1U && !verify && !verify_exact_t1 &&
+         !defer_sample && !trunk_only && !speculative_enabled &&
+         allow_tdom_t1() && t_domain_active() && pretiled_qmv_t1_enabled() &&
+         !inspect_tensors_workspace && rms_sq_buf.buffer != nullptr &&
+         moe_tg_done_buf.buffer != nullptr && h < 65536U);
     const bool allow_m16_fused_norms =
-        !defer_sample && !trunk_only && !layer_w4a4 && !layer_w4a8 &&
-        m16_layer_fuse_allowed(e);
+        !compiling_multimodal_ && !defer_sample && !trunk_only && !layer_w4a4 &&
+        !layer_w4a8 && m16_layer_fuse_allowed(e);
     const bool affine_xs_eligible =
         (!layer_w4a4 && !layer_w4a8 && !allow_t1_fused_norms &&
          (t > 1U || verify || verify_exact_t1) &&
@@ -12683,15 +12854,25 @@ public:
                      kv, gate_tok_stride, gate_head_stride});
 
           if (fuse_qwen4_qk_kv) {
+            const bool slot_q4_delta = config.has_vision();
             auto post_kv_words =
-                words({qh, kvh, hd, rot_dim, w_b, q_out, q_head_stride, kv, hd,
-                       pos_ph, eps_word, word(float(config.rope_theta)),
-                       word(normalization_weight_offset), kv, 64U, qsa_kv_mode,
-                       0U});
+                slot_q4_delta
+                    ? words({qh, kvh, hd, rot_dim, w_b, q_out, q_head_stride,
+                             kv, hd, pos_ph, eps_word,
+                             word(float(config.rope_theta)),
+                             word(normalization_weight_offset), kv, 64U,
+                             qsa_kv_mode, 0U, 0U})
+                    : words({qh, kvh, hd, rot_dim, w_b, q_out, q_head_stride,
+                             kv, hd, pos_ph, eps_word,
+                             word(float(config.rope_theta)),
+                             word(normalization_weight_offset), kv, 64U,
+                             qsa_kv_mode, 0U});
             U64 off_post = 0;
             if (slot_use_yarn) {
               auto &post = e.emit(
-                  "qwen_forward", "qwen4_qk_rope_kv_append_yarn",
+                  "qwen_forward",
+                  slot_q4_delta ? "qwen4_qk_rope_kv_append_delta_yarn"
+                                : "qwen4_qk_rope_kv_append_yarn",
                   {.width = 64, .height = U64(w_b) * (qh + kvh)}, {.width = 64},
                   {q_s, k_s, v_s, q_norm_ref, k_norm_ref, sb.state0, sb.state1,
                    qsa_table_ref, sp.rope_yarn_table_ref_},
@@ -12700,7 +12881,9 @@ public:
               off_post = e.dynamic(post, 9, std::move(post_kv_words));
             } else {
               auto &post = e.emit(
-                  "qwen_forward", "qwen4_qk_rope_kv_append",
+                  "qwen_forward",
+                  slot_q4_delta ? "qwen4_qk_rope_kv_append_delta"
+                                : "qwen4_qk_rope_kv_append",
                   {.width = 64, .height = U64(w_b) * (qh + kvh)}, {.width = 64},
                   {q_s, k_s, v_s, q_norm_ref, k_norm_ref, sb.state0, sb.state1,
                    qsa_table_ref},
@@ -12710,15 +12893,28 @@ public:
             }
             push_pos_patch(U32(b_idx), off_post, 9U,
                            PatchPositionKind::LogicalRope);
+            if (slot_q4_delta) {
+              push_pos_patch(U32(b_idx), off_post, 17U,
+                             PatchPositionKind::MropeDelta);
+            }
           } else {
+            const bool slot_q4_delta = config.has_vision();
             auto post_words =
-                words({qh, kvh, hd, rot_dim, w_b, q_out, q_head_stride, kv, hd,
-                       pos_ph, eps_word, word(float(config.rope_theta)),
-                       word(normalization_weight_offset)});
+                slot_q4_delta
+                    ? words({qh, kvh, hd, rot_dim, w_b, q_out, q_head_stride,
+                             kv, hd, pos_ph, eps_word,
+                             word(float(config.rope_theta)),
+                             word(normalization_weight_offset), 0U})
+                    : words({qh, kvh, hd, rot_dim, w_b, q_out, q_head_stride,
+                             kv, hd, pos_ph, eps_word,
+                             word(float(config.rope_theta)),
+                             word(normalization_weight_offset)});
             U64 off_post = 0;
             if (slot_use_yarn) {
               auto &post = e.emit(
-                  "qwen_forward", "qwen4_qk_rope_yarn",
+                  "qwen_forward",
+                  slot_q4_delta ? "qwen4_qk_rope_delta_yarn"
+                                : "qwen4_qk_rope_yarn",
                   {.width = 64, .height = U64(w_b) * (qh + kvh)}, {.width = 64},
                   {q_s, k_s, q_norm_ref, k_norm_ref, sp.rope_yarn_table_ref_},
                   first_wave_a);
@@ -12726,7 +12922,8 @@ public:
               off_post = e.dynamic(post, 5, std::move(post_words));
             } else {
               auto &post = e.emit(
-                  "qwen_forward", "qwen4_qk_rope",
+                  "qwen_forward",
+                  slot_q4_delta ? "qwen4_qk_rope_delta" : "qwen4_qk_rope",
                   {.width = 64, .height = U64(w_b) * (qh + kvh)}, {.width = 64},
                   {q_s, k_s, q_norm_ref, k_norm_ref}, first_wave_a);
               first_wave_a = false;
@@ -12734,6 +12931,10 @@ public:
             }
             push_pos_patch(U32(b_idx), off_post, 9U,
                            PatchPositionKind::LogicalRope);
+            if (slot_q4_delta) {
+              push_pos_patch(U32(b_idx), off_post, 13U,
+                             PatchPositionKind::MropeDelta);
+            }
           }
 
           qsa_setups[b_idx] = SlotQsaSetup{q_s,
@@ -12822,6 +13023,7 @@ public:
                 config.is_qwen4_exp &&
                 ((h == 2048U && config.num_experts == 256) ||
                  (h == 2560U && config.num_experts == 512));
+            std::vector<U64> idx_delta_offs;
             const U64 idx_off = detail::forward::emit_qwen4_index(
                 e, config, sp.max_context, w_b,
                 row_slice_ref(index_qk, r_off, w_b, idx_qk_cols), sb.index_raw,
@@ -12830,9 +13032,16 @@ public:
                 slot_use_yarn ? sp.rope_yarn_table_ref_ : Ref{}, Ref{},
                 use_logical_qsa_pages ? qsa_setups[b_idx].qsa_table_ref : Ref{},
                 use_logical_qsa_pages ? sp.kv_page_scores_ : Ref{}, 64U, false,
-                allow_q4_shared_bt8);
+                allow_q4_shared_bt8, Ref{}, Ref{}, config.has_vision(),
+                &idx_delta_offs);
             push_pos_patch(U32(b_idx), idx_off, 1U,
                            qsa_setups[b_idx].qsa_pos_kind);
+            for (const U64 doff : idx_delta_offs) {
+              push_pos_patch(U32(b_idx), doff, 1U,
+                             qsa_setups[b_idx].qsa_pos_kind);
+              push_pos_patch(U32(b_idx), doff, 10U,
+                             PatchPositionKind::MropeDelta);
+            }
 
             if (!feature_layers.empty() && sp.index_taps.buffer != nullptr) {
               const U32 topk =
@@ -14404,7 +14613,8 @@ public:
           post_w.insert(post_w.end(), row_offs_8.begin(), row_offs_8.end());
           post_w.insert(post_w.end(), widths_8.begin(), widths_8.end());
           const bool batch_decoupled =
-              kv_accel_decoupled_ && active_kv_positions.buffer != nullptr;
+              (kv_accel_decoupled_ || config.has_vision()) &&
+              active_kv_positions.buffer != nullptr;
           const bool batch_yarn =
               rope_yarn_enabled_ && batched_rope_yarn_table_ref_.buffer != nullptr;
           const Ref batch_kv_pos =
@@ -14618,7 +14828,10 @@ public:
               gate_ref, k_ref, v_ref, q_norm_ref, k_norm_ref, s0_blk.state0,
               s0_blk.state1, mixer, attention_positions, pt, row_offs_8,
               widths_8, split_max, split_sum, split_output,
-              kv_accel_decoupled_ ? active_kv_positions : Ref{},
+              ((kv_accel_decoupled_ || config.has_vision()) &&
+               active_kv_positions.buffer != nullptr)
+                  ? active_kv_positions
+                  : Ref{},
               rope_yarn_enabled_ ? batched_rope_yarn_table_ref_ : Ref{});
           if (kv_accel_decoupled_ && page_score_kernels_ready_) {
             for (std::size_t b_idx = 0; b_idx < B; ++b_idx) {
@@ -14658,7 +14871,8 @@ public:
                     ? row_slice_ref(attention_positions, r_off, w_b, 1U, 4U)
                     : Ref{};
             Ref slice_active_kv_pos =
-                (kv_accel_decoupled_ && active_kv_positions.buffer)
+                ((kv_accel_decoupled_ || config.has_vision()) &&
+                 active_kv_positions.buffer)
                     ? row_slice_ref(active_kv_positions, r_off, w_b, 1U, 4U)
                     : Ref{};
             Ref q_s = used_strided_qkv
@@ -16115,12 +16329,14 @@ public:
         ->write(std::as_bytes(std::span(token_staging).first(profile.capacity)));
     for (const auto &patch : profile.patches) {
       const U32 value =
-          resolve_patch_value(patch, count, start_pos, active_start_pos);
+          resolve_patch_value(patch, count, start_pos, active_start_pos,
+                              sp.mrope_position_delta_);
       std::memcpy(profile.parameter_data.data() + patch.offset + patch.word * 4,
                   &value, 4);
     }
     upload_position_ramps(attention_positions, active_kv_positions, count,
-                          start_pos, active_start_pos);
+                          start_pos, active_start_pos,
+                          sp.mrope_position_delta_);
     if (!trunk_only) {
       if (sampling_contract == SamplingContract::PositionCoupledV1) {
         const PositionSamplingRow row = make_position_sampling_row(
@@ -16415,6 +16631,14 @@ public:
       } else if (spatch.kind == PatchPositionKind::ActiveKvEnd) {
         pos_val = slot_p->current_active_kv_tokens() +
                   shape_key.widths[spatch.slice_index];
+      } else if (spatch.kind == PatchPositionKind::RopeCoord) {
+        const std::int64_t v =
+            static_cast<std::int64_t>(slot_p->next_position) +
+            slot_p->mrope_position_delta_;
+        pos_val = static_cast<U32>(std::max<std::int64_t>(0, v));
+      } else if (spatch.kind == PatchPositionKind::MropeDelta) {
+        pos_val = static_cast<U32>(
+            static_cast<std::int32_t>(slot_p->mrope_position_delta_));
       }
       std::memcpy(prof.parameter_data.data() + spatch.offset + spatch.word * 4,
                   &pos_val, 4);
@@ -16500,8 +16724,13 @@ public:
       const U32 active_base = sp.current_active_kv_tokens();
       sp.last_trace_tokens = 0;
       if (attention_positions.buffer) {
-        for (U32 i = 0; i < w_b; ++i)
-          packed_positions.push_back(sp.next_position + i);
+        for (U32 i = 0; i < w_b; ++i) {
+          const std::int64_t rc =
+              static_cast<std::int64_t>(sp.next_position + i) +
+              sp.mrope_position_delta_;
+          packed_positions.push_back(
+              static_cast<U32>(std::max<std::int64_t>(0, rc)));
+        }
       }
       if (active_kv_positions.buffer) {
         for (U32 i = 0; i < w_b; ++i)
@@ -16665,6 +16894,7 @@ public:
       state_dirty_ = false;
     }
     next_position = 0;
+    mrope_position_delta_ = 0;
     kv_tail_q_valid_rows_ = 0U;
     ar_in_flight_count_ = 0;
     ar_pipe_cursor_ = 0;
@@ -16991,6 +17221,9 @@ public:
 
   bool can_run_ane_chunk(U32 count, bool verify, bool inspect_tensors,
                          bool profile_stages) const noexcept {
+    if (mrope_position_delta_ != 0) {
+      return false;
+    }
     if (kv_accel_decoupled_ && current_active_kv_tokens() != next_position) {
       return false;
     }
@@ -21911,13 +22144,17 @@ public:
   std::vector<U32> token_staging;
   std::vector<U32> pos_staging;
   std::vector<U32> akv_pos_staging;
-  void upload_position_ramps(Ref attn_buf, Ref akv_buf, U32 count, U32 start_pos,
-                             U32 active_start_pos) {
+  void upload_position_ramps(
+      Ref attn_buf, Ref akv_buf, U32 count, U32 start_pos, U32 active_start_pos,
+      std::optional<std::int64_t> delta_override = std::nullopt) {
+    const std::int64_t delta = delta_override.value_or(mrope_position_delta_);
     if (attn_buf.buffer) {
       if (pos_staging.size() < count)
         pos_staging.resize(count);
-      for (U32 i = 0; i < count; ++i)
-        pos_staging[i] = start_pos + i;
+      for (U32 i = 0; i < count; ++i) {
+        const std::int64_t rc = static_cast<std::int64_t>(start_pos + i) + delta;
+        pos_staging[i] = static_cast<U32>(std::max<std::int64_t>(0, rc));
+      }
       const_cast<MetalBuffer *>(attn_buf.buffer)
           ->write(std::as_bytes(std::span(pos_staging).first(count)));
     }
@@ -22466,6 +22703,15 @@ public:
   bool compiling_verify_ = false;
   bool compiling_verify_exact_t1_ = false;
   bool compiling_tree_verify_ = false;
+  bool compiling_multimodal_ = false;
+  std::int64_t mrope_position_delta_ = 0;
+  Ref mm_vision_idx_buf_{};
+  Ref mm_mrope_cfg_buf_{};
+  Ref mm_vision_placeholder_{};
+  Ref mm_mrope_pos_placeholder_{};
+  std::unique_ptr<MetalBuffer> mm_mrope_pos_buf_;
+  std::vector<Profile> mm_profiles_;
+  std::vector<Profile> mm_trunk_profiles_;
   std::vector<HibernatedKvSlab> hibernated_kv_slabs_;
   std::unordered_set<Profile *> hibernated_icb_profiles_;
   std::mutex shared_secondaries_mu_;
@@ -22952,13 +23198,16 @@ QwenAsyncArStep QwenForward::enqueue_ar_step(const GpuSamplingOptions &sampling,
         ->write(std::as_bytes(std::span(&first_token, 1)));
   }
   for (const auto &patch : profile.patches) {
-    const U32 val = resolve_patch_value(patch, 1U, vpos, v_active_pos);
+    const U32 val = resolve_patch_value(patch, 1U, vpos, v_active_pos,
+                                        p.mrope_position_delta_);
     std::memcpy(profile.parameter_data.data() + patch.offset + patch.word * 4,
                 &val, 4);
   }
   if (ap.attn_pos.buffer) {
+    const U32 rc_vpos = static_cast<U32>(std::max<std::int64_t>(
+        0, static_cast<std::int64_t>(vpos) + p.mrope_position_delta_));
     const_cast<MetalBuffer *>(ap.attn_pos.buffer)
-        ->write(std::as_bytes(std::span(&vpos, 1)));
+        ->write(std::as_bytes(std::span(&rc_vpos, 1)));
   }
   if (ap.active_kv_pos.buffer) {
     const_cast<MetalBuffer *>(ap.active_kv_pos.buffer)
@@ -23189,7 +23438,8 @@ QwenForward::enqueue_prefill_step(std::span<const U32> tokens) {
       ->write(std::as_bytes(std::span(p.token_staging).first(profile.capacity)));
   for (const auto &patch : profile.patches) {
     const U32 val =
-        resolve_patch_value(patch, count, start_pos, active_start_pos);
+        resolve_patch_value(patch, count, start_pos, active_start_pos,
+                            p.mrope_position_delta_);
     std::memcpy(profile.parameter_data.data() + patch.offset + patch.word * 4,
                 &val, 4);
   }
@@ -23385,7 +23635,8 @@ QwenForwardResult QwenForward::run_trunk(std::span<const U32> tokens,
       ->write(std::as_bytes(std::span(p.token_staging).first(profile.capacity)));
   for (const auto &patch : profile.patches) {
     const U32 val =
-        resolve_patch_value(patch, count, start_pos, active_start_pos);
+        resolve_patch_value(patch, count, start_pos, active_start_pos,
+                            p.mrope_position_delta_);
     std::memcpy(profile.parameter_data.data() + patch.offset + patch.word * 4,
                 &val, 4);
   }
@@ -23651,7 +23902,8 @@ QwenPreparedStep QwenForward::prepare_batch(std::span<const U32> tokens,
       ->write(std::as_bytes(std::span(p.token_staging).first(profile.capacity)));
   for (const auto &patch : profile.patches) {
     const U32 value = resolve_patch_value(patch, U32(tokens.size()),
-                                          p.next_position, active_pos);
+                                          p.next_position, active_pos,
+                                          p.mrope_position_delta_);
     std::memcpy(profile.parameter_data.data() + patch.offset + patch.word * 4,
                 &value, 4);
   }
@@ -23816,14 +24068,19 @@ QwenForward::enqueue_verify(std::span<const U32> tokens,
       ->write(std::as_bytes(std::span(p.token_staging).first(profile.capacity)));
   for (const auto &patch : profile.patches) {
     const U32 value = resolve_patch_value(patch, U32(tokens.size()),
-                                          p.next_position, active_pos);
+                                          p.next_position, active_pos,
+                                          p.mrope_position_delta_);
     std::memcpy(profile.parameter_data.data() + patch.offset + patch.word * 4,
                 &value, 4);
   }
   if (p.attention_positions.buffer) {
     std::array<U32, 32> positions{};
-    for (U32 i = 0; i < tokens.size(); ++i)
-      positions[i] = p.next_position + i;
+    for (U32 i = 0; i < tokens.size(); ++i) {
+      const std::int64_t rc =
+          static_cast<std::int64_t>(p.next_position + i) +
+          p.mrope_position_delta_;
+      positions[i] = static_cast<U32>(std::max<std::int64_t>(0, rc));
+    }
     const_cast<MetalBuffer *>(p.attention_positions.buffer)
         ->write(std::as_bytes(std::span(positions).first(tokens.size())));
   }
@@ -24011,7 +24268,8 @@ QwenForwardResult QwenForward::execute(std::span<const U32> tokens,
       ->write(std::as_bytes(std::span(p.token_staging).first(profile.capacity)));
   for (const auto &patch : profile.patches) {
     const U32 value = resolve_patch_value(patch, U32(tokens.size()),
-                                          p.next_position, active_start_pos);
+                                          p.next_position, active_start_pos,
+                                          p.mrope_position_delta_);
     std::memcpy(profile.parameter_data.data() + patch.offset + patch.word * 4,
                 &value, 4);
   }
@@ -24351,7 +24609,8 @@ MetalIcbProfile *QwenForward::prepare_commit_tree_prefix(U32 count) {
   auto &profile = p.tree_commit_profile;
   for (const auto &patch : profile.patches) {
     const U32 value =
-        resolve_patch_value(patch, count, p.next_position, active_pos);
+        resolve_patch_value(patch, count, p.next_position, active_pos,
+                            p.mrope_position_delta_);
     std::memcpy(profile.parameter_data.data() + patch.offset + patch.word * 4,
                 &value, 4);
   }
@@ -24699,6 +24958,7 @@ QwenContinuation QwenForward::checkpoint() const {
   snapshot.execution_identity = p.execution_identity;
   snapshot.owner_id = p.owner_id;
   snapshot.position = p.next_position;
+  snapshot.mrope_position_delta = p.mrope_position_delta_;
   snapshot.accounted_bytes = checkpoint_bytes();
   for (const auto ref : p.checkpoint_recurrent_refs(snapshot.position)) {
     snapshot.recurrent.push_back(ref.bytes
@@ -24754,6 +25014,7 @@ void QwenForward::restore(const QwenContinuation &snapshot) {
       const_cast<MetalBuffer *>(p.feature_history.buffer)
           ->write(snapshot.feature_history);
     p.next_position = snapshot.position;
+    p.mrope_position_delta_ = snapshot.mrope_position_delta;
     p.state_dirty_ = true;
     p.kv_tail_q_valid_rows_ = 0U;
     p.last_logits_row = 0;
@@ -24874,6 +25135,7 @@ void QwenForward::restore_shared(const QwenContinuation &snapshot,
       const_cast<MetalBuffer *>(p.feature_history.buffer)
           ->write(snapshot.feature_history);
     p.next_position = snapshot.position;
+    p.mrope_position_delta_ = snapshot.mrope_position_delta;
     p.state_dirty_ = true;
     p.kv_tail_q_valid_rows_ = 0U;
     p.last_logits_row = 0;
@@ -24891,6 +25153,7 @@ QwenForward::export_shared_prefix(bool include_recurrent) const {
   QwenSharedPrefixState st;
   st.execution_identity = ckpt.execution_identity;
   st.position = ckpt.position;
+  st.mrope_position_delta = ckpt.mrope_position_delta;
   st.accounted_bytes = ckpt.accounted_bytes;
   if (impl_->page_pool) {
     st.kv_pages = impl_->page_pool->mapped_slots();
@@ -24929,6 +25192,7 @@ void QwenForward::import_shared_prefix(const QwenSharedPrefixState &state) {
         ->write(state.feature_history);
   }
   p.next_position = state.position;
+  p.mrope_position_delta_ = state.mrope_position_delta;
   p.state_dirty_ = true;
   p.kv_tail_q_valid_rows_ = 0U;
   p.last_logits_row = 0;
@@ -25313,6 +25577,7 @@ QwenUmaContinuation QwenForward::checkpoint_uma() const {
   snapshot.owner_id = p.owner_id;
   snapshot.source_feature_epoch = p.feature_epoch_;
   snapshot.position = p.next_position;
+  snapshot.mrope_position_delta = p.mrope_position_delta_;
   snapshot.active_kv_tokens = p.current_active_kv_tokens();
   snapshot.dense_history = !p.page_pool || p.page_pool->dense_history();
   snapshot.recurrent_bytes = layout.recurrent_bytes;
@@ -25421,6 +25686,7 @@ void QwenForward::restore_uma(const QwenUmaContinuation &snapshot,
     p.verify_async_profile_ = nullptr;
     p.last_trace_tokens = 0U;
     p.next_position = snapshot.position;
+    p.mrope_position_delta_ = snapshot.mrope_position_delta;
     p.state_dirty_ = true;
     p.kv_tail_q_valid_rows_ = 0U;
     p.last_logits_row = 0;
@@ -25607,6 +25873,7 @@ void QwenForward::restore_shared_uma(const QwenUmaContinuation &snapshot,
     p.verify_async_profile_ = nullptr;
     p.last_trace_tokens = 0U;
     p.next_position = snapshot.position;
+    p.mrope_position_delta_ = snapshot.mrope_position_delta;
     p.state_dirty_ = true;
     p.kv_tail_q_valid_rows_ = 0U;
     p.last_logits_row = 0;
@@ -27979,14 +28246,19 @@ QwenForward::prepare_verify_gpu_tokens(U32 count,
   p.last_trace_tokens = 0U;
   for (const auto &patch : profile.patches) {
     const U32 value =
-        resolve_patch_value(patch, count, p.next_position, active_pos);
+        resolve_patch_value(patch, count, p.next_position, active_pos,
+                            p.mrope_position_delta_);
     std::memcpy(profile.parameter_data.data() + patch.offset + patch.word * 4,
                 &value, 4);
   }
   if (p.attention_positions.buffer) {
     std::array<U32, 32> positions{};
-    for (U32 i = 0; i < count; ++i)
-      positions[i] = p.next_position + i;
+    for (U32 i = 0; i < count; ++i) {
+      const std::int64_t rc =
+          static_cast<std::int64_t>(p.next_position + i) +
+          p.mrope_position_delta_;
+      positions[i] = static_cast<U32>(std::max<std::int64_t>(0, rc));
+    }
     const_cast<MetalBuffer *>(p.attention_positions.buffer)
         ->write(std::as_bytes(std::span(positions).first(count)));
   }
@@ -28056,7 +28328,8 @@ QwenForward::prepare_tree_verify_gpu_tokens(const GpuSamplingOptions &sampling,
   p.last_trace_tokens = 0U;
   for (const auto &patch : profile.patches) {
     const U32 value =
-        resolve_patch_value(patch, count, p.next_position, active_pos);
+        resolve_patch_value(patch, count, p.next_position, active_pos,
+                            p.mrope_position_delta_);
     std::memcpy(profile.parameter_data.data() + patch.offset + patch.word * 4,
                 &value, 4);
   }
@@ -28108,6 +28381,213 @@ QwenForwardResult QwenForward::finish_prepared_verify(U32 count,
       .short_lane_calls = prof ? prof->short_lane_calls : 0U,
       .submission = std::move(sub),
   };
+}
+
+void QwenForward::set_mrope_position_delta(std::int64_t delta) noexcept {
+  impl_->mrope_position_delta_ = delta;
+}
+
+std::int64_t QwenForward::mrope_position_delta() const noexcept {
+  return impl_->mrope_position_delta_;
+}
+
+QwenForwardResult QwenForward::run_multimodal_prefill_chunk(
+    std::span<const U32> tokens, const QwenMultimodalPrefillInput &mm,
+    const GpuSamplingOptions &sampling, bool trunk_only) {
+  auto &p = *impl_;
+  p.ensure_kv_awake();
+  p.require_no_async_in_flight("run_multimodal_prefill_chunk");
+  p.clear_ar_rollback_snapshot(false);
+  p.execution_started = true;
+  p.state_dirty_ = true;
+  if (p.pending_verify)
+    throw std::logic_error("Qwen verification must commit or abort first");
+  if (!trunk_only && sampling.contract != p.sampling_contract)
+    throw std::invalid_argument(
+        "sampling invocation contract differs from installed Program");
+  if (tokens.empty() || tokens.size() > p.workspace_rows_ ||
+      tokens.size() > p.max_context - p.next_position ||
+      std::any_of(tokens.begin(), tokens.end(),
+                  [&](U32 id) { return id >= p.v; })) {
+    throw std::invalid_argument(
+        "Qwen multimodal prefill token/context request invalid");
+  }
+  if (!trunk_only && !p.valid_sampling_options(sampling, /*is_verify=*/false))
+    throw std::invalid_argument("Qwen multimodal prefill sampling invalid");
+  if (p.mm_vision_idx_buf_.buffer == nullptr || p.mm_profiles_.empty())
+    throw std::logic_error(
+        "Qwen multimodal prefill unavailable on this model instance");
+  if (mm.chunk_vision_token_idx.size() != tokens.size() ||
+      mm.full_prompt_tokens == 0U ||
+      mm.full_mrope_pos_3xt.size() != U64(3U) * mm.full_prompt_tokens ||
+      p.next_position + tokens.size() > mm.full_prompt_tokens) {
+    throw std::invalid_argument(
+        "Qwen multimodal prefill metadata/MRoPE shape invalid");
+  }
+  bool has_visual_tokens = false;
+  for (const std::int32_t idx : mm.chunk_vision_token_idx) {
+    if (idx < -1 || (idx >= 0 && U32(idx) >= mm.total_visual_tokens)) {
+      throw std::out_of_range("Qwen multimodal vision token index out of range");
+    }
+    if (idx >= 0)
+      has_visual_tokens = true;
+  }
+  if (has_visual_tokens && mm.vision_embeds == nullptr) {
+    throw std::invalid_argument(
+        "Qwen multimodal prefill requires non-null vision_embeds buffer");
+  }
+
+  auto &profiles =
+      (trunk_only && !p.mm_trunk_profiles_.empty()) ? p.mm_trunk_profiles_
+                                                    : p.mm_profiles_;
+  auto found = std::find_if(profiles.begin(), profiles.end(),
+                            [&](const Profile &prof) {
+                              return tokens.size() <= prof.capacity;
+                            });
+  if (found == profiles.end())
+    throw std::out_of_range("Qwen multimodal prefill capacity unavailable");
+  auto &profile = *found;
+
+  const U32 count = U32(tokens.size());
+  const U32 start_pos = p.next_position;
+  const U32 active_start_pos = p.current_active_kv_tokens();
+
+  std::array<U32, 4> mrope_cfg{
+      mm.full_prompt_tokens,
+      U32(std::max(0, p.config.vision_config.mrope_section[0])),
+      U32(std::max(0, p.config.vision_config.mrope_section[1])),
+      U32(std::max(0, p.config.vision_config.mrope_section[2]))};
+  if (mrope_cfg[1] == 0U && mrope_cfg[2] == 0U && mrope_cfg[3] == 0U) {
+    mrope_cfg[1] = 11U;
+    mrope_cfg[2] = 11U;
+    mrope_cfg[3] = 10U;
+  }
+  const_cast<MetalBuffer *>(p.mm_mrope_cfg_buf_.buffer)
+      ->write(std::as_bytes(std::span(mrope_cfg)));
+  const U64 pos_bytes = std::max<U64>(64ULL, mm.full_mrope_pos_3xt.size() * 4ULL);
+  if (p.mm_mrope_pos_buf_ == nullptr || p.mm_mrope_pos_buf_->size() < pos_bytes) {
+    p.mm_mrope_pos_buf_ =
+        std::make_unique<MetalBuffer>(p.context.make_buffer(pos_bytes));
+  }
+  p.mm_mrope_pos_buf_->write(std::as_bytes(mm.full_mrope_pos_3xt));
+  const_cast<MetalBuffer *>(p.mm_vision_idx_buf_.buffer)
+      ->write(std::as_bytes(mm.chunk_vision_token_idx));
+
+  p.last_trace_tokens = 0U;
+  p.stage_ple(tokens, start_pos);
+  std::fill_n(p.token_staging.begin(), profile.capacity, 0U);
+  std::copy(tokens.begin(), tokens.end(), p.token_staging.begin());
+  const_cast<MetalBuffer *>(p.token_ids.buffer)
+      ->write(std::as_bytes(std::span(p.token_staging).first(profile.capacity)));
+  for (const auto &patch : profile.patches) {
+    const U32 value = resolve_patch_value(patch, count, start_pos,
+                                          active_start_pos, 0);
+    std::memcpy(profile.parameter_data.data() + patch.offset + patch.word * 4,
+                &value, 4);
+  }
+  p.upload_position_ramps(p.attention_positions, p.active_kv_positions, count,
+                          start_pos, active_start_pos, 0);
+  if (!trunk_only) {
+    if (p.sampling_contract == SamplingContract::PositionCoupledV1) {
+      const PositionSamplingRow row = make_position_sampling_row(
+          make_target_coupling_key(sampling, p.sampling_contract),
+          start_pos + count);
+      std::memcpy(profile.parameter_data.data() + profile.sampling_offset, &row,
+                  sizeof(row));
+    } else {
+      const SampleParams params{p.v,
+                                sampling.top_k,
+                                sampling.temperature,
+                                sampling.top_p,
+                                sampling.seed,
+                                sampling.stream,
+                                start_pos + count - 1U,
+                                sampling.min_p,
+                                0U};
+      std::memcpy(profile.parameter_data.data() + profile.sampling_offset,
+                  &params, sizeof(params));
+    }
+  }
+  profile.parameters.write("step", profile.parameter_data);
+
+  std::vector<MetalBufferBinding> call_bindings = profile.bindings;
+  const MetalBuffer *vis_buf =
+      mm.vision_embeds ? mm.vision_embeds : p.zero.buffer;
+  for (auto &b : call_bindings) {
+    if (b.buffer == p.mm_vision_placeholder_.buffer) {
+      b.buffer = vis_buf;
+    } else if (b.buffer == p.mm_mrope_pos_placeholder_.buffer) {
+      b.buffer = p.mm_mrope_pos_buf_.get();
+    }
+  }
+
+  auto *page_pool = p.page_pool.get();
+  if (page_pool && page_pool->tokens() != start_pos)
+    throw std::logic_error("Qwen KV page frontier disagrees with model");
+  const auto page_copies =
+      page_pool ? page_pool->begin_append(count) : std::vector<KvPageCopy>{};
+  struct PageGuard {
+    KvPagePool *pool;
+    bool active;
+    ~PageGuard() {
+      if (active)
+        try {
+          pool->abort();
+        } catch (...) {
+        }
+    }
+  } page_guard{page_pool, page_pool != nullptr};
+  p.execute_cow_copies(page_copies);
+
+  const std::array invocation = {
+      MetalCommandInvocation{.plan = &profile.plan,
+                             .bindings = call_bindings,
+                             .parameters = &profile.parameters}};
+  QwenForwardResult result{
+      .tokens = count,
+      .executed_layers = U32(p.blocks.size()),
+      .short_matrix_calls = profile.short_matrix_calls,
+      .short_lane_calls = profile.short_lane_calls,
+      .submission = p.context.execute_batch(invocation),
+  };
+
+  if (!trunk_only) {
+    const auto token = p.sampled.buffer->read(
+        0, p.sampling_contract == SamplingContract::PositionCoupledV1 ? 8 : 4);
+    std::memcpy(&result.token, token.data(), 4);
+    result.host_read_bytes = token.size();
+    if (p.sampling_contract == SamplingContract::PositionCoupledV1) {
+      U32 flag = 0U;
+      std::memcpy(&flag, token.data() + 4, 4);
+      const Ref sample_logits_ref =
+          (count == 1U || (!p.inspect_tensors_workspace && count > 8U))
+              ? Ref{p.logits.buffer, 0, mul(p.v, 2)}
+              : Ref{p.last_logits.buffer, 0, mul(p.v, 2)};
+      result.token = p.resolve_position_sampled_token(
+          result.token, flag, sampling, start_pos + count,
+          p.position_ids.buffer, 0ULL, p.position_scores.buffer, 0ULL,
+          sample_logits_ref, result.host_read_bytes);
+    } else if (result.token >= p.v) {
+      throw std::runtime_error("nonfinite or invalid legacy sampled token");
+    }
+  }
+
+  if (page_pool)
+    page_pool->commit(count);
+  page_guard.active = false;
+  p.next_position += count;
+  p.advance_tail_q_valid(count);
+  p.state_dirty_ = true;
+  p.last_trace_tokens = 0U;
+  p.last_logits_row =
+      (!p.inspect_tensors_workspace && profile.capacity > 8U) ? 0U : (count - 1U);
+  p.has_last_logits = !trunk_only;
+  p.record_prefill_telemetry(count, start_pos, profile.used_w4a8,
+                             profile.used_sage2, profile.used_minference,
+                             profile.capacity, profile.minf_context_envelope,
+                             /*used_ane=*/false, &result.prefill_delta,
+                             std::nullopt, profile.used_w4a4);
+  return result;
 }
 
 } // namespace omlx::m5

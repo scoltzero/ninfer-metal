@@ -126,6 +126,8 @@ struct CoreModel: Decodable, Identifiable {
     let maxModelLen, maxContext, maxConcurrency, activeRequests, residentMemoryBytes: Int?
     let status, backend: String?
     let providerId, backendMode, loraAdapter, loraMode, kvDtype, specBackend: String?
+    let visionEnabled: Bool?
+    let visionMaxPixels: Int?
     let prefillAneMode, prefillAneModeEffective, prefillAneInactiveReason: String?
     let prefillAneActive: Bool?
     let kvArchAdapter, kvAccelMode, kvAccelModeEffective, kvAccelInactiveReason: String?

@@ -1197,6 +1197,14 @@ private struct MIVModelSettings: View {
                         .foregroundStyle(theme.text)
                         .lineLimit(1)
                         .truncationMode(.tail)
+                    if meta.modelType == "vlm" || running?.visionEnabled == true {
+                        Text("Vision")
+                            .font(.omlxMono(DesignTokens.FontSize.caption, weight: .semibold))
+                            .foregroundStyle(theme.accent)
+                            .padding(.horizontal, 6)
+                            .padding(.vertical, 2)
+                            .background(theme.accentSoft, in: Capsule())
+                    }
                     CopyIconButton(value: draft.apiID)
                 }
                 Text([draft.title != draft.apiID ? draft.apiID : nil, meta.formattedSize]
@@ -1264,6 +1272,13 @@ private struct MIVModelSettings: View {
                     }
 
                     overviewLoadingSection
+
+                    let isVisionModel = service.metadata(for: draft).modelType == "vlm"
+                        || running?.visionEnabled == true
+                        || !(draft.engine["vision_max_pixels"] ?? "").isEmpty
+                    if isVisionModel {
+                        overviewVisionSection
+                    }
 
                     ListGroup {
                         pageRow(.acceleration, symbol: "bolt.fill", gradient: SquircleGradient.performance, value: specSummary)
@@ -1515,6 +1530,59 @@ private struct MIVModelSettings: View {
                 mivSetting: true,
                 isLast: true) {
                 control(ModelField.memoryBudget, generation: false)
+            }
+        }
+    }
+
+    @ViewBuilder
+    private var overviewVisionSection: some View {
+        let currentPixels = Int((draft.engine["vision_max_pixels"] ?? "").trimmingCharacters(in: .whitespacesAndNewlines))
+            ?? running?.visionMaxPixels
+            ?? MIVVisionMaxPixelsPreset.defaultPixels
+        let pixelsBinding = Binding<String>(
+            get: { draft.engine["vision_max_pixels"] ?? "" },
+            set: { draft.engine["vision_max_pixels"] = $0 }
+        )
+
+        SectionHeader(
+            String(localized: "settings.miv.vision.section.title", defaultValue: "视觉输入设置"),
+            subtitle: String(localized: "settings.miv.vision.section.sub",
+                             defaultValue: "独立设置该模型读图时的最大像素预算（65,536 – 16,777,216），留空使用默认 2,073,600。")
+        )
+        ListGroup {
+            Row(label: String(localized: "settings.miv.vision.presets.label", defaultValue: "分辨率档位预设"),
+                sublabel: String(localized: "settings.miv.vision.presets.sub", defaultValue: "快速切换单图最大像素上限，点选后可在右侧微调精确像素数。")) {
+                HStack(spacing: 6) {
+                    ForEach(MIVVisionMaxPixelsPreset.allCases) { preset in
+                        let isSelected = currentPixels == preset.rawValue
+                        Button(preset.title) {
+                            draft.engine["vision_max_pixels"] = preset.stringValue
+                            message = String(
+                                format: String(localized: "settings.miv.vision.preset.applied_msg",
+                                               defaultValue: "已设置视觉最大像素为 %@，保存并重新加载模型后生效。"),
+                                preset.stringValue
+                            )
+                        }
+                        .buttonStyle(.omlx(isSelected ? .primary : .normal, size: .small))
+                    }
+                }
+            }
+            Row(label: ModelField.visionMaxPixelsField.label,
+                sublabel: ModelField.visionMaxPixelsField.detail,
+                mivSetting: true,
+                isLast: true) {
+                HStack(spacing: 6) {
+                    TextInput(text: pixelsBinding,
+                              placeholder: String(MIVVisionMaxPixelsPreset.defaultPixels),
+                              mono: true,
+                              width: .controlCompact)
+                    if !(draft.engine["vision_max_pixels"] ?? "").isEmpty {
+                        Button(String(localized: "common.reset_default", defaultValue: "默认")) {
+                            draft.engine.removeValue(forKey: "vision_max_pixels")
+                        }
+                        .buttonStyle(.omlx(.normal, size: .small))
+                    }
+                }
             }
         }
     }
@@ -2019,7 +2087,7 @@ private struct MIVModelSettings: View {
             draft.alias = ""
             draft.favorite = false
             draft.pinned = false
-            keys = ModelField.overviewLoading
+            keys = ModelField.overviewLoading + [ModelField.visionMaxPixelsField]
         case .acceleration: keys = ModelField.acceleration
         case .kvAccel: keys = ModelField.kvAccel
         case .advanced:

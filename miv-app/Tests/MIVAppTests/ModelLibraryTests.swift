@@ -86,7 +86,8 @@ final class ModelLibraryTests: XCTestCase {
             case .choice(let values): choices = values.map(\.0)
             case .text: choices = field.id == "chat_template_kwargs" ? ["{}", #"{"style":"plain"}"#] : ["END"]
             case .file, .directory: choices = ["/tmp/model A"]
-            case .integer, .number: choices = ["1"]
+            case .integer(let range): choices = [String(range.lowerBound)]
+            case .number: choices = ["1"]
             }
             for choice in choices {
                 let value = try ModelField.typed([field.id:choice], fields: [field])
@@ -102,6 +103,7 @@ final class ModelLibraryTests: XCTestCase {
 
         let pageGroups: [[ModelField]] = [
             ModelField.overviewLoading,
+            ModelField.overviewVision,
             ModelField.acceleration,
             ModelField.kvPrimary,
             ModelField.kvActKVAdvanced,
@@ -1482,5 +1484,31 @@ final class ModelLibraryTests: XCTestCase {
                       "Tool Call Temperature", "temp_phase_thinking", "min_p", "Min P", "Top P", "Top K"] {
             XCTAssertFalse(SettingsSearch.results(for: query).isEmpty, "SettingsSearch missed \(query)")
         }
+    }
+
+    func testVisionMaxPixelsValidationPresetsAndOverlayPersistence() throws {
+        XCTAssertEqual(MIVVisionMaxPixelsPreset.defaultPixels, 2_073_600)
+        XCTAssertEqual(MIVVisionMaxPixelsPreset.p512K.rawValue, 524_288)
+        XCTAssertEqual(MIVVisionMaxPixelsPreset.p1M.rawValue, 1_048_576)
+        XCTAssertEqual(MIVVisionMaxPixelsPreset.p2M.rawValue, 2_073_600)
+        XCTAssertEqual(MIVVisionMaxPixelsPreset.p4M.rawValue, 4_194_304)
+
+        for valid in ["65536", "524288", "2073600", "16777216"] {
+            let typed = try ModelField.typed(["vision_max_pixels": valid], fields: ModelField.engine)
+            XCTAssertEqual(typed["vision_max_pixels"] as? Int, Int(valid))
+        }
+        for invalid in ["65535", "16777217", "0", "-1", "abc"] {
+            XCTAssertThrowsError(
+                try ModelField.typed(["vision_max_pixels": invalid], fields: ModelField.engine),
+                "Expected invalid vision_max_pixels '\(invalid)' to throw"
+            )
+        }
+
+        var model = MIVLibraryModel(directory: "/models/qwen4-vlm")
+        model.engine["vision_max_pixels"] = "1048576"
+        let overlayEng = try XCTUnwrap(try model.overlay()["engine"] as? [String: Any])
+        XCTAssertEqual(overlayEng["vision_max_pixels"] as? Int, 1_048_576)
+        XCTAssertFalse(SettingsSearch.results(for: "vision_max_pixels").isEmpty)
+        XCTAssertFalse(SettingsSearch.results(for: "视觉").isEmpty)
     }
 }
