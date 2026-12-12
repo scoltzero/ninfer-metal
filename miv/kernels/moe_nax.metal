@@ -16499,6 +16499,219 @@ kernel void omlx_m5_moe9_mivfp4_gauss_q4_routed_down_v4_add_r4_mlp4_s4_bt(
 }
 
 // ============================================================================
+// [MODEL:Qwen4-35B-A3B] Stage 9 (WI9.3a): Zero-Atomic Wave 2 Routed SwiGLU+FWHT64
+// & Candidate 2-Row/SG Wave 3 Routed Down-Add (E=256, k=8, F=512, H=2048).
+// ============================================================================
+[[max_total_threads_per_threadgroup(256)]]
+kernel void omlx_m5_moe9_mivfp4_gauss_q4_routed_swiglu_fwht64_t256_mlp2_k8_bt(
+    device const bfloat *norm [[buffer(0)]],
+    device const uint *route_ids [[buffer(1)]],
+    device const uchar *routed_gc [[buffer(2)]],
+    device const uint *routed_gms [[buffer(3)]],
+    device float *mid_f32 [[buffer(4)]],
+    constant Moe9GemmBtParams &p [[buffer(5)]],
+    uint tid [[thread_index_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]],
+    uint sg [[simdgroup_index_in_threadgroup]],
+    uint3 tg [[threadgroup_position_in_grid]]) {
+  const uint b = tg.x >> 3u;
+  const uint slot = tg.x & 7u;
+  const uint fg = tg.y;
+  if (b >= p.rows || fg * 64u >= p.f) {
+    return;
+  }
+  const uint exp_id = route_ids[ulong(b) * 8ul + slot];
+  threadgroup half2 lut2[256];
+  threadgroup bfloat tg_y[64];
+  lut2[tid] = moe9_lut2_entry<1u>(tid);
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+
+  const uint g_sub = lane >> 2u;
+  const uint k_l = lane & 3u;
+  const uint groups = p.h >> 6u;
+  const uint r_groups = p.routed_padded_k >> 6u;
+  const uint padded_f = (p.f + 15u) & ~15u;
+  const uint tiles_f = padded_f >> 4u;
+  const ulong exp_ms_base = ulong(exp_id) * ulong(r_groups);
+  const ulong n_r4 = ulong(padded_f >> 2u);
+  const uint ms_g_stride = padded_f << 1u;
+  device const bfloat *x_row = norm + ulong(b) * p.h;
+
+  for (uint pass = 0u; pass < 2u; ++pass) {
+    const uint eff_sg = pass * 8u + sg;
+    const uint tile_n = fg * 4u + (eff_sg >> 2u);
+    const uint rn0 = (eff_sg & 3u) * 4u;
+    const uint row_sg = tile_n * 16u + rn0;
+    const ulong tile_base =
+        (ulong(exp_id) * ulong(tiles_f) + ulong(tile_n)) * ulong(r_groups);
+    const ulong r4_sg = ulong(row_sg >> 2u);
+    device const uchar *gc_base = routed_gc + tile_base * 1024ul + ulong(rn0) * 32ul;
+    device const uint *ms_base = routed_gms + (exp_ms_base * n_r4 + r4_sg) * 8ul;
+
+    float ag0 = 0.0f, ag1 = 0.0f, ag2 = 0.0f, ag3 = 0.0f;
+    float au0 = 0.0f, au1 = 0.0f, au2 = 0.0f, au3 = 0.0f;
+    for (uint cur_g = g_sub; cur_g < groups; cur_g += 8u) {
+      device const bfloat4 *xb4 =
+          reinterpret_cast<device const bfloat4 *>(x_row + ulong(cur_g) * 64ul);
+      const bfloat4 b0 = xb4[0u + k_l];
+      const bfloat4 b1 = xb4[4u + k_l];
+      const bfloat4 b2 = xb4[8u + k_l];
+      const bfloat4 b3 = xb4[12u + k_l];
+      device const uchar *gc_t = gc_base + ulong(cur_g) * 1024ul;
+      device const uint *ms_t = ms_base + ulong(cur_g) * ulong(ms_g_stride);
+
+      {
+        const uint4 gp4 = *reinterpret_cast<device const uint4 *>(ms_t);
+        const uint2 gcw0 = reinterpret_cast<device const uint2 *>(gc_t + 0ul)[k_l];
+        const uint2 gcw1 = reinterpret_cast<device const uint2 *>(gc_t + 32ul)[k_l];
+        ag0 = fma(as_type<float>((gp4.x & 0xFFFFu) << 16u),
+                  moe9_mivfp4_dot16_bf4_preloaded(gcw0, moe9_mivfp4_decode_u4_h4(gp4.x), b0, b1, b2, b3, lut2), ag0);
+        ag1 = fma(as_type<float>((gp4.y & 0xFFFFu) << 16u),
+                  moe9_mivfp4_dot16_bf4_preloaded(gcw1, moe9_mivfp4_decode_u4_h4(gp4.y), b0, b1, b2, b3, lut2), ag1);
+        const uint2 gcw2 = reinterpret_cast<device const uint2 *>(gc_t + 64ul)[k_l];
+        const uint2 gcw3 = reinterpret_cast<device const uint2 *>(gc_t + 96ul)[k_l];
+        ag2 = fma(as_type<float>((gp4.z & 0xFFFFu) << 16u),
+                  moe9_mivfp4_dot16_bf4_preloaded(gcw2, moe9_mivfp4_decode_u4_h4(gp4.z), b0, b1, b2, b3, lut2), ag2);
+        ag3 = fma(as_type<float>((gp4.w & 0xFFFFu) << 16u),
+                  moe9_mivfp4_dot16_bf4_preloaded(gcw3, moe9_mivfp4_decode_u4_h4(gp4.w), b0, b1, b2, b3, lut2), ag3);
+      }
+      {
+        const uint4 up4 = *reinterpret_cast<device const uint4 *>(ms_t + 4ul);
+        const uint2 ucw0 = reinterpret_cast<device const uint2 *>(gc_t + 512ul + 0ul)[k_l];
+        const uint2 ucw1 = reinterpret_cast<device const uint2 *>(gc_t + 512ul + 32ul)[k_l];
+        au0 = fma(as_type<float>((up4.x & 0xFFFFu) << 16u),
+                  moe9_mivfp4_dot16_bf4_preloaded(ucw0, moe9_mivfp4_decode_u4_h4(up4.x), b0, b1, b2, b3, lut2), au0);
+        au1 = fma(as_type<float>((up4.y & 0xFFFFu) << 16u),
+                  moe9_mivfp4_dot16_bf4_preloaded(ucw1, moe9_mivfp4_decode_u4_h4(up4.y), b0, b1, b2, b3, lut2), au1);
+        const uint2 ucw2 = reinterpret_cast<device const uint2 *>(gc_t + 512ul + 64ul)[k_l];
+        const uint2 ucw3 = reinterpret_cast<device const uint2 *>(gc_t + 512ul + 96ul)[k_l];
+        au2 = fma(as_type<float>((up4.z & 0xFFFFu) << 16u),
+                  moe9_mivfp4_dot16_bf4_preloaded(ucw2, moe9_mivfp4_decode_u4_h4(up4.z), b0, b1, b2, b3, lut2), au2);
+        au3 = fma(as_type<float>((up4.w & 0xFFFFu) << 16u),
+                  moe9_mivfp4_dot16_bf4_preloaded(ucw3, moe9_mivfp4_decode_u4_h4(up4.w), b0, b1, b2, b3, lut2), au3);
+      }
+    }
+    const bfloat y0 = bfloat(nax_silu_f32(float(bfloat(simd_sum(ag0)))) * float(bfloat(simd_sum(au0))));
+    const bfloat y1 = bfloat(nax_silu_f32(float(bfloat(simd_sum(ag1)))) * float(bfloat(simd_sum(au1))));
+    const bfloat y2 = bfloat(nax_silu_f32(float(bfloat(simd_sum(ag2)))) * float(bfloat(simd_sum(au2))));
+    const bfloat y3 = bfloat(nax_silu_f32(float(bfloat(simd_sum(ag3)))) * float(bfloat(simd_sum(au3))));
+    if (lane == 0u) {
+      const uint sg_base = eff_sg * 4u;
+      tg_y[sg_base + 0u] = y0;
+      tg_y[sg_base + 1u] = y1;
+      tg_y[sg_base + 2u] = y2;
+      tg_y[sg_base + 3u] = y3;
+    }
+  }
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+
+  if (sg == 0u) {
+    const uint k4 = lane & 3u;
+    auto load_tg_bf4 = [&](uint q) -> float4 {
+      const uint base = q * 4u;
+      return float4(float(tg_y[base + 0u]), float(tg_y[base + 1u]),
+                    float(tg_y[base + 2u]), float(tg_y[base + 3u]));
+    };
+    float4 x0 = load_tg_bf4(0u + k4);
+    float4 x1 = load_tg_bf4(4u + k4);
+    float4 x2 = load_tg_bf4(8u + k4);
+    float4 x3 = load_tg_bf4(12u + k4);
+    if ((p.flags & 4u) != 0u) {
+      omlx_m5_fwht64_sub4_pi64_noscale(x0, x1, x2, x3, lane);
+      x0 *= 0.125f;
+      x1 *= 0.125f;
+      x2 *= 0.125f;
+      x3 *= 0.125f;
+    }
+    if (lane < 4u) {
+      device float4 *dst4 = reinterpret_cast<device float4 *>(
+          mid_f32 + ulong(b * 9u + slot) * p.f + ulong(fg) * 64ul);
+      dst4[0u + lane] = x0;
+      dst4[4u + lane] = x1;
+      dst4[8u + lane] = x2;
+      dst4[12u + lane] = x3;
+    }
+  }
+}
+
+[[max_total_threads_per_threadgroup(128)]]
+kernel void omlx_m5_moe9_mivfp4_gauss_q4_routed_down_v4_add_r2_mlp2_s4_bt(
+    device const float *mid_f32 [[buffer(0)]],
+    device const uint *route_ids [[buffer(1)]],
+    device const bfloat *route_scores [[buffer(2)]],
+    device const uchar *routed_dc [[buffer(3)]],
+    device const uint *routed_dms [[buffer(4)]],
+    device bfloat *delta_inout [[buffer(5)]],
+    constant Moe9GemmBtParams &p [[buffer(6)]],
+    uint tid [[thread_index_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]],
+    uint sg [[simdgroup_index_in_threadgroup]],
+    uint3 tg [[threadgroup_position_in_grid]]) {
+  threadgroup half2 lut2[256];
+  threadgroup uint tg_exp[8];
+  threadgroup float tg_score[8];
+  const uint b = tg.x;
+  const uint row_base = tg.y * 8u;
+  if (b >= p.rows || row_base >= p.h) {
+    return;
+  }
+  for (uint i = tid; i < 256u; i += 128u) {
+    lut2[i] = moe9_lut2_entry<1u>(i);
+  }
+  if (tid < 8u) {
+    const ulong r_idx = ulong(b) * 8ul + tid;
+    tg_exp[tid] = route_ids[r_idx];
+    tg_score[tid] = float(route_scores[r_idx]);
+  }
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+
+  const uint tile_n = tg.y >> 1u;
+  const uint rn_sg = (tg.y & 1u) * 8u + sg * 2u;
+  const uint row_sg = row_base + sg * 2u;
+  const uint cur_g = lane >> 2u;
+  const uint k_l = lane & 3u;
+  const ulong r_groups = ulong(p.routed_padded_k >> 6u);
+  const ulong padded_h = ulong((p.h + 15u) & ~15u);
+  const ulong tiles_h = padded_h >> 4u;
+
+  float rs0 = 0.0f, rs1 = 0.0f;
+  #pragma clang loop unroll(disable)
+  for (uint sl = 0u; sl < 8u; ++sl) {
+    const uint exp_id = tg_exp[sl];
+    const float sc = tg_score[sl];
+    if (exp_id < p.num_experts && sc != 0.0f) {
+      device const float4 *xf4 = reinterpret_cast<device const float4 *>(
+          mid_f32 + ulong(b * 9u + sl) * 512ul + ulong(cur_g) * 64ul);
+      const float4 x0 = xf4[0u + k_l];
+      const float4 x1 = xf4[4u + k_l];
+      const float4 x2 = xf4[8u + k_l];
+      const float4 x3 = xf4[12u + k_l];
+      const ulong idx = (ulong(exp_id) * tiles_h + ulong(tile_n)) * r_groups + ulong(cur_g);
+      const ulong ms_off = (ulong(exp_id) * r_groups + ulong(cur_g)) * padded_h + ulong(row_sg);
+      device const uchar *dc_t = routed_dc + idx * 512ul + ulong(rn_sg) * 32ul;
+      const uint2 ms2 = *reinterpret_cast<device const uint2 *>(routed_dms + ms_off);
+      const uint2 cw0 = reinterpret_cast<device const uint2 *>(dc_t + 0ul)[k_l];
+      const uint2 cw1 = reinterpret_cast<device const uint2 *>(dc_t + 32ul)[k_l];
+      const float a0 = as_type<float>((ms2.x & 0xFFFFu) << 16u) *
+          moe9_mivfp4_dot16_f32_preloaded(cw0, moe9_mivfp4_decode_u4_h4(ms2.x), x0, x1, x2, x3, lut2);
+      const float a1 = as_type<float>((ms2.y & 0xFFFFu) << 16u) *
+          moe9_mivfp4_dot16_f32_preloaded(cw1, moe9_mivfp4_decode_u4_h4(ms2.y), x0, x1, x2, x3, lut2);
+      const float v0 = simd_sum(a0);
+      const float v1 = simd_sum(a1);
+      if (lane == 0u) {
+        rs0 += float(bfloat(float(bfloat(v0)) * sc));
+        rs1 += float(bfloat(float(bfloat(v1)) * sc));
+      }
+    }
+  }
+  if (lane == 0u && row_sg + 1u < p.h) {
+    const ulong row_off = ulong(b) * p.h + row_sg;
+    delta_inout[row_off + 0ul] = bfloat(float(bfloat(rs0)) + float(delta_inout[row_off + 0ul]));
+    delta_inout[row_off + 1ul] = bfloat(float(bfloat(rs1)) + float(delta_inout[row_off + 1ul]));
+  }
+}
+
+// ============================================================================
 // [MODEL:Qwen3.8-Flash-Next] Stage 2 MoE v4 Suite (h=2560, f=640, E=512, top_k=10):
 // - T=1 (3-dispatch MoE):
 //     1. omlx_m5_moe9_router_qwen4_q8_pretiled_gemv_{s1,s2}_bt (parameterized E=512, lock-free)

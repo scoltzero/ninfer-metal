@@ -3369,28 +3369,54 @@ inline bool emit_moe9_q4_v4_bt(
                         "moe9_mivfp4_q4_v4_shared_down_bm8", {},
                         "legacy_route_v1", {}, false, explicit_t);
 
-        auto &up_d = e.emit(
-            "moe_nax",
-            "omlx_m5_moe9_mivfp4_gauss_q4_routed_notopk_swiglu_fwht_t128_a4_bt",
-            {.width = U64(rows) * 8ULL * 128ULL, .height = 32ULL},
-            {.width = 128u},
-            {norm, route_ids, gw_c, gw_ms, ws.mid_f16, ws.fused_sync,
-             ws.mid_f32},
-            std::optional<bool>{false});
-        e.dynamic(up_d, 7,
-                  words({f, h, U32(gw.padded_k), up_spad, up_smode, 256u, 8u,
-                         fwht_flags, rows}),
-                  tok_w8);
+        const bool use_m8_opt =
+            !detail::forward::env_flag_enabled("OMLX_M5_DISABLE_Q4_S9_VERIFY_M8");
+        if (use_m8_opt) {
+          auto &up_d = e.emit(
+              "moe_nax",
+              "omlx_m5_moe9_mivfp4_gauss_q4_routed_swiglu_fwht64_t256_mlp2_k8_bt",
+              {.width = U64(rows) * 8ULL * 256ULL,
+               .height = U64((f + 63u) / 64u)},
+              {.width = 256u},
+              {norm, route_ids, gw_c, gw_ms, ws.mid_f32},
+              std::optional<bool>{false});
+          e.dynamic(up_d, 5,
+                    words({f, h, U32(gw.padded_k), up_spad, up_smode, 256u, 8u,
+                           fwht_flags, rows}),
+                    tok_w8);
+        } else {
+          auto &up_d = e.emit(
+              "moe_nax",
+              "omlx_m5_moe9_mivfp4_gauss_q4_routed_notopk_swiglu_fwht_t128_a4_bt",
+              {.width = U64(rows) * 8ULL * 128ULL, .height = 32ULL},
+              {.width = 128u},
+              {norm, route_ids, gw_c, gw_ms, ws.mid_f16, ws.fused_sync,
+               ws.mid_f32},
+              std::optional<bool>{false});
+          e.dynamic(up_d, 7,
+                    words({f, h, U32(gw.padded_k), up_spad, up_smode, 256u, 8u,
+                           fwht_flags, rows}),
+                    tok_w8);
+        }
         e.record_weight(gw, f, h, "moe9_bt_v1", "moe9_mivfp4_q4_v4_swiglu_fwht",
                         {}, "legacy_route_v1", {}, false, explicit_t);
         e.record_weight(uw, f, h, "moe9_bt_v1", "moe9_mivfp4_q4_v4_swiglu_fwht",
                         {}, "legacy_route_v1", {}, false, explicit_t);
 
-        // Wave 3: L2-coalesced 4-way preloaded MLP routed-only down + add into precomputed shared delta_out.
-        const U64 dn_tgs = U64((h + 15u) / 16u);
+        // Wave 3: L2-coalesced preloaded MLP routed-only down + add into precomputed shared delta_out.
+        // Empirical hw_counter_probe A/B: r2 (256*rows TGs) beats r4 by -0.082 ms at M=5 (7.974 vs 8.056 ms),
+        // while r4 holds at M>=6 (M=8: 9.370 vs 9.483 ms).
+        bool use_down_r2 = use_m8_opt && rows <= 5u;
+        if (const char *env = std::getenv("OMLX_M5_Q4_S9_MOE9_DOWN_R2")) {
+          use_down_r2 = (std::string_view(env) == "1");
+        }
+        const U64 dn_tgs =
+            use_down_r2 ? U64((h + 7u) / 8u) : U64((h + 15u) / 16u);
         auto &dn_d = e.emit(
             "moe_nax",
-            "omlx_m5_moe9_mivfp4_gauss_q4_routed_down_v4_add_r4_mlp4_s4_bt",
+            use_down_r2
+                ? "omlx_m5_moe9_mivfp4_gauss_q4_routed_down_v4_add_r2_mlp2_s4_bt"
+                : "omlx_m5_moe9_mivfp4_gauss_q4_routed_down_v4_add_r4_mlp4_s4_bt",
             {.width = U64(rows) * 128ULL, .height = dn_tgs}, {.width = 128u},
             {ws.mid_f32, route_ids, route_scores, moe_mivfp4_codes_plane(dw),
              moe_mivfp4_ms_plane(dw), delta_out});
