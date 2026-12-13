@@ -1157,19 +1157,10 @@ private struct MIVModelSettings: View {
         MIVSpecBackend.resolved(from: resolvedEngineValue(MIVSpecBackend.key) ?? configured?.spec_backend)
     }
     private var discoveredDraftModels: [MIVLibraryModel] {
-        service.libraryRows.filter { item in
-            let meta = service.metadata(for: item)
-            let lower = item.title.lowercased()
-            return meta.isDraft || lower.contains("dflash")
-        }
+        service.discoveredDraftModels
     }
     private var preferredCompanionDraftDir: String? {
-        let dirName = URL(fileURLWithPath: draft.directory).lastPathComponent
-        let hint = dirName.isEmpty ? draft.apiID : dirName
-        return MIVModelPreset.preferredDraftDirectory(
-            forModelName: hint,
-            candidates: discoveredDraftModels.map { ($0.title, $0.directory) }
-        )
+        service.preferredCompanionDraftDir(for: draft)
     }
 
     private var specSummary: String {

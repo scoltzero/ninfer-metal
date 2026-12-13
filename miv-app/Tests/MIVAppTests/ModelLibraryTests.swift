@@ -473,45 +473,129 @@ final class ModelLibraryTests: XCTestCase {
             _ = try model.overlay()
         }
 
-        // Companion draft directory auto-selection prefers matching family and ranks MIVFP4 > Q8 > BF16
-        // (even when the base model name contains "MIVFP4e" before "-DFlash2").
+        // Companion draft directory auto-selection matches model family and ranks format by family:
+        // - Qwen3.8-27B (Original & Heretic): MIVFP4 > Q8 > BF16
         let draftBF16 = (name: "Qwen3.8-27B-MIVFP4e-DFlash2", directory: "/Volumes/p44pro/models/Qwen3.8-27B-MIVFP4e-DFlash2")
         let draftQ8 = (name: "Qwen3.8-27B-MIVFP4e-DFlash2-Q8", directory: "/Volumes/p44pro/models/Qwen3.8-27B-MIVFP4e-DFlash2-Q8")
         let draftMIVFP4 = (name: "Qwen3.8-27B-MIVFP4e-DFlash2-MIVFP4", directory: "/Volumes/p44pro/models/Qwen3.8-27B-MIVFP4e-DFlash2-MIVFP4")
         let unrelatedMIVFP4 = (name: "OtherModel-70B-DFlash2-MIVFP4", directory: "/Volumes/p44pro/models/OtherModel-70B-DFlash2-MIVFP4")
 
-        XCTAssertEqual(
-            MIVModelPreset.preferredDraftDirectory(forModelName: "Qwen3.8-27B-MIVFP4e",
-                                                   candidates: [draftBF16, draftQ8, draftMIVFP4, unrelatedMIVFP4]),
-            draftMIVFP4.directory
-        )
-        XCTAssertEqual(
-            MIVModelPreset.preferredDraftDirectory(forModelName: "Qwen3.8-27B-MIVFP4e",
-                                                   candidates: [draftBF16, draftQ8, unrelatedMIVFP4]),
-            draftQ8.directory
-        )
-        XCTAssertEqual(
-            MIVModelPreset.preferredDraftDirectory(forModelName: "Qwen3.8-27B-MIVFP4e",
-                                                   candidates: [draftBF16, unrelatedMIVFP4]),
-            draftBF16.directory
-        )
+        for model27B in ["Qwen3.8-27B-MIVFP4e", "Qwen3.8-27B-MIVFP4e-heretic-mlx"] {
+            XCTAssertEqual(
+                MIVModelPreset.preferredDraftDirectory(forModelName: model27B,
+                                                       candidates: [draftBF16, draftQ8, draftMIVFP4, unrelatedMIVFP4]),
+                draftMIVFP4.directory
+            )
+            XCTAssertEqual(
+                MIVModelPreset.preferredDraftDirectory(forModelName: model27B,
+                                                       candidates: [draftBF16, draftQ8, unrelatedMIVFP4]),
+                draftQ8.directory
+            )
+            XCTAssertEqual(
+                MIVModelPreset.preferredDraftDirectory(forModelName: model27B,
+                                                       candidates: [draftBF16, unrelatedMIVFP4]),
+                draftBF16.directory
+            )
+        }
         XCTAssertNil(MIVModelPreset.preferredDraftDirectory(forModelName: "Qwen3.8-27B-MIVFP4e", candidates: []))
 
-        // Rejects cross-family companion drafts (e.g. 27B draft must never be picked for Flash-Next or Qwen4-35B).
+        // - Qwen4-35B-A3B (Original & Heretic): Q8 > BF16 > MIVFP4 (format outranks prefix match)
+        let qwen4DraftBF16 = (name: "Qwen4-35B-A3B-DFlash2", directory: "/models/Qwen4-35B-A3B-DFlash2")
+        let qwen4DraftQ8 = (name: "Qwen4-35B-A3B-DFlash2-Q8", directory: "/models/Qwen4-35B-A3B-DFlash2-Q8")
+        let qwen4DraftMIVFP4 = (name: "Qwen4-35B-A3B-MIVFP4e-DFlash2-MIVFP4", directory: "/models/Qwen4-35B-A3B-MIVFP4e-DFlash2-MIVFP4")
+        for modelQwen4 in ["Qwen4-35B-A3B-MIVFP4e", "Qwen4-35B-A3B-MIVFP4e-heretic-mlx"] {
+            XCTAssertEqual(
+                MIVModelPreset.preferredDraftDirectory(forModelName: modelQwen4,
+                                                       candidates: [qwen4DraftBF16, qwen4DraftQ8, qwen4DraftMIVFP4, draftMIVFP4]),
+                qwen4DraftQ8.directory
+            )
+            XCTAssertEqual(
+                MIVModelPreset.preferredDraftDirectory(forModelName: modelQwen4,
+                                                       candidates: [qwen4DraftBF16, qwen4DraftMIVFP4, draftMIVFP4]),
+                qwen4DraftBF16.directory
+            )
+            XCTAssertEqual(
+                MIVModelPreset.preferredDraftDirectory(forModelName: modelQwen4,
+                                                       candidates: [qwen4DraftMIVFP4, draftMIVFP4]),
+                qwen4DraftMIVFP4.directory
+            )
+        }
+
+        // - Qwen3.8-Flash-Next (Original & Heretic): Q8 > BF16 > MIVFP4
+        let flashDraftBF16 = (name: "Qwen3.8-Flash-Next-DFlash2", directory: "/models/Qwen3.8-Flash-Next-DFlash2")
+        let flashDraftQ8 = (name: "Qwen3.8-Flash-Next-DFlash2-Q8", directory: "/models/Qwen3.8-Flash-Next-DFlash2-Q8")
         let flashNextDraft = (name: "Qwen3.8-Flash-Next-DFlash2-MIVFP4", directory: "/models/Qwen3.8-Flash-Next-DFlash2-MIVFP4")
+        for modelFlash in ["Qwen3.8-Flash-Next-MIVFP4e-P3", "Qwen3.8-Flash-Next-MIVFP4e-heretic-mlx"] {
+            XCTAssertEqual(
+                MIVModelPreset.preferredDraftDirectory(forModelName: modelFlash,
+                                                       candidates: [flashDraftBF16, flashDraftQ8, flashNextDraft, draftMIVFP4]),
+                flashDraftQ8.directory
+            )
+            XCTAssertEqual(
+                MIVModelPreset.preferredDraftDirectory(forModelName: modelFlash,
+                                                       candidates: [flashDraftBF16, flashNextDraft, draftMIVFP4]),
+                flashDraftBF16.directory
+            )
+            XCTAssertEqual(
+                MIVModelPreset.preferredDraftDirectory(forModelName: modelFlash,
+                                                       candidates: [flashNextDraft, draftMIVFP4]),
+                flashNextDraft.directory
+            )
+        }
+
+        // Rejects cross-family companion drafts (e.g. 27B draft must never be picked for Flash-Next or Qwen4-35B).
         XCTAssertNil(
             MIVModelPreset.preferredDraftDirectory(forModelName: "Qwen3.8-Flash-Next-MIVFP4e-P3",
                                                    candidates: [draftMIVFP4, unrelatedMIVFP4])
-        )
-        XCTAssertEqual(
-            MIVModelPreset.preferredDraftDirectory(forModelName: "Qwen3.8-Flash-Next-MIVFP4e-P3",
-                                                   candidates: [draftMIVFP4, flashNextDraft]),
-            flashNextDraft.directory
         )
         XCTAssertNil(
             MIVModelPreset.preferredDraftDirectory(forModelName: "Qwen4-35B-A3B-MIVFP4e",
                                                    candidates: [draftMIVFP4, flashNextDraft])
         )
+
+        // Overlay companion-draft resolution attaches preferredDraftDir when unset/auto/dflash2,
+        // while respecting explicit none/mtp, explicit draft_dir/draft_artifact, and draft models.
+        let unsetModel = MIVLibraryModel(directory: "/models/Qwen4-35B-A3B-MIVFP4e-heretic-mlx")
+        let resolvedUnset = unsetModel.resolvingCompanionDraft(preferredDraftDir: qwen4DraftQ8.directory, isDraft: false)
+        XCTAssertEqual(resolvedUnset.engine["draft_dir"], qwen4DraftQ8.directory)
+        XCTAssertEqual(resolvedUnset.engine[MIVSpecBackend.key], MIVSpecBackend.dflash2.rawValue)
+
+        var autoModel = MIVLibraryModel(directory: "/models/Qwen4-35B-A3B-MIVFP4e")
+        autoModel.engine[MIVSpecBackend.key] = "auto"
+        let resolvedAuto = autoModel.resolvingCompanionDraft(preferredDraftDir: qwen4DraftQ8.directory, isDraft: false)
+        XCTAssertEqual(resolvedAuto.engine["draft_dir"], qwen4DraftQ8.directory)
+        XCTAssertEqual(resolvedAuto.engine[MIVSpecBackend.key], MIVSpecBackend.dflash2.rawValue)
+
+        var dflashEmptyDirModel = MIVLibraryModel(directory: "/models/Qwen4-35B-A3B-MIVFP4e")
+        dflashEmptyDirModel.engine[MIVSpecBackend.key] = MIVSpecBackend.dflash2.rawValue
+        let resolvedDFlash = dflashEmptyDirModel.resolvingCompanionDraft(preferredDraftDir: qwen4DraftQ8.directory, isDraft: false)
+        XCTAssertEqual(resolvedDFlash.engine["draft_dir"], qwen4DraftQ8.directory)
+        XCTAssertEqual(resolvedDFlash.engine[MIVSpecBackend.key], MIVSpecBackend.dflash2.rawValue)
+
+        var noneModel = MIVLibraryModel(directory: "/models/Qwen4-35B-A3B-MIVFP4e")
+        noneModel.engine[MIVSpecBackend.key] = MIVSpecBackend.none.rawValue
+        XCTAssertNil(noneModel.resolvingCompanionDraft(preferredDraftDir: qwen4DraftQ8.directory, isDraft: false).engine["draft_dir"])
+
+        var mtpModel = MIVLibraryModel(directory: "/models/Qwen4-35B-A3B-MIVFP4e")
+        mtpModel.engine[MIVSpecBackend.key] = MIVSpecBackend.mtp.rawValue
+        XCTAssertNil(mtpModel.resolvingCompanionDraft(preferredDraftDir: qwen4DraftQ8.directory, isDraft: false).engine["draft_dir"])
+
+        var explicitDraftDirModel = MIVLibraryModel(directory: "/models/Qwen4-35B-A3B-MIVFP4e")
+        explicitDraftDirModel.engine["draft_dir"] = qwen4DraftMIVFP4.directory
+        XCTAssertEqual(
+            explicitDraftDirModel.resolvingCompanionDraft(preferredDraftDir: qwen4DraftQ8.directory, isDraft: false).engine["draft_dir"],
+            qwen4DraftMIVFP4.directory
+        )
+
+        var explicitDraftArtifactModel = MIVLibraryModel(directory: "/models/Qwen4-35B-A3B-MIVFP4e")
+        explicitDraftArtifactModel.engine["draft_artifact"] = "/models/custom-draft.miv"
+        XCTAssertNil(
+            explicitDraftArtifactModel.resolvingCompanionDraft(preferredDraftDir: qwen4DraftQ8.directory, isDraft: false).engine["draft_dir"]
+        )
+
+        let draftItself = MIVLibraryModel(directory: qwen4DraftQ8.directory)
+        XCTAssertNil(draftItself.resolvingCompanionDraft(preferredDraftDir: qwen4DraftQ8.directory, isDraft: true).engine["draft_dir"])
+        XCTAssertNil(unsetModel.resolvingCompanionDraft(preferredDraftDir: nil, isDraft: false).engine["draft_dir"])
 
         // Re-applying a built-in DFlash2 preset heals stale cross-family draft_dir values.
         var mismatchedFlash = MIVLibraryModel(directory: "/models/Qwen3.8-Flash-Next-MIVFP4e-P3")

@@ -792,29 +792,28 @@ enum MIVModelPreset: String, CaseIterable, Identifiable {
     }
 
     /// Picks the best companion DFlash2 draft directory when `draft_dir` is empty.
-    /// Requires matching model family and ranks `-DFlash2-MIVFP4` > `-DFlash2-Q8` > `-DFlash2`.
+    /// Requires matching model family and ranks draft format by target family:
+    /// - Qwen4-35B-A3B & Qwen3.8-Flash-Next: Q8 > BF16 > MIVFP4
+    /// - Qwen3.8-27B & generic: MIVFP4 > Q8 > BF16
     static func preferredDraftDirectory(forModelName modelName: String,
                                         candidates: [(name: String, directory: String)]) -> String? {
         guard !candidates.isEmpty else { return nil }
         let baseLower = modelName.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
         let baseTokens = baseLower.split(separator: "-").prefix(2)
         let targetFamily = MIVPresetModelFamily.detect(modelID: modelName)
+        let prefersQ8First = (targetFamily == .qwen4_35b_a3b || targetFamily == .qwen38_flash_next)
 
-        func rank(_ item: (name: String, directory: String)) -> (family: Int, format: Int) {
+        func rank(_ item: (name: String, directory: String)) -> (family: Int, format: Int, prefix: Int) {
             let nameLower = item.name.lowercased()
             let dirLower = URL(fileURLWithPath: item.directory).lastPathComponent.lowercased()
             let candFamily = MIVPresetModelFamily.detect(modelID: item.name, directory: item.directory)
+            let prefixHit = !baseLower.isEmpty && (nameLower.hasPrefix(baseLower) || dirLower.hasPrefix(baseLower))
             let family: Int
             if targetFamily != .generic {
-                if candFamily == targetFamily {
-                    let prefixHit = !baseLower.isEmpty && (nameLower.hasPrefix(baseLower) || dirLower.hasPrefix(baseLower))
-                    family = prefixHit ? 3 : 2
-                } else {
-                    family = 0
-                }
+                family = (candFamily == targetFamily) ? 2 : 0
             } else if candFamily != .generic {
                 family = 0
-            } else if !baseLower.isEmpty && (nameLower.hasPrefix(baseLower) || dirLower.hasPrefix(baseLower)) {
+            } else if prefixHit {
                 family = 2
             } else if !baseTokens.isEmpty && baseTokens.allSatisfy({ nameLower.contains($0) || dirLower.contains($0) }) {
                 family = 1
@@ -825,12 +824,18 @@ enum MIVModelPreset: String, CaseIterable, Identifiable {
             func formatScore(_ text: String) -> Int {
                 guard let r = text.range(of: "dflash") else { return 0 }
                 let tail = String(text[r.upperBound...])
-                if tail.contains("mivfp4") { return 3 }
-                if tail.contains("q8") { return 2 }
-                return 1
+                if prefersQ8First {
+                    if tail.contains("q8") { return 3 }
+                    if tail.contains("mivfp4") { return 1 }
+                    return 2 // BF16 (e.g. -DFlash2)
+                } else {
+                    if tail.contains("mivfp4") { return 3 }
+                    if tail.contains("q8") { return 2 }
+                    return 1 // BF16 (e.g. -DFlash2)
+                }
             }
             let format = max(formatScore(nameLower), formatScore(dirLower))
-            return (family, format)
+            return (family, format, prefixHit ? 1 : 0)
         }
 
         let ranked = candidates
@@ -839,6 +844,7 @@ enum MIVModelPreset: String, CaseIterable, Identifiable {
             .sorted { lhs, rhs in
                 if lhs.score.family != rhs.score.family { return lhs.score.family > rhs.score.family }
                 if lhs.score.format != rhs.score.format { return lhs.score.format > rhs.score.format }
+                if lhs.score.prefix != rhs.score.prefix { return lhs.score.prefix > rhs.score.prefix }
                 return lhs.item.name.localizedStandardCompare(rhs.item.name) == .orderedAscending
             }
         return ranked.first?.item.directory

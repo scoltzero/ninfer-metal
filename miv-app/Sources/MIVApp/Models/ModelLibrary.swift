@@ -142,6 +142,35 @@ struct MIVLibraryModel: Codable, Equatable, Identifiable {
         return model
     }
 
+    /// Returns a transient copy with companion `draft_dir` (and `spec_backend = dflash2` when
+    /// unset/`auto`) injected for overlay emission without mutating persisted config.
+    /// Explicit `spec_backend = none`/`mtp`, explicit `draft_dir`/`draft_artifact`, or draft
+    /// models themselves are left untouched.
+    func resolvingCompanionDraft(preferredDraftDir: String?, isDraft: Bool) -> MIVLibraryModel {
+        guard !isDraft else { return self }
+        let rawSpec = (engine[MIVSpecBackend.key] ?? "")
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+            .lowercased()
+        if rawSpec == MIVSpecBackend.none.rawValue || rawSpec == MIVSpecBackend.mtp.rawValue {
+            return self
+        }
+        let hasDraftDir = !(engine["draft_dir"] ?? "").trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        let hasDraftArtifact = !(engine["draft_artifact"] ?? "").trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        if hasDraftDir || hasDraftArtifact {
+            return self
+        }
+        guard let dir = preferredDraftDir?.trimmingCharacters(in: .whitespacesAndNewlines),
+              !dir.isEmpty else {
+            return self
+        }
+        var copy = self
+        copy.engine["draft_dir"] = dir
+        if rawSpec.isEmpty || rawSpec == "auto" {
+            copy.engine[MIVSpecBackend.key] = MIVSpecBackend.dflash2.rawValue
+        }
+        return copy
+    }
+
     func overlay() throws -> [String: Any] {
         let cleaned = migratingLegacyANE
         var record: [String: Any] = ["directory": directory,
@@ -548,7 +577,7 @@ extension CoreService {
                 let conn = try adminConnection()
                 let serverTransition: CoreModelTransition
                 if loaded {
-                    let overlay = try next.overlay()
+                    let overlay = try resolvedOverlay(for: next)
                     var sanitizedDefaults = globalGeneration
                     sanitizedDefaults.removeValue(forKey: "temperature")
                     MIVPhaseTemperature.migrateLegacyRoutes(in: &sanitizedDefaults)
@@ -870,12 +899,37 @@ extension CoreService {
         return meta
     }
 
+    var discoveredDraftModels: [MIVLibraryModel] {
+        libraryRows.filter { item in
+            let meta = metadata(for: item)
+            let lower = item.title.lowercased()
+            return meta.isDraft || lower.contains("dflash")
+        }
+    }
+
+    func preferredCompanionDraftDir(for model: MIVLibraryModel) -> String? {
+        let dirName = URL(fileURLWithPath: model.directory).lastPathComponent
+        let hint = dirName.isEmpty ? model.apiID : dirName
+        let candidates = discoveredDraftModels
+            .filter { $0.directory != model.directory }
+            .map { ($0.title, $0.directory) }
+        return MIVModelPreset.preferredDraftDirectory(forModelName: hint, candidates: candidates)
+    }
+
+    func resolvedOverlay(for model: MIVLibraryModel) throws -> [String: Any] {
+        let meta = metadata(for: model)
+        let preferred = preferredCompanionDraftDir(for: model)
+        return try model
+            .resolvingCompanionDraft(preferredDraftDir: preferred, isDraft: meta.isDraft)
+            .overlay()
+    }
+
     func writeModelOverlay() throws -> URL? {
         guard !modelLibrary.isEmpty || !globalGeneration.isEmpty else { return nil }
         var sanitizedDefaults = globalGeneration
         sanitizedDefaults.removeValue(forKey: "temperature")
         MIVPhaseTemperature.migrateLegacyRoutes(in: &sanitizedDefaults)
-        let contents: [String: Any] = ["models": try modelLibrary.map { try $0.overlay() },
+        let contents: [String: Any] = ["models": try modelLibrary.map { try resolvedOverlay(for: $0) },
             "defaults": try ModelField.typed(sanitizedDefaults, fields: ModelField.generationAll)]
         let data = try JSONSerialization.data(withJSONObject: contents, options: [.sortedKeys])
         let directory = FileManager.default.temporaryDirectory.appendingPathComponent("MIV-models-" + UUID().uuidString)
