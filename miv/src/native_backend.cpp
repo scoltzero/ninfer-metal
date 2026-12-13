@@ -2194,8 +2194,11 @@ public:
     if (mtp_enabled && !ext_mtp_path.has_value()) {
       main_components.push_back(ModelComponent::mtp);
     }
+    const std::uint64_t live_wired_limit =
+        query_live_metal_wired_limit_bytes();
     const std::uint64_t rec_ws_bytes =
-        context.capabilities().recommended_working_set_bytes;
+        std::max(context.capabilities().recommended_working_set_bytes,
+                 live_wired_limit);
     const std::uint64_t initial_alloc_bytes = context.current_allocated_bytes();
     // options.memory_budget_bytes is a per-model allocation budget (passed by
     // MultiModelHost as the remaining host UMA budget after already-loaded
@@ -2332,11 +2335,20 @@ public:
           peer_model_count,
           std::size_t(std::strtoull(pmc_it->second.c_str(), nullptr, 10)));
     }
+    const std::uint64_t prefix_floor_bytes =
+        std::min<std::uint64_t>(prefix_budget(options), 2ULL << 30);
     const std::uint64_t ple_runtime_overhead_bytes =
         memory.buffer_bytes() + companion_weights + vision_weight_est_bytes +
-        est_lora_bytes +
+        est_lora_bytes + prefix_floor_bytes +
         std::uint64_t(options.max_concurrency) *
             QwenLoadBudget{}.runtime_reserve_bytes;
+    double ple_hwm_ratio = 0.90;
+    if (uma_arbiter != nullptr) {
+      const auto ple_snap = uma_arbiter->snapshot();
+      if (ple_snap.host_guard_enabled) {
+        ple_hwm_ratio = uma_guard_tier_soft_ratio(ple_snap.tier);
+      }
+    }
     const std::uint64_t effective_ple_uma_budget = [&]() noexcept {
       if (phys_mem_override_bytes > 0ULL) {
         if (effective_opt_budget_bytes > 0ULL || options.uma_arbiter != nullptr) {
@@ -2345,8 +2357,12 @@ public:
         return compute_default_uma_memory_budget_bytes(phys_mem_override_bytes);
       }
       if (uma_arbiter != nullptr) {
-        return std::min<std::uint64_t>(per_model_budget_bytes,
-                                       uma_arbiter->snapshot().free_headroom_bytes);
+        const auto ple_snap = uma_arbiter->snapshot();
+        const std::uint64_t headroom = ple_snap.free_headroom_bytes;
+        if (per_model_budget_bytes > 0ULL) {
+          return std::min<std::uint64_t>(per_model_budget_bytes, headroom);
+        }
+        return headroom;
       }
       return per_model_budget_bytes;
     }();
@@ -2362,7 +2378,8 @@ public:
          .runtime_overhead_bytes = ple_runtime_overhead_bytes,
          .max_concurrency = std::uint32_t(options.max_concurrency),
          .max_context = max_context,
-         .peer_model_count = peer_model_count});
+         .peer_model_count = peer_model_count,
+         .high_watermark_ratio = ple_hwm_ratio});
     if (effective_ple_residency == "auto") {
       bool any_ple_selected = false;
       bool any_ple_in_artifact = false;

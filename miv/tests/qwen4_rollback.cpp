@@ -1070,18 +1070,19 @@ void exercise_wsc_mmap_packed_ple_and_uma_ledger(
             "mmap post-rollback packed decode BF16 logits diverged from serial");
   }
 
-  // 2. 256 GiB M5 Ultra auto residency policy (resolve_auto_ple_residency & Engine).
+  // 2. Tier-aligned auto PLE residency policy (resolve_auto_ple_residency & Engine).
   {
     constexpr std::uint64_t kGiB = 1ULL << 30;
     constexpr std::uint64_t kRealPleBytes = 32000153600ULL; // ~29.80 GiB
     const AutoPleResidencyInputs m5_ultra_b2_256k{
         .physical_memory_bytes = 256ULL * kGiB,
-        .available_uma_budget_bytes = 207ULL * kGiB,
+        .available_uma_budget_bytes = 240ULL * kGiB,
         .base_model_and_runtime_bytes = 88ULL * kGiB,
         .ple_table_bytes = kRealPleBytes,
         .max_concurrency = 2U,
         .max_context = 262144U,
         .peer_model_count = 0U,
+        .high_watermark_ratio = 0.90,
     };
     require(resolve_auto_ple_residency(m5_ultra_b2_256k),
             "256 GiB M5 Ultra B=2 256K single-model must select resident PLE");
@@ -1092,15 +1093,60 @@ void exercise_wsc_mmap_packed_ple_and_uma_ledger(
     require(resolve_auto_ple_residency(m5_ultra_b4_256k),
             "256 GiB M5 Ultra B=4 256K single-model must select resident PLE");
 
-    auto tight_uma = m5_ultra_b2_256k;
-    tight_uma.available_uma_budget_bytes = 160ULL * kGiB;
-    require(!resolve_auto_ple_residency(tight_uma),
-            "UMA budget < 180 GiB must fall back to mmap PLE");
+    auto m5_ultra_b8_35b = m5_ultra_b2_256k;
+    m5_ultra_b8_35b.max_concurrency = 8U;
+    m5_ultra_b8_35b.base_model_and_runtime_bytes = 46ULL * kGiB;
+    m5_ultra_b8_35b.ple_table_bytes = 12ULL * kGiB;
+    require(resolve_auto_ple_residency(m5_ultra_b8_35b),
+            "256 GiB B=8 35B single-model must select resident PLE under auto");
 
-    auto high_conc = m5_ultra_b2_256k;
-    high_conc.max_concurrency = 8U;
-    require(!resolve_auto_ple_residency(high_conc),
-            "max_concurrency > 4 must fall back to mmap PLE");
+    // 64 GiB boundary: 35B B=1..4 fits Balanced (90% of 48G = 43.2G), fails Safe (85% = 40.8G).
+    AutoPleResidencyInputs mac_64g{
+        .physical_memory_bytes = 64ULL * kGiB,
+        .available_uma_budget_bytes = 48ULL * kGiB,
+        .base_model_and_runtime_bytes = 30ULL * kGiB,
+        .ple_table_bytes = 12ULL * kGiB,
+        .max_concurrency = 4U,
+        .max_context = 65536U,
+        .peer_model_count = 0U,
+        .high_watermark_ratio = uma_guard_tier_soft_ratio(UmaGuardTier::Balanced),
+    };
+    require(resolve_auto_ple_residency(mac_64g),
+            "64 GiB 35B within Balanced 90% headroom must select resident PLE");
+    mac_64g.high_watermark_ratio = uma_guard_tier_soft_ratio(UmaGuardTier::Safe);
+    require(!resolve_auto_ple_residency(mac_64g),
+            "64 GiB 35B exceeding Safe 85% headroom must fall back to mmap PLE");
+
+    // 48 GiB boundary: 35B B=1 exceeds Balanced 90% (32.4G) but fits Aggressive 93% (33.48G).
+    AutoPleResidencyInputs mac_48g{
+        .physical_memory_bytes = 48ULL * kGiB,
+        .available_uma_budget_bytes = 36ULL * kGiB,
+        .base_model_and_runtime_bytes = 21500ULL * (1ULL << 20), // ~21.0 GiB
+        .ple_table_bytes = 12ULL * kGiB,
+        .max_concurrency = 1U,
+        .max_context = 32768U,
+        .peer_model_count = 0U,
+        .high_watermark_ratio = uma_guard_tier_soft_ratio(UmaGuardTier::Balanced),
+    };
+    require(!resolve_auto_ple_residency(mac_48g),
+            "48 GiB 35B exceeding Balanced 90% must fall back to mmap PLE");
+    mac_48g.high_watermark_ratio = uma_guard_tier_soft_ratio(UmaGuardTier::Aggressive);
+    require(resolve_auto_ple_residency(mac_48g),
+            "48 GiB 35B fitting Aggressive 93% must select resident PLE");
+
+    // 128 GiB: Flash-Next exceeds 90% headroom -> mmap, while 35B B=8 fits -> resident.
+    AutoPleResidencyInputs mac_128g_flash{
+        .physical_memory_bytes = 128ULL * kGiB,
+        .available_uma_budget_bytes = 109ULL * kGiB,
+        .base_model_and_runtime_bytes = 88ULL * kGiB,
+        .ple_table_bytes = kRealPleBytes,
+        .max_concurrency = 2U,
+        .max_context = 262144U,
+        .peer_model_count = 0U,
+        .high_watermark_ratio = uma_guard_tier_soft_ratio(UmaGuardTier::Balanced),
+    };
+    require(!resolve_auto_ple_residency(mac_128g_flash),
+            "128 GiB Flash-Next exceeding 90% headroom must fall back to mmap PLE");
 
     auto ultra_ctx = m5_ultra_b2_256k;
     ultra_ctx.max_context = 524288U;
@@ -1113,9 +1159,9 @@ void exercise_wsc_mmap_packed_ple_and_uma_ledger(
             "multi-model coexistence must fall back to mmap PLE");
 
     auto over_hwm = m5_ultra_b2_256k;
-    over_hwm.base_model_and_runtime_bytes = 150ULL * kGiB;
+    over_hwm.base_model_and_runtime_bytes = 190ULL * kGiB;
     require(!resolve_auto_ple_residency(over_hwm),
-            "exceeding 85% UMA high-watermark must fall back to mmap PLE");
+            "exceeding Balanced 90% UMA high-watermark must fall back to mmap PLE");
   }
 
   // 3. Engine auto residency, UmaMemoryArbiter ledger, & SharedPinned watermark yield.
@@ -1143,14 +1189,23 @@ void exercise_wsc_mmap_packed_ple_and_uma_ledger(
             "Engine auto residency with 256 GiB override & B=2 must resolve resident");
     eng_auto_res->shutdown();
 
-    auto opts_auto_mm = make_eng_opts("auto", 2);
-    opts_auto_mm.memory_budget_bytes = 160ULL * kGiB;
-    opts_auto_mm.path_overrides["physical_memory_override_bytes"] =
+    auto opts_auto_b8 = make_eng_opts("auto", 8);
+    opts_auto_b8.path_overrides["physical_memory_override_bytes"] =
         std::to_string(256ULL * kGiB);
-    auto eng_auto_mm = Engine::create(opts_auto_mm);
-    require(eng_auto_mm->stats().ple_residency_effective == "mmap",
-            "Engine auto residency with 160 GiB UMA budget must fall back to mmap");
-    eng_auto_mm->shutdown();
+    auto eng_auto_b8 = Engine::create(opts_auto_b8);
+    require(eng_auto_b8->stats().ple_residency_effective == "resident",
+            "Engine auto residency with 256 GiB override & B=8 must resolve resident");
+    eng_auto_b8->shutdown();
+
+    auto opts_auto_ctx = make_eng_opts("auto", 2);
+    opts_auto_ctx.max_context = 524288U;
+    opts_auto_ctx.rope_scaling_mode = RopeScalingMode::dynamic_yarn;
+    opts_auto_ctx.path_overrides["physical_memory_override_bytes"] =
+        std::to_string(256ULL * kGiB);
+    auto eng_auto_ctx = Engine::create(opts_auto_ctx);
+    require(eng_auto_ctx->stats().ple_residency_effective == "mmap",
+            "Engine auto residency with >256K max_context must fall back to mmap");
+    eng_auto_ctx->shutdown();
 
     auto opts_auto_peer = make_eng_opts("auto", 2);
     opts_auto_peer.path_overrides["physical_memory_override_bytes"] =

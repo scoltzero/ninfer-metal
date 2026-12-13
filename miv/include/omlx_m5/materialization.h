@@ -32,11 +32,12 @@ struct AutoPleResidencyInputs {
   std::uint32_t max_concurrency = 0;
   std::uint32_t max_context = 0;
   std::size_t peer_model_count = 0;
+  double high_watermark_ratio = 0.90;
 };
 
-// Resolves ple_residency="auto": prefers resident Engram on >=180 GiB UMA hosts
-// (e.g. 256 GiB M5 Ultra ~207 GiB UMA budget) within the safe B<=4, <=256K
-// single-model envelope, falling back smoothly to packed mmap otherwise.
+// Resolves ple_residency="auto": promotes resident Engram whenever the full
+// single-model footprint fits within `high_watermark_ratio` of live UMA
+// headroom (<=256K context fuse preserved), falling back to mmap otherwise.
 [[nodiscard]] bool
 resolve_auto_ple_residency(const AutoPleResidencyInputs &inputs) noexcept;
 
@@ -52,6 +53,7 @@ struct MaterializationOptions {
   std::uint32_t max_concurrency = 0;
   std::uint32_t max_context = 0;
   std::size_t peer_model_count = 0;
+  double high_watermark_ratio = 0.90;
 };
 
 struct WeightArenaSegmentPlan {

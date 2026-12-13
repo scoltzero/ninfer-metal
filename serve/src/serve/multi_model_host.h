@@ -268,6 +268,7 @@ private:
     double weight = 1.0;
   };
 
+  bool explicit_total_memory_budget_ = false;
   std::uint64_t total_memory_budget_bytes_ = 0;
   std::shared_ptr<omlx::m5::GpuExecutionArbiter> gpu_arbiter_;
   std::shared_ptr<omlx::m5::UmaMemoryArbiter> uma_arbiter_;

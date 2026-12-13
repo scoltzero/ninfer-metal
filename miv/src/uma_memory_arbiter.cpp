@@ -121,6 +121,16 @@ std::uint64_t detect_physical_memory_bytes() noexcept {
   return 0ULL;
 }
 
+std::uint64_t query_live_metal_wired_limit_bytes() noexcept {
+#ifdef __APPLE__
+  if (const auto wired_limit_mb = query_sysctl_u64("iogpu.wired_limit_mb");
+      wired_limit_mb.has_value() && *wired_limit_mb > 0ULL) {
+    return *wired_limit_mb * (1ULL << 20);
+  }
+#endif
+  return 0ULL;
+}
+
 std::uint64_t compute_default_uma_memory_budget_bytes(
     std::uint64_t phys_bytes, std::uint64_t recommended_ws_bytes) noexcept {
   if (phys_bytes == 0ULL) {
@@ -246,9 +256,9 @@ HostMemoryStats sample_host_memory_stats() noexcept {
         static_cast<std::uint64_t>(vm_info.ledger_tag_graphics_footprint);
   }
 
-  if (const auto wired_limit_mb = query_sysctl_u64("iogpu.wired_limit_mb");
-      wired_limit_mb.has_value() && *wired_limit_mb > 0ULL) {
-    stats.metal_cap_bytes = *wired_limit_mb * (1ULL << 20);
+  if (const std::uint64_t wired_limit_bytes = query_live_metal_wired_limit_bytes();
+      wired_limit_bytes > 0ULL) {
+    stats.metal_cap_bytes = wired_limit_bytes;
   } else {
     stats.metal_cap_bytes = query_metal_recommended_max_working_set_bytes();
   }
@@ -593,10 +603,12 @@ UmaMemoryArbiter::compute_host_guard_metrics(
       stats.os_memory_pressure_level,
       cfg.sampler ? 0 : os_pressure_level_.load(std::memory_order_acquire));
 
+  const double soft_ratio = uma_guard_tier_soft_ratio(cfg.tier);
+  const double hard_ratio = uma_guard_tier_hard_ratio(cfg.tier);
   const std::uint64_t soft_threshold =
-      static_cast<std::uint64_t>(static_cast<double>(eff_budget) * 0.85);
+      static_cast<std::uint64_t>(static_cast<double>(eff_budget) * soft_ratio);
   const std::uint64_t hard_threshold =
-      static_cast<std::uint64_t>(static_cast<double>(eff_budget) * 0.95);
+      static_cast<std::uint64_t>(static_cast<double>(eff_budget) * hard_ratio);
   const std::uint64_t emergency_margin =
       std::min<std::uint64_t>(512ULL << 20,
                               std::max<std::uint64_t>(1ULL << 20,
@@ -738,11 +750,13 @@ UmaMemorySnapshot UmaMemoryArbiter::snapshot_with_transient(
   std::uint64_t headroom = (eff_budget > used) ? (eff_budget - used) : 0ULL;
 
   if (hg.valid) {
+    const double soft_ratio = uma_guard_tier_soft_ratio(hg.tier);
+    const double low_ratio = std::max(0.35, soft_ratio - 0.10);
     eff_budget = hg.effective_budget_bytes;
     eff_high =
-        static_cast<std::uint64_t>(static_cast<double>(eff_budget) * 0.85);
+        static_cast<std::uint64_t>(static_cast<double>(eff_budget) * soft_ratio);
     eff_low =
-        static_cast<std::uint64_t>(static_cast<double>(eff_budget) * 0.75);
+        static_cast<std::uint64_t>(static_cast<double>(eff_budget) * low_ratio);
     headroom = hg.host_free_headroom_bytes;
   } else if (physical_ram_bytes_ > 0ULL && proc_fp > 0ULL &&
              total_budget_bytes_ >= (physical_ram_bytes_ / 2ULL)) {

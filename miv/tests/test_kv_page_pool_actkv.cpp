@@ -1233,6 +1233,54 @@ void test_uma_host_guard_three_ceilings_and_pressure() {
   mock.stats.os_memory_pressure_level = 2;
   expect(arb.evaluate_pressure(&snap) == UmaPressureLevel::Emergency,
          "OS CRITICAL immediately triggers Emergency");
+
+  // Verify tier-aligned Soft / Hard thresholds across Safe / Balanced / Aggressive / Custom.
+  mock.stats.os_memory_pressure_level = 0;
+  mock.stats.free_bytes = 200ULL * kGiB;
+  mock.stats.inactive_bytes = 0ULL;
+  mock.stats.external_bytes = 0ULL;
+  mock.stats.active_bytes = 0ULL;
+  auto set_usage = [&](std::uint64_t gib) {
+    mock.stats.own_phys_footprint_bytes = gib * kGiB;
+    mock.stats.own_graphics_footprint_bytes = gib * kGiB;
+    mock.stats.free_bytes = (250ULL > gib) ? (250ULL - gib) * kGiB : 0ULL;
+  };
+  // Use Custom ceiling = 100 GiB -> Safe(no custom) vs Balanced(90/96) vs Aggressive(93/97) vs Custom(92/97)
+  mock.stats.total_ram_bytes = 108ULL * kGiB;
+  mock.stats.metal_cap_bytes = 100ULL * kGiB;
+  arb.configure_host_guard(UmaHostGuardConfig{
+      .enabled = true,
+      .tier = UmaGuardTier::Balanced,
+      .sampler = [&] { return mock.stats; },
+  });
+  set_usage(89ULL); // 89/100 < 90% => Ok in Balanced
+  expect(arb.evaluate_pressure(&snap) == UmaPressureLevel::Ok,
+         "Balanced 89% stays Ok (< 90% Soft)");
+  set_usage(91ULL); // 91/100 >= 90% => Soft in Balanced
+  expect(arb.evaluate_pressure(&snap) == UmaPressureLevel::Soft,
+         "Balanced 91% hits Soft (>= 90%)");
+
+  arb.configure_host_guard(UmaHostGuardConfig{
+      .enabled = true,
+      .tier = UmaGuardTier::Aggressive,
+      .sampler = [&] { return mock.stats; },
+  });
+  set_usage(91ULL); // 91/100 < 93% => Ok in Aggressive
+  expect(arb.evaluate_pressure(&snap) == UmaPressureLevel::Ok,
+         "Aggressive 91% stays Ok (< 93% Soft)");
+  set_usage(94ULL); // 94/100 >= 93% => Soft in Aggressive
+  expect(arb.evaluate_pressure(&snap) == UmaPressureLevel::Soft,
+         "Aggressive 94% hits Soft (>= 93%)");
+
+  arb.configure_host_guard(UmaHostGuardConfig{
+      .enabled = true,
+      .tier = UmaGuardTier::Safe,
+      .sampler = [&] { return mock.stats; },
+  });
+  // Static ceiling for 108G Safe: 108 - 16 = 92 GiB => metal_cap=100G, eff_budget=92G, Soft=85%(78.2G)
+  set_usage(80ULL); // 80/92 = 87.0% >= 85% => Soft in Safe
+  expect(arb.evaluate_pressure(&snap) == UmaPressureLevel::Soft,
+         "Safe 87% hits Soft (>= 85%)");
 }
 
 } // namespace

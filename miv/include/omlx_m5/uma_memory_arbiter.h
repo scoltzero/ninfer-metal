@@ -18,6 +18,9 @@ namespace omlx::m5 {
 // Queries total physical RAM via sysctl hw.memsize on Apple Silicon.
 [[nodiscard]] std::uint64_t detect_physical_memory_bytes() noexcept;
 
+// Queries live iogpu.wired_limit_mb sysctl in bytes on Apple Silicon (0 if unset/unavailable).
+[[nodiscard]] std::uint64_t query_live_metal_wired_limit_bytes() noexcept;
+
 // Computes tiered default safe UMA memory cap from physical RAM
 // (<=24 GiB: 65%, <=36 GiB: 72%, <=48 GiB: 75%, <=64 GiB: 78%, >64 GiB: 81%),
 // optionally capped by Metal recommendedMaxWorkingSetSize when provided.
@@ -50,6 +53,35 @@ enum class UmaPressureLevel : std::uint8_t {
 [[nodiscard]] std::optional<UmaGuardTier>
 parse_uma_guard_tier(std::string_view name) noexcept;
 [[nodiscard]] const char *uma_pressure_level_name(UmaPressureLevel level) noexcept;
+
+// Per-tier Soft / Hard pressure thresholds aligned with auto PLE residency headroom.
+[[nodiscard]] constexpr double uma_guard_tier_soft_ratio(UmaGuardTier tier) noexcept {
+  switch (tier) {
+  case UmaGuardTier::Safe:
+    return 0.85;
+  case UmaGuardTier::Balanced:
+    return 0.90;
+  case UmaGuardTier::Aggressive:
+    return 0.93;
+  case UmaGuardTier::Custom:
+    return 0.92;
+  }
+  return 0.90;
+}
+
+[[nodiscard]] constexpr double uma_guard_tier_hard_ratio(UmaGuardTier tier) noexcept {
+  switch (tier) {
+  case UmaGuardTier::Safe:
+    return 0.95;
+  case UmaGuardTier::Balanced:
+    return 0.96;
+  case UmaGuardTier::Aggressive:
+    return 0.97;
+  case UmaGuardTier::Custom:
+    return 0.97;
+  }
+  return 0.96;
+}
 
 struct HostMemoryStats {
   std::uint64_t total_ram_bytes = 0;

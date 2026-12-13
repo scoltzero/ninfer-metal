@@ -1,8 +1,10 @@
 #include "omlx_m5/materialization.h"
+#include "omlx_m5/uma_memory_arbiter.h"
 
 #include <algorithm>
 #include <array>
 #include <chrono>
+#include <cmath>
 #include <limits>
 #include <optional>
 #include <ranges>
@@ -205,31 +207,24 @@ bool resolve_auto_ple_residency(const AutoPleResidencyInputs &in) noexcept {
   if (in.peer_model_count > 0U) {
     return false;
   }
-  if (in.max_concurrency > 4U || in.max_context > 262144U) {
+  if (in.max_context > 262144U) {
     return false;
   }
-  constexpr std::uint64_t kMinResidentUmaBudgetBytes = 180ULL << 30;
-  constexpr std::uint64_t kMinResidentPhysRamBytes = 180ULL << 30;
-  if (in.physical_memory_bytes < kMinResidentPhysRamBytes) {
+  const std::uint64_t budget_bytes =
+      (in.available_uma_budget_bytes > 0ULL)
+          ? in.available_uma_budget_bytes
+          : compute_default_uma_memory_budget_bytes(in.physical_memory_bytes);
+  if (budget_bytes == 0ULL) {
     return false;
   }
-  if (in.available_uma_budget_bytes > 0ULL) {
-    if (in.base_model_and_runtime_bytes > in.available_uma_budget_bytes ||
-        in.ple_table_bytes >
-            in.available_uma_budget_bytes - in.base_model_and_runtime_bytes) {
-      return false;
-    }
-    if (in.available_uma_budget_bytes < kMinResidentUmaBudgetBytes) {
-      return false;
-    }
-    const auto safe_hwm = static_cast<std::uint64_t>(
-        static_cast<double>(in.available_uma_budget_bytes) * 0.85);
-    if (in.base_model_and_runtime_bytes > safe_hwm ||
-        in.ple_table_bytes > safe_hwm - in.base_model_and_runtime_bytes) {
-      return false;
-    }
-  }
-  return true;
+  const double hwm_ratio =
+      std::isfinite(in.high_watermark_ratio)
+          ? std::clamp(in.high_watermark_ratio, 0.50, 0.98)
+          : 0.90;
+  const auto safe_hwm = static_cast<std::uint64_t>(
+      static_cast<double>(budget_bytes) * hwm_ratio);
+  return in.base_model_and_runtime_bytes <= safe_hwm &&
+         in.ple_table_bytes <= safe_hwm - in.base_model_and_runtime_bytes;
 }
 
 ModelMaterializationPlan
@@ -287,6 +282,7 @@ plan_model_materialization(const ArtifactModel &artifact,
           .max_concurrency = options.max_concurrency,
           .max_context = options.max_context,
           .peer_model_count = options.peer_model_count,
+          .high_watermark_ratio = options.high_watermark_ratio,
       });
     }
     selected[static_cast<size_t>(ModelComponent::ple_ngram)] = select_ple;

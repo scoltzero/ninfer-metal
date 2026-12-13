@@ -363,14 +363,12 @@ double default_auto_prefix_cache_gb(
 } // namespace
 
 MultiModelHost::MultiModelHost(std::uint64_t total_memory_budget_bytes)
-    : total_memory_budget_bytes_(total_memory_budget_bytes > 0
+    : explicit_total_memory_budget_(total_memory_budget_bytes > 0ULL),
+      total_memory_budget_bytes_(total_memory_budget_bytes > 0
                                      ? total_memory_budget_bytes
                                      : default_uma_memory_budget_bytes()),
       gpu_arbiter_(std::make_shared<GpuExecutionArbiter>()),
-      uma_arbiter_(total_memory_budget_bytes_ > 0
-                       ? std::make_shared<UmaMemoryArbiter>(
-                             total_memory_budget_bytes_)
-                       : nullptr) {}
+      uma_arbiter_(std::make_shared<UmaMemoryArbiter>(total_memory_budget_bytes)) {}
 
 MultiModelHost::~MultiModelHost() { stop_all(); }
 
@@ -468,12 +466,18 @@ std::uint64_t MultiModelHost::total_resident_memory_bytes() const {
 }
 
 std::uint64_t MultiModelHost::remaining_memory_budget_bytes() const {
-  if (total_memory_budget_bytes_ == 0) {
+  std::uint64_t total = total_memory_budget_bytes_;
+  if (!explicit_total_memory_budget_ && uma_arbiter_ != nullptr) {
+    const auto snap = uma_arbiter_->snapshot();
+    if (snap.host_guard_enabled && snap.effective_budget_bytes > 0ULL) {
+      total = snap.effective_budget_bytes;
+    }
+  }
+  if (total == 0) {
     return 0;
   }
   const std::uint64_t used = total_resident_memory_bytes();
-  return total_memory_budget_bytes_ > used ? (total_memory_budget_bytes_ - used)
-                                           : 0ULL;
+  return total > used ? (total - used) : 0ULL;
 }
 
 std::uint64_t MultiModelHost::trim_idle_caches(std::uint64_t target_free_bytes) {
@@ -524,18 +528,25 @@ MultiModelHost::trim_model_cache(std::string_view model_id,
 std::uint64_t
 MultiModelHost::compute_model_load_budget(const ModelServeConfig &model_cfg) {
   const std::uint64_t explicit_budget = model_cfg.memory_budget_bytes;
-  if (total_memory_budget_bytes_ == 0) {
+  std::uint64_t effective_total = total_memory_budget_bytes_;
+  if (!explicit_total_memory_budget_ && uma_arbiter_ != nullptr) {
+    const auto snap = uma_arbiter_->snapshot();
+    if (snap.host_guard_enabled && snap.effective_budget_bytes > 0ULL) {
+      effective_total = snap.effective_budget_bytes;
+    }
+  }
+  if (effective_total == 0) {
     return explicit_budget;
   }
 
   std::uint64_t used = total_resident_memory_bytes();
   std::uint64_t available =
-      total_memory_budget_bytes_ > used ? (total_memory_budget_bytes_ - used) : 0;
+      effective_total > used ? (effective_total - used) : 0;
 
   // Under memory pressure (available < explicit_budget, or >85% budget already
   // resident), trim idle caches from previously loaded models first.
   const std::uint64_t pressure_threshold =
-      total_memory_budget_bytes_ / 100ULL * 15ULL;
+      effective_total / 100ULL * 15ULL;
   if (explicit_budget > 0 && available < explicit_budget) {
     (void)trim_idle_caches(explicit_budget - available);
     used = total_resident_memory_bytes();
@@ -614,9 +625,22 @@ MultiModelHost::load_model(const ModelServeConfig &model_cfg,
   const std::uint64_t pre_budget_bytes = compute_model_load_budget(model_cfg);
   std::string resolved_ple_residency = model_cfg.ple_residency;
   if (resolved_ple_residency == "auto" && ple_art_bytes > 0ULL) {
+    double hwm_ratio = 0.90;
+    std::uint64_t live_budget = pre_budget_bytes;
+    if (uma_arbiter_ != nullptr) {
+      const auto snap = uma_arbiter_->snapshot();
+      if (snap.host_guard_enabled) {
+        hwm_ratio = omlx::m5::uma_guard_tier_soft_ratio(snap.tier);
+        if (snap.host_free_headroom_bytes > 0ULL) {
+          live_budget = (live_budget > 0ULL)
+                            ? std::min(live_budget, snap.host_free_headroom_bytes)
+                            : snap.host_free_headroom_bytes;
+        }
+      }
+    }
     const bool keep_resident = omlx::m5::resolve_auto_ple_residency({
         .physical_memory_bytes = detect_physical_memory_bytes(),
-        .available_uma_budget_bytes = pre_budget_bytes,
+        .available_uma_budget_bytes = live_budget,
         .base_model_and_runtime_bytes = base_art_bytes,
         .ple_table_bytes = ple_art_bytes,
         .max_concurrency = static_cast<std::uint32_t>(
@@ -624,6 +648,7 @@ MultiModelHost::load_model(const ModelServeConfig &model_cfg,
         .max_context = static_cast<std::uint32_t>(
             std::max<std::int32_t>(1, model_cfg.max_context)),
         .peer_model_count = total_peers,
+        .high_watermark_ratio = hwm_ratio,
     });
     if (!keep_resident) {
       resolved_ple_residency = "mmap";
@@ -2119,10 +2144,15 @@ void MultiModelHost::memory_guard_loop() {
         }
         if (restore_cand.has_value()) {
           const std::uint64_t req = restore_cand->estimated_resident_bytes;
+          const double restore_soft_ratio =
+              snap.host_guard_enabled
+                  ? omlx::m5::uma_guard_tier_soft_ratio(snap.tier)
+                  : 0.90;
           const std::uint64_t soft_limit =
               snap.effective_budget_bytes > 0ULL
                   ? static_cast<std::uint64_t>(
-                        static_cast<double>(snap.effective_budget_bytes) * 0.85)
+                        static_cast<double>(snap.effective_budget_bytes) *
+                        restore_soft_ratio)
                   : std::numeric_limits<std::uint64_t>::max();
           const bool fits_headroom =
               (req == 0ULL || snap.free_headroom_bytes >= req) &&
