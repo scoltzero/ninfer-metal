@@ -1,130 +1,130 @@
 {
   "meta": {
     "engine": "miv",
-    "engine_version": "0.2.0-stage8-78c7a8da",
+    "engine_version": "0.2.0-stage9-d7739638",
     "model_key": "qwen4-35b-a3b",
     "model_id": "Qwen4-35B-A3B-MIVFP4e",
     "format_tag": "MIVFP4e + DFlash2-Q8",
     "protocol": "anthropic",
-    "updated_utc": "2026-12-10T17:28:06.679044+00:00"
+    "updated_utc": "2026-12-13T08:14:03.431454+00:00"
   },
   "prefill": [
     {
       "len": "≤512",
       "target_tokens": 512,
       "status": "ok",
-      "ttft_ms": 77.19,
-      "prefill_tps": 6834.0,
-      "peak_uma_gib": 48.64,
+      "ttft_ms": 76.47,
+      "prefill_tps": 6898.2,
+      "peak_uma_gib": 55.4,
       "error": ""
     },
     {
       "len": "4K",
       "target_tokens": 4096,
       "status": "ok",
-      "ttft_ms": 335.96,
-      "prefill_tps": 11580.95,
-      "peak_uma_gib": 50.49,
+      "ttft_ms": 321.34,
+      "prefill_tps": 12096.25,
+      "peak_uma_gib": 57.26,
       "error": ""
     },
     {
       "len": "16K",
       "target_tokens": 16384,
       "status": "ok",
-      "ttft_ms": 1417.63,
-      "prefill_tps": 11409.9,
-      "peak_uma_gib": 51.9,
+      "ttft_ms": 1395.7,
+      "prefill_tps": 11589.5,
+      "peak_uma_gib": 58.67,
       "error": ""
     },
     {
       "len": "32K",
       "target_tokens": 32768,
       "status": "ok",
-      "ttft_ms": 2919.58,
-      "prefill_tps": 11151.85,
-      "peak_uma_gib": 53.87,
+      "ttft_ms": 2865.78,
+      "prefill_tps": 11361.1,
+      "peak_uma_gib": 57.96,
       "error": ""
     },
     {
       "len": "64K",
       "target_tokens": 65536,
       "status": "ok",
-      "ttft_ms": 5954.93,
-      "prefill_tps": 10970.3,
-      "peak_uma_gib": 55.62,
+      "ttft_ms": 5867.86,
+      "prefill_tps": 11133.05,
+      "peak_uma_gib": 60.9,
       "error": ""
     },
     {
       "len": "70K",
       "target_tokens": 71680,
       "status": "ok",
-      "ttft_ms": 6557.77,
-      "prefill_tps": 10898.65,
-      "peak_uma_gib": 55.4,
+      "ttft_ms": 6440.42,
+      "prefill_tps": 11097.25,
+      "peak_uma_gib": 60.24,
       "error": ""
     },
     {
       "len": "128K",
       "target_tokens": 131072,
       "status": "ok",
-      "ttft_ms": 12351.37,
-      "prefill_tps": 10594.9,
-      "peak_uma_gib": 54.97,
+      "ttft_ms": 12134.09,
+      "prefill_tps": 10784.75,
+      "peak_uma_gib": 62.76,
       "error": ""
     },
     {
       "len": "256K",
       "target_tokens": 262144,
       "status": "ok",
-      "ttft_ms": 26105.49,
-      "prefill_tps": 10033.7,
-      "peak_uma_gib": 55.57,
+      "ttft_ms": 25662.34,
+      "prefill_tps": 10207.0,
+      "peak_uma_gib": 65.17,
       "error": ""
     }
   ],
   "w1_coding_math": {
-    "decode_tps": 365.55,
-    "ttft_ms": 709.62,
+    "decode_tps": 395.41,
+    "ttft_ms": 666.02,
     "al": null,
     "format_tag": "MIVFP4e + DFlash2-Q8",
     "samples": 8
   },
   "w2_thinking": {
-    "think_tps": 256.95,
-    "answer_tps": 251.5,
-    "overall_tps": null,
-    "max_gap_ms": 36.19,
+    "think_tps": 264.14,
+    "answer_tps": 278.34,
+    "overall_tps": 267.14,
+    "max_gap_ms": 18.17,
     "al": null,
     "format_tag": "MIVFP4e + DFlash2-Q8",
     "samples": 6
   },
   "w3_claudecode": {
-    "followup_ttft_p50_ms": 217.93,
-    "followup_ttft_p95_ms": 1345.57,
+    "followup_ttft_p50_ms": 180.29,
+    "followup_ttft_p95_ms": 1975.06,
     "l3_hit_pct": 90.9,
-    "recomputed_tok_turn": 1110.0,
-    "max_gap_ms": 128.3,
-    "tpot_p95_ms": 128.3,
-    "wall_time_s": 10.8,
+    "recomputed_tok_turn": 958.0,
+    "max_gap_ms": 65.92,
+    "tpot_p95_ms": 65.92,
+    "wall_time_s": 12.3,
     "tool_json_pass": "11/11",
     "format_tag": "MIVFP4e + DFlash2-Q8"
   },
   "w4_temp0_nothink": {
-    "ar_tps": 200.88,
-    "spec_tps": 442.56,
+    "ar_tps": 200.7,
+    "spec_tps": 488.34,
     "format_tag": "MIVFP4e + DFlash2-Q8"
   },
   "concurrency_uma": {
     "rec_b": 4,
-    "b1_decode_tps": 267.25,
-    "rec_b_per_stream_tps": 91.89,
-    "rec_b_agg_decode_tps": 344.37,
-    "rec_b_e2e_tps": 170.44,
-    "b8_per_stream_tps": 49.64,
-    "b8_agg_decode_tps": 376.85,
-    "b8_e2e_tps": 183.03,
+    "b1_decode_tps": 250.49,
+    "rec_b_per_stream_tps": 120.09,
+    "rec_b_agg_decode_tps": 458.25,
+    "rec_b_e2e_tps": 200.79,
+    "b8_per_stream_tps": 52.45,
+    "b8_agg_decode_tps": 402.29,
+    "b8_e2e_tps": 190.46,
     "niah": "9/9",
-    "peak_uma_gib": 65.97,
+    "peak_uma_gib": 72.68,
     "tool_json_pass": "11/11"
   }
 }

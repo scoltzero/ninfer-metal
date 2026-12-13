@@ -1,12 +1,12 @@
 {
   "meta": {
     "engine": "miv",
-    "engine_version": "0.2.0-stage8b-78c7a8da",
+    "engine_version": "0.2.0-stage9-a823871c",
     "model_key": "qwen38-27b",
     "model_id": "Qwen3.8-27B-MIVFP4e",
     "format_tag": "MIVFP4e + DFlash2-MIVFP4",
     "protocol": "anthropic",
-    "updated_utc": "2026-12-10T16:57:40.199066+00:00"
+    "updated_utc": "2026-12-13T08:15:08.249605+00:00"
   },
   "prefill": [
     {
@@ -92,44 +92,47 @@
     }
   ],
   "w1_coding_math": {
-    "decode_tps": 252.4,
-    "ttft_ms": 2745.09,
+    "decode_tps": 255.59,
+    "ttft_ms": 2702.84,
     "al": null,
     "format_tag": "MIVFP4e + DFlash2-MIVFP4",
     "samples": 8
   },
   "w2_thinking": {
-    "think_tps": 142.54,
-    "answer_tps": 181.58,
-    "overall_tps": 151.12,
-    "max_gap_ms": 76.63,
+    "think_tps": 156.74,
+    "answer_tps": 192.93,
+    "overall_tps": 171.03,
+    "max_gap_ms": 42.6,
     "al": null,
     "format_tag": "MIVFP4e + DFlash2-MIVFP4",
     "samples": 6
   },
   "w3_claudecode": {
-    "followup_ttft_p50_ms": 501.7,
-    "followup_ttft_p95_ms": 8643.38,
+    "followup_ttft_p50_ms": 462.82,
+    "followup_ttft_p95_ms": 8796.19,
     "l3_hit_pct": 90.9,
-    "recomputed_tok_turn": 998.0,
-    "max_gap_ms": 79.52,
-    "tpot_p95_ms": 53.04,
-    "wall_time_s": 36.3,
+    "recomputed_tok_turn": 993.0,
+    "max_gap_ms": 75.41,
+    "tpot_p95_ms": 29.01,
+    "wall_time_s": 38.5,
     "tool_json_pass": "11/11",
     "format_tag": "MIVFP4e + DFlash2-MIVFP4"
   },
   "w4_temp0_nothink": {
-    "ar_tps": 59.87,
-    "spec_tps": 280.01,
+    "ar_tps": 59.95,
+    "spec_tps": 202.3,
     "format_tag": "MIVFP4e + DFlash2-MIVFP4"
   },
   "concurrency_uma": {
     "rec_b": 4,
-    "b1_decode_tps": 188.59,
-    "rec_b_per_stream_tps": 74.62,
-    "rec_b_agg_decode_tps": 281.5,
-    "rec_b_e2e_tps": 68.49,
-    "peak_uma_gib": 65.34,
+    "b1_decode_tps": 168.11,
+    "rec_b_per_stream_tps": 78.81,
+    "rec_b_agg_decode_tps": 292.54,
+    "rec_b_e2e_tps": 64.79,
+    "b2_per_stream_tps": 122.39,
+    "b2_agg_decode_tps": 242.74,
+    "b2_e2e_tps": 61.0,
+    "peak_uma_gib": 66.31,
     "tool_json_pass": "11/11",
     "niah": "9/9"
   }

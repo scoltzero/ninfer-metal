@@ -107,7 +107,7 @@ Any model passing `python3 packer/m5_artifact.py inspect-source --source <dir> -
 
 ## Performance at a Glance
 
-> **Interactive Benchmark Explorer**: Open the standalone zero-dependency **[Interactive Benchmark Dashboard](docs/benchmarks/dashboard.html)** (EN / 中文 + Light / Dark mode, or [preview online via HTMLPreview](https://htmlpreview.github.io/?https://github.com/scoltzero/ninfer-metal/blob/main/docs/benchmarks/dashboard.html)) — currently pre-wired with the new **3-Engine × 3-Model × 4-Workload** harness comparison matrix *(slots reserved for upcoming unified Apple M5 Ultra runs, with the historical `v0.1.0` 6-pillar measured results preserved inside the dashboard's archive view)*.
+> **Interactive Benchmark Explorer**: Open the standalone zero-dependency **[Interactive Benchmark Dashboard](docs/benchmarks/dashboard.html)** (EN / 中文 + Light / Dark mode, or [preview online via HTMLPreview](https://htmlpreview.github.io/?https://github.com/scoltzero/ninfer-metal/blob/main/docs/benchmarks/dashboard.html)) — populated with verified **Apple M5 Ultra (80-GPU · 256 GiB)** 3-Engine × 3-Model × 4-Workload original-weight results *(with the historical `v0.1.0` 6-pillar measured results preserved inside the dashboard's archive view)*.
 
 ### 1. Three-Engine Comparison Protocol
 
@@ -116,19 +116,27 @@ Every flagship model is benchmarked cleanly on the same physical **Apple M5 Ultr
 2. **`Splash` (`MLX` · `GGUF` Prefill `+8%` est.)** — Latest [`incoai/splash`](https://github.com/incoai/splash) measured on MLX weights (`MXFP4` for `27B`/`35B-A3B`, `oQ4e` for `Flash-Next`), with a transparent `+8%` cold-prefill reference note reflecting Splash's typical `5–7%` GGUF prefill uplift.
 3. **`ninfer-metal (miv)` (`MIVFP4e`)** — Latest `main` with embedded SMG Rust gateway and each model's default speculative backend (`DFlash2` / `MTP`).
 
-### 2. Headline Comparison Matrix *(Pending Unified M5 Ultra Run)*
+### 2. Headline Comparison Matrix *(Apple M5 Ultra Verified · Original Weights)*
 
 | Model | Engine & Format | Prefill `4K / 32K / 70K / 256K` (tok/s) | Coding & Math (tok/s) | Thinking Chain `temp=0.6` (`<think>` / Answer tok/s) | Claude Code Tool-Call + Thinking (Turn TTFT · L2/L3 Hit · Wall Time) | `temp=0` No-Think Baseline (AR / Spec tok/s) | Peak UMA & Rec. Concurrency Decode |
 |---|---|---|---|---|---|---|---|
-| **Qwen3.8-27B** *(1M config)* | `oMLX (oQ4e)` | *TBD* | *TBD* | *TBD* | *TBD* | *TBD* | *TBD* |
-| | `Splash (MLX / GGUF)` | *TBD* | *TBD* | *TBD* | *TBD* | *TBD* | *TBD* |
-| | **`miv (MIVFP4e + DF2)`** | *TBD* | *TBD* | *TBD* | *TBD* | *TBD* | *TBD* |
-| **Qwen3.8-Flash-Next** | `oMLX (oQ4e)` | *TBD* | *TBD* | *TBD* | *TBD* | *TBD* | *TBD* |
-| | `Splash (MLX / GGUF)` | *TBD* | *TBD* | *TBD* | *TBD* | *TBD* | *TBD* |
-| | **`miv (MIVFP4e + DF2/MTP)`** | *TBD* | *TBD* | *TBD* | *TBD* | *TBD* | *TBD* |
-| **Qwen4-35B-A3B** | `oMLX (oQ4e)` | *TBD* | *TBD* | *TBD* | *TBD* | *TBD* | *TBD* |
-| | `Splash (MLX / GGUF)` | *TBD* | *TBD* | *TBD* | *TBD* | *TBD* | *TBD* |
-| | **`miv (MIVFP4e + DF2)`** | *TBD* | *TBD* | *TBD* | *TBD* | *TBD* | *TBD* |
+| **Qwen3.8-27B** *(512K verified · 1M YaRN)* | `oMLX (oQ4e)` | `2,606 / 2,373 / 1,952 / 1,042` | `169.1` | `97.2 / 120.8` *(101.8 ov · 202.9ms gap)* | `695.8ms · 90.9% · 40.2s (11/11)` | `43.2 / 123.3` | `86.58 GiB · 55.5 (37.2/s)` |
+| | `Splash (MXFP4 + DF2)` | `2,145 / 1,967 / 1,702 / 1,006` | `238.8` | `145.2 / `**`194.8`** *(160.1 ov · 48.8ms gap)* | `560.5ms · 90.9% · 38.9s (11/11)` | `— / 291.4†` | `98.23 GiB · 56.8 (73.0/s)` |
+| | **`miv (MIVFP4e + DF2)`** | **`2,868 / 2,907 / 2,839 / 2,600`** *(512K: 2,575)* | **`255.6`** | **`156.7`** / `192.9` (**`171.0` ov** · **`42.6ms` gap**) | **`462.8ms` · 90.9% · `38.5s` (11/11)** | **`60.0`** / `202.3†` | **`66.31 GiB` · `292.5` (`78.8/s`)** |
+| **Qwen3.8-Flash-Next** | `oMLX (oQ4e)` | `5,861 / `**`6,360`**` / `**`6,209`**` / 5,668` | `165.8` | `137.1 / 151.9` *(144.0 ov · 349.9ms gap)* | `356.4ms · 90.9% · 26.9s (11/11)` | `105.4 / 150.6` | `141.97 GiB · 79.4 (32.8/s)` |
+| | `Splash (oQ4e + DF2)` | `5,417 / 4,794 / 4,567 / 4,222` | **`252.8`** | `150.1 / 182.3` *(161.7 ov · **`36.3ms`** gap)* | **`261.4ms` · 90.9%** · `26.5s (11/11)` | `— / `**`181.9`** | **`135.85 GiB`** · `112.9 (69.3/s)` |
+| | **`miv (MIVFP4e + DF2)`** | **`6,102`**` / 6,236 / 6,068 / `**`5,740`** | `245.5` | **`160.6 / 192.4` (`171.2` ov** · `38.2ms` gap) | `277.9ms · 90.9% · `**`22.3s`**` (11/11)` | **`125.7`** / `174.6` | `141.63 GiB · `**`272.2` (`70.7/s`)** |
+| **Qwen4-35B-A3B** | `oMLX (oQ4e)` | `10,871 / 11,250 / 10,886 / 9,624` | `231.1` | `202.1 / 207.1` *(204.0 ov · 361.3ms gap)* | `214.4ms · 90.9% · 19.8s (10/11)` | `181.8 / 222.3` | `69.97 GiB · 92.6 (41.9/s)` |
+| | `Splash (MXFP4 + DF2)` | `9,211 / 8,534 / 8,186 / 7,371` | `383.1` | `235.3 / 264.6` *(246.9 ov · 20.6ms gap)* | **`172.2ms`** · `90.9% · 18.3s (9/11)` | `— / 285.3` | **`60.25 GiB`** · `201.0 (110.0/s)` |
+| | **`miv (MIVFP4e + DF2)`** | **`12,096 / 11,361 / 11,097 / 10,207`** | **`395.4`** | **`264.1 / 278.3` (`267.1` ov · `18.2ms` gap)** | `180.3ms · 90.9% · `**`12.3s` (`11/11`)** | **`200.7 / 488.3`** | `72.68 GiB · `**`458.3` (`120.1/s`)** |
+
+> `†` **W4 Open-Ended Continuation Bimodal Note (`Qwen3.8-27B`)**: Across random `uuid4` prefixes in `bench_3way_showcase.py`, the 4-sample W4 prompt forks between verbatim copy (`~374–409 tok/s`) and novel generation (`~180–215 tok/s`) (`miv` Stage 9 WI9.6 landed 1-copy/3-novel = `202.3 tok/s`, vs Splash 2-copy/2-novel = `291.4 tok/s`). Under controlled non-forking `W4_SPLIT` prompts, original `Qwen3.8-27B` `miv` reaches **`215.7 tok/s`** at 16K novel (beating Splash `215.1`), **`233.7 tok/s`** at 4K novel, and **`351.4–385.3 tok/s`** on copy (`Qwen3.8-27B` cold prefill uses `W4A8 + Sage2 + MInference` reaching `2,575 tok/s` at 512K; `Qwen4-35B-A3B` Stage 9 `WI9.7a` runs lossless `ExactNax + u4_nax4sg` + `qwen4_up_mix_a8` with auto-resident PLE).
+
+![3-Way Cold Prefill Context Ladder](docs/assets/charts/3way-prefill-ladder.svg)
+
+![3-Way Real-World Decode Workloads](docs/assets/charts/3way-harness-decode.svg)
+
+![Claude Code Multi-Turn TTFT & Recommended Concurrency Pure Decode](docs/assets/charts/3way-claudecode-concurrency.svg)
 
 ### 3. Standardized Measurement Dimensions
 

@@ -22,8 +22,8 @@
   <line x1="70" y1="136.0" x2="458" y2="136.0" stroke="#e2e8f0" stroke-width="0.9" stroke-dasharray="2.5 3.5"/>
   <text x="64" y="139.0" text-anchor="end" font-family="'SF Mono', ui-monospace, SFMono-Regular, Menlo, monospace" font-size="8.8" fill="#64748b">800</text>
   <text x="134.7" y="322" text-anchor="middle" font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Text', 'Inter', 'Helvetica Neue', Arial, sans-serif" font-size="10.2" font-weight="600" fill="#334155">27B</text>
-  <path d="M 86.7 306.0 L 86.7 202.4 Q 86.7 199.4 89.7 199.4 L 111.7 199.4 Q 114.7 199.4 114.7 202.4 L 114.7 306.0 Z" fill="#059669" stroke="#059669" stroke-width="0.6"/>
-  <text x="100.7" y="195.4" text-anchor="middle" font-family="'SF Mono', ui-monospace, SFMono-Regular, Menlo, monospace" font-size="8.8" font-weight="600" fill="#047857">502</text>
+  <path d="M 86.7 306.0 L 86.7 210.7 Q 86.7 207.7 89.7 207.7 L 111.7 207.7 Q 114.7 207.7 114.7 210.7 L 114.7 306.0 Z" fill="#059669" stroke="#059669" stroke-width="0.6"/>
+  <text x="100.7" y="203.7" text-anchor="middle" font-family="'SF Mono', ui-monospace, SFMono-Regular, Menlo, monospace" font-size="8.8" font-weight="600" fill="#047857">463</text>
   <path d="M 120.7 306.0 L 120.7 189.9 Q 120.7 186.9 123.7 186.9 L 145.7 186.9 Q 148.7 186.9 148.7 189.9 L 148.7 306.0 Z" fill="#2563eb" stroke="#2563eb" stroke-width="0.6"/>
   <text x="134.7" y="182.9" text-anchor="middle" font-family="'SF Mono', ui-monospace, SFMono-Regular, Menlo, monospace" font-size="8.8" font-weight="600" fill="#1d4ed8">561</text>
   <path d="M 154.7 306.0 L 154.7 161.1 Q 154.7 158.1 157.7 158.1 L 179.7 158.1 Q 182.7 158.1 182.7 161.1 L 182.7 306.0 Z" fill="#ea580c" stroke="#c2410c" stroke-width="0.6"/>
@@ -36,8 +36,8 @@
   <path d="M 284.0 306.0 L 284.0 233.3 Q 284.0 230.3 287.0 230.3 L 309.0 230.3 Q 312.0 230.3 312.0 233.3 L 312.0 306.0 Z" fill="#ea580c" stroke="#c2410c" stroke-width="0.6"/>
   <text x="298.0" y="226.3" text-anchor="middle" font-family="'SF Mono', ui-monospace, SFMono-Regular, Menlo, monospace" font-size="8.8" font-weight="600" fill="#c2410c">356</text>
   <text x="393.3" y="322" text-anchor="middle" font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Text', 'Inter', 'Helvetica Neue', Arial, sans-serif" font-size="10.2" font-weight="600" fill="#334155">35B-A3B</text>
-  <path d="M 345.3 306.0 L 345.3 262.7 Q 345.3 259.7 348.3 259.7 L 370.3 259.7 Q 373.3 259.7 373.3 262.7 L 373.3 306.0 Z" fill="#059669" stroke="#059669" stroke-width="0.6"/>
-  <text x="359.3" y="255.7" text-anchor="middle" font-family="'SF Mono', ui-monospace, SFMono-Regular, Menlo, monospace" font-size="8.8" font-weight="600" fill="#047857">218</text>
+  <path d="M 345.3 306.0 L 345.3 270.7 Q 345.3 267.7 348.3 267.7 L 370.3 267.7 Q 373.3 267.7 373.3 270.7 L 373.3 306.0 Z" fill="#059669" stroke="#059669" stroke-width="0.6"/>
+  <text x="359.3" y="263.7" text-anchor="middle" font-family="'SF Mono', ui-monospace, SFMono-Regular, Menlo, monospace" font-size="8.8" font-weight="600" fill="#047857">180</text>
   <path d="M 379.3 306.0 L 379.3 272.4 Q 379.3 269.4 382.3 269.4 L 404.3 269.4 Q 407.3 269.4 407.3 272.4 L 407.3 306.0 Z" fill="#2563eb" stroke="#2563eb" stroke-width="0.6"/>
   <text x="393.3" y="265.4" text-anchor="middle" font-family="'SF Mono', ui-monospace, SFMono-Regular, Menlo, monospace" font-size="8.8" font-weight="600" fill="#1d4ed8">172</text>
   <path d="M 413.3 306.0 L 413.3 263.4 Q 413.3 260.4 416.3 260.4 L 438.3 260.4 Q 441.3 260.4 441.3 263.4 L 441.3 306.0 Z" fill="#ea580c" stroke="#c2410c" stroke-width="0.6"/>
@@ -47,32 +47,32 @@
   <line x1="534" y1="306.0" x2="922" y2="306.0" stroke="#cbd5e1" stroke-width="0.9"/>
   <text x="528" y="309.0" text-anchor="end" font-family="'SF Mono', ui-monospace, SFMono-Regular, Menlo, monospace" font-size="8.8" fill="#64748b">0</text>
   <line x1="534" y1="263.5" x2="922" y2="263.5" stroke="#e2e8f0" stroke-width="0.9" stroke-dasharray="2.5 3.5"/>
-  <text x="528" y="266.5" text-anchor="end" font-family="'SF Mono', ui-monospace, SFMono-Regular, Menlo, monospace" font-size="8.8" fill="#64748b">100</text>
+  <text x="528" y="266.5" text-anchor="end" font-family="'SF Mono', ui-monospace, SFMono-Regular, Menlo, monospace" font-size="8.8" fill="#64748b">150</text>
   <line x1="534" y1="221.0" x2="922" y2="221.0" stroke="#e2e8f0" stroke-width="0.9" stroke-dasharray="2.5 3.5"/>
-  <text x="528" y="224.0" text-anchor="end" font-family="'SF Mono', ui-monospace, SFMono-Regular, Menlo, monospace" font-size="8.8" fill="#64748b">200</text>
+  <text x="528" y="224.0" text-anchor="end" font-family="'SF Mono', ui-monospace, SFMono-Regular, Menlo, monospace" font-size="8.8" fill="#64748b">300</text>
   <line x1="534" y1="178.5" x2="922" y2="178.5" stroke="#e2e8f0" stroke-width="0.9" stroke-dasharray="2.5 3.5"/>
-  <text x="528" y="181.5" text-anchor="end" font-family="'SF Mono', ui-monospace, SFMono-Regular, Menlo, monospace" font-size="8.8" fill="#64748b">300</text>
+  <text x="528" y="181.5" text-anchor="end" font-family="'SF Mono', ui-monospace, SFMono-Regular, Menlo, monospace" font-size="8.8" fill="#64748b">450</text>
   <line x1="534" y1="136.0" x2="922" y2="136.0" stroke="#e2e8f0" stroke-width="0.9" stroke-dasharray="2.5 3.5"/>
-  <text x="528" y="139.0" text-anchor="end" font-family="'SF Mono', ui-monospace, SFMono-Regular, Menlo, monospace" font-size="8.8" fill="#64748b">400</text>
+  <text x="528" y="139.0" text-anchor="end" font-family="'SF Mono', ui-monospace, SFMono-Regular, Menlo, monospace" font-size="8.8" fill="#64748b">600</text>
   <text x="598.7" y="322" text-anchor="middle" font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Text', 'Inter', 'Helvetica Neue', Arial, sans-serif" font-size="10.2" font-weight="600" fill="#334155">27B (B=4)</text>
-  <path d="M 550.7 306.0 L 550.7 189.4 Q 550.7 186.4 553.7 186.4 L 575.7 186.4 Q 578.7 186.4 578.7 189.4 L 578.7 306.0 Z" fill="#059669" stroke="#059669" stroke-width="0.6"/>
-  <text x="564.7" y="182.4" text-anchor="middle" font-family="'SF Mono', ui-monospace, SFMono-Regular, Menlo, monospace" font-size="8.8" font-weight="600" fill="#047857">282</text>
-  <path d="M 584.7 306.0 L 584.7 284.9 Q 584.7 281.9 587.7 281.9 L 609.7 281.9 Q 612.7 281.9 612.7 284.9 L 612.7 306.0 Z" fill="#2563eb" stroke="#2563eb" stroke-width="0.6"/>
-  <text x="598.7" y="277.9" text-anchor="middle" font-family="'SF Mono', ui-monospace, SFMono-Regular, Menlo, monospace" font-size="8.8" font-weight="600" fill="#1d4ed8">57</text>
-  <path d="M 618.7 306.0 L 618.7 285.4 Q 618.7 282.4 621.7 282.4 L 643.7 282.4 Q 646.7 282.4 646.7 285.4 L 646.7 306.0 Z" fill="#ea580c" stroke="#c2410c" stroke-width="0.6"/>
-  <text x="632.7" y="278.4" text-anchor="middle" font-family="'SF Mono', ui-monospace, SFMono-Regular, Menlo, monospace" font-size="8.8" font-weight="600" fill="#c2410c">56</text>
+  <path d="M 550.7 306.0 L 550.7 226.1 Q 550.7 223.1 553.7 223.1 L 575.7 223.1 Q 578.7 223.1 578.7 226.1 L 578.7 306.0 Z" fill="#059669" stroke="#059669" stroke-width="0.6"/>
+  <text x="564.7" y="219.1" text-anchor="middle" font-family="'SF Mono', ui-monospace, SFMono-Regular, Menlo, monospace" font-size="8.8" font-weight="600" fill="#047857">293</text>
+  <path d="M 584.7 306.0 L 584.7 292.9 Q 584.7 289.9 587.7 289.9 L 609.7 289.9 Q 612.7 289.9 612.7 292.9 L 612.7 306.0 Z" fill="#2563eb" stroke="#2563eb" stroke-width="0.6"/>
+  <text x="598.7" y="285.9" text-anchor="middle" font-family="'SF Mono', ui-monospace, SFMono-Regular, Menlo, monospace" font-size="8.8" font-weight="600" fill="#1d4ed8">57</text>
+  <path d="M 618.7 306.0 L 618.7 293.3 Q 618.7 290.3 621.7 290.3 L 643.7 290.3 Q 646.7 290.3 646.7 293.3 L 646.7 306.0 Z" fill="#ea580c" stroke="#c2410c" stroke-width="0.6"/>
+  <text x="632.7" y="286.3" text-anchor="middle" font-family="'SF Mono', ui-monospace, SFMono-Regular, Menlo, monospace" font-size="8.8" font-weight="600" fill="#c2410c">56</text>
   <text x="728.0" y="322" text-anchor="middle" font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Text', 'Inter', 'Helvetica Neue', Arial, sans-serif" font-size="10.2" font-weight="600" fill="#334155">Flash-Next (B=4)</text>
-  <path d="M 680.0 306.0 L 680.0 193.3 Q 680.0 190.3 683.0 190.3 L 705.0 190.3 Q 708.0 190.3 708.0 193.3 L 708.0 306.0 Z" fill="#059669" stroke="#059669" stroke-width="0.6"/>
-  <text x="694.0" y="186.3" text-anchor="middle" font-family="'SF Mono', ui-monospace, SFMono-Regular, Menlo, monospace" font-size="8.8" font-weight="600" fill="#047857">272</text>
-  <path d="M 714.0 306.0 L 714.0 261.0 Q 714.0 258.0 717.0 258.0 L 739.0 258.0 Q 742.0 258.0 742.0 261.0 L 742.0 306.0 Z" fill="#2563eb" stroke="#2563eb" stroke-width="0.6"/>
-  <text x="728.0" y="254.0" text-anchor="middle" font-family="'SF Mono', ui-monospace, SFMono-Regular, Menlo, monospace" font-size="8.8" font-weight="600" fill="#1d4ed8">113</text>
-  <path d="M 748.0 306.0 L 748.0 275.2 Q 748.0 272.2 751.0 272.2 L 773.0 272.2 Q 776.0 272.2 776.0 275.2 L 776.0 306.0 Z" fill="#ea580c" stroke="#c2410c" stroke-width="0.6"/>
-  <text x="762.0" y="268.2" text-anchor="middle" font-family="'SF Mono', ui-monospace, SFMono-Regular, Menlo, monospace" font-size="8.8" font-weight="600" fill="#c2410c">79</text>
+  <path d="M 680.0 306.0 L 680.0 231.9 Q 680.0 228.9 683.0 228.9 L 705.0 228.9 Q 708.0 228.9 708.0 231.9 L 708.0 306.0 Z" fill="#059669" stroke="#059669" stroke-width="0.6"/>
+  <text x="694.0" y="224.9" text-anchor="middle" font-family="'SF Mono', ui-monospace, SFMono-Regular, Menlo, monospace" font-size="8.8" font-weight="600" fill="#047857">272</text>
+  <path d="M 714.0 306.0 L 714.0 277.0 Q 714.0 274.0 717.0 274.0 L 739.0 274.0 Q 742.0 274.0 742.0 277.0 L 742.0 306.0 Z" fill="#2563eb" stroke="#2563eb" stroke-width="0.6"/>
+  <text x="728.0" y="270.0" text-anchor="middle" font-family="'SF Mono', ui-monospace, SFMono-Regular, Menlo, monospace" font-size="8.8" font-weight="600" fill="#1d4ed8">113</text>
+  <path d="M 748.0 306.0 L 748.0 286.5 Q 748.0 283.5 751.0 283.5 L 773.0 283.5 Q 776.0 283.5 776.0 286.5 L 776.0 306.0 Z" fill="#ea580c" stroke="#c2410c" stroke-width="0.6"/>
+  <text x="762.0" y="279.5" text-anchor="middle" font-family="'SF Mono', ui-monospace, SFMono-Regular, Menlo, monospace" font-size="8.8" font-weight="600" fill="#c2410c">79</text>
   <text x="857.3" y="322" text-anchor="middle" font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Text', 'Inter', 'Helvetica Neue', Arial, sans-serif" font-size="10.2" font-weight="600" fill="#334155">35B-A3B (B=4)</text>
-  <path d="M 809.3 306.0 L 809.3 162.6 Q 809.3 159.6 812.3 159.6 L 834.3 159.6 Q 837.3 159.6 837.3 162.6 L 837.3 306.0 Z" fill="#059669" stroke="#059669" stroke-width="0.6"/>
-  <text x="823.3" y="155.6" text-anchor="middle" font-family="'SF Mono', ui-monospace, SFMono-Regular, Menlo, monospace" font-size="8.8" font-weight="600" fill="#047857">344</text>
-  <path d="M 843.3 306.0 L 843.3 223.6 Q 843.3 220.6 846.3 220.6 L 868.3 220.6 Q 871.3 220.6 871.3 223.6 L 871.3 306.0 Z" fill="#2563eb" stroke="#2563eb" stroke-width="0.6"/>
-  <text x="857.3" y="216.6" text-anchor="middle" font-family="'SF Mono', ui-monospace, SFMono-Regular, Menlo, monospace" font-size="8.8" font-weight="600" fill="#1d4ed8">201</text>
-  <path d="M 877.3 306.0 L 877.3 269.6 Q 877.3 266.6 880.3 266.6 L 902.3 266.6 Q 905.3 266.6 905.3 269.6 L 905.3 306.0 Z" fill="#ea580c" stroke="#c2410c" stroke-width="0.6"/>
-  <text x="891.3" y="262.6" text-anchor="middle" font-family="'SF Mono', ui-monospace, SFMono-Regular, Menlo, monospace" font-size="8.8" font-weight="600" fill="#c2410c">93</text>
+  <path d="M 809.3 306.0 L 809.3 179.2 Q 809.3 176.2 812.3 176.2 L 834.3 176.2 Q 837.3 176.2 837.3 179.2 L 837.3 306.0 Z" fill="#059669" stroke="#059669" stroke-width="0.6"/>
+  <text x="823.3" y="172.2" text-anchor="middle" font-family="'SF Mono', ui-monospace, SFMono-Regular, Menlo, monospace" font-size="8.8" font-weight="600" fill="#047857">458</text>
+  <path d="M 843.3 306.0 L 843.3 252.0 Q 843.3 249.0 846.3 249.0 L 868.3 249.0 Q 871.3 249.0 871.3 252.0 L 871.3 306.0 Z" fill="#2563eb" stroke="#2563eb" stroke-width="0.6"/>
+  <text x="857.3" y="245.0" text-anchor="middle" font-family="'SF Mono', ui-monospace, SFMono-Regular, Menlo, monospace" font-size="8.8" font-weight="600" fill="#1d4ed8">201</text>
+  <path d="M 877.3 306.0 L 877.3 282.8 Q 877.3 279.8 880.3 279.8 L 902.3 279.8 Q 905.3 279.8 905.3 282.8 L 905.3 306.0 Z" fill="#ea580c" stroke="#c2410c" stroke-width="0.6"/>
+  <text x="891.3" y="275.8" text-anchor="middle" font-family="'SF Mono', ui-monospace, SFMono-Regular, Menlo, monospace" font-size="8.8" font-weight="600" fill="#c2410c">93</text>
 </svg>

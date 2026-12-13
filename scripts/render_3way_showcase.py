@@ -106,7 +106,7 @@ def build_dashboard_payload(results_root: Path) -> dict[str, Any]:
             return d
 
         w1_def = {"decode_tps": None, "al": None, "ttft_ms": None, "format_tag": None}
-        w2_def = {"think_tps": None, "answer_tps": None, "al": None, "max_gap_ms": None, "format_tag": None}
+        w2_def = {"think_tps": None, "answer_tps": None, "overall_tps": None, "al": None, "max_gap_ms": None, "format_tag": None}
         w3_def = {
             "followup_ttft_p50_ms": None, "followup_ttft_p95_ms": None, "l3_hit_pct": None,
             "recomputed_tok_turn": None, "max_gap_ms": None, "tpot_p95_ms": None,
@@ -273,7 +273,7 @@ def render_harness_decode_svg(payload: dict[str, Any]) -> str:
     parts = [
         f'<svg xmlns="http://www.w3.org/2000/svg" width="{W}" height="{H}" viewBox="0 0 {W} {H}" role="img" aria-label="3-Way Harness Decode Workloads on Apple M5 Ultra">',
         f'  <rect x="0.5" y="0.5" width="{W-1}" height="{H-1}" rx="10" fill="{C_BG}" stroke="{C_BORDER}" stroke-width="1"/>',
-        f'  <text x="24" y="32" font-family="{FONT_SANS}" font-size="15.5" font-weight="600" fill="{C_INK}">3-Way Decode Workloads (W1 Coding/Math · W2 Thinking · W4 temp=0 Spec)</text>',
+        f'  <text x="24" y="32" font-family="{FONT_SANS}" font-size="15.5" font-weight="600" fill="{C_INK}">3-Way Real-World Decode Workloads (W1 Coding/Math · W2 &lt;think&gt; · W2 Overall)</text>',
         f'  <text x="24" y="50" font-family="{FONT_SANS}" font-size="11" fill="{C_SUB}">Apple M5 Ultra (80-GPU Apple10 NAX) · Identical client SSE timing &amp; official tokenizer · tok/s (higher = better)</text>',
         f'  <line x1="24" y1="62" x2="{W-24}" y2="62" stroke="{C_BORDER}" stroke-width="1"/>',
         f'  <rect x="24" y="72" width="11" height="11" rx="2.5" fill="{C_MIV}"/>',
@@ -299,11 +299,10 @@ def render_harness_decode_svg(payload: dict[str, Any]) -> str:
 
         w1 = m["workloads"]["w1_coding_math"]
         w2 = m["workloads"]["w2_thinking"]
-        w4 = m["workloads"]["w4_temp0_nothink"]
         groups = [
             ("W1 Code/Math", w1["miv"].get("decode_tps"), w1["splash"].get("decode_tps"), w1["omlx"].get("decode_tps")),
             ("W2 <think>", w2["miv"].get("think_tps"), w2["splash"].get("think_tps"), w2["omlx"].get("think_tps")),
-            ("W4 temp=0", w4["miv"].get("spec_tps"), w4["splash"].get("spec_tps"), w4["omlx"].get("spec_tps")),
+            ("W2 Overall", w2["miv"].get("overall_tps"), w2["splash"].get("overall_tps"), w2["omlx"].get("overall_tps")),
         ]
         all_v = [v for _, a, b, c in groups for v in (a, b, c) if v]
         max_y = _nice_ceil(max(all_v)) if all_v else 400.0
