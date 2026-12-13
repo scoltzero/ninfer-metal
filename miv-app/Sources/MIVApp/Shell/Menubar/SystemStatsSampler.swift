@@ -39,6 +39,9 @@ struct SystemStatsSnapshot: Sendable {
         /// Derived as total − (wired + active + compressed) so the four
         /// legend rows always sum to the machine total.
         var freeBytes: UInt64 = 0
+        /// OS disk swap from `vm.swapusage` — kept strictly separate from physical UMA (`totalBytes`).
+        var swapUsedBytes: UInt64 = 0
+        var swapTotalBytes: UInt64 = 0
         var usedBytes: UInt64 { wiredBytes + activeBytes + compressedBytes }
         var usedFraction: Double {
             totalBytes > 0 ? Double(usedBytes) / Double(totalBytes) : 0
@@ -259,9 +262,21 @@ final class SystemStatsSampler {
 
     // MARK: - Memory
 
+    nonisolated private static func readSwapUsage() -> (used: UInt64, total: UInt64) {
+        var swap = xsw_usage()
+        var size = MemoryLayout<xsw_usage>.size
+        guard sysctlbyname("vm.swapusage", &swap, &size, nil, 0) == 0 else {
+            return (0, 0)
+        }
+        return (used: swap.xsu_used, total: swap.xsu_total)
+    }
+
     nonisolated private static func readMemory() -> SystemStatsSnapshot.Memory {
         var memory = SystemStatsSnapshot.Memory()
         memory.totalBytes = ProcessInfo.processInfo.physicalMemory
+        let swap = readSwapUsage()
+        memory.swapUsedBytes = swap.used
+        memory.swapTotalBytes = swap.total
 
         var size = mach_msg_type_number_t(
             MemoryLayout<vm_statistics64_data_t>.stride / MemoryLayout<integer_t>.stride
@@ -327,13 +342,27 @@ final class SystemStatsSampler {
         return loads.map { String(format: "%.2f", $0) }.joined(separator: " · ")
     }
 
-    /// "237.29 GB" / "730 MB" — legend-row byte formatting, decimal units
-    /// to match how macOS reports memory sizes.
+    /// "237.29 GB" / "730 MB" — binary 1024-based memory formatting matching
+    /// macOS Activity Monitor and About This Mac (1 GB = 1,073,741,824 bytes).
     nonisolated static func formatBytes(_ bytes: UInt64) -> String {
-        let gb = Double(bytes) / 1_000_000_000
-        if gb >= 1 {
-            return String(format: "%.2f GB", gb)
+        let gib = Double(bytes) / 1_073_741_824.0
+        if gib >= 1 {
+            return String(format: "%.2f GB", gib)
         }
-        return String(format: "%.0f MB", Double(bytes) / 1_000_000)
+        let mib = Double(bytes) / 1_048_576.0
+        if bytes == 0 || mib >= 1 {
+            return String(format: "%.0f MB", mib)
+        }
+        return String(format: "%.0f KB", Double(bytes) / 1024.0)
+    }
+
+    /// Physical RAM total label: exact whole GiB prints without decimals ("256 GB").
+    nonisolated static func formatTotalBytes(_ bytes: UInt64) -> String {
+        guard bytes > 0 else { return "—" }
+        let oneGiB: UInt64 = 1_073_741_824
+        if bytes % oneGiB == 0 {
+            return "\(bytes / oneGiB) GB"
+        }
+        return formatBytes(bytes)
     }
 }

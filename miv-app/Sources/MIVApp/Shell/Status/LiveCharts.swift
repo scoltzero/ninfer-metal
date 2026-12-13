@@ -295,13 +295,15 @@ struct MemoryBar: View {
 
     var body: some View {
         let total = Double(max(1, totalBytes))
+        let active = segments.filter { $0.bytes > 0 }
+        let gaps = CGFloat(max(0, active.count - 1)) * 2
         VStack(alignment: .leading, spacing: 10) {
             GeometryReader { geo in
                 HStack(spacing: 2) {
-                    ForEach(segments.filter { $0.bytes > 0 }) { seg in
+                    ForEach(active) { seg in
                         Rectangle()
                             .fill(seg.color)
-                            .frame(width: max(2, (geo.size.width - 2 * CGFloat(segments.count)) * CGFloat(Double(seg.bytes) / total)))
+                            .frame(width: max(2, (geo.size.width - gaps) * CGFloat(Double(seg.bytes) / total)))
                             .help("\(seg.label) · \(SystemStatsSampler.formatBytes(seg.bytes))")
                     }
                 }

@@ -456,6 +456,8 @@ struct MIVStatusScreen: View {
         let mem = activity.system.memory
         var weights: UInt64 = 0
         var runtime: UInt64 = 0
+        var kvOffloaded: UInt64 = 0
+        var kvOffloadedModels = 0
         let library = activeModels.isEmpty ? [] : service.libraryRows
         for model in activeModels {
             let resident = UInt64(max(0, model.residentMemoryBytes ?? 0))
@@ -464,6 +466,10 @@ struct MIVStatusScreen: View {
             let w = disk > 0 ? min(resident, disk) : resident
             weights += w
             runtime += resident - w
+            if let offloaded = model.kvmemOffloadedBytes, offloaded > 0 {
+                kvOffloaded += offloaded
+                kvOffloadedModels += 1
+            }
         }
         let miv = weights + runtime
         let other = mem.usedBytes > miv ? mem.usedBytes - miv : 0
@@ -474,17 +480,103 @@ struct MIVStatusScreen: View {
             MemorySegment(id: "other", label: "系统与其他", bytes: other, color: theme.amberDot),
             MemorySegment(id: "free", label: "空闲", bytes: free, color: theme.textTertiary.opacity(0.22)),
         ]
-        return VStack(alignment: .leading, spacing: 10) {
+        return VStack(alignment: .leading, spacing: 12) {
             HStack(alignment: .firstTextBaseline) {
-                Text("统一内存")
-                    .font(.omlxText(DesignTokens.FontSize.callout, weight: .medium))
-                    .foregroundStyle(theme.text)
+                HStack(alignment: .firstTextBaseline, spacing: 6) {
+                    Text("统一内存")
+                        .font(.omlxText(DesignTokens.FontSize.callout, weight: .medium))
+                        .foregroundStyle(theme.text)
+                    Text("UMA")
+                        .font(.omlxMono(DesignTokens.FontSize.caption, weight: .medium))
+                        .foregroundStyle(theme.textTertiary)
+                        .padding(.horizontal, 5)
+                        .padding(.vertical, 1)
+                        .background(theme.controlBg, in: RoundedRectangle(cornerRadius: 4, style: .continuous))
+                }
                 Spacer()
-                Text("已用 \(SystemStatsSampler.formatBytes(mem.totalBytes - free)) / \(SystemStatsSampler.formatBytes(mem.totalBytes))")
+                Text("已用 \(SystemStatsSampler.formatBytes(mem.totalBytes - free)) / \(SystemStatsSampler.formatTotalBytes(mem.totalBytes))")
                     .font(.omlxMono(DesignTokens.FontSize.subheadline))
                     .foregroundStyle(theme.textSecondary)
+                    .monospacedDigit()
             }
             MemoryBar(segments: segments, totalBytes: mem.totalBytes)
+
+            Divider().overlay(theme.separator)
+
+            HStack(alignment: .top, spacing: 14) {
+                VStack(alignment: .leading, spacing: 5) {
+                    HStack(spacing: 6) {
+                        Image(systemName: "internaldrive")
+                            .font(.system(size: 10, weight: .medium))
+                            .foregroundStyle(mem.swapUsedBytes > 0 ? Color.indigo : theme.textTertiary)
+                        Text("系统 SSD Swap")
+                            .font(.omlxText(DesignTokens.FontSize.subheadline, weight: .medium))
+                            .foregroundStyle(theme.textSecondary)
+                        Spacer(minLength: 4)
+                        Text(mem.swapTotalBytes > 0
+                             ? "\(SystemStatsSampler.formatBytes(mem.swapUsedBytes)) / \(SystemStatsSampler.formatBytes(mem.swapTotalBytes))"
+                             : "0 MB")
+                            .font(.omlxMono(DesignTokens.FontSize.subheadline, weight: .medium))
+                            .foregroundStyle(mem.swapTotalBytes > 0 ? theme.text : theme.textTertiary)
+                            .monospacedDigit()
+                    }
+                    Group {
+                        if mem.swapTotalBytes > 0 {
+                            let ratio = min(1, max(0, Double(mem.swapUsedBytes) / Double(mem.swapTotalBytes)))
+                            GeometryReader { geo in
+                                ZStack(alignment: .leading) {
+                                    RoundedRectangle(cornerRadius: 3, style: .continuous)
+                                        .fill(theme.textTertiary.opacity(0.18))
+                                    if mem.swapUsedBytes > 0 {
+                                        RoundedRectangle(cornerRadius: 3, style: .continuous)
+                                            .fill(Color.indigo)
+                                            .frame(width: max(3, geo.size.width * CGFloat(ratio)))
+                                    }
+                                }
+                            }
+                            .frame(height: 6)
+                            .help("系统 SSD 交换空间 · 独立于上方物理 UMA")
+                        } else {
+                            Text("未占用磁盘交换 · 独立于 UMA")
+                                .font(.omlxText(DesignTokens.FontSize.caption))
+                                .foregroundStyle(theme.textTertiary)
+                        }
+                    }
+                    .frame(height: 14, alignment: .leading)
+                }
+                .frame(maxWidth: .infinity, alignment: .leading)
+
+                Rectangle()
+                    .fill(theme.separator)
+                    .frame(width: 1, height: 32)
+
+                VStack(alignment: .leading, spacing: 5) {
+                    HStack(spacing: 6) {
+                        Image(systemName: "internaldrive")
+                            .font(.system(size: 10, weight: .medium))
+                            .foregroundStyle(kvOffloaded > 0 ? Color.teal : theme.textTertiary)
+                        Text("KV 磁盘卸载")
+                            .font(.omlxText(DesignTokens.FontSize.subheadline, weight: .medium))
+                            .foregroundStyle(theme.textSecondary)
+                        Spacer(minLength: 4)
+                        Text(SystemStatsSampler.formatBytes(kvOffloaded))
+                            .font(.omlxMono(DesignTokens.FontSize.subheadline, weight: .medium))
+                            .foregroundStyle(kvOffloaded > 0 ? theme.text : theme.textTertiary)
+                            .monospacedDigit()
+                    }
+                    Group {
+                        if kvOffloaded > 0 {
+                            Text("来自 \(kvOffloadedModels) 个活跃模型 · 独立于 UMA")
+                        } else {
+                            Text("当前无 KV 卸载 · 独立于 UMA")
+                        }
+                    }
+                    .font(.omlxText(DesignTokens.FontSize.caption))
+                    .foregroundStyle(theme.textTertiary)
+                    .frame(height: 14, alignment: .leading)
+                }
+                .frame(maxWidth: .infinity, alignment: .leading)
+            }
         }
         .padding(14)
         .background(theme.groupBg)
