@@ -1033,6 +1033,7 @@ fn inproc_channel(svc: MivScheduler) -> Result<(tonic::transport::Channel, JoinH
 
 
 struct Registered {
+    instance_id: u64,
     url: String,
     tokenizer_id: String,
     server: JoinHandle<()>,
@@ -1180,10 +1181,30 @@ impl SmgPlane {
         }
     }
 
+    pub fn has_worker(&self, model_id: &str) -> bool {
+        self.ctx.worker_registry.contains_model(model_id)
+    }
+
     /// Registers newly loaded models and removes unloaded ones.
-    pub async fn sync(&self, state: &Arc<GatewayAppState>, loaded: &[LoadedModelMetadata]) {
+    /// Returns `true` iff every loaded model is registered without error.
+    pub async fn sync(&self, state: &Arc<GatewayAppState>, loaded: &[LoadedModelMetadata]) -> bool {
         let mut models = self.models.lock().await;
-        let removed: Vec<String> = models.keys().filter(|id| !loaded.iter().any(|m| &m.id == *id)).cloned().collect();
+        let removed: Vec<String> = models
+            .iter()
+            .filter(|(id, r)| {
+                let matching = loaded.iter().find(|m| &m.id == *id);
+                match matching {
+                    None => true,
+                    Some(meta) => {
+                        (meta.instance_id != 0
+                            && r.instance_id != 0
+                            && r.instance_id != meta.instance_id)
+                            || !self.ctx.worker_registry.contains_model(id)
+                    }
+                }
+            })
+            .map(|(id, _)| id.clone())
+            .collect();
         for id in removed {
             if let Some(r) = models.remove(&id) {
                 self.ctx.worker_registry.remove_by_url(&r.url);
@@ -1193,14 +1214,19 @@ impl SmgPlane {
             }
         }
         let added: Vec<&LoadedModelMetadata> = loaded.iter().filter(|m| !models.contains_key(&m.id)).collect();
+        let mut all_ok = true;
         for meta in added {
             match self.register(state, meta).await {
                 Ok(r) => {
                     models.insert(meta.id.clone(), r);
                 }
-                Err(e) => eprintln!("[miv-gateway] failed to register model '{}': {e}", meta.id),
+                Err(e) => {
+                    eprintln!("[miv-gateway] failed to register model '{}': {e}", meta.id);
+                    all_ok = false;
+                }
             }
         }
+        all_ok
     }
 
     async fn register(&self, state: &Arc<GatewayAppState>, meta: &LoadedModelMetadata) -> Result<Registered, String> {
@@ -1256,7 +1282,7 @@ impl SmgPlane {
         self.ctx.worker_registry.register_or_replace(worker.clone());
         self.ctx.policy_registry.on_worker_added(&meta.id, None);
         worker.set_completion_sink(Some(self.ctx.policy_registry.completion_sink()));
-        Ok(Registered { url, tokenizer_id, server })
+        Ok(Registered { instance_id: meta.instance_id, url, tokenizer_id, server })
     }
 }
 
@@ -1592,5 +1618,17 @@ mod tests {
             assert_eq!(got_r, expected_reason, "streaming input={input}");
             assert_eq!(got_n, expected_normal, "streaming input={input}");
         }
+    }
+
+    #[test]
+    fn loaded_model_metadata_deserializes_instance_id_with_zero_default() {
+        let with_id: LoadedModelMetadata =
+            serde_json::from_str(r#"{"instance_id":42,"id":"qwen4"}"#).unwrap();
+        assert_eq!(with_id.instance_id, 42);
+        assert_eq!(with_id.id, "qwen4");
+
+        let without_id: LoadedModelMetadata = serde_json::from_str(r#"{"id":"qwen4"}"#).unwrap();
+        assert_eq!(without_id.instance_id, 0);
+        assert_eq!(without_id.id, "qwen4");
     }
 }

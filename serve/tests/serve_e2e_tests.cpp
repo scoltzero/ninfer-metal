@@ -11713,6 +11713,246 @@ void test_p0_p1_audit_regressions() {
   }
 }
 
+void test_gateway_worker_sync_replace_aba_and_recovery() {
+  const auto assets = build_synthetic_assets();
+  auto make_instance = [&](const std::string &id, const std::string &alias = {}) {
+    LoadOptions load_opts;
+    load_opts.max_concurrency = 1;
+    load_opts.max_context = 512;
+    load_opts.sampling_contract = "legacy_rejection_v1";
+    FakeBackendOptions fake_opts;
+    fake_opts.vocab_size = assets.vocab_size;
+    std::shared_ptr<Engine> engine(Engine::create_fake(load_opts, fake_opts));
+    ModelInstance inst;
+    inst.id = id;
+    inst.api_alias = alias;
+    inst.router = std::make_shared<EngineRouter>(engine, assets.eos_ids);
+    inst.tokenizer = assets.tokenizer;
+    inst.chat_template = assets.chat_template;
+    inst.max_context = 512;
+    inst.max_concurrency = 1;
+    return inst;
+  };
+
+  // 1) Monotonic generation & instance_id check (immune to allocator pointer ABA).
+  {
+    auto host = std::make_shared<MultiModelHost>();
+    const std::uint64_t gen0 = host->models_generation();
+    auto m1 = host->add_model(make_instance("aba-model"));
+    const std::uint64_t gen1 = host->models_generation();
+    check(m1->instance_id >= 1ULL && gen1 > gen0,
+          "add_model must assign instance_id and bump models_generation");
+    const std::uint64_t m1_instance_id = m1->instance_id;
+    m1.reset();
+    check(host->unload_model("aba-model", /*force=*/true),
+          "unload_model must succeed");
+    const std::uint64_t gen2 = host->models_generation();
+    check(gen2 > gen1, "unload_model must bump models_generation");
+
+    auto m2 = host->add_model(make_instance("aba-model"));
+    const std::uint64_t gen3 = host->models_generation();
+    check(gen3 > gen2 && m2->instance_id > m1_instance_id,
+          "re-adding same model id must strictly advance generation and instance_id");
+
+    check(host->set_model_pinned("aba-model", true),
+          "set_model_pinned must succeed");
+    const std::uint64_t gen4 = host->models_generation();
+    check(gen4 > gen3, "set_model_pinned must bump models_generation");
+
+    ServeConfig cfg;
+    cfg.host = "127.0.0.1";
+    cfg.port = 0;
+    cfg.allow_empty = true;
+    std::unique_ptr<MivGatewayContext, decltype(&miv_gateway_context_destroy)>
+        ctx(miv_gateway_context_create_cpp(cfg, host),
+            miv_gateway_context_destroy);
+    check(miv_bridge_models_generation(ctx.get()) == gen4,
+          "miv_bridge_models_generation must match host->models_generation()");
+
+    char *raw = nullptr;
+    std::size_t len = 0;
+    const auto rc =
+        miv_bridge_list_loaded_models_metadata_json(ctx.get(), &raw, &len);
+    std::unique_ptr<char, decltype(&miv_bridge_free_string)> metadata(
+        raw, miv_bridge_free_string);
+    check(rc == MIV_BRIDGE_OK && metadata != nullptr,
+          "metadata JSON export must succeed");
+    const auto arr = Json::parse(std::string_view(metadata.get(), len));
+    check(arr.size() == 1 && arr[0].at("id") == "aba-model" &&
+              arr[0].at("instance_id").get<std::uint64_t>() == m2->instance_id,
+          "metadata JSON must expose monotonic instance_id");
+    host->stop_all();
+  }
+
+  // 2) HTTP replace=true race & recovery E2E (Qwen4-style unload->reload window).
+  const auto tmp_dir =
+      std::filesystem::temp_directory_path() / "qwen4-replace-e2e";
+  {
+    std::error_code ec;
+    std::filesystem::remove_all(tmp_dir, ec);
+    std::filesystem::create_directories(tmp_dir, ec);
+  }
+  struct DirCleanup {
+    std::filesystem::path dir;
+    ~DirCleanup() {
+      std::error_code ec;
+      std::filesystem::remove_all(dir, ec);
+    }
+  } dir_cleanup{tmp_dir};
+
+  auto host = std::make_shared<MultiModelHost>();
+  std::atomic<int> load_count{0};
+  host->set_model_instance_factory_for_testing([&](const ModelServeConfig &mcfg) {
+    const int n = load_count.fetch_add(1, std::memory_order_acq_rel);
+    if (n > 0) {
+      std::this_thread::sleep_for(std::chrono::milliseconds(60));
+    }
+    ModelInstance inst = make_instance(mcfg.id, mcfg.api_alias);
+    inst.source_config = mcfg;
+    return inst;
+  });
+
+  ::setenv("MIV_ADMIN_TOKEN", "replace-e2e-admin", 1);
+  struct EnvGuard {
+    ~EnvGuard() { ::unsetenv("MIV_ADMIN_TOKEN"); }
+  } env_guard;
+
+  ServeConfig cfg;
+  cfg.host = "127.0.0.1";
+  cfg.port = 0;
+  cfg.allow_empty = true;
+  cfg.api_key = "replace-e2e-user";
+
+  ServeHttpServer server(cfg, host);
+  const int port = server.bind();
+  check(port > 0, "replace ABA E2E bind failed");
+  std::thread th([&] { server.listen_after_bind(); });
+  const auto cleanup = [&] {
+    server.stop();
+    if (th.joinable()) {
+      th.join();
+    }
+    host->stop_all();
+  };
+
+  try {
+    httplib::Client hc("127.0.0.1", port);
+    hc.set_read_timeout(15, 0);
+    const httplib::Headers user_hdrs{
+        {"Authorization", "Bearer replace-e2e-user"}};
+    const httplib::Headers admin_hdrs{
+        {"Authorization", "Bearer replace-e2e-user"},
+        {"X-MIV-Admin-Token", "replace-e2e-admin"}};
+
+    auto wait_loaded = [&](int min_loads) {
+      for (int i = 0; i < 100; ++i) {
+        auto h = hc.Get("/health");
+        if (h && h->status == 200) {
+          auto hj = Json::parse(h->body);
+          if (hj.at("models").size() == 1 &&
+              hj.at("loading_models").empty() &&
+              load_count.load(std::memory_order_acquire) >= min_loads) {
+            return;
+          }
+        }
+        std::this_thread::sleep_for(std::chrono::milliseconds(25));
+      }
+      check(false, "timed out waiting for model load to finish");
+    };
+
+    const Json load_base = {
+        {"model",
+         {{"source_id", "qwen4-replace-e2e"},
+          {"directory", tmp_dir.string()},
+          {"engine", {{"provider", "io.ninfer.metal"}}}}},
+    };
+    auto r_init = hc.Post("/v1/models/load", admin_hdrs, load_base.dump(),
+                          "application/json");
+    check(r_init && r_init->status == 202,
+          "initial /v1/models/load must return 202");
+    wait_loaded(1);
+
+    // Do NOT send any inference request before replace=true (matches 23:59:27 -> 23:59:41).
+    Json load_replace = load_base;
+    load_replace["replace"] = true;
+    auto r_rep1 = hc.Post("/v1/models/load", admin_hdrs, load_replace.dump(),
+                          "application/json");
+    check(r_rep1 && r_rep1->status == 202,
+          "replace=true /v1/models/load must return 202");
+
+    // Concurrent /v1/responses during replace reload waits in wait_for_loading_model
+    // and must sync & succeed (never 404 No worker available).
+    int concurrent_status = 0;
+    std::string concurrent_body;
+    std::thread req_th([&] {
+      httplib::Client hc2("127.0.0.1", port);
+      hc2.set_read_timeout(15, 0);
+      auto r = hc2.Post(
+          "/v1/responses", user_hdrs,
+          R"({"model":"qwen4-replace-e2e","input":"hi","max_output_tokens":4})",
+          "application/json");
+      if (r) {
+        concurrent_status = r->status;
+        concurrent_body = r->body;
+      }
+    });
+    req_th.join();
+    check(concurrent_status == 200,
+          "concurrent /v1/responses during replace=true must return 200, got " +
+              std::to_string(concurrent_status) + ": " + concurrent_body);
+
+    wait_loaded(2);
+    auto rw1 = hc.Get("/workers", user_hdrs);
+    check(rw1 && rw1->status == 200, "GET /workers must return 200");
+    check(Json::parse(rw1->body).at("total").get<int>() == 1,
+          "GET /workers must list 1 worker after replace=true: " + rw1->body);
+
+    auto rc1 = hc.Post(
+        "/v1/chat/completions", user_hdrs,
+        R"({"model":"qwen4-replace-e2e","messages":[{"role":"user","content":"hi"}],"max_tokens":4})",
+        "application/json");
+    check(rc1 && rc1->status == 200,
+          "/v1/chat/completions after replace=true must return 200: " +
+              (rc1 ? rc1->body : std::string("null")));
+
+    // Stress repeated replace=true (3 more times) with alias update to test ABA & alias re-registration.
+    for (int iter = 0; iter < 3; ++iter) {
+      Json rep = load_base;
+      rep["model"]["alias"] = "qwen4-reloaded-alias";
+      rep["replace"] = true;
+      auto r_rep = hc.Post("/v1/models/load", admin_hdrs, rep.dump(),
+                           "application/json");
+      check(r_rep && r_rep->status == 202,
+            "repeated replace=true /v1/models/load must return 202");
+      wait_loaded(3 + iter);
+
+      auto rw = hc.Get("/workers", user_hdrs);
+      check(rw && rw->status == 200 &&
+                Json::parse(rw->body).at("total").get<int>() == 1,
+            "GET /workers must keep total == 1 after repeated replace=true");
+
+      auto rc_alias = hc.Post(
+          "/v1/chat/completions", user_hdrs,
+          R"({"model":"qwen4-reloaded-alias","messages":[{"role":"user","content":"hi"}],"max_tokens":4})",
+          "application/json");
+      check(rc_alias && rc_alias->status == 200,
+            "/v1/chat/completions via new alias after replace=true must return 200");
+
+      auto rr_id = hc.Post(
+          "/v1/responses", user_hdrs,
+          R"({"model":"qwen4-replace-e2e","input":"hi","max_output_tokens":4})",
+          "application/json");
+      check(rr_id && rr_id->status == 200,
+            "/v1/responses via canonical id after replace=true must return 200");
+    }
+
+    cleanup();
+  } catch (...) {
+    cleanup();
+    throw;
+  }
+}
+
 } // namespace
 
 int main(int argc, char **argv) {
@@ -11835,6 +12075,10 @@ int main(int argc, char **argv) {
                  "(LAN auth guard, /v1/cache/clear admin enforcement, idle_timeout yield + "
                  "Claude slot resolution, Gemma 4 thinking tags, reasoning-aware stop & "
                  "Aux supervision)\n";
+
+    test_gateway_worker_sync_replace_aba_and_recovery();
+    std::cout << "[serve_e2e] PASS: Gateway worker sync across replace=true "
+                 "race, monotonic generation (no pointer ABA) & recovery\n";
 
     if (argc > 2 && std::string_view(argv[2]).size() > 0) {
       const std::filesystem::path mock_bin(argv[2]);

@@ -29,6 +29,7 @@
 namespace omlx::m5::serve {
 
 struct ModelTransitionState {
+  std::uint64_t instance_id = 0;
   std::string id;
   std::string api_alias;
   std::string model_dir;
@@ -43,6 +44,7 @@ struct ModelTransitionState {
 };
 
 struct ModelInstance {
+  std::uint64_t instance_id = 0;
   std::string id;
   std::string api_alias;
   nlohmann::json generation_defaults = nlohmann::json::object();
@@ -73,6 +75,7 @@ struct ModelInstance {
 };
 
 struct YieldedModelEntry {
+  std::uint64_t instance_id = 0;
   std::string id;
   std::string api_alias;
   ModelServeConfig config;
@@ -133,6 +136,9 @@ public:
 
   [[nodiscard]] std::vector<std::shared_ptr<ModelInstance>> models() const;
   [[nodiscard]] std::size_t model_count() const;
+  [[nodiscard]] std::uint64_t models_generation() const noexcept {
+    return models_generation_.load(std::memory_order_acquire);
+  }
   [[nodiscard]] std::string primary_model_id() const;
   [[nodiscard]] bool all_running() const;
   [[nodiscard]] bool is_stopping() const noexcept {
@@ -285,6 +291,8 @@ private:
   std::atomic<double> shared_prefix_cache_budget_gb_{0.0};
 
   mutable std::mutex models_mutex_;
+  std::atomic<std::uint64_t> models_generation_{1ULL};
+  std::atomic<std::uint64_t> next_instance_id_{1ULL};
   std::unordered_map<std::string, std::shared_ptr<ModelInstance>> models_by_id_;
   std::unordered_map<std::string, std::int64_t> last_activity_epoch_s_;
   std::unordered_map<std::string, std::int64_t> last_activity_epoch_ms_;

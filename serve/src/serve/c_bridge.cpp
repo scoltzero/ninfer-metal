@@ -3605,27 +3605,7 @@ uint64_t miv_bridge_models_generation(const MivGatewayContext *ctx) noexcept {
   if (ctx == nullptr || ctx->host == nullptr) {
     return 0ULL;
   }
-  try {
-    const auto models = ctx->host->models();
-    const auto yielded = ctx->host->yielded_models();
-    std::uint64_t h =
-        0xcbf29ce484222325ULL ^ (models.size() + (yielded.size() << 16));
-    for (const auto &m : models) {
-      if (!m) continue;
-      for (const unsigned char c : m->id) {
-        h = (h ^ c) * 0x100000001b3ULL;
-      }
-      h ^= 0xffU;
-      for (const unsigned char c : m->api_alias) {
-        h = (h ^ c) * 0x100000001b3ULL;
-      }
-      h ^= reinterpret_cast<std::uintptr_t>(m.get());
-      h *= 0x9e3779b97f4a7c15ULL;
-    }
-    return mix_u64(h);
-  } catch (...) {
-    return 0ULL;
-  }
+  return ctx->host->models_generation();
 }
 
 int32_t miv_bridge_list_loaded_models_metadata_json(
@@ -3819,6 +3799,7 @@ int32_t miv_bridge_list_loaded_models_metadata_json(
       }
 
       Json entry = {
+          {"instance_id", m->instance_id},
           {"id", m->id},
           {"alias", m->api_alias},
           {"aliases", std::move(aliases)},

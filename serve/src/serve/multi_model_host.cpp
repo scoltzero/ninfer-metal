@@ -587,6 +587,15 @@ MultiModelHost::load_model(const ModelServeConfig &model_cfg,
   }
 
   if (test_factory) {
+    set_transition_state(ModelTransitionState{
+        .id = model_id,
+        .api_alias = model_cfg.api_alias,
+        .model_dir = model_cfg.model_dir,
+        .state = "loading",
+        .phase = "initializing",
+        .progress = 0.01,
+        .updated_at_ms = steady_now_ms(),
+    });
     ModelInstance inst = test_factory(model_cfg);
     if (inst.id.empty()) {
       inst.id = model_id;
@@ -1000,6 +1009,8 @@ MultiModelHost::add_model(ModelInstance instance) {
   }
 
   auto shared = std::make_shared<ModelInstance>(std::move(instance));
+  shared->instance_id =
+      next_instance_id_.fetch_add(1ULL, std::memory_order_relaxed);
   {
     std::lock_guard lock(models_mutex_);
     if (models_by_id_.contains(shared->id)) {
@@ -1022,6 +1033,7 @@ MultiModelHost::add_model(ModelInstance instance) {
     last_activity_epoch_ms_[shared->id] = steady_now_ms();
     last_hibernated_activity_s_.erase(shared->id);
     model_order_.push_back(shared);
+    models_generation_.fetch_add(1ULL, std::memory_order_acq_rel);
   }
 
   shared->router->set_activity_callback([this] { update_contention_hints(); });
@@ -1213,6 +1225,7 @@ bool MultiModelHost::unload_model(std::string_view model_id, bool force) {
     last_hibernated_activity_s_.erase(victim->id);
     prefix_cache_meta_.erase(victim->id);
     std::erase(model_order_, victim);
+    models_generation_.fetch_add(1ULL, std::memory_order_acq_rel);
   }
   if (victim->router != nullptr) {
     victim->router->set_activity_callback({});
@@ -1494,7 +1507,7 @@ void MultiModelHost::lifecycle_worker_loop() {
             .id = job.model_id,
             .api_alias = job.model_cfg.api_alias,
             .model_dir = job.model_cfg.model_dir,
-            .state = "unloading",
+            .state = "loading",
             .phase = "unloading",
             .progress = 0.0,
             .updated_at_ms = steady_now_ms(),
@@ -1693,6 +1706,7 @@ bool MultiModelHost::erase_yielded_model_locked(std::string_view key,
   }
   yielded_models_.erase(matched);
   std::erase(yielded_order_, matched);
+  models_generation_.fetch_add(1ULL, std::memory_order_acq_rel);
   if (erased_id_out != nullptr) {
     *erased_id_out = matched;
   }
@@ -1803,12 +1817,14 @@ bool MultiModelHost::set_model_pinned(std::string_view model_id, bool pinned) {
 
   std::scoped_lock lock(models_mutex_);
   if (probe_candidates(trimmed)) {
+    models_generation_.fetch_add(1ULL, std::memory_order_acq_rel);
     return true;
   }
   if (const std::size_t slash = trimmed.find('/');
       slash != std::string_view::npos && slash + 1U < trimmed.size()) {
     const std::string_view stripped = trim_ascii_sv(trimmed.substr(slash + 1U));
     if (!stripped.empty() && probe_candidates(stripped)) {
+      models_generation_.fetch_add(1ULL, std::memory_order_acq_rel);
       return true;
     }
   }
@@ -2067,6 +2083,7 @@ bool MultiModelHost::yield_model_for_pressure(const std::string &model_id,
       yielded_order_.push_back(entry.id);
     }
     yielded_models_[entry.id] = entry;
+    models_generation_.fetch_add(1ULL, std::memory_order_acq_rel);
   }
 
   if (victim->router != nullptr) {

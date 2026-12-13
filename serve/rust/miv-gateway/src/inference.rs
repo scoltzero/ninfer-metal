@@ -1016,14 +1016,17 @@ async fn resolve_or_wake_model(
     headers: &http::HeaderMap,
 ) -> Result<String, StructuredError> {
     match state.bridge.resolve_model(requested, path, headers)? {
-        crate::ffi::ResolveModelOutcome::Loaded(id) => Ok(id),
+        crate::ffi::ResolveModelOutcome::Loaded(id) => {
+            state.ensure_model_registered(&id).await;
+            Ok(id)
+        }
         crate::ffi::ResolveModelOutcome::Yielded(canonical_id) => {
             let bridge = state.bridge.clone();
             let wake_id = canonical_id.clone();
             tokio::task::spawn_blocking(move || bridge.wake_yielded_model(&wake_id))
                 .await
                 .map_err(|_| StructuredError::internal())??;
-            state.sync_models().await;
+            state.ensure_model_registered(&canonical_id).await;
             Ok(canonical_id)
         }
     }
@@ -1588,7 +1591,7 @@ pub async fn inference_ctx_layer(
 
                 if keepalive_mode == KeepaliveMode::Off {
                     match wake_task.await {
-                        Ok(Ok(())) => state.sync_models().await,
+                        Ok(Ok(())) => {}
                         Ok(Err(err)) => return miv_error_response(&path, &err),
                         Err(_) => return miv_error_response(&path, &StructuredError::internal()),
                     }
@@ -1599,7 +1602,7 @@ pub async fn inference_ctx_layer(
                         Duration::from_millis(250)
                     };
                     match tokio::time::timeout(grace, &mut wake_task).await {
-                        Ok(Ok(Ok(()))) => state.sync_models().await,
+                        Ok(Ok(Ok(()))) => {}
                         Ok(Ok(Err(err))) => return miv_error_response(&path, &err),
                         Ok(Err(_)) => {
                             return miv_error_response(&path, &StructuredError::internal())
@@ -1610,6 +1613,10 @@ pub async fn inference_ctx_layer(
             }
             Err(err) => return miv_error_response(&path, &err),
         }
+    }
+
+    if pending_yield_wake.is_none() && !resolved_model_id.is_empty() {
+        state.ensure_model_registered(&resolved_model_id).await;
     }
 
     if let Some(wake_task) = pending_yield_wake {
@@ -1628,7 +1635,7 @@ pub async fn inference_ctx_layer(
                         return miv_error_response(&path_inner, &StructuredError::internal())
                     }
                 }
-                state_inner.sync_models().await;
+                state_inner.ensure_model_registered(&resolved_inner).await;
                 let (ctx_inner, req_inner) = match prepare_and_build_ctx(
                     &state_inner,
                     &path_inner,
@@ -1788,7 +1795,7 @@ pub async fn inference_ctx_layer(
                                         ));
                                     }
                                 }
-                                st.state.sync_models().await;
+                                st.state.ensure_model_registered(&st.resolved_model_id).await;
                                 let Some(raw) = st.raw.take() else { return None };
                                 let Some(parts) = st.parts.take() else { return None };
                                 let Some(json) = st.json.take() else { return None };

@@ -598,6 +598,8 @@ impl ServerConfigView {
 
 #[derive(Clone, Debug, Default, Deserialize)]
 pub struct LoadedModelMetadata {
+    #[serde(default)]
+    pub instance_id: u64,
     pub id: String,
     #[serde(default)]
     pub model_type: String,
@@ -975,17 +977,16 @@ impl Bridge {
         unsafe { miv_bridge_models_generation(self.ctx) }
     }
 
-    pub fn list_loaded_models(&self) -> Vec<LoadedModelMetadata> {
+    pub fn list_loaded_models(&self) -> Option<Vec<LoadedModelMetadata>> {
         let mut out: *mut c_char = ptr::null_mut();
         let mut len = 0usize;
         let rc =
             unsafe { miv_bridge_list_loaded_models_metadata_json(self.ctx, &mut out, &mut len) };
         let s = unsafe { take_c_string(out, len) };
         if rc != MIV_BRIDGE_OK {
-            return Vec::new();
+            return None;
         }
         s.and_then(|j| serde_json::from_str(&j).ok())
-            .unwrap_or_default()
     }
 
     pub fn render_chat_template(

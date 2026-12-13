@@ -79,26 +79,58 @@ impl GatewayAppState {
     /// Mirrors C++ loaded models into smg's worker/tokenizer registries.
     /// Cheap when nothing changed (one FFI fingerprint read).
     pub async fn sync_models(self: &Arc<Self>) {
+        self.sync_models_inner(None).await;
+    }
+
+    /// Ensures `model_id` is present in smg's worker registry, forcing a resync
+    /// if the worker is missing or the host generation advanced.
+    pub async fn ensure_model_registered(self: &Arc<Self>, model_id: &str) {
+        if model_id.is_empty() {
+            return;
+        }
+        self.sync_models_inner(Some(model_id)).await;
+    }
+
+    async fn sync_models_inner(self: &Arc<Self>, required_model: Option<&str>) {
         let Some(plane) = self.plane.get().cloned() else { return };
-        if self.bridge.models_generation() == self.models_generation.load(Ordering::Acquire) {
+        let missing_required = required_model.is_some_and(|id| !plane.has_worker(id));
+        if !missing_required
+            && self.bridge.models_generation() == self.models_generation.load(Ordering::Acquire)
+        {
             return;
         }
         let _guard = self.sync_lock.lock().await;
-        let generation = self.bridge.models_generation();
-        if generation == self.models_generation.load(Ordering::Acquire) {
+        let missing_required = required_model.is_some_and(|id| !plane.has_worker(id));
+        let generation_before = self.bridge.models_generation();
+        if !missing_required
+            && generation_before == self.models_generation.load(Ordering::Acquire)
+        {
             return;
         }
         let bridge = self.bridge.clone();
-        let loaded = tokio::task::spawn_blocking(move || bridge.list_loaded_models())
-            .await
-            .unwrap_or_default();
-        plane.sync(self, &loaded).await;
+        let Ok(Some(loaded)) =
+            tokio::task::spawn_blocking(move || bridge.list_loaded_models()).await
+        else {
+            self.models_generation.store(u64::MAX, Ordering::Release);
+            return;
+        };
+        let all_ok = plane.sync(self, &loaded).await;
         let ids: Vec<String> = loaded.iter().map(|m| m.id.clone()).collect();
         self.grammar.retain(&ids);
         if let Ok(mut g) = self.loaded_models.lock() {
             *g = loaded;
         }
-        self.models_generation.store(generation, Ordering::Release);
+        let generation_after = self.bridge.models_generation();
+        let required_still_missing = required_model.is_some_and(|id| !plane.has_worker(id));
+        if all_ok
+            && !required_still_missing
+            && generation_after == generation_before
+            && generation_after != 0
+        {
+            self.models_generation.store(generation_after, Ordering::Release);
+        } else {
+            self.models_generation.store(u64::MAX, Ordering::Release);
+        }
     }
 
     pub fn model_has_reasoning_parser(&self, resolved_id: &str) -> bool {
