@@ -6859,12 +6859,17 @@ public:
         const bool allow_q4_flash_exact_qsa_nax =
             c.is_qwen4_exp && h == 2560U && c.num_experts == 512 &&
             !compiling_verify_exact_t1_ && !strict_two_pass_attn_;
+        // [MODEL:Qwen4-35B-A3B] Stage 9 WI9.5a: Exact FP16/BF16 QSA NAX + G=4 prefill under ExactNax (zero INT8 Sage2).
+        const bool allow_q4_35b_exact_qsa_nax =
+            c.is_qwen4_exp && h == 2048U && c.num_experts == 256 &&
+            !compiling_verify_exact_t1_ && !strict_two_pass_attn_ &&
+            !detail::forward::env_flag_enabled("OMLX_M5_DISABLE_Q4_S9_EXACT_G4");
         const bool use_qsa_nax_prefill =
             !compiling_verify_ && !q4_rtb_disabled && !split && (t >= 16U) &&
             (want_nax_prefill_fn != nullptr) &&
             (sage2_enabled_ ||
              prefill_options_.attention_mode == PrefillAttentionMode::Sage2 ||
-             allow_q4_flash_exact_qsa_nax) &&
+             allow_q4_flash_exact_qsa_nax || allow_q4_35b_exact_qsa_nax) &&
             has_optional_kernel("attention_sage2", want_nax_prefill_fn);
         // [MODEL:Qwen4-35B-A3B] Stage 5 Work Item 1B: 256-thr (8-SG, <=54 GPR)
         // exact [8, 256] GQA-8 MMA Split-KV for affine4_planar (kv_mode == 2)
@@ -6875,10 +6880,9 @@ public:
         // [MODEL:Qwen3.8-Flash-Next] Stage 3 WI3.1: Gate 512-thr 16-SG GQA-12 MMA Split-KV
         // alongside allow_q4_35b_gqa8_mma (!compiling_verify_exact_t1_ & !strict_two_pass_attn_).
         const bool allow_q4_flash_gqa12_mma16sg = allow_q4_flash_exact_qsa_nax;
-        // [MODEL:Qwen4-35B-A3B] Stage 8 WI2: Gate G=4 exact-union shared-KV
-        // prefill NAX to Sage2 Route-B prefill (off ExactNax / strict_two_pass /
-        // compiling_verify_exact_t1_) and exact Qwen4-35B-A3B geometry
-        // (is_qwen4_exp && h==2048 && E==256).
+        // [MODEL:Qwen4-35B-A3B] Stage 8 WI2 + Stage 9 WI9.5a: Gate G=4 exact-union shared-KV
+        // prefill NAX to non-exact-T1 / non-strict-two-pass prefill (Sage2 Route-B + ExactNax)
+        // and exact Qwen4-35B-A3B geometry (is_qwen4_exp && h==2048 && E==256).
         const char *want_g4_prefill_fn =
             (qsa_kv_mode == 2U)
                 ? "qwen4_sparse_attention_prefill_g4_nax_affine4_planar_hd256"
@@ -7972,11 +7976,18 @@ public:
         !compiling_verify_exact_t1_ && !strict_two_pass_attn_ &&
         !detail::forward::qwen4_index_env_enabled(
             "OMLX_M5_DISABLE_Q4_PREFILL_RTB");
+    // [MODEL:Qwen4-35B-A3B] Stage 9 WI9.5a: Exact BF16 QSA indexer NAX under ExactNax.
+    const bool allow_q4_35b_exact_idx_nax =
+        config.is_qwen4_exp && h == 2048U && config.num_experts == 256 &&
+        !compiling_verify_exact_t1_ && !strict_two_pass_attn_ &&
+        !detail::forward::qwen4_index_env_enabled(
+            "OMLX_M5_DISABLE_Q4_PREFILL_RTB") &&
+        !detail::forward::env_flag_enabled("OMLX_M5_DISABLE_Q4_S9_EXACT_G4");
     const bool use_route_b_nax =
         !compiling_verify_ && (t >= 16U) &&
         (sage2_enabled_ ||
          prefill_options_.attention_mode == PrefillAttentionMode::Sage2 ||
-         allow_q4_flash_exact_idx_nax) &&
+         allow_q4_flash_exact_idx_nax || allow_q4_35b_exact_idx_nax) &&
         has_optional_kernel("attention_sage2", "qwen4_index_scores_nax");
     // [MODEL:Qwen4-35B-A3B] Stage 5 Work Item 1A: 0-ULP bit-exact 8-query shared
     // pooled-key QSA indexer for M=2..8 (identical FP accumulation order to T=1
@@ -7986,16 +7997,18 @@ public:
         config.is_qwen4_exp &&
         ((h == 2048U && config.num_experts == 256) ||
          (h == 2560U && config.num_experts == 512));
-    emit_qwen4_index(e, config, so.max_context, t, index_qk, sb.index_raw,
-                     sb.index_pooled, direct(b.get("index_q_layernorm"), d),
-                     direct(b.get("index_k_layernorm"), d), index_query,
-                     index_scores, index_selected, 0, 1,
-                     rope_yarn_enabled_ ? so.rope_yarn_table_ref_ : Ref{},
-                     Ref{}, qsa_pages_ref, page_scores_ref, 64U,
-                     use_route_b_nax, allow_q4_shared_bt8,
-                     compiling_multimodal_ ? mm_mrope_pos_placeholder_ : Ref{},
-                     compiling_multimodal_ ? mm_mrope_cfg_buf_ : Ref{},
-                     !compiling_multimodal_ && config.has_vision());
+    emit_qwen4_index(
+        e, config, so.max_context, t, index_qk, sb.index_raw, sb.index_pooled,
+        direct(b.get("index_q_layernorm"), d),
+        direct(b.get("index_k_layernorm"), d), index_query, index_scores,
+        index_selected, 0, 1, rope_yarn_enabled_ ? so.rope_yarn_table_ref_ : Ref{},
+        Ref{}, qsa_pages_ref, page_scores_ref, 64U, use_route_b_nax,
+        allow_q4_shared_bt8,
+        compiling_multimodal_ ? mm_mrope_pos_placeholder_ : Ref{},
+        compiling_multimodal_ ? mm_mrope_cfg_buf_ : Ref{},
+        !compiling_multimodal_ && config.has_vision(), nullptr,
+        (sage2_enabled_ ||
+         prefill_options_.attention_mode == PrefillAttentionMode::Sage2));
   }
 
   bool has_optional_kernel(const std::string &lib, const std::string &fn) {
@@ -11580,6 +11593,8 @@ public:
       key += ".q4m8off";
     if (detail::forward::env_flag_enabled("OMLX_M5_DISABLE_Q4_S9_HC_NAX_BM8"))
       key += ".q4hcnax0";
+    if (detail::forward::env_flag_enabled("OMLX_M5_DISABLE_Q4_S9_EXACT_G4"))
+      key += ".q4eg4off";
     if (detail::forward::env_flag_enabled("OMLX_M5_DISABLE_QMV_BN16_R1"))
       key += ".qmvr10";
     if (const char *env_qr = std::getenv("OMLX_M5_QMV_H2048_R"))

@@ -33,7 +33,8 @@ inline U64 emit_qwen4_index(Encoder &e, const QwenModelConfig &config,
                             bool allow_q4_shared_bt8 = false,
                             Ref mrope_pos_ref = {}, Ref mrope_cfg_ref = {},
                             bool enable_rope_delta = false,
-                            std::vector<U64> *rope_delta_offs_out = nullptr) {
+                            std::vector<U64> *rope_delta_offs_out = nullptr,
+                            bool mark_used_sage2 = true) {
   const U32 nh = config.indexer_n_heads, d = config.indexer_head_dim,
             ratio = config.indexer_compress_ratio;
   const U32 budget = U32(config.indexer_budget);
@@ -283,7 +284,9 @@ inline U64 emit_qwen4_index(Encoder &e, const QwenModelConfig &config,
                 words({t, 0U, nh, d, ratio, topk, max_blocks_word,
                        eff_page_tokens, (track_flag == 0U) ? 1U : 0U, 0U}),
                 tw, pw);
-      e.profile.used_sage2 = true;
+      if (mark_used_sage2) {
+        e.profile.used_sage2 = true;
+      }
 
       auto &select = e.emit(
           "qwen_forward", "qwen4_index_select_kv_accel",
@@ -598,7 +601,9 @@ inline U64 emit_qwen4_index(Encoder &e, const QwenModelConfig &config,
               words({t, 0U, nh, d, ratio, topk, max_blocks_word,
                      eff_page_tokens, 0U, 0U}),
               tw, pw);
-    e.profile.used_sage2 = true;
+    if (mark_used_sage2) {
+      e.profile.used_sage2 = true;
+    }
   } else {
     auto &scores = e.emit("qwen_forward", "qwen4_index_scores",
                           {.width = U64(score_tgs) * 256U, .height = t},
