@@ -225,6 +225,9 @@ public:
   bool wake_yielded_model(const std::string &model_id,
                           std::string *error_out = nullptr,
                           int *http_status_out = nullptr);
+  [[nodiscard]] bool wait_for_loading_model(
+      std::string_view model_id, std::chrono::milliseconds timeout,
+      std::string *error_out = nullptr) const;
   bool set_model_pinned(std::string_view model_id, bool pinned);
 
   // Cleanly stops all routers and shuts down all inproc and sidecar backends.
@@ -262,6 +265,11 @@ private:
                                 bool auto_restore_eligible);
   [[nodiscard]] std::optional<std::string>
   select_pressure_victim_id(bool include_pinned) const;
+  std::uint64_t evict_idle_unpinned_for_target(std::uint64_t required_bytes,
+                                               std::string_view incoming_id,
+                                               std::string_view yield_reason);
+  void cache_provider_registry(const ProviderRegistry &registry);
+  [[nodiscard]] ProviderRegistry cached_or_guard_registry() const;
   bool erase_yielded_model_locked(std::string_view key,
                                   std::string *erased_id_out = nullptr);
 
@@ -279,6 +287,7 @@ private:
   mutable std::mutex models_mutex_;
   std::unordered_map<std::string, std::shared_ptr<ModelInstance>> models_by_id_;
   std::unordered_map<std::string, std::int64_t> last_activity_epoch_s_;
+  std::unordered_map<std::string, std::int64_t> last_activity_epoch_ms_;
   std::unordered_map<std::string, std::int64_t> last_hibernated_activity_s_;
   std::unordered_map<std::string, PrefixCacheShareMeta> prefix_cache_meta_;
   std::vector<std::shared_ptr<ModelInstance>> model_order_;
@@ -287,6 +296,7 @@ private:
   ModelInstanceFactory test_model_factory_;
 
   mutable std::mutex transitions_mutex_;
+  mutable std::condition_variable transitions_cv_;
   std::unordered_map<std::string, ModelTransitionState> transitions_;
   std::vector<std::string> transition_order_;
 
@@ -311,9 +321,10 @@ private:
   std::uint64_t idle_timeout_seconds_ = 0;
   std::thread reaper_thread_;
 
-  std::mutex guard_mutex_;
+  mutable std::mutex guard_mutex_;
   std::condition_variable guard_cv_;
   MemoryGuardOptions guard_options_{};
+  ProviderRegistry cached_provider_registry_;
   bool guard_stopping_ = false;
   bool guard_wakeup_requested_ = false;
   std::optional<std::chrono::steady_clock::time_point> headroom_ok_since_;

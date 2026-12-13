@@ -58,6 +58,8 @@ struct ChatTemplateMetadata {
   bool uses_native_reasoning_content = false;
   bool has_vision_config = false;
   std::string thinking_key_name;
+  std::string think_open_tag = "<think>";
+  std::string think_close_tag = "</think>";
   std::vector<std::string> native_reasoning_effort_values;
   std::vector<std::string> native_reasoning_effort_off_values;
 };

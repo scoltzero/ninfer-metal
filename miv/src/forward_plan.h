@@ -6,6 +6,7 @@
 #include <array>
 #include <bit>
 #include <cmath>
+#include <cstdlib>
 #include <cstring>
 #include <limits>
 #include <map>
@@ -13,6 +14,7 @@
 #include <set>
 #include <stdexcept>
 #include <string>
+#include <string_view>
 #include <tuple>
 #include <unordered_map>
 #include <unordered_set>
@@ -22,6 +24,14 @@ namespace omlx::m5::detail::forward {
 using U16 = std::uint16_t;
 using U32 = std::uint32_t;
 using U64 = std::uint64_t;
+
+inline bool env_flag_enabled(const char *name) {
+  const char *val = std::getenv(name);
+  if (!val)
+    return false;
+  const std::string_view sv(val);
+  return sv == "1" || sv == "true" || sv == "TRUE" || sv == "on" || sv == "ON";
+}
 struct Ref {
   const MetalBuffer *buffer = nullptr;
   U64 offset = 0;

@@ -409,6 +409,7 @@ impl StreamingProcessor {
 
         // Per-index stop decoders (each index needs its own state for n>1 support)
         let mut stop_decoders: HashMap<u32, StopSequenceDecoder> = HashMap::new();
+        let mut post_stop_matchers: HashMap<u32, utils::PostReasoningStopMatcher> = HashMap::new();
 
         // Slab-backed SSE formatting buffer: `split().freeze()` yields owned `Bytes`
         // without allocating a new `Vec<u8>` on every token chunk.
@@ -531,6 +532,7 @@ impl StreamingProcessor {
                         usage.record_chunk(&chunk);
                     }
 
+                    let gate_stop_on_reasoning = separate_reasoning && reasoning_parser_available;
                     // Get or create stop decoder for this index
                     let stop_decoder = stop_decoders.entry(index).or_insert_with(|| {
                         let (
@@ -542,13 +544,21 @@ impl StreamingProcessor {
                         ) = stop_params;
                         utils::create_stop_decoder(
                             &tokenizer,
-                            stop.as_ref(),
+                            (!gate_stop_on_reasoning).then_some(stop.as_ref()).flatten(),
                             stop_token_ids.as_ref(),
                             skip_special_tokens,
                             no_stop_trim,
                             ignore_eos,
                         )
                     });
+                    if gate_stop_on_reasoning && !post_stop_matchers.contains_key(&index) {
+                        let (ref stop, _, _, no_stop_trim, _) = stop_params;
+                        if let Some(matcher) =
+                            utils::PostReasoningStopMatcher::new(stop.as_ref(), no_stop_trim)
+                        {
+                            post_stop_matchers.insert(index, matcher);
+                        }
+                    }
 
                     // Process tokens through stop decoder
                     let (chunk_text, should_stop) =
@@ -622,8 +632,11 @@ impl StreamingProcessor {
                 Some(ProtoResponseVariant::None) => continue,
                 None => {
                     // Route each parser's EOF text through the same tool and content path.
-                    let indices = final_indices
-                        .get_or_insert_with(|| reasoning_parsers.keys().copied().collect());
+                    let indices = final_indices.get_or_insert_with(|| {
+                        let mut keys: HashSet<u32> = reasoning_parsers.keys().copied().collect();
+                        keys.extend(post_stop_matchers.keys().copied());
+                        keys.into_iter().collect()
+                    });
                     let Some(index) = indices.pop() else { break };
                     Some((index, String::new(), None))
                 }
@@ -682,6 +695,34 @@ impl StreamingProcessor {
             } else {
                 false
             };
+
+            if final_chunk && delta.is_empty() && !post_stop_matchers.get(&index).is_some_and(|m| m.has_buffered()) {
+                continue;
+            }
+
+            if !in_reasoning {
+                if let Some(matcher) = post_stop_matchers.get_mut(&index) {
+                    if !delta.is_empty() {
+                        let (out, matched) = matcher.push(&delta);
+                        delta = out;
+                        if let Some(stop_str) = matched {
+                            finish_reasons
+                                .entry(index)
+                                .or_insert_with(|| "stop".to_string());
+                            matched_stops
+                                .entry(index)
+                                .or_insert(Some(Value::String(stop_str)));
+                            stopped_indices.insert(index);
+                        }
+                    }
+                    if final_chunk && !stopped_indices.contains(&index) {
+                        let tail = matcher.flush();
+                        if !tail.is_empty() {
+                            delta.push_str(&tail);
+                        }
+                    }
+                }
+            }
 
             if final_chunk && delta.is_empty() {
                 continue;
@@ -2117,35 +2158,6 @@ impl StreamingProcessor {
         // Parser state (simple task-local variable — Messages is always n=1)
         let mut reasoning_parser: Option<Box<dyn ReasoningParser>> = None;
 
-        // Stop decoder
-        let mut stop_decoder = {
-            let (ref stop, ref stop_token_ids, skip_special_tokens, no_stop_trim, ignore_eos) =
-                stop_params;
-            utils::create_stop_decoder(
-                &tokenizer,
-                stop.as_ref(),
-                stop_token_ids.as_ref(),
-                skip_special_tokens,
-                no_stop_trim,
-                ignore_eos,
-            )
-        };
-
-        // Token tracking
-        let mut completion_tokens = CompletionTokenTracker::new();
-        let mut prompt_tokens: u32 = 0;
-        let mut cached_tokens: u32 = 0;
-        // Authoritative usage only ever arrives via a `Complete` message; a
-        // clean EOF without one leaves `prompt_tokens` at its 0 initializer,
-        // which is indistinguishable from a genuinely empty prompt -- track
-        // separately so settle can tell "no usage" from "zero tokens".
-        let mut saw_complete = false;
-        let mut finish_reason_str = String::new();
-        let mut matched_stop: Option<Value> = None;
-        // Set once the local stop decoder fires: pins "stop" and ignores later
-        // engine output (the backend has no stop-string detection over ZMQ).
-        let mut stopped = false;
-
         // Per-request effective parser names (model-card override → configured).
         let reasoning_parser_name = self.parser_resolver.reasoning_parser(model);
         let tool_parser_name = self.parser_resolver.tool_parser(model);
@@ -2171,6 +2183,43 @@ impl StreamingProcessor {
                 reasoning_parser_name.as_deref(),
                 model,
             );
+
+        // Stop decoder
+        let mut stop_decoder = {
+            let (ref stop, ref stop_token_ids, skip_special_tokens, no_stop_trim, ignore_eos) =
+                stop_params;
+            utils::create_stop_decoder(
+                &tokenizer,
+                (!reasoning_parser_available)
+                    .then_some(stop.as_ref())
+                    .flatten(),
+                stop_token_ids.as_ref(),
+                skip_special_tokens,
+                no_stop_trim,
+                ignore_eos,
+            )
+        };
+        let mut post_stop_matcher = if reasoning_parser_available {
+            let (ref stop, _, _, no_stop_trim, _) = stop_params;
+            utils::PostReasoningStopMatcher::new(stop.as_ref(), no_stop_trim)
+        } else {
+            None
+        };
+
+        // Token tracking
+        let mut completion_tokens = CompletionTokenTracker::new();
+        let mut prompt_tokens: u32 = 0;
+        let mut cached_tokens: u32 = 0;
+        // Authoritative usage only ever arrives via a `Complete` message; a
+        // clean EOF without one leaves `prompt_tokens` at its 0 initializer,
+        // which is indistinguishable from a genuinely empty prompt -- track
+        // separately so settle can tell "no usage" from "zero tokens".
+        let mut saw_complete = false;
+        let mut finish_reason_str = String::new();
+        let mut matched_stop: Option<Value> = None;
+        // Set once the local stop decoder fires: pins "stop" and ignores later
+        // engine output (the backend has no stop-string detection over ZMQ).
+        let mut stopped = false;
 
         // Determine if thinking is effectively ON (for mark_reasoning_started).
         let user_thinking = match &original_request.thinking {
@@ -2325,7 +2374,11 @@ impl StreamingProcessor {
                     flushed
                 }
                 Some(ProtoResponseVariant::None) => continue,
-                None if reasoning_parser.is_some() => Some(String::new()),
+                None if reasoning_parser.is_some()
+                    || post_stop_matcher.as_ref().is_some_and(|m| m.has_buffered()) =>
+                {
+                    Some(String::new())
+                }
                 None => break,
             };
 
@@ -2386,6 +2439,27 @@ impl StreamingProcessor {
                     },
                 )
                 .await?;
+            }
+
+            let mut normal_text = normal_text;
+            if !in_reasoning {
+                if let Some(matcher) = post_stop_matcher.as_mut() {
+                    if !normal_text.is_empty() {
+                        let (out, matched) = matcher.push(&normal_text);
+                        normal_text = out;
+                        if let Some(stop_str) = matched {
+                            stopped = true;
+                            finish_reason_str = "stop".to_string();
+                            matched_stop = Some(Value::String(stop_str));
+                        }
+                    }
+                    if final_chunk && !stopped {
+                        let tail = matcher.flush();
+                        if !tail.is_empty() {
+                            normal_text.push_str(&tail);
+                        }
+                    }
+                }
             }
 
             if final_chunk && normal_text.is_empty() {

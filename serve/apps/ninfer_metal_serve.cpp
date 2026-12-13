@@ -256,6 +256,11 @@ int main(int argc, char **argv) {
       std::cout << list.dump() << '\n';
       return 0;
     }
+    std::string bind_auth_error;
+    if (!omlx::m5::serve::validate_bind_auth_safety(config, &bind_auth_error)) {
+      std::cerr << "ninfer-metal-serve: " << bind_auth_error << '\n';
+      return 2;
+    }
     if (model_configs.empty() && !config.allow_empty) {
       std::cerr << "ninfer-metal-serve: --model-dir is required (or set "
                    "[model].model_dir / [[models]] in --config, or pass "

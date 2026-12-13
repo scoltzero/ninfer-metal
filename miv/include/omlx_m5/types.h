@@ -552,6 +552,10 @@ struct SubmitRequest {
   std::int32_t max_new_tokens = 1;
   SamplingSpec sampling;
   std::vector<std::vector<std::int32_t>> stop_token_seqs;
+  std::vector<std::int32_t> eos_token_ids;
+  std::vector<std::int32_t> think_start_tokens;
+  std::vector<std::int32_t> think_end_tokens;
+  bool think_in_prefill = false;
   bool pin_prefix = false;
   std::optional<ThinkingBudget> thinking_budget;
   bool emit_started_event = false;

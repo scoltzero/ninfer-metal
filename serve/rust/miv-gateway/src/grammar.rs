@@ -51,13 +51,25 @@ impl GrammarEnv {
             }
             if matches!(
                 bytes.as_slice(),
-                b"<think>" | b"<mm:think>" | b"<think:opensource>" | b"<|thought|>"
+                b"<think>"
+                    | b"<mm:think>"
+                    | b"<think:opensource>"
+                    | b"<|channel>"
+                    | b"<seed:think>"
+                    | b"<thought>"
+                    | b"<|thought|>"
             ) {
                 think_starts.push(t.id);
             }
             if matches!(
                 bytes.as_slice(),
-                b"</think>" | b"</mm:think>" | b"</think:opensource>" | b"<|end_thought|>" | b"<channel|>"
+                b"</think>"
+                    | b"</mm:think>"
+                    | b"</think:opensource>"
+                    | b"<|end_thought|>"
+                    | b"<channel|>"
+                    | b"</seed:think>"
+                    | b"</thought>"
             ) {
                 think_ends.push(t.id as i32);
             }

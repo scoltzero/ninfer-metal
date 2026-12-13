@@ -10,6 +10,7 @@ mod grammar;
 mod inference;
 mod keepalive;
 mod middleware;
+mod responses_store;
 mod scheduler;
 mod server;
 mod tokenizer;

@@ -9,6 +9,7 @@
 namespace omlx::m5::serve {
 
 struct ServeHttpServer::Impl {
+  ServeConfig config;
   std::string host_addr;
   std::uint16_t configured_port = 0;
   std::string primary_model_id;
@@ -17,7 +18,8 @@ struct ServeHttpServer::Impl {
 
   Impl(ServeConfig cfg, std::shared_ptr<MultiModelHost> host,
        ProviderRegistry registry = {})
-      : host_addr(cfg.host),
+      : config(cfg),
+        host_addr(cfg.host),
         configured_port(static_cast<std::uint16_t>(cfg.port)),
         primary_model_id(host != nullptr ? host->primary_model_id()
                                          : std::string{}) {
@@ -79,6 +81,10 @@ ServeHttpServer::ServeHttpServer(ServeConfig config,
 ServeHttpServer::~ServeHttpServer() { stop(); }
 
 int ServeHttpServer::bind() {
+  std::string bind_auth_err;
+  if (!validate_bind_auth_safety(impl_->config, &bind_auth_err)) {
+    throw std::runtime_error(bind_auth_err);
+  }
   const int port = miv_gateway_bind(impl_->server, impl_->host_addr.c_str(),
                                     impl_->configured_port);
   if (port <= 0) {

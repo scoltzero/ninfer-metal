@@ -502,6 +502,8 @@ public:
                  const std::string &stage_b_pipeline_key,
                  MetalIcbCanaryOptions options = {}) const;
   [[nodiscard]] MetalRegistryStats registry_stats() const;
+  [[nodiscard]] std::string gpu_fault_error() const;
+  void inject_gpu_fault_for_testing(std::string message) const;
   [[nodiscard]] GpuTiming submit_barrier() const;
   [[nodiscard]] GpuTiming submit_classic_barrier() const;
   [[nodiscard]] void *native_mtl_device() const noexcept;

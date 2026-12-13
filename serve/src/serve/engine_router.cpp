@@ -42,6 +42,12 @@ struct RequestStream::State {
   std::chrono::steady_clock::time_point first_token_time{};
   std::chrono::steady_clock::time_point last_token_time{};
   std::vector<std::vector<std::int32_t>> stop_token_seqs;
+  std::vector<std::int32_t> eos_token_ids;
+  std::vector<std::int32_t> think_start_tokens;
+  std::vector<std::int32_t> think_end_tokens;
+  std::vector<std::int32_t> recent_tokens;
+  std::size_t max_think_len = 0;
+  bool in_thinking = false;
   std::size_t max_stop_len = 0;
   std::vector<std::int32_t> pending_tokens;
   std::string supersede_key;
@@ -222,18 +228,25 @@ RequestStream EngineRouter::submit(SubmitRequest request,
     }
   }
 
-  // Merge model EOS token IDs into stop_token_seqs (deduplicated).
+  // Keep model EOS token IDs separate from user `stop_token_seqs` so EOS
+  // always terminates even inside `<think>...</think>`, while user stop
+  // sequences are gated on being outside a thinking block.
   for (const std::int32_t eos : default_eos_token_ids_) {
-    const std::vector<std::int32_t> seq{eos};
-    if (std::find(request.stop_token_seqs.begin(),
-                  request.stop_token_seqs.end(),
-                  seq) == request.stop_token_seqs.end()) {
-      request.stop_token_seqs.push_back(seq);
+    if (std::find(request.eos_token_ids.begin(),
+                  request.eos_token_ids.end(),
+                  eos) == request.eos_token_ids.end()) {
+      request.eos_token_ids.push_back(eos);
     }
   }
 
   auto state = std::make_shared<RequestStream::State>();
   state->stop_token_seqs = request.stop_token_seqs;
+  state->eos_token_ids = request.eos_token_ids;
+  state->think_start_tokens = request.think_start_tokens;
+  state->think_end_tokens = request.think_end_tokens;
+  state->max_think_len =
+      std::max(state->think_start_tokens.size(), state->think_end_tokens.size());
+  state->in_thinking = request.think_in_prefill;
   for (const auto &seq : state->stop_token_seqs) {
     state->max_stop_len = std::max(state->max_stop_len, seq.size());
   }
@@ -361,12 +374,21 @@ void EngineRouter::stop() {
 }
 
 void EngineRouter::fail_all_streams(std::string_view error_msg) {
+  (void)fail_active_streams_impl(error_msg, /*cancel_backend=*/false);
+}
+
+std::size_t EngineRouter::abort_active_requests(std::string_view reason) {
+  return fail_active_streams_impl(reason, /*cancel_backend=*/true);
+}
+
+std::size_t EngineRouter::fail_active_streams_impl(std::string_view error_msg,
+                                                   bool cancel_backend) {
   std::vector<std::pair<std::uint64_t, std::shared_ptr<RequestStream::State>>>
       active;
   {
     std::lock_guard lock(streams_mutex_);
     if (streams_.empty()) {
-      return;
+      return 0;
     }
     active.reserve(streams_.size());
     for (auto &[id, state] : streams_) {
@@ -374,10 +396,14 @@ void EngineRouter::fail_all_streams(std::string_view error_msg) {
     }
   }
   bool any_decremented = false;
+  std::size_t failed_count = 0;
   const std::string err = error_msg.empty()
                               ? "backend event stream disconnected"
                               : std::string(error_msg);
   for (auto &[id, state] : active) {
+    if (cancel_backend) {
+      (void)backend_->cancel(id);
+    }
     std::lock_guard lock(state->mutex);
     if (!state->closed) {
       state->events.push_back(TokenEvent{
@@ -387,6 +413,7 @@ void EngineRouter::fail_all_streams(std::string_view error_msg) {
           .error = err,
       });
       state->closed = true;
+      ++failed_count;
       if (!state->metric_finalized) {
         state->metric_finalized = true;
         active_streams_.fetch_sub(1, std::memory_order_acq_rel);
@@ -399,6 +426,7 @@ void EngineRouter::fail_all_streams(std::string_view error_msg) {
   if (any_decremented) {
     notify_activity_changed();
   }
+  return failed_count;
 }
 
 void EngineRouter::demux_loop() {
@@ -470,18 +498,50 @@ void EngineRouter::dispatch_event(TokenEvent event) {
       }
       std::vector<std::int32_t> ready;
       ready.reserve(event.tokens.size());
+      auto suffix_matches = [](const std::vector<std::int32_t> &buf,
+                               const std::vector<std::int32_t> &seq) {
+        return !seq.empty() && seq.size() <= buf.size() &&
+               std::equal(seq.rbegin(), seq.rend(), buf.rbegin());
+      };
       for (const std::int32_t tok : event.tokens) {
         state->pending_tokens.push_back(tok);
+        if (state->max_think_len > 0U) {
+          state->recent_tokens.push_back(tok);
+          if (state->recent_tokens.size() > state->max_think_len) {
+            state->recent_tokens.erase(state->recent_tokens.begin());
+          }
+        }
 
         bool matched_stop = false;
         std::size_t matched_len = 0;
-        for (const auto &seq : state->stop_token_seqs) {
-          if (seq.size() <= state->pending_tokens.size() &&
-              std::equal(seq.rbegin(), seq.rend(),
-                         state->pending_tokens.rbegin())) {
-            matched_stop = true;
-            matched_len = seq.size();
-            break;
+        if (std::find(state->eos_token_ids.begin(),
+                      state->eos_token_ids.end(),
+                      tok) != state->eos_token_ids.end()) {
+          matched_stop = true;
+          matched_len = 1;
+        }
+        bool just_exited_thinking = false;
+        if (!matched_stop) {
+          if (!state->in_thinking &&
+              suffix_matches(state->recent_tokens,
+                             state->think_start_tokens)) {
+            state->in_thinking = true;
+          } else if (state->in_thinking &&
+                     suffix_matches(state->recent_tokens,
+                                    state->think_end_tokens)) {
+            state->in_thinking = false;
+            just_exited_thinking = true;
+          }
+        }
+        if (!matched_stop && !state->in_thinking && !just_exited_thinking) {
+          for (const auto &seq : state->stop_token_seqs) {
+            if (seq.size() <= state->pending_tokens.size() &&
+                std::equal(seq.rbegin(), seq.rend(),
+                           state->pending_tokens.rbegin())) {
+              matched_stop = true;
+              matched_len = seq.size();
+              break;
+            }
           }
         }
         if (matched_stop) {
@@ -521,7 +581,10 @@ void EngineRouter::dispatch_event(TokenEvent event) {
         }
 
         const std::size_t hold =
-            state->max_stop_len > 0 ? (state->max_stop_len - 1) : 0;
+            (!state->in_thinking && !just_exited_thinking &&
+             state->max_stop_len > 0)
+                ? (state->max_stop_len - 1)
+                : 0;
         if (state->pending_tokens.size() > hold) {
           const std::size_t flush_n = state->pending_tokens.size() - hold;
           ready.insert(ready.end(), state->pending_tokens.begin(),

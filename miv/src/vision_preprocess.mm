@@ -21,6 +21,12 @@
 namespace omlx::m5 {
 namespace {
 
+constexpr std::size_t kMaxEncodedImageBytes = 20ULL * 1024ULL * 1024ULL;
+constexpr std::size_t kMaxRawImageDimension = 16384ULL;
+constexpr std::uint64_t kMaxRawImagePixels = 64ULL * 1024ULL * 1024ULL;
+constexpr std::uint64_t kThumbnailThresholdPixels = 16ULL * 1024ULL * 1024ULL;
+constexpr std::size_t kThumbnailTargetMaxDim = 4096ULL;
+
 [[nodiscard]] inline std::uint16_t float_to_bf16(float value) noexcept {
   const std::uint32_t bits = std::bit_cast<std::uint32_t>(value);
   if ((bits & 0x7FFFFFFFU) > 0x7F800000U) {
@@ -44,23 +50,44 @@ struct CFScopedRef {
   CFScopedRef &operator=(const CFScopedRef &) = delete;
 };
 
-int read_exif_orientation(CGImageSourceRef source) noexcept {
+struct ImageHeaderInfo {
+  int orientation = 1;
+  std::size_t raw_w = 0;
+  std::size_t raw_h = 0;
+};
+
+ImageHeaderInfo inspect_image_header(CGImageSourceRef source) noexcept {
+  ImageHeaderInfo info;
   CFScopedRef<CFDictionaryRef> props(
       CGImageSourceCopyPropertiesAtIndex(source, 0, nullptr));
   if (props.ref == nullptr) {
-    return 1;
+    return info;
   }
-  const void *val =
-      CFDictionaryGetValue(props.ref, kCGImagePropertyOrientation);
-  if (val == nullptr || CFGetTypeID(val) != CFNumberGetTypeID()) {
-    return 1;
+  if (const void *val =
+          CFDictionaryGetValue(props.ref, kCGImagePropertyOrientation);
+      val != nullptr && CFGetTypeID(val) == CFNumberGetTypeID()) {
+    int ori = 1;
+    if (CFNumberGetValue(static_cast<CFNumberRef>(val), kCFNumberIntType, &ori) &&
+        ori >= 1 && ori <= 8) {
+      info.orientation = ori;
+    }
   }
-  int orientation = 1;
-  if (!CFNumberGetValue(static_cast<CFNumberRef>(val), kCFNumberIntType,
-                        &orientation)) {
-    return 1;
-  }
-  return (orientation >= 1 && orientation <= 8) ? orientation : 1;
+  auto read_dim = [&](CFStringRef key) -> std::size_t {
+    const void *val = CFDictionaryGetValue(props.ref, key);
+    if (val == nullptr || CFGetTypeID(val) != CFNumberGetTypeID()) {
+      return 0;
+    }
+    std::int64_t v = 0;
+    if (!CFNumberGetValue(static_cast<CFNumberRef>(val), kCFNumberSInt64Type,
+                          &v) ||
+        v <= 0) {
+      return 0;
+    }
+    return static_cast<std::size_t>(v);
+  };
+  info.raw_w = read_dim(kCGImagePropertyPixelWidth);
+  info.raw_h = read_dim(kCGImagePropertyPixelHeight);
+  return info;
 }
 
 CGAffineTransform exif_transform(int orientation, size_t width,
@@ -141,8 +168,15 @@ std::vector<std::byte> decode_base64_image_data(std::string_view input) {
     return tbl;
   }();
 
+  const std::size_t max_b64_len =
+      ((kMaxEncodedImageBytes + 2ULL) / 3ULL) * 4ULL + 4096ULL;
+  if (input.size() > max_b64_len) {
+    throw std::invalid_argument("base64 image payload exceeds 20 MiB limit");
+  }
+
   std::vector<std::byte> out;
-  out.reserve((input.size() * 3U) / 4U);
+  out.reserve(std::min<std::size_t>((input.size() * 3U) / 4U,
+                                    kMaxEncodedImageBytes));
   std::uint32_t val = 0;
   int valb = -8;
   bool seen_pad = false;
@@ -164,6 +198,9 @@ std::vector<std::byte> decode_base64_image_data(std::string_view input) {
     val = (val << 6) | static_cast<std::uint32_t>(d);
     valb += 6;
     if (valb >= 0) {
+      if (out.size() >= kMaxEncodedImageBytes) {
+        throw std::invalid_argument("decoded image payload exceeds 20 MiB limit");
+      }
       out.push_back(static_cast<std::byte>((val >> valb) & 0xFFU));
       valb -= 8;
     }
@@ -242,6 +279,10 @@ PreprocessedVisionImage preprocess_vision_image(
   if (encoded_bytes.empty()) {
     throw std::invalid_argument("preprocess_vision_image: empty image bytes");
   }
+  if (encoded_bytes.size() > kMaxEncodedImageBytes) {
+    throw std::invalid_argument(
+        "preprocess_vision_image: encoded image exceeds 20 MiB limit");
+  }
   if (!cfg.enabled || cfg.patch_size <= 0 || cfg.temporal_patch_size <= 0 ||
       cfg.spatial_merge_size <= 0 || cfg.in_channels != 3) {
     throw std::invalid_argument(
@@ -265,18 +306,72 @@ PreprocessedVisionImage preprocess_vision_image(
     throw std::invalid_argument(
         "unsupported or corrupted image data in multimodal request");
   }
-  CFScopedRef<CGImageRef> image(
-      CGImageSourceCreateImageAtIndex(source.ref, 0, nullptr));
+
+  const ImageHeaderInfo header = inspect_image_header(source.ref);
+  auto validate_image_dims = [](size_t w, size_t h) {
+    if (w == 0 || h == 0 || w > kMaxRawImageDimension ||
+        h > kMaxRawImageDimension ||
+        static_cast<std::uint64_t>(w) * static_cast<std::uint64_t>(h) >
+            kMaxRawImagePixels) {
+      throw std::invalid_argument("image dimensions out of supported range");
+    }
+  };
+
+  const std::int64_t effective_max_pixels = std::clamp<std::int64_t>(
+      max_pixels_override > 0 ? max_pixels_override : cfg.max_pixels,
+      cfg.min_pixels, 16777216LL);
+  std::optional<ResizedImageDims> planned_dst_dims;
+  bool use_thumbnail_decode = false;
+  std::size_t thumbnail_max_px = kThumbnailTargetMaxDim;
+  if (header.raw_w > 0 && header.raw_h > 0) {
+    validate_image_dims(header.raw_w, header.raw_h);
+    const bool hdr_swap = (header.orientation >= 5 && header.orientation <= 8);
+    const size_t hdr_src_w = hdr_swap ? header.raw_h : header.raw_w;
+    const size_t hdr_src_h = hdr_swap ? header.raw_w : header.raw_h;
+    planned_dst_dims = qwen_vl_smart_resize(
+        static_cast<std::int32_t>(hdr_src_h),
+        static_cast<std::int32_t>(hdr_src_w), cfg.resize_factor(),
+        cfg.min_pixels, effective_max_pixels);
+    const std::uint64_t hdr_pixels =
+        static_cast<std::uint64_t>(header.raw_w) *
+        static_cast<std::uint64_t>(header.raw_h);
+    if (hdr_pixels > kThumbnailThresholdPixels) {
+      use_thumbnail_decode = true;
+      thumbnail_max_px = std::max<std::size_t>(
+          kThumbnailTargetMaxDim,
+          static_cast<std::size_t>(
+              std::max(planned_dst_dims->width, planned_dst_dims->height)));
+    }
+  }
+
+  CFScopedRef<CGImageRef> image;
+  int orientation = header.orientation;
+  if (use_thumbnail_decode) {
+    const int max_px_int = static_cast<int>(
+        std::min<std::size_t>(thumbnail_max_px, kMaxRawImageDimension));
+    CFScopedRef<CFNumberRef> max_px_num(
+        CFNumberCreate(kCFAllocatorDefault, kCFNumberIntType, &max_px_int));
+    const void *keys[] = {kCGImageSourceCreateThumbnailFromImageAlways,
+                          kCGImageSourceCreateThumbnailWithTransform,
+                          kCGImageSourceShouldCacheImmediately,
+                          kCGImageSourceThumbnailMaxPixelSize};
+    const void *vals[] = {kCFBooleanTrue, kCFBooleanTrue, kCFBooleanTrue,
+                          max_px_num.ref};
+    CFScopedRef<CFDictionaryRef> thumb_opts(CFDictionaryCreate(
+        kCFAllocatorDefault, keys, vals, 4, &kCFTypeDictionaryKeyCallBacks,
+        &kCFTypeDictionaryValueCallBacks));
+    image.ref = CGImageSourceCreateThumbnailAtIndex(source.ref, 0, thumb_opts.ref);
+    orientation = 1; // Transform was already applied by ImageIO thumbnailing.
+  } else {
+    image.ref = CGImageSourceCreateImageAtIndex(source.ref, 0, nullptr);
+  }
   if (image.ref == nullptr) {
     throw std::invalid_argument("failed to decode image frame");
   }
 
-  const int orientation = read_exif_orientation(source.ref);
   const size_t raw_w = CGImageGetWidth(image.ref);
   const size_t raw_h = CGImageGetHeight(image.ref);
-  if (raw_w == 0 || raw_h == 0 || raw_w > 32768 || raw_h > 32768) {
-    throw std::invalid_argument("image dimensions out of supported range");
-  }
+  validate_image_dims(raw_w, raw_h);
   const bool swap_wh = (orientation >= 5 && orientation <= 8);
   const size_t src_w = swap_wh ? raw_h : raw_w;
   const size_t src_h = swap_wh ? raw_w : raw_h;
@@ -330,12 +425,13 @@ PreprocessedVisionImage preprocess_vision_image(
     }
   }
 
-  const std::int64_t effective_max_pixels = std::clamp<std::int64_t>(
-      max_pixels_override > 0 ? max_pixels_override : cfg.max_pixels,
-      cfg.min_pixels, 16777216LL);
-  const ResizedImageDims dst_dims = qwen_vl_smart_resize(
-      static_cast<std::int32_t>(src_h), static_cast<std::int32_t>(src_w),
-      cfg.resize_factor(), cfg.min_pixels, effective_max_pixels);
+  const ResizedImageDims dst_dims =
+      planned_dst_dims.has_value()
+          ? *planned_dst_dims
+          : qwen_vl_smart_resize(static_cast<std::int32_t>(src_h),
+                                 static_cast<std::int32_t>(src_w),
+                                 cfg.resize_factor(), cfg.min_pixels,
+                                 effective_max_pixels);
 
   const std::size_t dst_w = static_cast<std::size_t>(dst_dims.width);
   const std::size_t dst_h = static_cast<std::size_t>(dst_dims.height);

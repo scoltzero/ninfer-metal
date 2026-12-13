@@ -4741,8 +4741,19 @@ override_or_default(const LoadOptions &options, std::string_view key,
 class TokenPublisher final {
 public:
   TokenPublisher(const std::vector<std::vector<std::int32_t>> &stop_sequences,
+                 const std::vector<std::int32_t> &eos_token_ids,
+                 const std::vector<std::int32_t> &think_start_tokens,
+                 const std::vector<std::int32_t> &think_end_tokens,
+                 bool think_in_prefill,
                  const EmitTokens &emit)
-      : stop_sequences_(stop_sequences), emit_(emit) {
+      : stop_sequences_(stop_sequences),
+        eos_token_ids_(eos_token_ids),
+        think_start_tokens_(think_start_tokens),
+        think_end_tokens_(think_end_tokens),
+        in_thinking_(think_in_prefill),
+        emit_(emit) {
+    max_think_len_ =
+        std::max(think_start_tokens_.size(), think_end_tokens_.size());
     for (const auto &sequence : stop_sequences_) {
       maximum_stop_ = std::max(maximum_stop_, sequence.size());
     }
@@ -4750,17 +4761,43 @@ public:
 
   bool push(std::int32_t token) {
     pending_.push_back(token);
-    for (const auto &stop : stop_sequences_) {
-      if (stop.size() <= pending_.size() &&
-          std::equal(stop.rbegin(), stop.rend(), pending_.rbegin())) {
-        matched_stop_len_ = stop.size();
-        pending_.resize(pending_.size() - stop.size());
-        flush_all();
-        stopped_ = true;
-        return false;
+    if (max_think_len_ > 0U) {
+      recent_.push_back(token);
+      if (recent_.size() > max_think_len_) {
+        recent_.erase(recent_.begin());
       }
     }
-    const auto holdback = maximum_stop_ == 0 ? 0 : maximum_stop_ - 1;
+    if (std::find(eos_token_ids_.begin(), eos_token_ids_.end(), token) !=
+        eos_token_ids_.end()) {
+      matched_stop_len_ = 1U;
+      pending_.pop_back();
+      flush_all();
+      stopped_ = true;
+      return false;
+    }
+    bool just_exited_thinking = false;
+    if (!in_thinking_ && suffix_matches(recent_, think_start_tokens_)) {
+      in_thinking_ = true;
+    } else if (in_thinking_ && suffix_matches(recent_, think_end_tokens_)) {
+      in_thinking_ = false;
+      just_exited_thinking = true;
+    }
+    if (!in_thinking_ && !just_exited_thinking) {
+      for (const auto &stop : stop_sequences_) {
+        if (!stop.empty() && stop.size() <= pending_.size() &&
+            std::equal(stop.rbegin(), stop.rend(), pending_.rbegin())) {
+          matched_stop_len_ = stop.size();
+          pending_.resize(pending_.size() - stop.size());
+          flush_all();
+          stopped_ = true;
+          return false;
+        }
+      }
+    }
+    const auto holdback =
+        (!in_thinking_ && !just_exited_thinking && maximum_stop_ > 0U)
+            ? (maximum_stop_ - 1U)
+            : 0U;
     if (pending_.size() > holdback) {
       const auto count = pending_.size() - holdback;
       emit_({pending_.begin(),
@@ -4773,12 +4810,40 @@ public:
 
   std::size_t preview_count(std::span<const std::int32_t> tokens) const {
     auto tail = pending_;
+    auto sim_recent = recent_;
+    bool sim_thinking = in_thinking_;
+    std::size_t match_floor = 0U;
     for (std::size_t i = 0; i < tokens.size(); ++i) {
-      tail.push_back(tokens[i]);
-      for (const auto &stop : stop_sequences_)
-        if (stop.size() <= tail.size() &&
-            std::equal(stop.rbegin(), stop.rend(), tail.rbegin()))
-          return i + 1;
+      const std::int32_t tok = tokens[i];
+      tail.push_back(tok);
+      if (max_think_len_ > 0U) {
+        sim_recent.push_back(tok);
+        if (sim_recent.size() > max_think_len_) {
+          sim_recent.erase(sim_recent.begin());
+        }
+      }
+      if (std::find(eos_token_ids_.begin(), eos_token_ids_.end(), tok) !=
+          eos_token_ids_.end()) {
+        return i + 1U;
+      }
+      bool just_exited = false;
+      if (!sim_thinking && suffix_matches(sim_recent, think_start_tokens_)) {
+        sim_thinking = true;
+        match_floor = tail.size();
+      } else if (sim_thinking && suffix_matches(sim_recent, think_end_tokens_)) {
+        sim_thinking = false;
+        just_exited = true;
+        match_floor = tail.size();
+      }
+      if (!sim_thinking && !just_exited) {
+        const std::size_t avail = tail.size() - match_floor;
+        for (const auto &stop : stop_sequences_) {
+          if (!stop.empty() && stop.size() <= avail &&
+              std::equal(stop.rbegin(), stop.rend(), tail.rbegin())) {
+            return i + 1U;
+          }
+        }
+      }
     }
     return tokens.size();
   }
@@ -4792,6 +4857,12 @@ public:
   }
 
 private:
+  static bool suffix_matches(const std::vector<std::int32_t> &buf,
+                             const std::vector<std::int32_t> &seq) noexcept {
+    return !seq.empty() && seq.size() <= buf.size() &&
+           std::equal(seq.rbegin(), seq.rend(), buf.rbegin());
+  }
+
   void flush_all() {
     if (!pending_.empty()) {
       emit_(std::move(pending_));
@@ -4800,8 +4871,14 @@ private:
   }
 
   const std::vector<std::vector<std::int32_t>> &stop_sequences_;
+  const std::vector<std::int32_t> &eos_token_ids_;
+  const std::vector<std::int32_t> &think_start_tokens_;
+  const std::vector<std::int32_t> &think_end_tokens_;
+  std::size_t max_think_len_ = 0;
+  bool in_thinking_ = false;
   const EmitTokens &emit_;
   std::vector<std::int32_t> pending_;
+  std::vector<std::int32_t> recent_;
   std::size_t maximum_stop_ = 0;
   std::size_t matched_stop_len_ = 0;
   bool stopped_ = false;
@@ -4930,7 +5007,10 @@ public:
       : backend_(backend), owner_(owner), slot_(slot),
         request_(std::move(request)), cancelled_(std::move(cancelled)),
         cancel_flags_(std::move(cancel_flags)), emit_(std::move(emit)),
-        publisher_(request_.stop_token_seqs, emit_), sampling_(sampling) {
+        publisher_(request_.stop_token_seqs, request_.eos_token_ids,
+                   request_.think_start_tokens, request_.think_end_tokens,
+                   request_.think_in_prefill, emit_),
+        sampling_(sampling) {
     if (!owner_.slot_committed_token_buffers.empty())
       committed_tokens_.swap(owner_.slot_committed_token_buffers.at(slot_));
     const auto borrowed_token_capacity = committed_tokens_.capacity();
@@ -5391,6 +5471,7 @@ public:
     }
     const bool unwinding = std::uncaught_exceptions() > 0;
     const bool hard_aborted = is_hard_aborted();
+    const bool discard_spec_state = unwinding || hard_aborted || failed_;
     try {
       drain_in_flight_prefill();
       drain_in_flight_ar();
@@ -5398,7 +5479,7 @@ public:
       program().abort_verify();
       if (draft()) {
         const bool keep_draft =
-            !unwinding && !hard_aborted && pending_draft_common_end_ == 0U &&
+            !discard_spec_state && pending_draft_common_end_ == 0U &&
             draft()->target_feature_epoch() == program().feature_epoch() &&
             owner_.prefix_cache.enabled() &&
             slot_ < owner_.slot_dflash_prefix.size();
@@ -5419,10 +5500,16 @@ public:
         }
       }
       program().reset();
+      if (discard_spec_state && slot_ < owner_.slot_actkv_managers.size() &&
+          owner_.slot_actkv_managers[slot_] != nullptr) {
+        owner_.harvest_cold_page_writes(slot_, /*wait_all=*/true);
+        std::scoped_lock cold_lock(owner_.kv_accel_cold_mutex);
+        owner_.slot_actkv_managers[slot_]->reset();
+      }
       if (mtp() && !is_structured_classifier()) {
         const bool keep_mtp =
             !has_vision_input_ && owner_.mtp_shared_kv_pages == 0U &&
-            !unwinding && !hard_aborted &&
+            !discard_spec_state &&
             owner_.prefix_cache.enabled() &&
             slot_ < owner_.slot_mtp_post_frontier.size() &&
             (!owner_.slot_mtp_post_frontier[slot_].tokens.empty() ||
@@ -5665,6 +5752,11 @@ public:
   }
 
   void maybe_save_aborted_prefill_anchor() {
+    if (failed_ ||
+        (owner_.uma_arbiter != nullptr &&
+         owner_.uma_arbiter->last_pressure_level() >= UmaPressureLevel::Hard)) {
+      return;
+    }
     if (is_structured_classifier() || !owner_.prefix_cache.enabled() ||
         offset_ >= prompt_.size() || offset_ < matched_tokens_ + 512U ||
         committed_tokens_.size() != offset_) {
@@ -6820,7 +6912,81 @@ public:
         }
       }
     }
+    if (owner_.uma_arbiter != nullptr) {
+      const auto level = owner_.uma_arbiter->last_pressure_level();
+      if (level >= UmaPressureLevel::Hard) {
+        uncontended_cap = std::max<std::uint32_t>(
+            64U, std::min<std::uint32_t>(uncontended_cap, 128U));
+      } else if (level >= UmaPressureLevel::Soft) {
+        uncontended_cap = std::max<std::uint32_t>(
+            64U, std::min<std::uint32_t>(uncontended_cap, 512U));
+      }
+    }
     return uncontended_cap;
+  }
+
+  void maybe_reclaim_uma_for_prefill_chunk(std::uint32_t chunk_pages_needed,
+                                           bool had_active_decodes) {
+    owner_.refresh_slot_kv_uma_accounting();
+    if (owner_.uma_arbiter == nullptr) {
+      return;
+    }
+    const std::uint64_t chunk_kv_bytes =
+        std::uint64_t(chunk_pages_needed) * owner_.kv_per_page_all_layers_bytes;
+    const auto snap = owner_.uma_arbiter->snapshot();
+    const std::uint64_t used = snap.pinned_bytes + snap.warm_reclaimable_bytes;
+    const std::uint64_t projected =
+        (chunk_kv_bytes <= std::numeric_limits<std::uint64_t>::max() - used)
+            ? (used + chunk_kv_bytes)
+            : std::numeric_limits<std::uint64_t>::max();
+    if (snap.warm_reclaimable_bytes > 0ULL &&
+        (snap.above_high_watermark || projected > snap.high_watermark_bytes)) {
+      if (in_flight_prefill_.has_value() || in_flight_mtp_prime_.has_value()) {
+        flush_in_flight_prefill(had_active_decodes);
+      }
+      const bool hard_breach = (projected > snap.effective_budget_bytes);
+      const std::uint64_t target_total =
+          std::max(snap.pinned_bytes, snap.low_watermark_bytes);
+      const std::uint64_t need_warm =
+          (projected > target_total) ? (projected - target_total) : 0ULL;
+      if (need_warm > 0ULL) {
+        (void)owner_.uma_arbiter->reclaim_warm(
+            need_warm, /*async_allowed=*/!hard_breach);
+        owner_.refresh_slot_kv_uma_accounting();
+      }
+    }
+  }
+
+  [[nodiscard]] std::optional<ExecutionResult>
+  check_uma_emergency_abort(bool in_prefill) {
+    if (owner_.uma_arbiter == nullptr ||
+        owner_.uma_arbiter->last_pressure_level() !=
+            UmaPressureLevel::Emergency) {
+      return std::nullopt;
+    }
+    const auto snap = owner_.uma_arbiter->snapshot();
+    if (!snap.host_guard_enabled || snap.abort_limit_bytes == 0ULL ||
+        snap.own_phys_footprint_bytes <= snap.abort_limit_bytes) {
+      return std::nullopt;
+    }
+    failed_ = true;
+    drain_in_flight_prefill();
+    drain_in_flight_ar();
+    drain_in_flight_commit();
+    if (pending_verify_) {
+      try {
+        program().abort_verify();
+      } catch (...) {
+      }
+      pending_verify_ = false;
+    }
+    return ExecutionResult{
+        .kind = EventKind::failed,
+        .finish_reason = "error",
+        .error = in_prefill
+                     ? "prefill_memory_aborted: process memory exceeded emergency abort limit"
+                     : "decode_memory_aborted: process memory exceeded emergency abort limit",
+    };
   }
 
   void apply_pinned_zone_to_pool(std::size_t upto_tokens) {
@@ -8251,7 +8417,14 @@ public:
       flush_in_flight_commit();
     }
     if (offset_ < prompt_.size()) {
-      if (!has_vision_input_ && !blend_attempted_ && owner_.blend_cache &&
+      if (auto emergency = check_uma_emergency_abort(/*in_prefill=*/true)) {
+        return emergency;
+      }
+      const bool uma_pressure_active =
+          owner_.uma_arbiter != nullptr &&
+          owner_.uma_arbiter->last_pressure_level() >= UmaPressureLevel::Soft;
+      if (!uma_pressure_active && !has_vision_input_ && !blend_attempted_ &&
+          owner_.blend_cache &&
           owner_.blend_cache->enabled() && program().cache_blend_eligible() &&
           (prompt_.size() - offset_) >= detail::kBlendDefaultMinSuffixTokens &&
           !had_active_decodes && owner_.active_occupied_count() == 1U &&
@@ -8355,6 +8528,7 @@ public:
       // into 512-token chunks while keeping Decode-Protect 512 active whenever
       // had_active_decodes or use_contended is true.
       const bool skip_initial_512_split =
+          !uma_pressure_active &&
           is_q4_sym_cold_model && !had_active_decodes && !use_contended &&
           single_model_arb &&
           (sym_cold_prefill ? true : (owner_.active_occupied_count() == 1U));
@@ -8406,7 +8580,7 @@ public:
       const bool need_sync_anchor =
           find_checkpoint_target_at(offset_ + count).has_value();
 
-      bool streaming_blocks_pipeline = false;
+      bool streaming_blocks_pipeline = uma_pressure_active;
       if (owner_.kv_accel_resolution.p1_actkv_enabled &&
           slot_ < owner_.slot_actkv_managers.size() &&
           owner_.slot_actkv_managers[slot_] != nullptr) {
@@ -8418,6 +8592,8 @@ public:
               64U;
           const std::uint32_t chunk_pages_needed =
               pool->pages_needed_for_append(std::uint32_t(count));
+          maybe_reclaim_uma_for_prefill_chunk(chunk_pages_needed,
+                                              had_active_decodes);
           const std::uint32_t raw_free_slack =
               (pool->free_pages() > chunk_pages_needed + 16U)
                   ? (pool->free_pages() - chunk_pages_needed - 16U)
@@ -8490,35 +8666,8 @@ public:
         const std::uint64_t chunk_kv_bytes =
             std::uint64_t(chunk_pages_needed) *
             owner_.kv_per_page_all_layers_bytes;
-        owner_.refresh_slot_kv_uma_accounting();
-        if (owner_.uma_arbiter != nullptr) {
-          const auto snap = owner_.uma_arbiter->snapshot();
-          const std::uint64_t used =
-              snap.pinned_bytes + snap.warm_reclaimable_bytes;
-          const std::uint64_t projected =
-              (chunk_kv_bytes <=
-               std::numeric_limits<std::uint64_t>::max() - used)
-                  ? (used + chunk_kv_bytes)
-                  : std::numeric_limits<std::uint64_t>::max();
-          if (snap.warm_reclaimable_bytes > 0ULL &&
-              (snap.above_high_watermark ||
-               projected > snap.high_watermark_bytes)) {
-            if (in_flight_prefill_.has_value() ||
-                in_flight_mtp_prime_.has_value()) {
-              flush_in_flight_prefill(had_active_decodes);
-            }
-            const bool hard_breach = (projected > snap.effective_budget_bytes);
-            const std::uint64_t target_total =
-                std::max(snap.pinned_bytes, snap.low_watermark_bytes);
-            const std::uint64_t need_warm =
-                (projected > target_total) ? (projected - target_total) : 0ULL;
-            if (need_warm > 0ULL) {
-              (void)owner_.uma_arbiter->reclaim_warm(
-                  need_warm, /*async_allowed=*/!hard_breach);
-              owner_.refresh_slot_kv_uma_accounting();
-            }
-          }
-        }
+        maybe_reclaim_uma_for_prefill_chunk(chunk_pages_needed,
+                                            had_active_decodes);
         auto needs_prefix_yield = [&]() noexcept -> bool {
           if (!pool->can_append(std::uint32_t(count)) ||
               (pool->is_physical_decoupled() &&
@@ -8837,6 +8986,11 @@ public:
     }
     if (produced_ == 0)
       resolve_anchor_if_needed();
+    if ((produced_ & 15U) == 0U) {
+      if (auto emergency = check_uma_emergency_abort(/*in_prefill=*/false)) {
+        return emergency;
+      }
+    }
     GpuExecutionArbiter::Lease dec_lease;
     if (owner_.gpu_arbiter != nullptr && owner_.gpu_arbiter_client_id != 0U) {
       dec_lease = owner_.gpu_arbiter->acquire(
@@ -8867,6 +9021,8 @@ public:
     }
     return out;
   }
+
+  void mark_failed() noexcept override { failed_ = true; }
 
   std::optional<ExecutionResult> advance() override {
     const double pt_entry_us =
@@ -11688,7 +11844,7 @@ private:
        saved_pre_gen_checkpoint_ = false,
        pending_post_ttft_prefix_save_ = false,
        blend_attempted_ = false, prefill_kv_boundary_done_ = false,
-       started_event_consumed_ = false;
+       started_event_consumed_ = false, failed_ = false;
   std::uint64_t restored_hot_entry_id_ = 0;
   std::uint32_t pending_draft_common_end_ = 0;
   std::uint32_t pending_k_ = 0, pending_max_k_ = 0, mtp_pipe_slot_ = 0;
@@ -12333,6 +12489,13 @@ NativeBackend::advance_batch(std::span<BackendTask *const> tasks,
                                       .error = error.what()};
       }
       continue;
+    }
+    if (task->offset_ < task->prompt_.size() || (task->produced_ & 15U) == 0U) {
+      if (auto emergency =
+              task->check_uma_emergency_abort(task->offset_ < task->prompt_.size())) {
+        outcomes[i] = std::move(*emergency);
+        continue;
+      }
     }
     if (tasks.size() >= 2) {
       try {
@@ -14521,6 +14684,10 @@ void NativeBackend::populate_stats(StatsReport &stats) const {
 
 std::uint64_t NativeBackend::resident_memory_bytes() const {
   return ar_program_ ? ar_program_->context.context_allocated_bytes() : 0ULL;
+}
+
+std::string NativeBackend::gpu_fault_error() const {
+  return ar_program_ ? ar_program_->context.gpu_fault_error() : std::string{};
 }
 
 TrimCacheReport NativeBackend::trim_cache(std::uint64_t target_free_bytes) {

@@ -822,6 +822,17 @@ void MivControlPlane::stop_managed_aux() const noexcept {
     }
     const pid_t pid = managed_aux_pid_;
     managed_aux_pid_ = -1;
+    {
+      std::unique_lock aux_lock(aux_mutex_);
+      if (aux_snapshot_ != nullptr) {
+        auto cleared = std::make_shared<AuxRuntimeSnapshot>(*aux_snapshot_);
+        cleared->url.clear();
+        cleared->host.clear();
+        cleared->port = 0;
+        cleared->token.clear();
+        aux_snapshot_ = std::move(cleared);
+      }
+    }
     (void)::kill(pid, SIGTERM);
     const auto deadline =
         std::chrono::steady_clock::now() + std::chrono::milliseconds(500);
@@ -835,6 +846,30 @@ void MivControlPlane::stop_managed_aux() const noexcept {
     }
     (void)::kill(pid, SIGKILL);
     (void)::waitpid(pid, &status, 0);
+  } catch (...) {
+  }
+}
+
+void MivControlPlane::reap_dead_managed_aux() const noexcept {
+  try {
+    std::lock_guard lock(aux_launch_mutex_);
+    if (managed_aux_pid_ <= 0) {
+      return;
+    }
+    int status = 0;
+    const pid_t w = ::waitpid(managed_aux_pid_, &status, WNOHANG);
+    if (w == managed_aux_pid_ || (w < 0 && errno == ECHILD)) {
+      managed_aux_pid_ = -1;
+      std::unique_lock aux_lock(aux_mutex_);
+      if (aux_snapshot_ != nullptr) {
+        auto next = std::make_shared<AuxRuntimeSnapshot>(*aux_snapshot_);
+        next->url.clear();
+        next->host.clear();
+        next->port = 0;
+        next->token.clear();
+        aux_snapshot_ = std::move(next);
+      }
+    }
   } catch (...) {
   }
 }
@@ -920,17 +955,35 @@ MivControlPlane::get_aux_snapshot() const {
 }
 
 bool MivControlPlane::aux_enabled() const {
+  reap_dead_managed_aux();
   const auto snap = get_aux_snapshot();
   return snap != nullptr && snap->endpoint_ready();
 }
 
 std::shared_ptr<const MivControlPlane::AuxRuntimeSnapshot>
 MivControlPlane::ensure_aux_started_on_demand() const {
+  reap_dead_managed_aux();
   auto snap = get_aux_snapshot();
   if (snap && snap->endpoint_ready()) {
     return snap;
   }
   std::lock_guard launch_lock(aux_launch_mutex_);
+  if (managed_aux_pid_ > 0) {
+    int status = 0;
+    const pid_t w = ::waitpid(managed_aux_pid_, &status, WNOHANG);
+    if (w == managed_aux_pid_ || (w < 0 && errno == ECHILD)) {
+      managed_aux_pid_ = -1;
+      std::unique_lock aux_lock(aux_mutex_);
+      if (aux_snapshot_ != nullptr) {
+        auto cleared = std::make_shared<AuxRuntimeSnapshot>(*aux_snapshot_);
+        cleared->url.clear();
+        cleared->host.clear();
+        cleared->port = 0;
+        cleared->token.clear();
+        aux_snapshot_ = std::move(cleared);
+      }
+    }
+  }
   snap = get_aux_snapshot();
   if (snap && snap->endpoint_ready()) {
     return snap;
@@ -1036,7 +1089,7 @@ MivControlPlane::ensure_aux_started_on_demand() const {
   std::string line_buf;
   int discovered_port = 0;
   const auto deadline =
-      std::chrono::steady_clock::now() + std::chrono::seconds(4);
+      std::chrono::steady_clock::now() + std::chrono::seconds(15);
   while (std::chrono::steady_clock::now() < deadline) {
     struct pollfd pfd {};
     pfd.fd = read_guard.fd;
@@ -1094,6 +1147,9 @@ MivControlPlane::ensure_aux_started_on_demand() const {
 
 MivAuxUpstreamInfo
 MivControlPlane::get_aux_upstream(bool spawn_on_demand) const {
+  if (!spawn_on_demand) {
+    reap_dead_managed_aux();
+  }
   const auto snap =
       spawn_on_demand ? ensure_aux_started_on_demand() : get_aux_snapshot();
   MivAuxUpstreamInfo out;
@@ -1158,7 +1214,7 @@ std::string MivControlPlane::get_merged_mcp_tools_json(
 MivAuthDecision MivControlPlane::authorize_user(
     std::string_view method, std::string_view path,
     const HeaderValueLookupFn &get_header, bool allow_inference_bypass,
-    std::string_view remote_addr) const {
+    std::string_view remote_addr, bool allow_sub_keys) const {
   const std::string auth = get_header ? get_header("Authorization") : std::string{};
   const std::string x_api_key = get_header ? get_header("x-api-key") : std::string{};
   std::string_view bearer_token;
@@ -1183,6 +1239,16 @@ MivAuthDecision MivControlPlane::authorize_user(
       if (!keys.is_array()) {
         throw std::invalid_argument("invalid key list");
       }
+      const std::string &effective = master.empty() ? config_.api_key : master;
+      if (!allow_sub_keys && !matches(effective)) {
+        for (const auto &item : keys) {
+          if (matches(item.at("key").get<std::string>())) {
+            return make_auth_denied(
+                403, "Sub-keys are not permitted to access admin endpoints",
+                "permission_error", "insufficient_permissions");
+          }
+        }
+      }
       if (mode == "open") {
         return MivAuthDecision{.allowed = true};
       }
@@ -1204,14 +1270,15 @@ MivAuthDecision MivControlPlane::authorize_user(
           mode != "localhost_open") {
         throw std::invalid_argument("unknown access policy");
       }
-      const std::string &effective = master.empty() ? config_.api_key : master;
       if ((mode == "inherit" && effective.empty() && keys.empty()) ||
           matches(effective)) {
         return MivAuthDecision{.allowed = true};
       }
-      for (const auto &item : keys) {
-        if (matches(item.at("key").get<std::string>())) {
-          return MivAuthDecision{.allowed = true};
+      if (allow_sub_keys) {
+        for (const auto &item : keys) {
+          if (matches(item.at("key").get<std::string>())) {
+            return MivAuthDecision{.allowed = true};
+          }
         }
       }
     } catch (const std::exception &) {
@@ -1506,7 +1573,8 @@ MivAuthDecision MivControlPlane::authorize_admin(
                             "authentication_error", "invalid_admin_token");
   }
   return authorize_user("POST", "/v1/admin", get_header,
-                        /*allow_inference_bypass=*/false);
+                        /*allow_inference_bypass=*/false, {},
+                        /*allow_sub_keys=*/false);
 }
 
 MivAuthDecision MivControlPlane::authorize_internal(
@@ -1538,7 +1606,7 @@ MivAuthDecision MivControlPlane::check_auth(
   }
   const auto [path, _] = split_path_and_query(raw_path);
   if (path == "/v1/models/load" || path == "/v1/models/unload" ||
-      path == "/v1/models/pin" ||
+      path == "/v1/models/pin" || path == "/v1/cache/clear" ||
       path == "/v1/usage/requests" ||
       path == "/v1/config/toml" || path == "/v1/config/validate-toml") {
     return authorize_admin(get_header);
@@ -1547,9 +1615,9 @@ MivAuthDecision MivControlPlane::check_auth(
       path.starts_with("/internal/")) {
     return authorize_internal(get_header);
   }
-  if (path.starts_with("/v1/") || path == "/responses" ||
-      path.starts_with("/responses/") || path == "/messages" ||
-      path.starts_with("/messages/")) {
+  if (path.starts_with("/v1/") || path == "/rerank" ||
+      path == "/responses" || path.starts_with("/responses/") ||
+      path == "/messages" || path.starts_with("/messages/")) {
     return authorize_user(method, path, get_header,
                           /*allow_inference_bypass=*/true, remote_addr);
   }
@@ -1693,49 +1761,68 @@ RequestPriority MivControlPlane::classify_request_priority(
   return RequestPriority::Normal;
 }
 
-std::shared_ptr<ModelInstance> MivControlPlane::resolve_model_candidate(
+MivControlPlane::ResolvedModelSlot MivControlPlane::resolve_model_slot(
     std::string_view candidate, const FallbackPolicyData &policy) const {
   const std::string_view trimmed = trim_ascii_sv(candidate);
   if (trimmed.empty()) {
-    return nullptr;
+    return {};
   }
   const auto all = host_->models();
-  // (a) Exact match on id or api_alias
-  for (const auto &m : all) {
-    if (m == nullptr) continue;
-    if (m->id == trimmed ||
-        (!m->api_alias.empty() && m->api_alias == trimmed)) {
-      return m;
+  const auto yielded = host_->yielded_models();
+  const auto transitions = host_->transitions();
+
+  auto lookup_direct = [&](std::string_view target_id) -> ResolvedModelSlot {
+    if (target_id.empty()) {
+      return {};
     }
-  }
-  // (b) Case-insensitive match on id or api_alias
-  for (const auto &m : all) {
-    if (m == nullptr) continue;
-    if (ascii_iequals(m->id, trimmed) ||
-        (!m->api_alias.empty() && ascii_iequals(m->api_alias, trimmed))) {
-      return m;
-    }
-  }
-  // (c) Independent fast-model & Claude tier resolution across ALL endpoints
-  const std::string lower = trim_and_lower_ascii(trimmed);
-  auto lookup_exact_or_ci =
-      [&](std::string_view target_id) -> std::shared_ptr<ModelInstance> {
-    if (target_id.empty()) return nullptr;
+    // Loaded (exact then CI)
     for (const auto &m : all) {
       if (m != nullptr &&
           (m->id == target_id ||
            (!m->api_alias.empty() && m->api_alias == target_id))) {
-        return m;
+        return {.loaded = m};
       }
     }
     for (const auto &m : all) {
       if (m != nullptr &&
           (ascii_iequals(m->id, target_id) ||
            (!m->api_alias.empty() && ascii_iequals(m->api_alias, target_id)))) {
-        return m;
+        return {.loaded = m};
       }
     }
-    return nullptr;
+    // Loading (exact then CI)
+    for (const auto &t : transitions) {
+      if (t.state == "loading" &&
+          (t.id == target_id ||
+           (!t.api_alias.empty() && t.api_alias == target_id))) {
+        return {.loading = t};
+      }
+    }
+    for (const auto &t : transitions) {
+      if (t.state == "loading" &&
+          (ascii_iequals(t.id, target_id) ||
+           (!t.api_alias.empty() && ascii_iequals(t.api_alias, target_id)))) {
+        return {.loading = t};
+      }
+    }
+    // Yielded (exact / CI)
+    if (const auto y = host_->find_yielded_model(target_id); y.has_value()) {
+      return {.yielded = *y};
+    }
+    return {};
+  };
+
+  if (auto direct = lookup_direct(trimmed);
+      direct.loaded != nullptr || direct.loading.has_value() ||
+      direct.yielded.has_value()) {
+    return direct;
+  }
+
+  // Independent fast-model & Claude tier resolution across loaded, loading, yielded.
+  const std::string lower = trim_and_lower_ascii(trimmed);
+  auto is_slot_available = [](const ResolvedModelSlot &s) {
+    return (s.loaded != nullptr && is_model_available(s.loaded)) ||
+           s.loading.has_value() || s.yielded.has_value();
   };
 
   const bool is_haiku_tier =
@@ -1749,14 +1836,13 @@ std::shared_ptr<ModelInstance> MivControlPlane::resolve_model_candidate(
 
   if (is_fast_model_alias(lower)) {
     if (is_haiku_tier && !policy.haiku_model.empty()) {
-      if (const auto hm = lookup_exact_or_ci(policy.haiku_model);
-          is_model_available(hm)) {
+      if (auto hm = lookup_direct(policy.haiku_model); is_slot_available(hm)) {
         return hm;
       }
     }
     const std::string fast_id = effective_fast_model_id(policy);
     if (!fast_id.empty()) {
-      if (const auto fm = lookup_exact_or_ci(fast_id); is_model_available(fm)) {
+      if (auto fm = lookup_direct(fast_id); is_slot_available(fm)) {
         return fm;
       }
     }
@@ -1764,30 +1850,40 @@ std::shared_ptr<ModelInstance> MivControlPlane::resolve_model_candidate(
 
   if (is_claude_tier) {
     if (is_opus_tier && !policy.opus_model.empty()) {
-      if (const auto om = lookup_exact_or_ci(policy.opus_model);
-          is_model_available(om)) {
+      if (auto om = lookup_direct(policy.opus_model); is_slot_available(om)) {
         return om;
       }
     }
     if (is_sonnet_tier && !policy.sonnet_model.empty()) {
-      if (const auto sm = lookup_exact_or_ci(policy.sonnet_model);
-          is_model_available(sm)) {
+      if (auto sm = lookup_direct(policy.sonnet_model); is_slot_available(sm)) {
         return sm;
       }
     }
     if (!policy.preferred.empty()) {
-      if (const auto pref = lookup_exact_or_ci(policy.preferred);
-          is_model_available(pref)) {
+      if (auto pref = lookup_direct(policy.preferred); is_slot_available(pref)) {
         return pref;
       }
     }
     for (const auto &m : all) {
       if (is_model_available(m)) {
-        return m;
+        return {.loaded = m};
       }
     }
+    for (const auto &t : transitions) {
+      if (t.state == "loading") {
+        return {.loading = t};
+      }
+    }
+    if (!yielded.empty()) {
+      return {.yielded = yielded.front()};
+    }
   }
-  return nullptr;
+  return {};
+}
+
+std::shared_ptr<ModelInstance> MivControlPlane::resolve_model_candidate(
+    std::string_view candidate, const FallbackPolicyData &policy) const {
+  return resolve_model_slot(candidate, policy).loaded;
 }
 
 MivResolvedModel MivControlPlane::resolve_target_model(
@@ -1835,12 +1931,53 @@ MivResolvedModel MivControlPlane::resolve_target_model(
     };
   };
 
+  auto realize_slot = [&](const ResolvedModelSlot &slot,
+                          std::string_view match_key) -> std::optional<MivResolvedModel> {
+    if (slot.loaded != nullptr) {
+      return check_loaded_admission(slot.loaded, match_key);
+    }
+    if (!check_admission) {
+      return std::nullopt;
+    }
+    if (slot.loading.has_value()) {
+      std::string wait_err;
+      if (host_->wait_for_loading_model(slot.loading->id,
+                                        std::chrono::seconds(60), &wait_err)) {
+        if (auto loaded = host_->find_model(slot.loading->id);
+            loaded != nullptr) {
+          return check_loaded_admission(std::move(loaded), match_key);
+        }
+      }
+      return MivResolvedModel{
+          .error_status = 503,
+          .error_type = "server_error",
+          .error_code = "model_loading_failed",
+          .error_message = wait_err.empty()
+                               ? ("Model '" + slot.loading->id +
+                                  "' failed to become ready")
+                               : wait_err,
+          .retry_after_1s = true,
+      };
+    }
+    if (slot.yielded.has_value()) {
+      return check_yielded_admission(*slot.yielded);
+    }
+    return std::nullopt;
+  };
+
   if (requested.empty()) {
     const auto all = host_->models();
     if (all.size() == 1U) {
       return check_loaded_admission(all.front(), requested);
     }
     if (check_admission && all.empty()) {
+      for (const auto &t : host_->transitions()) {
+        if (t.state == "loading") {
+          if (auto res = realize_slot(ResolvedModelSlot{.loading = t}, requested)) {
+            return *res;
+          }
+        }
+      }
       const auto yielded = host_->yielded_models();
       if (yielded.size() == 1U) {
         return check_yielded_admission(yielded.front());
@@ -1856,31 +1993,36 @@ MivResolvedModel MivControlPlane::resolve_target_model(
   }
 
   const auto policy = read_fallback_policy();
-  if (auto found = resolve_model_candidate(requested, policy); found != nullptr) {
-    return check_loaded_admission(std::move(found), requested);
+  if (auto res = realize_slot(resolve_model_slot(requested, policy), requested)) {
+    return *res;
   }
 
-  // (d) <provider>/<model> prefix stripping: strip first segment and retry (a)-(c)
+  // (d) <provider>/<model> prefix stripping: strip first segment and retry
   if (const std::size_t slash = requested.find('/');
       slash != std::string_view::npos && slash + 1U < requested.size()) {
     const std::string_view stripped =
         trim_ascii_sv(requested.substr(slash + 1U));
     if (!stripped.empty()) {
-      if (auto found = resolve_model_candidate(stripped, policy);
-          found != nullptr) {
-        return check_loaded_admission(std::move(found), stripped);
+      if (auto res = realize_slot(resolve_model_slot(stripped, policy), stripped)) {
+        return *res;
       }
-    }
-  }
-
-  if (check_admission) {
-    if (const auto y = host_->find_yielded_model(requested); y.has_value()) {
-      return check_yielded_admission(*y);
     }
   }
 
   if (auto fallback = fallback_model(policy); fallback != nullptr) {
     return check_loaded_admission(std::move(fallback), requested);
+  }
+  if (check_admission && policy.enabled) {
+    if (!policy.preferred.empty()) {
+      if (const auto py = host_->find_yielded_model(policy.preferred);
+          py.has_value()) {
+        return check_yielded_admission(*py);
+      }
+    }
+    const auto yielded = host_->yielded_models();
+    if (!yielded.empty()) {
+      return check_yielded_admission(yielded.front());
+    }
   }
 
   return MivResolvedModel{
@@ -2044,7 +2186,8 @@ MivControlPlane::handle_list_models(const MivControlRequest &req) const {
     }
   }
 
-  for (const auto &y : host_->yielded_models()) {
+  const auto yielded_models = host_->yielded_models();
+  for (const auto &y : yielded_models) {
     if (existing_ids.contains(y.id)) {
       continue;
     }
@@ -2070,7 +2213,7 @@ MivControlPlane::handle_list_models(const MivControlRequest &req) const {
     }
   }
 
-  if (!all_models.empty()) {
+  if (!all_models.empty() || !yielded_models.empty()) {
     const auto policy = read_fallback_policy();
     bool include_claude_tiers =
         !policy.opus_model.empty() || !policy.sonnet_model.empty() ||
@@ -2115,13 +2258,20 @@ MivControlPlane::handle_list_models(const MivControlRequest &req) const {
         if (existing_ids.contains(slot.id)) {
           continue;
         }
-        const auto resolved = resolve_model_candidate(slot.id, policy);
-        if (resolved == nullptr) {
+        const auto resolved_slot = resolve_model_slot(slot.id, policy);
+        Json tier_obj;
+        std::string alias_target;
+        if (resolved_slot.loaded != nullptr) {
+          tier_obj = build_model_object(*resolved_slot.loaded);
+          alias_target = resolved_slot.loaded->id;
+        } else if (resolved_slot.yielded.has_value()) {
+          tier_obj = build_yielded_model_object(*resolved_slot.yielded);
+          alias_target = resolved_slot.yielded->id;
+        } else {
           continue;
         }
-        Json tier_obj = build_model_object(*resolved);
         tier_obj["id"] = slot.id;
-        tier_obj["alias_of"] = resolved->id;
+        tier_obj["alias_of"] = alias_target;
         tier_obj["display_name"] = slot.display_name;
         tier_obj["created_at"] = "2026-01-01T00:00:00Z";
         tier_obj["anthropic_family_tier"] = slot.tier;
@@ -2250,19 +2400,24 @@ MivControlPlane::handle_get_model(std::string_view requested_id) const {
   }
 
   const auto policy = read_fallback_policy();
-  auto resolved_model = resolve_model_candidate(trimmed, policy);
-  if (resolved_model == nullptr && slot_check != trimmed &&
-      !slot_check.empty()) {
-    resolved_model = resolve_model_candidate(slot_check, policy);
+  auto resolved_slot = resolve_model_slot(trimmed, policy);
+  if (resolved_slot.loaded == nullptr && !resolved_slot.yielded.has_value() &&
+      slot_check != trimmed && !slot_check.empty()) {
+    resolved_slot = resolve_model_slot(slot_check, policy);
   }
-  if (resolved_model != nullptr) {
+  if (resolved_slot.loaded != nullptr || resolved_slot.yielded.has_value()) {
     if (!direct_physical_or_alias) {
       const std::string lower_slot = to_lower_ascii(slot_check);
       if (lower_slot == "claude-opus" || lower_slot == "claude-sonnet" ||
           lower_slot == "claude-haiku") {
-        Json tier_obj = build_model_object(*resolved_model);
+        Json tier_obj =
+            resolved_slot.loaded != nullptr
+                ? build_model_object(*resolved_slot.loaded)
+                : build_yielded_model_object(*resolved_slot.yielded);
         tier_obj["id"] = lower_slot;
-        tier_obj["alias_of"] = resolved_model->id;
+        tier_obj["alias_of"] = resolved_slot.loaded != nullptr
+                                   ? resolved_slot.loaded->id
+                                   : resolved_slot.yielded->id;
         tier_obj["display_name"] = lower_slot == "claude-opus"
                                        ? "Claude Opus (MIV)"
                                        : (lower_slot == "claude-sonnet"
@@ -2274,7 +2429,11 @@ MivControlPlane::handle_get_model(std::string_view requested_id) const {
         return make_json_response(200, std::move(tier_obj));
       }
     }
-    return make_json_response(200, build_model_object(*resolved_model));
+    if (resolved_slot.loaded != nullptr) {
+      return make_json_response(200, build_model_object(*resolved_slot.loaded));
+    }
+    return make_json_response(
+        200, build_yielded_model_object(*resolved_slot.yielded));
   }
   if (const auto y = host_->find_yielded_model(trimmed); y.has_value()) {
     return make_json_response(200, build_yielded_model_object(*y));
@@ -2417,11 +2576,22 @@ MivControlPlane::handle_cache_clear(const MivControlRequest &req) {
 MivControlResponse
 MivControlPlane::handle_get_config_toml(const MivControlRequest &req) const {
   ServeConfig effective_cfg = config_;
-  if (host_->model_count() > 0) {
+  const auto loaded_models = host_->models();
+  const auto yielded_models = host_->yielded_models();
+  if (!loaded_models.empty() || !yielded_models.empty()) {
     std::vector<ModelServeConfig> live_models;
-    for (const auto &m : host_->models()) {
+    std::unordered_set<std::string> seen_ids;
+    for (const auto &m : loaded_models) {
       if (m && !m->source_config.model_dir.empty()) {
         live_models.push_back(m->source_config);
+        seen_ids.insert(m->source_config.id.empty() ? m->id : m->source_config.id);
+      }
+    }
+    for (const auto &y : yielded_models) {
+      const std::string &yid = y.config.id.empty() ? y.id : y.config.id;
+      if (!y.config.model_dir.empty() && !seen_ids.contains(yid)) {
+        live_models.push_back(y.config);
+        seen_ids.insert(yid);
       }
     }
     if (!live_models.empty()) {
@@ -2752,7 +2922,11 @@ MivControlResponse MivControlPlane::handle_internal_aux_register(
       std::make_shared<AuxRuntimeSnapshot>(prev ? *prev : AuxRuntimeSnapshot{});
   if (body.contains("aux_service_url") &&
       body.at("aux_service_url").is_string()) {
-    next->url = body.at("aux_service_url").get<std::string>();
+    const std::string new_url = body.at("aux_service_url").get<std::string>();
+    if (prev && !prev->url.empty() && new_url != prev->url) {
+      stop_managed_aux();
+    }
+    next->url = new_url;
     next->host.clear();
     next->port = 0;
     if (!next->url.empty()) {

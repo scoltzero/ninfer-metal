@@ -195,6 +195,9 @@ public:
         throw std::invalid_argument("invalid thinking_budget or closing token sequence");
       }
     }
+    if (const auto fault = backend_->gpu_fault_error(); !fault.empty()) {
+      throw std::runtime_error("Metal GPU fault: " + fault);
+    }
     for (const auto &stop_sequence : request.stop_token_seqs) {
       if (stop_sequence.empty()) {
         throw std::invalid_argument("stop token sequences must not be empty");
@@ -359,7 +362,8 @@ public:
         .max_concurrency = load_options_.max_concurrency,
         .active_requests = active_count_,
         .queued_requests = static_cast<std::int32_t>(request_queue_.size()),
-        .accepting = accepting_ && (request_queue_.size() < max_queue_depth()),
+        .accepting = accepting_ && backend_->gpu_fault_error().empty() &&
+                     (request_queue_.size() < max_queue_depth()),
     };
   }
 
@@ -385,6 +389,8 @@ public:
   std::uint64_t resident_memory_bytes() const {
     return backend_->resident_memory_bytes();
   }
+
+  std::string gpu_fault_error() const { return backend_->gpu_fault_error(); }
 
   TrimCacheReport trim_cache(std::uint64_t target_free_bytes) {
     if (worker_done_.load(std::memory_order_acquire)) {
@@ -756,6 +762,9 @@ private:
           ready.pop_front();
           maybe_emit_started_event(current.item, *current.task);
           if (outcomes[index]) {
+            if (outcomes[index]->kind == EventKind::failed) {
+              current.task->mark_failed();
+            }
             outcomes[index]->request_stats = current.task->request_stats();
             current.task.reset();
             finish_request(current.item, *outcomes[index]);
@@ -785,6 +794,9 @@ private:
       }
       maybe_emit_started_event(current.item, *current.task);
       if (result) {
+        if (result->kind == EventKind::failed) {
+          current.task->mark_failed();
+        }
         result->request_stats = current.task->request_stats();
         current.task.reset(); // release slot before a new request starts
         finish_request(current.item, *result);
@@ -900,6 +912,10 @@ StatsReport Engine::stats() const { return impl_->stats(); }
 
 std::uint64_t Engine::resident_memory_bytes() const {
   return impl_->resident_memory_bytes();
+}
+
+std::string Engine::gpu_fault_error() const {
+  return impl_->gpu_fault_error();
 }
 
 TrimCacheReport Engine::trim_cache(std::uint64_t target_free_bytes) {

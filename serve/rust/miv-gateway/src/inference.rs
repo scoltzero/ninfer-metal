@@ -7,9 +7,10 @@ use std::{
     collections::HashMap,
     ptr,
     sync::{
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicBool, AtomicU64, Ordering},
         Arc, Mutex, OnceLock,
     },
+    time::Duration,
 };
 
 use axum::{
@@ -20,6 +21,7 @@ use axum::{
     response::Response,
 };
 use bytes::Bytes;
+use futures_util::{stream, StreamExt as _};
 use serde_json::{json, Value};
 use smg::{
     openai_protocol::{messages::CreateMessageRequest, responses::ResponsesRequest, validated::ValidatedJson},
@@ -27,6 +29,7 @@ use smg::{
     smg_external_router::persistence_utils::item_to_json,
     smg_grpc_client::TraceInjector,
 };
+use tokio::sync::Notify;
 use tonic::metadata::{MetadataMap, MetadataValue};
 
 use crate::{
@@ -56,7 +59,10 @@ pub struct L3TurnCapture {
     pub emitted_tokens: Vec<i32>,
 }
 
+static NEXT_CTX_ID: AtomicU64 = AtomicU64::new(1);
+
 pub struct ReqCtx {
+    pub id: u64,
     pub path: String,
     pub headers: HeaderMap,
     pub body: Bytes,
@@ -77,8 +83,16 @@ pub struct ReqCtx {
     pub stream_error: Mutex<Option<String>>,
     /// Live engine stream handle for in-flight `/v1/responses/{id}/cancel` and `DELETE`.
     pub stream_handle: Mutex<Option<Arc<StreamHandle>>>,
+    /// Optional downstream context (used during pre-wake keepalive to forward cancellation).
+    pub delegate: Mutex<Option<Arc<ReqCtx>>>,
     /// Set when the engine stream terminated via `MIV_EVENT_ABORTED`.
     pub aborted: AtomicBool,
+    /// Shared cooperative cancellation flag observed by prompt preparation and disconnects.
+    pub cancelled: Arc<AtomicBool>,
+    /// Set once `execute_submit` dispatches work to the backend (gates JSON keepalive whitespace).
+    pub submitted: AtomicBool,
+    /// Notifies waiters when `submitted` or `cancelled` changes.
+    pub submitted_notify: Notify,
     /// Set when `prepared.pregen_checkpoint_offset > 0` so `keepalive.rs` only
     /// parses SSE frames for L3 turn capture when an L3 checkpoint is active.
     pub l3_capture_enabled: AtomicBool,
@@ -88,6 +102,59 @@ pub struct ReqCtx {
 }
 
 impl ReqCtx {
+    pub fn next_id() -> u64 {
+        NEXT_CTX_ID.fetch_add(1, Ordering::Relaxed)
+    }
+
+    pub fn new_wake_placeholder(path: &str, headers: &HeaderMap, pre_submitted: bool) -> Self {
+        Self {
+            id: Self::next_id(),
+            path: path.to_string(),
+            headers: headers.clone(),
+            body: Bytes::new(),
+            json: Value::Null,
+            prompt_token_ids: None,
+            resolved_messages_json: None,
+            resp_headers: Mutex::new(Vec::new()),
+            prepared_session: Mutex::new(None),
+            l3_turn: Mutex::new(None),
+            error: Mutex::new(None),
+            stream_error: Mutex::new(None),
+            stream_handle: Mutex::new(None),
+            delegate: Mutex::new(None),
+            aborted: AtomicBool::new(false),
+            cancelled: Arc::new(AtomicBool::new(false)),
+            submitted: AtomicBool::new(pre_submitted),
+            submitted_notify: Notify::new(),
+            l3_capture_enabled: AtomicBool::new(false),
+            has_error: AtomicBool::new(false),
+        }
+    }
+
+    pub fn cancel(&self) {
+        self.cancelled.store(true, Ordering::Release);
+        self.submitted_notify.notify_waiters();
+        if let Ok(g) = self.stream_handle.lock() {
+            if let Some(h) = g.as_ref() {
+                h.cancel();
+            }
+        }
+        if let Ok(g) = self.delegate.lock() {
+            if let Some(d) = g.as_ref() {
+                d.cancel();
+            }
+        }
+    }
+
+    pub fn mark_submitted(&self) {
+        self.submitted.store(true, Ordering::Release);
+        self.submitted_notify.notify_waiters();
+    }
+
+    pub fn is_submitted(&self) -> bool {
+        self.submitted.load(Ordering::Acquire)
+    }
+
     #[inline]
     pub fn set_error(&self, err: StructuredError) {
         if let Ok(mut g) = self.error.lock() {
@@ -232,11 +299,7 @@ impl InFlightResponse {
     }
 
     pub fn cancel(&self) {
-        if let Ok(g) = self.ctx.stream_handle.lock() {
-            if let Some(h) = g.as_ref() {
-                h.cancel();
-            }
-        }
+        self.ctx.cancel();
     }
 }
 
@@ -249,8 +312,40 @@ fn table() -> &'static Mutex<HashMap<u64, Arc<ReqCtx>>> {
     T.get_or_init(Default::default)
 }
 
-fn key_of(ctx: &Arc<ReqCtx>) -> u64 {
-    Arc::as_ptr(ctx) as usize as u64
+/// Removes a `ReqCtx` entry from `table()` on scope exit (normal return, early exit,
+/// or future cancellation on client disconnect).
+struct CtxTableGuard(u64);
+
+impl Drop for CtxTableGuard {
+    fn drop(&mut self) {
+        if let Ok(mut t) = table().lock() {
+            t.remove(&self.0);
+        }
+    }
+}
+
+/// Propagates premature HTTP handler drop / disconnect to `ReqCtx::cancel()`.
+struct DisconnectCancelGuard {
+    ctx: Arc<ReqCtx>,
+    armed: bool,
+}
+
+impl DisconnectCancelGuard {
+    fn new(ctx: Arc<ReqCtx>) -> Self {
+        Self { ctx, armed: true }
+    }
+
+    fn disarm(&mut self) {
+        self.armed = false;
+    }
+}
+
+impl Drop for DisconnectCancelGuard {
+    fn drop(&mut self) {
+        if self.armed {
+            self.ctx.cancel();
+        }
+    }
 }
 
 /// Looks up the context referenced by an incoming gRPC request's metadata.
@@ -265,7 +360,7 @@ pub struct CtxInjector;
 impl TraceInjector for CtxInjector {
     fn inject(&self, metadata: &mut MetadataMap) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
         if let Ok(ctx) = CURRENT.try_with(Arc::clone) {
-            let key = key_of(&ctx);
+            let key = ctx.id;
             if let Ok(mut t) = table().lock() {
                 t.insert(key, ctx);
             }
@@ -1086,6 +1181,282 @@ fn smg_request_body(path: &str, json: &Value, model_supports_thinking: bool) -> 
     (smg_json, smg_changed)
 }
 
+/// Resolves and normalizes an incoming inference body into a downstream `ReqCtx` + `Request`.
+#[allow(clippy::too_many_arguments)]
+async fn prepare_and_build_ctx(
+    state: &Arc<GatewayAppState>,
+    path: &str,
+    raw: Bytes,
+    mut parts: http::request::Parts,
+    mut json: Value,
+    resolved_model_id: &str,
+    mut changed: bool,
+    shared_cancelled: Option<Arc<AtomicBool>>,
+    outer_ctx: Option<&Arc<ReqCtx>>,
+) -> Result<(Arc<ReqCtx>, Request), Response<Body>> {
+    // MarkItDown inline `type: "file"` / `"input_file"` preprocessing before `compat::normalize`.
+    if json.is_object() && matches!(path, CHAT_PATH | RESPONSES_PATH) {
+        match preprocess_markitdown_files(state, path, &mut json).await {
+            Ok(md_mutated) => changed |= md_mutated,
+            Err(err_resp) => return Err(err_resp),
+        }
+    }
+
+    // Pre-fetch `previous_response_id` chain so omitted `instructions` & `tools`
+    // are inherited into `json` BEFORE `compat::normalize` and `smg_request_body`.
+    let prefetched_chain = if path == RESPONSES_PATH && json.is_object() {
+        match prefetch_and_inherit_responses_chain(state, &mut json).await {
+            Ok((chain_opt, inherited)) => {
+                changed |= inherited;
+                chain_opt
+            }
+            Err(err) => return Err(miv_error_response(path, &err)),
+        }
+    } else {
+        None
+    };
+
+    let before = json.get("tools").map(|t| t.as_array().map_or(0, Vec::len));
+    merge_mcp_tools(state, path, &mut json);
+    match compat::normalize(path, &mut json) {
+        Ok(normalized) => changed |= normalized,
+        Err(err) => return Err(miv_error_response(path, &err)),
+    }
+    let miv_body =
+        if changed || json.get("tools").map(|t| t.as_array().map_or(0, Vec::len)) != before {
+            Bytes::from(serde_json::to_vec(&json).unwrap_or_else(|_| raw.to_vec()))
+        } else {
+            raw
+        };
+
+    let model_supports_thinking =
+        !resolved_model_id.is_empty() && state.model_has_reasoning_parser(resolved_model_id);
+    let (mut smg_json, mut smg_changed) =
+        smg_request_body(path, &json, model_supports_thinking);
+
+    let resolved_messages_json = if path == RESPONSES_PATH {
+        if let Some(prev_id) = json.get("previous_response_id").and_then(Value::as_str) {
+            if let Some((sid, shash)) = state
+                .response_sessions
+                .lock()
+                .ok()
+                .and_then(|mut m| m.get_cloned(&prev_id.to_string()))
+            {
+                if let Ok(hv) = HeaderValue::from_str(&format!("{sid}|{shash}")) {
+                    parts.headers.insert("x-miv-inherited-session", hv);
+                }
+            }
+        }
+        match finalize_responses_history(state, &json, prefetched_chain.as_ref()).await {
+            Ok(history) => history,
+            Err(err) => return Err(miv_error_response(path, &err)),
+        }
+    } else {
+        None
+    };
+    let prompt_token_ids = if path == COMPLETIONS_PATH && smg_json.is_object() {
+        match extract_completion_token_prompt(&mut smg_json) {
+            Ok(Some(ids)) => {
+                smg_changed = true;
+                Some(ids)
+            }
+            Ok(None) => None,
+            Err(err) => return Err(miv_error_response(path, &err)),
+        }
+    } else {
+        None
+    };
+    let smg_body = if smg_changed {
+        Bytes::from(serde_json::to_vec(&smg_json).unwrap_or_else(|_| miv_body.to_vec()))
+    } else {
+        miv_body.clone()
+    };
+
+    parts.headers.remove(header::CONTENT_LENGTH);
+    let mut miv_headers = parts.headers.clone();
+    parts.headers.remove("x-miv-inherited-session");
+    let ctx = Arc::new(ReqCtx {
+        id: ReqCtx::next_id(),
+        path: path.to_string(),
+        headers: std::mem::take(&mut miv_headers),
+        body: miv_body,
+        json,
+        prompt_token_ids,
+        resolved_messages_json,
+        resp_headers: Mutex::new(Vec::new()),
+        prepared_session: Mutex::new(None),
+        l3_turn: Mutex::new(None),
+        error: Mutex::new(None),
+        stream_error: Mutex::new(None),
+        stream_handle: Mutex::new(None),
+        delegate: Mutex::new(None),
+        aborted: AtomicBool::new(false),
+        cancelled: shared_cancelled.unwrap_or_else(|| Arc::new(AtomicBool::new(false))),
+        submitted: AtomicBool::new(false),
+        submitted_notify: Notify::new(),
+        l3_capture_enabled: AtomicBool::new(false),
+        has_error: AtomicBool::new(false),
+    });
+    if let Some(outer) = outer_ctx {
+        if let Ok(mut g) = outer.delegate.lock() {
+            *g = Some(ctx.clone());
+        }
+        if outer.cancelled.load(Ordering::Acquire) {
+            ctx.cancel();
+        }
+    }
+    Ok((ctx, Request::from_parts(parts, Body::from(smg_body))))
+}
+
+async fn finish_non_stream_response(
+    state_inner: &Arc<GatewayAppState>,
+    path_inner: &str,
+    ctx_inner: &Arc<ReqCtx>,
+    echo_inner: Option<&str>,
+    mut resp: Response<Body>,
+) -> Response<Body> {
+    if let Some(err) = ctx_inner.error.lock().ok().and_then(|mut e| e.take()) {
+        return miv_error_response(path_inner, &err);
+    }
+    if let Some(msg) = ctx_inner
+        .stream_error
+        .lock()
+        .ok()
+        .and_then(|mut g| g.take())
+    {
+        let err = StructuredError {
+            http_status: 500,
+            error_type: if path_inner.starts_with(MESSAGES_PATH) {
+                "api_error"
+            } else {
+                "server_error"
+            }
+            .into(),
+            error_code: "generation_failed".into(),
+            error_param: String::new(),
+            message: msg,
+            retry_after_1s: false,
+        };
+        return miv_error_response(path_inner, &err);
+    }
+    if let Ok(hs) = ctx_inner.resp_headers.lock() {
+        for (k, v) in hs.iter() {
+            if let Ok(hv) = HeaderValue::from_str(v) {
+                resp.headers_mut().insert(*k, hv);
+            }
+        }
+    }
+    if path_inner.starts_with(MESSAGES_PATH) && resp.status().as_u16() >= 400 {
+        return ensure_anthropic_error_envelope(resp).await;
+    }
+    let has_l3_turn = matches!(path_inner, CHAT_PATH | MESSAGES_PATH)
+        && ctx_inner.l3_turn.lock().ok().is_some_and(|g| g.is_some());
+    if resp.status() == StatusCode::OK
+        && (path_inner == RESPONSES_PATH || echo_inner.is_some() || has_l3_turn)
+    {
+        let (mut rparts, rbody) = resp.into_parts();
+        let Ok(bytes) = to_bytes(rbody, MAX_INFERENCE_BODY_BYTES).await else {
+            return openai_error_response(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "response body read failed",
+                "server_error",
+                None,
+                None,
+            );
+        };
+        let mut out_bytes = bytes;
+        if let Ok(mut v) = serde_json::from_slice::<Value>(&out_bytes) {
+            if has_l3_turn {
+                record_l3_from_response_json(state_inner, path_inner, ctx_inner, &v);
+            }
+            let mut body_mutated = false;
+            if path_inner == RESPONSES_PATH {
+                if let Some(id) = v.get("id").and_then(Value::as_str) {
+                    if let Some(ps) =
+                        ctx_inner.prepared_session.lock().ok().and_then(|g| g.clone())
+                    {
+                        if let Ok(mut rs) = state_inner.response_sessions.lock() {
+                            rs.insert(id.to_string(), ps);
+                        }
+                    }
+                    if let Some(em) = echo_inner {
+                        if let Ok(mut rm) = state_inner.response_models.lock() {
+                            rm.insert(id.to_string(), em.to_string());
+                        }
+                    }
+                }
+            }
+            if let Some(em) = echo_inner {
+                body_mutated |= keepalive::rewrite_model_in_json(&mut v, em);
+            }
+            if body_mutated {
+                if let Ok(vec) = serde_json::to_vec(&v) {
+                    rparts.headers.remove(header::CONTENT_LENGTH);
+                    out_bytes = Bytes::from(vec);
+                }
+            }
+        }
+        resp = Response::from_parts(rparts, Body::from(out_bytes));
+    }
+    resp
+}
+
+async fn extract_error_fields_for_sse(resp: Response<Body>) -> (String, String) {
+    let status = resp.status();
+    if let Ok(bytes) = to_bytes(resp.into_body(), 256 * 1024).await {
+        if let Ok(v) = serde_json::from_slice::<Value>(&bytes) {
+            if let Some(err_obj) = v.get("error").and_then(Value::as_object) {
+                let et = err_obj
+                    .get("type")
+                    .and_then(Value::as_str)
+                    .unwrap_or("server_error")
+                    .to_string();
+                let msg = err_obj
+                    .get("message")
+                    .and_then(Value::as_str)
+                    .unwrap_or("request failed")
+                    .to_string();
+                return (et, msg);
+            }
+        }
+    }
+    ("server_error".to_string(), format!("upstream status {status}"))
+}
+
+async fn finish_sse_error_check(
+    path: &str,
+    ctx: &Arc<ReqCtx>,
+    mut resp: Response<Body>,
+) -> Result<Response<Body>, (String, String)> {
+    if let Some(err) = ctx.error.lock().ok().and_then(|mut e| e.take()) {
+        let et = if path.starts_with(MESSAGES_PATH) && err.http_status >= 500 {
+            "api_error".to_string()
+        } else {
+            err.error_type
+        };
+        return Err((et, err.message));
+    }
+    if let Ok(hs) = ctx.resp_headers.lock() {
+        for (k, v) in hs.iter() {
+            if let Ok(hv) = HeaderValue::from_str(v) {
+                resp.headers_mut().insert(*k, hv);
+            }
+        }
+    }
+    if resp.status().as_u16() >= 400 {
+        return Err(extract_error_fields_for_sse(resp).await);
+    }
+    let is_sse = resp
+        .headers()
+        .get(header::CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .is_some_and(|ct| ct.starts_with("text/event-stream"));
+    if !is_sse {
+        return Err(("server_error".to_string(), "expected event-stream response".to_string()));
+    }
+    Ok(resp)
+}
+
 /// Wraps the smg data plane: buffers inference bodies, runs Aux hooks,
 /// normalizes cross-harness quirks, injects MCP tools, scopes the per-request
 /// MIV context, and applies protocol-aware keepalives + model/error rewrites.
@@ -1108,7 +1479,7 @@ pub async fn inference_ctx_layer(
     if !is_inference {
         return next.run(req).await;
     }
-    let (mut parts, body) = req.into_parts();
+    let (parts, body) = req.into_parts();
     let Ok(raw) = to_bytes(body, MAX_INFERENCE_BODY_BYTES).await else {
         let r = openai_error_response(
             StatusCode::PAYLOAD_TOO_LARGE,
@@ -1169,16 +1540,22 @@ pub async fn inference_ctx_layer(
     }
     state.sync_models().await;
 
+    let is_stream = json.get("stream").and_then(Value::as_bool).unwrap_or(false);
+    let keepalive_mode =
+        KeepaliveMode::from_config(state.bridge.server_config().effective_keepalive_mode());
+
     let mut changed = false;
     let mut echo_model: Option<String> = None;
     let mut resolved_model_id = String::new();
     let mut display_model = String::new();
+    let mut pending_yield_wake: Option<tokio::task::JoinHandle<Result<(), StructuredError>>> = None;
+
     if let Some(obj) = json.as_object_mut() {
         // Route by MIV's model resolution so smg sees the canonical loaded id,
         // while preserving `requested` to echo back to strict clients.
         let requested = obj.get("model").and_then(Value::as_str).unwrap_or("").to_string();
-        match resolve_or_wake_model(&state, &requested, &path, &parts.headers).await {
-            Ok(id) => {
+        match state.bridge.resolve_model(&requested, &path, &parts.headers) {
+            Ok(crate::ffi::ResolveModelOutcome::Loaded(id)) => {
                 if state.is_echoable_alias(&requested, &id) {
                     display_model = requested.clone();
                     echo_model = Some(requested);
@@ -1191,113 +1568,359 @@ pub async fn inference_ctx_layer(
                 }
                 resolved_model_id = id;
             }
-            Err(err) => return miv_error_response(&path, &err),
-        }
-    }
+            Ok(crate::ffi::ResolveModelOutcome::Yielded(canonical_id)) => {
+                if state.is_echoable_alias(&requested, &canonical_id) {
+                    display_model = requested.clone();
+                    echo_model = Some(requested);
+                } else {
+                    display_model = canonical_id.clone();
+                }
+                if canonical_id != obj.get("model").and_then(Value::as_str).unwrap_or("") {
+                    obj.insert("model".into(), Value::String(canonical_id.clone()));
+                    changed = true;
+                }
+                resolved_model_id = canonical_id.clone();
 
-    // MarkItDown inline `type: "file"` / `"input_file"` preprocessing before `compat::normalize`.
-    if json.is_object() && matches!(path.as_str(), CHAT_PATH | RESPONSES_PATH) {
-        match preprocess_markitdown_files(&state, &path, &mut json).await {
-            Ok(md_mutated) => changed |= md_mutated,
-            Err(err_resp) => return err_resp,
-        }
-    }
+                let bridge = state.bridge.clone();
+                let wake_id = canonical_id;
+                let mut wake_task =
+                    tokio::task::spawn_blocking(move || bridge.wake_yielded_model(&wake_id));
 
-    // Pre-fetch `previous_response_id` chain so omitted `instructions` & `tools`
-    // are inherited into `json` BEFORE `compat::normalize` and `smg_request_body`.
-    let prefetched_chain = if path == RESPONSES_PATH && json.is_object() {
-        match prefetch_and_inherit_responses_chain(&state, &mut json).await {
-            Ok((chain_opt, inherited)) => {
-                changed |= inherited;
-                chain_opt
-            }
-            Err(err) => return miv_error_response(&path, &err),
-        }
-    } else {
-        None
-    };
-
-    let before = json.get("tools").map(|t| t.as_array().map_or(0, Vec::len));
-    merge_mcp_tools(&state, &path, &mut json);
-    match compat::normalize(&path, &mut json) {
-        Ok(normalized) => changed |= normalized,
-        Err(err) => return miv_error_response(&path, &err),
-    }
-    let miv_body =
-        if changed || json.get("tools").map(|t| t.as_array().map_or(0, Vec::len)) != before {
-            Bytes::from(serde_json::to_vec(&json).unwrap_or_else(|_| raw.to_vec()))
-        } else {
-            raw
-        };
-
-    let model_supports_thinking =
-        !resolved_model_id.is_empty() && state.model_has_reasoning_parser(&resolved_model_id);
-    let (mut smg_json, mut smg_changed) =
-        smg_request_body(&path, &json, model_supports_thinking);
-
-    let resolved_messages_json = if path == RESPONSES_PATH {
-        if let Some(prev_id) = json.get("previous_response_id").and_then(Value::as_str) {
-            if let Some((sid, shash)) = state
-                .response_sessions
-                .lock()
-                .ok()
-                .and_then(|m| m.get(prev_id).cloned())
-            {
-                if let Ok(hv) = HeaderValue::from_str(&format!("{sid}|{shash}")) {
-                    parts.headers.insert("x-miv-inherited-session", hv);
+                if keepalive_mode == KeepaliveMode::Off {
+                    match wake_task.await {
+                        Ok(Ok(())) => state.sync_models().await,
+                        Ok(Err(err)) => return miv_error_response(&path, &err),
+                        Err(_) => return miv_error_response(&path, &StructuredError::internal()),
+                    }
+                } else {
+                    let grace = if is_stream {
+                        keepalive::SSE_INITIAL_PEEK_GRACE
+                    } else {
+                        Duration::from_millis(250)
+                    };
+                    match tokio::time::timeout(grace, &mut wake_task).await {
+                        Ok(Ok(Ok(()))) => state.sync_models().await,
+                        Ok(Ok(Err(err))) => return miv_error_response(&path, &err),
+                        Ok(Err(_)) => {
+                            return miv_error_response(&path, &StructuredError::internal())
+                        }
+                        Err(_) => pending_yield_wake = Some(wake_task),
+                    }
                 }
             }
-        }
-        match finalize_responses_history(&state, &json, prefetched_chain.as_ref()).await {
-            Ok(history) => history,
             Err(err) => return miv_error_response(&path, &err),
         }
-    } else {
-        None
-    };
-    let prompt_token_ids = if path == COMPLETIONS_PATH && smg_json.is_object() {
-        match extract_completion_token_prompt(&mut smg_json) {
-            Ok(Some(ids)) => {
-                smg_changed = true;
-                Some(ids)
+    }
+
+    if let Some(wake_task) = pending_yield_wake {
+        if !is_stream {
+            let outer_ctx = Arc::new(ReqCtx::new_wake_placeholder(&path, &parts.headers, true));
+            let state_inner = state.clone();
+            let path_inner = path.clone();
+            let outer_inner = outer_ctx.clone();
+            let echo_inner = echo_model.clone();
+            let resolved_inner = resolved_model_id;
+            let fut = async move {
+                match wake_task.await {
+                    Ok(Ok(())) => {}
+                    Ok(Err(err)) => return miv_error_response(&path_inner, &err),
+                    Err(_) => {
+                        return miv_error_response(&path_inner, &StructuredError::internal())
+                    }
+                }
+                state_inner.sync_models().await;
+                let (ctx_inner, req_inner) = match prepare_and_build_ctx(
+                    &state_inner,
+                    &path_inner,
+                    raw,
+                    parts,
+                    json,
+                    &resolved_inner,
+                    changed,
+                    Some(outer_inner.cancelled.clone()),
+                    Some(&outer_inner),
+                )
+                .await
+                {
+                    Ok(v) => v,
+                    Err(err_resp) => return err_resp,
+                };
+                let resp = {
+                    let _tbl_guard = CtxTableGuard(ctx_inner.id);
+                    CURRENT.scope(ctx_inner.clone(), next.run(req_inner)).await
+                };
+                finish_non_stream_response(
+                    &state_inner,
+                    &path_inner,
+                    &ctx_inner,
+                    echo_inner.as_deref(),
+                    resp,
+                )
+                .await
+            };
+            return keepalive::run_with_json_keepalive(
+                state,
+                path,
+                outer_ctx,
+                keepalive_mode,
+                fut,
+            )
+            .await;
+        }
+
+        // Streaming cold-wake: wake exceeded `SSE_INITIAL_PEEK_GRACE`, so commit
+        // 200 SSE immediately and emit keepalives while wake + prefill proceed.
+        let pre_id = (keepalive_mode == KeepaliveMode::Chunk)
+            .then(|| keepalive::mint_keepalive_id(&path))
+            .flatten();
+        let created_ts = keepalive::unix_timestamp_secs();
+        let outer_ctx = Arc::new(ReqCtx::new_wake_placeholder(&path, &parts.headers, false));
+        let dc_guard = DisconnectCancelGuard::new(outer_ctx.clone());
+
+        enum PreWakePhase {
+            SendInitial(tokio::task::JoinHandle<Result<(), StructuredError>>),
+            WaitingWake(tokio::task::JoinHandle<Result<(), StructuredError>>),
+            Forwarding(keepalive::AdaptedSseStream),
+            Done,
+        }
+
+        struct PreWakeStreamState {
+            phase: PreWakePhase,
+            state: Arc<GatewayAppState>,
+            path: String,
+            raw: Option<Bytes>,
+            parts: Option<http::request::Parts>,
+            json: Option<Value>,
+            resolved_model_id: String,
+            changed: bool,
+            echo_model: Option<String>,
+            display_model: String,
+            mode: KeepaliveMode,
+            pre_id: Option<String>,
+            created_ts: u64,
+            outer_ctx: Arc<ReqCtx>,
+            next: Option<Next>,
+            dc_guard: DisconnectCancelGuard,
+        }
+
+        let init = PreWakeStreamState {
+            phase: PreWakePhase::SendInitial(wake_task),
+            state,
+            path,
+            raw: Some(raw),
+            parts: Some(parts),
+            json: Some(json),
+            resolved_model_id,
+            changed,
+            echo_model,
+            display_model,
+            mode: keepalive_mode,
+            pre_id,
+            created_ts,
+            outer_ctx,
+            next: Some(next),
+            dc_guard,
+        };
+
+        let body_stream = stream::unfold(init, |mut st| async move {
+            loop {
+                match std::mem::replace(&mut st.phase, PreWakePhase::Done) {
+                    PreWakePhase::SendInitial(wake_handle) => {
+                        st.phase = PreWakePhase::WaitingWake(wake_handle);
+                        if let Some(frame) = keepalive::make_pre_wake_keepalive_frame(
+                            st.mode,
+                            &st.path,
+                            st.pre_id.as_deref(),
+                            st.created_ts,
+                            &st.display_model,
+                            true,
+                        ) {
+                            return Some((Ok::<Bytes, axum::Error>(frame), st));
+                        }
+                    }
+                    PreWakePhase::WaitingWake(mut handle) => {
+                        match tokio::time::timeout(keepalive::SSE_KEEPALIVE_INTERVAL, &mut handle)
+                            .await
+                        {
+                            Err(_) => {
+                                st.phase = PreWakePhase::WaitingWake(handle);
+                                if let Some(frame) = keepalive::make_pre_wake_keepalive_frame(
+                                    st.mode,
+                                    &st.path,
+                                    st.pre_id.as_deref(),
+                                    st.created_ts,
+                                    &st.display_model,
+                                    false,
+                                ) {
+                                    return Some((Ok(frame), st));
+                                }
+                            }
+                            Ok(wake_res) => {
+                                match wake_res {
+                                    Ok(Ok(())) => {}
+                                    Ok(Err(err)) => {
+                                        st.dc_guard.disarm();
+                                        let et = if st.path.starts_with(MESSAGES_PATH)
+                                            && err.http_status >= 500
+                                        {
+                                            "api_error"
+                                        } else {
+                                            err.error_type.as_str()
+                                        };
+                                        return Some((
+                                            Ok(keepalive::format_sse_error_frame(
+                                                &st.path,
+                                                et,
+                                                &err.message,
+                                            )),
+                                            st,
+                                        ));
+                                    }
+                                    Err(_) => {
+                                        st.dc_guard.disarm();
+                                        return Some((
+                                            Ok(keepalive::format_sse_error_frame(
+                                                &st.path,
+                                                "server_error",
+                                                "model wake failed",
+                                            )),
+                                            st,
+                                        ));
+                                    }
+                                }
+                                st.state.sync_models().await;
+                                let Some(raw) = st.raw.take() else { return None };
+                                let Some(parts) = st.parts.take() else { return None };
+                                let Some(json) = st.json.take() else { return None };
+                                let Some(next_mw) = st.next.take() else { return None };
+                                let (ctx_inner, req_inner) = match prepare_and_build_ctx(
+                                    &st.state,
+                                    &st.path,
+                                    raw,
+                                    parts,
+                                    json,
+                                    &st.resolved_model_id,
+                                    st.changed,
+                                    Some(st.outer_ctx.cancelled.clone()),
+                                    Some(&st.outer_ctx),
+                                )
+                                .await
+                                {
+                                    Ok(v) => v,
+                                    Err(err_resp) => {
+                                        st.dc_guard.disarm();
+                                        let (et, msg) =
+                                            extract_error_fields_for_sse(err_resp).await;
+                                        return Some((
+                                            Ok(keepalive::format_sse_error_frame(
+                                                &st.path, &et, &msg,
+                                            )),
+                                            st,
+                                        ));
+                                    }
+                                };
+                                let resp = {
+                                    let _tbl_guard = CtxTableGuard(ctx_inner.id);
+                                    CURRENT
+                                        .scope(ctx_inner.clone(), next_mw.run(req_inner))
+                                        .await
+                                };
+                                let resp = match finish_sse_error_check(&st.path, &ctx_inner, resp)
+                                    .await
+                                {
+                                    Ok(r) => r,
+                                    Err((et, msg)) => {
+                                        st.dc_guard.disarm();
+                                        return Some((
+                                            Ok(keepalive::format_sse_error_frame(
+                                                &st.path, &et, &msg,
+                                            )),
+                                            st,
+                                        ));
+                                    }
+                                };
+                                match keepalive::build_adapted_sse_stream(
+                                    st.state.clone(),
+                                    st.path.clone(),
+                                    ctx_inner,
+                                    st.echo_model.clone(),
+                                    st.display_model.clone(),
+                                    st.mode,
+                                    resp.into_body(),
+                                    st.pre_id.take(),
+                                    true,
+                                )
+                                .await
+                                {
+                                    Ok(adapted) => {
+                                        st.dc_guard.disarm();
+                                        st.phase = PreWakePhase::Forwarding(adapted);
+                                    }
+                                    Err(err) => {
+                                        st.dc_guard.disarm();
+                                        let et = if st.path.starts_with(MESSAGES_PATH)
+                                            && err.http_status >= 500
+                                        {
+                                            "api_error"
+                                        } else {
+                                            err.error_type.as_str()
+                                        };
+                                        return Some((
+                                            Ok(keepalive::format_sse_error_frame(
+                                                &st.path,
+                                                et,
+                                                &err.message,
+                                            )),
+                                            st,
+                                        ));
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    PreWakePhase::Forwarding(mut adapted) => {
+                        if let Some(item) = adapted.next().await {
+                            st.phase = PreWakePhase::Forwarding(adapted);
+                            return Some((item, st));
+                        }
+                        return None;
+                    }
+                    PreWakePhase::Done => return None,
+                }
             }
-            Ok(None) => None,
-            Err(err) => return miv_error_response(&path, &err),
-        }
-    } else {
-        None
-    };
-    let smg_body = if smg_changed {
-        Bytes::from(serde_json::to_vec(&smg_json).unwrap_or_else(|_| miv_body.to_vec()))
-    } else {
-        miv_body.clone()
-    };
+        });
 
-    let is_stream = json.get("stream").and_then(Value::as_bool).unwrap_or(false);
-    let keepalive_mode =
-        KeepaliveMode::from_config(state.bridge.server_config().effective_keepalive_mode());
+        let mut resp = Response::new(Body::from_stream(body_stream));
+        *resp.status_mut() = StatusCode::OK;
+        resp.headers_mut().insert(
+            header::CONTENT_TYPE,
+            HeaderValue::from_static("text/event-stream; charset=utf-8"),
+        );
+        resp.headers_mut()
+            .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-cache"));
+        resp.headers_mut().insert(
+            header::HeaderName::from_static("x-accel-buffering"),
+            HeaderValue::from_static("no"),
+        );
+        return resp;
+    }
 
-    parts.headers.remove(header::CONTENT_LENGTH);
-    let mut miv_headers = parts.headers.clone();
-    parts.headers.remove("x-miv-inherited-session");
-    let ctx = Arc::new(ReqCtx {
-        path: path.clone(),
-        headers: std::mem::take(&mut miv_headers),
-        body: miv_body,
+    let (ctx, req) = match prepare_and_build_ctx(
+        &state,
+        &path,
+        raw,
+        parts,
         json,
-        prompt_token_ids,
-        resolved_messages_json,
-        resp_headers: Mutex::new(Vec::new()),
-        prepared_session: Mutex::new(None),
-        l3_turn: Mutex::new(None),
-        error: Mutex::new(None),
-        stream_error: Mutex::new(None),
-        stream_handle: Mutex::new(None),
-        aborted: AtomicBool::new(false),
-        l3_capture_enabled: AtomicBool::new(false),
-        has_error: AtomicBool::new(false),
-    });
-    let req = Request::from_parts(parts, Body::from(smg_body));
+        &resolved_model_id,
+        changed,
+        None,
+        None,
+    )
+    .await
+    {
+        Ok(v) => v,
+        Err(err_resp) => return err_resp,
+    };
 
     if !is_stream {
         let state_inner = state.clone();
@@ -1305,110 +1928,29 @@ pub async fn inference_ctx_layer(
         let ctx_inner = ctx.clone();
         let echo_inner = echo_model.clone();
         let fut = async move {
-            let mut resp = CURRENT.scope(ctx_inner.clone(), next.run(req)).await;
-            if let Ok(mut t) = table().lock() {
-                t.remove(&key_of(&ctx_inner));
-            }
-            if let Some(err) = ctx_inner.error.lock().ok().and_then(|mut e| e.take()) {
-                return miv_error_response(&path_inner, &err);
-            }
-            if let Some(msg) = ctx_inner
-                .stream_error
-                .lock()
-                .ok()
-                .and_then(|mut g| g.take())
-            {
-                let err = StructuredError {
-                    http_status: 500,
-                    error_type: if path_inner.starts_with(MESSAGES_PATH) {
-                        "api_error"
-                    } else {
-                        "server_error"
-                    }
-                    .into(),
-                    error_code: "generation_failed".into(),
-                    error_param: String::new(),
-                    message: msg,
-                    retry_after_1s: false,
-                };
-                return miv_error_response(&path_inner, &err);
-            }
-            if let Ok(hs) = ctx_inner.resp_headers.lock() {
-                for (k, v) in hs.iter() {
-                    if let Ok(hv) = HeaderValue::from_str(v) {
-                        resp.headers_mut().insert(*k, hv);
-                    }
-                }
-            }
-            if path_inner.starts_with(MESSAGES_PATH) && resp.status().as_u16() >= 400 {
-                return ensure_anthropic_error_envelope(resp).await;
-            }
-            let has_l3_turn = matches!(path_inner.as_str(), CHAT_PATH | MESSAGES_PATH)
-                && ctx_inner.l3_turn.lock().ok().is_some_and(|g| g.is_some());
-            if resp.status() == StatusCode::OK
-                && (path_inner == RESPONSES_PATH || echo_inner.is_some() || has_l3_turn)
-            {
-                let (mut rparts, rbody) = resp.into_parts();
-                let Ok(bytes) = to_bytes(rbody, MAX_INFERENCE_BODY_BYTES).await else {
-                    return openai_error_response(
-                        StatusCode::INTERNAL_SERVER_ERROR,
-                        "response body read failed",
-                        "server_error",
-                        None,
-                        None,
-                    );
-                };
-                let mut out_bytes = bytes;
-                if let Ok(mut v) = serde_json::from_slice::<Value>(&out_bytes) {
-                    if has_l3_turn {
-                        record_l3_from_response_json(&state_inner, &path_inner, &ctx_inner, &v);
-                    }
-                    let mut body_mutated = false;
-                    if path_inner == RESPONSES_PATH {
-                        if let Some(id) = v.get("id").and_then(Value::as_str) {
-                            if let Some(ps) =
-                                ctx_inner.prepared_session.lock().ok().and_then(|g| g.clone())
-                            {
-                                if let Ok(mut rs) = state_inner.response_sessions.lock() {
-                                    rs.insert(id.to_string(), ps);
-                                }
-                            }
-                            if let Some(em) = echo_inner.as_ref() {
-                                if let Ok(mut rm) = state_inner.response_models.lock() {
-                                    rm.insert(id.to_string(), em.clone());
-                                }
-                            }
-                            if ctx_inner.json.get("store").and_then(Value::as_bool) != Some(false) {
-                                let n = state_inner
-                                    .responses_store_count
-                                    .fetch_add(1, Ordering::AcqRel)
-                                    + 1;
-                                state_inner.bridge.set_responses_store_count(n);
-                            }
-                        }
-                    }
-                    if let Some(em) = echo_inner.as_deref() {
-                        body_mutated |= keepalive::rewrite_model_in_json(&mut v, em);
-                    }
-                    if body_mutated {
-                        if let Ok(vec) = serde_json::to_vec(&v) {
-                            rparts.headers.remove(header::CONTENT_LENGTH);
-                            out_bytes = Bytes::from(vec);
-                        }
-                    }
-                }
-                resp = Response::from_parts(rparts, Body::from(out_bytes));
-            }
-            resp
+            let resp = {
+                let _tbl_guard = CtxTableGuard(ctx_inner.id);
+                CURRENT.scope(ctx_inner.clone(), next.run(req)).await
+            };
+            finish_non_stream_response(
+                &state_inner,
+                &path_inner,
+                &ctx_inner,
+                echo_inner.as_deref(),
+                resp,
+            )
+            .await
         };
         return keepalive::run_with_json_keepalive(state, path, ctx, keepalive_mode, fut).await;
     }
 
-    let mut resp = CURRENT.scope(ctx.clone(), next.run(req)).await;
-    if let Ok(mut t) = table().lock() {
-        t.remove(&key_of(&ctx));
-    }
+    let mut dc_guard = DisconnectCancelGuard::new(ctx.clone());
+    let mut resp = {
+        let _tbl_guard = CtxTableGuard(ctx.id);
+        CURRENT.scope(ctx.clone(), next.run(req)).await
+    };
     if let Some(err) = ctx.error.lock().ok().and_then(|mut e| e.take()) {
+        dc_guard.disarm();
         return miv_error_response(&path, &err);
     }
     if let Ok(hs) = ctx.resp_headers.lock() {
@@ -1419,6 +1961,7 @@ pub async fn inference_ctx_layer(
         }
     }
     if path.starts_with(MESSAGES_PATH) && resp.status().as_u16() >= 400 {
+        dc_guard.disarm();
         return ensure_anthropic_error_envelope(resp).await;
     }
     match keepalive::wrap_sse_response(
@@ -1432,8 +1975,14 @@ pub async fn inference_ctx_layer(
     )
     .await
     {
-        Ok(sse_resp) => sse_resp,
-        Err(err) => miv_error_response(&path, &err),
+        Ok(sse_resp) => {
+            dc_guard.disarm();
+            sse_resp
+        }
+        Err(err) => {
+            dc_guard.disarm();
+            miv_error_response(&path, &err)
+        }
     }
 }
 
@@ -1452,6 +2001,17 @@ pub struct ChatParams {
     pub has_constraint: bool,
     pub best_effort_json: bool,
     pub schema_hint: Option<String>,
+    pub cancel_flag: Option<Arc<AtomicBool>>,
+}
+
+unsafe extern "C" fn chat_is_cancelled_cb(ctx: *const std::ffi::c_void) -> bool {
+    if ctx.is_null() {
+        return false;
+    }
+    // SAFETY: `cancel_ctx` borrows `self.cancel_flag`'s `AtomicBool` for the
+    // duration of the synchronous `with_c` FFI call.
+    let flag = unsafe { &*(ctx.cast::<AtomicBool>()) };
+    flag.load(Ordering::Acquire)
 }
 
 impl ChatParams {
@@ -1495,6 +2055,7 @@ impl ChatParams {
             has_constraint,
             best_effort_json: false,
             schema_hint: None,
+            cancel_flag: None,
         })
     }
 
@@ -1506,6 +2067,13 @@ impl ChatParams {
         let (tools, tools_len) = s(&self.tools_json);
         let (instr, instr_len) = s(&self.instructions);
         let (hint, hint_len) = s(&self.schema_hint);
+        let (is_cancelled, cancel_ctx) = match self.cancel_flag.as_ref() {
+            Some(flag) => (
+                Some(chat_is_cancelled_cb as unsafe extern "C" fn(*const std::ffi::c_void) -> bool),
+                Arc::as_ptr(flag).cast(),
+            ),
+            None => (None, ptr::null()),
+        };
         let p = MivChatRequestParams {
             model_id: ptr::null(),
             model_id_len: 0,
@@ -1535,8 +2103,8 @@ impl ChatParams {
             schema_hint: hint,
             schema_hint_len: hint_len,
             default_max_tokens: 0,
-            is_cancelled: None,
-            cancel_ctx: ptr::null(),
+            is_cancelled,
+            cancel_ctx,
         };
         f(&p)
     }
@@ -2108,19 +2676,19 @@ pub async fn handle_get_response(
     State(state): State<Arc<GatewayAppState>>,
     Path(id): Path<String>,
 ) -> Response<Body> {
-    if state.deleted_responses.lock().ok().is_some_and(|d| d.contains(&id)) {
+    if state.deleted_responses.lock().ok().is_some_and(|mut d| d.contains(&id)) {
         return openai_error_response(StatusCode::NOT_FOUND, &format!("Response '{id}' not found"), "not_found_error", Some("response_not_found"), None);
     }
     if let Some(active) = state.active_responses.lock().ok().and_then(|m| m.get(&id).cloned()) {
         let status = if active.cancelled_via_api.load(Ordering::Acquire) { "cancelled" } else { "in_progress" };
         return json_status_response(StatusCode::OK, &active.snapshot(status));
     }
-    if let Some(cancelled) = state.cancelled_responses.lock().ok().and_then(|m| m.get(&id).cloned()) {
+    if let Some(cancelled) = state.cancelled_responses.lock().ok().and_then(|mut m| m.get_cloned(&id)) {
         return json_status_response(StatusCode::OK, &cancelled);
     }
     if let Some(plane) = state.plane() {
         if let Ok(Some(stored)) = plane.response_storage().get_response(&ResponseId::from(id.as_str())).await {
-            if let Some(em) = state.response_models.lock().ok().and_then(|m| m.get(&id).cloned()) {
+            if let Some(em) = state.response_models.lock().ok().and_then(|mut m| m.get_cloned(&id)) {
                 let mut payload = stored.raw_response.clone();
                 keepalive::rewrite_model_in_json(&mut payload, &em);
                 return json_status_response(StatusCode::OK, &payload);
@@ -2137,7 +2705,7 @@ pub async fn handle_cancel_response(
     State(state): State<Arc<GatewayAppState>>,
     Path(id): Path<String>,
 ) -> Response<Body> {
-    if state.deleted_responses.lock().ok().is_some_and(|d| d.contains(&id)) {
+    if state.deleted_responses.lock().ok().is_some_and(|mut d| d.contains(&id)) {
         return openai_error_response(StatusCode::NOT_FOUND, &format!("Response '{id}' not found"), "not_found_error", Some("response_not_found"), None);
     }
     if let Some(active) = state.active_responses.lock().ok().and_then(|m| m.get(&id).cloned()) {
@@ -2149,7 +2717,7 @@ pub async fn handle_cancel_response(
         active.cancel();
         return json_status_response(StatusCode::OK, &snap);
     }
-    if let Some(cancelled) = state.cancelled_responses.lock().ok().and_then(|m| m.get(&id).cloned()) {
+    if let Some(cancelled) = state.cancelled_responses.lock().ok().and_then(|mut m| m.get_cloned(&id)) {
         return json_status_response(StatusCode::OK, &cancelled);
     }
     if let Some(plane) = state.plane() {
@@ -2178,18 +2746,12 @@ pub async fn handle_delete_response(
         let rid = ResponseId::from(id.as_str());
         if let Ok(Some(_)) = plane.response_storage().get_response(&rid).await {
             let _ = plane.response_storage().delete_response(&rid).await;
-            let _ = state
-                .responses_store_count
-                .fetch_update(Ordering::AcqRel, Ordering::Acquire, |c| Some(c.saturating_sub(1)));
-            state
-                .bridge
-                .set_responses_store_count(state.responses_store_count.load(Ordering::Acquire));
             found = true;
         }
     }
     if found {
         if let Ok(mut d) = state.deleted_responses.lock() {
-            d.insert(id.clone());
+            d.insert(id.clone(), ());
         }
         return json_status_response(StatusCode::OK, &json!({"id": id, "object": "response.deleted", "deleted": true}));
     }
@@ -2456,5 +3018,27 @@ mod tests {
                 .and_then(|v| v.to_str().ok()),
             Some("1")
         );
+    }
+
+    #[test]
+    fn req_ctx_monotonic_id_and_table_guard_cleanup() {
+        let h = HeaderMap::new();
+        let c1 = Arc::new(ReqCtx::new_wake_placeholder(CHAT_PATH, &h, false));
+        let c2 = Arc::new(ReqCtx::new_wake_placeholder(CHAT_PATH, &h, false));
+        assert!(c2.id > c1.id);
+
+        {
+            let _g = CtxTableGuard(c1.id);
+            table().lock().unwrap().insert(c1.id, c1.clone());
+            let mut md = MetadataMap::new();
+            md.insert(CTX_METADATA_KEY, MetadataValue::from(c1.id));
+            assert!(ctx_from_metadata(&md).is_some());
+        }
+        let mut md = MetadataMap::new();
+        md.insert(CTX_METADATA_KEY, MetadataValue::from(c1.id));
+        assert!(ctx_from_metadata(&md).is_none());
+
+        c1.cancel();
+        assert!(c1.cancelled.load(Ordering::Acquire));
     }
 }

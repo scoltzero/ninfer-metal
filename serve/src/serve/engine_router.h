@@ -109,6 +109,7 @@ public:
                                      std::string supersede_key = {});
   bool cancel(std::uint64_t request_id);
   bool stop_generation(std::uint64_t request_id);
+  std::size_t abort_active_requests(std::string_view reason);
   void stop();
 
   void set_activity_callback(ActivityCallback cb);
@@ -142,6 +143,8 @@ private:
   void demux_loop();
   void dispatch_event(TokenEvent event);
   void fail_all_streams(std::string_view error_msg);
+  std::size_t fail_active_streams_impl(std::string_view error_msg,
+                                       bool cancel_backend);
   void notify_activity_changed();
   void finalize_request_speed_metrics_locked(
       RequestStream::State &state, EventKind terminal_kind,

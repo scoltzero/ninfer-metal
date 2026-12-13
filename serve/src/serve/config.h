@@ -210,6 +210,7 @@ struct ServeConfig {
   std::string api_key;
   bool cors = true;
   bool allow_empty = false;
+  bool allow_unauthenticated_lan = false;
   std::string sse_keepalive_mode = "chunk"; // "chunk" | "comment" | "off"
   std::uint64_t max_audio_upload_mb = 100;
   std::vector<std::string> server_aliases;
@@ -427,6 +428,14 @@ ModelServeConfig resolve_dynamic_model_config(
 
 // Resolves total server-wide UMA memory budget cap in bytes (0 = auto).
 std::uint64_t resolve_total_memory_budget_bytes(const ServeConfig &config);
+
+// Returns true when `host` refers to a loopback address only.
+[[nodiscard]] bool is_loopback_bind_host(std::string_view host) noexcept;
+
+// Refuses non-loopback binds without API/admin authentication unless
+// `config.allow_unauthenticated_lan` (or OMLX_M5_ALLOW_UNAUTHENTICATED_LAN=1) is set.
+[[nodiscard]] bool validate_bind_auth_safety(const ServeConfig &config,
+                                             std::string *error_out = nullptr);
 
 // Canonical ANE request for both the load plan and the App's model description.
 PrefillAneMode configured_prefill_ane_mode(const ModelServeConfig &model) noexcept;

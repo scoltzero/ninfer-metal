@@ -389,6 +389,12 @@ final class CoreService: ObservableObject {
         args.append("--allow-empty")
         args += MIVManagement.launchArguments()
         var childEnv = try managementEnvironment(for: settings)
+        if settings.allowLAN && apiKey.isEmpty {
+            let access = (try? MIVManagement.access()) ?? MIVAccess()
+            if access.mode != "open" && access.master.isEmpty && access.keys.isEmpty {
+                throw CoreFailure("启用局域网访问前请先在访问控制中配置 API Key 或显式选择开放访问策略。")
+            }
+        }
         let adminToken = UUID().uuidString.replacingOccurrences(of: "-", with: "")
             + UUID().uuidString.replacingOccurrences(of: "-", with: "")
         childEnv["MIV_ADMIN_TOKEN"] = adminToken
@@ -464,9 +470,11 @@ final class CoreService: ObservableObject {
     }
 
     func clearRuntimeCache() async throws -> Int64 {
+        if settings.mode == .managed {
+            return try await adminConnection().clearCache()
+        }
         guard let base = browserURL else { throw CoreFailure("服务地址无效。") }
-        let key = settings.mode == .managed && apiKey.isEmpty ? MIVManagement.localMasterKey() : apiKey
-        return try await CoreConnection(base: base, key: key).clearCache()
+        return try await CoreConnection(base: base, key: apiKey).clearCache()
     }
 
     private static func checkPort(_ port: Int, host: String) throws {

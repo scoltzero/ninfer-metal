@@ -82,6 +82,9 @@ public:
   ~LocalEngineBackend() override = default;
 
   [[nodiscard]] std::uint64_t submit(SubmitRequest request) override {
+    if (const auto err = engine_->gpu_fault_error(); !err.empty()) {
+      throw std::runtime_error("Metal GPU fault: " + err);
+    }
     return engine_->submit(std::move(request));
   }
 
@@ -99,10 +102,18 @@ public:
   }
 
   [[nodiscard]] CapacityReport capacity() const override {
+    if (const auto err = engine_->gpu_fault_error(); !err.empty()) {
+      throw std::runtime_error("Metal GPU fault: " + err);
+    }
     return engine_->capacity();
   }
 
-  [[nodiscard]] StatsReport stats() const override { return engine_->stats(); }
+  [[nodiscard]] StatsReport stats() const override {
+    if (const auto err = engine_->gpu_fault_error(); !err.empty()) {
+      throw std::runtime_error("Metal GPU fault: " + err);
+    }
+    return engine_->stats();
+  }
 
   [[nodiscard]] TrimCacheReport
   trim_cache(std::uint64_t target_free_bytes = 0) override {

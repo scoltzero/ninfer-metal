@@ -31,6 +31,7 @@ public:
   [[nodiscard]] CapacityReport capacity() const;
   [[nodiscard]] StatsReport stats() const;
   [[nodiscard]] std::uint64_t resident_memory_bytes() const;
+  [[nodiscard]] std::string gpu_fault_error() const;
   [[nodiscard]] TrimCacheReport trim_cache(std::uint64_t target_free_bytes = 0);
   void set_scheduler_hint(const SchedulerHint &hint);
   [[nodiscard]] bool reload_lora(const std::string &lora_adapter,

@@ -467,6 +467,7 @@ extern "C" {
         on_event: unsafe extern "C" fn(*mut c_void, *const MivStreamEventView) -> bool,
         on_done: Option<unsafe extern "C" fn(*mut c_void)>,
     ) -> i32;
+    #[cfg_attr(test, allow(dead_code))]
     pub fn miv_stream_cancel(stream: *mut MivStreamHandle);
     pub fn miv_stream_destroy(stream: *mut MivStreamHandle);
 
@@ -610,6 +611,10 @@ pub struct LoadedModelMetadata {
     pub thinking_key_name: Option<String>,
     #[serde(default)]
     pub think_in_prefill: bool,
+    #[serde(default)]
+    pub think_open_tag: String,
+    #[serde(default)]
+    pub think_close_tag: String,
     #[serde(default)]
     pub native_reasoning_effort_values: Vec<String>,
     #[serde(default)]
@@ -1226,7 +1231,10 @@ pub struct OwnedStreamEvent {
 impl StreamHandle {
 
     pub fn cancel(&self) {
-        unsafe { miv_stream_cancel(self.raw) }
+        #[cfg(not(test))]
+        unsafe {
+            miv_stream_cancel(self.raw);
+        }
     }
 
 
@@ -1243,7 +1251,10 @@ impl StreamHandle {
 impl Drop for StreamHandle {
     fn drop(&mut self) {
         if !self.raw.is_null() {
-            unsafe { miv_stream_destroy(self.raw) };
+            #[cfg(not(test))]
+            unsafe {
+                miv_stream_destroy(self.raw);
+            }
             self.raw = ptr::null_mut();
         }
     }

@@ -718,6 +718,130 @@ pub fn create_stop_decoder(
     builder.build()
 }
 
+/// Applies string stop sequences to text that has already passed through reasoning extraction.
+pub(crate) fn find_earliest_post_reasoning_stop<'a>(
+    haystack: &str,
+    hidden_stops: &'a [String],
+    visible_stops: &'a [String],
+) -> Option<(usize, &'a str, bool)> {
+    let mut best: Option<(usize, &'a str, bool)> = None;
+    for (pat, visible) in hidden_stops
+        .iter()
+        .map(|s| (s, false))
+        .chain(visible_stops.iter().map(|s| (s, true)))
+    {
+        if pat.is_empty() {
+            continue;
+        }
+        if let Some(pos) = haystack.find(pat.as_str()) {
+            if best.is_none_or(|(bp, bpat, _)| pos < bp || (pos == bp && pat.len() > bpat.len())) {
+                best = Some((pos, pat.as_str(), visible));
+            }
+        }
+    }
+    best
+}
+
+pub(crate) fn apply_post_reasoning_stops(
+    text: &mut String,
+    hidden_stops: &[String],
+    visible_stops: &[String],
+) -> Option<String> {
+    let (pos, pat, visible) = find_earliest_post_reasoning_stop(text, hidden_stops, visible_stops)?;
+    let matched = pat.to_string();
+    let keep_end = if visible { pos + pat.len() } else { pos };
+    text.truncate(keep_end);
+    Some(matched)
+}
+
+#[derive(Debug, Clone)]
+pub(crate) struct PostReasoningStopMatcher {
+    hidden_stops: Vec<String>,
+    visible_stops: Vec<String>,
+    buffer: String,
+    stopped: bool,
+}
+
+impl PostReasoningStopMatcher {
+    pub(crate) fn new(stop: Option<&StringOrArray>, no_stop_trim: bool) -> Option<Self> {
+        let mut stops: Vec<String> = match stop {
+            Some(StringOrArray::String(s)) if !s.is_empty() => vec![s.clone()],
+            Some(StringOrArray::Array(arr)) => {
+                arr.iter().filter(|s| !s.is_empty()).cloned().collect()
+            }
+            _ => Vec::new(),
+        };
+        if stops.is_empty() {
+            return None;
+        }
+        let (hidden_stops, visible_stops) = if no_stop_trim {
+            (Vec::new(), std::mem::take(&mut stops))
+        } else {
+            (stops, Vec::new())
+        };
+        Some(Self {
+            hidden_stops,
+            visible_stops,
+            buffer: String::new(),
+            stopped: false,
+        })
+    }
+
+    pub(crate) fn push(&mut self, delta: &str) -> (String, Option<String>) {
+        if self.stopped {
+            return (String::new(), None);
+        }
+        self.buffer.push_str(delta);
+        if let Some((pos, pat, visible)) = find_earliest_post_reasoning_stop(
+            &self.buffer,
+            &self.hidden_stops,
+            &self.visible_stops,
+        ) {
+            let matched = pat.to_string();
+            let keep_end = if visible { pos + pat.len() } else { pos };
+            let out = self.buffer[..keep_end].to_string();
+            self.buffer.clear();
+            self.stopped = true;
+            return (out, Some(matched));
+        }
+
+        let buf = self.buffer.as_bytes();
+        let mut max_hold = 0usize;
+        if let Some(&last) = buf.last() {
+            for pat in self.hidden_stops.iter().chain(&self.visible_stops) {
+                let p = pat.as_bytes();
+                let max_k = p.len().saturating_sub(1).min(buf.len());
+                for k in (max_hold + 1..=max_k).rev() {
+                    if p[k - 1] == last
+                        && pat.is_char_boundary(k)
+                        && self.buffer.is_char_boundary(buf.len() - k)
+                        && buf.ends_with(&p[..k])
+                    {
+                        max_hold = k;
+                        break;
+                    }
+                }
+            }
+        }
+        let emit_end = self.buffer.len() - max_hold;
+        let out = self.buffer[..emit_end].to_string();
+        self.buffer.drain(..emit_end);
+        (out, None)
+    }
+
+    pub(crate) fn flush(&mut self) -> String {
+        if self.stopped {
+            self.buffer.clear();
+            return String::new();
+        }
+        std::mem::take(&mut self.buffer)
+    }
+
+    pub(crate) fn has_buffered(&self) -> bool {
+        !self.stopped && !self.buffer.is_empty()
+    }
+}
+
 /// Parse tool calls from JSON schema constrained response
 pub(crate) fn parse_json_schema_response(
     processed_text: &str,

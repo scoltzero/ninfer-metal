@@ -49,6 +49,9 @@ pub fn rewrite_legacy_alias_path(path: &str) -> Option<String> {
     if path == "/detokenize" {
         return Some("/v1/detokenize".to_string());
     }
+    if path == "/rerank" {
+        return Some("/v1/rerank".to_string());
+    }
     for base in ["/messages", "/responses"] {
         if path == base || path.strip_prefix(base).is_some_and(|r| r.starts_with('/')) {
             return Some(format!("/v1{path}"));
@@ -216,6 +219,10 @@ mod tests {
         assert_eq!(
             rewrite_legacy_alias_path("/detokenize").as_deref(),
             Some("/v1/detokenize")
+        );
+        assert_eq!(
+            rewrite_legacy_alias_path("/rerank").as_deref(),
+            Some("/v1/rerank")
         );
         assert_eq!(
             rewrite_legacy_alias_path("/messages").as_deref(),

@@ -10,8 +10,7 @@
 
 # Large local checkpoints and independently versioned upstream repositories.
 /models/
-/ninfer/
-/TensorFold/
+/references/
 
 # Monorepo-tracked omlx/ runtime, virtualenv, cache, and build artifacts.
 omlx/.venv/

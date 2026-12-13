@@ -301,6 +301,17 @@ impl StopSequenceDecoder {
         self.matched_stop.as_deref()
     }
 
+    /// Removes string stop sequences so the decoder enforces only token stops
+    /// (EOS / `stop_token_ids`), returning `(hidden_stops, visible_stops)`.
+    pub fn take_string_stops(&mut self) -> (Vec<String>, Vec<String>) {
+        let hidden = std::mem::take(&mut self.config.stop_sequences);
+        let visible = std::mem::take(&mut self.config.visible_stop_sequences);
+        self.aho_corasick = None;
+        self.visible_boundary_idx = 0;
+        self.token_only = true;
+        (hidden, visible)
+    }
+
     /// Reset the decoder state
     pub fn reset(&mut self) {
         self.jail_buffer.clear();

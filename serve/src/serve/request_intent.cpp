@@ -426,13 +426,30 @@ ThinkingCapabilities
 resolve_model_thinking_capabilities(const ChatTemplate *chat_template,
                                     const Tokenizer *tokenizer) {
   ThinkingCapabilities caps;
+  std::string_view open_tag = "<think>";
+  std::string_view close_tag = "</think>";
   if (chat_template != nullptr) {
     caps = chat_template->metadata().thinking;
+    if (!chat_template->metadata().think_open_tag.empty()) {
+      open_tag = chat_template->metadata().think_open_tag;
+    }
+    if (!chat_template->metadata().think_close_tag.empty()) {
+      close_tag = chat_template->metadata().think_close_tag;
+    }
   }
   if (!caps.supports_thinking_budget && tokenizer != nullptr) {
+    auto has_tag = [&](std::string_view tag) {
+      if (tokenizer->lookup_token_id(tag).has_value()) {
+        return true;
+      }
+      EncodeOptions enc;
+      enc.parse_added_tokens = true;
+      return !tokenizer->encode(tag, enc).empty();
+    };
     caps.supports_thinking_budget =
-        tokenizer->lookup_token_id("<think>").has_value() &&
-        tokenizer->lookup_token_id("</think>").has_value();
+        (has_tag(open_tag) && has_tag(close_tag)) ||
+        (tokenizer->lookup_token_id("<think>").has_value() &&
+         tokenizer->lookup_token_id("</think>").has_value());
   }
   if (caps.mode == ThinkingControlMode::None) {
     if (caps.reasoning_effort.supported) {

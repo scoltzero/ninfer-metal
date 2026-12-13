@@ -18,7 +18,10 @@ const THINK_OPEN_TAGS: &[&str] = &[
     "<think>",
     "<mm:think>",
     "<think:opensource>",
+    "<|channel>thought\n",
     "<|channel>thought",
+    "<seed:think>",
+    "<thought>",
     "<|thought|>",
 ];
 
@@ -27,6 +30,8 @@ const THINK_CLOSE_TAGS: &[&str] = &[
     "</mm:think>",
     "</think:opensource>",
     "<channel|>",
+    "</seed:think>",
+    "</thought>",
     "<|end_thought|>",
 ];
 
@@ -212,12 +217,17 @@ impl MivQwen3ReasoningParser {
             "<think>",
             "<mm:think>",
             "<think:opensource>",
+            "<|channel>thought\n",
             "<|channel>thought",
+            "<seed:think>",
+            "<thought>",
             "<|thought|>",
             "</think>",
             "</mm:think>",
             "</think:opensource>",
             "<channel|>",
+            "</seed:think>",
+            "</thought>",
             "<|end_thought|>",
         ]
     }
@@ -228,6 +238,8 @@ impl MivQwen3ReasoningParser {
             "</mm:think>",
             "</think:opensource>",
             "<channel|>",
+            "</seed:think>",
+            "</thought>",
             "<|end_thought|>",
             "<tool_call>",
             "<｜DSML｜tool_calls>",

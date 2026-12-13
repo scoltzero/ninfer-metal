@@ -64,6 +64,8 @@ impl ResponseProcessor {
         model: &str,
         tokenizer: &Arc<dyn Tokenizer>,
         stop_decoder: &mut StopSequenceDecoder,
+        hidden_stops: &[String],
+        visible_stops: &[String],
         history_tool_calls_count: usize,
         reasoning_parser_available: bool,
         tool_parser_available: bool,
@@ -135,6 +137,18 @@ impl ResponseProcessor {
                         warn!("Reasoning parsing error, skipping parsing: {e}");
                     }
                 }
+            }
+        }
+
+        let mut post_matched_stop: Option<String> = None;
+        if (!hidden_stops.is_empty() || !visible_stops.is_empty())
+            && !unclosed_miv_reasoning
+        {
+            if let Some(matched) =
+                utils::apply_post_reasoning_stops(&mut processed_text, hidden_stops, visible_stops)
+            {
+                stopped = true;
+                post_matched_stop = Some(matched);
             }
         }
 
@@ -214,9 +228,9 @@ impl ResponseProcessor {
 
         // When the local decoder matched a stop string, surface it (the engine
         // reports no stop_reason over the ZMQ path); otherwise use the engine's.
-        let matched_stop = stop_decoder
-            .matched_stop()
-            .map(|s| serde_json::Value::String(s.to_string()))
+        let matched_stop = post_matched_stop
+            .or_else(|| stop_decoder.matched_stop().map(String::from))
+            .map(serde_json::Value::String)
             .or_else(|| complete.matched_stop_json());
 
         // Step 4: Convert output logprobs if present
@@ -296,6 +310,13 @@ impl ResponseProcessor {
             tracing::debug!("No tool parser found for model '{model}', skipping tool call parsing");
         }
 
+        let (hidden_stops, visible_stops) =
+            if chat_request.separate_reasoning && reasoning_parser_available {
+                stop_decoder.take_string_stops()
+            } else {
+                (Vec::new(), Vec::new())
+            };
+
         // Process all choices
         let mut choices = Vec::new();
         for (index, complete) in all_responses.iter().enumerate() {
@@ -307,6 +328,8 @@ impl ResponseProcessor {
                     model,
                     &tokenizer,
                     stop_decoder,
+                    &hidden_stops,
+                    &visible_stops,
                     history_tool_calls_count,
                     reasoning_parser_available,
                     tool_parser_available,
@@ -597,6 +620,12 @@ impl ResponseProcessor {
             tracing::debug!("No tool parser found for model '{model}', skipping tool call parsing");
         }
 
+        let (hidden_stops, visible_stops) = if reasoning_parser_available {
+            stop_decoder.take_string_stops()
+        } else {
+            (Vec::new(), Vec::new())
+        };
+
         // Decode tokens through stop decoder
         stop_decoder.reset();
         let outputs = stop_decoder
@@ -671,6 +700,17 @@ impl ResponseProcessor {
                         warn!("Reasoning parsing error, skipping parsing: {e}");
                     }
                 }
+            }
+        }
+
+        let mut post_matched_stop: Option<String> = None;
+        if (!hidden_stops.is_empty() || !visible_stops.is_empty())
+            && !unclosed_miv_reasoning
+        {
+            if let Some(matched) =
+                utils::apply_post_reasoning_stops(&mut processed_text, &hidden_stops, &visible_stops)
+            {
+                post_matched_stop = Some(matched);
             }
         }
 
@@ -779,11 +819,13 @@ impl ResponseProcessor {
         // A local stop-decoder match takes precedence over the engine's reason
         // (the backend has no stop-string detection over ZMQ), surfacing the
         // matched sequence for a StopSequence result.
-        let stop_sequence = stop_decoder.matched_stop().map(String::from).or_else(|| {
-            complete
-                .matched_stop_json()
-                .and_then(|v| v.as_str().map(String::from))
-        });
+        let stop_sequence = post_matched_stop
+            .or_else(|| stop_decoder.matched_stop().map(String::from))
+            .or_else(|| {
+                complete
+                    .matched_stop_json()
+                    .and_then(|v| v.as_str().map(String::from))
+            });
 
         // Parsed calls do not override a truncation, as in Chat.
         let stop_reason = if finish_reason_str == "length" {

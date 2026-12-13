@@ -3,20 +3,21 @@
 //! `c_bridge.h`, plus the smg data-plane bootstrap and dynamic model sync.
 
 use std::{
-    collections::{HashMap, HashSet},
+    collections::HashMap,
     io,
     pin::Pin,
     sync::{
         atomic::{AtomicBool, AtomicU8, Ordering},
         Arc, Mutex as StdMutex, Weak,
     },
+    time::Duration,
 };
 
 use futures_util::{stream, Stream, StreamExt as _};
 use hyper_util::rt::TokioIo;
 use serde_json::Value;
 use smg::{
-    app_context::AppContext,
+    app_context::{AppContext, AppContextBuilder},
     config::{HealthCheckConfig, RouterConfig},
     llm_tokenizer::TokenizerRegistry,
     middleware::AuthConfig,
@@ -54,6 +55,7 @@ use crate::{
         ctx_from_metadata, ChatParams, CtxInjector, ReqCtx, COMPLETIONS_PATH, MESSAGES_PATH,
         RESPONSES_PATH,
     },
+    responses_store::{BoundedResponseStorage, BoundedTtlMap},
     server::GatewayAppState,
     tokenizer::{utf8_incomplete_suffix_len, BridgeTokenizer},
 };
@@ -159,9 +161,11 @@ fn trailing_incomplete_utf8_tokens(
 
 pub struct MivScheduler {
     model_id: String,
+    think_open_tag: String,
+    think_close_tag: String,
     state: Weak<GatewayAppState>,
     tokenizer: Arc<BridgeTokenizer>,
-    early_aborts: Arc<StdMutex<HashSet<String>>>,
+    early_aborts: Arc<StdMutex<BoundedTtlMap<String, ()>>>,
 }
 
 impl MivScheduler {
@@ -271,6 +275,8 @@ impl MivScheduler {
 
     fn execute_submit(
         sched_model: &str,
+        think_open_tag: &str,
+        think_close_tag: &str,
         state: &GatewayAppState,
         chat: Option<&ChatParams>,
         req: &pb::GenerateRequest,
@@ -296,10 +302,16 @@ impl MivScheduler {
         };
         res.map(|(prep, h)| {
             let prefix_ids: Vec<u32> = if has_chat && prep.prompt_opens_think != req.require_reasoning {
-                let tag = if prep.prompt_opens_think { "<think>" } else { "</think>" };
+                let tag = if prep.prompt_opens_think {
+                    if think_open_tag.is_empty() { "<think>" } else { think_open_tag }
+                } else if think_close_tag.is_empty() {
+                    "</think>"
+                } else {
+                    think_close_tag
+                };
                 state
                     .bridge
-                    .encode_text(sched_model, tag, false)
+                    .encode_text(sched_model, tag, true)
                     .unwrap_or_default()
                     .into_iter()
                     .filter_map(|t| u32::try_from(t).ok())
@@ -559,6 +571,7 @@ fn response_stream(s: StreamState) -> BoxStream<pb::GenerateResponse> {
 
 struct SubmitCancelGuard {
     cancelled: Arc<AtomicBool>,
+    ctx: Option<Arc<ReqCtx>>,
     disarmed: bool,
 }
 
@@ -566,6 +579,9 @@ impl Drop for SubmitCancelGuard {
     fn drop(&mut self) {
         if !self.disarmed {
             self.cancelled.store(true, Ordering::Release);
+            if let Some(c) = &self.ctx {
+                c.cancel();
+            }
         }
     }
 }
@@ -577,7 +593,7 @@ struct PendingStreamSubmit {
     cancel_guard: SubmitCancelGuard,
     state: Arc<GatewayAppState>,
     tokenizer: Arc<BridgeTokenizer>,
-    early_aborts: Arc<StdMutex<HashSet<String>>>,
+    early_aborts: Arc<StdMutex<BoundedTtlMap<String, ()>>>,
     think_init: Arc<AtomicU8>,
     ctx: Option<Arc<ReqCtx>>,
     request_id: String,
@@ -639,12 +655,17 @@ fn direct_streaming_response(pending: PendingStreamSubmit) -> BoxStream<pb::Gene
                             if let Ok(mut sh) = c.stream_handle.lock() {
                                 *sh = Some(handle.clone());
                             }
+                            c.mark_submitted();
+                            if c.cancelled.load(Ordering::Acquire) {
+                                handle.cancel();
+                                return None;
+                            }
                         }
                         let was_early_aborted = p
                             .early_aborts
                             .lock()
                             .ok()
-                            .is_some_and(|mut s| s.remove(&p.request_id));
+                            .is_some_and(|mut s| s.remove(&p.request_id).is_some());
                         if was_early_aborted {
                             handle.cancel();
                             return None;
@@ -785,14 +806,24 @@ impl SglangScheduler for MivScheduler {
         // can fire throughout long 100K+ prefills, without any relay task/channel hop.
         if req.stream {
             let sched_model = self.model_id.clone();
+            let think_open_tag = self.think_open_tag.clone();
+            let think_close_tag = self.think_close_tag.clone();
             let st_submit = state.clone();
             let ctx_submit = ctx.clone();
             let request_id = req.request_id.clone();
-            let cancelled = Arc::new(AtomicBool::new(false));
+            let cancelled = ctx
+                .as_ref()
+                .map(|c| c.cancelled.clone())
+                .unwrap_or_else(|| Arc::new(AtomicBool::new(false)));
+            if let Some(p) = &mut chat {
+                p.cancel_flag = Some(cancelled.clone());
+            }
             let cancelled_bg = cancelled.clone();
             let submit_handle = tokio::task::spawn_blocking(move || {
                 let res = MivScheduler::execute_submit(
                     &sched_model,
+                    &think_open_tag,
+                    &think_close_tag,
                     &st_submit,
                     chat.as_ref(),
                     &req,
@@ -819,6 +850,7 @@ impl SglangScheduler for MivScheduler {
                 submit_handle,
                 cancel_guard: SubmitCancelGuard {
                     cancelled,
+                    ctx: ctx.clone(),
                     disarmed: false,
                 },
                 state,
@@ -833,13 +865,20 @@ impl SglangScheduler for MivScheduler {
 
         // Non-streaming (`!req.stream`): keep synchronous `submit_chat` error return
         // so HTTP 400 validation errors are returned directly with proper status codes.
+        if let Some(p) = &mut chat {
+            p.cancel_flag = ctx.as_ref().map(|c| c.cancelled.clone());
+        }
         let st = state.clone();
         let sched_model = self.model_id.clone();
+        let think_open_tag = self.think_open_tag.clone();
+        let think_close_tag = self.think_close_tag.clone();
         let ctx2 = ctx.clone();
         let req2 = req.clone();
         let submitted = tokio::task::spawn_blocking(move || {
             MivScheduler::execute_submit(
                 &sched_model,
+                &think_open_tag,
+                &think_close_tag,
                 &st,
                 chat.as_ref(),
                 &req2,
@@ -870,6 +909,11 @@ impl SglangScheduler for MivScheduler {
         if let Some(c) = &ctx {
             if let Ok(mut sh) = c.stream_handle.lock() {
                 *sh = Some(handle.clone());
+            }
+            c.mark_submitted();
+            if c.cancelled.load(Ordering::Acquire) {
+                handle.cancel();
+                return Err(Status::cancelled("request cancelled"));
             }
         }
         let (tx, rx) = mpsc::unbounded_channel();
@@ -913,7 +957,7 @@ impl SglangScheduler for MivScheduler {
         if let Some(h) = &handle {
             h.cancel();
         } else if let Ok(mut ea) = self.early_aborts.lock() {
-            ea.insert(rid);
+            ea.insert(rid, ());
         }
         Ok(Response::new(pb::AbortResponse { success: true, message: String::new() }))
     }
@@ -1070,7 +1114,7 @@ impl SmgPlane {
     }
 
     /// Builds the smg app (must run inside the Tokio runtime).
-    pub async fn build() -> Result<(Arc<Self>, axum::Router), String> {
+    pub async fn build(state: &Arc<GatewayAppState>) -> Result<(Arc<Self>, axum::Router), String> {
         let rc = RouterConfig::builder()
             .regular_mode(vec![])
             .grpc_connection()
@@ -1083,10 +1127,20 @@ impl SmgPlane {
             .health_check_config(HealthCheckConfig { disable_health_check: true, ..Default::default() })
             .build()
             .map_err(|e| format!("smg router config: {e}"))?;
+        let count = state.responses_store_count.clone();
+        let bridge = state.bridge.clone();
         let ctx = Arc::new(
-            AppContext::from_config(rc, 1800, None, None)
+            AppContextBuilder::from_config(rc, 1800, None, None)
                 .await
-                .map_err(|e| format!("smg app context: {e}"))?,
+                .map_err(|e| format!("smg app context: {e}"))?
+                .response_storage(Arc::new(BoundedResponseStorage::from_env_with_hook(
+                    Arc::new(move |n| {
+                        count.store(n, Ordering::Release);
+                        bridge.set_responses_store_count(n);
+                    }),
+                )))
+                .build()
+                .map_err(|e| format!("smg app context build: {e}"))?,
         );
         if let Some(f) = &ctx.reasoning_parser_factory {
             f.registry()
@@ -1168,9 +1222,11 @@ impl SmgPlane {
 
         let (channel, server) = inproc_channel(MivScheduler {
             model_id: meta.id.clone(),
+            think_open_tag: meta.think_open_tag.clone(),
+            think_close_tag: meta.think_close_tag.clone(),
             state: Arc::downgrade(state),
             tokenizer: sched_tok,
-            early_aborts: Arc::new(StdMutex::new(HashSet::new())),
+            early_aborts: Arc::new(StdMutex::new(BoundedTtlMap::new(4096, Duration::from_secs(60)))),
         })?;
         let client = SglangSchedulerClient::from_channel_with_trace_injector(channel, Arc::new(CtxInjector));
         let mut card = ModelCard::new(meta.id.clone()).with_aliases(meta.aliases.clone());
@@ -1509,5 +1565,32 @@ mod tests {
         let parsed: Value = serde_json::from_str(&streamed_args).unwrap();
         assert_eq!(parsed["path"], "src/main.rs");
         assert_eq!(parsed["content"], "fn main() {\n    println!(\"hi\");\n}");
+    }
+
+    #[test]
+    fn reasoning_decorator_supports_gemma4_seed_and_thought_tags() {
+        let cases = [
+            ("<|channel>thought\nstep 1<channel|>Final answer", "step 1", "Final answer"),
+            ("<seed:think>plan</seed:think>ok", "plan", "ok"),
+            ("<thought>check</thought>done", "check", "done"),
+        ];
+        for (input, expected_reason, expected_normal) in cases {
+            let mut parser = MivQwen3ReasoningParser::new();
+            let res = parser.detect_and_parse_reasoning(input).unwrap();
+            assert_eq!(res.reasoning_text, expected_reason, "input={input}");
+            assert_eq!(res.normal_text, expected_normal, "input={input}");
+
+            let mut inc = MivQwen3ReasoningParser::new();
+            let mut got_r = String::new();
+            let mut got_n = String::new();
+            for ch in input.as_bytes().chunks(3) {
+                let s = std::str::from_utf8(ch).unwrap();
+                let out = inc.parse_reasoning_streaming_incremental(s).unwrap();
+                got_r.push_str(&out.reasoning_text);
+                got_n.push_str(&out.normal_text);
+            }
+            assert_eq!(got_r, expected_reason, "streaming input={input}");
+            assert_eq!(got_n, expected_normal, "streaming input={input}");
+        }
     }
 }

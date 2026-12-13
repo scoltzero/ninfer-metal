@@ -76,9 +76,11 @@ struct MIVModelsScreen: View {
         let loadingCount = transitions.filter(\.isLoading).count
         let unloadingCount = transitions.filter(\.isUnloading).count
         let yieldedCount = service.yieldedModels.count
+        let allIdleStandby = yieldedCount > 0 && service.yieldedModels.allSatisfy { $0.reason == "idle_timeout" }
+        let standbyWord = allIdleStandby ? "空闲待命" : "已避让待命"
         if loadingCount == 0 && unloadingCount == 0 {
             if yieldedCount > 0 {
-                return "\(service.models.count) 个已加载 · \(yieldedCount) 个已避让待命 · \(formatBytes(totalActiveFootprint))"
+                return "\(service.models.count) 个已加载 · \(yieldedCount) 个\(standbyWord) · \(formatBytes(totalActiveFootprint))"
             }
             return String(localized: "models.active.subtitle",
                           defaultValue: "\(service.models.count) loaded · \(formatBytes(totalActiveFootprint))")
@@ -89,7 +91,7 @@ struct MIVModelsScreen: View {
             parts.append(String(localized: "models.active.count.loaded", defaultValue: "\(steadyLoadedCount) 个已加载"))
         }
         if yieldedCount > 0 {
-            parts.append("\(yieldedCount) 个已避让待命")
+            parts.append("\(yieldedCount) 个\(standbyWord)")
         }
         if loadingCount > 0 {
             parts.append(String(localized: "models.active.count.loading", defaultValue: "\(loadingCount) 个加载中"))
@@ -387,10 +389,13 @@ struct MIVModelsScreen: View {
         let meta = local.map { service.metadata(for: $0) }
         let memText = y.estimatedResidentBytes.map { formatBytes(Int64(min($0, UInt64(Int64.max)))) }
             ?? (meta?.formattedSize ?? "—")
-        let badgeColor: Color = y.autoRestoreEligible == true && y.kvmemPersisted != true
+        let badgeColor: Color = (y.reason == "idle_timeout" || (y.autoRestoreEligible == true && y.kvmemPersisted != true))
             ? theme.blueDot
             : theme.amberDot
         let badgeLabel: String = {
+            if y.reason == "idle_timeout" {
+                return y.kvmemPersisted == true ? "空闲待命 · KV已落盘" : "空闲待命"
+            }
             if y.kvmemPersisted == true {
                 return "已避让待命 · KV已落盘"
             }

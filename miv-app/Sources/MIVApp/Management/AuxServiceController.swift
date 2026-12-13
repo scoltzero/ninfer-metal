@@ -194,7 +194,7 @@ final class AuxServiceController: ObservableObject {
 
         let fd = outPipe.fileHandleForReading.fileDescriptor
         var lineBytes = Data()
-        let deadline = Date().addingTimeInterval(4.0)
+        let deadline = Date().addingTimeInterval(15.0)
         var foundPort: Int?
         while Date() < deadline {
             var pfd = pollfd(fd: fd, events: Int16(POLLIN), revents: 0)
@@ -222,6 +222,19 @@ final class AuxServiceController: ObservableObject {
             let msg = errText.isEmpty ? "Python 协处理器启动超时。" : errText.trimmingCharacters(in: .whitespacesAndNewlines)
             if proc.isRunning { proc.terminate() }
             return .failure(CoreFailure(msg))
+        }
+
+        let outHandle = outPipe.fileHandleForReading
+        let errHandle = errPipe.fileHandleForReading
+        outHandle.readabilityHandler = { handle in
+            if handle.availableData.isEmpty {
+                handle.readabilityHandler = nil
+            }
+        }
+        errHandle.readabilityHandler = { handle in
+            if handle.availableData.isEmpty {
+                handle.readabilityHandler = nil
+            }
         }
 
         return .success((proc, "http://127.0.0.1:\(port)", newToken))

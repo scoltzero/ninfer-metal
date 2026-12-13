@@ -35,6 +35,7 @@ public:
                 const std::function<bool()> &warm_admission_pending = {}) override;
   void populate_stats(StatsReport &stats) const override;
   [[nodiscard]] std::uint64_t resident_memory_bytes() const override;
+  [[nodiscard]] std::string gpu_fault_error() const override;
   [[nodiscard]] TrimCacheReport
   trim_cache(std::uint64_t target_free_bytes) override;
   void set_scheduler_hint(const SchedulerHint &hint) override;

@@ -165,6 +165,104 @@ void test_decode_resize_pack_and_override() {
   }
 }
 
+std::uint32_t png_crc32(const std::byte *data, std::size_t len) noexcept {
+  std::uint32_t crc = 0xFFFFFFFFU;
+  for (std::size_t i = 0; i < len; ++i) {
+    crc ^= static_cast<std::uint8_t>(data[i]);
+    for (int bit = 0; bit < 8; ++bit) {
+      const std::uint32_t mask = -(crc & 1U);
+      crc = (crc >> 1) ^ (0xEDB88320U & mask);
+    }
+  }
+  return ~crc;
+}
+
+void write_be32(std::byte *dst, std::uint32_t v) noexcept {
+  dst[0] = static_cast<std::byte>((v >> 24) & 0xFFU);
+  dst[1] = static_cast<std::byte>((v >> 16) & 0xFFU);
+  dst[2] = static_cast<std::byte>((v >> 8) & 0xFFU);
+  dst[3] = static_cast<std::byte>(v & 0xFFU);
+}
+
+void test_limits_and_large_thumbnail() {
+  omlx::m5::QwenVisionConfig cfg;
+  cfg.enabled = true;
+  cfg.image_token_id = 248056;
+  cfg.vision_start_token_id = 248053;
+  cfg.vision_end_token_id = 248054;
+  cfg.out_hidden_size = 2048;
+
+  // 1) >20 MiB raw bytes & base64 rejection
+  {
+    std::vector<std::byte> oversized(20ULL * 1024ULL * 1024ULL + 1U,
+                                     std::byte{0x42});
+    bool threw = false;
+    try {
+      (void)omlx::m5::preprocess_vision_image(oversized, cfg);
+    } catch (const std::invalid_argument &) {
+      threw = true;
+    }
+    expect(threw, ">20 MiB raw image payload should throw invalid_argument");
+
+    std::string huge_b64(29ULL * 1024ULL * 1024ULL, 'A');
+    threw = false;
+    try {
+      (void)omlx::m5::preprocess_vision_image_base64(huge_b64, cfg);
+    } catch (const std::invalid_argument &) {
+      threw = true;
+    }
+    expect(threw, ">20 MiB base64 payload should throw invalid_argument before decode");
+  }
+
+  // 2) >16384 dimension rejection
+  {
+    const auto wide_png =
+        make_test_image(16385, 16, (__bridge CFStringRef)UTTypePNG.identifier);
+    bool threw = false;
+    try {
+      (void)omlx::m5::preprocess_vision_image(wide_png, cfg);
+    } catch (const std::invalid_argument &) {
+      threw = true;
+    }
+    expect(threw, "width > 16384 should throw invalid_argument");
+  }
+
+  // 3) >64 MP image bomb detected from PNG IHDR header before pixel decode
+  {
+    auto bomb_png =
+        make_test_image(32, 32, (__bridge CFStringRef)UTTypePNG.identifier);
+    expect(bomb_png.size() >= 33U &&
+               bomb_png[12] == std::byte{'I'} &&
+               bomb_png[13] == std::byte{'H'} &&
+               bomb_png[14] == std::byte{'D'} &&
+               bomb_png[15] == std::byte{'R'},
+           "PNG IHDR chunk should sit at offset 12");
+    write_be32(bomb_png.data() + 16, 10000U);
+    write_be32(bomb_png.data() + 20, 10000U);
+    const std::uint32_t crc = png_crc32(bomb_png.data() + 12, 17U);
+    write_be32(bomb_png.data() + 29, crc);
+    bool threw = false;
+    try {
+      (void)omlx::m5::preprocess_vision_image(bomb_png, cfg);
+    } catch (const std::invalid_argument &) {
+      threw = true;
+    }
+    expect(threw, "100 MP image bomb should be rejected before pixel decode");
+  }
+
+  // 4) Valid >16 MP image (4600x4000 = 18.4 MP) with EXIF orientation=6
+  // routes through bounded thumbnail decode without double-rotation.
+  {
+    const auto big_jpg = make_test_image(
+        4600, 4000, (__bridge CFStringRef)UTTypeJPEG.identifier, 6);
+    const auto pre = omlx::m5::preprocess_vision_image(big_jpg, cfg);
+    expect(pre.grid_h > pre.grid_w,
+           "20 MP EXIF orientation 6 thumbnail path should preserve rotated portrait aspect");
+    expect(pre.num_patches() > 0 && pre.patches_bf16.size() == pre.num_patches() * std::size_t(cfg.patch_dim()),
+           "20 MP thumbnail patch buffer size mismatch");
+  }
+}
+
 }  // namespace
 
 int main(int argc, char **argv) {
@@ -197,6 +295,7 @@ int main(int argc, char **argv) {
   }
   test_smart_resize_cases();
   test_decode_resize_pack_and_override();
+  test_limits_and_large_thumbnail();
   std::cout << "omlx_m5_vision_preprocess_tests: PASS\n";
   return 0;
 }

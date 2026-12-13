@@ -459,7 +459,8 @@ std::uint64_t MultiModelHost::total_resident_memory_bytes() const {
   std::uint64_t sum = 0;
   for (const auto &m : snapshot) {
     if (m != nullptr && m->router != nullptr) {
-      sum += m->router->resident_memory_bytes();
+      sum += std::max(m->router->resident_memory_bytes(),
+                      m->estimated_resident_bytes_override);
     }
   }
   return sum;
@@ -554,15 +555,13 @@ MultiModelHost::compute_model_load_budget(const ModelServeConfig &model_cfg) {
   if (explicit_budget > 0 && available < explicit_budget) {
     (void)trim_idle_caches(explicit_budget - available);
     used = total_resident_memory_bytes();
-    available = total_memory_budget_bytes_ > used
-                    ? (total_memory_budget_bytes_ - used)
-                    : 0;
+    available =
+        effective_total > used ? (effective_total - used) : 0;
   } else if (explicit_budget == 0 && available < pressure_threshold) {
     (void)trim_idle_caches(pressure_threshold - available);
     used = total_resident_memory_bytes();
-    available = total_memory_budget_bytes_ > used
-                    ? (total_memory_budget_bytes_ - used)
-                    : 0;
+    available =
+        effective_total > used ? (effective_total - used) : 0;
   }
 
   if (explicit_budget > 0) {
@@ -576,6 +575,7 @@ std::shared_ptr<ModelInstance>
 MultiModelHost::load_model(const ModelServeConfig &model_cfg,
                            const ProviderRegistry &registry,
                            std::size_t planned_model_count) {
+  cache_provider_registry(registry);
   const std::string model_id = resolve_model_id(model_cfg);
   ModelInstanceFactory test_factory;
   {
@@ -663,6 +663,8 @@ MultiModelHost::load_model(const ModelServeConfig &model_cfg,
        ple_art_bytes > 0ULL)
           ? base_art_bytes
           : raw_est_bytes;
+  (void)evict_idle_unpinned_for_target(initial_est_bytes, model_id,
+                                       "lru_capacity_eviction");
 
   ModelTransitionState initial_state{
       .id = model_id,
@@ -1017,6 +1019,7 @@ MultiModelHost::add_model(ModelInstance instance) {
                            std::chrono::steady_clock::now().time_since_epoch())
                            .count();
     last_activity_epoch_s_[shared->id] = now_s;
+    last_activity_epoch_ms_[shared->id] = steady_now_ms();
     last_hibernated_activity_s_.erase(shared->id);
     model_order_.push_back(shared);
   }
@@ -1141,6 +1144,7 @@ void MultiModelHost::update_contention_hints() {
     if (model_active) {
       std::lock_guard mlock(models_mutex_);
       last_activity_epoch_s_[m->id] = now_s;
+      last_activity_epoch_ms_[m->id] = steady_now_ms();
     }
     const bool desired_contended = contended && model_active;
     SchedulerHint hint{};
@@ -1168,10 +1172,12 @@ void MultiModelHost::touch_model_activity(std::string_view model_id) {
   const auto now_s = std::chrono::duration_cast<std::chrono::seconds>(
                          std::chrono::steady_clock::now().time_since_epoch())
                          .count();
+  const auto now_ms = steady_now_ms();
   std::lock_guard lock(models_mutex_);
   auto it = models_by_id_.find(std::string(model_id));
   if (it != models_by_id_.end() && it->second != nullptr) {
     last_activity_epoch_s_[it->second->id] = now_s;
+    last_activity_epoch_ms_[it->second->id] = now_ms;
     last_hibernated_activity_s_.erase(it->second->id);
   }
 }
@@ -1203,6 +1209,7 @@ bool MultiModelHost::unload_model(std::string_view model_id, bool force) {
       }
     }
     last_activity_epoch_s_.erase(victim->id);
+    last_activity_epoch_ms_.erase(victim->id);
     last_hibernated_activity_s_.erase(victim->id);
     prefix_cache_meta_.erase(victim->id);
     std::erase(model_order_, victim);
@@ -1223,19 +1230,25 @@ bool MultiModelHost::unload_model(std::string_view model_id, bool force) {
 }
 
 void MultiModelHost::set_transition_state(ModelTransitionState state) {
-  std::lock_guard lock(transitions_mutex_);
-  const std::string key = state.id;
-  if (!transitions_.contains(key)) {
-    transition_order_.push_back(key);
+  {
+    std::lock_guard lock(transitions_mutex_);
+    const std::string key = state.id;
+    if (!transitions_.contains(key)) {
+      transition_order_.push_back(key);
+    }
+    transitions_[key] = std::move(state);
   }
-  transitions_[key] = std::move(state);
+  transitions_cv_.notify_all();
 }
 
 void MultiModelHost::clear_transition_state(std::string_view model_id) {
-  std::lock_guard lock(transitions_mutex_);
-  const std::string key(model_id);
-  transitions_.erase(key);
-  std::erase(transition_order_, key);
+  {
+    std::lock_guard lock(transitions_mutex_);
+    const std::string key(model_id);
+    transitions_.erase(key);
+    std::erase(transition_order_, key);
+  }
+  transitions_cv_.notify_all();
 }
 
 std::vector<ModelTransitionState> MultiModelHost::transitions() const {
@@ -1325,6 +1338,7 @@ MultiModelHost::start_async_load(ModelServeConfig model_cfg,
   }
 
   emit_load_progress_stderr(initial);
+  transitions_cv_.notify_all();
   {
     std::lock_guard lock(lifecycle_mutex_);
     lifecycle_queue_.push_back(LifecycleJob{
@@ -1401,6 +1415,7 @@ MultiModelHost::start_async_unload(std::string_view model_id, bool force) {
   }
 
   emit_load_progress_stderr(initial);
+  transitions_cv_.notify_all();
   {
     std::lock_guard lock(lifecycle_mutex_);
     lifecycle_queue_.push_back(LifecycleJob{
@@ -1559,7 +1574,9 @@ void MultiModelHost::start_idle_reaper(std::uint64_t idle_timeout_seconds) {
 void MultiModelHost::idle_reaper_loop() {
   while (!stopping_.load(std::memory_order_acquire)) {
     std::unique_lock rlock(reaper_mutex_);
-    reaper_cv_.wait_for(rlock, std::chrono::seconds(5), [this] {
+    const std::uint64_t wait_s =
+        std::clamp<std::uint64_t>(idle_timeout_seconds_, 1ULL, 5ULL);
+    reaper_cv_.wait_for(rlock, std::chrono::seconds(wait_s), [this] {
       return stopping_.load(std::memory_order_acquire);
     });
     if (stopping_.load(std::memory_order_acquire)) {
@@ -1585,6 +1602,7 @@ void MultiModelHost::idle_reaper_loop() {
         }
         if (m->router->active_requests() > 0) {
           last_activity_epoch_s_[m->id] = now_s;
+          last_activity_epoch_ms_[m->id] = steady_now_ms();
           continue;
         }
         auto it = last_activity_epoch_s_.find(m->id);
@@ -1595,7 +1613,10 @@ void MultiModelHost::idle_reaper_loop() {
       }
     }
     for (const auto &id : to_unload) {
-      (void)unload_model(id);
+      if (!yield_model_for_pressure(id, "idle_timeout",
+                                    /*auto_restore_eligible=*/false)) {
+        (void)unload_model(id);
+      }
     }
   }
 }
@@ -1604,6 +1625,7 @@ void MultiModelHost::stop_all() {
   if (stopping_.exchange(true, std::memory_order_acq_rel)) {
     return;
   }
+  transitions_cv_.notify_all();
   stop_memory_guard();
   {
     std::lock_guard rlock(reaper_mutex_);
@@ -1850,7 +1872,9 @@ std::optional<std::string>
 MultiModelHost::select_pressure_victim_id(bool include_pinned) const {
   std::lock_guard lock(models_mutex_);
   std::optional<std::string> best_id;
-  std::int64_t best_activity_s = std::numeric_limits<std::int64_t>::max();
+  std::pair<std::int64_t, std::int64_t> best_activity{
+      std::numeric_limits<std::int64_t>::max(),
+      std::numeric_limits<std::int64_t>::max()};
   for (const auto &m : model_order_) {
     if (m == nullptr || m->router == nullptr || !m->router->is_running()) {
       continue;
@@ -1864,12 +1888,126 @@ MultiModelHost::select_pressure_victim_id(bool include_pinned) const {
     const auto act_it = last_activity_epoch_s_.find(m->id);
     const std::int64_t act_s =
         (act_it != last_activity_epoch_s_.end()) ? act_it->second : 0;
-    if (!best_id.has_value() || act_s < best_activity_s) {
+    const auto act_ms_it = last_activity_epoch_ms_.find(m->id);
+    const std::int64_t act_ms =
+        (act_ms_it != last_activity_epoch_ms_.end()) ? act_ms_it->second : 0;
+    const std::pair<std::int64_t, std::int64_t> act{act_s, act_ms};
+    if (!best_id.has_value() || act < best_activity) {
       best_id = m->id;
-      best_activity_s = act_s;
+      best_activity = act;
     }
   }
   return best_id;
+}
+
+std::uint64_t MultiModelHost::evict_idle_unpinned_for_target(
+    std::uint64_t required_bytes, std::string_view incoming_id,
+    std::string_view yield_reason) {
+  auto compute_deficit = [&](std::uint64_t &out_budget_deficit,
+                             std::uint64_t &out_uma_deficit) -> bool {
+    out_budget_deficit = 0ULL;
+    out_uma_deficit = 0ULL;
+    const std::uint64_t eff_budget = effective_memory_budget_bytes();
+    const std::uint64_t used_res = total_resident_memory_bytes();
+    if (eff_budget > 0ULL && required_bytes > 0ULL &&
+        used_res > eff_budget - std::min(eff_budget, required_bytes)) {
+      const std::uint64_t needed_total =
+          (used_res <= std::numeric_limits<std::uint64_t>::max() - required_bytes)
+              ? (used_res + required_bytes)
+              : std::numeric_limits<std::uint64_t>::max();
+      if (needed_total > eff_budget) {
+        out_budget_deficit = needed_total - eff_budget;
+      }
+    }
+    if (uma_arbiter_ != nullptr) {
+      const auto snap = uma_arbiter_->snapshot();
+      if (snap.host_guard_enabled) {
+        if (required_bytes > 0ULL &&
+            snap.free_headroom_bytes < required_bytes) {
+          out_uma_deficit = required_bytes - snap.free_headroom_bytes;
+        }
+      }
+    }
+    return out_budget_deficit == 0ULL && out_uma_deficit == 0ULL;
+  };
+
+  std::uint64_t budget_deficit = 0ULL;
+  std::uint64_t uma_deficit = 0ULL;
+  if (compute_deficit(budget_deficit, uma_deficit)) {
+    return 0ULL;
+  }
+
+  (void)hibernate_idle_models_for_pressure();
+  if (compute_deficit(budget_deficit, uma_deficit)) {
+    return 0ULL;
+  }
+
+  struct Candidate {
+    std::string id;
+    std::int64_t act_s = 0;
+    std::int64_t act_ms = 0;
+    std::uint64_t est_bytes = 0;
+  };
+  std::vector<Candidate> candidates;
+  std::uint64_t total_evictable_bytes = 0ULL;
+  {
+    std::lock_guard lock(models_mutex_);
+    for (const auto &m : model_order_) {
+      if (m == nullptr || m->router == nullptr || !m->router->is_running()) {
+        continue;
+      }
+      if (m->pinned || m->id == incoming_id || m->router->active_requests() > 0) {
+        continue;
+      }
+      std::uint64_t est = 0ULL;
+      try {
+        est = m->router->resident_memory_bytes();
+      } catch (...) {
+      }
+      est = std::max(est, m->estimated_resident_bytes_override);
+      if (est == 0ULL) {
+        est = m->allocated_budget_bytes;
+      }
+      const auto act_s_it = last_activity_epoch_s_.find(m->id);
+      const auto act_ms_it = last_activity_epoch_ms_.find(m->id);
+      candidates.push_back(Candidate{
+          .id = m->id,
+          .act_s = act_s_it != last_activity_epoch_s_.end() ? act_s_it->second : 0,
+          .act_ms =
+              act_ms_it != last_activity_epoch_ms_.end() ? act_ms_it->second : 0,
+          .est_bytes = est,
+      });
+      total_evictable_bytes += est;
+    }
+  }
+
+  // Refuse to evict idle non-pinned peers if even yielding ALL of them cannot
+  // satisfy the required budget/headroom (e.g., pinned model holds remaining RAM).
+  if (candidates.empty() ||
+      total_evictable_bytes < std::max(budget_deficit, uma_deficit)) {
+    return 0ULL;
+  }
+
+  std::sort(candidates.begin(), candidates.end(),
+            [](const Candidate &a, const Candidate &b) {
+              return std::tie(a.act_s, a.act_ms, a.id) <
+                     std::tie(b.act_s, b.act_ms, b.id);
+            });
+
+  std::uint64_t freed_total = 0ULL;
+  for (const auto &cand : candidates) {
+    if (yield_model_for_pressure(cand.id, yield_reason,
+                                 /*auto_restore_eligible=*/false)) {
+      freed_total += cand.est_bytes;
+      if (uma_arbiter_ != nullptr) {
+        (void)uma_arbiter_->evaluate_pressure();
+      }
+      if (compute_deficit(budget_deficit, uma_deficit)) {
+        break;
+      }
+    }
+  }
+  return freed_total;
 }
 
 bool MultiModelHost::yield_model_for_pressure(const std::string &model_id,
@@ -1920,6 +2058,7 @@ bool MultiModelHost::yield_model_for_pressure(const std::string &model_id,
       }
     }
     last_activity_epoch_s_.erase(victim->id);
+    last_activity_epoch_ms_.erase(victim->id);
     last_hibernated_activity_s_.erase(victim->id);
     prefix_cache_meta_.erase(victim->id);
     std::erase(model_order_, victim);
@@ -2020,6 +2159,9 @@ bool MultiModelHost::wake_yielded_model(const std::string &model_id,
     }
     const YieldedModelEntry &y = *y_opt;
 
+    (void)evict_idle_unpinned_for_target(y.estimated_resident_bytes, y.id,
+                                         "lru_wake_eviction");
+
     if (uma_arbiter_ != nullptr) {
       UmaMemorySnapshot snap = uma_arbiter_->snapshot();
       const auto level = snap.pressure_level;
@@ -2042,11 +2184,7 @@ bool MultiModelHost::wake_yielded_model(const std::string &model_id,
       }
     }
 
-    ProviderRegistry reg_copy;
-    {
-      std::lock_guard glock(guard_mutex_);
-      reg_copy = guard_options_.provider_registry;
-    }
+    const ProviderRegistry reg_copy = cached_or_guard_registry();
     (void)load_model(y.config, reg_copy);
     return finish(true, 200, {});
   } catch (const std::exception &ex) {
@@ -2061,7 +2199,72 @@ bool MultiModelHost::wake_yielded_model(const std::string &model_id,
   }
 }
 
+void MultiModelHost::cache_provider_registry(const ProviderRegistry &registry) {
+  if (registry.providers().empty()) {
+    return;
+  }
+  std::lock_guard glock(guard_mutex_);
+  cached_provider_registry_ = registry;
+}
+
+ProviderRegistry MultiModelHost::cached_or_guard_registry() const {
+  std::lock_guard glock(guard_mutex_);
+  if (!guard_options_.provider_registry.providers().empty()) {
+    return guard_options_.provider_registry;
+  }
+  return cached_provider_registry_;
+}
+
+bool MultiModelHost::wait_for_loading_model(std::string_view model_id,
+                                            std::chrono::milliseconds timeout,
+                                            std::string *error_out) const {
+  if (find_model(model_id) != nullptr) {
+    return true;
+  }
+  const auto deadline = std::chrono::steady_clock::now() + timeout;
+  const std::string target_id(model_id);
+  std::unique_lock lock(transitions_mutex_);
+  for (;;) {
+    lock.unlock();
+    if (find_model(target_id) != nullptr) {
+      return true;
+    }
+    lock.lock();
+    if (stopping_.load(std::memory_order_acquire)) {
+      if (error_out != nullptr) {
+        *error_out = "server is shutting down";
+      }
+      return false;
+    }
+    const auto it = transitions_.find(target_id);
+    if (it == transitions_.end()) {
+      lock.unlock();
+      return find_model(target_id) != nullptr;
+    }
+    if (it->second.state == "failed") {
+      if (error_out != nullptr) {
+        *error_out = it->second.error.empty()
+                         ? ("Model '" + target_id + "' failed to load")
+                         : it->second.error;
+      }
+      return false;
+    }
+    if (it->second.state != "loading") {
+      lock.unlock();
+      return find_model(target_id) != nullptr;
+    }
+    if (transitions_cv_.wait_until(lock, deadline) ==
+        std::cv_status::timeout) {
+      if (error_out != nullptr) {
+        *error_out = "Timed out waiting for model '" + target_id + "' to finish loading";
+      }
+      return false;
+    }
+  }
+}
+
 void MultiModelHost::start_memory_guard(MemoryGuardOptions options) {
+  cache_provider_registry(options.provider_registry);
   stop_memory_guard();
   if (!options.enabled || uma_arbiter_ == nullptr ||
       stopping_.load(std::memory_order_acquire)) {
@@ -2195,6 +2398,43 @@ void MultiModelHost::memory_guard_loop() {
                                   std::memory_order_release);
           if (level != UmaPressureLevel::Emergency) {
             break;
+          }
+        }
+        if (level == UmaPressureLevel::Emergency &&
+            !stopping_.load(std::memory_order_acquire) &&
+            snap.host_guard_enabled && snap.abort_limit_bytes > 0ULL &&
+            snap.own_phys_footprint_bytes > snap.abort_limit_bytes) {
+          auto abort_phase = [&](bool pinned_flag) -> bool {
+            std::vector<std::shared_ptr<ModelInstance>> targets;
+            {
+              std::lock_guard mlock(models_mutex_);
+              for (const auto &m : model_order_) {
+                if (m != nullptr && m->router != nullptr &&
+                    m->pinned == pinned_flag &&
+                    m->router->active_requests() > 0) {
+                  targets.push_back(m);
+                }
+              }
+            }
+            bool any_aborted = false;
+            for (const auto &m : targets) {
+              if (m->router->abort_active_requests(
+                      "prefill_memory_aborted: emergency UMA pressure exceeded abort limit") >
+                  0U) {
+                any_aborted = true;
+              }
+            }
+            return any_aborted;
+          };
+          if (abort_phase(/*pinned_flag=*/false)) {
+            level = uma_arbiter_->evaluate_pressure(&snap);
+            admission_paused_.store(level != UmaPressureLevel::Ok,
+                                    std::memory_order_release);
+          }
+          if (level == UmaPressureLevel::Emergency &&
+              snap.host_guard_enabled && snap.abort_limit_bytes > 0ULL &&
+              snap.own_phys_footprint_bytes > snap.abort_limit_bytes) {
+            (void)abort_phase(/*pinned_flag=*/true);
           }
         }
       }

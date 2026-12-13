@@ -1,5 +1,5 @@
 use std::{
-    collections::{HashMap, HashSet},
+    collections::HashMap,
     ffi::CString,
     net::TcpListener as StdTcpListener,
     sync::{
@@ -32,6 +32,7 @@ use crate::{
         inference_ctx_layer, InFlightResponse,
     },
     middleware::{MivPreRoutingLayer, PeerAddr},
+    responses_store::BoundedTtlMap,
     scheduler::SmgPlane,
 };
 
@@ -57,15 +58,15 @@ pub struct GatewayAppState {
     /// In-flight `/v1/responses` streams keyed by `resp_*` id.
     pub active_responses: Mutex<HashMap<String, Arc<InFlightResponse>>>,
     /// Responses cancelled via `POST /v1/responses/{id}/cancel`.
-    pub cancelled_responses: Mutex<HashMap<String, serde_json::Value>>,
+    pub cancelled_responses: Mutex<BoundedTtlMap<String, serde_json::Value>>,
     /// Responses deleted via `DELETE /v1/responses/{id}` while in flight.
-    pub deleted_responses: Mutex<HashSet<String>>,
+    pub deleted_responses: Mutex<BoundedTtlMap<String, ()>>,
     /// `resp_*` id -> `(session_id, session_id_hash)` for `previous_response_id` inheritance.
-    pub response_sessions: Mutex<HashMap<String, (String, u64)>>,
+    pub response_sessions: Mutex<BoundedTtlMap<String, (String, u64)>>,
     /// `resp_*` id -> requested model alias for `GET /v1/responses/{id}` echo parity.
-    pub response_models: Mutex<HashMap<String, String>>,
+    pub response_models: Mutex<BoundedTtlMap<String, String>>,
     /// Tracked count of persisted responses reported to C++ telemetry.
-    pub responses_store_count: AtomicU64,
+    pub responses_store_count: Arc<AtomicU64>,
     plane: OnceLock<Arc<SmgPlane>>,
     models_generation: AtomicU64,
     sync_lock: tokio::sync::Mutex<()>,
@@ -207,11 +208,11 @@ impl MivGatewayServer {
             loaded_models: Mutex::new(Vec::new()),
             active_streams: Mutex::new(HashMap::new()),
             active_responses: Mutex::new(HashMap::new()),
-            cancelled_responses: Mutex::new(HashMap::new()),
-            deleted_responses: Mutex::new(HashSet::new()),
-            response_sessions: Mutex::new(HashMap::new()),
-            response_models: Mutex::new(HashMap::new()),
-            responses_store_count: AtomicU64::new(0),
+            cancelled_responses: Mutex::new(BoundedTtlMap::new(2048, Duration::from_secs(3600))),
+            deleted_responses: Mutex::new(BoundedTtlMap::new(4096, Duration::from_secs(3600))),
+            response_sessions: Mutex::new(BoundedTtlMap::new(4096, Duration::from_secs(3600))),
+            response_models: Mutex::new(BoundedTtlMap::new(4096, Duration::from_secs(3600))),
+            responses_store_count: Arc::new(AtomicU64::new(0)),
             plane: OnceLock::new(),
             models_generation: AtomicU64::new(u64::MAX),
             sync_lock: tokio::sync::Mutex::new(()),
@@ -268,7 +269,7 @@ impl MivGatewayServer {
             let state = self.state.clone();
             let built = self.with_rt(|rt| {
                 rt.block_on(async move {
-                    let (plane, smg_app) = SmgPlane::build().await?;
+                    let (plane, smg_app) = SmgPlane::build(&state).await?;
                     let _ = state.plane.set(plane);
                     state.sync_models().await;
                     Ok::<Router, String>(build_router(state, smg_app))
@@ -331,7 +332,7 @@ impl MivGatewayServer {
         let app = if let Some(built) = prebuilt {
             built
         } else {
-            let (plane, smg_app) = SmgPlane::build().await?;
+            let (plane, smg_app) = SmgPlane::build(&state).await?;
             let _ = state.plane.set(plane);
             state.sync_models().await;
             build_router(state.clone(), smg_app)

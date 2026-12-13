@@ -22,9 +22,11 @@ import re
 import secrets
 import shutil
 import socket
+import struct
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 import urllib.parse
 import uuid
@@ -576,31 +578,69 @@ class MCPService:
 # ---------------------------------------------------------------------------
 class MLXAuxModels:
     def __init__(self) -> None:
+        self._mlx_lock = threading.Lock()
         self._embed_cache: dict[str, tuple[Any, Any]] = {}
+        self._rerank_cache: dict[str, dict[str, Any]] = {}
         self._stt_cache: dict[str, Any] = {}
         self._tts_cache: dict[str, Any] = {}
 
-    def embed(self, model_path: str, texts: list[str], batch_size: int) -> tuple[list[list[float]], int]:
+    @staticmethod
+    def _l2_normalize_row(vec: list[float], dimensions: int | None = None) -> list[float]:
+        if dimensions is not None and dimensions > 0:
+            vec = vec[:dimensions]
+        norm = math.sqrt(sum(v * v for v in vec)) or 1.0
+        return [float(v / norm) for v in vec]
+
+    def _embed_locked(
+        self,
+        model_path: str,
+        inputs: list[str] | list[list[int]],
+        batch_size: int,
+        *,
+        dimensions: int | None = None,
+        is_token_ids: bool = False,
+    ) -> tuple[list[list[float]], int]:
         import mlx.core as mx
+        import numpy as np
         from mlx_embeddings.utils import load as load_embed
 
         if model_path not in self._embed_cache:
             self._embed_cache[model_path] = load_embed(model_path)
         model, tokenizer = self._embed_cache[model_path]
 
-        indexed = sorted(enumerate(texts), key=lambda pair: len(pair[1]))
-        vectors: list[list[float] | None] = [None] * len(texts)
+        if not inputs:
+            return [], 0
+
+        indexed = sorted(enumerate(inputs), key=lambda pair: len(pair[1]))
+        vectors: list[list[float] | None] = [None] * len(inputs)
         total_tokens = 0
         bs = max(1, int(batch_size))
+        hf_tok = getattr(tokenizer, "_tokenizer", tokenizer)
 
         for start in range(0, len(indexed), bs):
             chunk = indexed[start : start + bs]
-            chunk_texts = [t for _, t in chunk]
-            hf_tok = getattr(tokenizer, "_tokenizer", tokenizer)
-            encoded = hf_tok(chunk_texts, return_tensors="np", padding=True, truncation=True)
-            input_ids = mx.array(encoded["input_ids"])
-            attn_mask = mx.array(encoded["attention_mask"]) if "attention_mask" in encoded else None
-            total_tokens += int(encoded["attention_mask"].sum()) if "attention_mask" in encoded else int(encoded["input_ids"].size)
+            if is_token_ids:
+                chunk_seqs = [seq for _, seq in chunk]
+                pad_id = getattr(hf_tok, "pad_token_id", None)
+                if pad_id is None:
+                    pad_id = 0
+                max_len = max((len(s) for s in chunk_seqs), default=1)
+                max_len = max(1, max_len)
+                ids_np = np.full((len(chunk_seqs), max_len), int(pad_id), dtype=np.int64)
+                mask_np = np.zeros((len(chunk_seqs), max_len), dtype=np.int64)
+                for row_i, seq in enumerate(chunk_seqs):
+                    if seq:
+                        ids_np[row_i, : len(seq)] = seq
+                        mask_np[row_i, : len(seq)] = 1
+                        total_tokens += len(seq)
+                input_ids = mx.array(ids_np)
+                attn_mask = mx.array(mask_np)
+            else:
+                chunk_texts = [t for _, t in chunk]
+                encoded = hf_tok(chunk_texts, return_tensors="np", padding=True, truncation=True)
+                input_ids = mx.array(encoded["input_ids"])
+                attn_mask = mx.array(encoded["attention_mask"]) if "attention_mask" in encoded else None
+                total_tokens += int(encoded["attention_mask"].sum()) if "attention_mask" in encoded else int(encoded["input_ids"].size)
             out = model(input_ids, attention_mask=attn_mask)
             emb = getattr(out, "text_embeds", None)
             if emb is None:
@@ -612,33 +652,276 @@ class MLXAuxModels:
             mx.eval(emb)
             rows = emb.tolist()
             for (orig_idx, _), vec in zip(chunk, rows):
-                norm = math.sqrt(sum(v * v for v in vec)) or 1.0
-                vectors[orig_idx] = [float(v / norm) for v in vec]
+                vectors[orig_idx] = self._l2_normalize_row(vec, dimensions=dimensions)
 
         return [v if v is not None else [] for v in vectors], total_tokens
 
-    def transcribe(self, model_path: str, audio_file: str, language: str | None, prompt: str | None) -> dict[str, Any]:
-        from mlx_audio.stt.utils import load_model as load_stt
+    def embed(
+        self,
+        model_path: str,
+        inputs: list[str] | list[list[int]],
+        batch_size: int,
+        *,
+        dimensions: int | None = None,
+        is_token_ids: bool = False,
+    ) -> tuple[list[list[float]], int]:
+        with self._mlx_lock:
+            return self._embed_locked(
+                model_path,
+                inputs,
+                batch_size,
+                dimensions=dimensions,
+                is_token_ids=is_token_ids,
+            )
 
-        if model_path not in self._stt_cache:
-            self._stt_cache[model_path] = load_stt(model_path)
-        model = self._stt_cache[model_path]
-        kwargs: dict[str, Any] = {}
-        if language:
-            kwargs["language"] = language
-        if prompt:
-            kwargs["initial_prompt"] = prompt
-        result = model.generate(audio_file, **kwargs)
-        if isinstance(result, str):
-            return {"text": result}
-        text = getattr(result, "text", None)
-        if text is None and isinstance(result, dict):
-            text = result.get("text", "")
-        return {
-            "text": text or "",
-            "language": getattr(result, "language", language) if not isinstance(result, dict) else result.get("language", language),
-            "segments": getattr(result, "segments", None) if not isinstance(result, dict) else result.get("segments"),
-        }
+    def _load_reranker_locked(self, model_path: str) -> dict[str, Any]:
+        if model_path in self._rerank_cache:
+            return self._rerank_cache[model_path]
+
+        import mlx.core as mx
+
+        mp = Path(model_path)
+        cfg_path = mp / "config.json"
+        cfg: dict[str, Any] = {}
+        if cfg_path.is_file():
+            cfg = json.loads(cfg_path.read_text(encoding="utf-8"))
+        archs = [str(a) for a in (cfg.get("architectures") or [])]
+        model_type = str(cfg.get("model_type") or "").lower()
+
+        is_seq_cls = any("ForSequenceClassification" in a for a in archs)
+        is_causal_reranker = (
+            not is_seq_cls
+            and (
+                any("ForCausalLM" in a for a in archs)
+                or model_type in ("qwen3", "qwen2")
+            )
+        )
+
+        sf_files = sorted(mp.glob("*.safetensors"))
+        if is_seq_cls or (sf_files and model_type in ("xlm-roberta", "roberta", "bert")):
+            weights: dict[str, Any] = {}
+            for sf in sf_files:
+                loaded = mx.load(str(sf))
+                if isinstance(loaded, dict):
+                    weights.update(loaded)
+            has_cls_head = any(
+                k.startswith(("classifier.", "score.")) for k in weights
+            )
+            if is_seq_cls or has_cls_head:
+                from transformers import AutoTokenizer
+
+                hf_tok = AutoTokenizer.from_pretrained(model_path)
+                if model_type in ("xlm-roberta", "roberta"):
+                    from mlx_embeddings.models import xlm_roberta
+
+                    has_pooler = any(
+                        k.startswith(("roberta.pooler.", "pooler.")) for k in weights
+                    )
+                    cfg_dict = dict(cfg)
+                    cfg_dict["add_pooling_layer"] = has_pooler
+                    args = xlm_roberta.ModelArgs.from_dict(cfg_dict)
+                    backbone = xlm_roberta.Model(args)
+                    backbone_weights = []
+                    for k, v in weights.items():
+                        if "position_ids" in k or k.startswith(("classifier.", "score.")):
+                            continue
+                        nk = k[8:] if k.startswith("roberta.") else k
+                        backbone_weights.append((nk, v))
+                    backbone.load_weights(backbone_weights, strict=False)
+                elif model_type == "bert":
+                    from mlx_embeddings.models import bert
+
+                    args = bert.ModelArgs.from_dict(cfg)
+                    backbone = bert.Model(args)
+                    backbone_weights = []
+                    for k, v in weights.items():
+                        if "position_ids" in k or k.startswith(("classifier.", "score.")):
+                            continue
+                        nk = k[5:] if k.startswith("bert.") else k
+                        backbone_weights.append((nk, v))
+                    backbone.load_weights(backbone_weights, strict=False)
+                    has_pooler = any(
+                        k.startswith(("bert.pooler.", "pooler.")) for k in weights
+                    )
+                else:
+                    has_pooler = False
+                    backbone = None
+
+                if backbone is not None:
+                    head = {k: v for k, v in weights.items() if k.startswith(("classifier.", "score."))}
+                    entry = {
+                        "kind": "seq_cls",
+                        "model_type": model_type,
+                        "backbone": backbone,
+                        "tokenizer": hf_tok,
+                        "head": head,
+                        "has_pooler": has_pooler,
+                    }
+                    self._rerank_cache[model_path] = entry
+                    return entry
+
+        if is_causal_reranker:
+            from mlx_lm import load as load_lm
+
+            model, tokenizer = load_lm(model_path)
+            hf_tok = getattr(tokenizer, "_tokenizer", tokenizer)
+            yes_ids = hf_tok.encode("yes", add_special_tokens=False)
+            no_ids = hf_tok.encode("no", add_special_tokens=False)
+            if yes_ids and no_ids:
+                entry = {
+                    "kind": "causal_yesno",
+                    "model": model,
+                    "tokenizer": hf_tok,
+                    "yes_id": int(yes_ids[-1]),
+                    "no_id": int(no_ids[-1]),
+                }
+                self._rerank_cache[model_path] = entry
+                return entry
+
+        entry = {"kind": "cosine_embedding"}
+        self._rerank_cache[model_path] = entry
+        return entry
+
+    def rerank(
+        self,
+        model_path: str,
+        query: str,
+        documents: list[str],
+        batch_size: int,
+        instruct: str | None = None,
+    ) -> tuple[list[float], int]:
+        with self._mlx_lock:
+            import mlx.core as mx
+            import numpy as np
+
+            if not documents:
+                return [], 0
+            spec = self._load_reranker_locked(model_path)
+            kind = spec["kind"]
+            bs = max(1, int(batch_size))
+
+            if kind == "cosine_embedding":
+                vecs, total_tokens = self._embed_locked(
+                    model_path, [query] + documents, bs
+                )
+                q_vec = vecs[0]
+                scores = [
+                    float(sum(q * d for q, d in zip(q_vec, d_vec)))
+                    for d_vec in vecs[1:]
+                ]
+                return scores, total_tokens
+
+            if kind == "causal_yesno":
+                model = spec["model"]
+                tok = spec["tokenizer"]
+                yes_id = spec["yes_id"]
+                no_id = spec["no_id"]
+                inst = instruct or "Given a web search query, retrieve relevant passages that answer the query"
+                scores: list[float] = []
+                total_tokens = 0
+                for doc in documents:
+                    prompt = (
+                        "<|im_start|>system\n"
+                        "Judge whether the Document meets the requirements based on the Query and the Instruct provided. "
+                        "Note that the answer can only be \"yes\" or \"no\".<|im_end|>\n"
+                        "<|im_start|>user\n"
+                        f"<Instruct>: {inst}\n"
+                        f"<Query>: {query}\n"
+                        f"<Document>: {doc}<|im_end|>\n"
+                        "<|im_start|>assistant\n<think>\n\n</think>\n\n"
+                    )
+                    ids = tok.encode(prompt, add_special_tokens=False)
+                    total_tokens += len(ids)
+                    logits = model(mx.array([ids]))[:, -1, :]
+                    mx.eval(logits)
+                    l_yes = float(logits[0, yes_id].item())
+                    l_no = float(logits[0, no_id].item())
+                    m = max(l_yes, l_no)
+                    e_yes = math.exp(l_yes - m)
+                    e_no = math.exp(l_no - m)
+                    scores.append(float(e_yes / (e_yes + e_no)))
+                return scores, total_tokens
+
+            # SequenceClassification cross-encoder (xlm-roberta / roberta / bert)
+            backbone = spec["backbone"]
+            tok = spec["tokenizer"]
+            head = spec["head"]
+            has_pooler = spec["has_pooler"]
+            model_type = spec["model_type"]
+            scores = []
+            total_tokens = 0
+
+            for start in range(0, len(documents), bs):
+                chunk_docs = documents[start : start + bs]
+                encoded = tok(
+                    [(query, d) for d in chunk_docs],
+                    padding=True,
+                    truncation=True,
+                    return_tensors="np",
+                )
+                input_ids = mx.array(encoded["input_ids"])
+                attn_mask = mx.array(encoded["attention_mask"]) if "attention_mask" in encoded else None
+                total_tokens += (
+                    int(encoded["attention_mask"].sum())
+                    if "attention_mask" in encoded
+                    else int(encoded["input_ids"].size)
+                )
+                out = backbone(input_ids, attention_mask=attn_mask)
+                if "classifier.dense.weight" in head and "classifier.out_proj.weight" in head:
+                    cls_hidden = out.last_hidden_state[:, 0, :]
+                    proj = cls_hidden @ head["classifier.dense.weight"].T
+                    if "classifier.dense.bias" in head:
+                        proj = proj + head["classifier.dense.bias"]
+                    proj = mx.tanh(proj)
+                    logits = proj @ head["classifier.out_proj.weight"].T
+                    if "classifier.out_proj.bias" in head:
+                        logits = logits + head["classifier.out_proj.bias"]
+                else:
+                    if model_type == "bert" and has_pooler and out.pooler_output is not None:
+                        feats = out.pooler_output
+                    elif out.pooler_output is not None and has_pooler:
+                        feats = out.pooler_output
+                    else:
+                        feats = out.last_hidden_state[:, 0, :]
+                    w_key = "classifier.weight" if "classifier.weight" in head else "score.weight"
+                    b_key = "classifier.bias" if "classifier.bias" in head else "score.bias"
+                    if w_key not in head:
+                        raise RuntimeError("Missing sequence-classification head weights.")
+                    logits = feats @ head[w_key].T
+                    if b_key in head:
+                        logits = logits + head[b_key]
+
+                if logits.ndim == 1 or logits.shape[-1] == 1:
+                    batch_scores = mx.sigmoid(logits.reshape(-1))
+                else:
+                    batch_scores = mx.softmax(logits, axis=-1)[:, -1]
+                mx.eval(batch_scores)
+                scores.extend(float(x) for x in batch_scores.tolist())
+            return scores, total_tokens
+
+    def transcribe(self, model_path: str, audio_file: str, language: str | None, prompt: str | None) -> dict[str, Any]:
+        with self._mlx_lock:
+            from mlx_audio.stt.utils import load_model as load_stt
+
+            if model_path not in self._stt_cache:
+                self._stt_cache[model_path] = load_stt(model_path)
+            model = self._stt_cache[model_path]
+            kwargs: dict[str, Any] = {}
+            if language:
+                kwargs["language"] = language
+            if prompt:
+                kwargs["initial_prompt"] = prompt
+            result = model.generate(audio_file, **kwargs)
+            if isinstance(result, str):
+                return {"text": result}
+            text = getattr(result, "text", None)
+            if text is None and isinstance(result, dict):
+                text = result.get("text", "")
+            return {
+                "text": text or "",
+                "language": getattr(result, "language", language) if not isinstance(result, dict) else result.get("language", language),
+                "segments": getattr(result, "segments", None) if not isinstance(result, dict) else result.get("segments"),
+            }
 
     def speech_macos_say(self, text: str, voice: str | None, speed: float, fmt: str) -> tuple[bytes, str]:
         say_bin = shutil.which("say") or "/usr/bin/say"
@@ -674,18 +957,19 @@ class MLXAuxModels:
         import soundfile as sf
         from mlx_audio.tts.utils import load_model as load_tts
 
-        if model_path not in self._tts_cache:
-            self._tts_cache[model_path] = load_tts(model_path)
-        model = self._tts_cache[model_path]
-        chunks = []
-        sr = getattr(model, "sample_rate", 24000)
-        for res in model.generate(text=text, voice=voice, speed=speed or 1.0):
-            audio = getattr(res, "audio", res)
-            chunks.append(np.asarray(audio, dtype=np.float32))
-            sr = getattr(res, "sample_rate", sr)
-        if not chunks:
-            raise RuntimeError("TTS model produced empty audio.")
-        wav_arr = np.concatenate(chunks)
+        with self._mlx_lock:
+            if model_path not in self._tts_cache:
+                self._tts_cache[model_path] = load_tts(model_path)
+            model = self._tts_cache[model_path]
+            chunks = []
+            sr = getattr(model, "sample_rate", 24000)
+            for res in model.generate(text=text, voice=voice, speed=speed or 1.0):
+                audio = getattr(res, "audio", res)
+                chunks.append(np.asarray(audio, dtype=np.float32))
+                sr = getattr(res, "sample_rate", sr)
+            if not chunks:
+                raise RuntimeError("TTS model produced empty audio.")
+            wav_arr = np.concatenate(chunks)
         if fmt == "pcm":
             pcm16 = (np.clip(wav_arr, -1.0, 1.0) * 32767.0).astype(np.int16)
             return pcm16.tobytes(), "audio/pcm"
@@ -938,23 +1222,139 @@ class AuxServer:
         raw_input = body.get("input")
         if not model_name:
             return _openai_error(400, "Missing required field 'model'.")
+
+        is_token_ids = False
         if isinstance(raw_input, str):
-            texts = [raw_input]
+            inputs: list[str] | list[list[int]] = [raw_input]
         elif isinstance(raw_input, list) and all(isinstance(x, str) for x in raw_input):
-            texts = raw_input
+            inputs = raw_input
+        elif isinstance(raw_input, list) and raw_input and all(isinstance(x, int) and not isinstance(x, bool) for x in raw_input):
+            inputs = [raw_input]
+            is_token_ids = True
+        elif (
+            isinstance(raw_input, list)
+            and all(
+                isinstance(seq, list)
+                and all(isinstance(x, int) and not isinstance(x, bool) for x in seq)
+                for seq in raw_input
+            )
+        ):
+            inputs = raw_input
+            is_token_ids = True
         else:
-            return _openai_error(400, "'input' must be a string or list of strings.")
+            return _openai_error(
+                400,
+                "'input' must be a string, list of strings, token-ID list, or list of token-ID lists.",
+            )
+
+        enc_fmt = str(body.get("encoding_format") or "float").strip().lower()
+        if enc_fmt not in ("float", "base64"):
+            return _openai_error(400, f"Unsupported encoding_format '{enc_fmt}'. Expected 'float' or 'base64'.")
+
+        dimensions = body.get("dimensions")
+        if dimensions is not None:
+            if not isinstance(dimensions, int) or isinstance(dimensions, bool) or dimensions <= 0:
+                return _openai_error(400, "'dimensions' must be a positive integer.")
+
         batch_size = int(req.headers.get("X-MIV-Embedding-Batch-Size") or self.config.get("embedding_batch_size", 32))
         model_path = _resolve_model_path(model_name, self.config.get("model_dirs") or [])
         try:
-            vectors, total_tokens = await asyncio.to_thread(self.mlx.embed, model_path, texts, batch_size)
+            vectors, total_tokens = await asyncio.to_thread(
+                lambda: self.mlx.embed(
+                    model_path,
+                    inputs,
+                    batch_size,
+                    dimensions=dimensions,
+                    is_token_ids=is_token_ids,
+                )
+            )
         except Exception as exc:
             return _openai_error(500, f"Embedding failed for '{model_name}': {exc}", err_type="server_error")
-        data = [{"object": "embedding", "index": i, "embedding": vec} for i, vec in enumerate(vectors)]
+
+        data = []
+        for i, vec in enumerate(vectors):
+            emb_val: Any = (
+                base64.b64encode(struct.pack(f"<{len(vec)}f", *vec)).decode("ascii")
+                if enc_fmt == "base64"
+                else vec
+            )
+            data.append({"object": "embedding", "index": i, "embedding": emb_val})
         return web.json_response({
             "object": "list",
             "data": data,
             "model": model_name,
+            "usage": {"prompt_tokens": total_tokens, "total_tokens": total_tokens},
+        })
+
+    async def handle_rerank(self, req: web.Request) -> web.Response:
+        self._check_auth(req)
+        try:
+            body = await req.json()
+        except Exception as exc:
+            return _openai_error(400, f"Invalid JSON body: {exc}")
+        model_name = str(body.get("model") or "")
+        if not model_name:
+            return _openai_error(400, "Missing required field 'model'.")
+        query = body.get("query")
+        if not isinstance(query, str):
+            return _openai_error(400, "'query' must be a string.")
+        raw_docs = body.get("documents")
+        if not isinstance(raw_docs, list) or not raw_docs:
+            return _openai_error(400, "'documents' must be a non-empty list.")
+        doc_texts: list[str] = []
+        for item in raw_docs:
+            if isinstance(item, str):
+                doc_texts.append(item)
+            elif isinstance(item, dict) and isinstance(item.get("text"), str):
+                doc_texts.append(item["text"])
+            elif isinstance(item, dict) and isinstance(item.get("content"), str):
+                doc_texts.append(item["content"])
+            else:
+                return _openai_error(400, "Each element of 'documents' must be a string or an object with 'text'.")
+
+        top_n = body.get("top_n")
+        if top_n is not None:
+            if not isinstance(top_n, int) or isinstance(top_n, bool) or top_n < 0:
+                return _openai_error(400, "'top_n' must be a non-negative integer.")
+        return_documents = bool(body.get("return_documents", False))
+        instruct = body.get("instruct")
+        if instruct is not None and not isinstance(instruct, str):
+            return _openai_error(400, "'instruct' must be a string.")
+
+        batch_size = int(req.headers.get("X-MIV-Embedding-Batch-Size") or self.config.get("embedding_batch_size", 32))
+        model_path = _resolve_model_path(model_name, self.config.get("model_dirs") or [])
+        try:
+            scores, total_tokens = await asyncio.to_thread(
+                lambda: self.mlx.rerank(
+                    model_path,
+                    query,
+                    doc_texts,
+                    batch_size,
+                    instruct=instruct,
+                )
+            )
+        except Exception as exc:
+            return _openai_error(500, f"Rerank failed for '{model_name}': {exc}", err_type="server_error")
+
+        ranked = sorted(
+            enumerate(scores),
+            key=lambda pair: pair[1],
+            reverse=True,
+        )
+        if top_n is not None:
+            ranked = ranked[:top_n]
+        results = []
+        for idx, score in ranked:
+            entry: dict[str, Any] = {
+                "index": idx,
+                "relevance_score": float(score),
+            }
+            if return_documents:
+                entry["document"] = {"text": doc_texts[idx]}
+            results.append(entry)
+        return web.json_response({
+            "model": model_name,
+            "results": results,
             "usage": {"prompt_tokens": total_tokens, "total_tokens": total_tokens},
         })
 
@@ -1090,7 +1490,7 @@ class AuxServer:
         return web.json_response({"servers": self.mcp.list_servers(), "tools": self.mcp.list_tools()})
 
 
-async def _run(args: argparse.Namespace) -> None:
+async def _run(args: argparse.Namespace, handshake_fd: int | None = None) -> None:
     srv = AuxServer(token=args.token or "", config_file=args.config_file)
     app = web.Application(client_max_size=1024 * 1024 * 1024)  # 1 GiB transport ceiling; per-route caps enforced
     app.router.add_get("/internal/health", srv.handle_health)
@@ -1109,6 +1509,8 @@ async def _run(args: argparse.Namespace) -> None:
     app.router.add_post("/v1/audio/process", srv.handle_audio_process)
     app.router.add_get("/v1/audio/voices", srv.handle_audio_voices)
     app.router.add_post("/v1/embeddings", srv.handle_embeddings)
+    app.router.add_post("/v1/rerank", srv.handle_rerank)
+    app.router.add_post("/rerank", srv.handle_rerank)
     app.router.add_post("/v1/web/search", srv.handle_web_search)
     app.router.add_post("/v1/web/fetch", srv.handle_web_fetch)
     app.router.add_get("/v1/mcp/servers", srv.handle_mcp_servers)
@@ -1124,7 +1526,13 @@ async def _run(args: argparse.Namespace) -> None:
     if srv.config.get("mcp_config_path"):
         asyncio.create_task(srv.mcp.reload(str(srv.config["mcp_config_path"])))
 
-    print(json.dumps({"port": bound_port}), flush=True)
+    handshake_payload = (json.dumps({"port": bound_port}) + "\n").encode("utf-8")
+    if handshake_fd is not None:
+        os.write(handshake_fd, handshake_payload)
+        os.close(handshake_fd)
+    else:
+        sys.stdout.buffer.write(handshake_payload)
+        sys.stdout.buffer.flush()
 
     stop_event = asyncio.Event()
     loop = asyncio.get_running_loop()
@@ -1140,13 +1548,29 @@ async def _run(args: argparse.Namespace) -> None:
         await runner.cleanup()
 
 
+def _isolate_stdout_for_handshake() -> int:
+    """Duplicates FD 1 for the readiness JSON line and redirects FD 1 / sys.stdout
+    to /dev/null so noisy third-party libraries cannot corrupt the handshake."""
+    sys.stdout.flush()
+    handshake_fd = os.dup(1)
+    os.set_inheritable(handshake_fd, False)
+    devnull_fd = os.open(os.devnull, os.O_WRONLY)
+    try:
+        os.dup2(devnull_fd, 1)
+    finally:
+        os.close(devnull_fd)
+    sys.stdout = open(os.devnull, "w", encoding="utf-8", buffering=1)
+    return handshake_fd
+
+
 def main() -> None:
+    handshake_fd = _isolate_stdout_for_handshake()
     parser = argparse.ArgumentParser(description="MIV Auxiliary Loopback Service")
     parser.add_argument("--port", type=int, default=0)
     parser.add_argument("--token", default=os.environ.get("MIV_AUX_SERVICE_TOKEN", ""))
     parser.add_argument("--config-file", default="")
     args = parser.parse_args()
-    asyncio.run(_run(args))
+    asyncio.run(_run(args, handshake_fd=handshake_fd))
 
 
 if __name__ == "__main__":

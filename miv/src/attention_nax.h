@@ -47,14 +47,6 @@ inline U64 dynamic_attn_pos(Encoder &e, MetalDispatchDescriptor &cmd, U32 arg,
   return e.dynamic(cmd, arg, std::move(value), tok_word, pos_word);
 }
 
-inline bool env_flag_enabled(const char *name) {
-  const char *val = std::getenv(name);
-  if (!val)
-    return false;
-  const std::string_view sv(val);
-  return sv == "1" || sv == "true" || sv == "TRUE" || sv == "on" || sv == "ON";
-}
-
 inline bool strict_two_pass_attention_enabled() {
   return env_flag_enabled("OMLX_M5_STRICT_TWO_PASS_ATTN");
 }

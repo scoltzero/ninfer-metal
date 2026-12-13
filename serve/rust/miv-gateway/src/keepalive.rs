@@ -64,11 +64,53 @@ fn next_keepalive_seq() -> u64 {
     SEQ.fetch_add(1, Ordering::Relaxed)
 }
 
-fn unix_timestamp_secs() -> u64 {
+pub fn unix_timestamp_secs() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .unwrap_or_default()
         .as_secs()
+}
+
+pub fn mint_keepalive_id(path: &str) -> Option<String> {
+    if path == CHAT_PATH {
+        Some(format!("chatcmpl-miv-{:016x}", next_keepalive_seq()))
+    } else if path == COMPLETIONS_PATH {
+        Some(format!("cmpl-miv-{:016x}", next_keepalive_seq()))
+    } else {
+        None
+    }
+}
+
+pub fn make_pre_wake_keepalive_frame(
+    mode: KeepaliveMode,
+    path: &str,
+    pre_minted_id: Option<&str>,
+    created_ts: u64,
+    display_model: &str,
+    include_role: bool,
+) -> Option<Bytes> {
+    match mode {
+        KeepaliveMode::Off => None,
+        KeepaliveMode::Comment => Some(Bytes::from_static(KEEPALIVE_COMMENT)),
+        KeepaliveMode::Chunk => {
+            if path == CHAT_PATH {
+                let id = pre_minted_id.unwrap_or("chatcmpl-miv");
+                Some(format_chat_keepalive_chunk(
+                    id,
+                    created_ts,
+                    display_model,
+                    include_role,
+                ))
+            } else if path == COMPLETIONS_PATH {
+                let id = pre_minted_id.unwrap_or("cmpl-miv");
+                Some(format_completion_keepalive_chunk(id, created_ts, display_model))
+            } else if path.starts_with(MESSAGES_PATH) {
+                Some(Bytes::from_static(KEEPALIVE_ANTHROPIC_PING))
+            } else {
+                Some(Bytes::from_static(KEEPALIVE_COMMENT))
+            }
+        }
+    }
 }
 
 pub fn format_chat_keepalive_chunk(
@@ -306,6 +348,7 @@ fn try_fast_rewrite_openai_data_line(
 /// `"role": "assistant"` removal after initial keepalive, echoed `model`,
 /// and `/v1/responses` `sequence_number` offsets.
 /// Returns `None` when no rewrite is active (caller reuses original `Bytes`).
+#[cfg_attr(not(test), allow(dead_code))]
 pub fn rewrite_sse_chunk(
     chunk: &[u8],
     pre_minted_id: Option<&str>,
@@ -842,6 +885,7 @@ impl SseL3Accumulator {
 struct SseLifecycleGuard {
     state: Weak<GatewayAppState>,
     path: String,
+    ctx: Arc<ReqCtx>,
     entry: Option<Arc<InFlightResponse>>,
     completed: bool,
     saw_real_chunk: bool,
@@ -855,6 +899,9 @@ impl SseLifecycleGuard {
 
 impl Drop for SseLifecycleGuard {
     fn drop(&mut self) {
+        if !self.completed {
+            self.ctx.cancel();
+        }
         if let Some(st) = self.state.upgrade() {
             if let Some(e) = self.entry.take() {
                 if let Ok(mut m) = st.active_responses.lock() {
@@ -869,7 +916,7 @@ impl Drop for SseLifecycleGuard {
     }
 }
 
-fn format_sse_error_frame(path: &str, err_type: &str, msg: &str) -> Bytes {
+pub fn format_sse_error_frame(path: &str, err_type: &str, msg: &str) -> Bytes {
     if path.starts_with(MESSAGES_PATH) {
         Bytes::from(format!(
             "event: error\ndata: {}\n\n",
@@ -883,6 +930,8 @@ fn format_sse_error_frame(path: &str, err_type: &str, msg: &str) -> Bytes {
     }
 }
 
+pub type AdaptedSseStream = Pin<Box<dyn futures_util::Stream<Item = Result<Bytes, axum::Error>> + Send>>;
+
 pub async fn wrap_sse_response(
     state: Arc<GatewayAppState>,
     path: String,
@@ -891,6 +940,20 @@ pub async fn wrap_sse_response(
     display_model: String,
     mode: KeepaliveMode,
     resp: Response<Body>,
+) -> Result<Response<Body>, StructuredError> {
+    wrap_sse_response_with_minted(state, path, ctx, echo_model, display_model, mode, resp, None, false).await
+}
+
+pub async fn wrap_sse_response_with_minted(
+    state: Arc<GatewayAppState>,
+    path: String,
+    ctx: Arc<ReqCtx>,
+    echo_model: Option<String>,
+    display_model: String,
+    mode: KeepaliveMode,
+    resp: Response<Body>,
+    pre_minted_override: Option<String>,
+    pre_sent_initial_keepalive: bool,
 ) -> Result<Response<Body>, StructuredError> {
     let is_sse = resp
         .headers()
@@ -902,44 +965,92 @@ pub async fn wrap_sse_response(
     }
 
     let (parts, body) = resp.into_parts();
+    let adapted = build_adapted_sse_stream(
+        state,
+        path,
+        ctx,
+        echo_model,
+        display_model,
+        mode,
+        body,
+        pre_minted_override,
+        pre_sent_initial_keepalive,
+    )
+    .await?;
+    Ok(Response::from_parts(parts, Body::from_stream(adapted)))
+}
+
+#[allow(clippy::too_many_arguments)]
+pub async fn build_adapted_sse_stream(
+    state: Arc<GatewayAppState>,
+    path: String,
+    ctx: Arc<ReqCtx>,
+    echo_model: Option<String>,
+    display_model: String,
+    mode: KeepaliveMode,
+    body: Body,
+    pre_minted_override: Option<String>,
+    pre_sent_initial_keepalive: bool,
+) -> Result<AdaptedSseStream, StructuredError> {
     let mut inner = body.into_data_stream();
 
-    // Brief grace peek so fast pre-submit errors (`thinking_budget: -1`, context overflow,
-    // unsupported sampling, 429) return real HTTP 4xx/5xx before committing 200 SSE headers,
-    // while long prefills immediately flush headers + initial keepalive at <= 50ms.
-    let peeked = match tokio::time::timeout(SSE_INITIAL_PEEK_GRACE, inner.next()).await {
-        Ok(item) => {
-            if let Some(err) = ctx.error.lock().ok().and_then(|mut e| e.take()) {
-                return Err(err);
+    let peeked = if pre_sent_initial_keepalive {
+        None
+    } else {
+        // Brief grace peek so fast pre-submit errors (`thinking_budget: -1`, context overflow,
+        // unsupported sampling, 429) return real HTTP 4xx/5xx before committing 200 SSE headers,
+        // while long prefills immediately flush headers + initial keepalive at <= 50ms.
+        match tokio::time::timeout(SSE_INITIAL_PEEK_GRACE, inner.next()).await {
+            Ok(item) => {
+                if let Some(err) = ctx.error.lock().ok().and_then(|mut e| e.take()) {
+                    return Err(err);
+                }
+                Some(item)
             }
-            Some(item)
-        }
-        Err(_) => {
-            if let Some(err) = ctx.error.lock().ok().and_then(|mut e| e.take()) {
-                return Err(err);
+            Err(_) => {
+                if let Some(err) = ctx.error.lock().ok().and_then(|mut e| e.take()) {
+                    return Err(err);
+                }
+                None
             }
-            None
         }
     };
 
     let created_ts = unix_timestamp_secs();
     let mut queued: VecDeque<Bytes> = VecDeque::new();
-    let mut pre_minted_id: Option<String> = None;
-
-    match mode {
-        KeepaliveMode::Off => {}
-        KeepaliveMode::Comment => {
-            queued.push_back(Bytes::from_static(KEEPALIVE_COMMENT));
+    let pre_minted_id: Option<String> = pre_minted_override.or_else(|| {
+        if mode == KeepaliveMode::Chunk {
+            mint_keepalive_id(&path)
+        } else {
+            None
         }
-        KeepaliveMode::Chunk => {
-            if path == CHAT_PATH {
-                let id = format!("chatcmpl-miv-{:016x}", next_keepalive_seq());
-                queued.push_back(format_chat_keepalive_chunk(&id, created_ts, &display_model, true));
-                pre_minted_id = Some(id);
-            } else if path == COMPLETIONS_PATH {
-                let id = format!("cmpl-miv-{:016x}", next_keepalive_seq());
-                queued.push_back(format_completion_keepalive_chunk(&id, created_ts, &display_model));
-                pre_minted_id = Some(id);
+    });
+
+    if !pre_sent_initial_keepalive {
+        match mode {
+            KeepaliveMode::Off => {}
+            KeepaliveMode::Comment => {
+                queued.push_back(Bytes::from_static(KEEPALIVE_COMMENT));
+            }
+            KeepaliveMode::Chunk => {
+                if path == CHAT_PATH {
+                    if let Some(id) = pre_minted_id.as_deref() {
+                        queued.push_back(format_chat_keepalive_chunk(
+                            id,
+                            created_ts,
+                            &display_model,
+                            true,
+                        ));
+                    }
+                } else if path == COMPLETIONS_PATH {
+                    if let Some(id) = pre_minted_id.as_deref() {
+                        queued.push_back(format_completion_keepalive_chunk(
+                            id,
+                            created_ts,
+                            &display_model,
+                        ));
+                    }
+                }
             }
         }
     }
@@ -947,6 +1058,7 @@ pub async fn wrap_sse_response(
     let guard = SseLifecycleGuard {
         state: Arc::downgrade(&state),
         path: path.clone(),
+        ctx: ctx.clone(),
         entry: None,
         completed: false,
         saw_real_chunk: false,
@@ -1142,7 +1254,7 @@ pub async fn wrap_sse_response(
             }
 
             if st.path == RESPONSES_PATH {
-                if let Some((id, model, created_at, saw_completed)) =
+                if let Some((id, model, created_at, _saw_completed)) =
                     st.responses.observe_sse_text(text, st.echo_model.as_deref())
                 {
                     if !id.is_empty() && st.guard.entry.is_none() {
@@ -1159,7 +1271,7 @@ pub async fn wrap_sse_response(
                             .deleted_responses
                             .lock()
                             .ok()
-                            .is_some_and(|d| d.contains(&id));
+                            .is_some_and(|mut d| d.contains(&id));
                         if already_deleted {
                             entry.deleted.store(true, Ordering::Release);
                             entry.cancel();
@@ -1177,16 +1289,6 @@ pub async fn wrap_sse_response(
                             }
                         }
                         st.guard.entry = Some(entry);
-                    }
-                    if saw_completed
-                        && st.ctx.json.get("store").and_then(Value::as_bool) != Some(false)
-                    {
-                        let n = st
-                            .state
-                            .responses_store_count
-                            .fetch_add(1, Ordering::AcqRel)
-                            + 1;
-                        st.state.bridge.set_responses_store_count(n);
                     }
                 }
             }
@@ -1287,7 +1389,7 @@ pub async fn wrap_sse_response(
         }
     });
 
-    Ok(Response::from_parts(parts, Body::from_stream(adapted)))
+    Ok(Box::pin(adapted))
 }
 
 struct JsonDisconnectGuard {
@@ -1300,11 +1402,7 @@ struct JsonDisconnectGuard {
 impl Drop for JsonDisconnectGuard {
     fn drop(&mut self) {
         if !self.completed {
-            if let Ok(g) = self.ctx.stream_handle.lock() {
-                if let Some(h) = g.as_ref() {
-                    h.cancel();
-                }
-            }
+            self.ctx.cancel();
             if let Some(st) = self.state.upgrade() {
                 st.bridge
                     .record_client_disconnect(&self.path, false, "prefill_or_decode");
@@ -1327,20 +1425,36 @@ pub async fn run_with_json_keepalive<F>(
 where
     F: Future<Output = Response<Body>> + Send + 'static,
 {
-    if mode == KeepaliveMode::Off {
-        return fut.await;
-    }
-    let mut pinned = Box::pin(fut);
-    if let Ok(resp) = tokio::time::timeout(JSON_KEEPALIVE_GRACE, &mut pinned).await {
-        return resp;
-    }
-
-    let guard = JsonDisconnectGuard {
+    let mut guard = JsonDisconnectGuard {
         state: Arc::downgrade(&state),
         path,
         ctx: ctx.clone(),
         completed: false,
     };
+    if mode == KeepaliveMode::Off {
+        let resp = fut.await;
+        guard.completed = true;
+        return resp;
+    }
+    let mut pinned = Box::pin(fut);
+    if let Ok(resp) = tokio::time::timeout(JSON_KEEPALIVE_GRACE, &mut pinned).await {
+        guard.completed = true;
+        return resp;
+    }
+    while !ctx.is_submitted() {
+        let notified = ctx.submitted_notify.notified();
+        if ctx.is_submitted() {
+            break;
+        }
+        tokio::select! {
+            biased;
+            resp = &mut pinned => {
+                guard.completed = true;
+                return resp;
+            }
+            _ = notified => {}
+        }
+    }
 
     struct JsonKeepaliveState<Fut> {
         fut: Option<Fut>,

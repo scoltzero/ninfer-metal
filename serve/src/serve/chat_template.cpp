@@ -271,21 +271,78 @@ bool prompt_ends_with_open_think(std::string_view prompt,
          (trimmed.back() == '\n' || trimmed.back() == '\r')) {
     trimmed.remove_suffix(1);
   }
-  if (trimmed.ends_with("<think>")) {
-    return true;
+  struct TagPair {
+    std::string_view open;
+    std::string_view close;
+  };
+  static constexpr TagPair kTagPairs[] = {
+      {"<think>", "</think>"},
+      {"<|channel>thought", "<channel|>"},
+      {"<mm:think>", "</mm:think>"},
+      {"<think:opensource>", "</think:opensource>"},
+      {"<seed:think>", "</seed:think>"},
+      {"<|thought|>", "<|end_thought|>"},
+      {"<thought>", "</thought>"},
+  };
+  for (const auto &pair : kTagPairs) {
+    if (trimmed.ends_with(pair.open)) {
+      return true;
+    }
   }
   if (continuation) {
-    const std::size_t last_asst = trimmed.rfind("<|im_start|>assistant");
+    std::size_t last_asst = trimmed.rfind("<|im_start|>assistant");
+    if (const std::size_t gemma_turn = trimmed.rfind("<|turn>model");
+        gemma_turn != std::string_view::npos &&
+        (last_asst == std::string_view::npos || gemma_turn > last_asst)) {
+      last_asst = gemma_turn;
+    }
     const std::string_view scope =
         last_asst == std::string_view::npos ? trimmed
                                             : trimmed.substr(last_asst);
-    const std::size_t open_pos = scope.rfind("<think>");
-    if (open_pos != std::string_view::npos) {
-      const std::size_t close_pos = scope.rfind("</think>");
-      return close_pos == std::string_view::npos || close_pos < open_pos;
+    for (const auto &pair : kTagPairs) {
+      const std::size_t open_pos = scope.rfind(pair.open);
+      if (open_pos != std::string_view::npos) {
+        std::size_t close_pos = scope.rfind(pair.close);
+        if (pair.open == "<think:opensource>") {
+          const std::size_t alt_close = scope.rfind("</think>");
+          if (alt_close != std::string_view::npos &&
+              (close_pos == std::string_view::npos || alt_close > close_pos)) {
+            close_pos = alt_close;
+          }
+        }
+        return close_pos == std::string_view::npos || close_pos < open_pos;
+      }
     }
   }
   return false;
+}
+
+void detect_think_tag_pair(std::string_view source, std::string &open_tag,
+                           std::string &close_tag) {
+  if (source.find("<|channel>thought") != std::string_view::npos) {
+    open_tag = "<|channel>thought\n";
+    close_tag = "<channel|>";
+  } else if (source.find("<mm:think>") != std::string_view::npos) {
+    open_tag = "<mm:think>";
+    close_tag = "</mm:think>";
+  } else if (source.find("<think:opensource>") != std::string_view::npos) {
+    open_tag = "<think:opensource>";
+    close_tag = source.find("</think:opensource>") != std::string_view::npos
+                    ? "</think:opensource>"
+                    : "</think>";
+  } else if (source.find("<seed:think>") != std::string_view::npos) {
+    open_tag = "<seed:think>";
+    close_tag = "</seed:think>";
+  } else if (source.find("<|thought|>") != std::string_view::npos) {
+    open_tag = "<|thought|>";
+    close_tag = "<|end_thought|>";
+  } else if (source.find("<thought>") != std::string_view::npos) {
+    open_tag = "<thought>";
+    close_tag = "</thought>";
+  } else {
+    open_tag = "<think>";
+    close_tag = "</think>";
+  }
 }
 
 void strip_trailing_turn_close_for_continuation(
@@ -509,6 +566,9 @@ void detect_template_capabilities(ChatTemplateMetadata &metadata,
     disabled = off.empty() ? OrderedJson("none") : OrderedJson(off.front());
   }
 
+  detect_think_tag_pair(source, metadata.think_open_tag,
+                        metadata.think_close_tag);
+
   const auto default_probe = probe("hi");
   metadata.think_in_prefill = default_probe && default_probe->prompt_opens_think;
   caps.default_enabled = metadata.think_in_prefill;
@@ -523,7 +583,14 @@ void detect_template_capabilities(ChatTemplateMetadata &metadata,
       caps.supported = true;
       caps.default_enabled = true;
     }
-  } else if (!default_probe && source.find("<think>") != std::string::npos) {
+  } else if (!default_probe &&
+             (source.find("<think>") != std::string::npos ||
+              source.find("<|channel>thought") != std::string::npos ||
+              source.find("<mm:think>") != std::string::npos ||
+              source.find("<think:opensource>") != std::string::npos ||
+              source.find("<seed:think>") != std::string::npos ||
+              source.find("<|thought|>") != std::string::npos ||
+              source.find("<thought>") != std::string::npos)) {
     caps.supported = true;
   }
   if (caps.reasoning_effort.supported) {
@@ -741,9 +808,24 @@ ChatTemplate ChatTemplate::load(const std::filesystem::path &model_dir,
     source_name = "chatml_fallback";
   }
 
+  detect_think_tag_pair(template_source, metadata.think_open_tag,
+                        metadata.think_close_tag);
+  auto has_tag_tokens = [&](std::string_view tag) {
+    if (tag.empty()) {
+      return false;
+    }
+    if (tokenizer.lookup_token_id(tag).has_value()) {
+      return true;
+    }
+    EncodeOptions enc;
+    enc.parse_added_tokens = true;
+    return !tokenizer.encode(tag, enc).empty();
+  };
   metadata.thinking.supports_thinking_budget =
-      tokenizer.lookup_token_id("<think>").has_value() &&
-      tokenizer.lookup_token_id("</think>").has_value();
+      (has_tag_tokens(metadata.think_open_tag) &&
+       has_tag_tokens(metadata.think_close_tag)) ||
+      (tokenizer.lookup_token_id("<think>").has_value() &&
+       tokenizer.lookup_token_id("</think>").has_value());
   metadata.source_name = source_name;
   return from_source(std::move(template_source), std::move(source_name),
                      std::move(metadata));

@@ -35,6 +35,7 @@ class BackendTask {
 public:
   virtual ~BackendTask() = default;
   [[nodiscard]] virtual std::optional<ExecutionResult> advance() = 0;
+  virtual void mark_failed() noexcept {}
   [[nodiscard]] virtual std::optional<RequestStats> request_stats() const {
     return std::nullopt;
   }
@@ -86,6 +87,7 @@ public:
   [[nodiscard]] virtual std::uint64_t resident_memory_bytes() const {
     return 0;
   }
+  [[nodiscard]] virtual std::string gpu_fault_error() const { return {}; }
   [[nodiscard]] virtual TrimCacheReport
   trim_cache(std::uint64_t /*target_free_bytes*/) {
     return {};

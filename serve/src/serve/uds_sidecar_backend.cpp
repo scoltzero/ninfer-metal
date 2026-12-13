@@ -1070,6 +1070,20 @@ std::uint64_t UdsSidecarBackend::submit(SubmitRequest request) {
     throw std::invalid_argument(
         "sampling penalties are not supported by this sidecar and sampling contract");
   }
+  const bool has_thinking_gate =
+      !request.think_end_tokens.empty() &&
+      (request.think_in_prefill || !request.think_start_tokens.empty());
+  std::vector<std::vector<std::int32_t>> sidecar_stop_seqs;
+  if (!has_thinking_gate) {
+    sidecar_stop_seqs = request.stop_token_seqs;
+  }
+  for (const std::int32_t eos : request.eos_token_ids) {
+    std::vector<std::int32_t> seq{eos};
+    if (std::find(sidecar_stop_seqs.begin(), sidecar_stop_seqs.end(), seq) ==
+        sidecar_stop_seqs.end()) {
+      sidecar_stop_seqs.push_back(std::move(seq));
+    }
+  }
   Json params = {
       {"stream_role", static_cast<int>(request.stream_role)},
       {"prompt_tokens", request.prompt_tokens},
@@ -1084,7 +1098,7 @@ std::uint64_t UdsSidecarBackend::submit(SubmitRequest request) {
            {"explicit_seed", request.sampling.explicit_seed},
            {"auto_generated_seed", request.sampling.auto_generated_seed},
        }},
-      {"stop_token_seqs", request.stop_token_seqs},
+      {"stop_token_seqs", sidecar_stop_seqs},
       {"pin_prefix", request.pin_prefix},
   };
   if (request.sampling.has_penalties()) {

@@ -533,32 +533,127 @@ MaxNewTokensResolution resolve_max_new_tokens(const OrderedJson &body,
   };
 }
 
-ThinkingBudget build_thinking_budget(
-    std::int32_t budget, const Tokenizer &tokenizer,
-    std::span<const std::int32_t> prompt_tokens) {
-  const auto start = tokenizer.lookup_token_id("<think>");
-  const auto end = tokenizer.lookup_token_id("</think>");
-  if (!start || !end) {
-    throw std::invalid_argument(
-        "thinking_budget requires a tokenizer with <think> and </think> tokens");
-  }
-
-  bool start_in_thinking = false;
-  for (auto it = prompt_tokens.rbegin(); it != prompt_tokens.rend(); ++it) {
-    if (*it == *start || *it == *end) {
-      start_in_thinking = (*it == *start);
-      break;
+std::pair<std::string_view, std::string_view>
+resolve_model_think_tags(const ChatTemplate *chat_template) noexcept {
+  if (chat_template != nullptr) {
+    const auto &meta = chat_template->metadata();
+    if (!meta.think_open_tag.empty() && !meta.think_close_tag.empty()) {
+      return {meta.think_open_tag, meta.think_close_tag};
     }
   }
-  const auto closing = tokenizer.encode("\n</think>\n\n");
+  return {"<think>", "</think>"};
+}
+
+std::vector<std::int32_t> encode_think_tag_tokens(const Tokenizer &tokenizer,
+                                                  std::string_view tag) {
+  if (tag.empty()) {
+    return {};
+  }
+  if (const auto single = tokenizer.lookup_token_id(tag); single.has_value()) {
+    return {*single};
+  }
+  EncodeOptions enc;
+  enc.parse_added_tokens = true;
+  const auto ids = tokenizer.encode(tag, enc);
+  return {ids.begin(), ids.end()};
+}
+
+std::pair<std::vector<std::int32_t>, std::vector<std::int32_t>>
+resolve_model_think_token_seqs(const Tokenizer &tokenizer,
+                               const ChatTemplate *chat_template) {
+  const auto [open_tag, close_tag] = resolve_model_think_tags(chat_template);
+  auto start_ids = encode_think_tag_tokens(tokenizer, open_tag);
+  auto end_ids = encode_think_tag_tokens(tokenizer, close_tag);
+  if ((!start_ids.empty() && !end_ids.empty()) ||
+      (open_tag == "<think>" && close_tag == "</think>")) {
+    return {std::move(start_ids), std::move(end_ids)};
+  }
+  return {encode_think_tag_tokens(tokenizer, "<think>"),
+          encode_think_tag_tokens(tokenizer, "</think>")};
+}
+
+int find_last_think_marker(std::span<const std::int32_t> tokens,
+                           std::span<const std::int32_t> open_seq,
+                           std::span<const std::int32_t> close_seq) noexcept {
+  if (open_seq.empty() || close_seq.empty()) {
+    return -1;
+  }
+  auto rfind_seq = [&](std::span<const std::int32_t> needle)
+      -> std::optional<std::size_t> {
+    if (needle.empty() || tokens.size() < needle.size()) {
+      return std::nullopt;
+    }
+    for (std::size_t i = tokens.size() - needle.size() + 1U; i-- > 0U;) {
+      if (std::equal(needle.begin(), needle.end(),
+                     tokens.begin() + static_cast<std::ptrdiff_t>(i))) {
+        return i + needle.size();
+      }
+    }
+    return std::nullopt;
+  };
+  const auto open_end = rfind_seq(open_seq);
+  const auto close_end = rfind_seq(close_seq);
+  if (!open_end && !close_end) {
+    return -1;
+  }
+  if (open_end && (!close_end || *open_end > *close_end)) {
+    return 1;
+  }
+  return 0;
+}
+
+bool contains_token_subspan(std::span<const std::int32_t> haystack,
+                            std::span<const std::int32_t> needle) noexcept {
+  if (needle.empty() || haystack.size() < needle.size()) {
+    return false;
+  }
+  for (std::size_t i = 0U; i + needle.size() <= haystack.size(); ++i) {
+    if (std::equal(needle.begin(), needle.end(),
+                   haystack.begin() + static_cast<std::ptrdiff_t>(i))) {
+      return true;
+    }
+  }
+  return false;
+}
+
+ThinkingBudget build_thinking_budget(
+    std::int32_t budget, const Tokenizer &tokenizer,
+    std::span<const std::int32_t> prompt_tokens,
+    const ChatTemplate *chat_template = nullptr) {
+  auto [start_ids, end_ids] =
+      resolve_model_think_token_seqs(tokenizer, chat_template);
+  if (start_ids.empty() || end_ids.empty()) {
+    throw std::invalid_argument(
+        "thinking_budget requires a tokenizer with thinking open and close "
+        "tokens");
+  }
+
+  const bool start_in_thinking =
+      find_last_think_marker(prompt_tokens, start_ids, end_ids) == 1;
+  const auto [open_tag, close_tag] = resolve_model_think_tags(chat_template);
+  (void)open_tag;
+  std::string_view eff_close = close_tag;
+  const auto check_end = encode_think_tag_tokens(tokenizer, close_tag);
+  if (check_end != end_ids) {
+    eff_close = "</think>";
+  }
+  const std::string closing_str =
+      "\n" + std::string(eff_close) + "\n\n";
+  EncodeOptions enc;
+  enc.parse_added_tokens = true;
+  const auto raw_closing = tokenizer.encode(closing_str, enc);
+  std::vector<std::int32_t> closing(raw_closing.begin(), raw_closing.end());
+
   ThinkingBudget control{
       .budget = budget,
       .start_in_thinking = start_in_thinking,
-      .start_token_ids = {*start},
-      .end_token_ids = {*end},
+      .start_token_ids = std::move(start_ids),
+      .end_token_ids = end_ids,
   };
-  if (std::ranges::find(closing, *end) != closing.end()) {
-    control.force_token_ids.assign(closing.begin(), closing.end());
+  if (contains_token_subspan(closing, end_ids)) {
+    control.force_token_ids = std::move(closing);
+  } else {
+    control.force_token_ids = std::move(end_ids);
   }
   return control;
 }
@@ -566,16 +661,21 @@ ThinkingBudget build_thinking_budget(
 std::optional<ThinkingBudget> parse_thinking_budget(
     const OrderedJson &body, const Tokenizer &tokenizer,
     std::span<const std::int32_t> prompt_tokens,
-    std::optional<std::int32_t> synthesized_budget = std::nullopt) {
+    std::optional<std::int32_t> synthesized_budget = std::nullopt,
+    const ChatTemplate *chat_template = nullptr) {
   const auto value = body.find("thinking_budget");
   if (value != body.end() && !value->is_null()) {
     const auto budget = parse_control_integer(*value, "thinking_budget", 0);
-    return build_thinking_budget(budget, tokenizer, prompt_tokens);
+    return build_thinking_budget(budget, tokenizer, prompt_tokens,
+                                 chat_template);
   }
-  if (synthesized_budget.has_value() && *synthesized_budget >= 0 &&
-      tokenizer.lookup_token_id("<think>").has_value() &&
-      tokenizer.lookup_token_id("</think>").has_value()) {
-    return build_thinking_budget(*synthesized_budget, tokenizer, prompt_tokens);
+  if (synthesized_budget.has_value() && *synthesized_budget >= 0) {
+    const auto [start_ids, end_ids] =
+        resolve_model_think_token_seqs(tokenizer, chat_template);
+    if (!start_ids.empty() && !end_ids.empty()) {
+      return build_thinking_budget(*synthesized_budget, tokenizer,
+                                   prompt_tokens, chat_template);
+    }
   }
   return std::nullopt;
 }
@@ -886,6 +986,27 @@ std::uint32_t extract_vision_images_with_placeholders(
     }
     return {};
   };
+  constexpr std::size_t kMaxImagesPerRequest = 32U;
+  constexpr std::uint64_t kMaxTotalImageBytesPerRequest =
+      64ULL * 1024ULL * 1024ULL;
+  std::size_t image_count = 0U;
+  std::uint64_t total_encoded_image_bytes = 0ULL;
+  auto estimate_decoded_bytes = [](std::string_view sv) -> std::uint64_t {
+    if (sv.starts_with("data:")) {
+      const auto comma = sv.find(',');
+      if (comma != std::string_view::npos) {
+        sv = sv.substr(comma + 1);
+      }
+    }
+    std::uint64_t b64_chars = 0ULL;
+    for (unsigned char ch : sv) {
+      if (ch == ' ' || ch == '\t' || ch == '\r' || ch == '\n' || ch == '=') {
+        continue;
+      }
+      ++b64_chars;
+    }
+    return (b64_chars * 3ULL) / 4ULL;
+  };
   auto handle_part = [&](OrderedJson &part, bool is_historical) {
     if (!part.is_object()) {
       return;
@@ -961,6 +1082,18 @@ std::uint32_t extract_vision_images_with_placeholders(
           400, "invalid_request_error", "invalid_image", "messages",
           "Image content block is missing inline base64 or data URI payload.");
     }
+    if (++image_count > kMaxImagesPerRequest) {
+      throw BridgeHttpError(
+          400, "invalid_request_error", "invalid_image", "messages",
+          "Too many images in request (max 32).");
+    }
+    const std::uint64_t est_bytes = estimate_decoded_bytes(payload);
+    if (est_bytes > kMaxTotalImageBytesPerRequest - total_encoded_image_bytes) {
+      throw BridgeHttpError(
+          400, "invalid_request_error", "invalid_image", "messages",
+          "Cumulative image payload exceeds 64 MiB per-request limit.");
+    }
+    total_encoded_image_bytes += est_bytes;
 
     PreprocessedVisionImage pre;
     try {
@@ -1541,25 +1674,46 @@ OrderedJson repair_messages_for_template(
     const std::string &content_str =
         m.at("content").get_ref<const std::string &>();
     const std::string_view ltrimmed = ltrim_ws_sv(content_str);
-    if (!ltrimmed.starts_with("<think>")) {
-      continue;
-    }
-    const std::size_t close_pos = ltrimmed.find("</think>", 7U);
-    if (close_pos == std::string_view::npos) {
-      continue;
-    }
-    const std::string_view inner = ltrimmed.substr(7U, close_pos - 7U);
-    if (trim_ws_sv(inner) == trim_ws_sv(rc)) {
-      if (native_rc) {
-        std::string_view after = ltrimmed.substr(close_pos + 8U);
-        while (!after.empty() &&
-               (after.front() == '\r' || after.front() == '\n')) {
-          after.remove_prefix(1U);
-        }
-        m["content"] = std::string(after);
-      } else {
-        m.erase("reasoning_content");
+    struct ThinkTagPair {
+      std::string_view open;
+      std::string_view close;
+    };
+    static constexpr ThinkTagPair kThinkPairs[] = {
+        {"<think>", "</think>"},
+        {"<|channel>thought\n", "<channel|>"},
+        {"<|channel>thought", "<channel|>"},
+        {"<mm:think>", "</mm:think>"},
+        {"<think:opensource>", "</think:opensource>"},
+        {"<think:opensource>", "</think>"},
+        {"<seed:think>", "</seed:think>"},
+        {"<|thought|>", "<|end_thought|>"},
+        {"<thought>", "</thought>"},
+    };
+    for (const auto &pair : kThinkPairs) {
+      if (!ltrimmed.starts_with(pair.open)) {
+        continue;
       }
+      const std::size_t close_pos =
+          ltrimmed.find(pair.close, pair.open.size());
+      if (close_pos == std::string_view::npos) {
+        break;
+      }
+      const std::string_view inner =
+          ltrimmed.substr(pair.open.size(), close_pos - pair.open.size());
+      if (trim_ws_sv(inner) == trim_ws_sv(rc)) {
+        if (native_rc) {
+          std::string_view after =
+              ltrimmed.substr(close_pos + pair.close.size());
+          while (!after.empty() &&
+                 (after.front() == '\r' || after.front() == '\n')) {
+            after.remove_prefix(1U);
+          }
+          m["content"] = std::string(after);
+        } else {
+          m.erase("reasoning_content");
+        }
+      }
+      break;
     }
   }
 
@@ -2150,15 +2304,12 @@ TokenInferredPlan infer_plan_from_raw_tokens(
     return out;
   }
 
-  const auto think_start = tokenizer.lookup_token_id("<think>");
-  const auto think_end = tokenizer.lookup_token_id("</think>");
-  if (think_start && think_end) {
-    for (auto it = tokens.rbegin(); it != tokens.rend(); ++it) {
-      if (*it == *think_start || *it == *think_end) {
-        out.prompt_opens_think = (*it == *think_start);
-        break;
-      }
-    }
+  const auto [think_start_ids, think_end_ids] =
+      resolve_model_think_token_seqs(tokenizer, chat_template);
+  if (const int marker = find_last_think_marker(
+          tokens, think_start_ids, think_end_ids);
+      marker >= 0) {
+    out.prompt_opens_think = (marker == 1);
   }
 
   const auto im_start = tokenizer.lookup_token_id("<|im_start|>");
@@ -2957,7 +3108,7 @@ PreparedChatInternal prepare_chat_internal(MivGatewayContext &ctx,
     }
     out.thinking_budget = parse_thinking_budget(
         body, *target->tokenizer, *out.prompt_plan.prompt_tokens,
-        synthesized_budget);
+        synthesized_budget, target->chat_template.get());
   }
   const bool thinking_explicitly_disabled =
       (extra_kwargs.contains("enable_thinking") &&
@@ -2995,11 +3146,14 @@ PreparedChatInternal prepare_chat_internal(MivGatewayContext &ctx,
       *out.intent.synthesized_thinking_budget >= 0) {
     if (out.thinking_budget.has_value()) {
       out.thinking_budget->budget = *out.intent.synthesized_thinking_budget;
-    } else if (target->tokenizer->lookup_token_id("<think>").has_value() &&
-               target->tokenizer->lookup_token_id("</think>").has_value()) {
-      out.thinking_budget = build_thinking_budget(
-          *out.intent.synthesized_thinking_budget, *target->tokenizer,
-          *out.prompt_plan.prompt_tokens);
+    } else {
+      const auto [start_ids, end_ids] = resolve_model_think_token_seqs(
+          *target->tokenizer, target->chat_template.get());
+      if (!start_ids.empty() && !end_ids.empty()) {
+        out.thinking_budget = build_thinking_budget(
+            *out.intent.synthesized_thinking_budget, *target->tokenizer,
+            *out.prompt_plan.prompt_tokens, target->chat_template.get());
+      }
     }
   } else if (max_tok_res.clamped && out.prompt_plan.prompt_opens_think &&
              out.thinking_budget.has_value()) {
@@ -3652,7 +3806,10 @@ int32_t miv_bridge_list_loaded_models_metadata_json(
                  tmpl.find("<think>") != std::string::npos ||
                  tmpl.find("<mm:think>") != std::string::npos ||
                  tmpl.find("<think:opensource>") != std::string::npos ||
-                 tmpl.find("<|channel>thought") != std::string::npos) {
+                 tmpl.find("<|channel>thought") != std::string::npos ||
+                 tmpl.find("<seed:think>") != std::string::npos ||
+                 tmpl.find("<|thought|>") != std::string::npos ||
+                 tmpl.find("<thought>") != std::string::npos) {
         reasoning_parser = "qwen3";
       }
 
@@ -3676,6 +3833,8 @@ int32_t miv_bridge_list_loaded_models_metadata_json(
           {"thinking_key_name", meta.thinking_key_name.empty()
                                     ? Json(nullptr) : Json(meta.thinking_key_name)},
           {"think_in_prefill", meta.think_in_prefill},
+          {"think_open_tag", meta.think_open_tag},
+          {"think_close_tag", meta.think_close_tag},
           {"native_reasoning_effort_values", meta.native_reasoning_effort_values},
           {"native_reasoning_effort_off_values", meta.native_reasoning_effort_off_values},
           {"max_context", model_obj.at("max_context")},
@@ -4059,6 +4218,16 @@ int32_t miv_bridge_submit_chat(MivGatewayContext *ctx,
     submit_req.grammar_constraint = std::move(grammar_holder);
     submit_req.prompt_lookup = prep.prompt_lookup;
     submit_req.stop_token_seqs = std::move(prep.stop_token_seqs);
+    submit_req.think_in_prefill = prep.prompt_plan.prompt_opens_think;
+    if (prep.thinking_budget.has_value()) {
+      submit_req.think_start_tokens = prep.thinking_budget->start_token_ids;
+      submit_req.think_end_tokens = prep.thinking_budget->end_token_ids;
+    } else if (prep.model != nullptr && prep.model->tokenizer != nullptr) {
+      auto [think_start, think_end] = resolve_model_think_token_seqs(
+          *prep.model->tokenizer, prep.model->chat_template.get());
+      submit_req.think_start_tokens = std::move(think_start);
+      submit_req.think_end_tokens = std::move(think_end);
+    }
     submit_req.vision_input = prep.vision_input;
 
     RequestStream req_stream = [&]() {
@@ -4315,12 +4484,16 @@ int32_t miv_bridge_submit_tokens(MivGatewayContext *ctx,
       }
       if (params->explicit_thinking_budget >= 0) {
         thinking_budget = build_thinking_budget(
-            params->explicit_thinking_budget, *target->tokenizer, prompt_span);
-      } else if (synth_budget.has_value() && *synth_budget >= 0 &&
-                 target->tokenizer->lookup_token_id("<think>").has_value() &&
-                 target->tokenizer->lookup_token_id("</think>").has_value()) {
-        thinking_budget = build_thinking_budget(
-            *synth_budget, *target->tokenizer, prompt_span);
+            params->explicit_thinking_budget, *target->tokenizer, prompt_span,
+            target->chat_template.get());
+      } else if (synth_budget.has_value() && *synth_budget >= 0) {
+        const auto [start_ids, end_ids] = resolve_model_think_token_seqs(
+            *target->tokenizer, target->chat_template.get());
+        if (!start_ids.empty() && !end_ids.empty()) {
+          thinking_budget = build_thinking_budget(
+              *synth_budget, *target->tokenizer, prompt_span,
+              target->chat_template.get());
+        }
       }
     }
 
@@ -4341,11 +4514,14 @@ int32_t miv_bridge_submit_tokens(MivGatewayContext *ctx,
         *intent.synthesized_thinking_budget >= 0) {
       if (thinking_budget.has_value()) {
         thinking_budget->budget = *intent.synthesized_thinking_budget;
-      } else if (target->tokenizer->lookup_token_id("<think>").has_value() &&
-                 target->tokenizer->lookup_token_id("</think>").has_value()) {
-        thinking_budget = build_thinking_budget(
-            *intent.synthesized_thinking_budget, *target->tokenizer,
-            prompt_span);
+      } else {
+        const auto [start_ids, end_ids] = resolve_model_think_token_seqs(
+            *target->tokenizer, target->chat_template.get());
+        if (!start_ids.empty() && !end_ids.empty()) {
+          thinking_budget = build_thinking_budget(
+              *intent.synthesized_thinking_budget, *target->tokenizer,
+              prompt_span, target->chat_template.get());
+        }
       }
     } else if (max_clamped && prompt_opens_think &&
                thinking_budget.has_value()) {
@@ -4440,6 +4616,16 @@ int32_t miv_bridge_submit_tokens(MivGatewayContext *ctx,
     } else if (!raw_body.empty()) {
       submit_req.stop_token_seqs =
           parse_stop_token_seqs(raw_body, *target->tokenizer);
+    }
+    submit_req.think_in_prefill = prompt_opens_think;
+    if (thinking_budget.has_value()) {
+      submit_req.think_start_tokens = thinking_budget->start_token_ids;
+      submit_req.think_end_tokens = thinking_budget->end_token_ids;
+    } else if (target->tokenizer != nullptr) {
+      auto [think_start, think_end] = resolve_model_think_token_seqs(
+          *target->tokenizer, target->chat_template.get());
+      submit_req.think_start_tokens = std::move(think_start);
+      submit_req.think_end_tokens = std::move(think_end);
     }
 
     RequestStream req_stream = [&]() {

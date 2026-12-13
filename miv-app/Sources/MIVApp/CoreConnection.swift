@@ -284,7 +284,7 @@ struct CoreConnection {
 
     func clearCache() async throws -> Int64 {
         struct ClearResp: Decodable { let freedBytes: Int64 }
-        return try await decode(ClearResp.self, from: request("v1/cache/clear", method: "POST").0).freedBytes
+        return try await decode(ClearResp.self, from: request("v1/cache/clear", method: "POST", admin: true).0).freedBytes
     }
 
     func loadModel(modelOverlay: [String: Any], defaults: [String: Any], replace: Bool = false) async throws -> CoreModelTransition {

@@ -531,8 +531,31 @@ public:
   std::unordered_map<std::string, CommandPlanCacheEntry> command_plans;
   MetalRegistryStats stats;
   std::string last_classic_async_error;
+  std::atomic<bool> gpu_faulted{false};
+  std::string gpu_fault_error;
   std::atomic<std::uint64_t> next_event_value{0};
 };
+
+void record_gpu_fault(RegistryState &state, std::string_view message) {
+  {
+    std::scoped_lock lock(state.mutex);
+    if (state.gpu_fault_error.empty()) {
+      state.gpu_fault_error =
+          message.empty() ? std::string("unknown Metal GPU fault")
+                          : std::string(message);
+    }
+  }
+  state.gpu_faulted.store(true, std::memory_order_release);
+}
+
+dispatch_semaphore_t attach_classic_completion_semaphore(
+    id<MTLCommandBuffer> command_buffer) {
+  dispatch_semaphore_t done = dispatch_semaphore_create(0);
+  [command_buffer addCompletedHandler:^(id<MTLCommandBuffer>) {
+    dispatch_semaphore_signal(done);
+  }];
+  return done;
+}
 
 } // namespace
 
@@ -1870,6 +1893,7 @@ SubmittedWorkResult wait_metal4_commit(
       std::scoped_lock lock(state.mutex);
       ++state.stats.submission_failures;
     }
+    record_gpu_fault(state, timeout_error_msg);
     throw std::runtime_error(std::string(timeout_error_msg));
   }
   const double wake_s = host_clock_s();
@@ -1882,9 +1906,11 @@ SubmittedWorkResult wait_metal4_commit(
       std::scoped_lock lock(state.mutex);
       ++state.stats.submission_failures;
     }
-    throw std::runtime_error(
+    const std::string err_msg =
         std::string(exec_error_prefix) +
-        ns_string([commit.fb_state->error localizedDescription]));
+        ns_string([commit.fb_state->error localizedDescription]);
+    record_gpu_fault(state, err_msg);
+    throw std::runtime_error(err_msg);
   }
   const double gpu_ms =
       commit.fb_state->gpu_end > commit.fb_state->gpu_start
@@ -1940,6 +1966,8 @@ SubmittedWorkResult submit_classic_work(
   std::uint64_t event_value = 0;
   std::chrono::steady_clock::time_point start;
   double commit_s = 0.0;
+  dispatch_semaphore_t done =
+      attach_classic_completion_semaphore(command_buffer);
   {
     std::scoped_lock submission_lock(state.submission_mutex);
     event_value = state.next_event_value.fetch_add(1) + 1;
@@ -1948,7 +1976,17 @@ SubmittedWorkResult submit_classic_work(
     commit_s = host_clock_s();
     [command_buffer commit];
   }
-  [command_buffer waitUntilCompleted];
+  if (dispatch_semaphore_wait(
+          done, dispatch_time(DISPATCH_TIME_NOW, 30LL * NSEC_PER_SEC)) != 0) {
+    if (record_failure_stat) {
+      std::scoped_lock lock(state.mutex);
+      ++state.stats.submission_failures;
+    }
+    const std::string timeout_msg =
+        std::string(exec_error_prefix) + "timed out after 30s";
+    record_gpu_fault(state, timeout_msg);
+    throw std::runtime_error(timeout_msg);
+  }
   const double wake_s = host_clock_s();
   const auto wall_ms = std::chrono::duration<double, std::milli>(
                            std::chrono::steady_clock::now() - start)
@@ -1958,8 +1996,11 @@ SubmittedWorkResult submit_classic_work(
       std::scoped_lock lock(state.mutex);
       ++state.stats.submission_failures;
     }
-    throw std::runtime_error(std::string(exec_error_prefix) +
-                             ns_string([command_buffer.error localizedDescription]));
+    const std::string err_msg =
+        std::string(exec_error_prefix) +
+        ns_string([command_buffer.error localizedDescription]);
+    record_gpu_fault(state, err_msg);
+    throw std::runtime_error(err_msg);
   }
   const double gpu_ms =
       command_buffer.GPUEndTime > command_buffer.GPUStartTime
@@ -2613,6 +2654,7 @@ struct MetalPendingSubmission::Impl {
   std::chrono::steady_clock::time_point start{};
   double commit_s = 0.0;
   id<MTLCommandBuffer> classic_cb = nil;
+  dispatch_semaphore_t classic_done = nil;
 #if __MAC_OS_X_VERSION_MAX_ALLOWED >= 260000
   std::shared_ptr<Metal4AsyncFeedbackState> metal4_fb;
 #endif
@@ -2635,13 +2677,26 @@ struct MetalPendingSubmission::Impl {
                 dispatch_time(DISPATCH_TIME_NOW, 30LL * NSEC_PER_SEC)) == 0) {
           release_metal4_allocator(*owner, metal4_allocator);
           residency_set = nil;
+        } else {
+          record_gpu_fault(*owner,
+                           "Metal 4 pending submission timed out during cleanup");
         }
       }
       return;
     }
 #endif
     if (classic_cb != nil) {
-      [classic_cb waitUntilCompleted];
+      if (classic_done != nil) {
+        if (dispatch_semaphore_wait(
+                classic_done,
+                dispatch_time(DISPATCH_TIME_NOW, 30LL * NSEC_PER_SEC)) != 0) {
+          record_gpu_fault(
+              *owner,
+              "classic Metal pending submission timed out during cleanup");
+        }
+      } else {
+        [classic_cb waitUntilCompleted];
+      }
     }
   }
 };
@@ -2776,6 +2831,7 @@ MetalContext::replay_icb_async(MetalIcbProfile &profile,
                            withRange:NSMakeRange(range->location,
                                                  range->length)];
     [encoder endEncoding];
+    pending->classic_done = attach_classic_completion_semaphore(command_buffer);
     {
       std::scoped_lock submission_lock(state.submission_mutex);
       pending->event_value = state.next_event_value.fetch_add(1) + 1;
@@ -2815,10 +2871,12 @@ MetalContext::wait_submission(MetalPendingSubmission &&pending) const {
           std::scoped_lock lock(state.mutex);
           ++state.stats.submission_failures;
         }
-        throw std::runtime_error(
+        const std::string timeout_msg =
             p->profile != nullptr
                 ? "Metal 4 async ICB profile replay timed out"
-                : "Metal 4 async command batch timed out");
+                : "Metal 4 async command batch timed out";
+        record_gpu_fault(state, timeout_msg);
+        throw std::runtime_error(timeout_msg);
       }
       const double wake_s = host_clock_s();
       const auto wall_ms = std::chrono::duration<double, std::milli>(
@@ -2831,11 +2889,13 @@ MetalContext::wait_submission(MetalPendingSubmission &&pending) const {
           std::scoped_lock lock(state.mutex);
           ++state.stats.submission_failures;
         }
-        throw std::runtime_error(
+        const std::string err_msg =
             std::string(p->profile != nullptr
                             ? "Metal 4 async ICB profile replay failed: "
                             : "Metal 4 async command batch failed: ") +
-            ns_string([p->metal4_fb->error localizedDescription]));
+            ns_string([p->metal4_fb->error localizedDescription]);
+        record_gpu_fault(state, err_msg);
+        throw std::runtime_error(err_msg);
       }
       const double gpu_ms =
           p->metal4_fb->gpu_end > p->metal4_fb->gpu_start
@@ -2853,15 +2913,36 @@ MetalContext::wait_submission(MetalPendingSubmission &&pending) const {
   } else
 #endif
   {
-    [p->classic_cb waitUntilCompleted];
+    if (p->classic_done != nil) {
+      if (dispatch_semaphore_wait(
+              p->classic_done,
+              dispatch_time(DISPATCH_TIME_NOW, 30LL * NSEC_PER_SEC)) != 0) {
+        if (p->record_failure_on_alloc_or_timeout) {
+          std::scoped_lock lock(state.mutex);
+          ++state.stats.submission_failures;
+        }
+        const std::string timeout_msg =
+            "classic async ICB profile replay timed out after 30s";
+        record_gpu_fault(state, timeout_msg);
+        throw std::runtime_error(timeout_msg);
+      }
+    } else {
+      [p->classic_cb waitUntilCompleted];
+    }
     const double wake_s = host_clock_s();
     const auto wall_ms = std::chrono::duration<double, std::milli>(
                              std::chrono::steady_clock::now() - p->start)
                              .count();
     if (p->classic_cb.status == MTLCommandBufferStatusError) {
-      throw std::runtime_error(
+      if (p->record_failure_on_error) {
+        std::scoped_lock lock(state.mutex);
+        ++state.stats.submission_failures;
+      }
+      const std::string err_msg =
           "classic async ICB profile replay failed: " +
-          ns_string([p->classic_cb.error localizedDescription]));
+          ns_string([p->classic_cb.error localizedDescription]);
+      record_gpu_fault(state, err_msg);
+      throw std::runtime_error(err_msg);
     }
     const double gpu_ms =
         p->classic_cb.GPUEndTime > p->classic_cb.GPUStartTime
@@ -3706,6 +3787,25 @@ MetalRegistryStats MetalContext::registry_stats() const {
   return result;
 }
 
+std::string MetalContext::gpu_fault_error() const {
+  if (impl_ == nullptr || impl_->state == nullptr) {
+    return {};
+  }
+  auto &state = *impl_->state;
+  if (!state.gpu_faulted.load(std::memory_order_acquire)) {
+    return {};
+  }
+  std::scoped_lock lock(state.mutex);
+  return state.gpu_fault_error;
+}
+
+void MetalContext::inject_gpu_fault_for_testing(std::string message) const {
+  if (impl_ == nullptr || impl_->state == nullptr) {
+    return;
+  }
+  record_gpu_fault(*impl_->state, std::move(message));
+}
+
 GpuTiming MetalContext::submit_barrier() const {
   auto &state = *impl_->state;
 #if __MAC_OS_X_VERSION_MAX_ALLOWED >= 260000
@@ -3737,6 +3837,10 @@ GpuTiming MetalContext::submit_barrier() const {
                                               timeoutMS:30000]) {
           std::scoped_lock lock(state.mutex);
           ++state.stats.submission_failures;
+          if (state.gpu_fault_error.empty()) {
+            state.gpu_fault_error = "Metal 4 barrier timed out";
+          }
+          state.gpu_faulted.store(true, std::memory_order_release);
           throw std::runtime_error("Metal 4 barrier timed out");
         }
         auto timing = submitted.timing;
@@ -3986,12 +4090,18 @@ std::uint64_t MetalContext::submit_classic_async(
     auto state_shared = impl_->state;
     [command_buffer addCompletedHandler:^(id<MTLCommandBuffer> completed) {
       if (completed.status == MTLCommandBufferStatusError) {
+        const std::string err =
+            ns_string([completed.error localizedDescription]);
         std::scoped_lock lock(state_shared->mutex);
         ++state_shared->stats.submission_failures;
         if (state_shared->last_classic_async_error.empty()) {
-          state_shared->last_classic_async_error =
-              ns_string([completed.error localizedDescription]);
+          state_shared->last_classic_async_error = err;
         }
+        if (state_shared->gpu_fault_error.empty()) {
+          state_shared->gpu_fault_error =
+              "Metal classic async submission failed: " + err;
+        }
+        state_shared->gpu_faulted.store(true, std::memory_order_release);
       }
     }];
     {

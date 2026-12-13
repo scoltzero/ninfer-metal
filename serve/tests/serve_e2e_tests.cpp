@@ -6,6 +6,7 @@
 #include "serve/config.h"
 #include "serve/engine_router.h"
 #include "serve/http_server.h"
+#include "serve/miv_control_plane.h"
 #include "serve/multi_model_host.h"
 #include "serve/prompt_prep_cache.h"
 #include "serve/provider_registry.h"
@@ -11314,6 +11315,404 @@ pinned = true
   }
 }
 
+void test_p0_p1_audit_regressions() {
+  // 1) P0-6: validate_bind_auth_safety non-loopback without auth guard
+  {
+    ServeConfig lan_no_auth;
+    lan_no_auth.host = "0.0.0.0";
+    lan_no_auth.api_key = "";
+    lan_no_auth.allow_unauthenticated_lan = false;
+    std::string err;
+    check(!validate_bind_auth_safety(lan_no_auth, &err),
+          "LAN bind without api_key must be rejected by default");
+
+    lan_no_auth.allow_unauthenticated_lan = true;
+    check(validate_bind_auth_safety(lan_no_auth, &err),
+          "LAN bind must be allowed when allow_unauthenticated_lan=true");
+
+    ServeConfig loopback_no_auth;
+    loopback_no_auth.host = "127.0.0.1";
+    loopback_no_auth.api_key = "";
+    check(validate_bind_auth_safety(loopback_no_auth, &err),
+          "Loopback bind without api_key must remain allowed");
+  }
+
+  // 2) P1-7: Gemma 4 channel thinking tag detection + EngineRouter reasoning-aware stop
+  {
+    const auto gemma_tpl = ChatTemplate::from_source(
+        "<|turn>user\n{{ messages[0].content }}<turn|>\n"
+        "<|turn>model\n<|channel>thought\n",
+        "gemma4_audit_test");
+    check(gemma_tpl.metadata().think_open_tag == "<|channel>thought\n",
+          "Expected Gemma 4 think_open_tag detection");
+    check(gemma_tpl.metadata().think_close_tag == "<channel|>",
+          "Expected Gemma 4 think_close_tag detection");
+    const auto rendered = gemma_tpl.render(
+        Json::array({{{"role", "user"}, {"content", "hi"}}}));
+    check(rendered.prompt_opens_think,
+          "Expected Gemma 4 generation prompt to open thinking state");
+
+    struct ScriptedThinkingStopBackend final : public ServeBackend {
+      std::vector<std::vector<std::int32_t>> script;
+      std::size_t idx = 0;
+      std::mutex mu;
+      std::condition_variable cv;
+      std::deque<TokenEvent> events;
+      std::uint64_t next_id = 1;
+      bool stopped = false;
+
+      std::uint64_t submit(SubmitRequest /*req*/) override {
+        std::lock_guard lk(mu);
+        const std::uint64_t id = next_id++;
+        if (idx < script.size()) {
+          events.push_back(TokenEvent{
+              .request_id = id,
+              .tokens = script[idx++],
+              .kind = EventKind::tokens,
+          });
+        }
+        events.push_back(TokenEvent{
+            .request_id = id,
+            .kind = EventKind::finished,
+            .finish_reason = "stop",
+        });
+        cv.notify_all();
+        return id;
+      }
+      bool cancel(std::uint64_t /*id*/) override { return true; }
+      std::vector<TokenEvent>
+      poll_events(std::chrono::microseconds max_wait) override {
+        std::unique_lock lk(mu);
+        cv.wait_for(lk, max_wait, [&] { return !events.empty() || stopped; });
+        std::vector<TokenEvent> out;
+        while (!events.empty()) {
+          out.push_back(std::move(events.front()));
+          events.pop_front();
+        }
+        return out;
+      }
+      CapacityReport capacity() const override {
+        return {.max_concurrency = 2, .accepting = true};
+      }
+      StatsReport stats() const override { return {}; }
+      TrimCacheReport trim_cache(std::uint64_t) override { return {}; }
+      void set_scheduler_hint(const SchedulerHint &) override {}
+      std::uint64_t resident_memory_bytes() const override { return 0; }
+      void shutdown() override {
+        std::lock_guard lk(mu);
+        stopped = true;
+        cv.notify_all();
+      }
+      std::string provider_id() const override { return "test.reasoning_stop"; }
+      std::string backend_mode() const override { return "inproc"; }
+    };
+
+    auto sb = std::make_shared<ScriptedThinkingStopBackend>();
+    sb->script = {
+        {100, 999, 50, 101, 60, 999, 70}, // user stop 999 inside <think> & after </think>
+        {100, 50, 2, 70},                  // EOS 2 inside <think>
+    };
+    EngineRouter router(sb, /*default_eos_token_ids=*/{2});
+
+    auto run_and_collect = [&](SubmitRequest req) {
+      auto stream = router.submit(std::move(req));
+      std::vector<std::int32_t> tokens;
+      std::string fr;
+      for (;;) {
+        TokenEvent ev;
+        const auto st = stream.next_event_for(std::chrono::seconds(2), ev);
+        check(st == RequestStream::PollStatus::Event,
+              "Timed out polling EngineRouter in reasoning stop test");
+        if (ev.kind == EventKind::tokens) {
+          tokens.insert(tokens.end(), ev.tokens.begin(), ev.tokens.end());
+        } else if (ev.kind == EventKind::finished ||
+                   ev.kind == EventKind::aborted ||
+                   ev.kind == EventKind::failed) {
+          fr = ev.finish_reason;
+          break;
+        }
+      }
+      return std::make_pair(tokens, fr);
+    };
+
+    SubmitRequest req1;
+    req1.prompt_tokens = {1};
+    req1.max_new_tokens = 32;
+    req1.stop_token_seqs = {{999}};
+    req1.think_start_tokens = {100};
+    req1.think_end_tokens = {101};
+    req1.think_in_prefill = false;
+    const auto [toks1, fr1] = run_and_collect(std::move(req1));
+    check(toks1 == (std::vector<std::int32_t>{100, 999, 50, 101, 60}),
+          "User stop sequence inside <think> must NOT terminate, post-</think> stop must trim 999 and stop");
+    check(fr1 == "stop", "Expected stop finish_reason on post-thinking match");
+
+    SubmitRequest req2;
+    req2.prompt_tokens = {1};
+    req2.max_new_tokens = 32;
+    req2.stop_token_seqs = {{999}};
+    req2.think_start_tokens = {100};
+    req2.think_end_tokens = {101};
+    req2.think_in_prefill = false;
+    const auto [toks2, fr2] = run_and_collect(std::move(req2));
+    check(toks2 == (std::vector<std::int32_t>{100, 50}),
+          "Model EOS inside <think> must still terminate immediately");
+    check(fr2 == "stop", "Expected stop finish_reason on EOS inside thinking");
+    router.stop();
+  }
+
+  // 3) P0-6 (/v1/cache/clear admin auth), P1-3 (yielded Claude slot), P1-4 (idle yield), P1-2 (LRU unpinned eviction)
+  {
+    constexpr std::uint64_t kGiB = 1ULL << 30;
+    const auto assets = build_synthetic_assets();
+
+    auto host = std::make_shared<MultiModelHost>(60ULL * kGiB);
+    host->set_model_instance_factory_for_testing([&](const ModelServeConfig &mcfg) {
+      LoadOptions opts;
+      opts.max_context = 512;
+      opts.max_concurrency = 1;
+      opts.sampling_contract = "legacy_rejection_v1";
+      FakeBackendOptions fake_opts;
+      fake_opts.vocab_size = assets.vocab_size;
+      std::shared_ptr<Engine> engine(Engine::create_fake(opts, fake_opts));
+      ModelInstance inst;
+      inst.id = mcfg.id;
+      inst.pinned = mcfg.pinned;
+      inst.estimated_resident_bytes_override =
+          mcfg.id == "worker-big" ? (40ULL * kGiB) : (25ULL * kGiB);
+      inst.router = std::make_shared<EngineRouter>(engine, assets.eos_ids);
+      inst.tokenizer = assets.tokenizer;
+      ChatTemplateMetadata think_meta = assets.chat_template->metadata();
+      inst.chat_template = std::make_shared<ChatTemplate>(
+          ChatTemplate::from_source(
+              assets.template_source + "{%- if false -%}<think>{%- endif -%}",
+              "synthetic_think_audit", think_meta));
+      inst.max_context = 512;
+      inst.max_concurrency = 1;
+      inst.source_config = mcfg;
+      return inst;
+    });
+
+    ModelServeConfig core_cfg;
+    core_cfg.id = "core-pinned";
+    core_cfg.model_dir = "/tmp/nonexistent-core";
+    core_cfg.pinned = true;
+
+    ModelServeConfig idle_cfg;
+    idle_cfg.id = "worker-idle";
+    idle_cfg.model_dir = "/tmp/nonexistent-idle";
+    idle_cfg.pinned = false;
+
+    static_cast<void>(host->load_model(core_cfg, ProviderRegistry{}));
+    static_cast<void>(host->load_model(idle_cfg, ProviderRegistry{}));
+    host->touch_model_activity("core-pinned");
+
+    ::setenv("MIV_ADMIN_TOKEN", "audit-admin-secret", 1);
+    struct EnvGuard {
+      ~EnvGuard() { ::unsetenv("MIV_ADMIN_TOKEN"); }
+    } env_guard;
+
+    ServeConfig cfg;
+    cfg.host = "127.0.0.1";
+    cfg.port = 0;
+    cfg.allow_empty = true;
+    cfg.api_key = "audit-user-key";
+
+    ServeHttpServer server(cfg, host);
+    const int port = server.bind();
+    check(port > 0, "audit e2e server bind failed");
+    std::thread th([&] { server.listen_after_bind(); });
+    const auto cleanup = [&] {
+      server.stop();
+      if (th.joinable()) th.join();
+      host->stop_all();
+    };
+    try {
+      httplib::Client hc("127.0.0.1", port);
+      hc.set_read_timeout(10, 0);
+      const httplib::Headers user_hdrs{
+          {"Authorization", "Bearer audit-user-key"}};
+      const httplib::Headers admin_hdrs{
+          {"Authorization", "Bearer audit-user-key"},
+          {"X-MIV-Admin-Token", "audit-admin-secret"}};
+
+      // User token cannot hit /v1/cache/clear; admin token succeeds.
+      auto rc_denied = hc.Post("/v1/cache/clear", user_hdrs, "", "application/json");
+      check(rc_denied && (rc_denied->status == 401 || rc_denied->status == 403),
+            "/v1/cache/clear must deny user API key without admin token");
+      auto rc_ok = hc.Post("/v1/cache/clear", admin_hdrs, "", "application/json");
+      check(rc_ok && rc_ok->status == 200,
+            "/v1/cache/clear must succeed with X-MIV-Admin-Token");
+
+      // P1-7 HTTP E2E (sync + SSE): stop word "step" inside <think> is ignored while "answer" after </think> stops cleanly.
+      auto r_sync = hc.Post(
+          "/v1/chat/completions", user_hdrs,
+          R"({"model":"core-pinned","messages":[{"role":"user","content":"hi"}],"chat_template_kwargs":{"scenario":"think"},"stop":["step","answer"],"max_tokens":16})",
+          "application/json");
+      check(r_sync && r_sync->status == 200,
+            "Reasoning-aware stop sync chat failed: " +
+                (r_sync ? r_sync->body : "<null>"));
+      const Json sync_j = Json::parse(r_sync->body);
+      const auto &sync_msg = sync_j.at("choices").at(0).at("message");
+      check(sync_msg.value("reasoning_content", "").find("step 1") !=
+                std::string::npos,
+            "Stop string inside <think> must NOT truncate reasoning_content: " +
+                r_sync->body);
+      check(sync_msg.value("content", "") == "Final ",
+            "Post-reasoning stop string 'answer' must truncate answer to 'Final ': " +
+                r_sync->body);
+
+      auto r_sse = hc.Post(
+          "/v1/chat/completions", user_hdrs,
+          R"({"model":"core-pinned","stream":true,"messages":[{"role":"user","content":"hi"}],"chat_template_kwargs":{"scenario":"think"},"stop":["step","answer"],"max_tokens":16})",
+          "application/json");
+      check(r_sse && r_sse->status == 200,
+            "Reasoning-aware stop SSE chat failed");
+      std::string sse_reason, sse_content;
+      std::istringstream iss(r_sse->body);
+      std::string line;
+      while (std::getline(iss, line)) {
+        if (line.rfind("data: ", 0) == 0) {
+          const std::string payload = line.substr(6);
+          if (payload.find("[DONE]") != std::string::npos) continue;
+          const auto cj = Json::parse(payload, nullptr, false);
+          if (cj.is_object() && cj.contains("choices") &&
+              !cj.at("choices").empty()) {
+            const auto &delta =
+                cj.at("choices").at(0).value("delta", Json::object());
+            if (delta.contains("reasoning_content") &&
+                delta.at("reasoning_content").is_string()) {
+              sse_reason += delta.at("reasoning_content").get<std::string>();
+            }
+            if (delta.contains("content") &&
+                delta.at("content").is_string()) {
+              sse_content += delta.at("content").get<std::string>();
+            }
+          }
+        }
+      }
+      check(sse_reason.find("step 1") != std::string::npos &&
+                sse_content == "Final ",
+            "SSE reasoning-aware stop mismatch: reason='" + sse_reason +
+                "' content='" + sse_content + "'");
+
+      // P1-4: start idle reaper (1s), touch core-pinned while letting worker-idle expire to yielded("idle_timeout")
+      host->start_idle_reaper(1);
+      bool idle_yielded = false;
+      const auto deadline =
+          std::chrono::steady_clock::now() + std::chrono::seconds(8);
+      while (std::chrono::steady_clock::now() < deadline) {
+        host->touch_model_activity("core-pinned");
+        if (const auto y = host->find_yielded_model("worker-idle");
+            y.has_value() && y->reason == "idle_timeout") {
+          idle_yielded = true;
+          break;
+        }
+        std::this_thread::sleep_for(std::chrono::milliseconds(150));
+      }
+      check(idle_yielded,
+            "idle_reaper_loop must yield unpinned idle model with reason='idle_timeout'");
+
+      // Disable idle reaper before testing explicit P1-2 LRU wake eviction.
+      host->start_idle_reaper(0);
+
+      // P1-2: load unpinned worker-2 (25 GiB) + wake worker-idle (25 GiB) under 60 GiB host budget:
+      // waking worker-idle must LRU-evict unpinned worker-2 while keeping pinned core-pinned resident.
+      ModelServeConfig w2_cfg;
+      w2_cfg.id = "worker-2";
+      w2_cfg.model_dir = "/tmp/nonexistent-w2";
+      w2_cfg.pinned = false;
+      static_cast<void>(host->load_model(w2_cfg, ProviderRegistry{}));
+      host->touch_model_activity("core-pinned");
+      check(host->find_model("core-pinned") != nullptr &&
+                host->find_model("worker-2") != nullptr,
+            "Expected core-pinned and worker-2 loaded prior to wake eviction");
+
+      std::string wake_err;
+      int wake_status = 0;
+      check(host->wake_yielded_model("worker-idle", &wake_err, &wake_status),
+            "Waking worker-idle with LRU eviction must succeed: " + wake_err);
+      check(host->find_model("core-pinned") != nullptr,
+            "Pinned model core-pinned must survive LRU wake eviction");
+      check(host->find_model("worker-idle") != nullptr,
+            "Woken worker-idle must be resident");
+      check(host->find_model("worker-2") == nullptr &&
+                host->find_yielded_model("worker-2").has_value(),
+            "Unpinned idle worker-2 must be LRU-evicted into yielded tier on capacity wake");
+
+      // P1-3: /v1/models and /v1/models/claude-* still list/resolve when models exist in yielded tier
+      (void)host->unload_model("core-pinned", /*force=*/true);
+      (void)host->unload_model("worker-idle", /*force=*/true);
+      httplib::Headers claude_hdrs = user_hdrs;
+      claude_hdrs.emplace("anthropic-version", "2023-06-01");
+      auto r_models = hc.Get("/v1/models", claude_hdrs);
+      check(r_models && r_models->status == 200, "GET /v1/models must succeed");
+      const Json mj = Json::parse(r_models->body);
+      bool saw_claude = false;
+      for (const auto &entry : mj.at("data")) {
+        const std::string id = entry.value("id", "");
+        if (id.rfind("claude-", 0) == 0) saw_claude = true;
+      }
+      check(saw_claude,
+            "/v1/models must synthesize claude-* virtual slots even when primary model is yielded");
+      auto r_slot = hc.Get("/v1/models/claude-sonnet-4-6", user_hdrs);
+      check(r_slot && r_slot->status == 200,
+            "GET /v1/models/claude-sonnet-4-6 must resolve yielded primary model");
+
+      cleanup();
+    } catch (...) {
+      cleanup();
+      throw;
+    }
+  }
+
+  // 4) P0-2: MivControlPlane dead managed aux reaping via waitpid
+  {
+    const auto py_bin = std::filesystem::current_path() /
+                        "dist/MIV.app/Contents/Resources/ModelTools/Python/cpython-3.11/bin/python3";
+    const auto alt_py = std::filesystem::path("/usr/bin/python3");
+    const std::filesystem::path chosen_py =
+        std::filesystem::exists(py_bin) ? py_bin : alt_py;
+    if (std::filesystem::exists(chosen_py)) {
+      const auto tmp_script =
+          std::filesystem::temp_directory_path() / "miv_test_dummy_aux.py";
+      {
+        std::ofstream ofs(tmp_script);
+        ofs << "import json, time\n"
+            << "print(json.dumps({'port': 59123}), flush=True)\n"
+            << "time.sleep(0.25)\n";
+      }
+      ::setenv("MIV_AUX_PYTHON", chosen_py.c_str(), 1);
+      ::setenv("MIV_AUX_SCRIPT", tmp_script.c_str(), 1);
+      struct AuxEnvGuard {
+        std::filesystem::path p;
+        ~AuxEnvGuard() {
+          ::unsetenv("MIV_AUX_PYTHON");
+          ::unsetenv("MIV_AUX_SCRIPT");
+          std::error_code ec;
+          std::filesystem::remove(p, ec);
+        }
+      } aux_guard{tmp_script};
+
+      auto host = std::make_shared<MultiModelHost>(16ULL << 30);
+      ServeConfig cfg;
+      cfg.allow_empty = true;
+      MivControlPlane cp(cfg, host);
+      const auto up1 = cp.get_aux_upstream(/*spawn_on_demand=*/true);
+      check(up1.available && up1.port == 59123,
+            "MivControlPlane must spawn on-demand dummy aux cleanly");
+      std::this_thread::sleep_for(std::chrono::milliseconds(500));
+      const auto up2 = cp.get_aux_upstream(/*spawn_on_demand=*/false);
+      check(!up2.available,
+            "Dead managed aux must be reaped via waitpid and clear stale snapshot");
+      const auto up3 = cp.get_aux_upstream(/*spawn_on_demand=*/true);
+      check(up3.available && up3.port == 59123,
+            "MivControlPlane must respawn managed aux after reaping dead child");
+      cp.stop_managed_aux();
+    }
+  }
+}
+
 } // namespace
 
 int main(int argc, char **argv) {
@@ -11430,6 +11829,12 @@ int main(int argc, char **argv) {
     std::cout << "[serve_e2e] PASS: Qwen-VL multimodal bridge (/v1/models, "
                  "/v1/chat/completions, /v1/messages + nested tool_result, "
                  "/v1/responses, HTTP 400 remote URL, vision_max_pixels & vision_ipc)\n";
+
+    test_p0_p1_audit_regressions();
+    std::cout << "[serve_e2e] PASS: P0/P1 audit regressions "
+                 "(LAN auth guard, /v1/cache/clear admin enforcement, idle_timeout yield + "
+                 "Claude slot resolution, Gemma 4 thinking tags, reasoning-aware stop & "
+                 "Aux supervision)\n";
 
     if (argc > 2 && std::string_view(argv[2]).size() > 0) {
       const std::filesystem::path mock_bin(argv[2]);

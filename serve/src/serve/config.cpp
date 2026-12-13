@@ -2180,6 +2180,8 @@ void apply_serve_toml_table(const toml::table &tbl, ServeConfig &config,
     }
     read_toml_bool_or_on_off(*server, "cors", config.cors);
     read_toml_bool_or_on_off(*server, "allow_empty", config.allow_empty);
+    read_toml_bool_or_on_off(*server, "allow_unauthenticated_lan",
+                             config.allow_unauthenticated_lan);
     read_toml_bool_or_on_off(*server, "explicit_providers_only",
                              config.explicit_providers_only);
     read_toml_bool_or_on_off(*server, "clamp_max_tokens",
@@ -3003,6 +3005,9 @@ std::string serialize_serve_config_to_toml(const ServeConfig &config) {
   }
   out << "cors = " << (config.cors ? "true" : "false") << "\n";
   out << "allow_empty = " << (config.allow_empty ? "true" : "false") << "\n";
+  if (config.allow_unauthenticated_lan) {
+    out << "allow_unauthenticated_lan = true\n";
+  }
   out << "explicit_providers_only = "
       << (config.explicit_providers_only ? "true" : "false") << "\n";
   out << "clamp_max_tokens = " << (config.clamp_max_tokens ? "true" : "false")
@@ -3503,6 +3508,8 @@ ServeConfig parse_serve_config(int argc, char **argv) {
       config.explicit_providers_only = true;
     } else if (flag == "--allow-empty") {
       config.allow_empty = true;
+    } else if (flag == "--allow-unauthenticated-lan") {
+      config.allow_unauthenticated_lan = true;
     } else if (flag == "--describe-models") {
       config.describe_models = true;
     } else if (flag == "--model-dir") {
@@ -4250,6 +4257,75 @@ std::uint64_t resolve_total_memory_budget_bytes(const ServeConfig &config) {
     return config.server_memory_budget_bytes;
   }
   return 0;
+}
+
+namespace {
+std::string trim_lower_ascii(std::string_view sv) {
+  while (!sv.empty() &&
+         std::isspace(static_cast<unsigned char>(sv.front())) != 0) {
+    sv.remove_prefix(1);
+  }
+  while (!sv.empty() &&
+         std::isspace(static_cast<unsigned char>(sv.back())) != 0) {
+    sv.remove_suffix(1);
+  }
+  std::string out(sv);
+  for (char &ch : out) {
+    ch = static_cast<char>(std::tolower(static_cast<unsigned char>(ch)));
+  }
+  return out;
+}
+} // namespace
+
+bool is_loopback_bind_host(std::string_view host) noexcept {
+  const std::string lower = trim_lower_ascii(host);
+  if (lower.empty() || lower == "127.0.0.1" || lower == "localhost" ||
+      lower == "::1" || lower == "[::1]") {
+    return true;
+  }
+  return lower.starts_with("127.");
+}
+
+bool validate_bind_auth_safety(const ServeConfig &config,
+                               std::string *error_out) {
+  if (is_loopback_bind_host(config.host)) {
+    return true;
+  }
+  if (config.allow_unauthenticated_lan) {
+    return true;
+  }
+  if (const char *env = std::getenv("OMLX_M5_ALLOW_UNAUTHENTICATED_LAN");
+      env != nullptr &&
+      (std::string_view(env) == "1" || trim_lower_ascii(env) == "true")) {
+    return true;
+  }
+  if (!config.api_key.empty()) {
+    return true;
+  }
+  if (const char *file = std::getenv("MIV_ACCESS_FILE"); file != nullptr && *file) {
+    const char *admin_tok = std::getenv("MIV_ADMIN_TOKEN");
+    const bool has_admin_token = (admin_tok != nullptr && *admin_tok != '\0');
+    try {
+      std::ifstream in(file);
+      const auto rules = nlohmann::json::parse(in);
+      const std::string mode = rules.value("mode", "");
+      const std::string master = rules.value("master", "");
+      const bool has_keys =
+          rules.contains("keys") && rules.at("keys").is_array() &&
+          !rules.at("keys").empty();
+      if (!master.empty() || (has_admin_token && (has_keys || mode == "open"))) {
+        return true;
+      }
+    } catch (...) {
+    }
+  }
+  if (error_out != nullptr) {
+    *error_out =
+        "Refusing to bind non-loopback host '" + config.host +
+        "' without API authentication configured. Set --api-key (or "
+        "master key in access policy), or pass --allow-unauthenticated-lan.";
+  }
+  return false;
 }
 
 PrefillAneMode configured_prefill_ane_mode(const ModelServeConfig &m) noexcept {

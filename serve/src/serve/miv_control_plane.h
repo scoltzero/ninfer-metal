@@ -181,6 +181,7 @@ public:
   MivControlPlane &operator=(const MivControlPlane &) = delete;
 
   void stop_managed_aux() const noexcept;
+  void reap_dead_managed_aux() const noexcept;
 
   void set_bound_port(int port) noexcept {
     bound_port_.store(port, std::memory_order_release);
@@ -298,7 +299,17 @@ private:
   [[nodiscard]] MivAuthDecision authorize_user(
       std::string_view method, std::string_view path,
       const HeaderValueLookupFn &get_header, bool allow_inference_bypass,
-      std::string_view remote_addr = {}) const;
+      std::string_view remote_addr = {},
+      bool allow_sub_keys = true) const;
+
+  struct ResolvedModelSlot {
+    std::shared_ptr<ModelInstance> loaded;
+    std::optional<ModelTransitionState> loading;
+    std::optional<YieldedModelEntry> yielded;
+  };
+  [[nodiscard]] ResolvedModelSlot
+  resolve_model_slot(std::string_view candidate,
+                     const FallbackPolicyData &policy) const;
 
   [[nodiscard]] FallbackPolicyData read_fallback_policy() const;
   [[nodiscard]] std::string
