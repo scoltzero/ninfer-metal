@@ -1511,4 +1511,12 @@ final class ModelLibraryTests: XCTestCase {
         XCTAssertFalse(SettingsSearch.results(for: "vision_max_pixels").isEmpty)
         XCTAssertFalse(SettingsSearch.results(for: "视觉").isEmpty)
     }
+
+    func testPinnedOverlaySerializesBooleanField() throws {
+        var unpinned = MIVLibraryModel(directory: "/models/worker")
+        XCTAssertEqual(try unpinned.overlay()["pinned"] as? Bool, false)
+
+        unpinned.pinned = true
+        XCTAssertEqual(try unpinned.overlay()["pinned"] as? Bool, true)
+    }
 }

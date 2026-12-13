@@ -29,6 +29,7 @@ struct MIVManagementSettings: Codable, Equatable {
     var prefillMemoryGuard = true
     var memoryGuardTier = "balanced"
     var memoryGuardCustomCeilingGb: Double?
+    var autoRestoreCooldownSeconds = 90
     var idleTimeoutSeconds: Int?
 
     // Performance — Cache
@@ -105,6 +106,7 @@ struct MIVManagementSettings: Codable, Equatable {
         prefillMemoryGuard = try c.decodeIfPresent(Bool.self, forKey: .prefillMemoryGuard) ?? true
         memoryGuardTier = try c.decodeIfPresent(String.self, forKey: .memoryGuardTier) ?? "balanced"
         memoryGuardCustomCeilingGb = try c.decodeIfPresent(Double.self, forKey: .memoryGuardCustomCeilingGb)
+        autoRestoreCooldownSeconds = max(0, try c.decodeIfPresent(Int.self, forKey: .autoRestoreCooldownSeconds) ?? 90)
         idleTimeoutSeconds = try c.decodeIfPresent(Int.self, forKey: .idleTimeoutSeconds)
 
         prefixEnabled = try c.decodeIfPresent(Bool.self, forKey: .prefixEnabled)
@@ -192,6 +194,13 @@ struct MIVManagementSettings: Codable, Equatable {
     }
 }
 
+struct MIVMemoryCeilingEstimate: Equatable {
+    let staticCeilingGB: Double
+    let effectiveCapGB: Double
+    let softRatio: Double
+    let hardRatio: Double
+}
+
 struct MIVSubKey: Codable, Identifiable, Equatable {
     var id = UUID()
     var name: String
@@ -251,17 +260,56 @@ enum MIVManagement {
 
     static func resolvedMemoryBudgetGB(for s: MIVManagementSettings) -> Double? {
         if let explicit = s.memoryBudget, explicit > 0 { return explicit }
-        guard s.prefillMemoryGuard else { return nil }
-        let total = physicalMemoryGB
-        switch s.memoryGuardTier {
-        case "safe": return (total * 0.70 * 10).rounded() / 10
-        case "aggressive": return (total * 0.90 * 10).rounded() / 10
+        return nil
+    }
+
+    static func estimatedMemoryCeiling(
+        for s: MIVManagementSettings,
+        totalGB: Double = physicalMemoryGB,
+        metalCapGB: Double = metalRecommendedMaxWorkingSetGB()
+    ) -> MIVMemoryCeilingEstimate {
+        let safeTotal = max(0.0, totalGB)
+        let tier = ["safe", "balanced", "aggressive", "custom"].contains(s.memoryGuardTier)
+            ? s.memoryGuardTier
+            : "balanced"
+        let balancedReserve = min(8.0, max(3.0, safeTotal * 0.08))
+        let staticCeiling: Double
+        let softRatio: Double
+        let hardRatio: Double
+        switch tier {
+        case "safe":
+            let reserve = min(16.0, max(6.0, safeTotal * 0.20))
+            staticCeiling = max(0.0, safeTotal - reserve)
+            softRatio = 0.85
+            hardRatio = 0.95
+        case "aggressive":
+            let reserve = min(4.0, max(1.5, safeTotal * 0.02))
+            staticCeiling = max(0.0, safeTotal - reserve)
+            softRatio = 0.93
+            hardRatio = 0.97
         case "custom":
-            if let custom = s.memoryGuardCustomCeilingGb, custom > 0 { return custom }
-            return nil
-        default: // "balanced" uses core default (81%)
-            return nil
+            let fallbackBalanced = max(0.0, safeTotal - balancedReserve)
+            let raw = (s.memoryGuardCustomCeilingGb ?? 0) > 0
+                ? s.memoryGuardCustomCeilingGb!
+                : fallbackBalanced
+            staticCeiling = min(raw, max(0.0, safeTotal - 2.0))
+            softRatio = 0.92
+            hardRatio = 0.97
+        default: // "balanced"
+            staticCeiling = max(0.0, safeTotal - balancedReserve)
+            softRatio = 0.90
+            hardRatio = 0.96
         }
+        var effectiveCap = metalCapGB > 0 ? min(staticCeiling, metalCapGB) : staticCeiling
+        if let explicit = s.memoryBudget, explicit > 0 {
+            effectiveCap = min(effectiveCap, explicit)
+        }
+        return MIVMemoryCeilingEstimate(
+            staticCeilingGB: staticCeiling,
+            effectiveCapGB: effectiveCap,
+            softRatio: softRatio,
+            hardRatio: hardRatio
+        )
     }
 
     static func workerEnvironment() -> [String: String] {
@@ -285,6 +333,17 @@ enum MIVManagement {
         var args: [String] = []
         if let budget = resolvedMemoryBudgetGB(for: s) {
             args += ["--memory-budget-gb", String(format: "%.2f", budget)]
+        }
+        args += ["--memory-guard", s.prefillMemoryGuard ? "on" : "off"]
+        if s.prefillMemoryGuard {
+            let tier = ["safe", "balanced", "aggressive", "custom"].contains(s.memoryGuardTier)
+                ? s.memoryGuardTier
+                : "balanced"
+            args += ["--memory-guard-tier", tier]
+            if tier == "custom", let custom = s.memoryGuardCustomCeilingGb, custom > 0 {
+                args += ["--memory-guard-custom-ceiling-gb", String(format: "%.2f", custom)]
+            }
+            args += ["--auto-restore-cooldown-seconds", String(max(0, s.autoRestoreCooldownSeconds))]
         }
         if let enabled = s.prefixEnabled {
             args += ["--rolling-prefix-cache", enabled ? "on" : "off"]

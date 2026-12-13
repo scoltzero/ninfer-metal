@@ -7,6 +7,7 @@ final class CoreService: ObservableObject {
     @Published private(set) var settings: CoreSettings
     @Published private(set) var health: CoreHealth?
     @Published private(set) var models: [CoreModel] = []
+    @Published private(set) var yieldedModels: [CoreYieldedModel] = []
     @Published private(set) var metrics: [String: Double] = [:]
     @Published private(set) var healthError: String?
     @Published private(set) var modelsError: String?
@@ -117,6 +118,7 @@ final class CoreService: ObservableObject {
         inFlightRefresh = nil
         health = nil
         models = []
+        yieldedModels = []
         metrics = [:]
         modelUsageCounters = [:]
         healthError = nil
@@ -293,7 +295,25 @@ final class CoreService: ObservableObject {
             let (h, m, stats, dashboard) = await (healthResult, modelsResult, metricsResult, hasDashboard)
             guard !Task.isCancelled, self.generation == version else { return }
             (self.health, self.healthError) = h
-            self.models = m.0 ?? []
+            let fetchedModels = m.0 ?? []
+            self.models = fetchedModels.filter { $0.status != "yielded" }
+            if let explicitYielded = h.0?.yieldedModels {
+                self.yieldedModels = explicitYielded
+            } else {
+                self.yieldedModels = fetchedModels
+                    .filter { $0.status == "yielded" }
+                    .map { item in
+                        CoreYieldedModel(
+                            id: item.id,
+                            pinned: item.pinned,
+                            kvmemPersisted: item.kvmemPersisted,
+                            autoRestoreEligible: nil,
+                            reason: item.yieldedReason,
+                            yieldedAtMs: nil,
+                            estimatedResidentBytes: item.residentMemoryBytes.flatMap { $0 > 0 ? UInt64($0) : nil }
+                        )
+                    }
+            }
             self.modelsError = m.1
             if let loading = h.0?.loadingModels {
                 var nextServer: [String: CoreModelTransition] = [:]
@@ -306,11 +326,12 @@ final class CoreService: ObservableObject {
                 self.serverTransitions = nextServer
                 // Clear completed optimistic or stderr transitions once the HTTP snapshot reflects final state.
                 let liveIDs = Set(self.models.map(\.id))
+                let yieldedIDs = Set(self.yieldedModels.map(\.id))
                 let serverIDs = Set(nextServer.keys)
                 for (id, pending) in self.pendingLocalTransitions {
                     if pending.isLoading && liveIDs.contains(id) {
                         self.pendingLocalTransitions.removeValue(forKey: id)
-                    } else if pending.isUnloading && !liveIDs.contains(id) && !serverIDs.contains(id) {
+                    } else if pending.isUnloading && !liveIDs.contains(id) && !yieldedIDs.contains(id) && !serverIDs.contains(id) {
                         self.pendingLocalTransitions.removeValue(forKey: id)
                     }
                 }
@@ -318,7 +339,7 @@ final class CoreService: ObservableObject {
                     if !serverIDs.contains(id) {
                         if (st.isLoading || st.state == "ready") && liveIDs.contains(id) {
                             self.stderrTransitions.removeValue(forKey: id)
-                        } else if st.isUnloading && !liveIDs.contains(id) {
+                        } else if st.isUnloading && !liveIDs.contains(id) && !yieldedIDs.contains(id) {
                             self.stderrTransitions.removeValue(forKey: id)
                         }
                     }
@@ -515,7 +536,9 @@ final class CoreService: ObservableObject {
         }
         process = nil
         if !isStopping {
-            if let detail = Self.lastServerErrorDetail(in: logText) {
+            if child.terminationReason == .uncaughtSignal && child.terminationStatus == SIGKILL {
+                serviceMessage = "核心进程被系统强制终止（SIGKILL / 疑似系统内存不足 Jetsam）。建议调低内存防护层级或减少并发模型后再启动。"
+            } else if let detail = Self.lastServerErrorDetail(in: logText) {
                 serviceMessage = "核心已退出（\(child.terminationStatus)）：\(detail)"
             } else {
                 serviceMessage = "核心已退出（\(child.terminationStatus)），详情见运行日志。"
@@ -810,6 +833,17 @@ extension CoreService {
         if let budget = MIVManagement.resolvedMemoryBudgetGB(for: mgmt) {
             lines.append(String(format: "memory_budget_gb = %.2f", budget))
         }
+        lines.append("memory_guard_enabled = \(mgmt.prefillMemoryGuard ? "true" : "false")")
+        if mgmt.prefillMemoryGuard {
+            let tier = ["safe", "balanced", "aggressive", "custom"].contains(mgmt.memoryGuardTier)
+                ? mgmt.memoryGuardTier
+                : "balanced"
+            lines.append("memory_guard_tier = \"\(tier)\"")
+            if tier == "custom", let custom = mgmt.memoryGuardCustomCeilingGb, custom > 0 {
+                lines.append(String(format: "memory_guard_custom_ceiling_gb = %.2f", custom))
+            }
+            lines.append("auto_restore_cooldown_seconds = \(max(0, mgmt.autoRestoreCooldownSeconds))")
+        }
         if let prefixGB = mgmt.prefixBudget ?? MIVManagementSettings.parseSizeGB(mgmt.hotCacheMaxSize),
            mgmt.prefixEnabled != false {
             lines.append(String(format: "prefix_cache_gb = %.2f", prefixGB))
@@ -838,6 +872,9 @@ extension CoreService {
             }
             if let vp = item.engine["vision_max_pixels"], let v = Int(vp) {
                 lines.append("vision_max_pixels = \(v)")
+            }
+            if item.pinned {
+                lines.append("pinned = true")
             }
         }
         lines.append("")
@@ -1021,7 +1058,7 @@ struct LoadProgressStreamFilter {
         guard let parsed = try? Self.decoder.decode(CoreModelTransition.self, from: Data(jsonSlice)) else {
             return
         }
-        if parsed.state == "unloaded" {
+        if parsed.state == "unloaded" || parsed.state == "yielded" {
             transitions.removeValue(forKey: parsed.id)
         } else {
             transitions[parsed.id] = parsed

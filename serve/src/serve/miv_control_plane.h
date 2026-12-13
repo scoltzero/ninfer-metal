@@ -324,6 +324,8 @@ private:
   [[nodiscard]] MivControlResponse
   handle_unload_model(const MivControlRequest &req) const;
   [[nodiscard]] MivControlResponse
+  handle_pin_model(const MivControlRequest &req) const;
+  [[nodiscard]] MivControlResponse
   handle_cache_clear(const MivControlRequest &req);
   [[nodiscard]] MivControlResponse
   handle_get_config_toml(const MivControlRequest &req) const;

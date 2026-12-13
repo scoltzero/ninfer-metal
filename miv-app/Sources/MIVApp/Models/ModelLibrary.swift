@@ -150,6 +150,7 @@ struct MIVLibraryModel: Codable, Equatable, Identifiable {
         if let sourceID { record["source_id"] = sourceID }
         if let enabled { record["enabled"] = enabled }
         if !alias.isEmpty { record["alias"] = alias }
+        record["pinned"] = cleaned.pinned
         return record
     }
 }
@@ -278,6 +279,9 @@ extension CoreService {
     func saveModel(_ edited: MIVLibraryModel) throws {
         let model = edited.migratingLegacyANE
         _ = try model.overlay()
+        let previousPinned = modelLibrary.first(where: {
+            $0.id == model.id || ($0.directory == model.directory && $0.sourceID == model.sourceID)
+        })?.pinned
         var records = modelLibrary.filter {
             $0.id != model.id && !(model.sourceID != nil && $0.sourceID == nil && $0.directory == model.directory)
         }
@@ -289,6 +293,17 @@ extension CoreService {
             defaults.set(data, forKey: "modelLibrary")
         }
         modelLibrary = records
+        if (previousPinned ?? false) != model.pinned,
+           settings.mode == .managed, isRunning, hasBoundListener,
+           models.contains(where: { $0.id == model.apiID }) || yieldedModels.contains(where: { $0.id == model.apiID }) {
+            let modelID = model.apiID
+            let pinned = model.pinned
+            Task { @MainActor [weak self] in
+                guard let self, let conn = try? self.adminConnection() else { return }
+                try? await conn.setModelPinned(id: modelID, pinned: pinned)
+                await self.refresh()
+            }
+        }
     }
 
     func removeModelRecord(_ model: MIVLibraryModel) {
@@ -302,10 +317,12 @@ extension CoreService {
     }
 
     func deleteModelFromDisk(_ model: MIVLibraryModel) async throws {
-        if models.contains(where: { $0.id == model.apiID }) {
+        if models.contains(where: { $0.id == model.apiID }) || yieldedModels.contains(where: { $0.id == model.apiID }) {
             try await setModelLoaded(model, loaded: false)
             let deadline = Date().addingTimeInterval(15)
-            while (modelTransitions[model.apiID] != nil || models.contains(where: { $0.id == model.apiID })) && Date() < deadline {
+            while (modelTransitions[model.apiID] != nil ||
+                   models.contains(where: { $0.id == model.apiID }) ||
+                   yieldedModels.contains(where: { $0.id == model.apiID })) && Date() < deadline {
                 try await Task.sleep(for: .milliseconds(150))
             }
         }

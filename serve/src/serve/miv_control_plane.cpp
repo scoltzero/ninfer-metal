@@ -1538,6 +1538,7 @@ MivAuthDecision MivControlPlane::check_auth(
   }
   const auto [path, _] = split_path_and_query(raw_path);
   if (path == "/v1/models/load" || path == "/v1/models/unload" ||
+      path == "/v1/models/pin" ||
       path == "/v1/usage/requests" ||
       path == "/v1/config/toml" || path == "/v1/config/validate-toml") {
     return authorize_admin(get_header);
@@ -2363,6 +2364,34 @@ MivControlPlane::handle_unload_model(const MivControlRequest &req) const {
 }
 
 MivControlResponse
+MivControlPlane::handle_pin_model(const MivControlRequest &req) const {
+  const Json body = Json::parse(req.body, nullptr, false);
+  if (body.is_discarded() || !body.is_object()) {
+    return make_openai_error_response(400, "Request body must be a JSON object",
+                                      "invalid_request_error",
+                                      "invalid_request");
+  }
+  if (!body.contains("model") || !body.at("model").is_string() ||
+      body.at("model").get<std::string>().empty()) {
+    return make_openai_error_response(400, "model id string is required",
+                                      "invalid_request_error", "missing_model");
+  }
+  if (!body.contains("pinned") || !body.at("pinned").is_boolean()) {
+    return make_openai_error_response(400, "pinned boolean is required",
+                                      "invalid_request_error",
+                                      "invalid_pinned");
+  }
+  const std::string model_id = body.at("model").get<std::string>();
+  const bool pinned = body.at("pinned").get<bool>();
+  if (!host_->set_model_pinned(model_id, pinned)) {
+    return make_openai_error_response(404, "Model '" + model_id + "' not found",
+                                      "invalid_request_error",
+                                      "model_not_found");
+  }
+  return make_json_response(200, {{"id", model_id}, {"pinned", pinned}});
+}
+
+MivControlResponse
 MivControlPlane::handle_cache_clear(const MivControlRequest &req) {
   if (prompt_prep_cache_ != nullptr) {
     prompt_prep_cache_->clear();
@@ -2916,6 +2945,7 @@ MivControlResponse MivControlPlane::handle_health() const {
           {"provider_id", m->provider_id},
           {"backend_mode", m->backend_mode},
           {"status", "ok"},
+          {"pinned", m->pinned},
           {"max_context", m->max_context},
           {"backend", st.backend_kind},
           {"max_concurrency", cap.max_concurrency},
@@ -2939,6 +2969,7 @@ MivControlResponse MivControlPlane::handle_health() const {
           {"provider_id", m->provider_id},
           {"backend_mode", m->backend_mode},
           {"status", "error"},
+          {"pinned", m->pinned},
           {"error", err.what()},
           {"max_concurrency", m->max_concurrency},
           {"active_requests",
@@ -2957,6 +2988,7 @@ MivControlResponse MivControlPlane::handle_health() const {
           {"provider_id", m->provider_id},
           {"backend_mode", m->backend_mode},
           {"status", "error"},
+          {"pinned", m->pinned},
           {"error", "backend health check failed"},
           {"max_concurrency", m->max_concurrency},
           {"active_requests",
@@ -3027,7 +3059,7 @@ MivControlResponse MivControlPlane::handle_health() const {
        {"active_requests", total_active},
        {"gpu_contended", host_->is_gpu_contended()},
        {"admission_paused", host_->admission_paused()},
-       {"memory_budget_bytes", host_->total_memory_budget_bytes()},
+       {"memory_budget_bytes", host_->effective_memory_budget_bytes()},
        {"memory_pressure", std::move(memory_pressure_json)},
        {"lora_adapter", primary_lora_adapter},
        {"lora_mode", primary_lora_mode},
@@ -3370,7 +3402,7 @@ MivControlResponse MivControlPlane::handle_metrics() const {
       << "\n"
       << "# HELP ninfer_metal_memory_budget_bytes Configured server UMA memory budget in bytes.\n"
       << "# TYPE ninfer_metal_memory_budget_bytes gauge\n"
-      << "ninfer_metal_memory_budget_bytes " << host_->total_memory_budget_bytes()
+      << "ninfer_metal_memory_budget_bytes " << host_->effective_memory_budget_bytes()
       << "\n";
 
   auto base_labels = [](const PerModelSnapshot &entry) {
@@ -3669,6 +3701,9 @@ MivControlPlane::handle_route(const MivControlRequest &req) {
     }
     if (path == "/v1/models/unload") {
       return handle_unload_model(req);
+    }
+    if (path == "/v1/models/pin") {
+      return handle_pin_model(req);
     }
     if (path == "/v1/cache/clear") {
       return handle_cache_clear(req);

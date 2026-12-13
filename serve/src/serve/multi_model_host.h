@@ -155,6 +155,7 @@ public:
   [[nodiscard]] std::uint64_t total_memory_budget_bytes() const noexcept {
     return total_memory_budget_bytes_;
   }
+  [[nodiscard]] std::uint64_t effective_memory_budget_bytes() const noexcept;
   [[nodiscard]] std::uint64_t total_resident_memory_bytes() const;
   [[nodiscard]] std::uint64_t remaining_memory_budget_bytes() const;
 
@@ -224,6 +225,7 @@ public:
   bool wake_yielded_model(const std::string &model_id,
                           std::string *error_out = nullptr,
                           int *http_status_out = nullptr);
+  bool set_model_pinned(std::string_view model_id, bool pinned);
 
   // Cleanly stops all routers and shuts down all inproc and sidecar backends.
   void stop_all();

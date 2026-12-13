@@ -16,11 +16,13 @@ struct MIVModelsScreen: View {
 
     private enum ActiveEntry: Identifiable {
         case loaded(CoreModel, transition: CoreModelTransition?)
+        case yielded(CoreYieldedModel)
         case transitioning(CoreModelTransition)
 
         var id: String {
             switch self {
             case .loaded(let m, _): return m.id
+            case .yielded(let y): return "yielded:\(y.id)"
             case .transitioning(let t): return t.id
             }
         }
@@ -33,6 +35,14 @@ struct MIVModelsScreen: View {
             seen.insert(m.id)
             let t = service.modelTransitions[m.id]
             entries.append(.loaded(m, transition: (t?.isActive == true) ? t : nil))
+        }
+        for y in service.yieldedModels where !seen.contains(y.id) {
+            seen.insert(y.id)
+            if let t = service.modelTransitions[y.id], t.isActive {
+                entries.append(.transitioning(t))
+            } else {
+                entries.append(.yielded(y))
+            }
         }
         let extra = service.modelTransitions.values
             .filter { $0.isActive && !seen.contains($0.id) }
@@ -65,7 +75,11 @@ struct MIVModelsScreen: View {
         let transitions = service.modelTransitions.values.filter(\.isActive)
         let loadingCount = transitions.filter(\.isLoading).count
         let unloadingCount = transitions.filter(\.isUnloading).count
+        let yieldedCount = service.yieldedModels.count
         if loadingCount == 0 && unloadingCount == 0 {
+            if yieldedCount > 0 {
+                return "\(service.models.count) 个已加载 · \(yieldedCount) 个已避让待命 · \(formatBytes(totalActiveFootprint))"
+            }
             return String(localized: "models.active.subtitle",
                           defaultValue: "\(service.models.count) loaded · \(formatBytes(totalActiveFootprint))")
         }
@@ -73,6 +87,9 @@ struct MIVModelsScreen: View {
         var parts: [String] = []
         if steadyLoadedCount > 0 {
             parts.append(String(localized: "models.active.count.loaded", defaultValue: "\(steadyLoadedCount) 个已加载"))
+        }
+        if yieldedCount > 0 {
+            parts.append("\(yieldedCount) 个已避让待命")
         }
         if loadingCount > 0 {
             parts.append(String(localized: "models.active.count.loading", defaultValue: "\(loadingCount) 个加载中"))
@@ -168,6 +185,8 @@ struct MIVModelsScreen: View {
                                 } else {
                                     activeRow(m, isLast: isLast)
                                 }
+                            case .yielded(let y):
+                                activeYieldedRow(y, isLast: isLast)
                             case .transitioning(let transition):
                                 activeTransitionRow(transition, loadedModel: nil, isLast: isLast)
                             }
@@ -359,6 +378,81 @@ struct MIVModelsScreen: View {
         .onTapGesture {
             if managed, let local { navigation.openModelDetail(local) }
             else { navigation.openInspectedModel(m.id) }
+        }
+    }
+
+    @ViewBuilder
+    private func activeYieldedRow(_ y: CoreYieldedModel, isLast: Bool) -> some View {
+        let local = service.libraryRows.first(where: { $0.apiID == y.id })
+        let meta = local.map { service.metadata(for: $0) }
+        let memText = y.estimatedResidentBytes.map { formatBytes(Int64(min($0, UInt64(Int64.max)))) }
+            ?? (meta?.formattedSize ?? "—")
+        let badgeColor: Color = y.autoRestoreEligible == true && y.kvmemPersisted != true
+            ? theme.blueDot
+            : theme.amberDot
+        let badgeLabel: String = {
+            if y.kvmemPersisted == true {
+                return "已避让待命 · KV已落盘"
+            }
+            if y.autoRestoreEligible == true {
+                return "已避让 · 冷却自动恢复"
+            }
+            return "已避让待命"
+        }()
+
+        FreeRow(isLast: isLast) {
+            HStack(spacing: 10) {
+                if (y.pinned ?? local?.pinned) == true {
+                    Image(systemName: "pin.fill")
+                        .font(.system(size: 11))
+                        .foregroundStyle(theme.textSecondary)
+                }
+                Text(local?.title ?? y.id)
+                    .font(.omlxText(DesignTokens.FontSize.body, weight: .medium))
+                    .foregroundStyle(theme.text)
+                    .lineLimit(1)
+                    .truncationMode(.middle)
+                if let alias = local?.alias, !alias.isEmpty {
+                    Text(alias)
+                        .font(.omlxText(DesignTokens.FontSize.subheadline))
+                        .foregroundStyle(theme.text)
+                        .lineLimit(1)
+                        .truncationMode(.middle)
+                        .help(alias)
+                }
+                Spacer(minLength: 8)
+                StatusPill(status: .custom(color: badgeColor, label: badgeLabel, fillBg: true))
+                Text(memText)
+                    .font(.omlxMono(DesignTokens.FontSize.subheadline))
+                    .foregroundStyle(theme.textSecondary)
+                    .frame(minWidth: 60, alignment: .trailing)
+                if managed, let local {
+                    Button {
+                        change(local, load: true)
+                    } label: {
+                        Image(systemName: "play.fill")
+                            .font(.system(size: 11))
+                    }
+                    .buttonStyle(.omlx(.plain, size: .small))
+                    .disabled(service.isChangingModels || service.isStopping)
+                    .help("唤醒模型")
+
+                    Button {
+                        change(local, load: false)
+                    } label: {
+                        Image(systemName: "eject")
+                            .font(.system(size: 12))
+                    }
+                    .buttonStyle(.omlx(.plain, size: .small))
+                    .disabled(service.isChangingModels || service.isStopping)
+                    .help("从待命列表卸载")
+                }
+            }
+        }
+        .contentShape(Rectangle())
+        .onTapGesture {
+            if managed, let local { navigation.openModelDetail(local) }
+            else { navigation.openInspectedModel(y.id) }
         }
     }
 
@@ -1263,7 +1357,7 @@ private struct MIVModelSettings: View {
                         Row(label: "API 别名", sublabel: "客户端可使用别名或原有模型标识。") {
                             TextInput(text: $draft.alias, placeholder: draft.apiID, mono: true, width: .controlMedium)
                         }
-                        Row(label: "固定在内存中", sublabel: "在活动模型列表中标示固定图标。") {
+                        Row(label: "固定在内存中", sublabel: "内存压力下优先保留权重；仅在极端紧急压力下暂存落盘并在内存恢复后自动拉起。") {
                             RowSwitch(isOn: $draft.pinned)
                         }
                         Row(label: "收藏", sublabel: "在模型库中优先显示。", isLast: true) {

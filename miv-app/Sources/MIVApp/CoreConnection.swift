@@ -92,11 +92,30 @@ struct CoreModelTransition: Decodable, Identifiable, Equatable, Sendable {
     var isActive: Bool { isLoading || isUnloading }
 }
 
+struct CoreMemoryPressure: Decodable, Equatable {
+    let enabled: Bool?
+    let tier, level: String?
+    let osPressureLevel: Int?
+    let staticCeilingBytes, dynamicCeilingBytes, metalCapEffectiveBytes, effectiveBudgetBytes: UInt64?
+    let abortLimitBytes, ownPhysFootprintBytes, ownGraphicsFootprintBytes, freeHeadroomBytes, releaseCreditBytes: UInt64?
+}
+
+struct CoreYieldedModel: Decodable, Identifiable, Equatable {
+    let id: String
+    let pinned, kvmemPersisted, autoRestoreEligible: Bool?
+    let reason: String?
+    let yieldedAtMs: Int64?
+    let estimatedResidentBytes: UInt64?
+}
+
 struct CoreHealth: Decodable {
     let status, version: String
     let model, backend: String?
     let maxConcurrency, activeRequests, memoryBudgetBytes: Int?
+    let admissionPaused: Bool?
+    let memoryPressure: CoreMemoryPressure?
     let models: [CoreModel]?
+    let yieldedModels: [CoreYieldedModel]?
     let loadingModels: [CoreModelTransition]?
 }
 
@@ -125,6 +144,8 @@ struct CoreModel: Decodable, Identifiable {
     let id: String
     let maxModelLen, maxContext, maxConcurrency, activeRequests, residentMemoryBytes: Int?
     let status, backend: String?
+    let pinned, kvmemPersisted: Bool?
+    let yieldedReason: String?
     let providerId, backendMode, loraAdapter, loraMode, kvDtype, specBackend: String?
     let visionEnabled: Bool?
     let visionMaxPixels: Int?
@@ -285,6 +306,15 @@ struct CoreConnection {
         let body = try JSONSerialization.data(withJSONObject: payload)
         let (data, _) = try await request("v1/models/unload", method: "POST", body: body, admin: true)
         return try decode(CoreModelTransition.self, from: data)
+    }
+
+    func setModelPinned(id: String, pinned: Bool) async throws {
+        let payload: [String: Any] = [
+            "model": id,
+            "pinned": pinned,
+        ]
+        let body = try JSONSerialization.data(withJSONObject: payload)
+        _ = try await request("v1/models/pin", method: "POST", body: body, admin: true)
     }
 
     func dashboardAvailable() async -> Bool {

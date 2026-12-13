@@ -465,14 +465,18 @@ std::uint64_t MultiModelHost::total_resident_memory_bytes() const {
   return sum;
 }
 
-std::uint64_t MultiModelHost::remaining_memory_budget_bytes() const {
-  std::uint64_t total = total_memory_budget_bytes_;
+std::uint64_t MultiModelHost::effective_memory_budget_bytes() const noexcept {
   if (!explicit_total_memory_budget_ && uma_arbiter_ != nullptr) {
     const auto snap = uma_arbiter_->snapshot();
     if (snap.host_guard_enabled && snap.effective_budget_bytes > 0ULL) {
-      total = snap.effective_budget_bytes;
+      return snap.effective_budget_bytes;
     }
   }
+  return total_memory_budget_bytes_;
+}
+
+std::uint64_t MultiModelHost::remaining_memory_budget_bytes() const {
+  const std::uint64_t total = effective_memory_budget_bytes();
   if (total == 0) {
     return 0;
   }
@@ -983,6 +987,14 @@ MultiModelHost::add_model(ModelInstance instance) {
   if (!instance.kvmem_persisted_capable) {
     instance.kvmem_persisted_capable = model_supports_kvmem_persist(
         instance.source_config, instance.configured_kv_accel_mode);
+  }
+  if (instance.router != nullptr) {
+    try {
+      instance.estimated_resident_bytes_override =
+          std::max(instance.estimated_resident_bytes_override,
+                   instance.router->resident_memory_bytes());
+    } catch (...) {
+    }
   }
 
   auto shared = std::make_shared<ModelInstance>(std::move(instance));
@@ -1714,6 +1726,71 @@ MultiModelHost::find_yielded_model(std::string_view key) const {
     }
   }
   return std::nullopt;
+}
+
+bool MultiModelHost::set_model_pinned(std::string_view model_id, bool pinned) {
+  const std::string_view trimmed = trim_ascii_sv(model_id);
+  if (trimmed.empty()) {
+    return false;
+  }
+  auto probe_candidates = [&](std::string_view probe) -> bool {
+    if (const auto it = models_by_id_.find(std::string(probe));
+        it != models_by_id_.end() && it->second != nullptr) {
+      it->second->pinned = pinned;
+      it->second->source_config.pinned = pinned;
+      return true;
+    }
+    for (const auto &inst : model_order_) {
+      if (inst == nullptr) {
+        continue;
+      }
+      if (ascii_iequals_sv(inst->id, probe) ||
+          (!inst->api_alias.empty() && ascii_iequals_sv(inst->api_alias, probe))) {
+        inst->pinned = pinned;
+        inst->source_config.pinned = pinned;
+        return true;
+      }
+    }
+    if (const auto yit = yielded_models_.find(std::string(probe));
+        yit != yielded_models_.end()) {
+      yit->second.pinned = pinned;
+      yit->second.config.pinned = pinned;
+      if (!pinned) {
+        yit->second.auto_restore_eligible = false;
+      }
+      return true;
+    }
+    for (const auto &yid : yielded_order_) {
+      const auto yit = yielded_models_.find(yid);
+      if (yit == yielded_models_.end()) {
+        continue;
+      }
+      if (ascii_iequals_sv(yit->second.id, probe) ||
+          (!yit->second.api_alias.empty() &&
+           ascii_iequals_sv(yit->second.api_alias, probe))) {
+        yit->second.pinned = pinned;
+        yit->second.config.pinned = pinned;
+        if (!pinned) {
+          yit->second.auto_restore_eligible = false;
+        }
+        return true;
+      }
+    }
+    return false;
+  };
+
+  std::scoped_lock lock(models_mutex_);
+  if (probe_candidates(trimmed)) {
+    return true;
+  }
+  if (const std::size_t slash = trimmed.find('/');
+      slash != std::string_view::npos && slash + 1U < trimmed.size()) {
+    const std::string_view stripped = trim_ascii_sv(trimmed.substr(slash + 1U));
+    if (!stripped.empty() && probe_candidates(stripped)) {
+      return true;
+    }
+  }
+  return false;
 }
 
 std::uint64_t MultiModelHost::hibernate_idle_models_for_pressure() {

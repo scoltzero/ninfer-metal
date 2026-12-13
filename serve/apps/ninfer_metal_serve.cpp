@@ -291,11 +291,6 @@ int main(int argc, char **argv) {
     if (config.prefix_cache_gb.has_value()) {
       host->set_shared_prefix_cache_budget_gb(*config.prefix_cache_gb);
     }
-    const double budget_gib =
-        static_cast<double>(host->total_memory_budget_bytes()) /
-        static_cast<double>(1ULL << 30);
-    std::cerr << "[ninfer-metal-serve] UMA memory budget cap: " << std::fixed
-              << std::setprecision(2) << budget_gib << " GiB\n";
 
     // Start the host memory guard BEFORE loading startup models so CLI and
     // config preloads see the exact Safe/Balanced/Aggressive/Custom ceiling and
@@ -320,6 +315,11 @@ int main(int argc, char **argv) {
                 << ", auto_restore_cooldown="
                 << config.auto_restore_cooldown_seconds << "s)\n";
     }
+    const double budget_gib =
+        static_cast<double>(host->effective_memory_budget_bytes()) /
+        static_cast<double>(1ULL << 30);
+    std::cerr << "[ninfer-metal-serve] UMA memory budget cap: " << std::fixed
+              << std::setprecision(2) << budget_gib << " GiB\n";
 
     for (const auto &mcfg : model_configs) {
       const auto resolved =

@@ -39,7 +39,9 @@ pub async fn handle_control(
         .map(|p| p.0.ip().to_string())
         .unwrap_or_default();
     let path = parts.uri.path().to_string();
-    let is_model_mutation = path == "/v1/models/load" || path == "/v1/models/unload";
+    let is_model_mutation = path == "/v1/models/load" ||
+        path == "/v1/models/unload" ||
+        path == "/v1/models/pin";
 
     let st = state.clone();
     let reply = tokio::task::spawn_blocking(move || {

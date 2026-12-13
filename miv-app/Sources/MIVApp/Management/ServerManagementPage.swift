@@ -1076,6 +1076,7 @@ struct MIVPerformanceScreen: View {
     @State private var prefillMemoryGuard: Bool
     @State private var memoryGuardTier: String
     @State private var memoryGuardCustomCeilingText: String
+    @State private var autoRestoreCooldownText: String
     @State private var idleTimeoutText: String
     @State private var modelFallback: Bool
     @State private var fastModelChoice: String
@@ -1102,6 +1103,7 @@ struct MIVPerformanceScreen: View {
         _prefillMemoryGuard = State(initialValue: s.prefillMemoryGuard)
         _memoryGuardTier = State(initialValue: s.memoryGuardTier)
         _memoryGuardCustomCeilingText = State(initialValue: s.memoryGuardCustomCeilingGb.map { String(format: "%.0f", $0) } ?? "")
+        _autoRestoreCooldownText = State(initialValue: String(s.autoRestoreCooldownSeconds))
         _idleTimeoutText = State(initialValue: s.idleTimeoutSeconds.map(String.init) ?? "")
         _modelFallback = State(initialValue: service.fallbackPolicy.enabled)
         _fastModelChoice = State(initialValue: service.fallbackPolicy.fastModel)
@@ -1131,30 +1133,36 @@ struct MIVPerformanceScreen: View {
         }
     }
 
+    private var previewGuardSettings: MIVManagementSettings {
+        var s = MIVManagementSettings()
+        s.prefillMemoryGuard = prefillMemoryGuard
+        s.memoryGuardTier = memoryGuardTier
+        s.memoryGuardCustomCeilingGb = Double(memoryGuardCustomCeilingText.trimmingCharacters(in: .whitespaces))
+        return s
+    }
+
     private var memoryGuardTierDescription: String {
         switch memoryGuardTier {
-        case "safe": return String(localized: "performance.memory.guard_tier.safe.desc", defaultValue: "Uses ~70% of RAM, leaving extra headroom for other apps.")
-        case "aggressive": return String(localized: "performance.memory.guard_tier.aggressive.desc", defaultValue: "Uses ~90% of RAM for the largest models and contexts.")
-        case "custom": return String(localized: "performance.memory.guard_tier.custom.desc", defaultValue: "Set a fixed process memory ceiling in GB below.")
-        default: return String(localized: "performance.memory.guard_tier.balanced.desc", defaultValue: "Uses ~81% of RAM (MIV default UMA budget).")
+        case "safe": return String(localized: "performance.memory.guard_tier.safe.desc", defaultValue: "Safe: reserves 6–16 GB for OS & other apps; triggers Soft KV hibernation at 85% and Hard yield at 95% of live budget.")
+        case "aggressive": return String(localized: "performance.memory.guard_tier.aggressive.desc", defaultValue: "Aggressive: reserves 1.5–4 GB and aligns with system Metal wired limit; Soft at 93%, Hard at 97%.")
+        case "custom": return String(localized: "performance.memory.guard_tier.custom.desc", defaultValue: "Custom: cap static ceiling in GB below while still enforcing dynamic host headroom and Metal wired limit.")
+        default: return String(localized: "performance.memory.guard_tier.balanced.desc", defaultValue: "Balanced (default): reserves 3–8 GB and tracks live 3-ceiling UMA headroom; Soft at 90%, Hard at 96%.")
         }
     }
 
     private var memoryBreakdownText: String {
         let total = MIVManagement.physicalMemoryGB
         let metalCap = MIVManagement.metalRecommendedMaxWorkingSetGB()
-        let fraction: Double
-        switch memoryGuardTier {
-        case "safe": fraction = 0.70
-        case "aggressive": fraction = 0.90
-        case "custom":
-            if let v = Double(memoryGuardCustomCeilingText), v > 0 {
-                return String(format: "系统内存 %.0f GB · Metal 联动上限 %.1f GB · 有效预算 %.1f GB", total, metalCap, min(v, total))
-            }
-            fraction = 0.81
-        default: fraction = 0.81
-        }
-        return String(format: "系统内存 %.0f GB · Metal 联动上限 %.1f GB · 有效预算 %.1f GB", total, metalCap, total * fraction)
+        let est = MIVManagement.estimatedMemoryCeiling(
+            for: previewGuardSettings,
+            totalGB: total,
+            metalCapGB: metalCap
+        )
+        return String(
+            format: "系统内存 %.0f GB · Metal 联动上限 %.1f GB · 档位静态上限 %.1f GB · 有效上限 %.1f GB（Soft %.0f%% / Hard %.0f%%）",
+            total, metalCap, est.staticCeilingGB, est.effectiveCapGB,
+            est.softRatio * 100.0, est.hardRatio * 100.0
+        )
     }
 
     private var wiredLimitWarning: String? {
@@ -1177,6 +1185,9 @@ struct MIVPerformanceScreen: View {
         if memoryGuardTier != s.memoryGuardTier { return true }
         let customVal = Double(memoryGuardCustomCeilingText.trimmingCharacters(in: .whitespaces))
         if customVal != s.memoryGuardCustomCeilingGb { return true }
+        let cooldownTrim = autoRestoreCooldownText.trimmingCharacters(in: .whitespaces)
+        let cooldownVal = cooldownTrim.isEmpty ? 90 : (Int(cooldownTrim) ?? -1)
+        if cooldownVal != s.autoRestoreCooldownSeconds { return true }
         let idleVal = Int(idleTimeoutText.trimmingCharacters(in: .whitespaces))
         if (idleVal == 0 ? nil : idleVal) != s.idleTimeoutSeconds { return true }
         if modelFallback != service.fallbackPolicy.enabled { return true }
@@ -1325,6 +1336,12 @@ struct MIVPerformanceScreen: View {
                             }
                         }
                     }
+                    Row(
+                        label: "固定模型自动恢复冷却",
+                        sublabel: "标记「固定在内存中」的模型若因极端紧急压力避让卸载，在系统可用内存连续恢复健康 N 秒后自动后台拉起（0 = 仅按需惰性唤醒）。"
+                    ) {
+                        TextInput(text: $autoRestoreCooldownText, placeholder: "90", mono: true, suffix: "s", width: .controlCompact)
+                    }
                 }
                 Row(
                     label: String(localized: "performance.memory.idle_timeout", defaultValue: "Idle Timeout"),
@@ -1430,6 +1447,7 @@ struct MIVPerformanceScreen: View {
         prefillMemoryGuard = true
         memoryGuardTier = "balanced"
         memoryGuardCustomCeilingText = ""
+        autoRestoreCooldownText = "90"
         idleTimeoutText = ""
         modelFallback = false
         fastModelChoice = ""
@@ -1456,6 +1474,16 @@ struct MIVPerformanceScreen: View {
                     customCeiling = v
                 }
             }
+            let cooldownTrim = autoRestoreCooldownText.trimmingCharacters(in: .whitespaces)
+            let cooldownSeconds: Int
+            if cooldownTrim.isEmpty {
+                cooldownSeconds = 90
+            } else {
+                guard let v = Int(cooldownTrim), v >= 0 else {
+                    throw CoreFailure("自动恢复冷却时间须为不小于 0 的整数秒。")
+                }
+                cooldownSeconds = v
+            }
             var idleSecs: Int?
             let idleTrim = idleTimeoutText.trimmingCharacters(in: .whitespaces)
             if !idleTrim.isEmpty && idleTrim != "0" {
@@ -1477,6 +1505,7 @@ struct MIVPerformanceScreen: View {
             nextPrefs.prefillMemoryGuard = prefillMemoryGuard
             nextPrefs.memoryGuardTier = memoryGuardTier
             nextPrefs.memoryGuardCustomCeilingGb = customCeiling
+            nextPrefs.autoRestoreCooldownSeconds = cooldownSeconds
             nextPrefs.memoryBudget = nil
             nextPrefs.idleTimeoutSeconds = idleSecs
             nextPrefs.prefixEnabled = cacheEnabled
@@ -1496,16 +1525,7 @@ struct MIVPerformanceScreen: View {
 
             let prevPrefs = MIVManagement.settings
             let coreArgsChanged = nextCore != service.settings ||
-                MIVManagement.resolvedMemoryBudgetGB(for: nextPrefs) != MIVManagement.resolvedMemoryBudgetGB(for: prevPrefs) ||
-                nextPrefs.prefixEnabled != prevPrefs.prefixEnabled ||
-                nextPrefs.prefixBudget != prevPrefs.prefixBudget ||
-                nextPrefs.chunkedPrefill != prevPrefs.chunkedPrefill ||
-                nextPrefs.concurrentPriority != prevPrefs.concurrentPriority ||
-                nextPrefs.prefillPriority != prevPrefs.prefillPriority ||
-                nextPrefs.prefillWorkspaceMode != prevPrefs.prefillWorkspaceMode ||
-                nextPrefs.idleTimeoutSeconds != prevPrefs.idleTimeoutSeconds ||
-                nextPrefs.initialCacheBlocks != prevPrefs.initialCacheBlocks ||
-                nextPrefs.embeddingBatchSize != prevPrefs.embeddingBatchSize
+                MIVManagement.launchArguments(for: nextPrefs) != MIVManagement.launchArguments(for: prevPrefs)
 
             let needRestart = service.isRunning && service.settings.mode == .managed && coreArgsChanged
             if needRestart {

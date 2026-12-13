@@ -743,4 +743,191 @@ extension CoreServiceTests {
         MIVManagement.settings = live
         XCTAssertEqual(workspaceFlagValue(in: MIVManagement.launchArguments()), "memory")
     }
+
+    func testMemoryGuardLaunchArgumentsAndWI97aThreeCeilingEstimates() throws {
+        // 1) Default Balanced omits --memory-budget-gb (preserving WI9.7a dynamic 3-ceiling)
+        //    and emits --memory-guard on + tier + cooldown.
+        let def = MIVManagementSettings()
+        XCTAssertNil(MIVManagement.resolvedMemoryBudgetGB(for: def))
+        let defArgs = MIVManagement.launchArguments(for: def)
+        XCTAssertFalse(defArgs.contains("--memory-budget-gb"))
+        XCTAssertFalse(defArgs.contains("--memory-guard-custom-ceiling-gb"))
+        XCTAssertEqual(defArgs.firstIndex(of: "--memory-guard").map { defArgs[$0 + 1] }, "on")
+        XCTAssertEqual(defArgs.firstIndex(of: "--memory-guard-tier").map { defArgs[$0 + 1] }, "balanced")
+        XCTAssertEqual(defArgs.firstIndex(of: "--auto-restore-cooldown-seconds").map { defArgs[$0 + 1] }, "90")
+
+        // 2) Safe & Aggressive tiers also omit --memory-budget-gb when explicit memoryBudget is nil.
+        for tier in ["safe", "aggressive"] {
+            var s = MIVManagementSettings()
+            s.memoryGuardTier = tier
+            let args = MIVManagement.launchArguments(for: s)
+            XCTAssertFalse(args.contains("--memory-budget-gb"))
+            XCTAssertEqual(args.firstIndex(of: "--memory-guard-tier").map { args[$0 + 1] }, tier)
+        }
+
+        // 3) Custom tier emits --memory-guard-custom-ceiling-gb without clobbering --memory-budget-gb.
+        var custom = MIVManagementSettings()
+        custom.memoryGuardTier = "custom"
+        custom.memoryGuardCustomCeilingGb = 180.5
+        custom.autoRestoreCooldownSeconds = 0
+        let customArgs = MIVManagement.launchArguments(for: custom)
+        XCTAssertFalse(customArgs.contains("--memory-budget-gb"))
+        XCTAssertEqual(customArgs.firstIndex(of: "--memory-guard-custom-ceiling-gb").map { customArgs[$0 + 1] }, "180.50")
+        XCTAssertEqual(customArgs.firstIndex(of: "--auto-restore-cooldown-seconds").map { customArgs[$0 + 1] }, "0")
+
+        // 4) Disabled guard emits --memory-guard off and skips tier/custom/cooldown flags.
+        var off = MIVManagementSettings()
+        off.prefillMemoryGuard = false
+        let offArgs = MIVManagement.launchArguments(for: off)
+        XCTAssertEqual(offArgs.firstIndex(of: "--memory-guard").map { offArgs[$0 + 1] }, "off")
+        XCTAssertFalse(offArgs.contains("--memory-guard-tier"))
+        XCTAssertFalse(offArgs.contains("--auto-restore-cooldown-seconds"))
+
+        // 5) 3-ceiling estimation matches WI9.7a ratios on a 256 GB M5 Ultra (wired limit 243.2 GB).
+        var estReq = MIVManagementSettings()
+        estReq.memoryGuardTier = "safe"
+        let safeEst = MIVManagement.estimatedMemoryCeiling(for: estReq, totalGB: 256.0, metalCapGB: 243.2)
+        XCTAssertEqual(safeEst.staticCeilingGB, 240.0, accuracy: 0.01) // reserve clamp(51.2, 6, 16) = 16
+        XCTAssertEqual(safeEst.effectiveCapGB, 240.0, accuracy: 0.01)
+        XCTAssertEqual(safeEst.softRatio, 0.85, accuracy: 1e-6)
+        XCTAssertEqual(safeEst.hardRatio, 0.95, accuracy: 1e-6)
+
+        estReq.memoryGuardTier = "balanced"
+        let balEst = MIVManagement.estimatedMemoryCeiling(for: estReq, totalGB: 256.0, metalCapGB: 243.2)
+        XCTAssertEqual(balEst.staticCeilingGB, 248.0, accuracy: 0.01) // reserve 8
+        XCTAssertEqual(balEst.effectiveCapGB, 243.2, accuracy: 0.01)  // clamped by metalCap
+        XCTAssertEqual(balEst.softRatio, 0.90, accuracy: 1e-6)
+        XCTAssertEqual(balEst.hardRatio, 0.96, accuracy: 1e-6)
+
+        estReq.memoryGuardTier = "aggressive"
+        let aggEst = MIVManagement.estimatedMemoryCeiling(for: estReq, totalGB: 256.0, metalCapGB: 243.2)
+        XCTAssertEqual(aggEst.staticCeilingGB, 252.0, accuracy: 0.01) // reserve 4
+        XCTAssertEqual(aggEst.effectiveCapGB, 243.2, accuracy: 0.01)
+        XCTAssertEqual(aggEst.softRatio, 0.93, accuracy: 1e-6)
+        XCTAssertEqual(aggEst.hardRatio, 0.97, accuracy: 1e-6)
+
+        estReq.memoryGuardTier = "custom"
+        estReq.memoryGuardCustomCeilingGb = 200.0
+        let custEst = MIVManagement.estimatedMemoryCeiling(for: estReq, totalGB: 256.0, metalCapGB: 243.2)
+        XCTAssertEqual(custEst.staticCeilingGB, 200.0, accuracy: 0.01)
+        XCTAssertEqual(custEst.effectiveCapGB, 200.0, accuracy: 0.01)
+        XCTAssertEqual(custEst.softRatio, 0.92, accuracy: 1e-6)
+        XCTAssertEqual(custEst.hardRatio, 0.97, accuracy: 1e-6)
+    }
+
+    func testYieldedHealthDecodingSetModelPinnedAndYieldedProgressFilter() async throws {
+        // 1) Decode /health memory_pressure & yielded_models plus /v1/models status=yielded
+        let decoder = JSONDecoder()
+        decoder.keyDecodingStrategy = .convertFromSnakeCase
+
+        let healthJSON = #"""
+        {
+            "status": "ok",
+            "version": "test",
+            "admission_paused": true,
+            "memory_budget_bytes": 261133015040,
+            "memory_pressure": {
+                "enabled": true,
+                "tier": "balanced",
+                "level": "hard",
+                "os_pressure_level": 1,
+                "static_ceiling_bytes": 266287972352,
+                "dynamic_ceiling_bytes": 240000000000,
+                "metal_cap_effective_bytes": 261133015040,
+                "effective_budget_bytes": 240000000000,
+                "free_headroom_bytes": 8000000000
+            },
+            "yielded_models": [
+                {
+                    "id": "qwen3-worker",
+                    "pinned": false,
+                    "kvmem_persisted": true,
+                    "auto_restore_eligible": false,
+                    "reason": "hard_memory_pressure",
+                    "yielded_at_ms": 1700000000000,
+                    "estimated_resident_bytes": 21474836480
+                }
+            ]
+        }
+        """#
+        let health = try decoder.decode(CoreHealth.self, from: Data(healthJSON.utf8))
+        XCTAssertEqual(health.admissionPaused, true)
+        XCTAssertEqual(health.memoryPressure?.tier, "balanced")
+        XCTAssertEqual(health.memoryPressure?.level, "hard")
+        XCTAssertEqual(health.memoryPressure?.effectiveBudgetBytes, 240_000_000_000)
+        XCTAssertEqual(health.yieldedModels?.first?.id, "qwen3-worker")
+        XCTAssertEqual(health.yieldedModels?.first?.kvmemPersisted, true)
+        XCTAssertEqual(health.yieldedModels?.first?.reason, "hard_memory_pressure")
+
+        let yieldedModelJSON = #"""
+        {"id":"qwen3-worker","status":"yielded","pinned":false,"kvmem_persisted":true,"yielded_reason":"hard_memory_pressure","resident_memory_bytes":21474836480}
+        """#
+        let ym = try decoder.decode(CoreModel.self, from: Data(yieldedModelJSON.utf8))
+        XCTAssertEqual(ym.status, "yielded")
+        XCTAssertEqual(ym.pinned, false)
+        XCTAssertEqual(ym.kvmemPersisted, true)
+        XCTAssertEqual(ym.yieldedReason, "hard_memory_pressure")
+
+        // 2) LoadProgressStreamFilter treats state == "yielded" as terminal & clears transition
+        var filter = LoadProgressStreamFilter()
+        let startLine = #"[ninfer-metal-serve] LOAD_PROGRESS {"id":"qwen3-worker","state":"unloading","phase":"unloading","progress":0.2}"# + "\n"
+        var leaked = Data()
+        filter.process(Array(startLine.utf8)[...]) { leaked.append(contentsOf: $0) }
+        XCTAssertEqual(filter.transitions["qwen3-worker"]?.state, "unloading")
+        let endLine = #"[ninfer-metal-serve] LOAD_PROGRESS {"id":"qwen3-worker","state":"yielded","phase":"yielded","progress":1.0,"kvmem_persisted":true}"# + "\n"
+        filter.process(Array(endLine.utf8)[...]) { leaked.append(contentsOf: $0) }
+        XCTAssertNil(filter.transitions["qwen3-worker"])
+        XCTAssertTrue(leaked.isEmpty)
+
+        // 3) setModelPinned sends POST /v1/models/pin with X-MIV-Admin-Token and body
+        final class PinRecordingProtocol: URLProtocol {
+            static var capturedMethod: String?
+            static var capturedPath: String?
+            static var capturedAdminToken: String?
+            static var capturedBody: [String: Any]?
+            override class func canInit(with request: URLRequest) -> Bool { true }
+            override class func canonicalRequest(for request: URLRequest) -> URLRequest { request }
+            override func startLoading() {
+                Self.capturedMethod = request.httpMethod
+                Self.capturedPath = request.url?.path
+                Self.capturedAdminToken = request.value(forHTTPHeaderField: "X-MIV-Admin-Token")
+                var bodyData = request.httpBody
+                if bodyData == nil, let stream = request.httpBodyStream {
+                    stream.open()
+                    var data = Data()
+                    var buf = [UInt8](repeating: 0, count: 1024)
+                    while stream.hasBytesAvailable {
+                        let read = stream.read(&buf, maxLength: buf.count)
+                        if read > 0 { data.append(contentsOf: buf[0..<read]) } else { break }
+                    }
+                    stream.close()
+                    bodyData = data
+                }
+                if let bodyData {
+                    Self.capturedBody = try? JSONSerialization.jsonObject(with: bodyData) as? [String: Any]
+                }
+                let resp = HTTPURLResponse(url: request.url!, statusCode: 200, httpVersion: "HTTP/1.1",
+                                           headerFields: ["Content-Type": "application/json"])!
+                client?.urlProtocol(self, didReceive: resp, cacheStoragePolicy: .notAllowed)
+                client?.urlProtocol(self, didLoad: Data(#"{"id":"core-model","pinned":true}"#.utf8))
+                client?.urlProtocolDidFinishLoading(self)
+            }
+            override func stopLoading() {}
+        }
+
+        let cfg = URLSessionConfiguration.ephemeral
+        cfg.protocolClasses = [PinRecordingProtocol.self]
+        let conn = CoreConnection(
+            base: URL(string: "http://pin.test")!,
+            key: "sample",
+            adminToken: "secret-admin",
+            session: URLSession(configuration: cfg)
+        )
+        try await conn.setModelPinned(id: "core-model", pinned: true)
+        XCTAssertEqual(PinRecordingProtocol.capturedMethod, "POST")
+        XCTAssertEqual(PinRecordingProtocol.capturedPath, "/v1/models/pin")
+        XCTAssertEqual(PinRecordingProtocol.capturedAdminToken, "secret-admin")
+        XCTAssertEqual(PinRecordingProtocol.capturedBody?["model"] as? String, "core-model")
+        XCTAssertEqual(PinRecordingProtocol.capturedBody?["pinned"] as? Bool, true)
+    }
 }

@@ -11006,6 +11006,10 @@ pinned = true
           "soft pressure pause");
       check(h.at("models").size() == 2U && h.at("yielded_models").empty(),
             "Soft pressure must keep model weights loaded");
+      check(h.value("memory_budget_bytes", 0ULL) ==
+                    h.at("memory_pressure").value("effective_budget_bytes", 0ULL) &&
+                h.value("memory_budget_bytes", 0ULL) > 0ULL,
+            "/health top-level memory_budget_bytes must equal effective_budget_bytes");
 
       auto r503 = client.Post(
           "/v1/chat/completions", user_auth,
@@ -11035,8 +11039,9 @@ pinned = true
                    j.at("models").size() == 1U;
           },
           "Hard pressure yielding worker-model");
-      check(h.at("models")[0].value("id", "") == "core-model",
-            "Pinned core-model must stay loaded during Hard pressure");
+      check(h.at("models")[0].value("id", "") == "core-model" &&
+                h.at("models")[0].value("pinned", false),
+            "Pinned core-model must stay loaded during Hard pressure with pinned=true");
       const auto &ym = h.at("yielded_models")[0];
       check(ym.value("id", "") == "worker-model" &&
                 !ym.value("pinned", true) &&
@@ -11178,6 +11183,59 @@ pinned = true
       poll_health_until(
           [](const Json &j) { return j.at("yielded_models").size() == 1U; },
           "second Hard yield of worker-model");
+
+      // E.1) POST /v1/models/pin hot-updates pinned state on both yielded & loaded models
+      {
+        auto r401 = client.Post("/v1/models/pin", user_auth,
+                                R"({"model":"core-model","pinned":false})",
+                                "application/json");
+        check(r401 && r401->status == 401,
+              "POST /v1/models/pin must require admin auth");
+
+        auto r400 = client.Post("/v1/models/pin", admin_auth,
+                                R"({"model":"core-model"})",
+                                "application/json");
+        check(r400 && r400->status == 400,
+              "POST /v1/models/pin without boolean pinned must return 400");
+
+        auto r404 = client.Post("/v1/models/pin", admin_auth,
+                                R"({"model":"nonexistent-model","pinned":true})",
+                                "application/json");
+        check(r404 && r404->status == 404,
+              "POST /v1/models/pin for unknown model must return 404");
+
+        auto ry_pin = client.Post("/v1/models/pin", admin_auth,
+                                  R"({"model":"worker-model","pinned":true})",
+                                  "application/json");
+        check(ry_pin && ry_pin->status == 200,
+              "Hot-pinning yielded worker-model must succeed");
+        auto y_entry = host->find_yielded_model("worker-model");
+        check(y_entry.has_value() && y_entry->pinned &&
+                  !y_entry->auto_restore_eligible,
+              "Hot-pinning yielded model must update yielded_models entry without marking it auto_restore_eligible");
+
+        auto ry_unpin = client.Post("/v1/models/pin", admin_auth,
+                                    R"({"model":"worker-model","pinned":false})",
+                                    "application/json");
+        check(ry_unpin && ry_unpin->status == 200,
+              "Hot-unpinning yielded worker-model must succeed");
+
+        auto rc_unpin = client.Post("/v1/models/pin", admin_auth,
+                                    R"({"model":"core-model","pinned":false})",
+                                    "application/json");
+        check(rc_unpin && rc_unpin->status == 200,
+              "Hot-unpinning loaded core-model must succeed");
+        auto c_inst = host->find_model("core-model");
+        check(c_inst != nullptr && !c_inst->pinned,
+              "Loaded core-model pinned flag must update live");
+
+        auto rc_pin = client.Post("/v1/models/pin", admin_auth,
+                                  R"({"model":"core-model","pinned":true})",
+                                  "application/json");
+        check(rc_pin && rc_pin->status == 200,
+              "Restoring loaded core-model pinned=true must succeed");
+        check(c_inst->pinned, "Loaded core-model pinned must be restored to true");
+      }
 
       auto ru = client.Post("/v1/models/unload", admin_auth,
                             R"({"model":"worker-model"})", "application/json");
