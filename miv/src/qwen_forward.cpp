@@ -11595,6 +11595,8 @@ public:
       key += ".q4hcnax0";
     if (detail::forward::env_flag_enabled("OMLX_M5_DISABLE_Q4_S9_EXACT_G4"))
       key += ".q4eg4off";
+    if (detail::forward::env_flag_enabled("OMLX_M5_DISABLE_Q4_S9_OUT_PROJ_W4A8"))
+      key += ".q4upmix0";
     if (detail::forward::env_flag_enabled("OMLX_M5_DISABLE_QMV_BN16_R1"))
       key += ".qmvr10";
     if (const char *env_qr = std::getenv("OMLX_M5_QMV_H2048_R"))

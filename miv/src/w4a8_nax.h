@@ -684,4 +684,48 @@ inline void emit_qwen4_mix_a8_g64(
   e.dynamic(d, 6, words({t, h, streams, mp, flags}), tokens_patch);
 }
 
+// Fused Qwen4 HC up_w (W4A8 NAX BM=32 BN=64 BK=64) + qwen4_mix[_a8_g64] (WI9.5b).
+[[nodiscard]] inline const char *w4a8_nax_qwen4_up_mix_a8_kernel_name(
+    const TiledAffineWeight &up_tw) noexcept {
+  if (up_tw.bn != 16u || (up_tw.k % 64u) != 0u) {
+    return nullptr;
+  }
+  if (up_tw.bits == 8u && up_tw.group_size == 64u) {
+    return "omlx_m5_w4a8_nax_q8_g64_qwen4_up_mix_a8_bm32_bn64_bns16";
+  }
+  if (up_tw.bits == 41u) {
+    return "omlx_m5_w4a8_nax_mivfp4_gauss_g64_qwen4_up_mix_a8_bm32_bn64_bns16";
+  }
+  return nullptr;
+}
+
+inline void emit_w4a8_nax_qwen4_up_mix_a8(
+    Encoder &e, const TiledAffineWeight &up_tw, Ref qa_down, Ref sa_down,
+    Ref ra_down, Ref hc_normed, Ref norm_out, Ref qa_out, Ref sa_out, Ref ra_out,
+    U32 h, U32 streams, bool emit_a8, bool a8_fwht64, bool skip_ra = false,
+    std::optional<U32> explicit_t = {}, std::optional<U32> mp_override = {}) {
+  const char *fn = w4a8_nax_qwen4_up_mix_a8_kernel_name(up_tw);
+  if (fn == nullptr || (h % 64u) != 0u || h == 0u || streams == 0u ||
+      up_tw.n != streams * h) {
+    throw std::invalid_argument(
+        "emit_w4a8_nax_qwen4_up_mix_a8: incompatible geometry or weight format");
+  }
+  const U32 t = explicit_t.value_or(e.profile.capacity);
+  const U32 mp = mp_override.value_or(w4a8_nax_mp(t));
+  const U32 x_tiles = h / 64u;
+  const U32 y_tiles = mp / 32u;
+  const U32 flags =
+      (emit_a8 ? 1u : 0u) | (a8_fwht64 ? 2u : 0u) | (skip_ra ? 4u : 0u);
+  const std::optional<U32> tokens_patch =
+      explicit_t.has_value() ? std::nullopt : std::optional<U32>(0u);
+  auto &d = e.emit("w4a8_nax", fn,
+                   {.width = U64(x_tiles) * 128u, .height = U64(y_tiles)},
+                   {.width = 128u},
+                   {qa_down, sa_down, ra_down, up_tw.codes, up_tw.sb, hc_normed,
+                    norm_out, qa_out, sa_out, ra_out});
+  e.dynamic(d, 10,
+            words({t, h, up_tw.k, streams, mp, up_tw.padded_n, flags, 0u}),
+            tokens_patch);
+}
+
 } // namespace omlx::m5::detail::forward

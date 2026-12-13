@@ -1196,6 +1196,54 @@ void hc_read(Encoder &e, const MaterializedWeightView &nw,
       use_w4a8 && (rank % 64U) == 0U && !has_bypass_lora(up_w) &&
       can_w4a8_weight(up_w, w, rank) && a8_sa.buffer != nullptr &&
       a8_ra.buffer != nullptr;
+  const bool fuse_mix_a8 =
+      use_w4a8 && mix_a8_fwht.has_value() && w4a8_nax_enabled_ &&
+      (h % 64U) == 0U && a8_qa.buffer != nullptr && a8_sa.buffer != nullptr &&
+      a8_ra.buffer != nullptr;
+  const U32 up_mix_mp = detail::forward::w4a8_nax_mp(t);
+  auto align256 = [](U64 bytes) -> U64 { return (bytes + 255ULL) & ~255ULL; };
+  const U64 qa_down_bytes = align256(U64(up_mix_mp) * U64(rank));
+  const U64 sa_down_bytes = align256(U64(rank / 64U) * U64(up_mix_mp) * 4ULL);
+  const TiledAffineWeight *up_mix_tw =
+      (fuse_act_a8 && config.is_qwen4_exp && h == 2048U &&
+       config.num_experts == 256 && streams == 4U &&
+       !inspect_tensors_workspace && affine_nax_active() &&
+       hc_up.buffer != nullptr &&
+       hc_up.bytes >= qa_down_bytes + 2ULL * sa_down_bytes &&
+       !detail::forward::env_flag_enabled("OMLX_M5_DISABLE_Q4_S9_OUT_PROJ_W4A8"))
+          ? affine_nax_cache->find(up_w.object_id)
+          : nullptr;
+  const char *up_mix_fn =
+      (up_mix_tw != nullptr && up_mix_tw->n == w && up_mix_tw->k == rank &&
+       up_mix_tw->padded_n == w)
+          ? detail::forward::w4a8_nax_qwen4_up_mix_a8_kernel_name(*up_mix_tw)
+          : nullptr;
+  if (up_mix_fn != nullptr && has_optional_kernel("w4a8_nax", up_mix_fn)) {
+    Ref qa_down{hc_up.buffer, hc_up.offset, qa_down_bytes};
+    Ref sa_down{hc_up.buffer, hc_up.offset + qa_down_bytes, sa_down_bytes};
+    Ref ra_down{hc_up.buffer, hc_up.offset + qa_down_bytes + sa_down_bytes,
+                sa_down_bytes};
+    detail::forward::emit_qwen4_mix_activation_a8_g64(
+        e, hc_down, qa_down, sa_down, ra_down, rank, streams,
+        /*write_bf16=*/false, up_w.has_fwht64(), explicit_t, up_mix_mp);
+    const Ref dst_qa = fuse_mix_a8 ? a8_qa : zero;
+    const Ref dst_sa = fuse_mix_a8 ? a8_sa : zero;
+    const Ref dst_ra = fuse_mix_a8 ? a8_ra : zero;
+    detail::forward::emit_w4a8_nax_qwen4_up_mix_a8(
+        e, *up_mix_tw, qa_down, sa_down, ra_down, hc_normed, norm, dst_qa,
+        dst_sa, dst_ra, h, streams, fuse_mix_a8, mix_a8_fwht.value_or(false),
+        /*skip_ra=*/false, explicit_t, up_mix_mp);
+    e.record_weight(up_w, w, rank, "affine_w4a8_nax_m5_v1", up_mix_fn, {},
+                    "w4a8_prefill_v1",
+                    "oq.w4a8.q" + std::to_string(up_mix_tw->bits) + "_g" +
+                        std::to_string(up_mix_tw->group_size) +
+                        ".up_mix_bm32_bn64.v1",
+                    false, explicit_t);
+    if (fuse_mix_a8) {
+      e.set_a8_quant(make_a8_key(e, norm, h, explicit_t, *mix_a8_fwht));
+    }
+    return;
+  }
   if (fuse_act_a8) {
     detail::forward::emit_qwen4_mix_activation_a8_g64(
         e, hc_down, a8_qa, a8_sa, a8_ra, rank, streams,
@@ -1209,10 +1257,6 @@ void hc_read(Encoder &e, const MaterializedWeightView &nw,
   if (!(use_w4a8 && !has_bypass_lora(up_w) &&
         try_linear_w4a8_base(e, up_w, hc_down, hc_up, w, rank, explicit_t)))
     linear(e, up_w, hc_down, hc_up, w, rank, explicit_t);
-  const bool fuse_mix_a8 =
-      use_w4a8 && mix_a8_fwht.has_value() && w4a8_nax_enabled_ &&
-      (h % 64U) == 0U && a8_qa.buffer != nullptr && a8_sa.buffer != nullptr &&
-      a8_ra.buffer != nullptr;
   if (fuse_mix_a8) {
     detail::forward::emit_qwen4_mix_a8_g64(
         e, hc_up, hc_normed, norm, a8_qa, a8_sa, a8_ra, h, streams,

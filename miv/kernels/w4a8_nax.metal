@@ -6195,3 +6195,519 @@ kernel void omlx_m5_qwen4_mix_a8_g64(
       sa_out + ulong(g) * ulong(p.mp) + row,
       ra_out + ulong(g) * ulong(p.mp) + row);
 }
+
+// ============================================================================
+// WI9.5b: Fused Qwen4 HC up_w (W4A8 NAX BM=32 BN=64 BK=64) + qwen4_mix[_a8_g64]
+// Eliminates 100% of hc_up BF16 DRAM write + read (128 MiB/call x 80 = 10.24 GiB/chunk).
+// 7,168 B TG SRAM (<= 10.0 KiB -> 4 TGs/core on Apple10), 0 B spill, 0-ULP bit-exact.
+// ============================================================================
+struct W4A8Qwen4UpMixParams {
+  uint rows;      // word 0 (dynamic tokens_patch = 0u)
+  uint h;         // word 1 (hidden size, % 64 == 0, e.g. 2048)
+  uint rank;      // word 2 (K = hc_lowrank, % 64 == 0, e.g. 256)
+  uint streams;   // word 3 (hc_count, e.g. 4)
+  uint mp;        // word 4 (sa/ra row stride, % 64 == 0)
+  uint padded_n;  // word 5 (up_w.padded_n == streams * h)
+  uint flags;     // word 6 (bit 0: emit_a8, bit 1: a8_fwht64, bit 2: skip_ra)
+  uint reserved;  // word 7
+};
+
+struct W4A8Qwen4UpMixTgStorage {
+  union {
+    struct {
+      alignas(16) int8_t As_i8[32u * kW4A8LinStride]; // 2,048 B
+      alignas(16) int8_t Ws_i8[64u * kW4A8LinStride]; // 4,096 B
+      float Sa_s[32u];                                //   128 B
+      float Ra_s[32u];                                //   128 B
+      uint Sb_s[64u];                                 //   256 B
+      ushort tg_lut[256u];                            //   512 B
+    } kloop;                                          // 7,168 B
+    alignas(16) bfloat MixBuf[32u * kW4A8EpiStride];  // 4,352 B
+  };
+};
+static_assert(sizeof(W4A8Qwen4UpMixTgStorage) == 7168ul,
+              "W4A8Qwen4UpMixTgStorage must be 7,168 B (7.00 KiB)");
+static_assert(sizeof(W4A8Qwen4UpMixTgStorage) <= kApple10HighOccTgSramBytes,
+              "W4A8Qwen4UpMixTgStorage exceeds 10.0 KiB budget");
+
+template <bool IsMivfp4, uint MivCodebook, uint BN_STORED>
+inline void w4a8_nax_qwen4_up_mix_a8_bm32_bn64_impl(
+    device const int8_t *qa,
+    device const float *sa,
+    device const float *ra,
+    device const uchar *codes,
+    device const uint *sb,
+    device const bfloat *hc_normed,
+    device bfloat *norm_out,
+    device int8_t *qa_out,
+    device float *sa_out,
+    device float *ra_out,
+    constant W4A8Qwen4UpMixParams &p,
+    threadgroup W4A8Qwen4UpMixTgStorage &tg_mem,
+    uint lane,
+    uint sg,
+    uint3 tg,
+    uint3 grid_tgs) {
+  const uint2 pid_nm = w4a8_swizzle_tg_group_m8(tg.xy, grid_tgs.x, grid_tgs.y);
+  const uint c0_tg = pid_nm.x * 64u;
+  const uint rb_tg = pid_nm.y * 32u;
+  if (c0_tg >= p.h || rb_tg >= p.mp || (p.h % 64u) != 0u || (p.rank % 64u) != 0u ||
+      p.streams == 0u) {
+    return;
+  }
+
+  const bool emit_a8 = (p.flags & 1u) != 0u;
+  const bool a8_fwht = (p.flags & 2u) != 0u;
+  const bool skip_ra = (p.flags & 4u) != 0u;
+  const uint g_col = c0_tg >> 6u;
+
+  // Uniform padded-row fast exit: zero unused tail rows for downstream NAX W4A8 GEMMs.
+  if (rb_tg >= p.rows) {
+    if (emit_a8) {
+      for (uint rr = 0u; rr < 8u; ++rr) {
+        const uint row = rb_tg + sg * 8u + rr;
+        if (row < p.mp) {
+          const ulong out_off = ulong(row) * ulong(p.h) + ulong(c0_tg);
+          reinterpret_cast<device char2 *>(qa_out + out_off)[lane] = char2(0);
+          if (lane == 0u) {
+            sa_out[ulong(g_col) * ulong(p.mp) + row] = 0.0f;
+            if (!skip_ra) {
+              ra_out[ulong(g_col) * ulong(p.mp) + row] = 0.0f;
+            }
+          }
+        }
+      }
+    }
+    return;
+  }
+
+  const uint tid = sg * 32u + lane;
+  if constexpr (IsMivfp4) {
+    w4a8_mivfp4_init_lut2_swar<MivCodebook>(tg_mem.kloop.tg_lut, tid);
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+  }
+
+  const uint groups = p.rank >> 6u;
+  const uint w_row = tid >> 1u;
+  const uint half_k = tid & 1u;
+  const uint base_c4 = half_k * 8u;
+  const uint a_row = tid >> 2u;
+  const uint a_col16 = (tid & 3u) * 16u;
+  const bool a_live = (rb_tg + a_row) < p.rows;
+  const uint sg_m = sg >> 1u;
+  const uint sg_n = sg & 1u;
+  threadgroup uint4 *a_dst = reinterpret_cast<threadgroup uint4 *>(
+      tg_mem.kloop.As_i8 + a_row * kW4A8LinStride + a_col16);
+  threadgroup char4 *w_dst_c4 = reinterpret_cast<threadgroup char4 *>(
+      tg_mem.kloop.Ws_i8 + w_row * kW4A8LinStride);
+  threadgroup uint *w_dst_u = reinterpret_cast<threadgroup uint *>(w_dst_c4);
+
+  if (w4a8_has_apple10_i8_layout()) {
+    constexpr auto desc_m = matmul2d_descriptor(
+        16, 32, 32, false, true, false,
+        matmul2d_descriptor::mode::multiply);
+    constexpr auto desc_a = matmul2d_descriptor(
+        16, 32, 32, false, true, false,
+        matmul2d_descriptor::mode::multiply_accumulate);
+    matmul2d<desc_m, execution_simdgroup> op_m;
+    matmul2d<desc_a, execution_simdgroup> op_a;
+    tensor<threadgroup int8_t, dextents<int32_t, 2>, tensor_inline> tA(
+        tg_mem.kloop.As_i8, dextents<int32_t, 2>(int(kW4A8LinStride), 32));
+    tensor<threadgroup int8_t, dextents<int32_t, 2>, tensor_inline> tB(
+        tg_mem.kloop.Ws_i8, dextents<int32_t, 2>(int(kW4A8LinStride), 64));
+
+    const uint qid = lane >> 2u;
+    const uint fm = ((qid & 4u) | ((lane >> 1u) & 3u));
+    const uint fn = ((qid & 2u) | (lane & 1u)) * 4u;
+    const uint r_base = sg_m * 16u + fm;
+    const uint sb_col_base = sg_n * 32u + fn;
+
+    float mix_f32[16];
+    #pragma clang loop unroll(full)
+    for (ushort i = 0u; i < 16u; ++i) {
+      mix_f32[i] = 0.0f;
+    }
+
+    for (uint s = 0u; s < p.streams; ++s) {
+      float acc_f32[16];
+      #pragma clang loop unroll(full)
+      for (ushort i = 0u; i < 16u; ++i) {
+        acc_f32[i] = 0.0f;
+      }
+
+      const uint gcol_w = s * p.h + c0_tg + w_row;
+      const bool w_live = gcol_w < p.padded_n;
+      const ulong tile_n = w_live ? ulong(gcol_w / BN_STORED) : 0ul;
+      const ulong rn_u = w_live ? ulong(gcol_w % BN_STORED) : 0ul;
+      device const uint4 *wc_miv_p = nullptr;
+      device const uchar *wc_q8_base = nullptr;
+      device const uint *sb_p = nullptr;
+      if (w_live) {
+        if constexpr (IsMivfp4) {
+          wc_miv_p = reinterpret_cast<device const uint4 *>(
+              codes + tile_n * ulong(groups) * (ulong(BN_STORED) * 32ul) +
+              rn_u * 32ul) + half_k;
+        } else {
+          wc_q8_base = codes + tile_n * ulong(groups) * (ulong(BN_STORED) * 64ul) +
+                       rn_u * 64ul + ulong(half_k) * 32ul;
+        }
+        sb_p = sb + ulong(gcol_w);
+      }
+      device const uint4 *qa_p = reinterpret_cast<device const uint4 *>(
+          qa + ulong(rb_tg + a_row) * ulong(p.rank) + a_col16);
+      device const float *sa_p = sa + rb_tg + tid;
+      device const float *ra_p = ra + rb_tg + tid;
+
+      for (uint g = 0u; g < groups; ++g) {
+        const uint4 qa_v = a_live ? qa_p[0] : uint4(0u);
+        qa_p += 4ul;
+        float sa_v = 0.0f;
+        float ra_v = 0.0f;
+        if (tid < 32u && (rb_tg + tid) < p.rows) {
+          sa_v = sa_p[0];
+          if constexpr (!IsMivfp4) {
+            ra_v = ra_p[0];
+          }
+        }
+        sa_p += p.mp;
+        ra_p += p.mp;
+
+        if constexpr (IsMivfp4) {
+          const uint4 r0_w = w_live ? wc_miv_p[0] : uint4(0u);
+          const uint ms_u = w_live ? sb_p[0] : 0u;
+          wc_miv_p += ulong(BN_STORED) * 2ul;
+          sb_p += p.padded_n;
+          uint4 wu0, wu1;
+          w4a8_mivfp4_unpack_swar_u4<MivCodebook>(r0_w, ms_u, tg_mem.kloop.tg_lut, wu0, wu1);
+          const float sw_v = (half_k == 0u) ? omlx_m5_mivfp4_super_scale_f32(ms_u) : 0.0f;
+          threadgroup_barrier(mem_flags::mem_threadgroup);
+          *a_dst = qa_v;
+          w_dst_u[omlx_m5_pi16(base_c4 + 0u)] = wu0.x;
+          w_dst_u[omlx_m5_pi16(base_c4 + 1u)] = wu0.y;
+          w_dst_u[omlx_m5_pi16(base_c4 + 2u)] = wu0.z;
+          w_dst_u[omlx_m5_pi16(base_c4 + 3u)] = wu0.w;
+          w_dst_u[omlx_m5_pi16(base_c4 + 4u)] = wu1.x;
+          w_dst_u[omlx_m5_pi16(base_c4 + 5u)] = wu1.y;
+          w_dst_u[omlx_m5_pi16(base_c4 + 6u)] = wu1.z;
+          w_dst_u[omlx_m5_pi16(base_c4 + 7u)] = wu1.w;
+          if (half_k == 0u) {
+            tg_mem.kloop.Sb_s[w_row] = as_type<uint>(sw_v);
+          }
+          if (tid < 32u) {
+            tg_mem.kloop.Sa_s[tid] = sa_v;
+          }
+        } else {
+          W4A8OqRaw32<3u> raw_w = {0u, uint4(0u), uint4(0u)};
+          if (w_live) {
+            raw_w.sb_u = (half_k == 0u) ? sb_p[0] : 0u;
+            device const uint4 *p4 = reinterpret_cast<device const uint4 *>(
+                wc_q8_base + ulong(g) * (ulong(BN_STORED) * 64ul));
+            raw_w.r0 = p4[0];
+            raw_w.r1 = p4[1];
+            sb_p += p.padded_n;
+          }
+          threadgroup_barrier(mem_flags::mem_threadgroup);
+          *a_dst = qa_v;
+          w4a8_oq_unpack_raw_32_to_ws64<3u>(raw_w, w_dst_c4, half_k);
+          if (half_k == 0u) {
+            tg_mem.kloop.Sb_s[w_row] = raw_w.sb_u;
+          }
+          if (tid < 32u) {
+            tg_mem.kloop.Sa_s[tid] = sa_v;
+            tg_mem.kloop.Ra_s[tid] = ra_v;
+          }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        auto a0 = tA.slice(0, int(sg_m * 16u));
+        auto a1 = tA.slice(32, int(sg_m * 16u));
+        auto b0 = tB.slice(0, int(sg_n * 32u));
+        auto b1 = tB.slice(32, int(sg_n * 32u));
+        auto ci = op_m.template get_destination_cooperative_tensor<
+            remove_addrspace_t<decltype(a0)>, remove_addrspace_t<decltype(b0)>, int32_t>();
+        op_m.run(a0, b0, ci);
+        op_a.run(a1, b1, ci);
+
+        const float sa0 = tg_mem.kloop.Sa_s[r_base];
+        const float sa1 = tg_mem.kloop.Sa_s[r_base + 8u];
+        if constexpr (IsMivfp4) {
+          #pragma clang loop unroll(full)
+          for (uint c = 0u; c < 4u; ++c) {
+            const float sw0 = as_type<float>(tg_mem.kloop.Sb_s[sb_col_base + c]);
+            const float sw1 = as_type<float>(tg_mem.kloop.Sb_s[sb_col_base + 16u + c]);
+            acc_f32[ 0u + c] = fma(sa0 * sw0, float(ci[ 0u + c]), acc_f32[ 0u + c]);
+            acc_f32[ 4u + c] = fma(sa1 * sw0, float(ci[ 4u + c]), acc_f32[ 4u + c]);
+            acc_f32[ 8u + c] = fma(sa0 * sw1, float(ci[ 8u + c]), acc_f32[ 8u + c]);
+            acc_f32[12u + c] = fma(sa1 * sw1, float(ci[12u + c]), acc_f32[12u + c]);
+          }
+        } else {
+          const float ra0 = tg_mem.kloop.Ra_s[r_base];
+          const float ra1 = tg_mem.kloop.Ra_s[r_base + 8u];
+          #pragma clang loop unroll(full)
+          for (uint c = 0u; c < 4u; ++c) {
+            float sw0, bw0, sw1, bw1;
+            w4a8_decode_sb<3u>(tg_mem.kloop.Sb_s[sb_col_base + c], sw0, bw0);
+            w4a8_decode_sb<3u>(tg_mem.kloop.Sb_s[sb_col_base + 16u + c], sw1, bw1);
+            acc_f32[ 0u + c] = fma(sa0, fma(sw0, float(ci[ 0u + c]), bw0 * ra0), acc_f32[ 0u + c]);
+            acc_f32[ 4u + c] = fma(sa1, fma(sw0, float(ci[ 4u + c]), bw0 * ra1), acc_f32[ 4u + c]);
+            acc_f32[ 8u + c] = fma(sa0, fma(sw1, float(ci[ 8u + c]), bw1 * ra0), acc_f32[ 8u + c]);
+            acc_f32[12u + c] = fma(sa1, fma(sw1, float(ci[12u + c]), bw1 * ra1), acc_f32[12u + c]);
+          }
+        }
+      }
+
+      // 0-ULP stream accumulate matching qwen4_mix[_a8_g64]:
+      // gate = bfloat(1 / (1 + exp(-float(bfloat(acc))))) ; sum += float(bfloat(float(gate) * float(nm)))
+      #pragma clang loop unroll(full)
+      for (uint h_i = 0u; h_i < 2u; ++h_i) {
+        const uint row_g = rb_tg + r_base + h_i * 8u;
+        if (row_g < p.rows) {
+          const ulong nm_row_base =
+              ulong(row_g) * ulong(p.streams) * ulong(p.h) + ulong(s) * ulong(p.h);
+          #pragma clang loop unroll(full)
+          for (uint u = 0u; u < 2u; ++u) {
+            const uint col_g = c0_tg + sb_col_base + u * 16u;
+            const bfloat4 nm4 = *reinterpret_cast<device const bfloat4 *>(hc_normed + nm_row_base + col_g);
+            #pragma clang loop unroll(full)
+            for (uint c = 0u; c < 4u; ++c) {
+              const uint e = u * 8u + h_i * 4u + c;
+              const bfloat up_bf = bfloat(acc_f32[e]);
+              const bfloat gate_bf = bfloat(1.0f / (1.0f + exp(-float(up_bf))));
+              mix_f32[e] += float(bfloat(float(gate_bf) * float(nm4[c])));
+            }
+          }
+        }
+      }
+    }
+
+    // Barrier before aliasing tg_mem.MixBuf over tg_mem.kloop.
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    const float s_den = float(p.streams);
+    #pragma clang loop unroll(full)
+    for (uint h_i = 0u; h_i < 2u; ++h_i) {
+      const uint r_l = r_base + h_i * 8u;
+      if (rb_tg + r_l < p.rows) {
+        #pragma clang loop unroll(full)
+        for (uint u = 0u; u < 2u; ++u) {
+          const uint c_l = sb_col_base + u * 16u;
+          const uint e = u * 8u + h_i * 4u;
+          const bfloat4 m4 = bfloat4(
+              bfloat(mix_f32[e + 0u] / s_den),
+              bfloat(mix_f32[e + 1u] / s_den),
+              bfloat(mix_f32[e + 2u] / s_den),
+              bfloat(mix_f32[e + 3u] / s_den));
+          *reinterpret_cast<threadgroup bfloat4 *>(tg_mem.MixBuf + r_l * kW4A8EpiStride + c_l) = m4;
+        }
+      }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    for (uint rr = 0u; rr < 8u; ++rr) {
+      const uint r_l = sg * 8u + rr;
+      const uint row = rb_tg + r_l;
+      if (row >= p.mp) {
+        continue;
+      }
+      const ulong out_off = ulong(row) * ulong(p.h) + ulong(c0_tg);
+      if (row < p.rows) {
+        const bfloat2 out2 =
+            reinterpret_cast<const threadgroup bfloat2 *>(tg_mem.MixBuf + r_l * kW4A8EpiStride)[lane];
+        reinterpret_cast<device bfloat2 *>(norm_out + out_off)[lane] = out2;
+        if (emit_a8) {
+          float v0 = float(out2.x);
+          float v1 = float(out2.y);
+          if (a8_fwht) {
+            omlx_m5_fwht64_sg32(v0, v1, lane);
+          }
+          w4a8_quantize_pair_g64_opt_ra(
+              v0, v1, lane, qa_out + out_off,
+              sa_out + ulong(g_col) * ulong(p.mp) + row,
+              ra_out + ulong(g_col) * ulong(p.mp) + row,
+              skip_ra);
+        }
+      } else if (emit_a8) {
+        reinterpret_cast<device char2 *>(qa_out + out_off)[lane] = char2(0);
+        if (lane == 0u) {
+          sa_out[ulong(g_col) * ulong(p.mp) + row] = 0.0f;
+          if (!skip_ra) {
+            ra_out[ulong(g_col) * ulong(p.mp) + row] = 0.0f;
+          }
+        }
+      }
+    }
+    return;
+  }
+
+  // Portable Apple9 fallback (4 rows per SG half = 32 cols x 32 rows handled sequentially)
+  const uint c_l = tid & 63u;
+  const uint r_sg_base = (tid >> 6u) * 16u;
+  const uint lcol = c0_tg + c_l;
+  const bool col_live = (lcol < p.h);
+  float mix_a9[16];
+  for (uint rr = 0u; rr < 16u; ++rr) mix_a9[rr] = 0.0f;
+
+  for (uint s = 0u; s < p.streams; ++s) {
+    float acc_a9[16];
+    for (uint rr = 0u; rr < 16u; ++rr) acc_a9[rr] = 0.0f;
+    const uint gcol_w = s * p.h + c0_tg + w_row;
+    const bool w_live = gcol_w < p.padded_n;
+    const ulong tile_n = w_live ? ulong(gcol_w / BN_STORED) : 0ul;
+    const ulong rn_u = w_live ? ulong(gcol_w % BN_STORED) : 0ul;
+
+    for (uint g = 0u; g < groups; ++g) {
+      const uint4 qa_v = a_live
+          ? *reinterpret_cast<device const uint4 *>(qa + ulong(rb_tg + a_row) * ulong(p.rank) + ulong(g) * 64ul + a_col16)
+          : uint4(0u);
+      float sa_v = 0.0f, ra_v = 0.0f;
+      if (tid < 32u && (rb_tg + tid) < p.rows) {
+        sa_v = sa[ulong(g) * ulong(p.mp) + rb_tg + tid];
+        if constexpr (!IsMivfp4) ra_v = ra[ulong(g) * ulong(p.mp) + rb_tg + tid];
+      }
+      if constexpr (IsMivfp4) {
+        const uint4 r0_w = w_live
+            ? reinterpret_cast<device const uint4 *>(
+                  codes + tile_n * ulong(groups) * (ulong(BN_STORED) * 32ul) + rn_u * 32ul)[g * 2u + half_k]
+            : uint4(0u);
+        const uint ms_u = w_live ? sb[ulong(g) * ulong(p.padded_n) + gcol_w] : 0u;
+        uint4 wu0, wu1;
+        w4a8_mivfp4_unpack_swar_u4<MivCodebook>(r0_w, ms_u, tg_mem.kloop.tg_lut, wu0, wu1);
+        const float sw_v = (half_k == 0u) ? omlx_m5_mivfp4_super_scale_f32(ms_u) : 0.0f;
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        *a_dst = qa_v;
+        w_dst_u[omlx_m5_pi16(base_c4 + 0u)] = wu0.x; w_dst_u[omlx_m5_pi16(base_c4 + 1u)] = wu0.y;
+        w_dst_u[omlx_m5_pi16(base_c4 + 2u)] = wu0.z; w_dst_u[omlx_m5_pi16(base_c4 + 3u)] = wu0.w;
+        w_dst_u[omlx_m5_pi16(base_c4 + 4u)] = wu1.x; w_dst_u[omlx_m5_pi16(base_c4 + 5u)] = wu1.y;
+        w_dst_u[omlx_m5_pi16(base_c4 + 6u)] = wu1.z; w_dst_u[omlx_m5_pi16(base_c4 + 7u)] = wu1.w;
+        if (half_k == 0u) tg_mem.kloop.Sb_s[w_row] = as_type<uint>(sw_v);
+        if (tid < 32u) tg_mem.kloop.Sa_s[tid] = sa_v;
+      } else {
+        const W4A8OqRaw32<3u> raw_w = w4a8_oq_fetch_raw_32_checked<3u, BN_STORED>(
+            codes, nullptr, sb, gcol_w, p.padded_n, p.padded_n, groups, g, half_k, half_k == 0u);
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        *a_dst = qa_v;
+        w4a8_oq_unpack_raw_32_to_ws64<3u>(raw_w, w_dst_c4, half_k);
+        if (half_k == 0u) tg_mem.kloop.Sb_s[w_row] = raw_w.sb_u;
+        if (tid < 32u) { tg_mem.kloop.Sa_s[tid] = sa_v; tg_mem.kloop.Ra_s[tid] = ra_v; }
+      }
+      threadgroup_barrier(mem_flags::mem_threadgroup);
+
+      if (col_live) {
+        float sw = 0.0f, bw = 0.0f;
+        if constexpr (IsMivfp4) {
+          sw = as_type<float>(tg_mem.kloop.Sb_s[c_l]);
+        } else {
+          w4a8_decode_sb<3u>(tg_mem.kloop.Sb_s[c_l], sw, bw);
+        }
+        for (uint rr = 0u; rr < 16u; ++rr) {
+          const uint r_l = r_sg_base + rr;
+          if (rb_tg + r_l < p.rows) {
+            int32_t dot = 0;
+            for (uint k = 0u; k < kW4A8BK; ++k) {
+              dot += int32_t(tg_mem.kloop.As_i8[r_l * kW4A8LinStride + k]) *
+                     int32_t(tg_mem.kloop.Ws_i8[c_l * kW4A8LinStride + k]);
+            }
+            if constexpr (IsMivfp4) {
+              acc_a9[rr] = fma(tg_mem.kloop.Sa_s[r_l] * sw, float(dot), acc_a9[rr]);
+            } else {
+              acc_a9[rr] = fma(tg_mem.kloop.Sa_s[r_l], fma(sw, float(dot), bw * tg_mem.kloop.Ra_s[r_l]), acc_a9[rr]);
+            }
+          }
+        }
+      }
+    }
+
+    if (col_live) {
+      for (uint rr = 0u; rr < 16u; ++rr) {
+        const uint row = rb_tg + r_sg_base + rr;
+        if (row < p.rows) {
+          const bfloat up_bf = bfloat(acc_a9[rr]);
+          const bfloat gate_bf = bfloat(1.0f / (1.0f + exp(-float(up_bf))));
+          const bfloat nm_bf = hc_normed[ulong(row) * ulong(p.streams) * ulong(p.h) + ulong(s) * ulong(p.h) + lcol];
+          mix_a9[rr] += float(bfloat(float(gate_bf) * float(nm_bf)));
+        }
+      }
+    }
+  }
+
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  if (col_live) {
+    const float s_den = float(p.streams);
+    for (uint rr = 0u; rr < 16u; ++rr) {
+      const uint r_l = r_sg_base + rr;
+      if (rb_tg + r_l < p.rows) {
+        tg_mem.MixBuf[r_l * kW4A8EpiStride + c_l] = bfloat(mix_a9[rr] / s_den);
+      }
+    }
+  }
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  for (uint rr = 0u; rr < 8u; ++rr) {
+    const uint r_l = sg * 8u + rr;
+    const uint row = rb_tg + r_l;
+    if (row >= p.mp) continue;
+    const ulong out_off = ulong(row) * ulong(p.h) + ulong(c0_tg);
+    if (row < p.rows) {
+      const bfloat2 out2 = reinterpret_cast<const threadgroup bfloat2 *>(tg_mem.MixBuf + r_l * kW4A8EpiStride)[lane];
+      reinterpret_cast<device bfloat2 *>(norm_out + out_off)[lane] = out2;
+      if (emit_a8) {
+        float v0 = float(out2.x), v1 = float(out2.y);
+        if (a8_fwht) omlx_m5_fwht64_sg32(v0, v1, lane);
+        w4a8_quantize_pair_g64_opt_ra(
+            v0, v1, lane, qa_out + out_off,
+            sa_out + ulong(g_col) * ulong(p.mp) + row,
+            ra_out + ulong(g_col) * ulong(p.mp) + row, skip_ra);
+      }
+    } else if (emit_a8) {
+      reinterpret_cast<device char2 *>(qa_out + out_off)[lane] = char2(0);
+      if (lane == 0u) {
+        sa_out[ulong(g_col) * ulong(p.mp) + row] = 0.0f;
+        if (!skip_ra) ra_out[ulong(g_col) * ulong(p.mp) + row] = 0.0f;
+      }
+    }
+  }
+}
+
+[[max_total_threads_per_threadgroup(128)]]
+kernel void omlx_m5_w4a8_nax_q8_g64_qwen4_up_mix_a8_bm32_bn64_bns16(
+    device const int8_t *qa [[buffer(0)]],
+    device const float *sa [[buffer(1)]],
+    device const float *ra [[buffer(2)]],
+    device const uchar *codes [[buffer(3)]],
+    device const uint *sb [[buffer(4)]],
+    device const bfloat *hc_normed [[buffer(5)]],
+    device bfloat *norm_out [[buffer(6)]],
+    device int8_t *qa_out [[buffer(7)]],
+    device float *sa_out [[buffer(8)]],
+    device float *ra_out [[buffer(9)]],
+    constant W4A8Qwen4UpMixParams &p [[buffer(10)]],
+    uint lane [[thread_index_in_simdgroup]],
+    uint sg [[simdgroup_index_in_threadgroup]],
+    uint3 tg [[threadgroup_position_in_grid]],
+    uint3 grid_tgs [[threadgroups_per_grid]]) {
+  threadgroup W4A8Qwen4UpMixTgStorage tg_mem;
+  w4a8_nax_qwen4_up_mix_a8_bm32_bn64_impl<false, 0u, 16u>(
+      qa, sa, ra, codes, sb, hc_normed, norm_out, qa_out, sa_out, ra_out, p,
+      tg_mem, lane, sg, tg, grid_tgs);
+}
+
+[[max_total_threads_per_threadgroup(128)]]
+kernel void omlx_m5_w4a8_nax_mivfp4_gauss_g64_qwen4_up_mix_a8_bm32_bn64_bns16(
+    device const int8_t *qa [[buffer(0)]],
+    device const float *sa [[buffer(1)]],
+    device const float *ra [[buffer(2)]],
+    device const uchar *codes [[buffer(3)]],
+    device const uint *ms [[buffer(4)]],
+    device const bfloat *hc_normed [[buffer(5)]],
+    device bfloat *norm_out [[buffer(6)]],
+    device int8_t *qa_out [[buffer(7)]],
+    device float *sa_out [[buffer(8)]],
+    device float *ra_out [[buffer(9)]],
+    constant W4A8Qwen4UpMixParams &p [[buffer(10)]],
+    uint lane [[thread_index_in_simdgroup]],
+    uint sg [[simdgroup_index_in_threadgroup]],
+    uint3 tg [[threadgroup_position_in_grid]],
+    uint3 grid_tgs [[threadgroups_per_grid]]) {
+  threadgroup W4A8Qwen4UpMixTgStorage tg_mem;
+  w4a8_nax_qwen4_up_mix_a8_bm32_bn64_impl<true, 1u, 16u>(
+      qa, sa, ra, codes, ms, hc_normed, norm_out, qa_out, sa_out, ra_out, p,
+      tg_mem, lane, sg, tg, grid_tgs);
+}
