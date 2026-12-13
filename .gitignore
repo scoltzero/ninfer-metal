@@ -54,11 +54,7 @@ omlx/**/*.log
 /bench/
 /tools/*
 !/tools/snapshot_checkpoint_headers.py
-/docs/versions/
 /docs/records/
-/docs/p4/
-/docs/docs-reorg-blueprint.md
-/docs/backend/b0-completion-report.md
 
 # MIV SwiftPM development artifacts.
 /miv-app/.build/
