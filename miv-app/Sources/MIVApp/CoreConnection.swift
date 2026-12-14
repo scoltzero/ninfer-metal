@@ -108,6 +108,34 @@ struct CoreYieldedModel: Decodable, Identifiable, Equatable {
     let estimatedResidentBytes: UInt64?
 }
 
+struct CoreHotCache: Decodable, Equatable {
+    let enabled: Bool
+    let elasticEnabled: Bool
+    let elasticMode: String
+    let configuredBudgetBytes: Int64
+    let configuredElasticMaxBytes: Int64
+    let usedBytes: Int64
+    let pinnedBytes: Int64
+    let warmBytes: Int64
+    let budgetBytes: Int64
+    let elasticCeilingBytes: Int64
+    let entries: Int
+    let pinnedEntries: Int
+}
+
+struct CoreVisionCache: Decodable, Equatable {
+    let hasVisionModel: Bool
+    let usedBytes: Int64
+    let budgetBytes: Int64
+    let entries: Int
+    let preprocessUsedBytes: Int64
+    let preprocessBudgetBytes: Int64
+    let preprocessEntries: Int
+    let featureUsedBytes: Int64
+    let featureBudgetBytes: Int64
+    let featureEntries: Int
+}
+
 struct CoreHealth: Decodable {
     let status, version: String
     let model, backend: String?
@@ -117,6 +145,8 @@ struct CoreHealth: Decodable {
     let models: [CoreModel]?
     let yieldedModels: [CoreYieldedModel]?
     let loadingModels: [CoreModelTransition]?
+    let hotCache: CoreHotCache?
+    let visionCache: CoreVisionCache?
     let ssdCachePool: CoreSsdCachePool?
 }
 
@@ -182,9 +212,13 @@ struct CoreCacheClearResult: Codable, Equatable {
     let freedBytes: Int64
     let hibernate: Bool?
     let scope: String?
+    let includePinned: Bool?
     let hotFreedBytes: Int64?
+    let hotEvictedEntries: Int?
     let coldFreedBytes: Int64?
     let coldDeletedSessions: Int?
+    let visionFreedBytes: Int64?
+    let visionEvictedEntries: Int?
 }
 
 struct CoreCacheReapVolumeSummary: Codable, Equatable {
@@ -424,7 +458,7 @@ struct CoreConnection {
     }
 
     func clearCache() async throws -> Int64 {
-        try await clearCache(scope: "all", includePinned: false).freedBytes
+        try await clearCache(scope: "hot", includePinned: true).freedBytes
     }
 
     func clearCache(scope: String, includePinned: Bool = false) async throws -> CoreCacheClearResult {

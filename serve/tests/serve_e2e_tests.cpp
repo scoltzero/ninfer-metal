@@ -12513,6 +12513,522 @@ void test_ssd_cache_coordinator_and_control_endpoints() {
   }
 }
 
+void test_hot_cache_elastic_status_and_uma_reclaim() {
+  // 1) prefix_cache_elastic_max_gb CLI & TOML parsing + validation
+  {
+    const auto parse_toml_str = [](std::string_view toml_text) -> ServeConfig {
+      return parse_serve_toml_string(toml_text);
+    };
+
+    const ServeConfig cfg_auto = parse_toml_str(R"(
+[engine]
+prefix_cache_gb = 4.0
+prefix_cache_elastic_max_gb = "auto"
+)");
+    check(cfg_auto.prefix_cache_elastic_max_gb.has_value() &&
+              std::fabs(*cfg_auto.prefix_cache_elastic_max_gb - (-1.0)) < 1e-9,
+          "TOML prefix_cache_elastic_max_gb=\"auto\" must parse to -1.0");
+
+    const ServeConfig cfg_off = parse_toml_str(R"(
+[engine]
+prefix_cache_gb = 4.0
+prefix_cache_elastic_max_gb = 0
+)");
+    check(cfg_off.prefix_cache_elastic_max_gb.has_value() &&
+              std::fabs(*cfg_off.prefix_cache_elastic_max_gb - 0.0) < 1e-9,
+          "TOML prefix_cache_elastic_max_gb=0 must parse to 0.0");
+
+    const ServeConfig cfg_manual = parse_toml_str(R"(
+[engine]
+prefix_cache_gb = 8.0
+prefix_cache_elastic_max_gb = 32.5
+)");
+    check(cfg_manual.prefix_cache_elastic_max_gb.has_value() &&
+              std::fabs(*cfg_manual.prefix_cache_elastic_max_gb - 32.5) < 1e-9,
+          "TOML prefix_cache_elastic_max_gb=32.5 must parse to 32.5");
+
+    auto expect_invalid_cfg = [&](std::string_view toml_text,
+                                  const char *reason) {
+      bool threw = false;
+      try {
+        static_cast<void>(parse_toml_str(toml_text));
+      } catch (const std::exception &) {
+        threw = true;
+      }
+      check(threw, reason);
+    };
+    expect_invalid_cfg("[engine]\nprefix_cache_elastic_max_gb = -2\n",
+                       "prefix_cache_elastic_max_gb = -2 must be rejected");
+    expect_invalid_cfg("[engine]\nprefix_cache_elastic_max_gb = 300\n",
+                       "prefix_cache_elastic_max_gb = 300 (>256) must be rejected");
+
+    std::vector<std::string> owned = {
+        "ninfer-metal-serve", "--no-default-config", "--allow-empty",
+        "--prefix-cache-elastic-max-gb", "32.5"};
+    std::vector<char *> argv;
+    for (auto &s : owned) argv.push_back(s.data());
+    const ServeConfig cli_cfg =
+        parse_serve_config(static_cast<int>(argv.size()), argv.data());
+    check(cli_cfg.prefix_cache_elastic_max_gb.has_value() &&
+              std::fabs(*cli_cfg.prefix_cache_elastic_max_gb - 32.5) < 1e-9,
+          "CLI --prefix-cache-elastic-max-gb 32.5 failed to parse");
+
+    // Multi-model CLI --prefix-cache-elastic-max-gb 32.0 must NOT set per-model explicit=true
+    {
+      const auto mm_dir_a =
+          std::filesystem::temp_directory_path() / "omlx_m5_mm_split_a";
+      const auto mm_dir_b =
+          std::filesystem::temp_directory_path() / "omlx_m5_mm_split_b";
+      std::filesystem::create_directories(mm_dir_a);
+      std::filesystem::create_directories(mm_dir_b);
+      struct DirGuard {
+        std::filesystem::path a, b;
+        ~DirGuard() {
+          std::error_code ec;
+          std::filesystem::remove_all(a, ec);
+          std::filesystem::remove_all(b, ec);
+        }
+      } dir_guard{mm_dir_a, mm_dir_b};
+
+      std::vector<std::string> mm_args = {
+          "ninfer-metal-serve", "--no-default-config", "--prefix-cache-gb", "12.0",
+          "--prefix-cache-elastic-max-gb", "32.0",
+          "--model-dir", mm_dir_a.string(),
+          "--model-dir", mm_dir_b.string()};
+      std::vector<char *> mm_argv;
+      for (auto &s : mm_args) mm_argv.push_back(s.data());
+      const ServeConfig mm_cfg = parse_serve_config(
+          static_cast<int>(mm_argv.size()), mm_argv.data());
+      check(mm_cfg.models.size() == 2U &&
+                !mm_cfg.models[0].prefix_cache_elastic_max_gb_explicit &&
+                !mm_cfg.models[1].prefix_cache_elastic_max_gb_explicit,
+            "multi-model global --prefix-cache-elastic-max-gb must leave per-model explicit=false for proportional split");
+      MultiModelHost mm_host(64ULL * (1ULL << 30));
+      mm_host.set_shared_prefix_cache_budget_gb(12.0);
+      mm_host.set_shared_prefix_cache_elastic_max_gb(32.0);
+      const double eff0 = mm_host.resolve_effective_prefix_cache_elastic_max_gb(
+          mm_cfg.models[0], mm_cfg.models);
+      const double eff1 = mm_host.resolve_effective_prefix_cache_elastic_max_gb(
+          mm_cfg.models[1], mm_cfg.models);
+      check(std::fabs((eff0 + eff1) - 32.0) < 0.05 && eff0 < 30.0 && eff1 < 30.0,
+            "multi-model elastic max must split 32.0 across 2 models instead of doubling");
+    }
+
+    // Legacy startup TOML with over-quota kvmem_disk_gb falls back to auto (-1),
+    // while parse_serve_toml_string still strictly rejects it.
+    {
+      const auto toml_path =
+          std::filesystem::temp_directory_path() /
+          ("omlx_m5_legacy_kvmem_startup_" + std::to_string(::getpid()) + ".toml");
+      {
+        std::ofstream ofs(toml_path, std::ios::binary | std::ios::trunc);
+        ofs << R"(
+[engine]
+ssd_cache_mode = "manual"
+[[ssd_cache_volumes]]
+path = "/tmp"
+max_gb = 32.0
+[[models]]
+id = "legacy-over"
+model_dir = "/tmp/legacy-over"
+kvmem_disk_gb = 192.0
+)";
+      }
+      struct FileGuard {
+        std::filesystem::path p;
+        ~FileGuard() {
+          std::error_code ec;
+          std::filesystem::remove(p, ec);
+        }
+      } file_guard{toml_path};
+
+      std::vector<std::string> st_args = {
+          "ninfer-metal-serve", "--config", toml_path.string()};
+      std::vector<char *> st_argv;
+      for (auto &s : st_args) st_argv.push_back(s.data());
+      const ServeConfig started = parse_serve_config(
+          static_cast<int>(st_argv.size()), st_argv.data());
+      check(started.models.size() == 1U &&
+                std::fabs(started.models[0].kvmem_disk_gb - (-1.0)) < 1e-9,
+            "startup parse_serve_config must fall back legacy kvmem_disk_gb > pool to -1 (auto)");
+    }
+  }
+
+  // 2) /health hot_cache telemetry + separate hot vs cold /v1/cache/clear +
+  //    memory_guard_loop calling uma_arbiter->reclaim_warm on active models before yield.
+  constexpr std::uint64_t kGiB = 1ULL << 30;
+  class HotStatusMockBackend final : public ServeBackend {
+  public:
+    std::uint64_t submit(SubmitRequest) override { return 1; }
+    bool cancel(std::uint64_t) override { return true; }
+    std::vector<TokenEvent> poll_events(std::chrono::microseconds) override {
+      return {};
+    }
+    CapacityReport capacity() const override {
+      std::lock_guard lock(mu_);
+      return {.max_concurrency = 2,
+              .active_requests = static_cast<std::int32_t>(active_reqs_),
+              .accepting = true};
+    }
+    StatsReport stats() const override {
+      std::lock_guard lock(mu_);
+      StatsReport s;
+      s.backend_kind = "native";
+      s.kv_dtype = "bf16";
+      s.prefix_cache_used_bytes = pinned_bytes_ + warm_bytes_;
+      s.prefix_cache_pinned_bytes = pinned_bytes_;
+      s.prefix_cache_warm_bytes = warm_bytes_;
+      s.prefix_cache_budget_bytes = budget_bytes_;
+      s.prefix_cache_elastic_ceiling_bytes = elastic_ceiling_bytes_;
+      s.prefix_cache_entries = (pinned_bytes_ > 0 ? 1ULL : 0ULL) + (warm_bytes_ > 0 ? 2ULL : 0ULL);
+      s.prefix_pinned_entries = (pinned_bytes_ > 0 ? 1ULL : 0ULL);
+      s.prefix_cache_elastic_enabled = true;
+      s.has_vision = true;
+      s.vision_feature_cache_used_bytes = vision_feat_bytes_;
+      s.vision_feature_cache_budget_bytes = 128ULL << 20;
+      s.vision_feature_cache_entries = vision_feat_entries_;
+      return s;
+    }
+    TrimCacheReport trim_cache(std::uint64_t target_free_bytes) override {
+      std::lock_guard lock(mu_);
+      ++trim_calls_;
+      const std::uint64_t prev_warm = warm_bytes_;
+      const std::uint64_t freed =
+          target_free_bytes == 0ULL ? prev_warm : std::min(prev_warm, target_free_bytes);
+      warm_bytes_ -= freed;
+      TrimCacheReport rep;
+      rep.freed_bytes = freed;
+      rep.evicted_entries = freed > 0ULL ? 2ULL : 0ULL;
+      return rep;
+    }
+    TrimCacheReport clear_hot_cache(bool include_pinned) override {
+      std::lock_guard lock(mu_);
+      ++clear_hot_calls_;
+      last_clear_hot_include_pinned_ = include_pinned;
+      const std::uint64_t freed_warm = warm_bytes_;
+      const std::uint64_t freed_pin = include_pinned ? pinned_bytes_ : 0ULL;
+      warm_bytes_ = 0ULL;
+      if (include_pinned) pinned_bytes_ = 0ULL;
+      const std::uint64_t entries = (freed_warm > 0 ? 2ULL : 0ULL) + (freed_pin > 0 ? 1ULL : 0ULL);
+      TrimCacheReport rep;
+      rep.freed_bytes = freed_warm + freed_pin;
+      rep.evicted_entries = entries;
+      return rep;
+    }
+    KvCacheReapReport clear_cold_cache(bool include_pinned) override {
+      std::lock_guard lock(mu_);
+      ++clear_cold_calls_;
+      const std::uint64_t del = cold_sessions_;
+      const std::uint64_t freed = cold_bytes_;
+      if (include_pinned) {
+        cold_sessions_ = 0ULL;
+        cold_bytes_ = 0ULL;
+      }
+      KvCacheReapReport rep;
+      rep.cold_quota_evicted_sessions = del;
+      rep.cold_quota_freed_bytes = freed;
+      return rep;
+    }
+    TrimCacheReport clear_vision_cache() override {
+      std::lock_guard lock(mu_);
+      ++clear_vision_calls_;
+      const std::uint64_t freed = vision_feat_bytes_;
+      const std::uint64_t evicted = vision_feat_entries_;
+      vision_feat_bytes_ = 0ULL;
+      vision_feat_entries_ = 0ULL;
+      TrimCacheReport rep;
+      rep.freed_bytes = freed;
+      rep.evicted_entries = evicted;
+      return rep;
+    }
+    void set_scheduler_hint(const SchedulerHint &) override {}
+    std::uint64_t resident_memory_bytes() const override { return 8ULL * kGiB; }
+    void shutdown() override {}
+    std::string provider_id() const override { return "io.test.hot-cache"; }
+    std::string backend_mode() const override { return "inproc"; }
+
+    mutable std::mutex mu_;
+    std::size_t active_reqs_ = 1U;
+    std::uint64_t budget_bytes_ = 4ULL * kGiB;
+    std::uint64_t elastic_ceiling_bytes_ = 24ULL * kGiB;
+    std::uint64_t pinned_bytes_ = 2ULL * kGiB;
+    std::uint64_t warm_bytes_ = 12ULL * kGiB;
+    std::uint64_t cold_sessions_ = 3ULL;
+    std::uint64_t cold_bytes_ = 6ULL * kGiB;
+    std::uint64_t trim_calls_ = 0;
+    std::uint64_t clear_hot_calls_ = 0;
+    bool last_clear_hot_include_pinned_ = false;
+    std::uint64_t clear_cold_calls_ = 0;
+    std::uint64_t vision_feat_bytes_ = 48ULL << 20;
+    std::uint64_t vision_feat_entries_ = 4ULL;
+    std::uint64_t clear_vision_calls_ = 0;
+  };
+
+  const auto tmp_root =
+      std::filesystem::temp_directory_path() /
+      ("omlx_m5_hot_status_" + std::to_string(::getpid()) + "_" +
+       std::to_string(
+           std::chrono::steady_clock::now().time_since_epoch().count()));
+  std::filesystem::create_directories(tmp_root);
+
+  auto host = std::make_shared<MultiModelHost>(64ULL * kGiB);
+  host->configure_ssd_cache_pool(SsdCachePoolConfig{
+      .mode = "manual",
+      .volumes = {SsdCacheVolumeConfig{
+          .path = tmp_root.string(),
+          .priority = 0U,
+          .enabled = true,
+          .max_gb = 1.0,
+      }},
+      .sweep_interval_seconds = 0U,
+  });
+  host->set_shared_prefix_cache_budget_gb(4.0);
+  host->set_shared_prefix_cache_elastic_max_gb(-1.0);
+  auto be = std::make_shared<HotStatusMockBackend>();
+  const auto assets = build_synthetic_assets();
+  host->set_model_instance_factory_for_testing([&](const ModelServeConfig &mcfg) {
+    ModelInstance inst;
+    inst.id = mcfg.id;
+    inst.router = std::make_shared<EngineRouter>(be, assets.eos_ids);
+    inst.tokenizer = assets.tokenizer;
+    inst.chat_template = assets.chat_template;
+    inst.max_context = 4096;
+    inst.max_concurrency = 2;
+    inst.estimated_resident_bytes_override = 20ULL * kGiB;
+    inst.source_config = mcfg;
+    return inst;
+  });
+
+  ModelServeConfig mcfg;
+  mcfg.id = "hot-elastic-model";
+  mcfg.model_dir = "/tmp/nonexistent-hot-elastic";
+  mcfg.pinned = true;
+  static_cast<void>(host->load_model(mcfg, ProviderRegistry{}));
+
+  // Verify memory_guard_loop invokes uma_arbiter->reclaim_warm on active models before yielding.
+  std::atomic<int> warm_reclaim_calls{0};
+  std::atomic<bool> warm_reclaim_saw_hard_flag{false};
+  std::atomic<std::uint64_t> active_warm_bytes{8ULL * kGiB};
+  const auto arb_token = host->uma_arbiter()->register_client(
+      "active-hot-prefix",
+      UmaMemoryClientCallbacks{
+          .pinned_bytes = [&]() -> std::uint64_t { return 20ULL * kGiB; },
+          .warm_bytes = [&]() -> std::uint64_t {
+            return active_warm_bytes.load(std::memory_order_acquire);
+          },
+          .reclaim_warm_bytes = [&](std::uint64_t need,
+                                    bool async_allowed) -> std::uint64_t {
+            warm_reclaim_calls.fetch_add(1, std::memory_order_acq_rel);
+            if (!async_allowed) {
+              warm_reclaim_saw_hard_flag.store(true, std::memory_order_release);
+            }
+            const std::uint64_t cur =
+                active_warm_bytes.load(std::memory_order_acquire);
+            const std::uint64_t freed = std::min(cur, need);
+            // Only drop part on Soft async so Hard also exercises synchronous reclaim if needed.
+            if (async_allowed) {
+              return 0ULL;
+            }
+            active_warm_bytes.fetch_sub(freed, std::memory_order_acq_rel);
+            return freed;
+          },
+      });
+
+  ::setenv("MIV_ADMIN_TOKEN", "hot-admin-secret", 1);
+  struct EnvGuard {
+    ~EnvGuard() { ::unsetenv("MIV_ADMIN_TOKEN"); }
+  } env_guard;
+
+  ServeConfig http_cfg;
+  http_cfg.host = "127.0.0.1";
+  http_cfg.port = 0;
+  http_cfg.allow_empty = true;
+  http_cfg.api_key = "hot-user-key";
+  http_cfg.prefix_cache_gb = 4.0;
+  http_cfg.prefix_cache_elastic_max_gb = -1.0;
+
+  ServeHttpServer server(http_cfg, host);
+  const int port = server.bind();
+  check(port > 0, "hot status test HTTP bind failed");
+  std::thread th([&] { server.listen_after_bind(); });
+  const auto cleanup = [&] {
+    host->uma_arbiter()->unregister_client(arb_token);
+    host->stop_memory_guard();
+    server.stop();
+    if (th.joinable()) th.join();
+    host->stop_all();
+    std::error_code ec;
+    std::filesystem::remove_all(tmp_root, ec);
+  };
+
+  try {
+    httplib::Client hc("127.0.0.1", port);
+    hc.set_read_timeout(10, 0);
+    const httplib::Headers admin_hdrs{
+        {"Authorization", "Bearer hot-user-key"},
+        {"X-MIV-Admin-Token", "hot-admin-secret"}};
+
+    // A) /health includes top-level hot_cache telemetry
+    {
+      auto rh = hc.Get("/health");
+      check(rh && rh->status == 200, "/health failed");
+      const Json j = Json::parse(rh->body);
+      check(j.contains("hot_cache") &&
+                j.at("hot_cache").at("enabled").get<bool>() &&
+                j.at("hot_cache").at("elastic_enabled").get<bool>() &&
+                j.at("hot_cache").at("elastic_mode") == "auto" &&
+                j.at("hot_cache").at("used_bytes").get<std::uint64_t>() == 14ULL * kGiB &&
+                j.at("hot_cache").at("pinned_bytes").get<std::uint64_t>() == 2ULL * kGiB &&
+                j.at("hot_cache").at("warm_bytes").get<std::uint64_t>() == 12ULL * kGiB &&
+                j.at("hot_cache").at("budget_bytes").get<std::uint64_t>() == 4ULL * kGiB &&
+                j.at("hot_cache").at("elastic_ceiling_bytes").get<std::uint64_t>() == 24ULL * kGiB &&
+                j.at("hot_cache").at("entries").get<std::uint64_t>() == 3ULL &&
+                j.at("hot_cache").at("pinned_entries").get<std::uint64_t>() == 1ULL,
+            "/health hot_cache telemetry mismatch: " + rh->body);
+      check(j.contains("vision_cache") &&
+                j.at("vision_cache").at("has_vision_model").get<bool>() &&
+                j.at("vision_cache").at("feature_used_bytes").get<std::uint64_t>() == (48ULL << 20) &&
+                j.at("vision_cache").at("feature_budget_bytes").get<std::uint64_t>() == (128ULL << 20) &&
+                j.at("vision_cache").at("feature_entries").get<std::uint64_t>() == 4ULL,
+            "/health vision_cache telemetry mismatch: " + rh->body);
+    }
+
+    // B) Separate /v1/cache/clear scope="cold" vs "hot" vs "vision"
+    {
+      auto r_cold = hc.Post("/v1/cache/clear", admin_hdrs,
+                            R"({"scope":"cold","include_pinned":true})",
+                            "application/json");
+      check(r_cold && r_cold->status == 200, "/v1/cache/clear scope=cold failed");
+      const Json jc = Json::parse(r_cold->body);
+      check(jc.at("scope") == "cold" &&
+                jc.at("include_pinned").get<bool>() &&
+                jc.at("cold_deleted_sessions").get<std::uint64_t>() == 3ULL &&
+                jc.at("cold_freed_bytes").get<std::uint64_t>() == 6ULL * kGiB &&
+                be->clear_cold_calls_ == 1ULL && be->clear_hot_calls_ == 0ULL &&
+                be->clear_vision_calls_ == 0ULL,
+            "scope=cold must only clear cold cache without touching hot or vision cache: " +
+                r_cold->body);
+
+      auto r_hot = hc.Post("/v1/cache/clear", admin_hdrs,
+                           R"({"scope":"hot","include_pinned":true})",
+                           "application/json");
+      check(r_hot && r_hot->status == 200, "/v1/cache/clear scope=hot failed");
+      const Json jh = Json::parse(r_hot->body);
+      check(jh.at("scope") == "hot" &&
+                jh.at("include_pinned").get<bool>() &&
+                jh.at("hot_evicted_entries").get<std::uint64_t>() == 3ULL &&
+                jh.at("hot_freed_bytes").get<std::uint64_t>() == 14ULL * kGiB &&
+                be->clear_hot_calls_ == 1ULL && be->last_clear_hot_include_pinned_ &&
+                be->clear_cold_calls_ == 1ULL && be->clear_vision_calls_ == 0ULL,
+            "scope=hot include_pinned=true must clear SharedPinned + warm without touching cold or vision cache: " +
+                r_hot->body);
+
+      auto r_vis = hc.Post("/v1/cache/clear", admin_hdrs,
+                           R"({"scope":"vision"})",
+                           "application/json");
+      check(r_vis && r_vis->status == 200, "/v1/cache/clear scope=vision failed");
+      const Json jv = Json::parse(r_vis->body);
+      check(jv.at("scope") == "vision" &&
+                jv.at("vision_evicted_entries").get<std::uint64_t>() == 4ULL &&
+                jv.at("vision_freed_bytes").get<std::uint64_t>() == (48ULL << 20) &&
+                be->clear_vision_calls_ == 1ULL && be->clear_hot_calls_ == 1ULL &&
+                be->clear_cold_calls_ == 1ULL,
+            "scope=vision must only clear vision cache: " + r_vis->body);
+    }
+
+    // D) MivControlPlane direct preprocess vision hooks + 3-way isolation
+    {
+      MivControlPlane cp(http_cfg, host);
+      std::uint64_t pre_used = 16ULL << 20;
+      std::uint64_t pre_entries = 2ULL;
+      cp.set_vision_preprocess_cache_hooks(
+          [&]() {
+            return VisionPreprocessCacheStats{
+                .used_bytes = pre_used,
+                .budget_bytes = 64ULL << 20,
+                .entries = pre_entries,
+            };
+          },
+          [&]() {
+            const VisionCacheClearResult res{
+                .freed_bytes = pre_used,
+                .evicted_entries = pre_entries,
+            };
+            pre_used = 0ULL;
+            pre_entries = 0ULL;
+            return res;
+          });
+      const auto h_res = cp.handle_route(MivControlRequest{.method = "GET", .path = "/health"});
+      check(h_res.has_value() && h_res->status == 200, "cp /health failed");
+      const Json hj = Json::parse(h_res->body);
+      check(hj.at("vision_cache").at("preprocess_used_bytes").get<std::uint64_t>() == (16ULL << 20) &&
+                hj.at("vision_cache").at("preprocess_entries").get<std::uint64_t>() == 2ULL &&
+                hj.at("vision_cache").at("used_bytes").get<std::uint64_t>() == (16ULL << 20),
+            "cp /health vision_cache preprocess stats mismatch: " + h_res->body);
+
+      const auto clr_hot = cp.handle_route(MivControlRequest{
+          .method = "POST", .path = "/v1/cache/clear", .body = R"({"scope":"hot"})"});
+      check(clr_hot.has_value() && clr_hot->status == 200 && pre_entries == 2ULL,
+            "cp scope=hot must not clear vision_preprocess_cache");
+
+      const auto clr_vis = cp.handle_route(MivControlRequest{
+          .method = "POST", .path = "/v1/cache/clear", .body = R"({"scope":"vision"})"});
+      check(clr_vis.has_value() && clr_vis->status == 200 && pre_entries == 0ULL &&
+                Json::parse(clr_vis->body).at("vision_evicted_entries").get<std::uint64_t>() == 2ULL,
+            "cp scope=vision must clear vision_preprocess_cache");
+    }
+
+    // C) memory_guard_loop invokes uma_arbiter->reclaim_warm on Soft/Hard pressure even for active models
+    {
+      struct HostStatsState {
+        std::mutex mu;
+        HostMemoryStats stats{};
+      };
+      auto hstate = std::make_shared<HostStatsState>();
+      {
+        std::lock_guard lk(hstate->mu);
+        hstate->stats.total_ram_bytes = 256ULL * kGiB;
+        hstate->stats.metal_cap_bytes = 243ULL * kGiB;
+        hstate->stats.own_phys_footprint_bytes = 240ULL * kGiB;
+        hstate->stats.own_graphics_footprint_bytes = 236ULL * kGiB;
+        hstate->stats.free_bytes = 2ULL * kGiB;
+        hstate->stats.inactive_bytes = 1ULL * kGiB;
+        hstate->stats.external_bytes = 1ULL * kGiB;
+        hstate->stats.active_bytes = 2ULL * kGiB;
+        hstate->stats.os_memory_pressure_level = 2;
+        hstate->stats.valid = true;
+      }
+      MemoryGuardOptions gopts;
+      gopts.enabled = true;
+      gopts.tier = UmaGuardTier::Balanced;
+      gopts.active_poll_interval_ms = 20;
+      gopts.idle_poll_interval_ms = 20;
+      gopts.enable_os_pressure_monitor = false;
+      gopts.sampler = [hstate]() {
+        std::lock_guard lk(hstate->mu);
+        return hstate->stats;
+      };
+      host->start_memory_guard(std::move(gopts));
+      host->notify_memory_pressure();
+      const auto deadline =
+          std::chrono::steady_clock::now() + std::chrono::seconds(3);
+      while (std::chrono::steady_clock::now() < deadline &&
+             (warm_reclaim_calls.load(std::memory_order_acquire) == 0 ||
+              !warm_reclaim_saw_hard_flag.load(std::memory_order_acquire))) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(15));
+      }
+      check(warm_reclaim_calls.load(std::memory_order_acquire) >= 1 &&
+                warm_reclaim_saw_hard_flag.load(std::memory_order_acquire),
+            "memory_guard_loop must call uma_arbiter->reclaim_warm on active models under Hard pressure before yielding");
+    }
+
+    cleanup();
+  } catch (...) {
+    cleanup();
+    throw;
+  }
+}
+
 void test_p2_audit_improvements() {
   // 1) P2-1 + P2-2: UmaMemoryArbiter::record_memory_release & child PID footprint
   {
@@ -12956,6 +13472,10 @@ int main(int argc, char **argv) {
     std::cout << "[serve_e2e] PASS: SharedNvmePoolCoordinator (hot->cold, "
                  "dormant TTL + quota GC, /v1/storage/volumes, /v1/cache/reap, "
                  "/v1/cache/clear scope=cold|all)\n";
+
+    test_hot_cache_elastic_status_and_uma_reclaim();
+    std::cout << "[serve_e2e] PASS: L1 elastic config, /health hot_cache telemetry, "
+                 "separate hot/cold clear & active UMA warm reclaim\n";
 
     if (argc > 2 && std::string_view(argv[2]).size() > 0) {
       const std::filesystem::path mock_bin(argv[2]);

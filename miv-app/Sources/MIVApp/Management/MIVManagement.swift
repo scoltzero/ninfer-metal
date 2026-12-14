@@ -37,6 +37,7 @@ struct MIVManagementSettings: Codable, Equatable {
     var hotCacheOnly = true
     var prefixBudget: Double?
     var hotCacheMaxSize = "4GB"
+    var hotCacheElasticMaxSize = "auto"
     var ssdCacheDir = ""
     var ssdCacheMaxSize = "auto"
     var ssdCacheMode = "auto"
@@ -118,6 +119,7 @@ struct MIVManagementSettings: Codable, Equatable {
         hotCacheOnly = try c.decodeIfPresent(Bool.self, forKey: .hotCacheOnly) ?? true
         prefixBudget = try c.decodeIfPresent(Double.self, forKey: .prefixBudget)
         hotCacheMaxSize = try c.decodeIfPresent(String.self, forKey: .hotCacheMaxSize) ?? "4GB"
+        hotCacheElasticMaxSize = try c.decodeIfPresent(String.self, forKey: .hotCacheElasticMaxSize) ?? "auto"
         ssdCacheDir = try c.decodeIfPresent(String.self, forKey: .ssdCacheDir) ?? ""
         ssdCacheMaxSize = try c.decodeIfPresent(String.self, forKey: .ssdCacheMaxSize) ?? "auto"
         ssdCacheMode = Self.normalizedSsdCacheMode(
@@ -187,6 +189,24 @@ struct MIVManagementSettings: Codable, Equatable {
         raw.components(separatedBy: CharacterSet.newlines.union(CharacterSet(charactersIn: ",")))
             .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
             .filter { !$0.isEmpty && $0 != "0.0.0.0" && $0 != "::" }
+    }
+
+    static func parseElasticMaxGB(_ raw: String) -> (valid: Bool, valueGB: Double?) {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        let lower = trimmed.lowercased()
+        if lower.isEmpty || lower == "auto" || lower == "-1" {
+            return (true, nil)
+        }
+        if lower == "off" || lower == "0" {
+            return (true, 0.0)
+        }
+        if let v = Double(trimmed), abs(v + 1.0) <= 1e-9 {
+            return (true, nil)
+        }
+        guard let parsed = parseSizeGB(trimmed), parsed >= 0.0, parsed <= 256.0 else {
+            return (false, nil)
+        }
+        return (true, parsed)
     }
 
     static func parseSizeGB(_ raw: String) -> Double? {
@@ -370,12 +390,34 @@ enum MIVManagement {
             }
             args += ["--auto-restore-cooldown-seconds", String(max(0, s.autoRestoreCooldownSeconds))]
         }
-        if let enabled = s.prefixEnabled {
+        let effectiveHotBudget: Double? = (s.prefixEnabled == false)
+            ? 0.0
+            : (s.prefixBudget ?? MIVManagementSettings.parseSizeGB(s.hotCacheMaxSize))
+        if let budget = effectiveHotBudget {
+            if budget <= 0 {
+                args += [
+                    "--rolling-prefix-cache", "off",
+                    "--prefix-cache-gb", "0",
+                    "--prefix-cache-elastic-max-gb", "0",
+                ]
+            } else {
+                args += [
+                    "--rolling-prefix-cache", "on",
+                    "--prefix-cache-gb", String(format: "%.2f", budget),
+                ]
+                let elastic = MIVManagementSettings.parseElasticMaxGB(s.hotCacheElasticMaxSize)
+                if elastic.valid, let capGB = elastic.valueGB {
+                    if capGB <= 0 {
+                        args += ["--prefix-cache-elastic-max-gb", "0"]
+                    } else {
+                        args += ["--prefix-cache-elastic-max-gb", String(format: "%.2f", capGB)]
+                    }
+                } else {
+                    args += ["--prefix-cache-elastic-max-gb", "auto"]
+                }
+            }
+        } else if let enabled = s.prefixEnabled {
             args += ["--rolling-prefix-cache", enabled ? "on" : "off"]
-        }
-        if let budget = s.prefixBudget ?? MIVManagementSettings.parseSizeGB(s.hotCacheMaxSize),
-           s.prefixEnabled != false {
-            args += ["--prefix-cache-gb", String(format: "%.2f", budget)]
         }
         let sse = ["chunk", "comment", "off"].contains(s.sseKeepaliveMode) ? s.sseKeepaliveMode : "chunk"
         args += ["--sse-keepalive-mode", sse]

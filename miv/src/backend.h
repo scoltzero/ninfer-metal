@@ -121,6 +121,11 @@ public:
   trim_cache(std::uint64_t /*target_free_bytes*/) {
     return {};
   }
+  [[nodiscard]] virtual TrimCacheReport clear_hot_cache(bool include_pinned) {
+    (void)include_pinned;
+    return trim_cache(0);
+  }
+  [[nodiscard]] virtual TrimCacheReport clear_vision_cache() { return {}; }
   [[nodiscard]] virtual KvCacheReapReport
   reap_kv_cache(const KvCacheReapRequest & /*request*/) {
     return {};

@@ -22,6 +22,7 @@
 #include <cstdlib>
 #include <filesystem>
 #include <fstream>
+#include <iostream>
 #include <limits>
 #include <sstream>
 #include <stdexcept>
@@ -233,6 +234,26 @@ void read_toml_kvmem_disk_gb(const toml::table &tbl, std::string_view key,
     if (was_set != nullptr) {
       *was_set = true;
     }
+  }
+}
+
+double parse_prefix_cache_elastic_max_gb_arg(std::string_view value,
+                                             std::string_view flag_name) {
+  const double v = parse_kvmem_disk_gb_arg(value, flag_name);
+  if (!is_auto_kvmem_gb(v) && v > 256.0) {
+    throw std::invalid_argument(std::string(flag_name) +
+                                " must be -1 (auto) or in [0, 256]");
+  }
+  return v;
+}
+
+void read_toml_optional_prefix_cache_elastic_max_gb(
+    const toml::table &tbl, std::string_view key,
+    std::optional<double> &target) {
+  read_toml_optional_kvmem_disk_gb(tbl, key, target);
+  if (target.has_value() && !is_auto_kvmem_gb(*target) && *target > 256.0) {
+    throw std::invalid_argument("TOML key '" + std::string(key) +
+                                "' must be -1 (auto) or in [0, 256]");
   }
 }
 
@@ -877,6 +898,14 @@ void validate_model_config(const ModelServeConfig &model_cfg) {
       (*model_cfg.prefix_cache_gb < 0.0 || *model_cfg.prefix_cache_gb > 128.0)) {
     throw std::invalid_argument("--prefix-cache-gb must be in [0, 128]");
   }
+  if (model_cfg.prefix_cache_elastic_max_gb.has_value() &&
+      !is_auto_kvmem_gb(*model_cfg.prefix_cache_elastic_max_gb) &&
+      (*model_cfg.prefix_cache_elastic_max_gb < 0.0 ||
+       *model_cfg.prefix_cache_elastic_max_gb > 256.0 ||
+       !std::isfinite(*model_cfg.prefix_cache_elastic_max_gb))) {
+    throw std::invalid_argument(
+        "--prefix-cache-elastic-max-gb must be -1 (auto) or in [0, 256]");
+  }
   if (model_cfg.vision_max_pixels.has_value() &&
       (*model_cfg.vision_max_pixels < 65536 ||
        *model_cfg.vision_max_pixels > 16777216)) {
@@ -937,6 +966,14 @@ void validate_serve_config(const ServeConfig &config) {
   if (config.prefix_cache_gb.has_value() &&
       (*config.prefix_cache_gb < 0.0 || *config.prefix_cache_gb > 128.0)) {
     throw std::invalid_argument("--prefix-cache-gb must be in [0, 128]");
+  }
+  if (config.prefix_cache_elastic_max_gb.has_value() &&
+      !is_auto_kvmem_gb(*config.prefix_cache_elastic_max_gb) &&
+      (*config.prefix_cache_elastic_max_gb < 0.0 ||
+       *config.prefix_cache_elastic_max_gb > 256.0 ||
+       !std::isfinite(*config.prefix_cache_elastic_max_gb))) {
+    throw std::invalid_argument(
+        "--prefix-cache-elastic-max-gb must be -1 (auto) or in [0, 256]");
   }
   if (config.vision_max_pixels.has_value() &&
       (*config.vision_max_pixels < 65536 ||
@@ -1176,6 +1213,10 @@ void apply_model_override(ModelServeConfig &m, const ServeConfig &config,
     m.prefix_cache_gb = *ov->prefix_cache_gb;
     m.prefix_cache_gb_explicit = true;
   }
+  if (ov->prefix_cache_elastic_max_gb.has_value()) {
+    m.prefix_cache_elastic_max_gb = *ov->prefix_cache_elastic_max_gb;
+    m.prefix_cache_elastic_max_gb_explicit = true;
+  }
   if (ov->vision_max_pixels.has_value() &&
       !(respect_cli_overrides && config.cli_vision_max_pixels_override)) {
     m.vision_max_pixels = *ov->vision_max_pixels;
@@ -1368,6 +1409,7 @@ ModelServeConfig default_model_from_serve_config(const ServeConfig &config,
   m.sampling_contract = config.sampling_contract;
   m.rolling_prefix_cache = config.rolling_prefix_cache;
   m.prefix_cache_gb = config.prefix_cache_gb;
+  m.prefix_cache_elastic_max_gb = config.prefix_cache_elastic_max_gb;
   m.vision_max_pixels = config.vision_max_pixels;
   m.vision_max_pixels_explicit = config.vision_max_pixels_explicit;
   m.batch_mode = config.batch_mode;
@@ -1835,6 +1877,8 @@ SidecarModelOverride parse_sidecar_model_override(const toml::table &entry,
   read_toml_optional_rolling_prefix_cache(entry, "rolling_prefix_cache",
                                           ov.rolling_prefix_cache);
   read_toml_optional_double(entry, "prefix_cache_gb", ov.prefix_cache_gb);
+  read_toml_optional_prefix_cache_elastic_max_gb(
+      entry, "prefix_cache_elastic_max_gb", ov.prefix_cache_elastic_max_gb);
   if (const auto v = entry["vision_max_pixels"].value<std::int64_t>()) {
     ov.vision_max_pixels = *v;
   } else if (const auto vs = read_toml_optional_string(entry, "vision_max_pixels")) {
@@ -2691,6 +2735,13 @@ void apply_serve_toml_table(const toml::table &tbl, ServeConfig &config,
                                 config.prefix_cache_gb);
       config.prefix_cache_gb_explicit = config.prefix_cache_gb.has_value();
     }
+    if (engine->get("prefix_cache_elastic_max_gb") != nullptr) {
+      read_toml_optional_prefix_cache_elastic_max_gb(
+          *engine, "prefix_cache_elastic_max_gb",
+          config.prefix_cache_elastic_max_gb);
+      config.prefix_cache_elastic_max_gb_explicit =
+          config.prefix_cache_elastic_max_gb.has_value();
+    }
     if (const auto v = (*engine)["vision_max_pixels"].value<std::int64_t>()) {
       config.vision_max_pixels = *v;
       config.vision_max_pixels_explicit = true;
@@ -2974,6 +3025,13 @@ void apply_serve_toml_table(const toml::table &tbl, ServeConfig &config,
                                 config.prefix_cache_gb);
       config.prefix_cache_gb_explicit = config.prefix_cache_gb.has_value();
     }
+    if (sidecar->get("prefix_cache_elastic_max_gb") != nullptr) {
+      read_toml_optional_prefix_cache_elastic_max_gb(
+          *sidecar, "prefix_cache_elastic_max_gb",
+          config.prefix_cache_elastic_max_gb);
+      config.prefix_cache_elastic_max_gb_explicit =
+          config.prefix_cache_elastic_max_gb.has_value();
+    }
     if (const auto v = (*sidecar)["vision_max_pixels"].value<std::int64_t>()) {
       config.vision_max_pixels = *v;
       config.vision_max_pixels_explicit = true;
@@ -3176,6 +3234,12 @@ void apply_serve_toml_table(const toml::table &tbl, ServeConfig &config,
     if (entry.get("prefix_cache_gb") != nullptr) {
       read_toml_optional_double(entry, "prefix_cache_gb", m.prefix_cache_gb);
       m.prefix_cache_gb_explicit = m.prefix_cache_gb.has_value();
+    }
+    if (entry.get("prefix_cache_elastic_max_gb") != nullptr) {
+      read_toml_optional_prefix_cache_elastic_max_gb(
+          entry, "prefix_cache_elastic_max_gb", m.prefix_cache_elastic_max_gb);
+      m.prefix_cache_elastic_max_gb_explicit =
+          m.prefix_cache_elastic_max_gb.has_value();
     }
     if (const auto v = entry["vision_max_pixels"].value<std::int64_t>()) {
       m.vision_max_pixels = *v;
@@ -3459,6 +3523,14 @@ std::string serialize_serve_config_to_toml(const ServeConfig &config) {
   if (config.prefix_cache_gb.has_value()) {
     out << "prefix_cache_gb = " << *config.prefix_cache_gb << "\n";
   }
+  if (config.prefix_cache_elastic_max_gb.has_value()) {
+    if (is_auto_kvmem_gb(*config.prefix_cache_elastic_max_gb)) {
+      out << "prefix_cache_elastic_max_gb = \"auto\"\n";
+    } else {
+      out << "prefix_cache_elastic_max_gb = "
+          << *config.prefix_cache_elastic_max_gb << "\n";
+    }
+  }
   if (config.vision_max_pixels.has_value()) {
     out << "vision_max_pixels = " << *config.vision_max_pixels << "\n";
   }
@@ -3583,6 +3655,14 @@ std::string serialize_serve_config_to_toml(const ServeConfig &config) {
       if (m.prefix_cache_gb.has_value()) {
         out << "prefix_cache_gb = " << *m.prefix_cache_gb << "\n";
       }
+      if (m.prefix_cache_elastic_max_gb.has_value()) {
+        if (is_auto_kvmem_gb(*m.prefix_cache_elastic_max_gb)) {
+          out << "prefix_cache_elastic_max_gb = \"auto\"\n";
+        } else {
+          out << "prefix_cache_elastic_max_gb = "
+              << *m.prefix_cache_elastic_max_gb << "\n";
+        }
+      }
       if (m.vision_max_pixels.has_value()) {
         out << "vision_max_pixels = " << *m.vision_max_pixels << "\n";
       }
@@ -3629,6 +3709,41 @@ std::string serialize_serve_config_to_toml(const ServeConfig &config) {
   }
 
   return out.str();
+}
+
+static void
+normalize_legacy_kvmem_disk_gb_for_startup(ServeConfig &config) {
+  const SsdCachePoolPlan pool_plan = resolve_ssd_cache_pool_plan(config);
+  const auto exceeds_pool = [&](double gb) -> bool {
+    return gb > 0.0 && std::isfinite(gb) &&
+           (pool_plan.mode == "off" || pool_plan.total_quota_bytes == 0ULL ||
+            gb > pool_plan.total_quota_gb + 1e-6);
+  };
+  for (auto &m : config.models) {
+    if (!exceeds_pool(m.kvmem_disk_gb)) {
+      continue;
+    }
+    const std::string label =
+        m.id.empty() ? resolve_model_id(m) : m.id;
+    std::cerr << "[ninfer-metal-serve] [WARN] Legacy startup config for model '"
+              << label << "' sets kvmem_disk_gb=" << std::fixed
+              << std::setprecision(2) << m.kvmem_disk_gb
+              << " GiB, which is incompatible with shared SSD cache pool ("
+              << pool_plan.mode << ", " << pool_plan.total_quota_gb
+              << " GiB); falling back to kvmem_disk_gb=-1 (auto).\n";
+    m.kvmem_disk_gb = -1.0;
+    m.kvmem_disk_gb_explicit = false;
+  }
+  if (config.models.empty() && !config.model_dir.empty() &&
+      exceeds_pool(config.kvmem_disk_gb)) {
+    std::cerr << "[ninfer-metal-serve] [WARN] Legacy startup config sets "
+              << "kvmem_disk_gb=" << std::fixed << std::setprecision(2)
+              << config.kvmem_disk_gb
+              << " GiB, which is incompatible with shared SSD cache pool ("
+              << pool_plan.mode << ", " << pool_plan.total_quota_gb
+              << " GiB); falling back to kvmem_disk_gb=-1 (auto).\n";
+    config.kvmem_disk_gb = -1.0;
+  }
 }
 
 ServeConfig parse_serve_config(int argc, char **argv) {
@@ -3694,6 +3809,7 @@ ServeConfig parse_serve_config(int argc, char **argv) {
     bool draft_tokens = false;
     bool rolling_prefix_cache = false;
     bool prefix_cache_gb = false;
+    bool prefix_cache_elastic_max_gb = false;
     bool vision_max_pixels = false;
     bool sampling_contract = false;
     bool prefill_linear_mode = false;
@@ -3830,6 +3946,12 @@ ServeConfig parse_serve_config(int argc, char **argv) {
   if (const char *env = std::getenv("NINFER_KVMEM_DISK_PATH"); env && *env) {
     config.kvmem_disk_path = env;
     env_kv_accel.kvmem_disk_path = true;
+  }
+  if (const char *env = std::getenv("NINFER_PREFIX_CACHE_ELASTIC_MAX_GB");
+      env && *env) {
+    config.prefix_cache_elastic_max_gb = parse_prefix_cache_elastic_max_gb_arg(
+        env, "NINFER_PREFIX_CACHE_ELASTIC_MAX_GB");
+    config.prefix_cache_elastic_max_gb_explicit = true;
   }
   if (const char *env = std::getenv("NINFER_KVMEM_DISK_GB"); env && *env) {
     config.kvmem_disk_gb = parse_kvmem_disk_gb_arg(env, "NINFER_KVMEM_DISK_GB");
@@ -4090,6 +4212,12 @@ ServeConfig parse_serve_config(int argc, char **argv) {
       config.prefix_cache_gb_explicit = true;
       cli_overrides.prefix_cache_gb = true;
       config.cli_prefix_cache_gb_override = true;
+    } else if (flag == "--prefix-cache-elastic-max-gb") {
+      config.prefix_cache_elastic_max_gb =
+          parse_prefix_cache_elastic_max_gb_arg(next_val(), flag);
+      config.prefix_cache_elastic_max_gb_explicit = true;
+      cli_overrides.prefix_cache_elastic_max_gb = true;
+      config.cli_prefix_cache_elastic_max_gb_override = true;
     } else if (flag == "--vision-max-pixels") {
       const auto sv = next_val();
       std::int64_t parsed = 0;
@@ -4406,6 +4534,10 @@ ServeConfig parse_serve_config(int argc, char **argv) {
       if (cli_overrides.prefix_cache_gb && !m.prefix_cache_gb_explicit) {
         m.prefix_cache_gb = config.prefix_cache_gb;
       }
+      if (cli_overrides.prefix_cache_elastic_max_gb &&
+          !m.prefix_cache_elastic_max_gb_explicit) {
+        m.prefix_cache_elastic_max_gb = config.prefix_cache_elastic_max_gb;
+      }
       if (cli_overrides.vision_max_pixels && !m.vision_max_pixels_explicit) {
         m.vision_max_pixels = config.vision_max_pixels;
       }
@@ -4535,6 +4667,7 @@ ServeConfig parse_serve_config(int argc, char **argv) {
 
   expand_serve_config_paths(config);
   if (!library_file.empty()) apply_library_config(config, library_file);
+  normalize_legacy_kvmem_disk_gb_for_startup(config);
   validate_serve_config(config);
   return config;
 }
@@ -5364,8 +5497,11 @@ std::string format_help_string() {
       << "  --rolling-prefix-cache on|off|auto\n"
          "                                   Enable/disable rolling UMA prefix "
          "cache (auto-sizes budget if --prefix-cache-gb omitted)\n"
-      << "  --prefix-cache-gb FLOAT          Prefix cache memory budget in GiB "
+      << "  --prefix-cache-gb FLOAT          Prefix cache floor budget in GiB "
          "(0..128)\n"
+      << "  --prefix-cache-elastic-max-gb VAL\n"
+         "                                   L1 elastic RAM ceiling: auto|-1, "
+         "0=off, or GiB in 0..256 (default: auto)\n"
       << "  --vision-max-pixels N            Per-image visual pixel budget "
          "(65536..16777216, default: 2073600)\n"
       << "  --sampling-contract NAME         Sampling contract "

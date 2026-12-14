@@ -226,6 +226,17 @@ private:
   std::chrono::steady_clock::time_point last_;
 };
 
+struct VisionPreprocessCacheStats {
+  std::uint64_t used_bytes = 0;
+  std::uint64_t budget_bytes = 0;
+  std::uint64_t entries = 0;
+};
+
+struct VisionCacheClearResult {
+  std::uint64_t freed_bytes = 0;
+  std::uint64_t evicted_entries = 0;
+};
+
 class MivControlPlane final {
 public:
   MivControlPlane(ServeConfig config, std::shared_ptr<MultiModelHost> host,
@@ -241,6 +252,12 @@ public:
 
   void set_bound_port(int port) noexcept {
     bound_port_.store(port, std::memory_order_release);
+  }
+  void set_vision_preprocess_cache_hooks(
+      std::function<VisionPreprocessCacheStats()> stats_fn,
+      std::function<VisionCacheClearResult()> clear_fn) {
+    vision_preprocess_stats_fn_ = std::move(stats_fn);
+    vision_preprocess_clear_fn_ = std::move(clear_fn);
   }
   [[nodiscard]] int bound_port() const noexcept {
     return bound_port_.load(std::memory_order_acquire);
@@ -465,6 +482,8 @@ private:
   mutable std::shared_ptr<const AuxRuntimeSnapshot> aux_snapshot_;
   mutable std::mutex aux_launch_mutex_;
   mutable pid_t managed_aux_pid_ = -1;
+  std::function<VisionPreprocessCacheStats()> vision_preprocess_stats_fn_;
+  std::function<VisionCacheClearResult()> vision_preprocess_clear_fn_;
 };
 
 } // namespace omlx::m5::serve

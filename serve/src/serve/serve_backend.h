@@ -48,6 +48,12 @@ public:
   [[nodiscard]] virtual StatsReport stats() const = 0;
   [[nodiscard]] virtual TrimCacheReport
   trim_cache(std::uint64_t target_free_bytes = 0) = 0;
+  [[nodiscard]] virtual TrimCacheReport
+  clear_hot_cache(bool include_pinned = true) {
+    (void)include_pinned;
+    return trim_cache(0);
+  }
+  [[nodiscard]] virtual TrimCacheReport clear_vision_cache() { return {}; }
   [[nodiscard]] virtual KvCacheReapReport
   reap_kv_cache(const KvCacheReapRequest &request) {
     (void)request;
@@ -131,6 +137,23 @@ public:
   [[nodiscard]] TrimCacheReport
   trim_cache(std::uint64_t target_free_bytes = 0) override {
     auto report = engine_->trim_cache(target_free_bytes);
+    if (report.resident_bytes > 0) {
+      resident_bytes_.store(report.resident_bytes, std::memory_order_relaxed);
+    }
+    return report;
+  }
+
+  [[nodiscard]] TrimCacheReport
+  clear_hot_cache(bool include_pinned = true) override {
+    auto report = engine_->clear_hot_cache(include_pinned);
+    if (report.resident_bytes > 0) {
+      resident_bytes_.store(report.resident_bytes, std::memory_order_relaxed);
+    }
+    return report;
+  }
+
+  [[nodiscard]] TrimCacheReport clear_vision_cache() override {
+    auto report = engine_->clear_vision_cache();
     if (report.resident_bytes > 0) {
       resident_bytes_.store(report.resident_bytes, std::memory_order_relaxed);
     }

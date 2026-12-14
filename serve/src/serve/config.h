@@ -111,6 +111,7 @@ struct ModelServeConfig {
   std::string sampling_contract = kDefaultServingSamplingContract;
   std::optional<bool> rolling_prefix_cache;
   std::optional<double> prefix_cache_gb;
+  std::optional<double> prefix_cache_elastic_max_gb; // nil/-1 = auto, 0 = off, >0 = manual GiB
   std::optional<std::int64_t> vision_max_pixels;
   bool vision_max_pixels_explicit = false;
   std::optional<std::string> batch_mode;
@@ -166,6 +167,7 @@ struct ModelServeConfig {
   bool rope_yarn_mscale_explicit = false;
 
   bool prefix_cache_gb_explicit = false;
+  bool prefix_cache_elastic_max_gb_explicit = false;
   bool prefix_cache_nvme_spill = true;
   bool prefix_cache_nvme_spill_explicit = false;
   bool prefix_cache_persist_on_shutdown = true;
@@ -204,6 +206,7 @@ struct SidecarModelOverride {
   std::optional<std::string> sampling_contract;
   std::optional<bool> rolling_prefix_cache;
   std::optional<double> prefix_cache_gb;
+  std::optional<double> prefix_cache_elastic_max_gb;
   std::optional<std::int64_t> vision_max_pixels;
   std::optional<std::string> batch_mode;
   std::optional<double> memory_budget_gb;
@@ -271,6 +274,7 @@ struct ServeConfig {
       StrictJsonSchemaPolicy::BestEffort;
   std::string fast_model;
   bool prefix_cache_gb_explicit = false;
+  bool prefix_cache_elastic_max_gb_explicit = false;
   std::int32_t parent_pid = 0;
 
   // [model] (single-model / default template)
@@ -297,6 +301,7 @@ struct ServeConfig {
   bool cli_draft_tokens_override = false;
   bool cli_rolling_prefix_cache_override = false;
   bool cli_prefix_cache_gb_override = false;
+  bool cli_prefix_cache_elastic_max_gb_override = false;
   bool cli_vision_max_pixels_override = false;
   bool cli_sampling_contract_override = false;
   bool cli_artifact_override = false;
@@ -345,6 +350,7 @@ struct ServeConfig {
   std::string sampling_contract = kDefaultServingSamplingContract;
   std::optional<bool> rolling_prefix_cache;
   std::optional<double> prefix_cache_gb;
+  std::optional<double> prefix_cache_elastic_max_gb; // nil/-1 = auto, 0 = off, >0 = manual GiB
   std::optional<std::int64_t> vision_max_pixels;
   bool vision_max_pixels_explicit = false;
   std::optional<std::string> batch_mode;

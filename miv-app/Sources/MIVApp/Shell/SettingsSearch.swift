@@ -35,7 +35,7 @@ enum SettingsSearch {
     }
 
     private static let fields: [SettingsSearchEntry] = [
-        .init(section: .status, label: "服务统计与运行时缓存", aliases: "tokens requests activity usage cache 命中率 吞吐 活动模型 温度 thermal uptime"),
+        .init(section: .status, label: "服务统计与运行时缓存", aliases: "tokens requests activity usage cache 命中率 吞吐 活动模型 温度 thermal uptime L1 L2 清空冷缓存 清空内存缓存 弹性上限 视觉缓存 VLM 清空视觉缓存"),
         .init(section: .usage, label: "用量统计与请求明细", aliases: "usage tokens key harness 请求 明细 来源 首字 ttft 速度 用量"),
         .init(section: .status, label: "系统", aliases: "GPU CPU RAM 内存 占用 更新 updates"),
         .init(section: .server, label: "运行方式与监听地址", aliases: "本机托管 连接现有服务 managed external host port 端口 局域网 LAN 连接密钥"),
@@ -45,7 +45,7 @@ enum SettingsSearch {
         .init(section: .network, label: "代理与 TLS", aliases: "HTTP HTTPS proxy 不使用代理 no proxy CA bundle 证书"),
         .init(section: .performance, label: "调度器", aliases: "最大并发请求数 嵌入批处理 分块预填充 并发优先级 长提示词处理 预填工作区 预填工作区模式 性能优先 均衡 省内存 prefill_workspace_mode workspace MTP DFlash2 推测解码"),
         .init(section: .performance, label: "内存与生命周期", aliases: "预填充内存防护 内存防护层级 自定义上限 空闲超时 模型回退 fallback memory guard"),
-        .init(section: .performance, label: "缓存", aliases: "启用缓存 仅热缓存 热缓存大小 SSD 缓存目录 初始缓存块 KV prefix cache"),
+        .init(section: .performance, label: "缓存", aliases: "仅热缓存 热缓存大小 SSD 缓存目录 初始缓存块 KV prefix cache 弹性上限 弹性缓存 L1 保底 auto"),
         .init(section: .performance, label: "SSD 冷缓存池与自动清理", aliases: "ssd cache pool cold hot idle demote ttl 自动清理 热缓存 冷缓存 磁盘 优先级 外置硬盘 nvme kvmem"),
         .init(section: .appearance, label: "刷新间隔", aliases: "refresh interval 频率 菜单栏"),
         .init(section: .appearance, label: "显示 Dock 图标", aliases: "dock icon 程序坞"),

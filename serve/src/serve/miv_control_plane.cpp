@@ -3026,9 +3026,9 @@ MivControlPlane::handle_cache_clear(const MivControlRequest &req) {
   } else if (body.contains("scope") && body.at("scope").is_string()) {
     scope = trim_and_lower_ascii(body.at("scope").get<std::string>());
   }
-  if (scope != "hot" && scope != "cold" && scope != "all") {
+  if (scope != "hot" && scope != "cold" && scope != "vision" && scope != "all") {
     return make_openai_error_response(
-        400, "scope must be 'hot', 'cold', or 'all'",
+        400, "scope must be 'hot', 'cold', 'vision', or 'all'",
         "invalid_request_error", "invalid_scope");
   }
   if (const auto pq = req.query_param("include_pinned"); pq.has_value()) {
@@ -3040,13 +3040,19 @@ MivControlPlane::handle_cache_clear(const MivControlRequest &req) {
   }
 
   std::uint64_t hot_freed = 0ULL;
+  std::uint64_t hot_evicted = 0ULL;
   if (scope == "hot" || scope == "all") {
     if (prompt_prep_cache_ != nullptr) {
       prompt_prep_cache_->clear();
     }
-    const std::uint64_t target_bytes =
-        hibernate ? std::numeric_limits<std::uint64_t>::max() : 0ULL;
-    hot_freed = host_->trim_idle_caches(target_bytes);
+    if (hibernate) {
+      hot_freed =
+          host_->trim_idle_caches(std::numeric_limits<std::uint64_t>::max());
+    } else {
+      const auto hot_rep = host_->clear_all_hot_caches(include_pinned);
+      hot_freed = hot_rep.freed_bytes;
+      hot_evicted = hot_rep.evicted_entries;
+    }
   }
 
   std::uint64_t cold_freed = 0ULL;
@@ -3058,13 +3064,30 @@ MivControlPlane::handle_cache_clear(const MivControlRequest &req) {
     cold_deleted = cold_rep.cold_quota_evicted_sessions;
   }
 
+  std::uint64_t vision_freed = 0ULL;
+  std::uint64_t vision_evicted = 0ULL;
+  if (scope == "vision" || scope == "all") {
+    if (vision_preprocess_clear_fn_) {
+      const auto pre_res = vision_preprocess_clear_fn_();
+      vision_freed += pre_res.freed_bytes;
+      vision_evicted += pre_res.evicted_entries;
+    }
+    const auto feat_rep = host_->clear_all_vision_caches();
+    vision_freed += feat_rep.freed_bytes;
+    vision_evicted += feat_rep.evicted_entries;
+  }
+
   return make_json_response(
-      200, {{"freed_bytes", hot_freed + cold_freed},
+      200, {{"freed_bytes", hot_freed + cold_freed + vision_freed},
             {"hibernate", hibernate},
             {"scope", scope},
+            {"include_pinned", include_pinned},
             {"hot_freed_bytes", hot_freed},
+            {"hot_evicted_entries", hot_evicted},
             {"cold_freed_bytes", cold_freed},
-            {"cold_deleted_sessions", cold_deleted}});
+            {"cold_deleted_sessions", cold_deleted},
+            {"vision_freed_bytes", vision_freed},
+            {"vision_evicted_entries", vision_evicted}});
 }
 
 MivControlResponse
@@ -3638,6 +3661,18 @@ MivControlResponse MivControlPlane::handle_health() const {
   bool captured_primary_lora = false;
   std::size_t healthy_count = 0;
   std::size_t unhealthy_count = 0;
+  std::uint64_t hot_used_bytes = 0;
+  std::uint64_t hot_pinned_bytes = 0;
+  std::uint64_t hot_warm_bytes = 0;
+  std::uint64_t hot_budget_bytes = 0;
+  std::uint64_t hot_elastic_ceiling_bytes = 0;
+  std::uint64_t hot_entries = 0;
+  std::uint64_t hot_pinned_entries = 0;
+  bool any_hot_elastic_enabled = false;
+  std::uint64_t vision_feat_used = 0;
+  std::uint64_t vision_feat_budget = 0;
+  std::uint64_t vision_feat_entries = 0;
+  bool any_has_vision = false;
   for (const auto &m : all_models) {
     try {
       const auto cap = m->router->capacity();
@@ -3655,6 +3690,22 @@ MivControlResponse MivControlPlane::handle_health() const {
       total_lora_adapted_layers += st.lora_adapted_layers;
       total_max_concurrency += cap.max_concurrency;
       total_active += cap.active_requests;
+      hot_used_bytes += st.prefix_cache_used_bytes;
+      hot_pinned_bytes += st.prefix_cache_pinned_bytes;
+      hot_warm_bytes += st.prefix_cache_warm_bytes;
+      hot_budget_bytes += st.prefix_cache_budget_bytes;
+      hot_elastic_ceiling_bytes += st.prefix_cache_elastic_ceiling_bytes;
+      hot_entries += st.prefix_cache_entries;
+      hot_pinned_entries += st.prefix_pinned_entries;
+      if (st.prefix_cache_elastic_enabled) {
+        any_hot_elastic_enabled = true;
+      }
+      if (st.has_vision) {
+        any_has_vision = true;
+      }
+      vision_feat_used += st.vision_feature_cache_used_bytes;
+      vision_feat_budget += st.vision_feature_cache_budget_bytes;
+      vision_feat_entries += st.vision_feature_cache_entries;
       ++healthy_count;
       models_json.push_back({
           {"id", m->id},
@@ -3671,6 +3722,20 @@ MivControlResponse MivControlPlane::handle_health() const {
           {"lora_mode", st.lora_mode},
           {"lora_buffer_bytes", st.lora_buffer_bytes},
           {"lora_adapted_layers", st.lora_adapted_layers},
+          {"prefix_cache_used_bytes", st.prefix_cache_used_bytes},
+          {"prefix_cache_pinned_bytes", st.prefix_cache_pinned_bytes},
+          {"prefix_cache_warm_bytes", st.prefix_cache_warm_bytes},
+          {"prefix_cache_budget_bytes", st.prefix_cache_budget_bytes},
+          {"prefix_cache_elastic_ceiling_bytes",
+           st.prefix_cache_elastic_ceiling_bytes},
+          {"prefix_cache_entries", st.prefix_cache_entries},
+          {"prefix_pinned_entries", st.prefix_pinned_entries},
+          {"prefix_cache_elastic_enabled", st.prefix_cache_elastic_enabled},
+          {"vision_feature_cache_used_bytes",
+           st.vision_feature_cache_used_bytes},
+          {"vision_feature_cache_budget_bytes",
+           st.vision_feature_cache_budget_bytes},
+          {"vision_feature_cache_entries", st.vision_feature_cache_entries},
       });
       add_runtime_settings(models_json.back(), st);
     } catch (const std::exception &err) {
@@ -3779,6 +3844,74 @@ MivControlResponse MivControlPlane::handle_health() const {
       {"free_headroom_bytes", uma_snap.free_headroom_bytes},
       {"release_credit_bytes", uma_snap.release_credit_bytes},
   };
+  const double cfg_hot_budget_gb = host_->shared_prefix_cache_budget_gb();
+  const double cfg_hot_elastic_gb =
+      host_->shared_prefix_cache_elastic_max_gb();
+  const std::uint64_t cfg_hot_budget_bytes =
+      cfg_hot_budget_gb > 0.0
+          ? static_cast<std::uint64_t>(cfg_hot_budget_gb *
+                                       static_cast<double>(1ULL << 30))
+          : 0ULL;
+  const std::uint64_t cfg_hot_elastic_bytes =
+      cfg_hot_elastic_gb > 0.0
+          ? static_cast<std::uint64_t>(cfg_hot_elastic_gb *
+                                       static_cast<double>(1ULL << 30))
+          : 0ULL;
+  const std::uint64_t eff_hot_budget =
+      (hot_budget_bytes > 0ULL || healthy_count > 0U) ? hot_budget_bytes
+                                                      : cfg_hot_budget_bytes;
+  const char *hot_elastic_mode =
+      (eff_hot_budget == 0ULL || std::fabs(cfg_hot_elastic_gb) <= 1e-9 ||
+       (cfg_hot_elastic_gb > 0.0 && cfg_hot_budget_gb > 0.0 &&
+        cfg_hot_elastic_gb <= cfg_hot_budget_gb + 1e-9))
+          ? "off"
+          : (cfg_hot_elastic_gb > 0.0 ? "manual" : "auto");
+  std::uint64_t eff_hot_elastic_ceiling = hot_elastic_ceiling_bytes;
+  if (healthy_count == 0U && eff_hot_budget > 0ULL) {
+    if (std::string_view(hot_elastic_mode) == "manual") {
+      eff_hot_elastic_ceiling =
+          std::max(eff_hot_budget, cfg_hot_elastic_bytes);
+    } else if (std::string_view(hot_elastic_mode) == "auto") {
+      eff_hot_elastic_ceiling = std::max(
+          eff_hot_budget,
+          std::min<std::uint64_t>(
+              std::max<std::uint64_t>(eff_hot_budget * 3ULL, 24ULL << 30),
+              40ULL << 30));
+    } else {
+      eff_hot_elastic_ceiling = eff_hot_budget;
+    }
+  }
+  Json hot_cache_json = {
+      {"enabled", eff_hot_budget > 0ULL},
+      {"elastic_enabled", healthy_count > 0U
+                              ? any_hot_elastic_enabled
+                              : (std::string_view(hot_elastic_mode) != "off")},
+      {"elastic_mode", hot_elastic_mode},
+      {"configured_budget_bytes", cfg_hot_budget_bytes},
+      {"configured_elastic_max_bytes", cfg_hot_elastic_bytes},
+      {"used_bytes", hot_used_bytes},
+      {"pinned_bytes", hot_pinned_bytes},
+      {"warm_bytes", hot_warm_bytes},
+      {"budget_bytes", eff_hot_budget},
+      {"elastic_ceiling_bytes", eff_hot_elastic_ceiling},
+      {"entries", hot_entries},
+      {"pinned_entries", hot_pinned_entries},
+  };
+  const VisionPreprocessCacheStats pre_vision =
+      vision_preprocess_stats_fn_ ? vision_preprocess_stats_fn_()
+                                  : VisionPreprocessCacheStats{};
+  Json vision_cache_json = {
+      {"has_vision_model", any_has_vision},
+      {"used_bytes", pre_vision.used_bytes + vision_feat_used},
+      {"budget_bytes", pre_vision.budget_bytes + vision_feat_budget},
+      {"entries", pre_vision.entries + vision_feat_entries},
+      {"preprocess_used_bytes", pre_vision.used_bytes},
+      {"preprocess_budget_bytes", pre_vision.budget_bytes},
+      {"preprocess_entries", pre_vision.entries},
+      {"feature_used_bytes", vision_feat_used},
+      {"feature_budget_bytes", vision_feat_budget},
+      {"feature_entries", vision_feat_entries},
+  };
   const int http_status = unhealthy_count == 0 ? 200 : 503;
   const char *health_status =
       unhealthy_count == 0 ? "ok"
@@ -3799,6 +3932,8 @@ MivControlResponse MivControlPlane::handle_health() const {
        {"admission_paused", host_->admission_paused()},
        {"memory_budget_bytes", host_->effective_memory_budget_bytes()},
        {"memory_pressure", std::move(memory_pressure_json)},
+       {"hot_cache", std::move(hot_cache_json)},
+       {"vision_cache", std::move(vision_cache_json)},
        {"ssd_cache_pool",
         ssd_cache_pool_snapshot_json(host_->ssd_cache_pool_snapshot())},
        {"lora_adapter", primary_lora_adapter},

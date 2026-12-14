@@ -1862,6 +1862,121 @@ void regression_kv_reap_and_ttl(const std::filesystem::path &fixtures,
   std::error_code ec;
   std::filesystem::remove_all(nvme_dir, ec);
 }
+
+void regression_l1_elastic_and_clear(const std::filesystem::path &fixtures,
+                                     const std::filesystem::path &libraries) {
+  const auto now_ns =
+      std::chrono::steady_clock::now().time_since_epoch().count();
+  const auto nvme_dir = std::filesystem::temp_directory_path() /
+                        ("omlx_m5_p08_l1_clear_" + std::to_string(now_ns));
+  std::filesystem::create_directories(nvme_dir);
+  try {
+    const auto root = fixtures / "affine";
+    const auto art = ArtifactModel::open(root / "model.omlxm5", true);
+    const auto cfg = load_qwen_model_config(root / "source/config.json");
+    auto ctx = MetalContext::create();
+    auto w = materialize_model(art, plan_model_materialization(art, ctx), ctx);
+    auto l = build_qwen_layer_catalog(art, cfg, 1024, 64);
+    QwenForward probe_prog(ctx, w, l, cfg, 1024, libraries);
+    static_cast<void>(probe_prog.run(prompt(16, 7)));
+    const auto one_entry =
+        probe_prog.checkpoint_bytes() + 16 * 4 + std::uint64_t(cfg.vocab_size) * 2 + 1024;
+
+    auto arb = std::make_shared<UmaMemoryArbiter>(512ULL << 20);
+    auto opts = options(fixtures, libraries, true);
+    opts.uma_arbiter = arb;
+    // Budget ~= 2 entries; guaranteed SharedPinned cap = budget / 2 (~1 entry).
+    const std::uint64_t budget_bytes = one_entry * 2 + 256ULL;
+    opts.path_overrides["prefix_cache_bytes"] = std::to_string(budget_bytes);
+    opts.path_overrides["prefix_cache_strict_cap"] = "0";
+    opts.path_overrides["prefix_cache_elastic_max_bytes"] =
+        std::to_string(64ULL << 20);
+    opts.kvmem_volumes = {LoadOptions::NvmeVolumeSpec{
+        .disk_path = nvme_dir.string(),
+        .disk_gb = 1.0,
+        .priority = 0U,
+        .enabled = true,
+    }};
+    opts.kvmem_disk_gb = 1.0;
+    opts.prefix_cache_nvme_spill = true;
+    opts.prefix_cache_persist_on_shutdown = false;
+
+    auto eng = Engine::create(opts);
+    const auto st0 = eng->stats();
+    require(st0.prefix_cache_elastic_enabled &&
+                st0.prefix_cache_budget_bytes == budget_bytes &&
+                st0.prefix_cache_elastic_ceiling_bytes > budget_bytes,
+            "L1 StatsReport must expose live elastic budget and ceiling");
+
+    auto run_pinned = [&](std::uint32_t seed) {
+      SubmitRequest req;
+      for (auto t : prompt(16, seed)) {
+        req.prompt_tokens.push_back(std::int32_t(t));
+      }
+      req.max_new_tokens = 2;
+      req.checkpoint_targets.push_back(PrefixCheckpointTarget{
+          .token_offset = 12U,
+          .kind = PrefixCheckpointKind::SharedPinned,
+          .pin = true,
+      });
+      static_cast<void>(run(*eng, req));
+    };
+    run_pinned(1001U);
+    run_pinned(2002U);
+    run_pinned(3003U);
+
+    const auto st1 = eng->stats();
+    require(st1.prefix_cache_pinned_bytes <= st1.prefix_cache_budget_bytes / 2ULL,
+            "SharedPinned resident bytes must stay anchored to guaranteed budget/2 even with elastic expansion");
+    require(st1.prefix_cache_used_bytes ==
+                st1.prefix_cache_pinned_bytes + st1.prefix_cache_warm_bytes &&
+                st1.prefix_cache_entries >= 2ULL &&
+                st1.prefix_pinned_entries >= 1ULL &&
+                st1.prefix_pinned_entries < 3ULL,
+            "L1 StatsReport live pinned/warm split and entry counts mismatch");
+
+    // clear_hot_cache(include_pinned=false) removes warm entries while preserving SharedPinned.
+    const auto clr_warm = eng->clear_hot_cache(/*include_pinned=*/false);
+    const auto st2 = eng->stats();
+    require(clr_warm.evicted_entries >= 1ULL &&
+                st2.prefix_cache_warm_bytes == 0ULL &&
+                st2.prefix_pinned_entries == st1.prefix_pinned_entries &&
+                st2.prefix_cache_pinned_bytes > 0ULL,
+            "clear_hot_cache(false) must clear warm cache while preserving SharedPinned");
+
+    // clear_hot_cache(include_pinned=true) removes SharedPinned too without archiving to L2 NVMe.
+    const auto clr_all = eng->clear_hot_cache(/*include_pinned=*/true);
+    const auto st3 = eng->stats();
+    const auto cold_after_clear = eng->reap_kv_cache(KvCacheReapRequest{});
+    require(clr_all.evicted_entries >= 1ULL &&
+                st3.prefix_cache_used_bytes == 0ULL &&
+                st3.prefix_cache_pinned_bytes == 0ULL &&
+                st3.prefix_cache_warm_bytes == 0ULL &&
+                st3.prefix_cache_entries == 0ULL &&
+                st3.prefix_pinned_entries == 0ULL &&
+                cold_after_clear.cold_used_bytes_after == 0ULL,
+            "clear_hot_cache(true) must empty SharedPinned + warm without spilling to NVMe");
+
+    // Re-insert a SharedPinned entry and confirm hard synchronous UMA reclaim can evict it.
+    run_pinned(4004U);
+    require(eng->stats().prefix_pinned_entries >= 1ULL,
+            "expected SharedPinned entry before hard UMA reclaim check");
+    const std::uint64_t reclaimed =
+        arb->reclaim_warm(64ULL << 20, /*respect_guaranteed_floor=*/false);
+    require(reclaimed > 0ULL &&
+                eng->stats().prefix_pinned_entries == 0ULL &&
+                eng->stats().prefix_cache_used_bytes == 0ULL,
+            "hard synchronous UmaMemoryArbiter::reclaim_warm must evict unleased SharedPinned");
+
+    eng->shutdown();
+  } catch (...) {
+    std::error_code ec;
+    std::filesystem::remove_all(nvme_dir, ec);
+    throw;
+  }
+  std::error_code ec;
+  std::filesystem::remove_all(nvme_dir, ec);
+}
 } // namespace
 int main(int argc, char **argv) {
   try {
@@ -1878,6 +1993,7 @@ int main(int argc, char **argv) {
     regression_mivr1_and_mivr2(argv[1], argv[2]);
     regression_phase3_runtime(argv[1], argv[2]);
     regression_kv_reap_and_ttl(argv[1], argv[2]);
+    regression_l1_elastic_and_clear(argv[1], argv[2]);
     std::cout << "P08 complete checkpoint, multi-entry LRU, cross-seed hits, DFlash and rolling multi-turn passed\n";
     return 0;
   } catch (const std::exception &error) {

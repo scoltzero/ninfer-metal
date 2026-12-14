@@ -58,6 +58,52 @@ final class CoreService: ObservableObject {
     private var inFlightRefresh: (version: Int, task: Task<Void, Never>)?
     private var lastSample: (time: TimeInterval, tokens: Double)?
     private static let defaultsKey = "coreSettings"
+    static let kvmemAutoMigrationKey = "kvmemDiskGbMigratedToSharedPoolAutoV1"
+
+    static func migrateLegacyKvMemDiskGbToAuto(_ models: [MIVLibraryModel], defaults: UserDefaults) -> [MIVLibraryModel] {
+        guard !defaults.bool(forKey: kvmemAutoMigrationKey) else { return models }
+        func isAutoKvMem(_ raw: String) -> Bool {
+            let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+            if trimmed.isEmpty || trimmed.lowercased() == "auto" { return true }
+            if let v = Double(trimmed), abs(v + 1.0) <= 1e-9 { return true }
+            return false
+        }
+
+        var updatedModels = models
+        var changedModels = false
+        for idx in updatedModels.indices {
+            if let raw = updatedModels[idx].engine["kvmem_disk_gb"], !isAutoKvMem(raw) {
+                updatedModels[idx].engine["kvmem_disk_gb"] = "-1"
+                changedModels = true
+            }
+            for pIdx in updatedModels[idx].modelProfiles.indices {
+                if let raw = updatedModels[idx].modelProfiles[pIdx].engine["kvmem_disk_gb"], !isAutoKvMem(raw) {
+                    updatedModels[idx].modelProfiles[pIdx].engine["kvmem_disk_gb"] = "-1"
+                    changedModels = true
+                }
+            }
+        }
+        if changedModels, let encoded = try? JSONEncoder().encode(updatedModels) {
+            defaults.set(encoded, forKey: "modelLibrary")
+        }
+
+        if let presetData = defaults.data(forKey: MIVModelPresetStore.defaultsKey),
+           var globalPresets = try? JSONDecoder().decode([MIVCustomConfigPreset].self, from: presetData) {
+            var changedPresets = false
+            for idx in globalPresets.indices {
+                if let raw = globalPresets[idx].engine["kvmem_disk_gb"], !isAutoKvMem(raw) {
+                    globalPresets[idx].engine["kvmem_disk_gb"] = "-1"
+                    changedPresets = true
+                }
+            }
+            if changedPresets, let encodedPresets = try? JSONEncoder().encode(globalPresets) {
+                defaults.set(encodedPresets, forKey: MIVModelPresetStore.defaultsKey)
+            }
+        }
+
+        defaults.set(true, forKey: kvmemAutoMigrationKey)
+        return updatedModels
+    }
 
     init(defaults: UserDefaults = .standard, executable: URL? = nil) {
         self.defaults = defaults
@@ -67,9 +113,10 @@ final class CoreService: ObservableObject {
         } ?? MIVFallbackPolicy()
         self.explicitExecutable = executable
         self.globalGeneration = defaults.dictionary(forKey: "globalGeneration") as? [String:String] ?? [:]
-        self.modelLibrary = defaults.data(forKey: "modelLibrary").flatMap {
+        let loadedModels = defaults.data(forKey: "modelLibrary").flatMap {
             try? JSONDecoder().decode([MIVLibraryModel].self, from: $0).map(\.migratingLegacyANE)
         } ?? []
+        self.modelLibrary = Self.migrateLegacyKvMemDiskGbToAuto(loadedModels, defaults: defaults)
         settings = defaults.data(forKey: Self.defaultsKey)
             .flatMap { try? JSONDecoder().decode(CoreSettings.self, from: $0) } ?? CoreSettings()
         auxService.onCoreSync = { [weak self] reg in
@@ -862,9 +909,30 @@ extension CoreService {
             }
             lines.append("auto_restore_cooldown_seconds = \(max(0, mgmt.autoRestoreCooldownSeconds))")
         }
-        if let prefixGB = mgmt.prefixBudget ?? MIVManagementSettings.parseSizeGB(mgmt.hotCacheMaxSize),
-           mgmt.prefixEnabled != false {
-            lines.append(String(format: "prefix_cache_gb = %.2f", prefixGB))
+        let effectiveHotBudget: Double? = (mgmt.prefixEnabled == false)
+            ? 0.0
+            : (mgmt.prefixBudget ?? MIVManagementSettings.parseSizeGB(mgmt.hotCacheMaxSize))
+        if let prefixGB = effectiveHotBudget {
+            if prefixGB <= 0 {
+                lines.append("rolling_prefix_cache = false")
+                lines.append("prefix_cache_gb = 0")
+                lines.append("prefix_cache_elastic_max_gb = 0")
+            } else {
+                lines.append("rolling_prefix_cache = true")
+                lines.append(String(format: "prefix_cache_gb = %.2f", prefixGB))
+                let elastic = MIVManagementSettings.parseElasticMaxGB(mgmt.hotCacheElasticMaxSize)
+                if elastic.valid {
+                    if let maxGB = elastic.valueGB {
+                        if maxGB == 0 {
+                            lines.append("prefix_cache_elastic_max_gb = 0")
+                        } else {
+                            lines.append(String(format: "prefix_cache_elastic_max_gb = %.2f", maxGB))
+                        }
+                    } else {
+                        lines.append("prefix_cache_elastic_max_gb = \"auto\"")
+                    }
+                }
+            }
         }
         lines.append("chunked_prefill = \(mgmt.chunkedPrefill ? "true" : "false")")
         lines.append("prefill_workspace_mode = \"\(mgmt.prefillWorkspaceMode)\"")
@@ -1341,16 +1409,28 @@ final class ManagedOutputTail {
 }
 
 extension CoreService {
-    func clearRuntimeCache(scope: String, includePinned: Bool = false) async throws -> CoreCacheClearResult {
-        try await adminConnection().clearCache(scope: scope, includePinned: includePinned)
+    func clearRuntimeCache(scope: String, includePinned: Bool = true) async throws -> CoreCacheClearResult {
+        if settings.mode == .managed {
+            return try await adminConnection().clearCache(scope: scope, includePinned: includePinned)
+        }
+        guard let base = browserURL else { throw CoreFailure("服务地址无效。") }
+        return try await CoreConnection(base: base, key: apiKey).clearCache(scope: scope, includePinned: includePinned)
     }
 
     func reapSsdCache() async throws -> CoreCacheReapResponse {
-        try await adminConnection().reapCache()
+        if settings.mode == .managed {
+            return try await adminConnection().reapCache()
+        }
+        guard let base = browserURL else { throw CoreFailure("服务地址无效。") }
+        return try await CoreConnection(base: base, key: apiKey).reapCache()
     }
 
     func fetchStorageVolumes() async throws -> CoreStorageVolumesResponse {
-        try await adminConnection().storageVolumes()
+        if settings.mode == .managed {
+            return try await adminConnection().storageVolumes()
+        }
+        guard let base = browserURL else { throw CoreFailure("服务地址无效。") }
+        return try await CoreConnection(base: base, key: apiKey).storageVolumes()
     }
 
     func cancelActiveRequest(id: String) async throws {

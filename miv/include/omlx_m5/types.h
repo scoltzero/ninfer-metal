@@ -811,6 +811,13 @@ struct StatsReport {
   std::uint64_t spec_search_probe_rounds = 0;
   std::uint64_t prefix_shared_hits = 0;
   std::uint64_t prefix_pinned_entries = 0;
+  std::uint64_t prefix_cache_used_bytes = 0;
+  std::uint64_t prefix_cache_pinned_bytes = 0;
+  std::uint64_t prefix_cache_warm_bytes = 0;
+  std::uint64_t prefix_cache_budget_bytes = 0;
+  std::uint64_t prefix_cache_elastic_ceiling_bytes = 0;
+  std::uint64_t prefix_cache_entries = 0;
+  bool prefix_cache_elastic_enabled = false;
   std::uint64_t contended_prefill_chunks = 0;
   std::uint64_t packed_batch_calls = 0;
   std::uint64_t packed_batch_tokens = 0;
@@ -897,6 +904,9 @@ struct StatsReport {
   bool has_vision = false;
   std::int64_t vision_max_pixels = 0;
   std::uint64_t vision_weight_bytes = 0;
+  std::uint64_t vision_feature_cache_used_bytes = 0;
+  std::uint64_t vision_feature_cache_budget_bytes = 0;
+  std::uint64_t vision_feature_cache_entries = 0;
   std::int32_t image_token_id = -1;
   std::int32_t vision_start_token_id = -1;
   std::int32_t vision_end_token_id = -1;

@@ -35,6 +35,7 @@
 #include <ranges>
 #include <stdexcept>
 #include <string_view>
+#include <thread>
 #include <utility>
 #include <vector>
 
@@ -1320,17 +1321,40 @@ public:
     const bool explicit_strict_cap =
         strict_cap_it != options.path_overrides.end() &&
         strict_cap_it->second == "1";
+    elastic_prefix_max_bytes_manual = 0ULL;
+    bool elastic_override_forces_strict = false;
+    if (const auto em_it =
+            options.path_overrides.find("prefix_cache_elastic_max_bytes");
+        em_it != options.path_overrides.end() && !em_it->second.empty()) {
+      std::uint64_t parsed_em = 0ULL;
+      const auto &em_txt = em_it->second;
+      const auto [em_end, em_err] = std::from_chars(
+          em_txt.data(), em_txt.data() + em_txt.size(), parsed_em);
+      if (em_err != std::errc{} || em_end != em_txt.data() + em_txt.size() ||
+          parsed_em > (256ULL << 30)) {
+        throw std::invalid_argument(
+            "prefix_cache_elastic_max_bytes must be 0..256GiB");
+      }
+      if (parsed_em == 0ULL || parsed_em <= cache_budget_bytes) {
+        elastic_override_forces_strict = true;
+      } else {
+        elastic_prefix_max_bytes_manual = parsed_em;
+      }
+    }
     strict_prefix_cap =
-        explicit_strict_cap ||
+        explicit_strict_cap || elastic_override_forces_strict ||
         (!explicit_elastic_opt_in && cache_budget_bytes > 0ULL &&
          options.path_overrides.contains("prefix_cache_bytes"));
     prefix_cache.set_elastic_headroom_provider(
         [this]() noexcept -> std::uint64_t {
-          if (uma_arbiter == nullptr || uma_gauges == nullptr) {
+          if (uma_arbiter == nullptr || uma_gauges == nullptr ||
+              cache_budget_bytes == 0ULL) {
             return 0ULL;
           }
           const auto snap = uma_arbiter->snapshot();
-          if (snap.above_high_watermark) {
+          if (snap.above_high_watermark ||
+              (snap.host_guard_enabled &&
+               snap.pressure_level != UmaPressureLevel::Ok)) {
             return 0ULL;
           }
           const std::uint64_t used =
@@ -1340,13 +1364,47 @@ public:
               uma_gauges->prefix_warm_bytes.load(std::memory_order_relaxed);
           const std::uint64_t other_used =
               (used > prefix_cur) ? (used - prefix_cur) : 0ULL;
-          const std::uint64_t max_prefix_at_hwm =
-              (snap.high_watermark_bytes > other_used)
-                  ? (snap.high_watermark_bytes - other_used)
+          const std::uint64_t wm_cap =
+              (snap.low_watermark_bytes > 0ULL) ? snap.low_watermark_bytes
+                                                : snap.high_watermark_bytes;
+          std::uint64_t safe_spare =
+              (wm_cap > other_used) ? (wm_cap - other_used) : 0ULL;
+          if (snap.host_guard_enabled) {
+            const std::uint64_t kv_cushion = snap.effective_budget_bytes / 10ULL;
+            const std::uint64_t host_usable =
+                (snap.host_free_headroom_bytes > kv_cushion)
+                    ? (snap.host_free_headroom_bytes - kv_cushion)
+                    : 0ULL;
+            const std::uint64_t host_cap =
+                (host_usable <=
+                 std::numeric_limits<std::uint64_t>::max() - prefix_cur)
+                    ? (prefix_cur + host_usable)
+                    : std::numeric_limits<std::uint64_t>::max();
+            safe_spare = std::min(safe_spare, host_cap);
+          }
+          if (safe_spare <= cache_budget_bytes) {
+            return 0ULL;
+          }
+          const std::uint64_t spare_above_floor =
+              safe_spare - cache_budget_bytes;
+          if (elastic_prefix_max_bytes_manual > cache_budget_bytes) {
+            const std::uint64_t manual_extra =
+                elastic_prefix_max_bytes_manual - cache_budget_bytes;
+            return std::min(manual_extra, spare_above_floor);
+          }
+          const std::uint64_t floor_x3 =
+              (cache_budget_bytes <=
+               std::numeric_limits<std::uint64_t>::max() / 3ULL)
+                  ? (cache_budget_bytes * 3ULL)
+                  : std::numeric_limits<std::uint64_t>::max();
+          const std::uint64_t auto_ceiling =
+              std::min<std::uint64_t>(
+                  std::max<std::uint64_t>(floor_x3, 24ULL << 30), 40ULL << 30);
+          const std::uint64_t auto_extra_cap =
+              (auto_ceiling > cache_budget_bytes)
+                  ? (auto_ceiling - cache_budget_bytes)
                   : 0ULL;
-          return (max_prefix_at_hwm > cache_budget_bytes)
-                     ? (max_prefix_at_hwm - cache_budget_bytes)
-                     : 0ULL;
+          return std::min(spare_above_floor / 2ULL, auto_extra_cap);
         },
         strict_prefix_cap);
     think_token_ids = resolve_think_token_ids(model_dir, config, options);
@@ -4518,7 +4576,16 @@ public:
     std::uint64_t freed_total = 0ULL;
     {
       // The owner may be copying a hot payload with the metadata lock open.
+      // For synchronous pressure/load reclaim off-owner, retry briefly so a
+      // concurrent payload copy doesn't silently skip reclaim with 0 freed.
       std::unique_lock payload_lock(prefix_payload_mutex, std::try_to_lock);
+      if (!payload_lock.owns_lock() && !async_allowed &&
+          !is_on_owner_thread()) {
+        for (int retry = 0; retry < 50 && !payload_lock.owns_lock(); ++retry) {
+          std::this_thread::sleep_for(std::chrono::microseconds(500));
+          payload_lock.try_lock();
+        }
+      }
       if (payload_lock.owns_lock()) {
         std::scoped_lock cache_lock(prefix_cache_mutex);
         auto [evicted, freed_pref] = prefix_cache.reclaim_for_uma_pressure(
@@ -4635,6 +4702,7 @@ public:
   std::uint64_t rigid_model_and_workspace_bytes = 0;
   std::uint64_t kv_per_page_all_layers_bytes = 0;
   bool strict_prefix_cap = false;
+  std::uint64_t elastic_prefix_max_bytes_manual = 0;
   std::atomic<std::uint64_t> pending_l1_reclaim_bytes_{0};
   std::atomic<bool> has_owner_thread_id_{false};
   std::atomic<std::thread::id> owner_thread_id_{};
@@ -4723,14 +4791,32 @@ public:
     }
   }
 
-  std::uint64_t clear() {
+  struct Snapshot {
+    std::uint64_t used_bytes = 0;
+    std::uint64_t budget_bytes = 0;
+    std::uint64_t entries = 0;
+  };
+
+  [[nodiscard]] Snapshot snapshot() const {
     std::lock_guard<std::mutex> lock(mu_);
+    return Snapshot{
+        .used_bytes = total_bytes_,
+        .budget_bytes = max_bytes_,
+        .entries = map_.size(),
+    };
+  }
+
+  std::pair<std::uint64_t, std::uint64_t> clear_with_counts() {
+    std::lock_guard<std::mutex> lock(mu_);
+    const std::uint64_t evicted = map_.size();
     const std::uint64_t freed = total_bytes_;
     map_.clear();
     lru_.clear();
     total_bytes_ = 0U;
-    return freed;
+    return {evicted, freed};
   }
+
+  std::uint64_t clear() { return clear_with_counts().second; }
 
 private:
   struct Entry {
@@ -4742,7 +4828,7 @@ private:
   std::size_t total_bytes_ = 0U;
   std::list<Entry> lru_;
   std::unordered_map<Key, typename std::list<Entry>::iterator, KeyHash> map_;
-  std::mutex mu_;
+  mutable std::mutex mu_;
 };
 
   std::unique_ptr<QwenVisionEngine> vision_engine;
@@ -7282,11 +7368,16 @@ public:
             ? (used + chunk_kv_bytes)
             : std::numeric_limits<std::uint64_t>::max();
     if (snap.warm_reclaimable_bytes > 0ULL &&
-        (snap.above_high_watermark || projected > snap.high_watermark_bytes)) {
+        (snap.above_high_watermark || projected > snap.high_watermark_bytes ||
+         (snap.host_guard_enabled &&
+          snap.pressure_level != UmaPressureLevel::Ok))) {
       if (in_flight_prefill_.has_value() || in_flight_mtp_prime_.has_value()) {
         flush_in_flight_prefill(had_active_decodes);
       }
-      const bool hard_breach = (projected > snap.effective_budget_bytes);
+      const bool hard_breach =
+          (projected > snap.effective_budget_bytes) ||
+          (snap.host_guard_enabled &&
+           snap.pressure_level >= UmaPressureLevel::Hard);
       const std::uint64_t target_total =
           std::max(snap.pinned_bytes, snap.low_watermark_bytes);
       const std::uint64_t need_warm =
@@ -14831,8 +14922,9 @@ void NativeBackend::populate_stats(StatsReport &stats) const {
   if (ar_program_ != nullptr && ar_program_->uma_arbiter != nullptr) {
     uma_snap = ar_program_->uma_arbiter->snapshot();
   }
-  std::scoped_lock lock(stats_mutex_);
-  stats.backend_kind = backend_stats_.backend_kind;
+  {
+    std::scoped_lock lock(stats_mutex_);
+    stats.backend_kind = backend_stats_.backend_kind;
   if (ar_program_->slot_speculative) {
     stats.speculative_backend = "dflash2";
     stats.max_draft_tokens = ar_program_->slot_dflash_draft_tokens;
@@ -15063,6 +15155,30 @@ void NativeBackend::populate_stats(StatsReport &stats) const {
       stats.vision_weight_bytes = ar_program_->vision_engine->weight_bytes();
     }
   }
+  }
+  if (ar_program_ != nullptr) {
+    std::scoped_lock cache_lock(ar_program_->prefix_cache_mutex);
+    const auto [pin_b, warm_b] =
+        ar_program_->prefix_cache.split_pinned_and_warm_bytes();
+    stats.prefix_cache_used_bytes = ar_program_->prefix_cache.cached_bytes();
+    stats.prefix_cache_pinned_bytes = pin_b;
+    stats.prefix_cache_warm_bytes = warm_b;
+    stats.prefix_cache_budget_bytes =
+        ar_program_->prefix_cache.budget_bytes();
+    stats.prefix_cache_elastic_ceiling_bytes =
+        ar_program_->prefix_cache.elastic_ceiling_bytes();
+    stats.prefix_cache_entries = ar_program_->prefix_cache.size();
+    stats.prefix_pinned_entries = ar_program_->prefix_cache.pinned_count();
+    stats.prefix_cache_elastic_enabled =
+        (!ar_program_->strict_prefix_cap &&
+         ar_program_->cache_budget_bytes > 0ULL &&
+         ar_program_->uma_arbiter != nullptr);
+    const auto vsnap = ar_program_->vision_feature_cache.snapshot();
+    stats.vision_feature_cache_used_bytes = vsnap.used_bytes;
+    stats.vision_feature_cache_budget_bytes =
+        ar_program_->vision_engine != nullptr ? vsnap.budget_bytes : 0ULL;
+    stats.vision_feature_cache_entries = vsnap.entries;
+  }
 }
 
 std::uint64_t NativeBackend::resident_memory_bytes() const {
@@ -15217,6 +15333,89 @@ TrimCacheReport NativeBackend::trim_cache(std::uint64_t target_free_bytes) {
   return TrimCacheReport{
       .freed_bytes = std::max<std::uint64_t>(freed_alloc, freed_cached),
       .resident_bytes = after_alloc,
+      .evicted_entries = evicted,
+  };
+}
+
+TrimCacheReport NativeBackend::clear_hot_cache(bool include_pinned) {
+  assert_owner();
+  if (!ar_program_ || !ar_program_->program) {
+    return {};
+  }
+  auto &owner = *ar_program_;
+  const std::uint64_t before_alloc = owner.context.context_allocated_bytes();
+  auto prog_at = [&owner](std::size_t s) -> QwenForward & {
+    return owner.program_at(s);
+  };
+  std::uint64_t evicted = 0;
+  std::uint64_t freed_cached = 0;
+  std::uint64_t pinned_after = 0;
+  {
+    prefix_detail::PayloadLock cache_lock(
+        owner.prefix_payload_mutex, owner.prefix_cache_mutex,
+        "clear_hot_cache", 0ULL);
+    std::tie(evicted, freed_cached) =
+        owner.prefix_cache.clear_hot_entries(include_pinned, prog_at);
+    pinned_after = owner.prefix_cache.pinned_count();
+    owner.refresh_prefix_uma_accounting_locked();
+  }
+  if (owner.blend_cache && owner.blend_cache->enabled()) {
+    freed_cached += owner.blend_cache->trim_to_bytes(0);
+  }
+  {
+    std::scoped_lock occ_lock(owner.uma_reclaim_mutex);
+    for (std::size_t s = 0; s < owner.occupied.size(); ++s) {
+      if (owner.occupied[s]) {
+        continue;
+      }
+      owner.program_at(s).reset();
+      if (s < owner.slot_dflash_prefix.size()) {
+        owner.slot_dflash_prefix[s] = {};
+      }
+      if (s < owner.slot_mtp_post_frontier.size()) {
+        owner.slot_mtp_think_frontier[s].clear();
+        owner.slot_mtp_post_frontier[s].clear();
+      }
+      if (s < owner.slot_rolling_think_anchor_ids.size()) {
+        owner.slot_rolling_think_anchor_ids[s] = 0ULL;
+        owner.slot_rolling_post_ids[s] = 0ULL;
+      }
+      if (auto *df = owner.draft_at(s)) {
+        df->reset();
+      }
+      if (auto *mt = owner.mtp_at(s)) {
+        mt->reset();
+      }
+    }
+  }
+  owner.program->trim_uma_checkpoint_pool(0U);
+  owner.refresh_slot_kv_uma_accounting();
+  const std::uint64_t after_alloc = owner.context.context_allocated_bytes();
+  const std::uint64_t freed_alloc =
+      (before_alloc > after_alloc) ? (before_alloc - after_alloc) : 0ULL;
+  {
+    std::scoped_lock lock(stats_mutex_);
+    if (evicted > 0) {
+      backend_stats_.prefix_evictions += evicted;
+    }
+    backend_stats_.prefix_pinned_entries = pinned_after;
+  }
+  return TrimCacheReport{
+      .freed_bytes = std::max<std::uint64_t>(freed_alloc, freed_cached),
+      .resident_bytes = after_alloc,
+      .evicted_entries = evicted,
+  };
+}
+
+TrimCacheReport NativeBackend::clear_vision_cache() {
+  assert_owner();
+  if (!ar_program_) {
+    return {};
+  }
+  const auto [evicted, freed] = ar_program_->vision_feature_cache.clear_with_counts();
+  return TrimCacheReport{
+      .freed_bytes = freed,
+      .resident_bytes = ar_program_->context.context_allocated_bytes(),
       .evicted_entries = evicted,
   };
 }

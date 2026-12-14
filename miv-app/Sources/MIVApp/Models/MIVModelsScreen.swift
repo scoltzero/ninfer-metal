@@ -1244,14 +1244,14 @@ private struct MIVModelSettings: View {
         let diskLabel: String
         if isAutoDisk {
             if !effectiveSharedSsdPoolEnabled {
-                diskLabel = "自动 (池已关)"
+                diskLabel = "自动 (共用池已关)"
             } else if let poolGB = effectiveSharedSsdPoolTotalGB {
                 let txt = poolGB.truncatingRemainder(dividingBy: 1) == 0
                     ? String(format: "%.0f", poolGB)
                     : String(format: "%.1f", poolGB)
-                diskLabel = "自动 (≤\(txt) GiB)"
+                diskLabel = "自动 (共用池 ≤\(txt) GiB)"
             } else {
-                diskLabel = "自动 (共享池)"
+                diskLabel = "自动 (共用池)"
             }
         } else {
             diskLabel = "\(trimmedDisk) GiB"
@@ -1262,6 +1262,19 @@ private struct MIVModelSettings: View {
             ? String(localized: "settings.miv.kv_accel.summary.prefix_on", defaultValue: "前缀复用 开")
             : String(localized: "settings.miv.kv_accel.summary.prefix_off", defaultValue: "前缀复用 关")
         return "\(diskLabel) · Top-\(recall) · \(prefixTag)"
+    }
+
+    private var kvmemQuotaRuleCaption: String {
+        if !effectiveSharedSsdPoolEnabled {
+            return "全局 SSD 冷缓存池当前已关闭；请保持 -1（auto）或 0，或先在「性能 → SSD 冷缓存池」启用。"
+        }
+        if let poolGB = effectiveSharedSsdPoolTotalGB {
+            let poolText = poolGB.truncatingRemainder(dividingBy: 1) == 0
+                ? String(format: "%.0f", poolGB)
+                : String(format: "%.1f", poolGB)
+            return "auto (-1) 共用全局 SSD 冷缓存池（总计 \(poolText) GiB）；手动填写不可超过总盘上限 \(poolText) GiB。"
+        }
+        return "auto (-1) 共用全局 SSD 冷缓存池；手动填写不可超过公用池总上限。"
     }
 
     private var ropeSummaryBadge: String {
@@ -2145,11 +2158,17 @@ private struct MIVModelSettings: View {
                 }
             } else if field.id == "kvmem_disk_gb" {
                 let current = value.wrappedValue.trimmingCharacters(in: .whitespacesAndNewlines)
-                let isAuto = current.lowercased() == "auto" || (Double(current).map { abs($0 + 1.0) <= 1e-9 } ?? false)
-                HStack(spacing: 6) {
-                    Button("自动 (-1)") { value.wrappedValue = "-1" }
-                        .buttonStyle(.omlx(isAuto ? .primary : .normal, size: .small))
-                    TextInput(text: value, placeholder: "-1 (自动)", mono: true, suffix: "GiB", width: .controlCompact)
+                let isAuto = current.isEmpty || current.lowercased() == "auto" || (Double(current).map { abs($0 + 1.0) <= 1e-9 } ?? false)
+                VStack(alignment: .trailing, spacing: 4) {
+                    HStack(spacing: 6) {
+                        Button("自动（共用池）") { value.wrappedValue = "-1" }
+                            .buttonStyle(.omlx(isAuto ? .primary : .normal, size: .small))
+                        TextInput(text: value, placeholder: "-1 (自动·共用池)", mono: true, suffix: "GiB", width: .controlCompact)
+                    }
+                    Text(kvmemQuotaRuleCaption)
+                        .font(.omlxText(DesignTokens.FontSize.caption))
+                        .foregroundStyle(theme.textTertiary)
+                        .multilineTextAlignment(.trailing)
                 }
             } else {
                 TextInput(text: value, placeholder: inherited(field, generation: generation), mono: true, width: .controlCompact)

@@ -711,6 +711,14 @@ TrimCacheReport EngineRouter::trim_cache(std::uint64_t target_free_bytes) {
   return backend_->trim_cache(target_free_bytes);
 }
 
+TrimCacheReport EngineRouter::clear_hot_cache(bool include_pinned) {
+  return backend_->clear_hot_cache(include_pinned);
+}
+
+TrimCacheReport EngineRouter::clear_vision_cache() {
+  return backend_->clear_vision_cache();
+}
+
 KvCacheReapReport
 EngineRouter::reap_kv_cache(const KvCacheReapRequest &request) {
   return backend_->reap_kv_cache(request);

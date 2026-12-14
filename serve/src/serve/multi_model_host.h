@@ -200,6 +200,12 @@ public:
   // reported freed.
   std::uint64_t trim_idle_caches(std::uint64_t target_free_bytes);
 
+  // Clears L1 RAM hot prefix caches across all running models (skipping only
+  // entries held by waiting leases, and keeping SharedPinned unless
+  // include_pinned is true) without writing to L2 SSD cold storage.
+  TrimCacheReport clear_all_hot_caches(bool include_pinned = true);
+  TrimCacheReport clear_all_vision_caches();
+
   // Triggers Soft-tier KV hibernation / warm cache trim on idle loaded models
   // (using Module F.3 NVMe offload when kvmem/spill is configured on the model).
   std::uint64_t hibernate_idle_models_for_pressure();
@@ -236,7 +242,15 @@ public:
   [[nodiscard]] double shared_prefix_cache_budget_gb() const noexcept {
     return shared_prefix_cache_budget_gb_.load(std::memory_order_relaxed);
   }
+  void set_shared_prefix_cache_elastic_max_gb(
+      double global_elastic_max_gb) noexcept;
+  [[nodiscard]] double shared_prefix_cache_elastic_max_gb() const noexcept {
+    return shared_prefix_cache_elastic_max_gb_.load(std::memory_order_relaxed);
+  }
   [[nodiscard]] double resolve_effective_prefix_cache_gb(
+      const ModelServeConfig &model_cfg,
+      std::span<const ModelServeConfig> planned_models = {}) const;
+  [[nodiscard]] double resolve_effective_prefix_cache_elastic_max_gb(
       const ModelServeConfig &model_cfg,
       std::span<const ModelServeConfig> planned_models = {}) const;
 
@@ -351,6 +365,7 @@ private:
   std::shared_ptr<omlx::m5::GpuExecutionArbiter> gpu_arbiter_;
   std::shared_ptr<omlx::m5::UmaMemoryArbiter> uma_arbiter_;
   std::atomic<double> shared_prefix_cache_budget_gb_{0.0};
+  std::atomic<double> shared_prefix_cache_elastic_max_gb_{-1.0};
 
   mutable std::mutex models_mutex_;
   std::atomic<std::uint64_t> models_generation_{1ULL};

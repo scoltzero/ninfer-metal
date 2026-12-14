@@ -33,6 +33,8 @@ public:
   [[nodiscard]] std::uint64_t resident_memory_bytes() const;
   [[nodiscard]] std::string gpu_fault_error() const;
   [[nodiscard]] TrimCacheReport trim_cache(std::uint64_t target_free_bytes = 0);
+  [[nodiscard]] TrimCacheReport clear_hot_cache(bool include_pinned = true);
+  [[nodiscard]] TrimCacheReport clear_vision_cache();
   [[nodiscard]] KvCacheReapReport
   reap_kv_cache(const KvCacheReapRequest &request = {});
   [[nodiscard]] KvCacheReapReport clear_cold_cache(bool include_pinned = true);

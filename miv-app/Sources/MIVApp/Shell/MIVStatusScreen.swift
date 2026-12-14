@@ -193,7 +193,14 @@ struct MIVStatusScreen: View {
     @State private var cancellingRequestIDs: Set<String> = []
     @State private var showingClearStatsConfirm = false
     @State private var showingClearHotConfirm = false
+    @State private var showingClearColdConfirm = false
+    @State private var showingClearVisionConfirm = false
+    @State private var hotClearBusy = false
+    @State private var coldClearBusy = false
+    @State private var visionClearBusy = false
     @State private var cacheNotice: String?
+    @State private var coldCacheNotice: String?
+    @State private var visionCacheNotice: String?
     @State private var autoCheckUpdates = MIVManagement.settings.autoCheckUpdates
     @State private var autoDownloadUpdates = MIVManagement.settings.autoDownloadUpdates
     @State private var autoNotifyUpdates = MIVManagement.settings.autoNotifyUpdates
@@ -288,28 +295,11 @@ struct MIVStatusScreen: View {
             .padding(.horizontal, 14)
 
             SectionHeader(String(localized: "status.section.runtime_cache", defaultValue: "Runtime Cache"),
-                          subtitle: MIVManagement.settings.prefixEnabled == false ? "已关闭" : "UMA 统一内存热缓存")
+                          subtitle: "L1 统一内存热缓存 + L2 SSD 冷缓存池 + 视觉缓存")
             ListGroup {
-                Row(label: String(localized: "status.runtime_cache.memory", defaultValue: "Memory Cache")) {
-                    let capGB = MIVManagement.settings.prefixBudget ?? MIVManagementSettings.parseSizeGB(MIVManagement.settings.hotCacheMaxSize) ?? 4.0
-                    Text(String(format: "%.1f GB 预算", capGB))
-                        .font(.omlxMono(DesignTokens.FontSize.callout))
-                }
-                FreeRow(isLast: true) {
-                    HStack(spacing: 8) {
-                        if let cacheNotice {
-                            Text(cacheNotice)
-                                .font(.omlxText(DesignTokens.FontSize.subheadline))
-                                .foregroundStyle(theme.textSecondary)
-                        }
-                        Spacer()
-                        Button(String(localized: "status.runtime_cache.clear_hot", defaultValue: "Clear Memory Cache")) {
-                            showingClearHotConfirm = true
-                        }
-                        .buttonStyle(.omlx(.destructive, size: .small))
-                        .disabled(service.health == nil)
-                    }
-                }
+                runtimeHotCacheRow
+                runtimeColdCacheRow
+                runtimeVisionCacheRow
             }
 
             SectionHeader(String(localized: "status.updates.title", defaultValue: "Updates"))
@@ -375,17 +365,66 @@ struct MIVStatusScreen: View {
             Button(String(localized: "common.cancel", defaultValue: "Cancel"), role: .cancel) {}
         }
         .confirmationDialog(
-            String(localized: "status.confirm.clear_hot", defaultValue: "Clear the in-memory KV cache for all loaded models?"),
+            "清空所有已加载模型的 L1 内存热缓存（包含 SharedPinned 固定前缀）？\n不会删除 L2 SSD 冷缓存，且不会把本次清空的缓存落盘。",
             isPresented: $showingClearHotConfirm,
             titleVisibility: .visible
         ) {
             Button(String(localized: "status.confirm.clear_button", defaultValue: "Clear"), role: .destructive) {
                 Task {
+                    hotClearBusy = true
+                    defer { hotClearBusy = false }
                     do {
-                        let freed = try await service.clearRuntimeCache()
-                        cacheNotice = "已释放内存缓存：\(SystemStatsSampler.formatBytes(UInt64(max(0, freed))))"
+                        let res = try await service.clearRuntimeCache(scope: "hot", includePinned: true)
+                        let freed = UInt64(max(0, res.hotFreedBytes ?? res.freedBytes))
+                        let entries = res.hotEvictedEntries ?? 0
+                        cacheNotice = "已清空内存热缓存：释放 \(SystemStatsSampler.formatBytes(freed))（移除 \(entries) 条）"
+                        await service.refresh()
                     } catch {
                         cacheNotice = error.localizedDescription
+                    }
+                }
+            }
+            Button(String(localized: "common.cancel", defaultValue: "Cancel"), role: .cancel) {}
+        }
+        .confirmationDialog(
+            "清空共享 SSD 冷缓存池（包含固定会话与未加载模型目录）？\n不会影响当前内存中的 L1 热缓存。",
+            isPresented: $showingClearColdConfirm,
+            titleVisibility: .visible
+        ) {
+            Button(String(localized: "status.confirm.clear_button", defaultValue: "Clear"), role: .destructive) {
+                Task {
+                    coldClearBusy = true
+                    defer { coldClearBusy = false }
+                    do {
+                        let res = try await service.clearRuntimeCache(scope: "cold", includePinned: true)
+                        let freed = UInt64(max(0, res.coldFreedBytes ?? res.freedBytes))
+                        let deleted = res.coldDeletedSessions ?? 0
+                        coldCacheNotice = "已清空 SSD 冷缓存：释放 \(SystemStatsSampler.formatBytes(freed))（删除 \(deleted) 个会话）"
+                        await service.refresh()
+                    } catch {
+                        coldCacheNotice = error.localizedDescription
+                    }
+                }
+            }
+            Button(String(localized: "common.cancel", defaultValue: "Cancel"), role: .cancel) {}
+        }
+        .confirmationDialog(
+            "清空当前所有视觉缓存（图片预处理与 ViT 特征嵌入）？\n不会影响文本 L1 热缓存与 L2 SSD 冷缓存。",
+            isPresented: $showingClearVisionConfirm,
+            titleVisibility: .visible
+        ) {
+            Button(String(localized: "status.confirm.clear_button", defaultValue: "Clear"), role: .destructive) {
+                Task {
+                    visionClearBusy = true
+                    defer { visionClearBusy = false }
+                    do {
+                        let res = try await service.clearRuntimeCache(scope: "vision", includePinned: true)
+                        let freed = UInt64(max(0, res.visionFreedBytes ?? res.freedBytes))
+                        let entries = res.visionEvictedEntries ?? 0
+                        visionCacheNotice = "已清空视觉缓存：释放 \(SystemStatsSampler.formatBytes(freed))（移除 \(entries) 条）"
+                        await service.refresh()
+                    } catch {
+                        visionCacheNotice = error.localizedDescription
                     }
                 }
             }
@@ -729,6 +768,263 @@ struct MIVStatusScreen: View {
         .clipShape(RoundedRectangle(cornerRadius: theme.cornerRadius, style: .continuous))
         .padding(.horizontal, 14)
         .padding(.bottom, 10)
+    }
+
+    // MARK: Runtime cache (L1 + L2)
+
+    @ViewBuilder
+    private var runtimeHotCacheRow: some View {
+        let hot = service.health?.hotCache
+        let fallbackBudgetGB = MIVManagement.settings.prefixBudget
+            ?? MIVManagementSettings.parseSizeGB(MIVManagement.settings.hotCacheMaxSize)
+            ?? 4.0
+        let fallbackEnabled = (MIVManagement.settings.prefixEnabled != false) && fallbackBudgetGB > 0
+        let fallbackElastic = MIVManagementSettings.parseElasticMaxGB(MIVManagement.settings.hotCacheElasticMaxSize)
+        let pill: StatusPill.Status = {
+            if let hot {
+                if !hot.enabled {
+                    return .custom(color: theme.textTertiary, label: "已关闭", fillBg: true)
+                }
+                if hot.elasticEnabled {
+                    let isManual = hot.elasticMode == "manual"
+                    return .custom(color: theme.blueDot, label: isManual ? "弹性 · 手动" : "弹性 · 自动", fillBg: true)
+                }
+                return .custom(color: theme.greenDot, label: "固定上限", fillBg: true)
+            }
+            if !fallbackEnabled {
+                return .custom(color: theme.textTertiary, label: "已关闭", fillBg: true)
+            }
+            if fallbackElastic.valid && fallbackElastic.valueGB == 0 {
+                return .custom(color: theme.greenDot, label: "固定上限", fillBg: true)
+            }
+            return .custom(color: theme.blueDot, label: fallbackElastic.valueGB == nil ? "弹性 · 自动" : "弹性 · 手动", fillBg: true)
+        }()
+
+        FreeRow(verticalPadding: 10) {
+            VStack(alignment: .leading, spacing: 6) {
+                HStack(spacing: 8) {
+                    Text("内存热缓存 (L1 UMA)")
+                        .font(.omlxText(DesignTokens.FontSize.body, weight: .medium))
+                        .foregroundStyle(theme.text)
+                    StatusPill(status: pill)
+                    Spacer(minLength: 8)
+                    if let hot {
+                        if !hot.enabled {
+                            Text("已关闭")
+                                .font(.omlxMono(DesignTokens.FontSize.callout))
+                                .foregroundStyle(theme.textTertiary)
+                        } else {
+                            let usedTxt = SystemStatsSampler.formatBytes(UInt64(max(0, hot.usedBytes)))
+                            let budgetTxt = SystemStatsSampler.formatBytes(UInt64(max(0, hot.budgetBytes)))
+                            let baseTxt = "\(usedTxt) / \(budgetTxt) 保底"
+                            let fullTxt = (hot.elasticEnabled && hot.elasticCeilingBytes > hot.budgetBytes)
+                                ? "\(baseTxt) · 弹性上限 \(SystemStatsSampler.formatBytes(UInt64(hot.elasticCeilingBytes)))"
+                                : baseTxt
+                            Text(fullTxt)
+                                .font(.omlxMono(DesignTokens.FontSize.callout))
+                                .foregroundStyle(theme.text)
+                                .monospacedDigit()
+                        }
+                    } else if fallbackEnabled {
+                        Text(String(format: "%.1f GB 保底", fallbackBudgetGB))
+                            .font(.omlxMono(DesignTokens.FontSize.callout))
+                            .foregroundStyle(theme.textSecondary)
+                            .monospacedDigit()
+                    } else {
+                        Text("已关闭")
+                            .font(.omlxMono(DesignTokens.FontSize.callout))
+                            .foregroundStyle(theme.textTertiary)
+                    }
+                }
+
+                if let hot, hot.enabled {
+                    let pinnedTxt = SystemStatsSampler.formatBytes(UInt64(max(0, hot.pinnedBytes)))
+                    let warmTxt = SystemStatsSampler.formatBytes(UInt64(max(0, hot.warmBytes)))
+                    Text("\(hot.entries) 条前缀缓存 · 含 \(hot.pinnedEntries) 条固定前缀（\(pinnedTxt)）· 热温区 \(warmTxt)")
+                        .font(.omlxText(DesignTokens.FontSize.subheadline))
+                        .foregroundStyle(theme.textSecondary)
+                } else if service.health == nil {
+                    Text("服务未连接，连接后显示实时内存热缓存占用")
+                        .font(.omlxText(DesignTokens.FontSize.subheadline))
+                        .foregroundStyle(theme.textTertiary)
+                }
+
+                HStack(spacing: 8) {
+                    if let cacheNotice {
+                        Text(cacheNotice)
+                            .font(.omlxText(DesignTokens.FontSize.subheadline))
+                            .foregroundStyle(theme.textSecondary)
+                            .lineLimit(2)
+                    }
+                    Spacer()
+                    Button(hotClearBusy ? "清空中…" : "清空内存缓存") {
+                        showingClearHotConfirm = true
+                    }
+                    .buttonStyle(.omlx(.destructive, size: .small))
+                    .disabled(service.health == nil || hotClearBusy || (hot?.enabled == false))
+                }
+            }
+        }
+    }
+
+    @ViewBuilder
+    private var runtimeColdCacheRow: some View {
+        let pool = service.health?.ssdCachePool
+        let modeRaw = (pool?.mode ?? MIVManagementSettings.normalizedSsdCacheMode(MIVManagement.settings.ssdCacheMode)).lowercased()
+        let pill: StatusPill.Status = {
+            switch modeRaw {
+            case "off":
+                return .custom(color: theme.textTertiary, label: "已关闭", fillBg: true)
+            case "manual":
+                return .custom(color: Color.teal, label: "手动", fillBg: true)
+            default:
+                return .custom(color: Color.teal, label: "自动", fillBg: true)
+            }
+        }()
+
+        FreeRow(isLast: false, verticalPadding: 10) {
+            VStack(alignment: .leading, spacing: 6) {
+                HStack(spacing: 8) {
+                    Text("SSD 冷缓存池 (L2 NVMe)")
+                        .font(.omlxText(DesignTokens.FontSize.body, weight: .medium))
+                        .foregroundStyle(theme.text)
+                    StatusPill(status: pill)
+                    Spacer(minLength: 8)
+                    if let pool {
+                        if pool.mode.lowercased() == "off" {
+                            Text("已关闭")
+                                .font(.omlxMono(DesignTokens.FontSize.callout))
+                                .foregroundStyle(theme.textTertiary)
+                        } else {
+                            let usedTxt = SystemStatsSampler.formatBytes(UInt64(max(0, pool.totalUsedBytes)))
+                            let quotaTxt = SystemStatsSampler.formatBytes(UInt64(max(0, pool.totalQuotaBytes)))
+                            Text("\(usedTxt) / \(quotaTxt)")
+                                .font(.omlxMono(DesignTokens.FontSize.callout))
+                                .foregroundStyle(theme.text)
+                                .monospacedDigit()
+                        }
+                    } else {
+                        Text("—")
+                            .font(.omlxMono(DesignTokens.FontSize.callout))
+                            .foregroundStyle(theme.textTertiary)
+                    }
+                }
+
+                if let pool, pool.mode.lowercased() != "off" {
+                    let mountedCount = pool.volumes.filter(\.mounted).count
+                    let enabledCount = pool.volumes.filter(\.enabled).count
+                    let dormantSuffix = pool.totalDormantUsedBytes > 0
+                        ? " · 未加载模型暂存 \(SystemStatsSampler.formatBytes(UInt64(pool.totalDormantUsedBytes)))"
+                        : ""
+                    Text("\(pool.totalSessions) 个冷会话 · \(mountedCount)/\(max(1, enabledCount)) 磁盘卷就绪 · 累计降冷 \(pool.cumulativeHotDemotedEntries) / 过期清理 \(pool.cumulativeColdTtlDeletedSessions)\(dormantSuffix)")
+                        .font(.omlxText(DesignTokens.FontSize.subheadline))
+                        .foregroundStyle(theme.textSecondary)
+                } else if modeRaw == "off" {
+                    Text("全局共享 SSD 冷缓存池已关闭，可在「性能 → SSD 冷缓存池」开启")
+                        .font(.omlxText(DesignTokens.FontSize.subheadline))
+                        .foregroundStyle(theme.textTertiary)
+                } else {
+                    Text("服务未连接，连接后显示共享 SSD 冷缓存池实时占用")
+                        .font(.omlxText(DesignTokens.FontSize.subheadline))
+                        .foregroundStyle(theme.textTertiary)
+                }
+
+                HStack(spacing: 8) {
+                    if let coldCacheNotice {
+                        Text(coldCacheNotice)
+                            .font(.omlxText(DesignTokens.FontSize.subheadline))
+                            .foregroundStyle(theme.textSecondary)
+                            .lineLimit(2)
+                    }
+                    Spacer()
+                    Button("清理过期") {
+                        Task {
+                            coldClearBusy = true
+                            defer { coldClearBusy = false }
+                            do {
+                                let res = try await service.reapSsdCache()
+                                let r = res.reap
+                                coldCacheNotice = "清理过期完成：降冷 \(r.hotDemotedEntries) 条，删除过期会话 \(r.coldTtlDeletedSessions) 个"
+                                await service.refresh()
+                            } catch {
+                                coldCacheNotice = error.localizedDescription
+                            }
+                        }
+                    }
+                    .buttonStyle(.omlx(.normal, size: .small))
+                    .disabled(service.health == nil || coldClearBusy || modeRaw == "off")
+
+                    Button(coldClearBusy ? "清空中…" : "清空 SSD 冷缓存") {
+                        showingClearColdConfirm = true
+                    }
+                    .buttonStyle(.omlx(.destructive, size: .small))
+                    .disabled(service.health == nil || coldClearBusy || modeRaw == "off")
+                }
+            }
+        }
+    }
+
+    @ViewBuilder
+    private var runtimeVisionCacheRow: some View {
+        let vision = service.health?.visionCache
+        let isActive = (vision?.hasVisionModel == true) || ((vision?.usedBytes ?? 0) > 0)
+        let pill: StatusPill.Status = isActive
+            ? .custom(color: theme.blueDot, label: "就绪", fillBg: true)
+            : .custom(color: theme.textTertiary, label: "待机", fillBg: true)
+
+        FreeRow(isLast: true, verticalPadding: 10) {
+            VStack(alignment: .leading, spacing: 6) {
+                HStack(spacing: 8) {
+                    Text("视觉缓存 (VLM)")
+                        .font(.omlxText(DesignTokens.FontSize.body, weight: .medium))
+                        .foregroundStyle(theme.text)
+                    StatusPill(status: pill)
+                    Spacer(minLength: 8)
+                    if let vision {
+                        let usedTxt = SystemStatsSampler.formatBytes(UInt64(max(0, vision.usedBytes)))
+                        let budgetTxt = SystemStatsSampler.formatBytes(UInt64(max(0, vision.budgetBytes)))
+                        Text("\(usedTxt) / \(budgetTxt)")
+                            .font(.omlxMono(DesignTokens.FontSize.callout))
+                            .foregroundStyle(vision.usedBytes > 0 ? theme.text : theme.textSecondary)
+                            .monospacedDigit()
+                    } else {
+                        Text("—")
+                            .font(.omlxMono(DesignTokens.FontSize.callout))
+                            .foregroundStyle(theme.textTertiary)
+                    }
+                }
+
+                if let vision {
+                    let preUsed = SystemStatsSampler.formatBytes(UInt64(max(0, vision.preprocessUsedBytes)))
+                    let preBudget = SystemStatsSampler.formatBytes(UInt64(max(0, vision.preprocessBudgetBytes)))
+                    let featUsed = SystemStatsSampler.formatBytes(UInt64(max(0, vision.featureUsedBytes)))
+                    let featBudget = SystemStatsSampler.formatBytes(UInt64(max(0, vision.featureBudgetBytes)))
+                    let modelHint = (!vision.hasVisionModel && vision.entries == 0) ? " · 当前未加载视觉模型" : ""
+                    Text("图片预处理 \(vision.preprocessEntries) 条（\(preUsed) / \(preBudget)）· ViT 特征 \(vision.featureEntries) 条（\(featUsed) / \(featBudget)）\(modelHint)")
+                        .font(.omlxText(DesignTokens.FontSize.subheadline))
+                        .foregroundStyle(theme.textSecondary)
+                } else {
+                    Text("服务未连接，连接后显示图片预处理与 ViT 特征实时缓存")
+                        .font(.omlxText(DesignTokens.FontSize.subheadline))
+                        .foregroundStyle(theme.textTertiary)
+                }
+
+                HStack(spacing: 8) {
+                    if let visionCacheNotice {
+                        Text(visionCacheNotice)
+                            .font(.omlxText(DesignTokens.FontSize.subheadline))
+                            .foregroundStyle(theme.textSecondary)
+                            .lineLimit(2)
+                    }
+                    Spacer()
+                    Button(visionClearBusy ? "清空中…" : "清空视觉缓存") {
+                        showingClearVisionConfirm = true
+                    }
+                    .buttonStyle(.omlx(.destructive, size: .small))
+                    .disabled(service.health == nil || visionClearBusy)
+                }
+            }
+        }
     }
 
     @ViewBuilder

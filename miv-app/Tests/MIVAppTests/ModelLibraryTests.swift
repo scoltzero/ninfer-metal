@@ -1668,6 +1668,12 @@ final class ModelLibraryTests: XCTestCase {
 
         XCTAssertFalse(SettingsSearch.results(for: "SSD").isEmpty)
         XCTAssertFalse(SettingsSearch.results(for: "冷缓存").isEmpty)
+        XCTAssertFalse(SettingsSearch.results(for: "弹性上限").isEmpty)
+        XCTAssertFalse(SettingsSearch.results(for: "清空冷缓存").isEmpty)
+
+        let kvDiskField = try XCTUnwrap(ModelField.engine.first(where: { $0.id == "kvmem_disk_gb" }))
+        XCTAssertTrue(kvDiskField.detail.contains("共用"))
+        XCTAssertTrue(kvDiskField.detail.contains("超过"))
     }
 
     func testP2InspectModelDirectoryFlagsMissingOrEmptyShards() throws {

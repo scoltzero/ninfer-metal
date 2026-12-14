@@ -1028,12 +1028,28 @@ public:
     }
   }
 
-  void clear() {
+  VisionPreprocessCacheStats stats() const {
     std::lock_guard<std::mutex> lock(mu_);
+    return VisionPreprocessCacheStats{
+        .used_bytes = total_bytes_,
+        .budget_bytes = max_bytes_,
+        .entries = map_.size(),
+    };
+  }
+
+  VisionCacheClearResult clear_with_counts() {
+    std::lock_guard<std::mutex> lock(mu_);
+    const VisionCacheClearResult res{
+        .freed_bytes = total_bytes_,
+        .evicted_entries = map_.size(),
+    };
     map_.clear();
     lru_.clear();
     total_bytes_ = 0U;
+    return res;
   }
+
+  void clear() { static_cast<void>(clear_with_counts()); }
 
 private:
   struct Entry {
@@ -1046,7 +1062,7 @@ private:
   std::size_t total_bytes_ = 0U;
   std::list<Entry> lru_;
   std::unordered_map<Key, typename std::list<Entry>::iterator, KeyHash> map_;
-  std::mutex mu_;
+  mutable std::mutex mu_;
 };
 
 // [VISION:Qwen-VL] Extract inline base64 images from OpenAI Chat (`image_url`),
@@ -2692,7 +2708,11 @@ struct MivGatewayContext {
       : config(cfg), host(std::move(h)), registry(reg), prompt_prep_cache(),
         vision_preprocess_cache(),
         control_plane(std::move(cfg), host, std::move(reg),
-                      &prompt_prep_cache) {}
+                      &prompt_prep_cache) {
+    control_plane.set_vision_preprocess_cache_hooks(
+        [this]() { return vision_preprocess_cache.stats(); },
+        [this]() { return vision_preprocess_cache.clear_with_counts(); });
+  }
 };
 
 struct MivStreamHandle {
@@ -3549,9 +3569,6 @@ int32_t miv_bridge_handle_control_route(
     if (!handled.has_value()) {
       out_response->handled = false;
       return MIV_BRIDGE_OK;
-    }
-    if (handled->status == 200 && req.path == "/v1/cache/clear") {
-      ctx->vision_preprocess_cache.clear();
     }
 
     if (handled->status == 200 && req.path == "/metrics" &&

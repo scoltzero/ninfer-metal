@@ -2119,11 +2119,48 @@ public:
     return {evicted, freed_bytes};
   }
 
-  // Reclaims unpinned dynamic checkpoints (never touching SharedPinned or
-  // waiting_leases > 0) for UmaMemoryArbiter pressure callbacks.
-  // First trims elastic residency above `guaranteed_floor_bytes_`; if
-  // `!respect_guaranteed_floor` (e.g. synchronous `reserve_pinned` for loading a
-  // peer model), continues trimming unpinned entries to satisfy `target_free_bytes`.
+  // Clears L1 resident hot prefix entries synchronously without spilling them
+  // into L2 NVMe cold storage. Skips any entries currently pinned by queued
+  // waiting leases; when `include_pinned` is true, evicts SharedPinned entries
+  // as well so the user can fully reset RAM hot cache across harness switches.
+  template <class SlotProgramFn>
+  std::pair<std::uint64_t, std::uint64_t>
+  clear_hot_entries(bool include_pinned,
+                    SlotProgramFn &&program_at) noexcept {
+    drain_completed_archives();
+    const std::uint64_t before_bytes = cached_bytes();
+    std::uint64_t evicted = 0;
+    for (std::size_t i = entries_.size(); i-- > 0;) {
+      const auto &e = entries_[i];
+      if (e.waiting_leases > 0U) {
+        continue;
+      }
+      if (!include_pinned && e.pinned) {
+        continue;
+      }
+      try {
+        release_entry(i, program_at, /*update_aging=*/false,
+                      /*allow_nvme_archive=*/false, /*sync_release=*/true);
+        ++evicted;
+      } catch (...) {
+      }
+    }
+    if (entries_.empty() || include_pinned) {
+      session_states_.clear();
+    }
+    try {
+      program_at(0).trim_uma_checkpoint_pool(0U);
+    } catch (...) {
+    }
+    const std::uint64_t freed_bytes =
+        (before_bytes > cached_bytes()) ? (before_bytes - cached_bytes())
+                                        : 0ULL;
+    return {evicted, freed_bytes};
+  }
+
+  // Reclaims dynamic checkpoints (preferring unpinned entries above floor, then
+  // remaining unpinned down to 0, and finally unleased SharedPinned if
+  // `!respect_guaranteed_floor` under hard/peer-load UMA pressure).
   template <class SlotProgramFn>
   std::pair<std::uint64_t, std::uint64_t>
   reclaim_for_uma_pressure(std::uint64_t target_free_bytes,
@@ -2136,8 +2173,11 @@ public:
     const std::uint64_t before_bytes = cached_bytes();
     std::uint64_t evicted = 0;
 
-    auto trim_pass = [&](std::uint64_t floor_bytes) {
-      while (unpinned_count() > 0 && cached_bytes() > floor_bytes) {
+    auto trim_pass = [&](std::uint64_t floor_bytes, bool allow_pinned) {
+      while (!entries_.empty() && cached_bytes() > floor_bytes) {
+        if (!allow_pinned && unpinned_count() == 0U) {
+          break;
+        }
         const std::uint64_t freed_so_far =
             (before_bytes > cached_bytes()) ? (before_bytes - cached_bytes())
                                             : 0ULL;
@@ -2145,7 +2185,7 @@ public:
           break;
         }
         try {
-          if (!evict_best_victim(program_at, /*allow_pinned=*/false,
+          if (!evict_best_victim(program_at, /*allow_pinned=*/allow_pinned,
                                  /*sync_release=*/sync_release,
                                  /*allow_nvme_archive=*/true)) {
             break;
@@ -2157,12 +2197,19 @@ public:
       }
     };
 
-    trim_pass(guaranteed_floor_bytes_);
+    trim_pass(guaranteed_floor_bytes_, /*allow_pinned=*/false);
     const std::uint64_t mid_freed =
         (before_bytes > cached_bytes()) ? (before_bytes - cached_bytes())
                                         : 0ULL;
     if (!respect_guaranteed_floor && mid_freed < target_free_bytes) {
-      trim_pass(0ULL);
+      trim_pass(0ULL, /*allow_pinned=*/false);
+    }
+    const std::uint64_t after_unpinned_freed =
+        (before_bytes > cached_bytes()) ? (before_bytes - cached_bytes())
+                                        : 0ULL;
+    if (!respect_guaranteed_floor &&
+        after_unpinned_freed < target_free_bytes) {
+      trim_pass(0ULL, /*allow_pinned=*/true);
     }
 
     if (sync_release && (evicted > 0 || has_in_flight_archives())) {
@@ -3075,14 +3122,13 @@ private:
     return total_pinned_bytes_;
   }
 
-  // Tier 1 cap: keep SharedPinned resident bytes <= ceiling / 2 by
-  // demoting LRU excess pinned entries to unpinned SessionAnchor.
+  // Tier 1 cap: anchor SharedPinned resident bytes <= guaranteed budget_bytes_ / 2
+  // so elastic expansion never inflates non-reclaimable pinned memory.
   void enforce_pinned_budget_cap(std::uint64_t protect_entry_id) {
     if (budget_bytes_ == 0ULL) {
       return;
     }
-    const std::uint64_t max_pinned =
-        std::max(budget_bytes_ / 2ULL, elastic_ceiling_bytes() / 2ULL);
+    const std::uint64_t max_pinned = budget_bytes_ / 2ULL;
     while (pinned_resident_bytes() > max_pinned) {
       std::size_t victim = entries_.size();
       std::uint64_t oldest_tick = UINT64_MAX;

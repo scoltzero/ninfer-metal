@@ -1253,4 +1253,176 @@ extension CoreServiceTests {
         let activeSize = (activeAttrs[.size] as? UInt64) ?? 0
         XCTAssertLessThan(activeSize, 1024)
     }
+
+    func testHotCacheElasticConfigAndTelemetryDecoding() throws {
+        var s = MIVManagementSettings()
+        XCTAssertEqual(s.hotCacheElasticMaxSize, "auto")
+        XCTAssertTrue(MIVManagementSettings.parseElasticMaxGB("auto").valid)
+        XCTAssertNil(MIVManagementSettings.parseElasticMaxGB("auto").valueGB)
+        XCTAssertTrue(MIVManagementSettings.parseElasticMaxGB("").valid)
+        XCTAssertNil(MIVManagementSettings.parseElasticMaxGB("").valueGB)
+        XCTAssertEqual(MIVManagementSettings.parseElasticMaxGB("0").valueGB, 0.0)
+        XCTAssertEqual(MIVManagementSettings.parseElasticMaxGB("32GB").valueGB, 32.0)
+        XCTAssertTrue(MIVManagementSettings.parseElasticMaxGB("-1").valid)
+        XCTAssertNil(MIVManagementSettings.parseElasticMaxGB("-1").valueGB)
+        XCTAssertFalse(MIVManagementSettings.parseElasticMaxGB("-2").valid)
+        XCTAssertFalse(MIVManagementSettings.parseElasticMaxGB("300").valid)
+
+        let autoArgs = MIVManagement.launchArguments(for: s)
+        guard let idxAuto = autoArgs.firstIndex(of: "--prefix-cache-elastic-max-gb") else {
+            return XCTFail("Expected --prefix-cache-elastic-max-gb in launchArguments")
+        }
+        XCTAssertEqual(autoArgs[idxAuto + 1], "auto")
+
+        s.hotCacheElasticMaxSize = "0"
+        let offArgs = MIVManagement.launchArguments(for: s)
+        let idxOff = try XCTUnwrap(offArgs.firstIndex(of: "--prefix-cache-elastic-max-gb"))
+        XCTAssertEqual(offArgs[idxOff + 1], "0")
+
+        s.hotCacheElasticMaxSize = "32"
+        let manArgs = MIVManagement.launchArguments(for: s)
+        let idxMan = try XCTUnwrap(manArgs.firstIndex(of: "--prefix-cache-elastic-max-gb"))
+        XCTAssertEqual(manArgs[idxMan + 1], "32.00")
+
+        // Setting L1 floor to 0 or legacy prefixEnabled=false must explicitly disable rolling cache and L1 budgets.
+        s.hotCacheMaxSize = "0"
+        s.prefixBudget = 0.0
+        let disabledArgs = MIVManagement.launchArguments(for: s)
+        let idxRoll = try XCTUnwrap(disabledArgs.firstIndex(of: "--rolling-prefix-cache"))
+        XCTAssertEqual(disabledArgs[idxRoll + 1], "off")
+        let idxGb = try XCTUnwrap(disabledArgs.firstIndex(of: "--prefix-cache-gb"))
+        XCTAssertEqual(disabledArgs[idxGb + 1], "0")
+        let idxEl = try XCTUnwrap(disabledArgs.firstIndex(of: "--prefix-cache-elastic-max-gb"))
+        XCTAssertEqual(disabledArgs[idxEl + 1], "0")
+
+        var legacyOff = MIVManagementSettings()
+        legacyOff.prefixEnabled = false
+        legacyOff.hotCacheMaxSize = "4GB"
+        let legacyArgs = MIVManagement.launchArguments(for: legacyOff)
+        let idxLegGb = try XCTUnwrap(legacyArgs.firstIndex(of: "--prefix-cache-gb"))
+        XCTAssertEqual(legacyArgs[idxLegGb + 1], "0")
+
+        let decoder = JSONDecoder()
+        decoder.keyDecodingStrategy = .convertFromSnakeCase
+        let healthJson = #"""
+        {
+            "status": "ok",
+            "version": "test",
+            "hot_cache": {
+                "enabled": true,
+                "elastic_enabled": true,
+                "elastic_mode": "auto",
+                "configured_budget_bytes": 4294967296,
+                "configured_elastic_max_bytes": 0,
+                "used_bytes": 12884901888,
+                "pinned_bytes": 2147483648,
+                "warm_bytes": 10737418240,
+                "budget_bytes": 4294967296,
+                "elastic_ceiling_bytes": 25769803776,
+                "entries": 5,
+                "pinned_entries": 2
+            },
+            "vision_cache": {
+                "has_vision_model": true,
+                "used_bytes": 50331648,
+                "budget_bytes": 201326592,
+                "entries": 6,
+                "preprocess_used_bytes": 16777216,
+                "preprocess_budget_bytes": 67108864,
+                "preprocess_entries": 2,
+                "feature_used_bytes": 33554432,
+                "feature_budget_bytes": 134217728,
+                "feature_entries": 4
+            },
+            "ssd_cache_pool": {
+                "mode": "auto",
+                "hot_idle_demote_seconds": 900,
+                "cold_ttl_seconds": 3600,
+                "cold_ttl_include_pinned": false,
+                "total_quota_bytes": 137438953472,
+                "total_used_bytes": 21474836480,
+                "total_dormant_used_bytes": 0,
+                "total_sessions": 4,
+                "last_sweep_unix_ms": 1700000000000,
+                "cumulative_hot_demoted_entries": 12,
+                "cumulative_hot_dedup_dropped_entries": 2,
+                "cumulative_cold_ttl_deleted_sessions": 3,
+                "cumulative_cold_quota_evicted_sessions": 1,
+                "volumes": []
+            }
+        }
+        """#
+        let health = try decoder.decode(CoreHealth.self, from: Data(healthJson.utf8))
+        let hot = try XCTUnwrap(health.hotCache)
+        XCTAssertTrue(hot.enabled)
+        XCTAssertTrue(hot.elasticEnabled)
+        XCTAssertEqual(hot.elasticMode, "auto")
+        XCTAssertEqual(hot.usedBytes, 12_884_901_888)
+        XCTAssertEqual(hot.pinnedBytes, 2_147_483_648)
+        XCTAssertEqual(hot.entries, 5)
+        XCTAssertEqual(hot.pinnedEntries, 2)
+        let vision = try XCTUnwrap(health.visionCache)
+        XCTAssertTrue(vision.hasVisionModel)
+        XCTAssertEqual(vision.usedBytes, 50_331_648)
+        XCTAssertEqual(vision.preprocessEntries, 2)
+        XCTAssertEqual(vision.featureEntries, 4)
+        XCTAssertEqual(health.ssdCachePool?.totalSessions, 4)
+        XCTAssertFalse(SettingsSearch.results(for: "视觉缓存").isEmpty)
+
+        let clearJson = #"""
+        {
+            "freed_bytes": 50331648,
+            "scope": "vision",
+            "include_pinned": true,
+            "vision_freed_bytes": 50331648,
+            "vision_evicted_entries": 6
+        }
+        """#
+        let clearRes = try decoder.decode(CoreCacheClearResult.self, from: Data(clearJson.utf8))
+        XCTAssertEqual(clearRes.scope, "vision")
+        XCTAssertEqual(clearRes.includePinned, true)
+        XCTAssertEqual(clearRes.visionFreedBytes, 50_331_648)
+        XCTAssertEqual(clearRes.visionEvictedEntries, 6)
+    }
+
+    @MainActor
+    func testOneTimeKvMemDiskGbMigrationToAutoPreservesLaterEdits() throws {
+        let suiteName = "io.ninfer.miv.tests.kvmem-migration.\(UUID().uuidString)"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suiteName))
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+
+        var m1 = MIVLibraryModel(directory: "/models/qwen4")
+        m1.engine["kvmem_disk_gb"] = "192"
+        m1.modelProfiles = [
+            MIVCustomConfigPreset(name: "legacy", engine: ["kvmem_disk_gb": "64"])
+        ]
+        var m2 = MIVLibraryModel(directory: "/models/glm5")
+        m2.engine["kvmem_disk_gb"] = "32"
+
+        let globalPresets = [
+            MIVCustomConfigPreset(name: "global-legacy", engine: ["kvmem_disk_gb": "128"])
+        ]
+        defaults.set(try JSONEncoder().encode([m1, m2]), forKey: "modelLibrary")
+        defaults.set(try JSONEncoder().encode(globalPresets), forKey: MIVModelPresetStore.defaultsKey)
+
+        let svc = CoreService(defaults: defaults, executable: URL(fileURLWithPath: "/nonexistent"))
+        XCTAssertTrue(defaults.bool(forKey: CoreService.kvmemAutoMigrationKey))
+        XCTAssertEqual(svc.modelLibrary.count, 2)
+        XCTAssertEqual(svc.modelLibrary[0].engine["kvmem_disk_gb"], "-1")
+        XCTAssertEqual(svc.modelLibrary[0].modelProfiles[0].engine["kvmem_disk_gb"], "-1")
+        XCTAssertEqual(svc.modelLibrary[1].engine["kvmem_disk_gb"], "-1")
+
+        let persistedPresetsData = try XCTUnwrap(defaults.data(forKey: MIVModelPresetStore.defaultsKey))
+        let persistedPresets = try JSONDecoder().decode([MIVCustomConfigPreset].self, from: persistedPresetsData)
+        XCTAssertEqual(persistedPresets.first?.engine["kvmem_disk_gb"], "-1")
+
+        // Subsequent manual edits must be preserved when CoreService initializes again.
+        var edited = svc.modelLibrary[0]
+        edited.engine["kvmem_disk_gb"] = "48"
+        defaults.set(try JSONEncoder().encode([edited, svc.modelLibrary[1]]), forKey: "modelLibrary")
+
+        let svc2 = CoreService(defaults: defaults, executable: URL(fileURLWithPath: "/nonexistent"))
+        XCTAssertEqual(svc2.modelLibrary[0].engine["kvmem_disk_gb"], "48")
+        XCTAssertEqual(svc2.modelLibrary[1].engine["kvmem_disk_gb"], "-1")
+    }
 }

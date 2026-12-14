@@ -1300,6 +1300,25 @@ StatsReport UdsSidecarBackend::stats() const {
   st.prefix_misses = read_u64_field(res, "prefix_misses");
   st.prefix_evictions = read_u64_field(res, "prefix_evictions");
   st.prefix_restored_tokens = read_u64_field(res, "prefix_restored_tokens");
+  st.prefix_shared_hits = read_u64_field(res, "prefix_shared_hits");
+  st.prefix_pinned_entries = read_u64_field(res, "prefix_pinned_entries");
+  st.prefix_cache_used_bytes = read_u64_field(res, "prefix_cache_used_bytes");
+  st.prefix_cache_pinned_bytes =
+      read_u64_field(res, "prefix_cache_pinned_bytes");
+  st.prefix_cache_warm_bytes = read_u64_field(res, "prefix_cache_warm_bytes");
+  st.prefix_cache_budget_bytes =
+      read_u64_field(res, "prefix_cache_budget_bytes");
+  st.prefix_cache_elastic_ceiling_bytes =
+      read_u64_field(res, "prefix_cache_elastic_ceiling_bytes");
+  st.prefix_cache_entries = read_u64_field(res, "prefix_cache_entries");
+  st.prefix_cache_elastic_enabled =
+      res.value("prefix_cache_elastic_enabled", false);
+  st.vision_feature_cache_used_bytes =
+      read_u64_field(res, "vision_feature_cache_used_bytes");
+  st.vision_feature_cache_budget_bytes =
+      read_u64_field(res, "vision_feature_cache_budget_bytes");
+  st.vision_feature_cache_entries =
+      read_u64_field(res, "vision_feature_cache_entries");
   st.packed_mtp_classifier_calls = read_u64_field(res, "packed_mtp_classifier_calls");
   st.spec_rounds = read_u64_field(res, "spec_rounds");
   st.spec_proposal_tokens = read_u64_field(res, "spec_proposal_tokens");
@@ -1450,6 +1469,45 @@ TrimCacheReport
 UdsSidecarBackend::trim_cache(std::uint64_t target_free_bytes) {
   const Json res = impl_->control_call(
       "trim_cache", {{"target_free_bytes", target_free_bytes}});
+  TrimCacheReport report;
+  report.freed_bytes = read_u64_field(res, "freed_bytes");
+  report.evicted_entries = read_u64_field(res, "evicted_entries");
+  report.resident_bytes = read_u64_field(
+      res, "resident_bytes", read_u64_field(res, "phys_footprint_bytes"));
+  if (report.resident_bytes > 0) {
+    impl_->resident_bytes.store(report.resident_bytes,
+                                std::memory_order_relaxed);
+  }
+  return report;
+}
+
+TrimCacheReport UdsSidecarBackend::clear_hot_cache(bool include_pinned) {
+  if (impl_->shutdown_requested.load(std::memory_order_acquire)) {
+    return {};
+  }
+  if (!impl_->capabilities.contains("clear_hot_cache")) {
+    return trim_cache(0);
+  }
+  const Json res = impl_->control_call(
+      "clear_hot_cache", {{"include_pinned", include_pinned}});
+  TrimCacheReport report;
+  report.freed_bytes = read_u64_field(res, "freed_bytes");
+  report.evicted_entries = read_u64_field(res, "evicted_entries");
+  report.resident_bytes = read_u64_field(
+      res, "resident_bytes", read_u64_field(res, "phys_footprint_bytes"));
+  if (report.resident_bytes > 0) {
+    impl_->resident_bytes.store(report.resident_bytes,
+                                std::memory_order_relaxed);
+  }
+  return report;
+}
+
+TrimCacheReport UdsSidecarBackend::clear_vision_cache() {
+  if (impl_->shutdown_requested.load(std::memory_order_acquire) ||
+      !impl_->capabilities.contains("clear_vision_cache")) {
+    return {};
+  }
+  const Json res = impl_->control_call("clear_vision_cache", Json::object());
   TrimCacheReport report;
   report.freed_bytes = read_u64_field(res, "freed_bytes");
   report.evicted_entries = read_u64_field(res, "evicted_entries");

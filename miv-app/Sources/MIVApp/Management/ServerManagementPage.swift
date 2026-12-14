@@ -1082,8 +1082,8 @@ struct MIVPerformanceScreen: View {
     @State private var fastModelChoice: String
 
     // Cache
-    @State private var cacheEnabled: Bool
     @State private var hotCacheMaxSize: String
+    @State private var hotCacheElasticMaxSize: String
     @State private var initialCacheBlocksText: String
     @State private var ssdCacheMode: String
     @State private var hotIdleMinutesText: String
@@ -1132,8 +1132,9 @@ struct MIVPerformanceScreen: View {
         _modelFallback = State(initialValue: service.fallbackPolicy.enabled)
         _fastModelChoice = State(initialValue: service.fallbackPolicy.fastModel)
 
-        _cacheEnabled = State(initialValue: s.prefixEnabled ?? true)
-        _hotCacheMaxSize = State(initialValue: s.hotCacheMaxSize)
+        let effectiveInitialHot = (s.prefixEnabled == false) ? "0" : s.hotCacheMaxSize
+        _hotCacheMaxSize = State(initialValue: effectiveInitialHot)
+        _hotCacheElasticMaxSize = State(initialValue: s.hotCacheElasticMaxSize)
         _initialCacheBlocksText = State(initialValue: s.initialCacheBlocks)
 
         let detected = MIVManagement.detectLocalVolumes()
@@ -1263,8 +1264,9 @@ struct MIVPerformanceScreen: View {
         if (idleVal == 0 ? nil : idleVal) != s.idleTimeoutSeconds { return true }
         if modelFallback != service.fallbackPolicy.enabled { return true }
         if fastModelChoice != service.fallbackPolicy.fastModel { return true }
-        if cacheEnabled != (s.prefixEnabled ?? true) { return true }
-        if hotCacheMaxSize.trimmingCharacters(in: .whitespaces) != s.hotCacheMaxSize { return true }
+        let baselineHot = (s.prefixEnabled == false) ? "0" : s.hotCacheMaxSize
+        if hotCacheMaxSize.trimmingCharacters(in: .whitespaces) != baselineHot { return true }
+        if hotCacheElasticMaxSize.trimmingCharacters(in: .whitespaces) != s.hotCacheElasticMaxSize { return true }
         if initialCacheBlocksText.trimmingCharacters(in: .whitespaces) != s.initialCacheBlocks { return true }
         if ssdCacheMode != MIVManagementSettings.normalizedSsdCacheMode(s.ssdCacheMode) { return true }
         let hotMinVal = max(0, Int(hotIdleMinutesText.trimmingCharacters(in: .whitespaces)) ?? (s.kvHotIdleDemoteSeconds / 60))
@@ -1460,20 +1462,34 @@ struct MIVPerformanceScreen: View {
                 subtitle: "Apple Silicon 统一内存（UMA）热前缀缓存配置。"
             )
             ListGroup {
+                let l1FloorZero = MIVManagementSettings.parseSizeGB(hotCacheMaxSize) == 0.0
                 Row(
-                    label: String(localized: "performance.cache.enabled", defaultValue: "Cache Enabled"),
-                    sublabel: String(localized: "performance.cache.enabled.sub",
-                                     defaultValue: "Master switch for the engine's KV cache subsystem.")
-                ) {
-                    RowSwitch(isOn: $cacheEnabled)
-                }
-                Row(
-                    label: String(localized: "performance.cache.hot_size", defaultValue: "Hot Cache Size"),
-                    sublabel: String(localized: "performance.cache.hot_size.sub",
-                                     defaultValue: "RAM ceiling for hot cache. \"0\" disables, sizes like \"8GB\" are accepted.")
+                    label: "L1 内存保底空间",
+                    sublabel: "统一内存（UMA）热前缀缓存的保底基线（共享固定前缀上限为其一半）；填 0 将彻底关闭 L1 前缀缓存。"
                 ) {
                     TextInput(text: $hotCacheMaxSize, placeholder: "4GB", mono: true, width: .controlCompact)
-                        .disabled(!cacheEnabled)
+                }
+                Row(
+                    label: "L1 弹性空间上限",
+                    sublabel: "内存充裕时可借用空闲 UMA 弹性扩容（全为可回收条目，遇压力或加载新模型自动让位）；auto 最多借安全余量的 50% 并收敛封顶 24~40 GiB。"
+                ) {
+                    HStack(spacing: 6) {
+                        Button("自动 (auto)") { hotCacheElasticMaxSize = "auto" }
+                            .buttonStyle(.omlx(
+                                MIVManagementSettings.parseElasticMaxGB(hotCacheElasticMaxSize).valid
+                                    && MIVManagementSettings.parseElasticMaxGB(hotCacheElasticMaxSize).valueGB == nil
+                                    ? .primary : .normal,
+                                size: .small
+                            ))
+                        Button("关闭弹性") { hotCacheElasticMaxSize = "0" }
+                            .buttonStyle(.omlx(
+                                MIVManagementSettings.parseElasticMaxGB(hotCacheElasticMaxSize).valueGB == 0
+                                    ? .primary : .normal,
+                                size: .small
+                            ))
+                        TextInput(text: $hotCacheElasticMaxSize, placeholder: "auto", mono: true, width: .controlCompact)
+                    }
+                    .disabled(l1FloorZero)
                 }
                 Row(
                     label: String(localized: "performance.cache.initial_blocks", defaultValue: "Initial Cache Blocks"),
@@ -1484,7 +1500,7 @@ struct MIVPerformanceScreen: View {
                     TextInput(text: $initialCacheBlocksText,
                               placeholder: String(localized: "performance.memory.placeholder_auto", defaultValue: "auto"),
                               mono: true, width: .controlCompact)
-                        .disabled(!cacheEnabled)
+                        .disabled(l1FloorZero)
                 }
             }
 
@@ -1530,8 +1546,8 @@ struct MIVPerformanceScreen: View {
         idleTimeoutText = ""
         modelFallback = false
         fastModelChoice = ""
-        cacheEnabled = true
         hotCacheMaxSize = "4GB"
+        hotCacheElasticMaxSize = "auto"
         initialCacheBlocksText = ""
         ssdCacheMode = "auto"
         hotIdleMinutesText = "15"
@@ -1581,6 +1597,14 @@ struct MIVPerformanceScreen: View {
             if !hotTrim.isEmpty && parsedHot == nil {
                 throw CoreFailure("热缓存大小格式无效，例如 4GB、8GB 或 0。")
             }
+            let elasticTrim = hotCacheElasticMaxSize.trimmingCharacters(in: .whitespaces)
+            let parsedElastic = MIVManagementSettings.parseElasticMaxGB(elasticTrim)
+            guard parsedElastic.valid else {
+                throw CoreFailure("L1 弹性上限格式无效，可填 auto、0（关闭）或 1GB~256GB。")
+            }
+            if let floorGB = parsedHot, let capGB = parsedElastic.valueGB, capGB > 0, capGB < floorGB {
+                throw CoreFailure("L1 弹性上限（\(elasticTrim)）不能小于 L1 保底空间（\(hotTrim)）；如需关闭弹性请填 0。")
+            }
 
             var nextPrefs = MIVManagement.settings
             nextPrefs.embeddingBatchSize = embBatch
@@ -1599,9 +1623,11 @@ struct MIVPerformanceScreen: View {
             let normalizedMode = MIVManagementSettings.normalizedSsdCacheMode(ssdCacheMode)
             let builtVolumes = try buildSsdVolumesForSave(mode: normalizedMode)
 
-            nextPrefs.prefixEnabled = cacheEnabled
+            let l1Enabled = (parsedHot ?? 0.0) > 0.0
+            nextPrefs.prefixEnabled = l1Enabled
             nextPrefs.hotCacheOnly = (normalizedMode == "off")
             nextPrefs.hotCacheMaxSize = hotTrim.isEmpty ? "0" : hotTrim
+            nextPrefs.hotCacheElasticMaxSize = elasticTrim.isEmpty ? "auto" : elasticTrim
             nextPrefs.prefixBudget = parsedHot
             nextPrefs.initialCacheBlocks = initialCacheBlocksText.trimmingCharacters(in: .whitespaces)
             nextPrefs.ssdCacheMode = normalizedMode
@@ -2108,10 +2134,11 @@ private extension MIVPerformanceScreen {
         cacheActionBusy = true
         defer { cacheActionBusy = false }
         do {
-            let res = try await service.clearRuntimeCache(scope: "cold", includePinned: coldTtlIncludePinned)
-            if let resp = try? await service.reapSsdCache(), let pool = resp.pool {
+            let res = try await service.clearRuntimeCache(scope: "cold", includePinned: true)
+            if let resp = try? await service.fetchStorageVolumes(), let pool = resp.pool {
                 livePoolSnapshot = pool
             }
+            await service.refresh()
             cacheActionMessage = "已清空冷缓存：删除 \(res.coldDeletedSessions ?? 0) 个会话，释放 \(formatBytes(res.coldFreedBytes ?? res.freedBytes))。"
         } catch {
             lastError = error.localizedDescription

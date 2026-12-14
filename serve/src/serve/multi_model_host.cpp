@@ -418,6 +418,21 @@ void MultiModelHost::set_shared_prefix_cache_budget_gb(double global_gb) noexcep
   shared_prefix_cache_budget_gb_.store(sanitized, std::memory_order_relaxed);
 }
 
+void MultiModelHost::set_shared_prefix_cache_elastic_max_gb(
+    double global_elastic_max_gb) noexcept {
+  double sanitized = -1.0;
+  if (std::isfinite(global_elastic_max_gb)) {
+    if (std::fabs(global_elastic_max_gb + 1.0) <= 1e-9 ||
+        global_elastic_max_gb < 0.0) {
+      sanitized = -1.0;
+    } else {
+      sanitized = std::clamp(global_elastic_max_gb, 0.0, 256.0);
+    }
+  }
+  shared_prefix_cache_elastic_max_gb_.store(sanitized,
+                                            std::memory_order_relaxed);
+}
+
 double MultiModelHost::resolve_effective_prefix_cache_gb(
     const ModelServeConfig &model_cfg,
     std::span<const ModelServeConfig> planned_models) const {
@@ -494,6 +509,78 @@ double MultiModelHost::resolve_effective_prefix_cache_gb(
   return global_gb * (self_weight / total_weight);
 }
 
+double MultiModelHost::resolve_effective_prefix_cache_elastic_max_gb(
+    const ModelServeConfig &model_cfg,
+    std::span<const ModelServeConfig> planned_models) const {
+  if (model_cfg.prefix_cache_elastic_max_gb_explicit &&
+      model_cfg.prefix_cache_elastic_max_gb.has_value()) {
+    return *model_cfg.prefix_cache_elastic_max_gb;
+  }
+  double global_elastic = model_cfg.prefix_cache_elastic_max_gb.has_value()
+                              ? *model_cfg.prefix_cache_elastic_max_gb
+                              : shared_prefix_cache_elastic_max_gb_.load(
+                                    std::memory_order_relaxed);
+  if (!std::isfinite(global_elastic) || global_elastic < 0.0) {
+    return -1.0; // auto
+  }
+  if (global_elastic <= 0.0) {
+    return 0.0; // off / strict floor
+  }
+
+  const std::string self_id = resolve_model_id(model_cfg);
+  const std::filesystem::path self_dir(expand_user_path(model_cfg.model_dir));
+  const std::uint64_t self_artifact_bytes =
+      estimate_model_artifact_bytes(self_dir, model_cfg.artifact);
+  const double self_weight = estimate_prefix_cache_weight(
+      self_dir, model_cfg.kv_dtype, model_cfg.max_concurrency,
+      self_artifact_bytes);
+
+  double total_weight = self_weight;
+  std::unordered_map<std::string, bool> counted_ids;
+  counted_ids.emplace(self_id, true);
+
+  {
+    std::lock_guard lock(models_mutex_);
+    for (const auto &m : model_order_) {
+      if (m == nullptr || m->id == self_id) {
+        continue;
+      }
+      counted_ids.emplace(m->id, true);
+      if (m->source_config.prefix_cache_elastic_max_gb_explicit) {
+        continue;
+      }
+      const auto mit = prefix_cache_meta_.find(m->id);
+      if (mit != prefix_cache_meta_.end()) {
+        total_weight += std::max(0.01, mit->second.weight);
+      } else {
+        total_weight +=
+            static_cast<double>(std::max<std::int32_t>(1, m->max_concurrency));
+      }
+    }
+  }
+
+  for (const auto &planned : planned_models) {
+    if (planned.prefix_cache_elastic_max_gb_explicit) {
+      continue;
+    }
+    const std::string pid = resolve_model_id(planned);
+    if (counted_ids.contains(pid)) {
+      continue;
+    }
+    counted_ids.emplace(pid, true);
+    const std::filesystem::path pdir(expand_user_path(planned.model_dir));
+    const std::uint64_t partifact =
+        estimate_model_artifact_bytes(pdir, planned.artifact);
+    total_weight += estimate_prefix_cache_weight(
+        pdir, planned.kv_dtype, planned.max_concurrency, partifact);
+  }
+
+  if (total_weight <= 0.0) {
+    return global_elastic;
+  }
+  return global_elastic * (self_weight / total_weight);
+}
+
 std::uint64_t MultiModelHost::total_resident_memory_bytes() const {
   std::vector<std::shared_ptr<ModelInstance>> snapshot = models();
   std::uint64_t sum = 0;
@@ -552,6 +639,56 @@ std::uint64_t MultiModelHost::trim_idle_caches(std::uint64_t target_free_bytes) 
     }
   }
   return total_freed;
+}
+
+TrimCacheReport MultiModelHost::clear_all_hot_caches(bool include_pinned) {
+  const auto snapshot = models();
+  TrimCacheReport agg{};
+  for (const auto &m : snapshot) {
+    if (m == nullptr || m->router == nullptr || !m->router->is_running()) {
+      continue;
+    }
+    try {
+      const auto report = m->router->clear_hot_cache(include_pinned);
+      if (report.resident_bytes > 0) {
+        std::lock_guard lock(models_mutex_);
+        m->allocated_budget_bytes = report.resident_bytes;
+      }
+      agg.freed_bytes += report.freed_bytes;
+      agg.evicted_entries += report.evicted_entries;
+      agg.resident_bytes += report.resident_bytes;
+    } catch (...) {
+    }
+  }
+  if (agg.freed_bytes > 0ULL && uma_arbiter_ != nullptr) {
+    uma_arbiter_->record_memory_release(agg.freed_bytes);
+  }
+  return agg;
+}
+
+TrimCacheReport MultiModelHost::clear_all_vision_caches() {
+  const auto snapshot = models();
+  TrimCacheReport agg{};
+  for (const auto &m : snapshot) {
+    if (m == nullptr || m->router == nullptr || !m->router->is_running()) {
+      continue;
+    }
+    try {
+      const auto report = m->router->clear_vision_cache();
+      if (report.resident_bytes > 0) {
+        std::lock_guard lock(models_mutex_);
+        m->allocated_budget_bytes = report.resident_bytes;
+      }
+      agg.freed_bytes += report.freed_bytes;
+      agg.evicted_entries += report.evicted_entries;
+      agg.resident_bytes += report.resident_bytes;
+    } catch (...) {
+    }
+  }
+  if (agg.freed_bytes > 0ULL && uma_arbiter_ != nullptr) {
+    uma_arbiter_->record_memory_release(agg.freed_bytes);
+  }
+  return agg;
 }
 
 TrimCacheReport
@@ -815,6 +952,21 @@ MultiModelHost::load_model(const ModelServeConfig &model_cfg,
           effective_prefix_cache_gb * static_cast<double>(1ULL << 30));
       load_options.path_overrides["prefix_cache_bytes"] = std::to_string(bytes);
     }
+    const double effective_elastic_gb =
+        resolve_effective_prefix_cache_elastic_max_gb(model_cfg);
+    if (uma_arbiter_ != nullptr && effective_prefix_cache_gb > 0.0) {
+      if (effective_elastic_gb < 0.0) {
+        load_options.path_overrides["prefix_cache_strict_cap"] = "0";
+      } else if (effective_elastic_gb <= effective_prefix_cache_gb + 1e-9) {
+        load_options.path_overrides["prefix_cache_strict_cap"] = "1";
+      } else {
+        load_options.path_overrides["prefix_cache_strict_cap"] = "0";
+        const auto elastic_bytes = static_cast<std::uint64_t>(
+            effective_elastic_gb * static_cast<double>(1ULL << 30));
+        load_options.path_overrides["prefix_cache_elastic_max_bytes"] =
+            std::to_string(elastic_bytes);
+      }
+    }
     {
       const bool effective_rolling =
           model_cfg.rolling_prefix_cache.value_or(effective_prefix_cache_gb > 0.0);
@@ -836,7 +988,17 @@ MultiModelHost::load_model(const ModelServeConfig &model_cfg,
         pfx_log << "[ninfer-metal-serve] Prefix cache for '" << model_id
                 << "': rolling=" << (effective_rolling ? "on" : "off")
                 << ", prefix_cache_gb=" << effective_prefix_cache_gb << " GiB ("
-                << budget_src << ")\n";
+                << budget_src << ")";
+        if (effective_prefix_cache_gb > 0.0 && uma_arbiter_ != nullptr) {
+          if (effective_elastic_gb < 0.0) {
+            pfx_log << ", elastic=auto";
+          } else if (effective_elastic_gb <= effective_prefix_cache_gb + 1e-9) {
+            pfx_log << ", elastic=off (strict)";
+          } else {
+            pfx_log << ", elastic_max_gb=" << effective_elastic_gb << " GiB";
+          }
+        }
+        pfx_log << "\n";
       }
       std::cerr << pfx_log.str();
     }
@@ -2055,6 +2217,18 @@ std::uint64_t MultiModelHost::evict_idle_unpinned_for_target(
     return 0ULL;
   }
 
+  // Reclaim elastic / warm prefix cache across ALL running models (including
+  // active ones) before hibernating or evicting any peer model.
+  if (uma_arbiter_ != nullptr) {
+    const std::uint64_t need = std::max(budget_deficit, uma_deficit);
+    if (need > 0ULL) {
+      static_cast<void>(uma_arbiter_->reclaim_warm(need, /*async_allowed=*/false));
+      if (compute_deficit(budget_deficit, uma_deficit)) {
+        return 0ULL;
+      }
+    }
+  }
+
   (void)hibernate_idle_models_for_pressure();
   if (compute_deficit(budget_deficit, uma_deficit)) {
     return 0ULL;
@@ -2469,18 +2643,48 @@ void MultiModelHost::memory_guard_loop() {
       }
 
       if (level >= UmaPressureLevel::Soft) {
-        const std::uint64_t freed = hibernate_idle_models_for_pressure();
-        if (freed > 0ULL) {
-          snap = uma_arbiter_->snapshot();
-          level = snap.pressure_level;
-          admission_paused_.store(level != UmaPressureLevel::Ok,
-                                  std::memory_order_release);
+        if (snap.warm_reclaimable_bytes > 0ULL) {
+          const std::uint64_t cur_used =
+              snap.pinned_bytes + snap.warm_reclaimable_bytes;
+          const std::uint64_t excess =
+              (snap.low_watermark_bytes > 0ULL &&
+               cur_used > snap.low_watermark_bytes)
+                  ? (cur_used - snap.low_watermark_bytes)
+                  : snap.warm_reclaimable_bytes;
+          const std::uint64_t reclaimed = uma_arbiter_->reclaim_warm(
+              excess, /*async_allowed=*/(level == UmaPressureLevel::Soft));
+          if (reclaimed > 0ULL) {
+            snap = uma_arbiter_->snapshot();
+            level = snap.pressure_level;
+            admission_paused_.store(level != UmaPressureLevel::Ok,
+                                    std::memory_order_release);
+          }
+        }
+        if (level >= UmaPressureLevel::Soft) {
+          const std::uint64_t freed = hibernate_idle_models_for_pressure();
+          if (freed > 0ULL) {
+            snap = uma_arbiter_->snapshot();
+            level = snap.pressure_level;
+            admission_paused_.store(level != UmaPressureLevel::Ok,
+                                    std::memory_order_release);
+          }
         }
       }
 
       if (level >= UmaPressureLevel::Hard) {
+        if (snap.warm_reclaimable_bytes > 0ULL) {
+          const std::uint64_t hard_reclaimed = uma_arbiter_->reclaim_warm(
+              snap.warm_reclaimable_bytes, /*async_allowed=*/false);
+          if (hard_reclaimed > 0ULL) {
+            snap = uma_arbiter_->snapshot();
+            level = snap.pressure_level;
+            admission_paused_.store(level != UmaPressureLevel::Ok,
+                                    std::memory_order_release);
+          }
+        }
         for (;;) {
-          if (stopping_.load(std::memory_order_acquire)) {
+          if (level < UmaPressureLevel::Hard ||
+              stopping_.load(std::memory_order_acquire)) {
             break;
           }
           const auto victim =

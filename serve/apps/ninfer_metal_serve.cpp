@@ -310,6 +310,8 @@ int main(int argc, char **argv) {
     if (config.prefix_cache_gb.has_value()) {
       host->set_shared_prefix_cache_budget_gb(*config.prefix_cache_gb);
     }
+    host->set_shared_prefix_cache_elastic_max_gb(
+        config.prefix_cache_elastic_max_gb.value_or(-1.0));
 
     // Start the host memory guard BEFORE loading startup models so CLI and
     // config preloads see the exact Safe/Balanced/Aggressive/Custom ceiling and

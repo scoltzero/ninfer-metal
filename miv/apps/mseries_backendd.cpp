@@ -1042,6 +1042,14 @@ Json stats_json(const omlx::m5::StatsReport &value) {
       {"spec_search_probe_rounds", value.spec_search_probe_rounds},
       {"prefix_shared_hits", value.prefix_shared_hits},
       {"prefix_pinned_entries", value.prefix_pinned_entries},
+      {"prefix_cache_used_bytes", value.prefix_cache_used_bytes},
+      {"prefix_cache_pinned_bytes", value.prefix_cache_pinned_bytes},
+      {"prefix_cache_warm_bytes", value.prefix_cache_warm_bytes},
+      {"prefix_cache_budget_bytes", value.prefix_cache_budget_bytes},
+      {"prefix_cache_elastic_ceiling_bytes",
+       value.prefix_cache_elastic_ceiling_bytes},
+      {"prefix_cache_entries", value.prefix_cache_entries},
+      {"prefix_cache_elastic_enabled", value.prefix_cache_elastic_enabled},
       {"contended_prefill_chunks", value.contended_prefill_chunks},
       {"packed_mtp_classifier_calls", value.packed_mtp_classifier_calls},
       {"packed_batch_calls", value.packed_batch_calls},
@@ -1103,6 +1111,11 @@ Json stats_json(const omlx::m5::StatsReport &value) {
       {"has_vision", value.has_vision},
       {"vision_max_pixels", value.vision_max_pixels},
       {"vision_weight_bytes", value.vision_weight_bytes},
+      {"vision_feature_cache_used_bytes",
+       value.vision_feature_cache_used_bytes},
+      {"vision_feature_cache_budget_bytes",
+       value.vision_feature_cache_budget_bytes},
+      {"vision_feature_cache_entries", value.vision_feature_cache_entries},
   };
 }
 
@@ -1138,7 +1151,9 @@ Json provider_contract() {
         "rope_dynamic_yarn",
         "kv_pool_decoupled",
         "reap_kv_cache",
-        "clear_cold_cache"}},
+        "clear_cold_cache",
+        "clear_hot_cache",
+        "clear_vision_cache"}},
       {"architecture_capabilities",
        {{"topologies",
          Json::array({"gdn_hybrid_gqa", "pure_gqa_swiglu", "dflash2_draft"})},
@@ -1885,6 +1900,31 @@ public:
     if (method == "clear_cold_cache") {
       const bool include_pinned = params.value("include_pinned", true);
       return reap_report_json(engine->clear_cold_cache(include_pinned));
+    }
+    if (method == "clear_hot_cache") {
+      const bool include_pinned = params.value("include_pinned", true);
+      const auto report = engine->clear_hot_cache(include_pinned);
+      const auto phys = current_phys_footprint_bytes();
+      return {
+          {"freed_bytes", report.freed_bytes},
+          {"evicted_entries", report.evicted_entries},
+          {"resident_bytes",
+           report.resident_bytes > 0 ? report.resident_bytes : phys},
+          {"metal_resident_bytes", report.resident_bytes},
+          {"phys_footprint_bytes", phys},
+      };
+    }
+    if (method == "clear_vision_cache") {
+      const auto report = engine->clear_vision_cache();
+      const auto phys = current_phys_footprint_bytes();
+      return {
+          {"freed_bytes", report.freed_bytes},
+          {"evicted_entries", report.evicted_entries},
+          {"resident_bytes",
+           report.resident_bytes > 0 ? report.resident_bytes : phys},
+          {"metal_resident_bytes", report.resident_bytes},
+          {"phys_footprint_bytes", phys},
+      };
     }
     if (method == "set_scheduler_hint") {
       bool gpu_contended = false;
