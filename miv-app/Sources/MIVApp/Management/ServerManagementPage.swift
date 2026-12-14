@@ -1099,6 +1099,10 @@ struct MIVPerformanceScreen: View {
     @State private var lastError: String?
     @State private var isSaving = false
     @State private var showResetNotice = false
+    @State private var liveMetalCapGB: Double = MIVManagement.metalRecommendedMaxWorkingSetGB()
+    @State private var applyingWiredLimit = false
+    @State private var wiredLimitStatusMessage: String?
+    @State private var wiredLimitStatusIsError = false
 
     fileprivate struct SsdVolumeDraft: Equatable, Identifiable {
         let id = UUID()
@@ -1211,16 +1215,16 @@ struct MIVPerformanceScreen: View {
 
     private var memoryGuardTierDescription: String {
         switch memoryGuardTier {
-        case "safe": return String(localized: "performance.memory.guard_tier.safe.desc", defaultValue: "Safe: reserves 6–16 GB for OS & other apps; triggers Soft KV hibernation at 85% and Hard yield at 95% of live budget.")
-        case "aggressive": return String(localized: "performance.memory.guard_tier.aggressive.desc", defaultValue: "Aggressive: reserves 1.5–4 GB and aligns with system Metal wired limit; Soft at 93%, Hard at 97%.")
-        case "custom": return String(localized: "performance.memory.guard_tier.custom.desc", defaultValue: "Custom: cap static ceiling in GB below while still enforcing dynamic host headroom and Metal wired limit.")
-        default: return String(localized: "performance.memory.guard_tier.balanced.desc", defaultValue: "Balanced (default): reserves 3–8 GB and tracks live 3-ceiling UMA headroom; Soft at 90%, Hard at 96%.")
+        case "safe": return String(localized: "performance.memory.guard_tier.safe.desc", defaultValue: "Safe: reserves 6–32 GB (20%) for OS & other apps; triggers Soft KV hibernation at 85% and Hard yield at 95% of live budget.")
+        case "aggressive": return String(localized: "performance.memory.guard_tier.aggressive.desc", defaultValue: "Aggressive: reserves 1.5–12 GB (up to 250 GB on 256 GB) and aligns with system Metal wired limit; Soft at 93%, Hard at 97%.")
+        case "custom": return String(localized: "performance.memory.guard_tier.custom.desc", defaultValue: "Custom: cap static ceiling in GB below (up to RAM minus OS safety reserve) while enforcing dynamic host headroom and Metal wired limit.")
+        default: return String(localized: "performance.memory.guard_tier.balanced.desc", defaultValue: "Balanced (default): reserves 3–13 GB (≥5%, within system Metal wired limit) and tracks live 3-ceiling UMA headroom; Soft at 90%, Hard at 96%.")
         }
     }
 
     private var memoryBreakdownText: String {
         let total = MIVManagement.physicalMemoryGB
-        let metalCap = MIVManagement.metalRecommendedMaxWorkingSetGB()
+        let metalCap = liveMetalCapGB
         let est = MIVManagement.estimatedMemoryCeiling(
             for: previewGuardSettings,
             totalGB: total,
@@ -1234,7 +1238,10 @@ struct MIVPerformanceScreen: View {
     }
 
     private var wiredLimitRecommendation: (message: String, targetMB: Int)? {
-        guard let rec = MIVManagement.wiredLimitRecommendationMB(for: previewGuardSettings) else {
+        guard let rec = MIVManagement.wiredLimitRecommendationMB(
+            for: previewGuardSettings,
+            metalCapGB: liveMetalCapGB
+        ) else {
             return nil
         }
         let msg = String(
@@ -1403,7 +1410,27 @@ struct MIVPerformanceScreen: View {
                                             .font(.omlxText(DesignTokens.FontSize.subheadline))
                                             .foregroundStyle(theme.text)
                                             .fixedSize(horizontal: false, vertical: true)
-                                        CodeChip(value: "sudo sysctl iogpu.wired_limit_mb=\(rec.targetMB)")
+                                        HStack(spacing: 8) {
+                                            CodeChip(value: "sudo sysctl iogpu.wired_limit_mb=\(rec.targetMB)")
+                                            Button {
+                                                Task { await applyWiredLimit(targetMB: rec.targetMB) }
+                                            } label: {
+                                                HStack(spacing: 5) {
+                                                    if applyingWiredLimit {
+                                                        ProgressView()
+                                                            .controlSize(.mini)
+                                                    }
+                                                    Text(String(localized: "performance.memory.wired_limit.apply",
+                                                                defaultValue: "一键应用（需管理员授权）"))
+                                                }
+                                            }
+                                            .buttonStyle(.omlx(.normal, size: .small))
+                                            .disabled(applyingWiredLimit)
+                                        }
+                                        Text(String(localized: "performance.memory.wired_limit.ephemeral_note",
+                                                    defaultValue: "仅本次开机有效，重启自动恢复默认。"))
+                                            .font(.omlxText(10.5))
+                                            .foregroundStyle(theme.textSecondary)
                                     }
                                     Spacer(minLength: 0)
                                 }
@@ -1412,6 +1439,12 @@ struct MIVPerformanceScreen: View {
                                 .background(theme.warningBg)
                                 .clipShape(RoundedRectangle(cornerRadius: 6, style: .continuous))
                                 .overlay(RoundedRectangle(cornerRadius: 6, style: .continuous).strokeBorder(theme.warningText.opacity(0.25), lineWidth: 0.5))
+                            }
+                            if let statusMsg = wiredLimitStatusMessage {
+                                Text(statusMsg)
+                                    .font(.omlxText(11))
+                                    .foregroundStyle(wiredLimitStatusIsError ? theme.redDot : theme.successText)
+                                    .fixedSize(horizontal: false, vertical: true)
                             }
                         }
                     }
@@ -1529,6 +1562,44 @@ struct MIVPerformanceScreen: View {
         } message: {
             Text(String(localized: "settings.reset_defaults.message",
                         defaultValue: "Settings have been reset to defaults. Click Apply to save the changes."))
+        }
+        .onAppear {
+            liveMetalCapGB = MIVManagement.metalRecommendedMaxWorkingSetGB()
+        }
+        .onChange(of: memoryGuardTier) { _, _ in
+            liveMetalCapGB = MIVManagement.metalRecommendedMaxWorkingSetGB()
+            wiredLimitStatusMessage = nil
+        }
+    }
+
+    private func applyWiredLimit(targetMB: Int) async {
+        applyingWiredLimit = true
+        wiredLimitStatusMessage = nil
+        defer { applyingWiredLimit = false }
+        do {
+            let outcome = try await MIVManagement.applyWiredLimitWithAdminPrivileges(targetMB: targetMB)
+            switch outcome {
+            case .applied(let actualMB):
+                liveMetalCapGB = MIVManagement.metalRecommendedMaxWorkingSetGB()
+                wiredLimitStatusIsError = false
+                let actualGB = Double(actualMB) / 1024.0
+                if actualMB >= targetMB - 16 {
+                    wiredLimitStatusMessage = String(
+                        format: "已将系统 Metal 联动内存上限调整为 %.1f GB（%d MB），实时生效；仅本次开机有效，重启自动恢复默认。",
+                        actualGB, actualMB
+                    )
+                } else {
+                    wiredLimitStatusMessage = String(
+                        format: "管理员命令已执行，但系统当前实际生效上限为 %.1f GB（%d MB，低于请求的 %d MB）。仅本次开机有效，重启自动恢复默认。",
+                        actualGB, actualMB, targetMB
+                    )
+                }
+            case .cancelled:
+                wiredLimitStatusMessage = nil
+            }
+        } catch {
+            wiredLimitStatusIsError = true
+            wiredLimitStatusMessage = error.localizedDescription
         }
     }
 

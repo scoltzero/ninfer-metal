@@ -550,44 +550,52 @@ UmaMemoryArbiter::compute_host_guard_metrics(
 
   const std::uint64_t total_ram = stats.total_ram_bytes;
   constexpr std::uint64_t kGiB = 1ULL << 30;
+  const std::uint64_t aggressive_reserve = std::clamp(
+      static_cast<std::uint64_t>(static_cast<double>(total_ram) *
+                                 (3.0 / 128.0)),
+      (3ULL * kGiB) / 2ULL, 12ULL * kGiB);
+
   double share = 0.08;
   std::uint64_t min_reserve = 3ULL * kGiB;
-  std::uint64_t max_reserve = 8ULL * kGiB;
+  std::uint64_t max_reserve = 13ULL * kGiB;
   double active_reclaim_ratio = 0.25;
 
   switch (cfg.tier) {
   case UmaGuardTier::Safe:
     share = 0.20;
     min_reserve = 6ULL * kGiB;
-    max_reserve = 16ULL * kGiB;
+    max_reserve = 32ULL * kGiB;
     active_reclaim_ratio = 0.00;
     break;
   case UmaGuardTier::Balanced:
     share = 0.08;
     min_reserve = 3ULL * kGiB;
-    max_reserve = 8ULL * kGiB;
+    max_reserve = 13ULL * kGiB;
     active_reclaim_ratio = 0.25;
     break;
   case UmaGuardTier::Aggressive:
-    share = 0.02;
-    min_reserve = (3ULL * kGiB) / 2ULL; // 1.5 GiB
-    max_reserve = 4ULL * kGiB;
     active_reclaim_ratio = 0.50;
     break;
   case UmaGuardTier::Custom:
-    share = 0.0;
-    min_reserve = 2ULL * kGiB;
-    max_reserve = 2ULL * kGiB;
     active_reclaim_ratio = 0.25;
     break;
   }
 
-  const std::uint64_t raw_share_reserve =
-      static_cast<std::uint64_t>(static_cast<double>(total_ram) * share);
-  std::uint64_t tier_reserve =
-      (cfg.tier == UmaGuardTier::Custom)
-          ? (2ULL * kGiB)
-          : std::clamp(raw_share_reserve, min_reserve, max_reserve);
+  std::uint64_t tier_reserve = 0ULL;
+  if (cfg.tier == UmaGuardTier::Aggressive) {
+    tier_reserve = aggressive_reserve;
+  } else if (cfg.tier == UmaGuardTier::Custom) {
+    tier_reserve = std::max<std::uint64_t>(2ULL * kGiB, aggressive_reserve);
+  } else {
+    const std::uint64_t raw_share_reserve =
+        static_cast<std::uint64_t>(static_cast<double>(total_ram) * share);
+    tier_reserve = std::clamp(raw_share_reserve, min_reserve, max_reserve);
+    if (cfg.tier == UmaGuardTier::Balanced) {
+      const std::uint64_t balanced_floor_reserve =
+          static_cast<std::uint64_t>(static_cast<double>(total_ram) * 0.05);
+      tier_reserve = std::max(tier_reserve, balanced_floor_reserve);
+    }
+  }
   if (tier_reserve > total_ram / 2ULL) {
     tier_reserve = total_ram / 2ULL;
   }
@@ -595,7 +603,7 @@ UmaMemoryArbiter::compute_host_guard_metrics(
   std::uint64_t static_ceiling = sat_sub(total_ram, tier_reserve);
   if (cfg.tier == UmaGuardTier::Custom && cfg.custom_ceiling_bytes.has_value() &&
       *cfg.custom_ceiling_bytes > 0ULL) {
-    const std::uint64_t custom_cap_guard = sat_sub(total_ram, 2ULL * kGiB);
+    const std::uint64_t custom_cap_guard = sat_sub(total_ram, tier_reserve);
     static_ceiling = std::min(*cfg.custom_ceiling_bytes,
                               custom_cap_guard > 0ULL ? custom_cap_guard
                                                       : total_ram);

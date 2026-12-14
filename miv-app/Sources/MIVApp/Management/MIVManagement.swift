@@ -1,5 +1,6 @@
 import Darwin
 import Foundation
+import Metal
 
 struct MIVManagementSettings: Codable, Equatable {
     // Server
@@ -233,6 +234,11 @@ struct MIVMemoryCeilingEstimate: Equatable {
     let hardRatio: Double
 }
 
+enum WiredLimitApplyOutcome: Equatable {
+    case applied(actualMB: Int)
+    case cancelled
+}
+
 struct MIVSubKey: Codable, Identifiable, Equatable {
     var id = UUID()
     var name: String
@@ -280,11 +286,21 @@ enum MIVManagement {
         Double(ProcessInfo.processInfo.physicalMemory) / Double(1 << 30)
     }
 
-    static func metalRecommendedMaxWorkingSetGB() -> Double {
+    static func currentWiredLimitMB() -> Int? {
         var limitMB: Int64 = 0
         var size = MemoryLayout<Int64>.size
         if sysctlbyname("iogpu.wired_limit_mb", &limitMB, &size, nil, 0) == 0, limitMB > 0 {
+            return Int(limitMB)
+        }
+        return nil
+    }
+
+    static func metalRecommendedMaxWorkingSetGB() -> Double {
+        if let limitMB = currentWiredLimitMB() {
             return Double(limitMB) / 1024.0
+        }
+        if let ws = MTLCreateSystemDefaultDevice()?.recommendedMaxWorkingSetSize, ws > 0 {
+            return Double(ws) / Double(1 << 30)
         }
         let total = physicalMemoryGB
         return total >= 64 ? total * 0.75 : max(4.0, total - 8.0)
@@ -304,19 +320,24 @@ enum MIVManagement {
         let tier = ["safe", "balanced", "aggressive", "custom"].contains(s.memoryGuardTier)
             ? s.memoryGuardTier
             : "balanced"
-        let balancedReserve = min(8.0, max(3.0, safeTotal * 0.08))
+        let aggressiveReserve = min(safeTotal / 2.0, min(12.0, max(1.5, safeTotal * (3.0 / 128.0))))
+        let balancedReserve = min(
+            safeTotal / 2.0,
+            max(min(13.0, max(3.0, safeTotal * 0.08)), safeTotal * 0.05)
+        )
+        let safeReserve = min(safeTotal / 2.0, min(32.0, max(6.0, safeTotal * 0.20)))
+        let customMinReserve = min(safeTotal / 2.0, max(2.0, aggressiveReserve))
+
         let staticCeiling: Double
         let softRatio: Double
         let hardRatio: Double
         switch tier {
         case "safe":
-            let reserve = min(16.0, max(6.0, safeTotal * 0.20))
-            staticCeiling = max(0.0, safeTotal - reserve)
+            staticCeiling = max(0.0, safeTotal - safeReserve)
             softRatio = 0.85
             hardRatio = 0.95
         case "aggressive":
-            let reserve = min(4.0, max(1.5, safeTotal * 0.02))
-            staticCeiling = max(0.0, safeTotal - reserve)
+            staticCeiling = max(0.0, safeTotal - aggressiveReserve)
             softRatio = 0.93
             hardRatio = 0.97
         case "custom":
@@ -324,7 +345,7 @@ enum MIVManagement {
             let raw = (s.memoryGuardCustomCeilingGb ?? 0) > 0
                 ? s.memoryGuardCustomCeilingGb!
                 : fallbackBalanced
-            staticCeiling = min(raw, max(0.0, safeTotal - 2.0))
+            staticCeiling = min(raw, max(0.0, safeTotal - customMinReserve))
             softRatio = 0.92
             hardRatio = 0.97
         default: // "balanced"
@@ -355,6 +376,55 @@ enum MIVManagement {
         // User confirmed no extra 5% deduction: 3-Ceiling tiers already embed OS reserve + dynamic headroom.
         let targetMB = Int(ceil(est.staticCeilingGB * 1024.0))
         return (est.staticCeilingGB, metalCapGB, max(1, targetMB))
+    }
+
+    static func buildWiredLimitAdminAppleScript(targetMB: Int) -> String {
+        let clamped = max(0, targetMB)
+        return "do shell script \"/usr/sbin/sysctl -w iogpu.wired_limit_mb=\(clamped)\" with administrator privileges"
+    }
+
+    static func applyWiredLimitWithAdminPrivileges(targetMB: Int) async throws -> WiredLimitApplyOutcome {
+        guard targetMB > 0 else {
+            throw CoreFailure("无效的 Metal 联动内存上限值。")
+        }
+        let maxHostMB = Int(ceil(physicalMemoryGB * 1024.0))
+        let effectiveTargetMB = maxHostMB > 0 ? min(targetMB, maxHostMB) : targetMB
+        let script = buildWiredLimitAdminAppleScript(targetMB: effectiveTargetMB)
+
+        return try await withCheckedThrowingContinuation { continuation in
+            DispatchQueue.global(qos: .userInitiated).async {
+                let proc = Process()
+                proc.executableURL = URL(fileURLWithPath: "/usr/bin/osascript")
+                proc.arguments = ["-e", script]
+                let errPipe = Pipe()
+                proc.standardOutput = FileHandle.nullDevice
+                proc.standardError = errPipe
+
+                do {
+                    try proc.run()
+                    let errData = errPipe.fileHandleForReading.readDataToEndOfFile()
+                    proc.waitUntilExit()
+                    if proc.terminationStatus == 0 {
+                        let actualMB = currentWiredLimitMB() ?? effectiveTargetMB
+                        continuation.resume(returning: .applied(actualMB: actualMB))
+                        return
+                    }
+                    let errMsg = (String(data: errData, encoding: .utf8) ?? "")
+                        .trimmingCharacters(in: .whitespacesAndNewlines)
+                    if errMsg.contains("-128")
+                        || errMsg.localizedCaseInsensitiveContains("User canceled")
+                        || errMsg.contains("用户已取消") {
+                        continuation.resume(returning: .cancelled)
+                        return
+                    }
+                    continuation.resume(throwing: CoreFailure(
+                        errMsg.isEmpty ? "sysctl 执行失败（退出码 \(proc.terminationStatus)）" : errMsg
+                    ))
+                } catch {
+                    continuation.resume(throwing: error)
+                }
+            }
+        }
     }
 
     static func workerEnvironment() -> [String: String] {

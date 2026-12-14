@@ -1137,8 +1137,20 @@ void test_uma_host_guard_three_ceilings_and_pressure() {
     mock.stats.own_phys_footprint_bytes = 10ULL * kGiB;
     mock.stats.free_bytes = 240ULL * kGiB;
     const auto s_safe = arb.snapshot();
-    expect(s_safe.static_ceiling_bytes == 240ULL * kGiB,
-           "Safe tier reserves max 16 GiB on 256 GiB host");
+    expect(s_safe.static_ceiling_bytes == 224ULL * kGiB,
+           "Safe tier reserves max 32 GiB on 256 GiB host");
+
+    mock.stats.free_bytes = 246ULL * kGiB;
+    arb.configure_host_guard(UmaHostGuardConfig{
+        .enabled = true,
+        .tier = UmaGuardTier::Balanced,
+        .sampler = [&] { return mock.stats; },
+    });
+    const auto s_bal = arb.snapshot();
+    expect(s_bal.static_ceiling_bytes == 243ULL * kGiB &&
+               s_bal.effective_budget_bytes == 243ULL * kGiB,
+           "Balanced tier reserves 13 GiB on 256 GiB host (within 243 GiB metal cap)");
+    mock.stats.free_bytes = 240ULL * kGiB;
 
     arb.configure_host_guard(UmaHostGuardConfig{
         .enabled = true,
@@ -1146,8 +1158,8 @@ void test_uma_host_guard_three_ceilings_and_pressure() {
         .sampler = [&] { return mock.stats; },
     });
     const auto s_agg = arb.snapshot();
-    expect(s_agg.static_ceiling_bytes == 252ULL * kGiB,
-           "Aggressive tier reserves max 4 GiB on 256 GiB host");
+    expect(s_agg.static_ceiling_bytes == 250ULL * kGiB,
+           "Aggressive tier reserves 6 GiB (max 250 GiB) on 256 GiB host");
 
     arb.configure_host_guard(UmaHostGuardConfig{
         .enabled = true,
@@ -1158,6 +1170,50 @@ void test_uma_host_guard_three_ceilings_and_pressure() {
     const auto s_custom = arb.snapshot();
     expect(s_custom.static_ceiling_bytes == 200ULL * kGiB,
            "Custom tier respects explicit ceiling");
+
+    arb.configure_host_guard(UmaHostGuardConfig{
+        .enabled = true,
+        .tier = UmaGuardTier::Custom,
+        .custom_ceiling_bytes = 254ULL * kGiB,
+        .sampler = [&] { return mock.stats; },
+    });
+    const auto s_custom_clamped = arb.snapshot();
+    expect(s_custom_clamped.static_ceiling_bytes == 250ULL * kGiB,
+           "Custom tier clamps above 250 GiB safety reserve on 256 GiB host");
+
+    // 512 GiB host sanity checks: Safe=480 GiB, Balanced=486.4 GiB (95%), Aggressive=500 GiB.
+    HostMemoryStats stats_512{};
+    stats_512.total_ram_bytes = 512ULL * kGiB;
+    stats_512.metal_cap_bytes = 486ULL * kGiB;
+    stats_512.own_phys_footprint_bytes = 10ULL * kGiB;
+    stats_512.free_bytes = 490ULL * kGiB;
+    stats_512.valid = true;
+
+    arb.configure_host_guard(UmaHostGuardConfig{
+        .enabled = true,
+        .tier = UmaGuardTier::Safe,
+        .sampler = [&] { return stats_512; },
+    });
+    expect(arb.snapshot().static_ceiling_bytes == 480ULL * kGiB,
+           "Safe tier reserves max 32 GiB on 512 GiB host");
+
+    arb.configure_host_guard(UmaHostGuardConfig{
+        .enabled = true,
+        .tier = UmaGuardTier::Balanced,
+        .sampler = [&] { return stats_512; },
+    });
+    const auto bal_512 = arb.snapshot().static_ceiling_bytes;
+    const std::uint64_t expected_bal_512 = static_cast<std::uint64_t>(512.0 * 0.95 * double(kGiB));
+    expect((bal_512 >= expected_bal_512 ? bal_512 - expected_bal_512 : expected_bal_512 - bal_512) <= (1ULL << 20),
+           "Balanced tier caps at 95% (486.4 GiB) on 512 GiB host");
+
+    arb.configure_host_guard(UmaHostGuardConfig{
+        .enabled = true,
+        .tier = UmaGuardTier::Aggressive,
+        .sampler = [&] { return stats_512; },
+    });
+    expect(arb.snapshot().static_ceiling_bytes == 500ULL * kGiB,
+           "Aggressive tier reserves max 12 GiB (500 GiB) on 512 GiB host");
   }
 
   // Verify dynamic ceiling drops under external pressure, release credit
@@ -1166,18 +1222,18 @@ void test_uma_host_guard_three_ceilings_and_pressure() {
   UmaMemoryArbiter arb;
   arb.configure_host_guard(UmaHostGuardConfig{
       .enabled = true,
-      .tier = UmaGuardTier::Balanced, // 8 GiB reserve, 0.25 active reclaim
+      .tier = UmaGuardTier::Balanced, // 13 GiB reserve, 0.25 active reclaim
       .sampler = [&] { return mock.stats; },
   });
 
   // Balanced pressure transitions:
   mock.stats.own_phys_footprint_bytes = 92ULL * kGiB;
   mock.stats.own_graphics_footprint_bytes = 88ULL * kGiB; // own_cpu = 4 GiB
-  mock.stats.free_bytes = 15ULL * kGiB;
+  mock.stats.free_bytes = 20ULL * kGiB;
   mock.stats.inactive_bytes = 2ULL * kGiB;
   mock.stats.external_bytes = 2ULL * kGiB;
   mock.stats.active_bytes = 4ULL * kGiB; // own_cpu=4 => other active = 0
-  // dynamic = 92 + 15 + 2 - 8 = 101 GiB => 92/101 = 91.1% => Soft
+  // dynamic = 92 + 20 + 2 - 13 = 101 GiB => 92/101 = 91.1% => Soft
   UmaMemorySnapshot snap{};
   auto lvl = arb.evaluate_pressure(&snap);
   expect(snap.dynamic_ceiling_bytes == 101ULL * kGiB,
@@ -1186,8 +1242,8 @@ void test_uma_host_guard_three_ceilings_and_pressure() {
          "metal_cap_effective adds own_cpu to metal cap");
   expect(lvl == UmaPressureLevel::Soft, "91% usage hits Soft pressure");
 
-  // Push free down to 4 GiB -> dynamic = 92 + 4 + 2 - 8 = 90 GiB -> Hard, NOT Emergency
-  mock.stats.free_bytes = 4ULL * kGiB;
+  // Push free down to 9 GiB -> dynamic = 92 + 9 + 2 - 13 = 90 GiB -> Hard, NOT Emergency
+  mock.stats.free_bytes = 9ULL * kGiB;
   lvl = arb.evaluate_pressure(&snap);
   expect(lvl == UmaPressureLevel::Hard,
          "dynamic ceiling contraction alone stops at Hard, not Emergency");
@@ -1207,7 +1263,7 @@ void test_uma_host_guard_three_ceilings_and_pressure() {
          "release_credit decays proportionally as phys_footprint drops");
 
   // Hysteresis for abort_limit breach: 3 consecutive polls required at exact
-  // abort_limit (243 GiB), whereas +1 GiB (> 512 MiB margin) escalates immediately.
+  // abort_limit (min(243, 243) = 243 GiB), whereas +1 GiB (> 512 MiB margin) escalates immediately.
   mock.stats.own_phys_footprint_bytes = 50ULL * kGiB;
   mock.stats.own_graphics_footprint_bytes = 50ULL * kGiB;
   mock.stats.free_bytes = 243ULL * kGiB;
@@ -1277,8 +1333,8 @@ void test_uma_host_guard_three_ceilings_and_pressure() {
       .tier = UmaGuardTier::Safe,
       .sampler = [&] { return mock.stats; },
   });
-  // Static ceiling for 108G Safe: 108 - 16 = 92 GiB => metal_cap=100G, eff_budget=92G, Soft=85%(78.2G)
-  set_usage(80ULL); // 80/92 = 87.0% >= 85% => Soft in Safe
+  // Static ceiling for 108G Safe: 108 - 21.6 = 86.4 GiB => metal_cap=100G, eff_budget=86.4G, Soft=85%(73.4G)
+  set_usage(80ULL); // 80/86.4 = 92.6% >= 85% (and < 95% Hard) => Soft in Safe
   expect(arb.evaluate_pressure(&snap) == UmaPressureLevel::Soft,
          "Safe 87% hits Soft (>= 85%)");
 }

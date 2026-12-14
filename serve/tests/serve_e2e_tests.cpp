@@ -11019,7 +11019,7 @@ pinned = true
 
   MemoryGuardOptions guard_opts;
   guard_opts.enabled = true;
-  guard_opts.tier = UmaGuardTier::Balanced; // 8 GiB reserve
+  guard_opts.tier = UmaGuardTier::Balanced; // 13 GiB reserve
   guard_opts.auto_restore_cooldown_ms_override = 250;
   guard_opts.active_poll_interval_ms = 20;
   guard_opts.idle_poll_interval_ms = 30;
@@ -11086,7 +11086,7 @@ pinned = true
         std::lock_guard lk(mock->mu);
         mock->stats.own_phys_footprint_bytes = 92ULL * kGiB;
         mock->stats.own_graphics_footprint_bytes = 88ULL * kGiB;
-        mock->stats.free_bytes = 15ULL * kGiB;
+        mock->stats.free_bytes = 20ULL * kGiB;
         mock->stats.inactive_bytes = 2ULL * kGiB;
         mock->stats.external_bytes = 2ULL * kGiB;
         mock->stats.active_bytes = 4ULL * kGiB;
@@ -11123,7 +11123,7 @@ pinned = true
     {
       {
         std::lock_guard lk(mock->mu);
-        mock->stats.free_bytes = 4ULL * kGiB;
+        mock->stats.free_bytes = 9ULL * kGiB;
         mock->stats.inactive_bytes = 1ULL * kGiB;
         mock->stats.external_bytes = 1ULL * kGiB;
       }
@@ -11184,11 +11184,11 @@ pinned = true
         std::lock_guard lk(mock->mu);
         mock->stats.own_phys_footprint_bytes = 90ULL * kGiB;
         mock->stats.own_graphics_footprint_bytes = 86ULL * kGiB;
-        mock->stats.free_bytes = 5ULL * kGiB;
+        mock->stats.free_bytes = 10ULL * kGiB;
         mock->stats.inactive_bytes = 2ULL * kGiB;
         mock->stats.external_bytes = 2ULL * kGiB;
         mock->stats.active_bytes = 4ULL * kGiB;
-        // With 18 GiB remaining release_credit: dynamic = 90+5+2+18-8 = 107 GiB
+        // With 18 GiB remaining release_credit: dynamic = 90+10+2+18-13 = 107 GiB
         // (84.1% -> Ok, headroom = 17 GiB < 20 GiB required by worker-model)
       }
       host->notify_memory_pressure();

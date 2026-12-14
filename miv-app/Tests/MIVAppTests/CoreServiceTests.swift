@@ -783,25 +783,25 @@ extension CoreServiceTests {
         XCTAssertFalse(offArgs.contains("--memory-guard-tier"))
         XCTAssertFalse(offArgs.contains("--auto-restore-cooldown-seconds"))
 
-        // 5) 3-ceiling estimation matches WI9.7a ratios on a 256 GB M5 Ultra (wired limit 243.2 GB).
+        // 5) 3-ceiling estimation matches calibrated 224/243/250 GB tiers on a 256 GB M5 Ultra (wired limit 243.2 GB).
         var estReq = MIVManagementSettings()
         estReq.memoryGuardTier = "safe"
         let safeEst = MIVManagement.estimatedMemoryCeiling(for: estReq, totalGB: 256.0, metalCapGB: 243.2)
-        XCTAssertEqual(safeEst.staticCeilingGB, 240.0, accuracy: 0.01) // reserve clamp(51.2, 6, 16) = 16
-        XCTAssertEqual(safeEst.effectiveCapGB, 240.0, accuracy: 0.01)
+        XCTAssertEqual(safeEst.staticCeilingGB, 224.0, accuracy: 0.01) // reserve clamp(51.2, 6, 32) = 32
+        XCTAssertEqual(safeEst.effectiveCapGB, 224.0, accuracy: 0.01)
         XCTAssertEqual(safeEst.softRatio, 0.85, accuracy: 1e-6)
         XCTAssertEqual(safeEst.hardRatio, 0.95, accuracy: 1e-6)
 
         estReq.memoryGuardTier = "balanced"
         let balEst = MIVManagement.estimatedMemoryCeiling(for: estReq, totalGB: 256.0, metalCapGB: 243.2)
-        XCTAssertEqual(balEst.staticCeilingGB, 248.0, accuracy: 0.01) // reserve 8
-        XCTAssertEqual(balEst.effectiveCapGB, 243.2, accuracy: 0.01)  // clamped by metalCap
+        XCTAssertEqual(balEst.staticCeilingGB, 243.0, accuracy: 0.01) // reserve 13 (within 243.2 metalCap)
+        XCTAssertEqual(balEst.effectiveCapGB, 243.0, accuracy: 0.01)
         XCTAssertEqual(balEst.softRatio, 0.90, accuracy: 1e-6)
         XCTAssertEqual(balEst.hardRatio, 0.96, accuracy: 1e-6)
 
         estReq.memoryGuardTier = "aggressive"
         let aggEst = MIVManagement.estimatedMemoryCeiling(for: estReq, totalGB: 256.0, metalCapGB: 243.2)
-        XCTAssertEqual(aggEst.staticCeilingGB, 252.0, accuracy: 0.01) // reserve 4
+        XCTAssertEqual(aggEst.staticCeilingGB, 250.0, accuracy: 0.01) // reserve 6
         XCTAssertEqual(aggEst.effectiveCapGB, 243.2, accuracy: 0.01)
         XCTAssertEqual(aggEst.softRatio, 0.93, accuracy: 1e-6)
         XCTAssertEqual(aggEst.hardRatio, 0.97, accuracy: 1e-6)
@@ -813,6 +813,20 @@ extension CoreServiceTests {
         XCTAssertEqual(custEst.effectiveCapGB, 200.0, accuracy: 0.01)
         XCTAssertEqual(custEst.softRatio, 0.92, accuracy: 1e-6)
         XCTAssertEqual(custEst.hardRatio, 0.97, accuracy: 1e-6)
+
+        estReq.memoryGuardCustomCeilingGb = 255.0
+        let custClampedEst = MIVManagement.estimatedMemoryCeiling(for: estReq, totalGB: 256.0, metalCapGB: 243.2)
+        XCTAssertEqual(custClampedEst.staticCeilingGB, 250.0, accuracy: 0.01)
+        XCTAssertEqual(custClampedEst.effectiveCapGB, 243.2, accuracy: 0.01)
+
+        // 512 GB host parity checks: Safe=480, Balanced=486.4 (95%), Aggressive=500.
+        var est512 = MIVManagementSettings()
+        est512.memoryGuardTier = "safe"
+        XCTAssertEqual(MIVManagement.estimatedMemoryCeiling(for: est512, totalGB: 512.0, metalCapGB: 486.0).staticCeilingGB, 480.0, accuracy: 0.01)
+        est512.memoryGuardTier = "balanced"
+        XCTAssertEqual(MIVManagement.estimatedMemoryCeiling(for: est512, totalGB: 512.0, metalCapGB: 486.0).staticCeilingGB, 486.4, accuracy: 0.01)
+        est512.memoryGuardTier = "aggressive"
+        XCTAssertEqual(MIVManagement.estimatedMemoryCeiling(for: est512, totalGB: 512.0, metalCapGB: 486.0).staticCeilingGB, 500.0, accuracy: 0.01)
     }
 
     func testYieldedHealthDecodingSetModelPinnedAndYieldedProgressFilter() async throws {
@@ -1168,6 +1182,32 @@ extension CoreServiceTests {
         }
         s.prefillMemoryGuard = false
         XCTAssertNil(MIVManagement.wiredLimitRecommendationMB(for: s, totalGB: 256.0, metalCapGB: 128.0))
+
+        // On 256 GB with 243.2 GB (or 243.0 GB) metalCap, Safe (224) and Balanced (243) must NOT emit a sysctl prompt;
+        // Aggressive (250) and Custom (>250, clamped to 250) recommend 256000 MB.
+        s.prefillMemoryGuard = true
+        s.memoryGuardTier = "safe"
+        XCTAssertNil(MIVManagement.wiredLimitRecommendationMB(for: s, totalGB: 256.0, metalCapGB: 243.2))
+        s.memoryGuardTier = "balanced"
+        XCTAssertNil(MIVManagement.wiredLimitRecommendationMB(for: s, totalGB: 256.0, metalCapGB: 243.2))
+        XCTAssertNil(MIVManagement.wiredLimitRecommendationMB(for: s, totalGB: 256.0, metalCapGB: 243.0))
+        s.memoryGuardTier = "aggressive"
+        let aggRec = MIVManagement.wiredLimitRecommendationMB(for: s, totalGB: 256.0, metalCapGB: 243.2)
+        XCTAssertEqual(aggRec?.targetMB, 256_000)
+        s.memoryGuardTier = "custom"
+        s.memoryGuardCustomCeilingGb = 255.0
+        let custRec = MIVManagement.wiredLimitRecommendationMB(for: s, totalGB: 256.0, metalCapGB: 243.2)
+        XCTAssertEqual(custRec?.targetMB, 256_000)
+
+        // Admin AppleScript builder validation (without invoking osascript interactively).
+        XCTAssertEqual(
+            MIVManagement.buildWiredLimitAdminAppleScript(targetMB: 256_000),
+            "do shell script \"/usr/sbin/sysctl -w iogpu.wired_limit_mb=256000\" with administrator privileges"
+        )
+        XCTAssertEqual(
+            MIVManagement.buildWiredLimitAdminAppleScript(targetMB: -5),
+            "do shell script \"/usr/sbin/sysctl -w iogpu.wired_limit_mb=0\" with administrator privileges"
+        )
     }
 
     func testP2CoreModelClientDecodingAndLongPrefillThreshold() throws {
