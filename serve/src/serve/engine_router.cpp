@@ -673,6 +673,15 @@ TrimCacheReport EngineRouter::trim_cache(std::uint64_t target_free_bytes) {
   return backend_->trim_cache(target_free_bytes);
 }
 
+KvCacheReapReport
+EngineRouter::reap_kv_cache(const KvCacheReapRequest &request) {
+  return backend_->reap_kv_cache(request);
+}
+
+KvCacheReapReport EngineRouter::clear_cold_cache(bool include_pinned) {
+  return backend_->clear_cold_cache(include_pinned);
+}
+
 void EngineRouter::set_scheduler_hint(const SchedulerHint &hint) {
   backend_->set_scheduler_hint(hint);
 }

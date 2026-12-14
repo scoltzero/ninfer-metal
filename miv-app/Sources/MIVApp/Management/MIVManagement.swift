@@ -39,6 +39,11 @@ struct MIVManagementSettings: Codable, Equatable {
     var hotCacheMaxSize = "4GB"
     var ssdCacheDir = ""
     var ssdCacheMaxSize = "auto"
+    var ssdCacheMode = "auto"
+    var ssdCacheVolumes: [MIVSsdCacheVolume] = []
+    var kvHotIdleDemoteSeconds = 900
+    var kvColdTtlSeconds = 3600
+    var kvColdTtlIncludePinned = false
     var initialCacheBlocks = ""
 
     // Integrations — Splash
@@ -115,6 +120,13 @@ struct MIVManagementSettings: Codable, Equatable {
         hotCacheMaxSize = try c.decodeIfPresent(String.self, forKey: .hotCacheMaxSize) ?? "4GB"
         ssdCacheDir = try c.decodeIfPresent(String.self, forKey: .ssdCacheDir) ?? ""
         ssdCacheMaxSize = try c.decodeIfPresent(String.self, forKey: .ssdCacheMaxSize) ?? "auto"
+        ssdCacheMode = Self.normalizedSsdCacheMode(
+            try c.decodeIfPresent(String.self, forKey: .ssdCacheMode) ?? "auto"
+        )
+        ssdCacheVolumes = try c.decodeIfPresent([MIVSsdCacheVolume].self, forKey: .ssdCacheVolumes) ?? []
+        kvHotIdleDemoteSeconds = max(0, try c.decodeIfPresent(Int.self, forKey: .kvHotIdleDemoteSeconds) ?? 900)
+        kvColdTtlSeconds = max(0, try c.decodeIfPresent(Int.self, forKey: .kvColdTtlSeconds) ?? 3600)
+        kvColdTtlIncludePinned = try c.decodeIfPresent(Bool.self, forKey: .kvColdTtlIncludePinned) ?? false
         initialCacheBlocks = try c.decodeIfPresent(String.self, forKey: .initialCacheBlocks) ?? ""
 
         splashPath = try c.decodeIfPresent(String.self, forKey: .splashPath) ?? ""
@@ -379,7 +391,196 @@ enum MIVManagement {
         if s.embeddingBatchSize > 0 {
             args += ["--embedding-batch-size", String(s.embeddingBatchSize)]
         }
+        let ssdMode = MIVManagementSettings.normalizedSsdCacheMode(s.ssdCacheMode)
+        args += [
+            "--ssd-cache-mode", ssdMode,
+            "--kv-hot-idle-demote-seconds", String(max(0, s.kvHotIdleDemoteSeconds)),
+            "--kv-cold-ttl-seconds", String(max(0, s.kvColdTtlSeconds)),
+            s.kvColdTtlIncludePinned ? "--kv-cold-ttl-include-pinned" : "--no-kv-cold-ttl-include-pinned",
+        ]
+        if ssdMode != "off", let volsJSON = encodeSsdCacheVolumesJSON(s.ssdCacheVolumes) {
+            args += ["--ssd-cache-volumes-json", volsJSON]
+        }
         return args
+    }
+
+    static func recommendedAutoSsdGB(availableBytes: Int64, isInternal: Bool) -> Double {
+        let gib = Double(1 << 30)
+        let availGB = max(0.0, Double(availableBytes) / gib)
+        let headroom = isInternal ? 32.0 : 16.0
+        let ratio = isInternal ? 0.15 : 0.25
+        let cap = isInternal ? 128.0 : 512.0
+        let raw = min(max(0.0, min(availGB * ratio, max(0.0, availGB - headroom))), cap)
+        if raw >= 2.0 {
+            return floor(raw)
+        }
+        return max(0.0, floor(raw * 10.0) / 10.0)
+    }
+
+    static func mountPoint(for path: String, homePath: String = NSHomeDirectory()) -> String {
+        let trimmed = (path as NSString).expandingTildeInPath.trimmingCharacters(in: .whitespacesAndNewlines)
+        if trimmed.hasPrefix("/Volumes/") {
+            let comps = (trimmed as NSString).pathComponents
+            if comps.count >= 3 {
+                return "/Volumes/\(comps[2])"
+            }
+        }
+        let parentURL = URL(fileURLWithPath: trimmed).deletingLastPathComponent()
+        if let values = try? parentURL.resourceValues(forKeys: [.volumeURLKey]),
+           let volURL = values.volume {
+            return volURL.path
+        }
+        _ = homePath
+        return "/"
+    }
+
+    static func isVolumeMounted(_ path: String) -> Bool {
+        let expanded = (path as NSString).expandingTildeInPath.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !expanded.isEmpty else { return false }
+        if expanded.hasPrefix("/Volumes/") {
+            let comps = (expanded as NSString).pathComponents
+            guard comps.count >= 3 else { return false }
+            let mountPath = "/Volumes/\(comps[2])"
+            let mounted = FileManager.default.mountedVolumeURLs(
+                includingResourceValuesForKeys: nil,
+                options: [.skipHiddenVolumes]
+            ) ?? []
+            return mounted.contains { $0.standardizedFileURL.path == mountPath }
+        }
+        return true
+    }
+
+    static func detectLocalVolumes(homePath: String = NSHomeDirectory()) -> [MIVDetectedVolume] {
+        var out: [MIVDetectedVolume] = []
+        var seenMounts = Set<String>()
+        let fm = FileManager.default
+
+        let internalCache = ((homePath as NSString).appendingPathComponent("Library/Caches/miv/kvmem"))
+        let rootURL = URL(fileURLWithPath: "/")
+        let rootKeys: Set<URLResourceKey> = [
+            .volumeNameKey,
+            .volumeTotalCapacityKey,
+            .volumeAvailableCapacityForImportantUsageKey,
+            .volumeAvailableCapacityKey,
+        ]
+        if let vals = try? rootURL.resourceValues(forKeys: rootKeys) {
+            let total = Int64(vals.volumeTotalCapacity ?? 0)
+            let avail = vals.volumeAvailableCapacityForImportantUsage ?? Int64(vals.volumeAvailableCapacity ?? 0)
+            let name = vals.volumeName ?? "Macintosh HD"
+            seenMounts.insert("/")
+            out.append(MIVDetectedVolume(
+                id: "/",
+                name: name,
+                mountPoint: "/",
+                defaultCachePath: internalCache,
+                isInternal: true,
+                mounted: true,
+                writable: true,
+                totalBytes: total,
+                availableBytes: max(0, avail),
+                recommendedAutoGB: recommendedAutoSsdGB(availableBytes: max(0, avail), isInternal: true)
+            ))
+        }
+
+        let keys: [URLResourceKey] = [
+            .volumeNameKey,
+            .volumeIsInternalKey,
+            .volumeIsLocalKey,
+            .volumeIsReadOnlyKey,
+            .volumeTotalCapacityKey,
+            .volumeAvailableCapacityForImportantUsageKey,
+            .volumeAvailableCapacityKey,
+        ]
+        let mounted = fm.mountedVolumeURLs(includingResourceValuesForKeys: keys, options: [.skipHiddenVolumes]) ?? []
+        for url in mounted {
+            let mount = url.standardizedFileURL.path
+            guard mount != "/", !seenMounts.contains(mount), !mount.hasPrefix("/System/") else { continue }
+            guard let vals = try? url.resourceValues(forKeys: Set(keys)) else { continue }
+            let isLocal = vals.volumeIsLocal ?? true
+            let isReadOnly = vals.volumeIsReadOnly ?? false
+            guard isLocal, !isReadOnly else { continue }
+            let total = Int64(vals.volumeTotalCapacity ?? 0)
+            guard total > 0 else { continue }
+            let avail = vals.volumeAvailableCapacityForImportantUsage ?? Int64(vals.volumeAvailableCapacity ?? 0)
+            let isInternal = vals.volumeIsInternal ?? false
+            let name = vals.volumeName ?? URL(fileURLWithPath: mount).lastPathComponent
+            seenMounts.insert(mount)
+            out.append(MIVDetectedVolume(
+                id: mount,
+                name: name,
+                mountPoint: mount,
+                defaultCachePath: (mount as NSString).appendingPathComponent(".miv-kvmem"),
+                isInternal: isInternal,
+                mounted: true,
+                writable: true,
+                totalBytes: total,
+                availableBytes: max(0, avail),
+                recommendedAutoGB: recommendedAutoSsdGB(availableBytes: max(0, avail), isInternal: isInternal)
+            ))
+        }
+        return out
+    }
+
+    static func effectiveSsdPoolTotalGB(
+        for s: MIVManagementSettings,
+        detected: [MIVDetectedVolume]? = nil
+    ) -> Double? {
+        let mode = MIVManagementSettings.normalizedSsdCacheMode(s.ssdCacheMode)
+        if mode == "off" {
+            return nil
+        }
+        let volumes = detected ?? detectLocalVolumes()
+        if s.ssdCacheVolumes.isEmpty {
+            if mode == "auto" {
+                let sum = volumes.filter { $0.mounted && $0.writable }.reduce(0.0) { $0 + $1.recommendedAutoGB }
+                return sum > 0 ? sum : nil
+            }
+            if let legacy = MIVManagementSettings.parseSizeGB(s.ssdCacheMaxSize), legacy > 0 {
+                return legacy
+            }
+            return 0.0
+        }
+        var total = 0.0
+        for vol in s.ssdCacheVolumes {
+            guard vol.enabled, isVolumeMounted(vol.path) else { continue }
+            if let cap = vol.maxGB, cap >= 0 {
+                total += cap
+            } else if mode == "auto" {
+                let mp = mountPoint(for: vol.path)
+                if let match = volumes.first(where: { $0.mountPoint == mp }) {
+                    total += match.recommendedAutoGB
+                } else {
+                    let isInternal = !vol.path.hasPrefix("/Volumes/")
+                    if let attrs = try? FileManager.default.attributesOfFileSystem(forPath: "/"),
+                       let freeNum = attrs[.systemFreeSize] as? NSNumber {
+                        total += recommendedAutoSsdGB(availableBytes: freeNum.int64Value, isInternal: isInternal)
+                    }
+                }
+            }
+        }
+        return total
+    }
+
+    static func encodeSsdCacheVolumesJSON(_ volumes: [MIVSsdCacheVolume]) -> String? {
+        guard !volumes.isEmpty else { return nil }
+        struct Payload: Encodable {
+            let path: String
+            let priority: Int
+            let enabled: Bool
+            let max_gb: Double?
+        }
+        let items = volumes.enumerated().compactMap { idx, vol -> Payload? in
+            let trimmed = vol.path.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !trimmed.isEmpty else { return nil }
+            let cap = (vol.maxGB != nil && vol.maxGB! >= 0) ? vol.maxGB : nil
+            return Payload(path: trimmed, priority: idx, enabled: vol.enabled, max_gb: cap)
+        }
+        guard !items.isEmpty,
+              let data = try? JSONEncoder().encode(items),
+              let str = String(data: data, encoding: .utf8) else {
+            return nil
+        }
+        return str
     }
 
     static func detectedServerAliases(bindHost: String) -> [String] {
@@ -469,5 +670,65 @@ extension CoreService {
         env["MIV_LOG_LEVEL_FILE"] = MIVManagement.logLevelURL.path
         env["MIV_ACCESS_FILE"] = MIVManagement.securityURL.path
         return env
+    }
+}
+
+
+struct MIVSsdCacheVolume: Codable, Equatable, Hashable, Identifiable {
+    var path: String
+    var priority: Int = 0
+    var enabled: Bool = true
+    var maxGB: Double? = nil
+    var label: String? = nil
+
+    var id: String { path }
+
+    init(
+        path: String,
+        priority: Int = 0,
+        enabled: Bool = true,
+        maxGB: Double? = nil,
+        label: String? = nil
+    ) {
+        self.path = path
+        self.priority = priority
+        self.enabled = enabled
+        self.maxGB = maxGB
+        self.label = label
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        path = try c.decode(String.self, forKey: .path)
+        priority = try c.decodeIfPresent(Int.self, forKey: .priority) ?? 0
+        enabled = try c.decodeIfPresent(Bool.self, forKey: .enabled) ?? true
+        maxGB = try c.decodeIfPresent(Double.self, forKey: .maxGB)
+        label = try c.decodeIfPresent(String.self, forKey: .label)
+    }
+}
+
+struct MIVDetectedVolume: Identifiable, Equatable, Hashable {
+    let id: String
+    let name: String
+    let mountPoint: String
+    let defaultCachePath: String
+    let isInternal: Bool
+    let mounted: Bool
+    let writable: Bool
+    let totalBytes: Int64
+    let availableBytes: Int64
+    let recommendedAutoGB: Double
+}
+
+extension MIVManagementSettings {
+    static func normalizedSsdCacheMode(_ raw: String) -> String {
+        switch raw.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() {
+        case "manual":
+            return "manual"
+        case "off", "disabled", "none":
+            return "off"
+        default:
+            return "auto"
+        }
     }
 }

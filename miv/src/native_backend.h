@@ -38,6 +38,10 @@ public:
   [[nodiscard]] std::string gpu_fault_error() const override;
   [[nodiscard]] TrimCacheReport
   trim_cache(std::uint64_t target_free_bytes) override;
+  [[nodiscard]] KvCacheReapReport
+  reap_kv_cache(const KvCacheReapRequest &request) override;
+  [[nodiscard]] KvCacheReapReport
+  clear_cold_cache(bool include_pinned) override;
   void set_scheduler_hint(const SchedulerHint &hint) override;
   [[nodiscard]] bool reload_lora(const std::string &lora_adapter,
                                  const std::string &lora_mode,

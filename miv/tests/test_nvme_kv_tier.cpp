@@ -475,6 +475,328 @@ void test_yarn_tier_cache_isolation() {
   std::filesystem::remove_all(dir, ec);
 }
 
+void test_multi_volume_priority_spillover_and_quotas() {
+  const auto dir0 = make_temp_dir("mv0");
+  const auto dir1 = make_temp_dir("mv1");
+  try {
+    auto make_cfg = [&]() {
+      NvmeKvTierConfig cfg;
+      cfg.persist_on_shutdown = true;
+      cfg.io_threads = 2U;
+      cfg.volumes = {
+          NvmeVolumeConfig{
+              .disk_path = dir0.string(),
+              .quota_bytes_override = 32ULL * 1024ULL,
+              .priority = 0U,
+              .enabled = true,
+          },
+          NvmeVolumeConfig{
+              .disk_path = dir1.string(),
+              .quota_bytes_override = 1024ULL * 1024ULL,
+              .priority = 1U,
+              .enabled = true,
+          },
+      };
+      return cfg;
+    };
+
+    const auto payload_a = make_pattern(20000U, 501U);
+    const auto payload_b = make_pattern(20000U, 502U);
+    constexpr std::uint64_t kKeyA = 0x1001ULL;
+    constexpr std::uint64_t kKeyB = 0x1002ULL;
+
+    {
+      NvmeKvTier tier(make_cfg());
+      expect(tier.ready(), "multi-volume tier ready");
+      expect(tier.stats().volumes.size() == 2U, "two volumes configured");
+
+      NvmeSessionCheckpointData ckpt_a;
+      ckpt_a.execution_identity = "mv-a";
+      ckpt_a.kv_pages_blob = payload_a;
+      expect(tier.write_session(kKeyA, ckpt_a), "write session A to vol0");
+
+      const auto st_after_a = tier.stats();
+      expect(st_after_a.volumes[0].active_sessions == 1ULL &&
+                 st_after_a.volumes[1].active_sessions == 0ULL,
+             "session A placed on priority 0 volume");
+
+      NvmeSessionCheckpointData ckpt_b;
+      ckpt_b.execution_identity = "mv-b";
+      ckpt_b.kv_pages_blob = payload_b;
+      expect(tier.write_session(kKeyB, ckpt_b),
+             "write session B spills to vol1 without failing");
+
+      const auto st_after_b = tier.stats();
+      expect(st_after_b.volumes[0].active_sessions == 1ULL &&
+                 st_after_b.volumes[1].active_sessions == 1ULL,
+             "session B spilled to priority 1 without migrating A");
+
+      const auto ra = tier.read_session(kKeyA);
+      const auto rb = tier.read_session(kKeyB);
+      expect(ra.has_value() &&
+                 std::ranges::equal(ra->kv_pages_span(), payload_a),
+             "read session A across multi-volume tier");
+      expect(rb.has_value() &&
+                 std::ranges::equal(rb->kv_pages_span(), payload_b),
+             "read session B across multi-volume tier");
+
+      const std::array<std::uint64_t, 2> updated_quotas{
+          64ULL * 1024ULL,
+          2ULL * 1024ULL * 1024ULL,
+      };
+      tier.set_volume_quotas(updated_quotas);
+      const auto st_updated = tier.stats();
+      expect(st_updated.volumes[0].quota_bytes == updated_quotas[0] &&
+                 st_updated.volumes[1].quota_bytes == updated_quotas[1] &&
+                 tier.quota_bytes() == updated_quotas[0] + updated_quotas[1],
+             "set_volume_quotas updates per-volume and aggregate quotas");
+      tier.shutdown();
+    }
+
+    // Reopen persisted multi-volume manifests and verify both sessions reload.
+    {
+      NvmeKvTier reopened(make_cfg());
+      expect(reopened.ready(), "reopened multi-volume tier ready");
+      const auto loaded = reopened.load_persisted_index("");
+      expect(loaded.size() == 2U && reopened.stats().active_sessions == 2ULL,
+             "reopened multi-volume tier reloads both sessions");
+      const auto ra = reopened.read_session(kKeyA);
+      const auto rb = reopened.read_session(kKeyB);
+      expect(ra.has_value() &&
+                 std::ranges::equal(ra->kv_pages_span(), payload_a) &&
+                 rb.has_value() &&
+                 std::ranges::equal(rb->kv_pages_span(), payload_b),
+             "reopened multi-volume sessions read byte-for-byte");
+      reopened.shutdown();
+    }
+  } catch (...) {
+    std::error_code ec;
+    std::filesystem::remove_all(dir0, ec);
+    std::filesystem::remove_all(dir1, ec);
+    throw;
+  }
+  std::error_code ec;
+  std::filesystem::remove_all(dir0, ec);
+  std::filesystem::remove_all(dir1, ec);
+}
+
+void test_cold_ttl_expiry_and_pinned_exemption() {
+  const auto dir = make_temp_dir("cold_ttl");
+  try {
+    NvmeKvTierConfig cfg;
+    cfg.disk_path = dir.string();
+    cfg.quota_bytes_override = 4ULL * 1024ULL * 1024ULL;
+    cfg.io_threads = 2U;
+    NvmeKvTier tier(cfg);
+    expect(tier.ready(), "cold TTL tier ready");
+
+    constexpr std::uint64_t kUnpinned = 0x2001ULL;
+    constexpr std::uint64_t kPinned = 0x2002ULL;
+    NvmeSessionCheckpointData s_unpinned;
+    s_unpinned.execution_identity = "unpinned";
+    s_unpinned.kv_pages_blob = make_pattern(16000U, 601U);
+    s_unpinned.pinned = false;
+
+    NvmeSessionCheckpointData s_pinned;
+    s_pinned.execution_identity = "pinned";
+    s_pinned.kv_pages_blob = make_pattern(16000U, 602U);
+    s_pinned.pinned = true;
+
+    expect(tier.write_session(kUnpinned, s_unpinned), "write unpinned");
+    expect(tier.write_session(kPinned, s_pinned), "write pinned");
+
+    const auto now_ms = std::uint64_t(
+        std::chrono::duration_cast<std::chrono::milliseconds>(
+            std::chrono::system_clock::now().time_since_epoch())
+            .count());
+    const auto future_ms = now_ms + 4000ULL * 1000ULL;
+
+    const auto ttl_exempt =
+        tier.expire_cold_sessions(3600ULL, /*include_pinned=*/false, future_ms);
+    expect(ttl_exempt.evicted_sessions == 1ULL &&
+               ttl_exempt.freed_bytes > 0ULL &&
+               ttl_exempt.removed_scoped_keys.size() == 1U &&
+               ttl_exempt.removed_scoped_keys[0] ==
+                   NvmeKvTier::scoped_session_key(
+                       kUnpinned, RopeScalingMode::off, 1.0) &&
+               !tier.has_session(kUnpinned) && tier.has_session(kPinned),
+           "TTL with include_pinned=false removes only unpinned");
+
+    // Re-write unpinned, verify clear_all_sessions(false) keeps pinned.
+    expect(tier.write_session(kUnpinned, s_unpinned), "rewrite unpinned");
+    const auto clr_unpinned = tier.clear_all_sessions(/*include_pinned=*/false);
+    expect(clr_unpinned.evicted_sessions == 1ULL &&
+               !tier.has_session(kUnpinned) && tier.has_session(kPinned),
+           "clear_all_sessions(false) preserves pinned");
+
+    // Expire including pinned removes pinned session.
+    const auto ttl_all =
+        tier.expire_cold_sessions(3600ULL, /*include_pinned=*/true, future_ms);
+    expect(ttl_all.evicted_sessions == 1ULL && !tier.has_session(kPinned),
+           "TTL with include_pinned=true removes pinned");
+
+    // Verify evict_oldest_sessions_to_free evicts oldest unpinned session.
+    expect(tier.write_session(kUnpinned, s_unpinned), "write U1 for free");
+    NvmeSessionCheckpointData s_unpinned2 = s_unpinned;
+    s_unpinned2.kv_pages_blob = make_pattern(16000U, 603U);
+    constexpr std::uint64_t kUnpinned2 = 0x2003ULL;
+    expect(tier.write_session(kUnpinned2, s_unpinned2), "write U2 for free");
+    const auto ev_rep = tier.evict_oldest_sessions_to_free(
+        10000ULL, std::nullopt, /*include_pinned=*/false);
+    expect(ev_rep.evicted_sessions >= 1ULL && ev_rep.freed_bytes >= 10000ULL &&
+               !tier.has_session(kUnpinned),
+           "evict_oldest_sessions_to_free frees oldest unpinned session");
+
+    const auto clr_all = tier.clear_all_sessions(/*include_pinned=*/true);
+    expect(clr_all.evicted_sessions >= 1ULL &&
+               tier.stats().active_sessions == 0ULL &&
+               tier.stats().session_used_bytes == 0ULL,
+           "clear_all_sessions(true) clears all remaining sessions");
+    tier.shutdown();
+  } catch (...) {
+    std::error_code ec;
+    std::filesystem::remove_all(dir, ec);
+    throw;
+  }
+  std::error_code ec;
+  std::filesystem::remove_all(dir, ec);
+}
+
+void test_dormant_model_dir_inspect_and_reap() {
+  const auto root = make_temp_dir("dormant");
+  try {
+    NvmeKvTierConfig cfg;
+    cfg.disk_path = root.string();
+    cfg.quota_bytes_override = 4ULL * 1024ULL * 1024ULL;
+    cfg.persist_on_shutdown = true;
+    cfg.model_digest = "qwen4_dormant_test_digest";
+
+    constexpr std::uint64_t kU1 = 0x3001ULL;
+    constexpr std::uint64_t kU2 = 0x3002ULL;
+    constexpr std::uint64_t kP1 = 0x3003ULL;
+    const auto p_blob = make_pattern(12000U, 703U);
+
+    std::filesystem::path model_subdir;
+    {
+      NvmeKvTier tier(cfg);
+      expect(tier.ready(), "dormant tier ready");
+      model_subdir = tier.root_dir();
+
+      NvmeSessionCheckpointData u;
+      u.execution_identity = "dormant-u";
+      u.kv_pages_blob = make_pattern(12000U, 701U);
+      u.pinned = false;
+      expect(tier.write_session(kU1, u), "write dormant U1");
+      u.kv_pages_blob = make_pattern(12000U, 702U);
+      expect(tier.write_session(kU2, u), "write dormant U2");
+
+      NvmeSessionCheckpointData p;
+      p.execution_identity = "dormant-p";
+      p.kv_pages_blob = p_blob;
+      p.pinned = true;
+      expect(tier.write_session(kP1, p), "write dormant P1");
+      tier.shutdown();
+    }
+
+    const auto summary_before =
+        NvmeKvTier::inspect_dormant_model_dir(model_subdir);
+    expect(summary_before.session_count == 3ULL &&
+               summary_before.used_bytes > 0ULL &&
+               summary_before.oldest_access_unix_ms > 0ULL,
+           "inspect_dormant_model_dir reports all 3 sessions");
+
+    const auto now_ms = std::uint64_t(
+        std::chrono::duration_cast<std::chrono::milliseconds>(
+            std::chrono::system_clock::now().time_since_epoch())
+            .count());
+    const auto reap_rep = NvmeKvTier::reap_dormant_model_dir(
+        model_subdir, /*cold_ttl_seconds=*/3600ULL, /*target_free_bytes=*/0ULL,
+        /*include_pinned=*/false, now_ms + 4000ULL * 1000ULL);
+    expect(reap_rep.evicted_sessions == 2ULL && reap_rep.freed_bytes > 0ULL &&
+               reap_rep.removed_scoped_keys.size() == 2U,
+           "reap_dormant_model_dir deletes 2 unpinned and keeps pinned");
+
+    const auto summary_after =
+        NvmeKvTier::inspect_dormant_model_dir(model_subdir);
+    expect(summary_after.session_count == 1ULL,
+           "inspect_dormant_model_dir sees 1 surviving pinned session");
+
+    {
+      NvmeKvTier reopened(cfg);
+      expect(reopened.ready(), "reopened dormant tier ready");
+      const auto loaded = reopened.load_persisted_index("");
+      expect(loaded.size() == 1U && reopened.has_session(kP1) &&
+                 !reopened.has_session(kU1) && !reopened.has_session(kU2),
+             "reopened dormant tier preserves only pinned session");
+      const auto rp = reopened.read_session(kP1);
+      expect(rp.has_value() &&
+                 std::ranges::equal(rp->kv_pages_span(), p_blob),
+             "surviving pinned dormant session reads cleanly");
+      reopened.shutdown();
+    }
+  } catch (...) {
+    std::error_code ec;
+    std::filesystem::remove_all(root, ec);
+    throw;
+  }
+  std::error_code ec;
+  std::filesystem::remove_all(root, ec);
+}
+
+void test_external_volume_unmounted_guard() {
+  const auto fake_ext = std::filesystem::path(
+      "/Volumes/__miv_nonexistent_test_drive_xyz__/kvcache");
+  expect(!NvmeKvTier::is_volume_mounted_for_path(fake_ext),
+         "unmounted /Volumes path must report mounted=false");
+  expect(!std::filesystem::exists(
+             "/Volumes/__miv_nonexistent_test_drive_xyz__"),
+         "is_volume_mounted_for_path must not create directories under /Volumes");
+
+  const auto dir1 = make_temp_dir("ext_fallback");
+  try {
+    NvmeKvTierConfig cfg;
+    cfg.io_threads = 2U;
+    cfg.volumes = {
+        NvmeVolumeConfig{
+            .disk_path = fake_ext.string(),
+            .quota_bytes_override = 1024ULL * 1024ULL,
+            .priority = 0U,
+            .enabled = true,
+        },
+        NvmeVolumeConfig{
+            .disk_path = dir1.string(),
+            .quota_bytes_override = 1024ULL * 1024ULL,
+            .priority = 1U,
+            .enabled = true,
+        },
+    };
+    NvmeKvTier tier(cfg);
+    expect(tier.ready(), "tier remains ready via mounted fallback volume");
+    const auto st = tier.stats();
+    expect(st.volumes.size() == 2U && !st.volumes[0].mounted &&
+               !st.volumes[0].failure_reason.empty() && st.volumes[1].mounted,
+           "unmounted volume flagged mounted=false with fallback ready");
+
+    NvmeSessionCheckpointData ckpt;
+    ckpt.execution_identity = "ext-fallback";
+    ckpt.kv_pages_blob = make_pattern(8000U, 801U);
+    expect(tier.write_session(0x4001ULL, ckpt),
+           "write falls back to mounted volume");
+    const auto read_back = tier.read_session(0x4001ULL);
+    expect(read_back.has_value() &&
+               std::ranges::equal(read_back->kv_pages_span(),
+                                  ckpt.kv_pages_blob),
+           "read succeeds on mounted fallback volume");
+    tier.shutdown();
+  } catch (...) {
+    std::error_code ec;
+    std::filesystem::remove_all(dir1, ec);
+    throw;
+  }
+  std::error_code ec;
+  std::filesystem::remove_all(dir1, ec);
+}
+
 } // namespace
 
 int main() {
@@ -484,6 +806,10 @@ int main() {
     test_quota_lru_eviction();
     test_orphan_cleanup_startup_and_shutdown();
     test_yarn_tier_cache_isolation();
+    test_multi_volume_priority_spillover_and_quotas();
+    test_cold_ttl_expiry_and_pinned_exemption();
+    test_dormant_model_dir_inspect_and_reap();
+    test_external_volume_unmounted_guard();
     std::cout << "test_nvme_kv_tier passed\n";
     return 0;
   } catch (const std::exception &ex) {

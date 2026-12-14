@@ -92,6 +92,14 @@ public:
   trim_cache(std::uint64_t /*target_free_bytes*/) {
     return {};
   }
+  [[nodiscard]] virtual KvCacheReapReport
+  reap_kv_cache(const KvCacheReapRequest & /*request*/) {
+    return {};
+  }
+  [[nodiscard]] virtual KvCacheReapReport
+  clear_cold_cache(bool /*include_pinned*/) {
+    return {};
+  }
   virtual void set_scheduler_hint(const SchedulerHint & /*hint*/) {}
   [[nodiscard]] virtual bool reload_lora(const std::string & /*lora_adapter*/,
                                          const std::string & /*lora_mode*/,

@@ -1,3 +1,4 @@
+#include "nvme_kv_tier.h"
 #include "omlx_m5/engine.h"
 #include "omlx_m5/request_stats_json.h"
 #include "omlx_m5/vision_ipc.h"
@@ -1510,7 +1511,11 @@ void test_multi_model_config_and_aliases(
               example_cfg.actkv_adaptive_budget &&
               std::fabs(example_cfg.actkv_lrfu_decay - 0.95) < 1e-9 &&
               example_cfg.kvmem_disk_path.empty() &&
-              std::fabs(example_cfg.kvmem_disk_gb - 32.0) < 1e-9 &&
+              std::fabs(example_cfg.kvmem_disk_gb - (-1.0)) < 1e-9 &&
+              example_cfg.ssd_cache_mode == "auto" &&
+              example_cfg.kv_hot_idle_demote_seconds == 900ULL &&
+              example_cfg.kv_cold_ttl_seconds == 3600ULL &&
+              !example_cfg.kv_cold_ttl_include_pinned &&
               example_cfg.kvmem_recall_top_pages == 16U &&
               example_cfg.rope_scaling_mode == RopeScalingMode::off &&
               std::fabs(example_cfg.rope_yarn_factor) < 1e-9 &&
@@ -2041,6 +2046,13 @@ void test_multi_microkernel_parallel_e2e(
             "trim_cache on sidecar returned zero freed bytes");
       const auto idle_freed = host->trim_idle_caches(4096);
       check(idle_freed > 0, "trim_idle_caches should reclaim from sidecar");
+      const auto sweep_rep = host->run_ssd_cache_sweep_once();
+      check(sweep_rep.hot_demoted_entries >= 1 &&
+                sweep_rep.cold_ttl_deleted_sessions >= 1,
+            "sidecar sweep should aggregate reap_kv_cache counts");
+      const auto cold_clear_rep = host->clear_all_cold_caches(true, false);
+      check(cold_clear_rep.cold_quota_evicted_sessions >= 1,
+            "clear_all_cold_caches should forward to sidecar");
     }
 
     // Confirm contention cleared once all requests finished
@@ -2095,6 +2107,10 @@ void test_multi_microkernel_parallel_e2e(
         "sidecar load did not forward rolling_prefix_cache");
   check(audit.at("trim_cache_calls").get<std::uint64_t>() >= 2,
         "sidecar did not record trim_cache calls");
+  check(audit.at("reap_kv_cache_calls").get<std::uint64_t>() >= 1,
+        "sidecar did not record reap_kv_cache calls");
+  check(audit.at("clear_cold_cache_calls").get<std::uint64_t>() >= 1,
+        "sidecar did not record clear_cold_cache calls");
   check(audit.at("shutdown_received").get<bool>() == true,
         "sidecar did not record graceful shutdown RPC");
 
@@ -5504,7 +5520,11 @@ void test_kv_accel_config_spi_http_and_metrics(
               bare.actkv_sink_pages == 2U && bare.actkv_adaptive_budget &&
               std::fabs(bare.actkv_lrfu_decay - 0.95) < 1e-9 &&
               bare.kvmem_disk_path.empty() &&
-              std::fabs(bare.kvmem_disk_gb - 32.0) < 1e-9 &&
+              std::fabs(bare.kvmem_disk_gb - (-1.0)) < 1e-9 &&
+              bare.ssd_cache_mode == "auto" &&
+              bare.kv_hot_idle_demote_seconds == 900ULL &&
+              bare.kv_cold_ttl_seconds == 3600ULL &&
+              !bare.kv_cold_ttl_include_pinned &&
               bare.kvmem_recall_top_pages == 16U &&
               bare.rope_scaling_mode == RopeScalingMode::off &&
               std::fabs(bare.rope_yarn_factor) < 1e-9 &&
@@ -5554,7 +5574,7 @@ void test_kv_accel_config_spi_http_and_metrics(
                         "--actkv-lrfu-decay", "1.01"},
                        "decay > 1");
     expect_invalid_cli(
-        {"ninfer-metal-serve", "--no-default-config", "--kvmem-disk-gb", "-1"},
+        {"ninfer-metal-serve", "--no-default-config", "--kvmem-disk-gb", "-2"},
         "negative kvmem-disk-gb");
     expect_invalid_cli({"ninfer-metal-serve", "--no-default-config",
                         "--kv-accel-mode", "actkv_lite",
@@ -12027,6 +12047,472 @@ void test_gateway_worker_sync_replace_aba_and_recovery() {
   }
 }
 
+void test_ssd_cache_pool_config_and_validation() {
+  const auto expect_invalid_toml = [](std::string_view toml_text,
+                                      const char *reason) {
+    bool threw = false;
+    try {
+      static_cast<void>(parse_serve_toml_string(toml_text));
+    } catch (const std::invalid_argument &) {
+      threw = true;
+    }
+    check(threw, std::string("expected std::invalid_argument: ") + reason);
+  };
+
+  // 1) TOML parse + serialize round-trip with multi-volume manual pool & "auto" per-model.
+  const std::string sample_toml = R"(
+[server]
+host = "127.0.0.1"
+port = 8080
+
+[engine]
+kv_accel_mode = "kvmem"
+kvmem_disk_gb = "auto"
+ssd_cache_mode = "manual"
+kv_hot_idle_demote_seconds = 1200
+kv_cold_ttl_seconds = 7200
+kv_cold_ttl_include_pinned = true
+
+[[ssd_cache_volumes]]
+path = "/tmp/ssd_vol0"
+priority = 0
+enabled = true
+max_gb = 30.0
+
+[[ssd_cache_volumes]]
+path = "/tmp/ssd_vol1"
+priority = 1
+enabled = true
+max_gb = 20.0
+
+[[models]]
+id = "qwen-auto"
+model_dir = "/tmp/qwen-auto"
+kvmem_disk_gb = "auto"
+
+[[models]]
+id = "qwen-capped"
+model_dir = "/tmp/qwen-capped"
+kvmem_disk_gb = 25.0
+)";
+  const ServeConfig parsed = parse_serve_toml_string(sample_toml);
+  check(parsed.ssd_cache_mode == "manual" &&
+            parsed.kv_hot_idle_demote_seconds == 1200ULL &&
+            parsed.kv_cold_ttl_seconds == 7200ULL &&
+            parsed.kv_cold_ttl_include_pinned &&
+            std::fabs(parsed.kvmem_disk_gb - (-1.0)) < 1e-9 &&
+            parsed.ssd_cache_volumes.size() == 2U &&
+            parsed.models.size() == 2U &&
+            std::fabs(parsed.models[0].kvmem_disk_gb - (-1.0)) < 1e-9 &&
+            std::fabs(parsed.models[1].kvmem_disk_gb - 25.0) < 1e-9,
+        "multi-volume SSD cache TOML parse mismatch");
+
+  const SsdCachePoolPlan plan = resolve_ssd_cache_pool_plan(parsed);
+  check(plan.mode == "manual" && plan.volumes.size() == 2U &&
+            std::fabs(plan.total_quota_gb - 50.0) < 1e-6,
+        "resolved 50 GiB manual pool plan mismatch");
+
+  const std::string roundtrip_toml = serialize_serve_config_to_toml(parsed);
+  const ServeConfig reparsed = parse_serve_toml_string(roundtrip_toml);
+  check(reparsed.ssd_cache_mode == "manual" &&
+            reparsed.kv_hot_idle_demote_seconds == 1200ULL &&
+            reparsed.kv_cold_ttl_seconds == 7200ULL &&
+            reparsed.kv_cold_ttl_include_pinned &&
+            reparsed.ssd_cache_volumes.size() == 2U &&
+            std::fabs(reparsed.ssd_cache_volumes[0].max_gb.value_or(0.0) - 30.0) <
+                1e-9 &&
+            std::fabs(reparsed.ssd_cache_volumes[1].max_gb.value_or(0.0) - 20.0) <
+                1e-9,
+        "serialize_serve_config_to_toml SSD pool round-trip mismatch");
+
+  // 2) CLI flags + JSON volume parsing
+  {
+    std::vector<std::string> owned = {
+        "ninfer-metal-serve",
+        "--no-default-config",
+        "--ssd-cache-mode",
+        "manual",
+        "--ssd-cache-volumes-json",
+        R"([{"path":"/tmp/cli_v0","priority":0,"enabled":true,"max_gb":40},{"path":"/tmp/cli_v1","priority":1,"enabled":true,"max_gb":15}])",
+        "--kv-hot-idle-demote-seconds",
+        "600",
+        "--kv-cold-ttl-seconds",
+        "1800",
+        "--kv-cold-ttl-include-pinned",
+        "--kvmem-disk-gb",
+        "auto",
+        "--model-dir",
+        "/tmp/cli-model",
+    };
+    std::vector<char *> argv;
+    argv.reserve(owned.size());
+    for (auto &s : owned) {
+      argv.push_back(s.data());
+    }
+    const ServeConfig cli_cfg =
+        parse_serve_config(static_cast<int>(argv.size()), argv.data());
+    const SsdCachePoolPlan cli_plan = resolve_ssd_cache_pool_plan(cli_cfg);
+    check(cli_cfg.ssd_cache_mode == "manual" &&
+              cli_cfg.kv_hot_idle_demote_seconds == 600ULL &&
+              cli_cfg.kv_cold_ttl_seconds == 1800ULL &&
+              cli_cfg.kv_cold_ttl_include_pinned &&
+              std::fabs(cli_cfg.kvmem_disk_gb - (-1.0)) < 1e-9 &&
+              cli_cfg.ssd_cache_volumes.size() == 2U &&
+              std::fabs(cli_plan.total_quota_gb - 55.0) < 1e-6,
+          "CLI SSD pool flags failed to parse cleanly");
+  }
+
+  // 3) Strict validation rejections
+  expect_invalid_toml(R"(
+[engine]
+kvmem_disk_gb = -2.0
+)",
+                      "kvmem_disk_gb = -2.0 must be rejected");
+
+  expect_invalid_toml(R"(
+[engine]
+ssd_cache_mode = "manual"
+[[ssd_cache_volumes]]
+path = "/tmp/v0"
+max_gb = 30.0
+[[ssd_cache_volumes]]
+path = "/tmp/v1"
+max_gb = 20.0
+[[models]]
+id = "too-big"
+model_dir = "/tmp/too-big"
+kvmem_disk_gb = 60.0
+)",
+                      "per-model kvmem_disk_gb > total pool must be rejected");
+
+  expect_invalid_toml(R"(
+[engine]
+ssd_cache_mode = "off"
+[[models]]
+id = "needs-disk"
+model_dir = "/tmp/needs-disk"
+kvmem_disk_gb = 10.0
+)",
+                      "per-model kvmem_disk_gb > 0 when pool is off must be rejected");
+
+  expect_invalid_toml(R"(
+[engine]
+ssd_cache_mode = "manual"
+[[ssd_cache_volumes]]
+path = "/tmp/missing-max-gb"
+enabled = true
+)",
+                      "manual volume without max_gb must be rejected");
+}
+
+void test_ssd_cache_coordinator_and_control_endpoints() {
+  const auto tmp_root =
+      std::filesystem::temp_directory_path() /
+      ("omlx_m5_ssd_coord_" + std::to_string(::getpid()) + "_" +
+       std::to_string(
+           std::chrono::steady_clock::now().time_since_epoch().count()));
+  const auto vol0 = tmp_root / "vol0";
+  const auto vol1 = tmp_root / "vol1";
+  const auto dormant_dir = vol0 / "dormant_model";
+  const auto active_dir = vol0 / "active_model";
+  const auto fake_model_dir = tmp_root / "fake_model";
+  std::filesystem::create_directories(vol0);
+  std::filesystem::create_directories(vol1);
+  std::filesystem::create_directories(active_dir);
+  std::filesystem::create_directories(fake_model_dir);
+
+  const auto make_blob = [](std::size_t bytes, std::uint8_t fill) {
+    return std::vector<std::byte>(bytes, static_cast<std::byte>(fill));
+  };
+
+  const std::uint64_t now_ms = static_cast<std::uint64_t>(
+      std::chrono::duration_cast<std::chrono::milliseconds>(
+          std::chrono::system_clock::now().time_since_epoch())
+          .count());
+
+  // 1) Seed dormant NvmeKvTier subdir on vol0 with 2 unpinned + 1 pinned session (~150 KiB each).
+  {
+    NvmeKvTierConfig tier_cfg;
+    tier_cfg.disk_path = vol0.string();
+    tier_cfg.quota_bytes_override = 4ULL << 20;
+    tier_cfg.persist_on_shutdown = true;
+    tier_cfg.model_digest = "";
+    // Use vol0/dormant_model directly via single disk_path for deterministic subdir layout.
+    tier_cfg.disk_path = dormant_dir.string();
+    NvmeKvTier tier(tier_cfg);
+    check(tier.ready(), "dormant seed NvmeKvTier failed to start");
+
+    NvmeSessionCheckpointData u1;
+    u1.execution_identity = "dormant-u1";
+    u1.kv_pages_blob = make_blob(150000U, 0x11U);
+    u1.pinned = false;
+    check(tier.write_session(0xA001ULL, u1), "write dormant U1");
+
+    NvmeSessionCheckpointData u2;
+    u2.execution_identity = "dormant-u2";
+    u2.kv_pages_blob = make_blob(150000U, 0x22U);
+    u2.pinned = false;
+    check(tier.write_session(0xA002ULL, u2), "write dormant U2");
+
+    NvmeSessionCheckpointData p1;
+    p1.execution_identity = "dormant-p1";
+    p1.kv_pages_blob = make_blob(150000U, 0x33U);
+    p1.pinned = true;
+    check(tier.write_session(0xA003ULL, p1), "write dormant P1");
+
+    tier.shutdown();
+  }
+
+  class SsdCoordBackend final : public ServeBackend {
+  public:
+    explicit SsdCoordBackend(std::filesystem::path active_root,
+                             std::uint64_t seed_oldest_ms)
+        : active_root_(std::move(active_root)), oldest_ms_(seed_oldest_ms) {}
+
+    std::uint64_t submit(SubmitRequest) override { return 1; }
+    bool cancel(std::uint64_t) override { return true; }
+    std::vector<TokenEvent> poll_events(std::chrono::microseconds) override {
+      return {};
+    }
+    CapacityReport capacity() const override {
+      return {.max_concurrency = 1, .active_requests = 0, .accepting = true};
+    }
+    StatsReport stats() const override {
+      return {.backend_kind = "native", .kv_dtype = "bf16"};
+    }
+    TrimCacheReport trim_cache(std::uint64_t) override { return {}; }
+    KvCacheReapReport
+    reap_kv_cache(const KvCacheReapRequest &req) override {
+      std::lock_guard lock(mu_);
+      ++reap_calls;
+      last_reap = req;
+      KvCacheReapReport rep;
+      if (req.hot_idle_demote_seconds > 0ULL && used_bytes_ > 0ULL) {
+        rep.hot_demoted_entries = 1ULL;
+        rep.hot_demoted_uma_bytes = 64ULL << 10;
+      }
+      if (req.target_cold_free_bytes > 0ULL && used_bytes_ > 0ULL) {
+        const std::uint64_t freed = std::min(used_bytes_, req.target_cold_free_bytes);
+        used_bytes_ -= freed;
+        rep.cold_quota_evicted_sessions = 1ULL;
+        rep.cold_quota_freed_bytes = freed;
+        if (used_bytes_ == 0ULL) {
+          sessions_ = 0ULL;
+        }
+      }
+      rep.cold_used_bytes_after = used_bytes_;
+      rep.oldest_cold_session_unix_ms = sessions_ > 0ULL ? oldest_ms_ : 0ULL;
+      rep.volumes.push_back(KvCacheVolumeUsage{
+          .root_dir = active_root_.string(),
+          .mounted = true,
+          .quota_bytes = 512ULL << 10,
+          .used_bytes = used_bytes_,
+          .session_used_bytes = used_bytes_,
+          .active_sessions = sessions_,
+          .oldest_session_unix_ms = sessions_ > 0ULL ? oldest_ms_ : 0ULL,
+      });
+      rep.volumes.push_back(KvCacheVolumeUsage{
+          .root_dir = (active_root_.parent_path().parent_path() / "vol1").string(),
+          .mounted = true,
+          .quota_bytes = 1024ULL << 10,
+          .used_bytes = 0ULL,
+      });
+      return rep;
+    }
+    KvCacheReapReport clear_cold_cache(bool) override {
+      std::lock_guard lock(mu_);
+      ++clear_calls;
+      const std::uint64_t freed = used_bytes_;
+      const std::uint64_t del = sessions_;
+      used_bytes_ = 0ULL;
+      sessions_ = 0ULL;
+      return KvCacheReapReport{
+          .cold_quota_evicted_sessions = del,
+          .cold_quota_freed_bytes = freed,
+          .cold_used_bytes_after = 0ULL,
+          .volumes = {
+              KvCacheVolumeUsage{.root_dir = active_root_.string(), .mounted = true},
+              KvCacheVolumeUsage{.root_dir = (active_root_.parent_path().parent_path() / "vol1").string(), .mounted = true},
+          },
+      };
+    }
+    void set_scheduler_hint(const SchedulerHint &) override {}
+    std::uint64_t resident_memory_bytes() const override { return 1ULL << 30; }
+    void shutdown() override {}
+    std::string provider_id() const override { return "io.test.ssd-coord"; }
+    std::string backend_mode() const override { return "inproc"; }
+
+    mutable std::mutex mu_;
+    std::uint64_t reap_calls = 0;
+    std::uint64_t clear_calls = 0;
+    KvCacheReapRequest last_reap{};
+
+  private:
+    std::filesystem::path active_root_;
+    std::uint64_t oldest_ms_ = 0;
+    std::uint64_t used_bytes_ = 250000ULL;
+    std::uint64_t sessions_ = 1ULL;
+  };
+
+  auto host = std::make_shared<MultiModelHost>(16ULL << 30);
+  // vol0 quota = 512 KiB (~0.000477 GiB), vol1 quota = 1 MiB (~0.000954 GiB)
+  const double vol0_gb = static_cast<double>(512ULL << 10) / static_cast<double>(1ULL << 30);
+  const double vol1_gb = static_cast<double>(1024ULL << 10) / static_cast<double>(1ULL << 30);
+  host->configure_ssd_cache_pool(SsdCachePoolConfig{
+      .mode = "manual",
+      .volumes =
+          {
+              SsdCacheVolumeConfig{.path = vol0.string(), .priority = 0U, .enabled = true, .max_gb = vol0_gb},
+              SsdCacheVolumeConfig{.path = vol1.string(), .priority = 1U, .enabled = true, .max_gb = vol1_gb},
+          },
+      .hot_idle_demote_seconds = 900ULL,
+      .cold_ttl_seconds = 3600ULL,
+      .cold_ttl_include_pinned = false,
+      .sweep_interval_seconds = 30U,
+  });
+
+  auto test_be = std::make_shared<SsdCoordBackend>(active_dir, now_ms - 5000ULL);
+  const auto assets = build_synthetic_assets();
+  host->set_model_instance_factory_for_testing([&](const ModelServeConfig &mcfg) {
+    ModelInstance inst;
+    inst.id = mcfg.id.empty() ? std::string("coord-model") : mcfg.id;
+    inst.router = std::make_shared<EngineRouter>(test_be, assets.eos_ids);
+    inst.tokenizer = assets.tokenizer;
+    inst.chat_template = assets.chat_template;
+    inst.max_context = 2048;
+    inst.max_concurrency = 1;
+    inst.source_config = mcfg;
+    return inst;
+  });
+
+  ModelServeConfig init_m;
+  init_m.id = "coord-model";
+  init_m.model_dir = fake_model_dir.string();
+  init_m.kvmem_disk_gb = -1.0; // auto
+  static_cast<void>(host->load_model(init_m, ProviderRegistry{}));
+
+  ::setenv("MIV_ADMIN_TOKEN", "ssd-admin-secret", 1);
+  struct EnvGuard {
+    ~EnvGuard() { ::unsetenv("MIV_ADMIN_TOKEN"); }
+  } env_guard;
+
+  ServeConfig http_cfg;
+  http_cfg.host = "127.0.0.1";
+  http_cfg.port = 0;
+  http_cfg.allow_empty = true;
+  http_cfg.api_key = "ssd-user-key";
+  http_cfg.ssd_cache_mode = "manual";
+
+  ServeHttpServer server(http_cfg, host);
+  const int port = server.bind();
+  check(port > 0, "SSD coordinator test HTTP bind failed");
+  std::thread th([&] { server.listen_after_bind(); });
+  const auto cleanup = [&] {
+    server.stop();
+    if (th.joinable()) {
+      th.join();
+    }
+    host->stop_all();
+    std::error_code ec;
+    std::filesystem::remove_all(tmp_root, ec);
+  };
+
+  try {
+    httplib::Client hc("127.0.0.1", port);
+    hc.set_read_timeout(10, 0);
+    const httplib::Headers user_hdrs{{"Authorization", "Bearer ssd-user-key"}};
+    const httplib::Headers admin_hdrs{
+        {"Authorization", "Bearer ssd-user-key"},
+        {"X-MIV-Admin-Token", "ssd-admin-secret"}};
+
+    // A) /v1/storage/volumes enforces admin token and enumerates volumes + pool snapshot
+    {
+      auto r_denied = hc.Get("/v1/storage/volumes", user_hdrs);
+      check(r_denied && (r_denied->status == 401 || r_denied->status == 403),
+            "/v1/storage/volumes must require X-MIV-Admin-Token");
+      auto r_ok = hc.Get("/v1/storage/volumes", admin_hdrs);
+      check(r_ok && r_ok->status == 200, "/v1/storage/volumes admin request failed");
+      const Json j = Json::parse(r_ok->body);
+      check(j.contains("volumes") && j.at("volumes").is_array() &&
+                !j.at("volumes").empty() &&
+                j.at("pool").at("volumes").size() == 2U,
+            "/v1/storage/volumes returned malformed payload: " + r_ok->body);
+    }
+
+    // B) /health includes ssd_cache_pool telemetry
+    {
+      auto r_h = hc.Get("/health");
+      check(r_h && r_h->status == 200, "/health failed");
+      const Json j = Json::parse(r_h->body);
+      check(j.contains("ssd_cache_pool") &&
+                j.at("ssd_cache_pool").at("mode") == "manual" &&
+                j.at("ssd_cache_pool").at("hot_idle_demote_seconds") == 900ULL &&
+                j.at("ssd_cache_pool").at("cold_ttl_seconds") == 3600ULL &&
+                j.at("ssd_cache_pool").at("volumes").size() == 2U,
+            "/health missing expected ssd_cache_pool telemetry: " + r_h->body);
+    }
+
+    // C) POST /v1/models/load rejects kvmem_disk_gb > shared pool with HTTP 400
+    {
+      const Json bad_load = {
+          {"model",
+           {{"directory", fake_model_dir.string()},
+            {"source_id", "over-quota-model"},
+            {"engine", {{"kvmem_disk_gb", 50.0}}}}}};
+      auto r_bad = hc.Post("/v1/models/load", admin_hdrs, bad_load.dump(),
+                           "application/json");
+      check(r_bad && r_bad->status == 400 &&
+                r_bad->body.find("invalid_model_config") != std::string::npos,
+            "POST /v1/models/load must reject kvmem_disk_gb > pool with HTTP 400: " +
+                (r_bad ? r_bad->body : "<null>"));
+    }
+
+    // D) POST /v1/cache/reap runs active reap + dormant TTL GC while exempting pinned
+    {
+      const Json body = {{"now_unix_ms_override", now_ms + 4000ULL * 1000ULL}};
+      auto r_reap =
+          hc.Post("/v1/cache/reap", admin_hdrs, body.dump(), "application/json");
+      check(r_reap && r_reap->status == 200, "POST /v1/cache/reap failed");
+      const Json j = Json::parse(r_reap->body);
+      check(j.at("reap").at("hot_demoted_entries").get<std::uint64_t>() >= 1ULL &&
+                j.at("reap").at("cold_ttl_deleted_sessions").get<std::uint64_t>() >=
+                    2ULL,
+            "POST /v1/cache/reap did not demote hot + expire 2 dormant unpinned: " +
+                r_reap->body);
+      check(NvmeKvTier::inspect_dormant_model_dir(dormant_dir).session_count == 1ULL,
+            "dormant pinned session P1 must survive 1h TTL reap");
+    }
+
+    // E) POST /v1/cache/clear scope=cold (include_pinned=false) then scope=all (include_pinned=true)
+    {
+      auto r_clr_cold = hc.Post(
+          "/v1/cache/clear", admin_hdrs,
+          R"({"scope":"cold","include_pinned":false})", "application/json");
+      check(r_clr_cold && r_clr_cold->status == 200,
+            "POST /v1/cache/clear scope=cold failed");
+      const Json jc = Json::parse(r_clr_cold->body);
+      check(jc.at("scope") == "cold" &&
+                jc.at("cold_deleted_sessions").get<std::uint64_t>() >= 1ULL,
+            "scope=cold must clear unpinned cold sessions: " + r_clr_cold->body);
+      check(NvmeKvTier::inspect_dormant_model_dir(dormant_dir).session_count == 1ULL,
+            "scope=cold with include_pinned=false must keep dormant pinned P1");
+
+      auto r_clr_all = hc.Post(
+          "/v1/cache/clear", admin_hdrs,
+          R"({"scope":"all","include_pinned":true})", "application/json");
+      check(r_clr_all && r_clr_all->status == 200,
+            "POST /v1/cache/clear scope=all failed");
+      check(NvmeKvTier::inspect_dormant_model_dir(dormant_dir).session_count == 0ULL,
+            "scope=all with include_pinned=true must remove all dormant sessions");
+    }
+
+    cleanup();
+  } catch (...) {
+    cleanup();
+    throw;
+  }
+}
+
 } // namespace
 
 int main(int argc, char **argv) {
@@ -12153,6 +12639,15 @@ int main(int argc, char **argv) {
     test_gateway_worker_sync_replace_aba_and_recovery();
     std::cout << "[serve_e2e] PASS: Gateway worker sync across replace=true "
                  "race, monotonic generation (no pointer ABA) & recovery\n";
+
+    test_ssd_cache_pool_config_and_validation();
+    std::cout << "[serve_e2e] PASS: Shared SSD KV pool config (auto/manual/off, "
+                 "TOML/CLI, -1=auto) & strict >total validation\n";
+
+    test_ssd_cache_coordinator_and_control_endpoints();
+    std::cout << "[serve_e2e] PASS: SharedNvmePoolCoordinator (hot->cold, "
+                 "dormant TTL + quota GC, /v1/storage/volumes, /v1/cache/reap, "
+                 "/v1/cache/clear scope=cold|all)\n";
 
     if (argc > 2 && std::string_view(argv[2]).size() > 0) {
       const std::filesystem::path mock_bin(argv[2]);

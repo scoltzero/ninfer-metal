@@ -125,6 +125,10 @@ public:
   [[nodiscard]] StatsReport stats() const;
   [[nodiscard]] TrimCacheReport
   trim_cache(std::uint64_t target_free_bytes = 0);
+  [[nodiscard]] KvCacheReapReport
+  reap_kv_cache(const KvCacheReapRequest &request);
+  [[nodiscard]] KvCacheReapReport
+  clear_cold_cache(bool include_pinned = true);
   void set_scheduler_hint(const SchedulerHint &hint);
   [[nodiscard]] bool reload_lora(const std::string &lora_adapter,
                                  const std::string &lora_mode = "bypass",

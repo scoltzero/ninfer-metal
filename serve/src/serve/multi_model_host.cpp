@@ -1,5 +1,6 @@
 #include "serve/multi_model_host.h"
 
+#include "nvme_kv_tier.h"
 #include "omlx_m5/artifact.h"
 #include "omlx_m5/engine.h"
 #include "omlx_m5/materialization.h"
@@ -21,6 +22,7 @@
 #include <sstream>
 #include <stdexcept>
 #include <string>
+#include <unordered_set>
 #include <utility>
 #include <vector>
 
@@ -360,6 +362,44 @@ double default_auto_prefix_cache_gb(
   return 4.0;
 }
 
+std::uint64_t wall_unix_now_ms() noexcept {
+  const auto dur = std::chrono::system_clock::now().time_since_epoch();
+  return dur.count() > 0
+             ? static_cast<std::uint64_t>(
+                   std::chrono::duration_cast<std::chrono::milliseconds>(dur)
+                       .count())
+             : 0ULL;
+}
+
+ServeConfig make_serve_config_for_ssd_pool(const SsdCachePoolConfig &cfg) {
+  ServeConfig sc;
+  sc.ssd_cache_mode = cfg.mode.empty() ? std::string("auto") : cfg.mode;
+  sc.ssd_cache_volumes = cfg.volumes;
+  sc.kvmem_disk_path = cfg.fallback_disk_path;
+  sc.kvmem_disk_gb = cfg.fallback_disk_gb;
+  sc.kv_hot_idle_demote_seconds = cfg.hot_idle_demote_seconds;
+  sc.kv_cold_ttl_seconds = cfg.cold_ttl_seconds;
+  sc.kv_cold_ttl_include_pinned = cfg.cold_ttl_include_pinned;
+  return sc;
+}
+
+std::string canonical_dir_key(const std::filesystem::path &p) noexcept {
+  std::error_code ec;
+  const auto norm = std::filesystem::weakly_canonical(p, ec);
+  if (!ec) {
+    return norm.lexically_normal().string();
+  }
+  return p.lexically_normal().string();
+}
+
+std::uint64_t compute_model_kvmem_cap_bytes(const ModelServeConfig &model_cfg) {
+  if (!(model_cfg.kvmem_disk_gb > 0.0) || !std::isfinite(model_cfg.kvmem_disk_gb)) {
+    return 0ULL;
+  }
+  return static_cast<std::uint64_t>(model_cfg.kvmem_disk_gb *
+                                    static_cast<double>(1ULL << 30));
+}
+
 } // namespace
 
 MultiModelHost::MultiModelHost(std::uint64_t total_memory_budget_bytes)
@@ -586,6 +626,9 @@ MultiModelHost::load_model(const ModelServeConfig &model_cfg,
     test_factory = test_model_factory_;
   }
 
+  const SsdCachePoolPlan pool_plan = current_ssd_cache_pool_plan();
+  validate_model_kvmem_against_pool(model_cfg, pool_plan);
+
   if (test_factory) {
     set_transition_state(ModelTransitionState{
         .id = model_id,
@@ -614,6 +657,9 @@ MultiModelHost::load_model(const ModelServeConfig &model_cfg,
     inst.kvmem_persisted_capable =
         inst.kvmem_persisted_capable ||
         model_supports_kvmem_persist(model_cfg, inst.configured_kv_accel_mode);
+    if (inst.kvmem_cap_bytes == 0ULL) {
+      inst.kvmem_cap_bytes = compute_model_kvmem_cap_bytes(model_cfg);
+    }
     auto added = add_model(std::move(inst));
     clear_transition_state(added->id);
     return added;
@@ -717,6 +763,7 @@ MultiModelHost::load_model(const ModelServeConfig &model_cfg,
         model_dir, *tokenizer, expand_user_path(model_cfg.chat_template)));
 
     LoadOptions load_options = to_load_options(model_cfg);
+    apply_ssd_cache_pool_to_load_options(model_cfg, pool_plan, load_options);
     load_options.ple_residency = resolved_ple_residency;
     if (!resolution.resolved_artifact_path.empty() &&
         !load_options.path_overrides.contains("artifact")) {
@@ -912,6 +959,7 @@ MultiModelHost::load_model(const ModelServeConfig &model_cfg,
     inst.pinned = model_cfg.pinned;
     inst.kvmem_persisted_capable =
         model_supports_kvmem_persist(model_cfg, inst.configured_kv_accel_mode);
+    inst.kvmem_cap_bytes = compute_model_kvmem_cap_bytes(model_cfg);
     inst.vision_enabled = vision_enabled;
     inst.vision_max_pixels = resolved_vision_max_pixels;
     inst.vision_config = resolved_vision_cfg;
@@ -1639,6 +1687,7 @@ void MultiModelHost::stop_all() {
     return;
   }
   transitions_cv_.notify_all();
+  stop_ssd_cache_coordinator();
   stop_memory_guard();
   {
     std::lock_guard rlock(reaper_mutex_);
@@ -2554,6 +2603,668 @@ void MultiModelHost::memory_guard_loop() {
       break;
     }
   }
+}
+
+void MultiModelHost::configure_ssd_cache_pool(SsdCachePoolConfig config) {
+  const SsdCachePoolPlan plan =
+      resolve_ssd_cache_pool_plan(make_serve_config_for_ssd_pool(config));
+  std::lock_guard lock(ssd_pool_mutex_);
+  ssd_pool_config_ = std::move(config);
+  ssd_pool_snapshot_.mode = plan.mode;
+  ssd_pool_snapshot_.hot_idle_demote_seconds = plan.hot_idle_demote_seconds;
+  ssd_pool_snapshot_.cold_ttl_seconds = plan.cold_ttl_seconds;
+  ssd_pool_snapshot_.cold_ttl_include_pinned = plan.cold_ttl_include_pinned;
+  ssd_pool_snapshot_.total_quota_bytes = plan.total_quota_bytes;
+  ssd_pool_snapshot_.volumes.clear();
+  ssd_pool_snapshot_.volumes.reserve(plan.volumes.size());
+  for (const auto &v : plan.volumes) {
+    ssd_pool_snapshot_.volumes.push_back(SsdPoolVolumeSnapshot{
+        .cache_root = v.cache_root,
+        .mount_point = v.mount_point,
+        .priority = v.priority,
+        .enabled = v.enabled,
+        .is_internal = v.is_internal,
+        .mounted = v.mounted,
+        .failure_reason = v.failure_reason,
+        .is_manual_cap = v.is_manual_cap,
+        .quota_bytes = v.effective_quota_bytes,
+        .total_bytes = v.total_bytes,
+        .available_bytes = v.available_bytes,
+    });
+  }
+}
+
+SsdCachePoolPlan MultiModelHost::current_ssd_cache_pool_plan() const {
+  SsdCachePoolConfig cfg;
+  {
+    std::lock_guard lock(ssd_pool_mutex_);
+    cfg = ssd_pool_config_;
+  }
+  return resolve_ssd_cache_pool_plan(make_serve_config_for_ssd_pool(cfg));
+}
+
+SsdCachePoolSnapshot MultiModelHost::ssd_cache_pool_snapshot() const {
+  std::lock_guard lock(ssd_pool_mutex_);
+  if (!ssd_pool_snapshot_.volumes.empty() || ssd_pool_snapshot_.last_sweep_unix_ms > 0ULL ||
+      ssd_pool_snapshot_.mode == "off") {
+    return ssd_pool_snapshot_;
+  }
+  const SsdCachePoolPlan plan =
+      resolve_ssd_cache_pool_plan(make_serve_config_for_ssd_pool(ssd_pool_config_));
+  SsdCachePoolSnapshot snap = ssd_pool_snapshot_;
+  snap.mode = plan.mode;
+  snap.hot_idle_demote_seconds = plan.hot_idle_demote_seconds;
+  snap.cold_ttl_seconds = plan.cold_ttl_seconds;
+  snap.cold_ttl_include_pinned = plan.cold_ttl_include_pinned;
+  snap.total_quota_bytes = plan.total_quota_bytes;
+  for (const auto &v : plan.volumes) {
+    snap.volumes.push_back(SsdPoolVolumeSnapshot{
+        .cache_root = v.cache_root,
+        .mount_point = v.mount_point,
+        .priority = v.priority,
+        .enabled = v.enabled,
+        .is_internal = v.is_internal,
+        .mounted = v.mounted,
+        .failure_reason = v.failure_reason,
+        .is_manual_cap = v.is_manual_cap,
+        .quota_bytes = v.effective_quota_bytes,
+        .total_bytes = v.total_bytes,
+        .available_bytes = v.available_bytes,
+    });
+  }
+  return snap;
+}
+
+void MultiModelHost::start_ssd_cache_coordinator() {
+  std::lock_guard lock(ssd_pool_mutex_);
+  if (ssd_pool_thread_.joinable()) {
+    return;
+  }
+  ssd_pool_stopping_ = false;
+  ssd_pool_thread_ =
+      std::thread([this]() { ssd_cache_coordinator_loop(); });
+}
+
+void MultiModelHost::stop_ssd_cache_coordinator() {
+  {
+    std::lock_guard lock(ssd_pool_mutex_);
+    ssd_pool_stopping_ = true;
+    ssd_pool_cv_.notify_all();
+  }
+  if (ssd_pool_thread_.joinable()) {
+    ssd_pool_thread_.join();
+  }
+}
+
+void MultiModelHost::ssd_cache_coordinator_loop() {
+  for (;;) {
+    std::uint32_t interval_s = 30U;
+    {
+      std::unique_lock lock(ssd_pool_mutex_);
+      interval_s = std::max(1U, ssd_pool_config_.sweep_interval_seconds);
+      ssd_pool_cv_.wait_for(
+          lock, std::chrono::seconds(interval_s), [this]() {
+            return ssd_pool_stopping_ ||
+                   stopping_.load(std::memory_order_acquire);
+          });
+      if (ssd_pool_stopping_ || stopping_.load(std::memory_order_acquire)) {
+        break;
+      }
+    }
+    try {
+      (void)run_ssd_cache_sweep_once(0ULL);
+    } catch (...) {
+    }
+  }
+}
+
+KvCacheReapReport
+MultiModelHost::run_ssd_cache_sweep_once(std::uint64_t now_unix_ms_override) {
+  const SsdCachePoolPlan plan = current_ssd_cache_pool_plan();
+  const std::uint64_t now_ms =
+      now_unix_ms_override > 0ULL ? now_unix_ms_override : wall_unix_now_ms();
+  KvCacheReapReport agg_report{};
+
+  if (plan.mode == "off") {
+    std::lock_guard lock(ssd_pool_mutex_);
+    ssd_pool_snapshot_.mode = plan.mode;
+    ssd_pool_snapshot_.hot_idle_demote_seconds = plan.hot_idle_demote_seconds;
+    ssd_pool_snapshot_.cold_ttl_seconds = plan.cold_ttl_seconds;
+    ssd_pool_snapshot_.cold_ttl_include_pinned = plan.cold_ttl_include_pinned;
+    ssd_pool_snapshot_.total_quota_bytes = 0ULL;
+    ssd_pool_snapshot_.total_used_bytes = 0ULL;
+    ssd_pool_snapshot_.total_dormant_used_bytes = 0ULL;
+    ssd_pool_snapshot_.total_sessions = 0ULL;
+    ssd_pool_snapshot_.last_sweep_unix_ms = now_ms;
+    ssd_pool_snapshot_.volumes.clear();
+    return agg_report;
+  }
+
+  const std::size_t n_vols = plan.volumes.size();
+  const auto active_models = models();
+  struct ActiveModelState {
+    std::shared_ptr<ModelInstance> model;
+    KvCacheReapReport report;
+  };
+  std::vector<ActiveModelState> active_states;
+  active_states.reserve(active_models.size());
+  std::unordered_set<std::string> active_model_subdirs;
+
+  // 1) Sweep loaded models (hot->cold idle demotion, cold TTL expiry, per-model cap).
+  for (const auto &m : active_models) {
+    if (m == nullptr || m->router == nullptr) {
+      continue;
+    }
+    KvCacheReapRequest req;
+    req.hot_idle_demote_seconds = plan.hot_idle_demote_seconds;
+    req.cold_ttl_seconds = plan.cold_ttl_seconds;
+    req.include_pinned = plan.cold_ttl_include_pinned;
+    req.now_unix_ms_override = now_unix_ms_override;
+    req.updated_volume_quotas_bytes.reserve(n_vols);
+    for (const auto &v : plan.volumes) {
+      if (!v.enabled || !v.mounted) {
+        req.updated_volume_quotas_bytes.push_back(0ULL);
+      } else if (m->kvmem_cap_bytes > 0ULL) {
+        req.updated_volume_quotas_bytes.push_back(
+            std::min(m->kvmem_cap_bytes, v.effective_quota_bytes));
+      } else {
+        req.updated_volume_quotas_bytes.push_back(v.effective_quota_bytes);
+      }
+    }
+    try {
+      KvCacheReapReport rep = m->router->reap_kv_cache(req);
+      agg_report.hot_demoted_entries += rep.hot_demoted_entries;
+      agg_report.hot_demoted_uma_bytes += rep.hot_demoted_uma_bytes;
+      agg_report.hot_dedup_dropped_entries += rep.hot_dedup_dropped_entries;
+      agg_report.cold_ttl_deleted_sessions += rep.cold_ttl_deleted_sessions;
+      agg_report.cold_ttl_freed_bytes += rep.cold_ttl_freed_bytes;
+
+      if (m->kvmem_cap_bytes > 0ULL &&
+          rep.cold_used_bytes_after > m->kvmem_cap_bytes) {
+        KvCacheReapRequest cap_req;
+        cap_req.target_cold_free_bytes =
+            rep.cold_used_bytes_after - m->kvmem_cap_bytes;
+        cap_req.include_pinned = plan.cold_ttl_include_pinned;
+        KvCacheReapReport cap_rep = m->router->reap_kv_cache(cap_req);
+        agg_report.cold_quota_evicted_sessions +=
+            cap_rep.cold_quota_evicted_sessions;
+        agg_report.cold_quota_freed_bytes += cap_rep.cold_quota_freed_bytes;
+        rep.cold_used_bytes_after = cap_rep.cold_used_bytes_after;
+        rep.oldest_cold_session_unix_ms = cap_rep.oldest_cold_session_unix_ms;
+        if (!cap_rep.volumes.empty()) {
+          rep.volumes = std::move(cap_rep.volumes);
+        }
+      }
+
+      for (const auto &rv : rep.volumes) {
+        if (!rv.root_dir.empty()) {
+          active_model_subdirs.insert(canonical_dir_key(rv.root_dir));
+        }
+      }
+      active_states.push_back(
+          ActiveModelState{.model = m, .report = std::move(rep)});
+    } catch (...) {
+    }
+  }
+
+  // 2) Scan dormant model subdirs on each enabled mounted volume & apply cold TTL.
+  struct DormantEntry {
+    std::filesystem::path dir_path;
+    std::uint64_t used_bytes = 0;
+    std::uint64_t session_count = 0;
+    std::uint64_t oldest_access_unix_ms = 0;
+  };
+  std::vector<std::vector<DormantEntry>> dormant_by_vol(n_vols);
+  for (std::size_t vi = 0; vi < n_vols; ++vi) {
+    const auto &v = plan.volumes[vi];
+    if (!v.enabled || !v.mounted || v.cache_root.empty()) {
+      continue;
+    }
+    std::error_code ec;
+    const std::filesystem::path root_p(v.cache_root);
+    if (!std::filesystem::is_directory(root_p, ec)) {
+      continue;
+    }
+    for (const auto &de : std::filesystem::directory_iterator(root_p, ec)) {
+      if (ec) {
+        break;
+      }
+      if (!de.is_directory(ec)) {
+        continue;
+      }
+      const std::string ckey = canonical_dir_key(de.path());
+      if (active_model_subdirs.contains(ckey)) {
+        continue;
+      }
+      if (plan.cold_ttl_seconds > 0ULL) {
+        const auto ttl_rep = NvmeKvTier::reap_dormant_model_dir(
+            de.path(), plan.cold_ttl_seconds, 0ULL,
+            plan.cold_ttl_include_pinned, now_unix_ms_override);
+        agg_report.cold_ttl_deleted_sessions += ttl_rep.evicted_sessions;
+        agg_report.cold_ttl_freed_bytes += ttl_rep.freed_bytes;
+      }
+      const auto summary = NvmeKvTier::inspect_dormant_model_dir(de.path());
+      if (summary.used_bytes > 0ULL || summary.session_count > 0ULL) {
+        dormant_by_vol[vi].push_back(DormantEntry{
+            .dir_path = de.path(),
+            .used_bytes = summary.used_bytes,
+            .session_count = summary.session_count,
+            .oldest_access_unix_ms = summary.oldest_access_unix_ms,
+        });
+      }
+    }
+  }
+
+  // Helper matching a loaded model's KvCacheReapReport volume to plan volume index vi.
+  auto find_model_vol_idx = [&](const KvCacheReapReport &rep,
+                                std::size_t vi) -> std::optional<std::size_t> {
+    if (rep.volumes.size() == n_vols && vi < rep.volumes.size()) {
+      return vi;
+    }
+    const std::string root_canon = canonical_dir_key(plan.volumes[vi].cache_root);
+    for (std::size_t rvi = 0; rvi < rep.volumes.size(); ++rvi) {
+      if (rep.volumes[rvi].root_dir.empty()) {
+        continue;
+      }
+      const std::string cand = canonical_dir_key(rep.volumes[rvi].root_dir);
+      if (cand == root_canon || cand.starts_with(root_canon + "/")) {
+        return rvi;
+      }
+    }
+    return std::nullopt;
+  };
+
+  // 3) Cross-model per-volume global quota enforcement (LRU across active + dormant).
+  for (std::size_t vi = 0; vi < n_vols; ++vi) {
+    const auto &v = plan.volumes[vi];
+    if (!v.enabled || !v.mounted || v.effective_quota_bytes == 0ULL) {
+      continue;
+    }
+    std::uint64_t total_vol_used = 0ULL;
+    for (const auto &d : dormant_by_vol[vi]) {
+      total_vol_used += d.used_bytes;
+    }
+    for (const auto &as : active_states) {
+      if (const auto mvi = find_model_vol_idx(as.report, vi); mvi.has_value()) {
+        total_vol_used += as.report.volumes[*mvi].used_bytes;
+      }
+    }
+    if (total_vol_used <= v.effective_quota_bytes) {
+      continue;
+    }
+    std::uint64_t excess = total_vol_used - v.effective_quota_bytes;
+
+    struct EvictCand {
+      std::uint64_t oldest_ms = 0;
+      bool is_dormant = false;
+      std::size_t idx = 0;
+      std::uint64_t used_bytes = 0;
+    };
+    std::vector<EvictCand> cands;
+    for (std::size_t di = 0; di < dormant_by_vol[vi].size(); ++di) {
+      if (dormant_by_vol[vi][di].used_bytes > 0ULL) {
+        cands.push_back(EvictCand{
+            .oldest_ms = dormant_by_vol[vi][di].oldest_access_unix_ms,
+            .is_dormant = true,
+            .idx = di,
+            .used_bytes = dormant_by_vol[vi][di].used_bytes,
+        });
+      }
+    }
+    for (std::size_t ai = 0; ai < active_states.size(); ++ai) {
+      if (const auto mvi = find_model_vol_idx(active_states[ai].report, vi);
+          mvi.has_value()) {
+        const auto &vu = active_states[ai].report.volumes[*mvi];
+        if (vu.used_bytes > 0ULL) {
+          cands.push_back(EvictCand{
+              .oldest_ms = vu.oldest_session_unix_ms,
+              .is_dormant = false,
+              .idx = ai,
+              .used_bytes = vu.used_bytes,
+          });
+        }
+      }
+    }
+    std::sort(cands.begin(), cands.end(),
+              [](const EvictCand &a, const EvictCand &b) {
+                const std::uint64_t oa =
+                    a.oldest_ms > 0ULL
+                        ? a.oldest_ms
+                        : std::numeric_limits<std::uint64_t>::max();
+                const std::uint64_t ob =
+                    b.oldest_ms > 0ULL
+                        ? b.oldest_ms
+                        : std::numeric_limits<std::uint64_t>::max();
+                if (oa != ob) {
+                  return oa < ob;
+                }
+                return a.is_dormant > b.is_dormant;
+              });
+
+    for (const auto &c : cands) {
+      if (excess == 0ULL) {
+        break;
+      }
+      const std::uint64_t target = std::min(excess, c.used_bytes);
+      if (c.is_dormant) {
+        auto &d = dormant_by_vol[vi][c.idx];
+        const auto rep = NvmeKvTier::reap_dormant_model_dir(
+            d.dir_path, 0ULL, target, plan.cold_ttl_include_pinned,
+            now_unix_ms_override);
+        agg_report.cold_quota_evicted_sessions += rep.evicted_sessions;
+        agg_report.cold_quota_freed_bytes += rep.freed_bytes;
+        const auto after_sum =
+            NvmeKvTier::inspect_dormant_model_dir(d.dir_path);
+        d.used_bytes = after_sum.used_bytes;
+        d.session_count = after_sum.session_count;
+        d.oldest_access_unix_ms = after_sum.oldest_access_unix_ms;
+        excess = (rep.freed_bytes >= excess) ? 0ULL : (excess - rep.freed_bytes);
+      } else {
+        auto &as = active_states[c.idx];
+        try {
+          KvCacheReapRequest ev_req;
+          ev_req.target_cold_free_bytes = target;
+          if (as.report.volumes.size() == n_vols) {
+            ev_req.target_volume_index = vi;
+          }
+          ev_req.include_pinned = plan.cold_ttl_include_pinned;
+          const auto rep = as.model->router->reap_kv_cache(ev_req);
+          agg_report.cold_quota_evicted_sessions +=
+              rep.cold_quota_evicted_sessions;
+          agg_report.cold_quota_freed_bytes += rep.cold_quota_freed_bytes;
+          as.report.cold_used_bytes_after = rep.cold_used_bytes_after;
+          as.report.oldest_cold_session_unix_ms =
+              rep.oldest_cold_session_unix_ms;
+          if (!rep.volumes.empty()) {
+            as.report.volumes = rep.volumes;
+          }
+          excess = (rep.cold_quota_freed_bytes >= excess)
+                       ? 0ULL
+                       : (excess - rep.cold_quota_freed_bytes);
+        } catch (...) {
+        }
+      }
+    }
+  }
+
+  // 4) Assemble final pool snapshot and publish under ssd_pool_mutex_.
+  SsdCachePoolSnapshot next_snap;
+  next_snap.mode = plan.mode;
+  next_snap.hot_idle_demote_seconds = plan.hot_idle_demote_seconds;
+  next_snap.cold_ttl_seconds = plan.cold_ttl_seconds;
+  next_snap.cold_ttl_include_pinned = plan.cold_ttl_include_pinned;
+  next_snap.total_quota_bytes = plan.total_quota_bytes;
+  next_snap.last_sweep_unix_ms = now_ms;
+  next_snap.volumes.reserve(n_vols);
+
+  std::uint64_t total_used = 0ULL;
+  std::uint64_t total_dormant = 0ULL;
+  std::uint64_t total_sessions = 0ULL;
+  std::uint64_t min_oldest_global = 0ULL;
+
+  for (std::size_t vi = 0; vi < n_vols; ++vi) {
+    const auto &v = plan.volumes[vi];
+    SsdPoolVolumeSnapshot vs;
+    vs.cache_root = v.cache_root;
+    vs.mount_point = v.mount_point;
+    vs.priority = v.priority;
+    vs.enabled = v.enabled;
+    vs.is_internal = v.is_internal;
+    vs.mounted = v.mounted;
+    vs.failure_reason = v.failure_reason;
+    vs.is_manual_cap = v.is_manual_cap;
+    vs.quota_bytes = v.effective_quota_bytes;
+    vs.total_bytes = v.total_bytes;
+    vs.available_bytes = v.available_bytes;
+
+    for (const auto &d : dormant_by_vol[vi]) {
+      vs.dormant_used_bytes += d.used_bytes;
+      vs.dormant_sessions += d.session_count;
+      vs.used_bytes += d.used_bytes;
+      if (d.oldest_access_unix_ms > 0ULL &&
+          (vs.oldest_session_unix_ms == 0ULL ||
+           d.oldest_access_unix_ms < vs.oldest_session_unix_ms)) {
+        vs.oldest_session_unix_ms = d.oldest_access_unix_ms;
+      }
+    }
+    for (const auto &as : active_states) {
+      if (const auto mvi = find_model_vol_idx(as.report, vi); mvi.has_value()) {
+        const auto &rv = as.report.volumes[*mvi];
+        vs.used_bytes += rv.used_bytes;
+        vs.page_used_bytes += rv.page_used_bytes;
+        vs.session_used_bytes += rv.session_used_bytes;
+        vs.active_sessions += rv.active_sessions;
+        if (rv.oldest_session_unix_ms > 0ULL &&
+            (vs.oldest_session_unix_ms == 0ULL ||
+             rv.oldest_session_unix_ms < vs.oldest_session_unix_ms)) {
+          vs.oldest_session_unix_ms = rv.oldest_session_unix_ms;
+        }
+      }
+    }
+
+    total_used += vs.used_bytes;
+    total_dormant += vs.dormant_used_bytes;
+    total_sessions += vs.active_sessions + vs.dormant_sessions;
+    if (vs.oldest_session_unix_ms > 0ULL &&
+        (min_oldest_global == 0ULL ||
+         vs.oldest_session_unix_ms < min_oldest_global)) {
+      min_oldest_global = vs.oldest_session_unix_ms;
+    }
+    next_snap.volumes.push_back(std::move(vs));
+  }
+
+  next_snap.total_used_bytes = total_used;
+  next_snap.total_dormant_used_bytes = total_dormant;
+  next_snap.total_sessions = total_sessions;
+
+  agg_report.cold_used_bytes_after = total_used;
+  agg_report.oldest_cold_session_unix_ms = min_oldest_global;
+
+  {
+    std::lock_guard lock(ssd_pool_mutex_);
+    next_snap.cumulative_hot_demoted_entries =
+        ssd_pool_snapshot_.cumulative_hot_demoted_entries +
+        agg_report.hot_demoted_entries;
+    next_snap.cumulative_hot_dedup_dropped_entries =
+        ssd_pool_snapshot_.cumulative_hot_dedup_dropped_entries +
+        agg_report.hot_dedup_dropped_entries;
+    next_snap.cumulative_cold_ttl_deleted_sessions =
+        ssd_pool_snapshot_.cumulative_cold_ttl_deleted_sessions +
+        agg_report.cold_ttl_deleted_sessions;
+    next_snap.cumulative_cold_quota_evicted_sessions =
+        ssd_pool_snapshot_.cumulative_cold_quota_evicted_sessions +
+        agg_report.cold_quota_evicted_sessions;
+    ssd_pool_snapshot_ = std::move(next_snap);
+  }
+  return agg_report;
+}
+
+KvCacheReapReport
+MultiModelHost::clear_all_cold_caches(bool include_pinned,
+                                      bool include_dormant) {
+  KvCacheReapReport total{};
+  const auto active_models = models();
+  const SsdCachePoolPlan plan = current_ssd_cache_pool_plan();
+  const std::size_t n_vols = plan.volumes.size();
+  std::vector<KvCacheReapReport> active_reports;
+  std::unordered_set<std::string> active_model_subdirs;
+  for (const auto &m : active_models) {
+    if (m == nullptr || m->router == nullptr) {
+      continue;
+    }
+    try {
+      KvCacheReapReport rep = m->router->clear_cold_cache(include_pinned);
+      total.cold_quota_evicted_sessions += rep.cold_quota_evicted_sessions;
+      total.cold_quota_freed_bytes += rep.cold_quota_freed_bytes;
+      for (const auto &rv : rep.volumes) {
+        if (!rv.root_dir.empty()) {
+          active_model_subdirs.insert(canonical_dir_key(rv.root_dir));
+        }
+      }
+      active_reports.push_back(std::move(rep));
+    } catch (...) {
+    }
+  }
+
+  struct DormantSummary {
+    std::uint64_t used_bytes = 0;
+    std::uint64_t session_count = 0;
+    std::uint64_t oldest_access_unix_ms = 0;
+  };
+  std::vector<DormantSummary> dormant_totals(n_vols);
+
+  for (std::size_t vi = 0; vi < n_vols; ++vi) {
+    const auto &v = plan.volumes[vi];
+    if (!v.enabled || !v.mounted || v.cache_root.empty()) {
+      continue;
+    }
+    std::error_code ec;
+    const std::filesystem::path root_p(v.cache_root);
+    if (!std::filesystem::is_directory(root_p, ec)) {
+      continue;
+    }
+    for (const auto &de : std::filesystem::directory_iterator(root_p, ec)) {
+      if (ec) {
+        break;
+      }
+      if (!de.is_directory(ec)) {
+        continue;
+      }
+      if (active_model_subdirs.contains(canonical_dir_key(de.path()))) {
+        continue;
+      }
+      if (include_dormant) {
+        const auto drep = NvmeKvTier::reap_dormant_model_dir(
+            de.path(), 0ULL, std::numeric_limits<std::uint64_t>::max(),
+            include_pinned, 0ULL);
+        total.cold_quota_evicted_sessions += drep.evicted_sessions;
+        total.cold_quota_freed_bytes += drep.freed_bytes;
+      }
+      const auto summary = NvmeKvTier::inspect_dormant_model_dir(de.path());
+      if (summary.used_bytes > 0ULL || summary.session_count > 0ULL) {
+        dormant_totals[vi].used_bytes += summary.used_bytes;
+        dormant_totals[vi].session_count += summary.session_count;
+        if (summary.oldest_access_unix_ms > 0ULL &&
+            (dormant_totals[vi].oldest_access_unix_ms == 0ULL ||
+             summary.oldest_access_unix_ms <
+                 dormant_totals[vi].oldest_access_unix_ms)) {
+          dormant_totals[vi].oldest_access_unix_ms =
+              summary.oldest_access_unix_ms;
+        }
+      }
+    }
+  }
+
+  auto find_model_vol_idx = [&](const KvCacheReapReport &rep,
+                                std::size_t vi) -> std::optional<std::size_t> {
+    if (rep.volumes.size() == n_vols && vi < rep.volumes.size()) {
+      return vi;
+    }
+    const std::string root_canon = canonical_dir_key(plan.volumes[vi].cache_root);
+    for (std::size_t rvi = 0; rvi < rep.volumes.size(); ++rvi) {
+      if (rep.volumes[rvi].root_dir.empty()) {
+        continue;
+      }
+      const std::string cand = canonical_dir_key(rep.volumes[rvi].root_dir);
+      if (cand == root_canon || cand.starts_with(root_canon + "/")) {
+        return rvi;
+      }
+    }
+    return std::nullopt;
+  };
+
+  SsdCachePoolSnapshot next_snap;
+  next_snap.mode = plan.mode;
+  next_snap.hot_idle_demote_seconds = plan.hot_idle_demote_seconds;
+  next_snap.cold_ttl_seconds = plan.cold_ttl_seconds;
+  next_snap.cold_ttl_include_pinned = plan.cold_ttl_include_pinned;
+  next_snap.total_quota_bytes = plan.total_quota_bytes;
+  next_snap.last_sweep_unix_ms = wall_unix_now_ms();
+  next_snap.volumes.reserve(n_vols);
+
+  std::uint64_t total_used = 0ULL;
+  std::uint64_t total_dormant = 0ULL;
+  std::uint64_t total_sessions = 0ULL;
+  std::uint64_t min_oldest_global = 0ULL;
+
+  for (std::size_t vi = 0; vi < n_vols; ++vi) {
+    const auto &v = plan.volumes[vi];
+    SsdPoolVolumeSnapshot vs;
+    vs.cache_root = v.cache_root;
+    vs.mount_point = v.mount_point;
+    vs.priority = v.priority;
+    vs.enabled = v.enabled;
+    vs.is_internal = v.is_internal;
+    vs.mounted = v.mounted;
+    vs.failure_reason = v.failure_reason;
+    vs.is_manual_cap = v.is_manual_cap;
+    vs.quota_bytes = v.effective_quota_bytes;
+    vs.total_bytes = v.total_bytes;
+    vs.available_bytes = v.available_bytes;
+
+    vs.dormant_used_bytes = dormant_totals[vi].used_bytes;
+    vs.dormant_sessions = dormant_totals[vi].session_count;
+    vs.used_bytes += vs.dormant_used_bytes;
+    vs.oldest_session_unix_ms = dormant_totals[vi].oldest_access_unix_ms;
+
+    for (const auto &rep : active_reports) {
+      if (const auto mvi = find_model_vol_idx(rep, vi); mvi.has_value()) {
+        const auto &rv = rep.volumes[*mvi];
+        vs.used_bytes += rv.used_bytes;
+        vs.page_used_bytes += rv.page_used_bytes;
+        vs.session_used_bytes += rv.session_used_bytes;
+        vs.active_sessions += rv.active_sessions;
+        if (rv.oldest_session_unix_ms > 0ULL &&
+            (vs.oldest_session_unix_ms == 0ULL ||
+             rv.oldest_session_unix_ms < vs.oldest_session_unix_ms)) {
+          vs.oldest_session_unix_ms = rv.oldest_session_unix_ms;
+        }
+      }
+    }
+
+    total_used += vs.used_bytes;
+    total_dormant += vs.dormant_used_bytes;
+    total_sessions += vs.active_sessions + vs.dormant_sessions;
+    if (vs.oldest_session_unix_ms > 0ULL &&
+        (min_oldest_global == 0ULL ||
+         vs.oldest_session_unix_ms < min_oldest_global)) {
+      min_oldest_global = vs.oldest_session_unix_ms;
+    }
+    total.volumes.push_back(KvCacheVolumeUsage{
+        .root_dir = vs.cache_root,
+        .mounted = vs.mounted,
+        .failure_reason = vs.failure_reason,
+        .quota_bytes = vs.quota_bytes,
+        .used_bytes = vs.used_bytes,
+        .page_used_bytes = vs.page_used_bytes,
+        .session_used_bytes = vs.session_used_bytes,
+        .active_sessions = vs.active_sessions,
+        .oldest_session_unix_ms = vs.oldest_session_unix_ms,
+    });
+    next_snap.volumes.push_back(std::move(vs));
+  }
+
+  next_snap.total_used_bytes = total_used;
+  next_snap.total_dormant_used_bytes = total_dormant;
+  next_snap.total_sessions = total_sessions;
+
+  total.cold_used_bytes_after = total_used;
+  total.oldest_cold_session_unix_ms = min_oldest_global;
+
+  {
+    std::lock_guard lock(ssd_pool_mutex_);
+    next_snap.cumulative_hot_demoted_entries =
+        ssd_pool_snapshot_.cumulative_hot_demoted_entries;
+    next_snap.cumulative_hot_dedup_dropped_entries =
+        ssd_pool_snapshot_.cumulative_hot_dedup_dropped_entries;
+    next_snap.cumulative_cold_ttl_deleted_sessions =
+        ssd_pool_snapshot_.cumulative_cold_ttl_deleted_sessions;
+    next_snap.cumulative_cold_quota_evicted_sessions =
+        ssd_pool_snapshot_.cumulative_cold_quota_evicted_sessions +
+        total.cold_quota_evicted_sessions;
+    ssd_pool_snapshot_ = std::move(next_snap);
+  }
+  return total;
 }
 
 } // namespace omlx::m5::serve

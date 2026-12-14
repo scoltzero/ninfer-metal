@@ -1126,8 +1126,28 @@ private struct MIVModelSettings: View {
         service.configuredModels.first { CoreService.normalPath($0.directory) == draft.directory && (draft.sourceID == nil || $0.id == draft.sourceID) }
     }
     private var inheritedEngine: [String: String] { configured?.engine ?? [:] }
+    private var effectiveSharedSsdPoolEnabled: Bool {
+        if let livePool = service.health?.ssdCachePool {
+            return livePool.mode.lowercased() != "off"
+        }
+        return MIVManagementSettings.normalizedSsdCacheMode(MIVManagement.settings.ssdCacheMode) != "off"
+    }
+
+    private var effectiveSharedSsdPoolTotalGB: Double? {
+        if let livePool = service.health?.ssdCachePool {
+            if livePool.mode.lowercased() == "off" { return nil }
+            return Double(livePool.totalQuotaBytes) / Double(1 << 30)
+        }
+        return MIVManagement.effectiveSsdPoolTotalGB(for: MIVManagement.settings)
+    }
+
     private var kvValidationIssue: MIVKVAccelValidationIssue? {
-        MIVKVAccelValidation.detailedWarning(engine: draft.engine, inherited: inheritedEngine)
+        MIVKVAccelValidation.detailedWarning(
+            engine: draft.engine,
+            inherited: inheritedEngine,
+            sharedSsdPoolTotalGB: effectiveSharedSsdPoolTotalGB,
+            sharedSsdPoolEnabled: effectiveSharedSsdPoolEnabled
+        )
     }
 
     private func resolvedEngineValue(_ key: String) -> String? {
@@ -1206,13 +1226,31 @@ private struct MIVModelSettings: View {
     }
 
     private var kvmemSummaryBadge: String {
-        let diskGb = resolvedEngineValue("kvmem_disk_gb") ?? "32"
+        let rawDisk = resolvedEngineValue("kvmem_disk_gb") ?? "-1"
+        let trimmedDisk = rawDisk.trimmingCharacters(in: .whitespacesAndNewlines)
+        let isAutoDisk = trimmedDisk.isEmpty || trimmedDisk.lowercased() == "auto"
+            || (Double(trimmedDisk).map { abs($0 + 1.0) <= 1e-9 } ?? false)
+        let diskLabel: String
+        if isAutoDisk {
+            if !effectiveSharedSsdPoolEnabled {
+                diskLabel = "自动 (池已关)"
+            } else if let poolGB = effectiveSharedSsdPoolTotalGB {
+                let txt = poolGB.truncatingRemainder(dividingBy: 1) == 0
+                    ? String(format: "%.0f", poolGB)
+                    : String(format: "%.1f", poolGB)
+                diskLabel = "自动 (≤\(txt) GiB)"
+            } else {
+                diskLabel = "自动 (共享池)"
+            }
+        } else {
+            diskLabel = "\(trimmedDisk) GiB"
+        }
         let recall = resolvedEngineValue("kvmem_recall_top_pages") ?? "16"
         let prefixOn = (resolvedEngineValue("rolling_prefix_cache") ?? "true") == "true"
         let prefixTag = prefixOn
             ? String(localized: "settings.miv.kv_accel.summary.prefix_on", defaultValue: "前缀复用 开")
             : String(localized: "settings.miv.kv_accel.summary.prefix_off", defaultValue: "前缀复用 关")
-        return "\(diskGb) GiB · Top-\(recall) · \(prefixTag)"
+        return "\(diskLabel) · Top-\(recall) · \(prefixTag)"
     }
 
     private var ropeSummaryBadge: String {
@@ -2093,6 +2131,14 @@ private struct MIVModelSettings: View {
                         }
                     }
                     TextInput(text: value, placeholder: inherited(field, generation: generation), mono: true, width: .controlCompact)
+                }
+            } else if field.id == "kvmem_disk_gb" {
+                let current = value.wrappedValue.trimmingCharacters(in: .whitespacesAndNewlines)
+                let isAuto = current.lowercased() == "auto" || (Double(current).map { abs($0 + 1.0) <= 1e-9 } ?? false)
+                HStack(spacing: 6) {
+                    Button("自动 (-1)") { value.wrappedValue = "-1" }
+                        .buttonStyle(.omlx(isAuto ? .primary : .normal, size: .small))
+                    TextInput(text: value, placeholder: "-1 (自动)", mono: true, suffix: "GiB", width: .controlCompact)
                 }
             } else {
                 TextInput(text: value, placeholder: inherited(field, generation: generation), mono: true, width: .controlCompact)

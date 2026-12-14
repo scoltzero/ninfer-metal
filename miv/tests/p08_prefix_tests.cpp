@@ -1718,6 +1718,150 @@ void regression_phase3_runtime(const std::filesystem::path &fixtures,
     }
   }
 }
+
+void regression_kv_reap_and_ttl(const std::filesystem::path &fixtures,
+                                const std::filesystem::path &libraries) {
+  const auto now_ns =
+      std::chrono::steady_clock::now().time_since_epoch().count();
+  const auto nvme_dir = std::filesystem::temp_directory_path() /
+                        ("omlx_m5_p08_reap_" + std::to_string(now_ns));
+  std::filesystem::create_directories(nvme_dir);
+  try {
+    auto opts = options(fixtures, libraries, true);
+    opts.kvmem_volumes = {LoadOptions::NvmeVolumeSpec{
+        .disk_path = nvme_dir.string(),
+        .disk_gb = 1.0,
+        .priority = 0U,
+        .enabled = true,
+    }};
+    opts.kvmem_disk_gb = 1.0;
+    opts.prefix_cache_nvme_spill = true;
+    opts.prefix_cache_persist_on_shutdown = true;
+
+    auto eng = Engine::create(opts);
+    auto cold = Engine::create(options(fixtures, libraries, false));
+
+    // Turn 1: unpinned session (>= 72 tokens), then idle-demote at +1000s.
+    SubmitRequest req1;
+    for (auto t : prompt(72U, 911U)) {
+      req1.prompt_tokens.push_back(std::int32_t(t));
+    }
+    req1.max_new_tokens = 4;
+    const auto exp1 = run(*cold, req1);
+    require(run(*eng, req1) == exp1, "kv reap Turn 1 parity mismatch");
+
+    const std::uint64_t base_now_ms = std::uint64_t(
+        std::chrono::duration_cast<std::chrono::milliseconds>(
+            std::chrono::system_clock::now().time_since_epoch())
+            .count());
+
+    const auto demote_rep = eng->reap_kv_cache(KvCacheReapRequest{
+        .hot_idle_demote_seconds = 900ULL,
+        .cold_ttl_seconds = 0ULL,
+        .include_pinned = false,
+        .now_unix_ms_override = base_now_ms + 1000ULL * 1000ULL,
+    });
+    require(demote_rep.hot_demoted_entries >= 1ULL &&
+                demote_rep.hot_demoted_uma_bytes > 0ULL &&
+                demote_rep.cold_used_bytes_after > 0ULL &&
+                demote_rep.volumes.size() == 1U &&
+                demote_rep.volumes[0].active_sessions >= 1ULL,
+            "idle hot->cold demotion did not spill entry to NVMe tier");
+
+    // Turn 2: fork sharing Turn 1's 72-token prefix must restore from cold NVMe!
+    SubmitRequest req2 = req1;
+    req2.prompt_tokens.push_back(11);
+    req2.prompt_tokens.push_back(22);
+    const auto exp2 = run(*cold, req2);
+    require(run(*eng, req2) == exp2,
+            "cold-restored Turn 2 output parity mismatch");
+    require(eng->stats().prefix_restored_tokens >= 72ULL,
+            "Turn 2 failed to restore demoted cold prefix");
+
+    // Cold TTL reap at +5000s expires the cold session (> 3600s idle).
+    const auto ttl_rep = eng->reap_kv_cache(KvCacheReapRequest{
+        .hot_idle_demote_seconds = 0ULL,
+        .cold_ttl_seconds = 3600ULL,
+        .include_pinned = false,
+        .now_unix_ms_override = base_now_ms + 5000ULL * 1000ULL,
+    });
+    require(ttl_rep.cold_ttl_deleted_sessions >= 1ULL &&
+                ttl_rep.cold_ttl_freed_bytes > 0ULL,
+            "cold TTL reap did not delete expired cold session");
+
+    // Pinned checkpoint cold backup + zero-write dedup on second demotion.
+    SubmitRequest req3;
+    for (auto t : prompt(72U, 1217U)) {
+      req3.prompt_tokens.push_back(std::int32_t(t));
+    }
+    req3.max_new_tokens = 3;
+    req3.checkpoint_targets.push_back(PrefixCheckpointTarget{
+        .token_offset = 64U,
+        .kind = PrefixCheckpointKind::SharedPinned,
+        .pin = true,
+    });
+    require(run(*eng, req3) == run(*cold, req3), "pinned Turn 3 mismatch");
+
+    // Demote idle pinned + unpinned entries to SSD.
+    const auto pin_demote1 = eng->reap_kv_cache(KvCacheReapRequest{
+        .hot_idle_demote_seconds = 900ULL,
+        .cold_ttl_seconds = 0ULL,
+        .include_pinned = true,
+        .now_unix_ms_override = base_now_ms + 6500ULL * 1000ULL,
+    });
+    require(pin_demote1.hot_demoted_entries >= 1ULL &&
+                pin_demote1.cold_used_bytes_after > 0ULL,
+            "pinned demotion did not archive SharedPinned entry");
+
+    // Run a forked prompt sharing the first 64 pinned tokens so it restores & promotes
+    // the cold SharedPinned entry (setting cold_backed_session_key) instead of the 72-tok leaf.
+    SubmitRequest req3_fork;
+    for (auto t : prompt(64U, 1217U)) {
+      req3_fork.prompt_tokens.push_back(std::int32_t(t));
+    }
+    req3_fork.prompt_tokens.push_back(99);
+    req3_fork.prompt_tokens.push_back(100);
+    req3_fork.prompt_tokens.push_back(101);
+    req3_fork.max_new_tokens = 2;
+    require(run(*eng, req3_fork) == run(*cold, req3_fork),
+            "pinned cold-hit fork mismatch");
+
+    // First demote req3_fork's unpinned tail, leaving only the promoted SharedPinned hot entry.
+    static_cast<void>(eng->reap_kv_cache(KvCacheReapRequest{
+        .hot_idle_demote_seconds = 900ULL,
+        .cold_ttl_seconds = 0ULL,
+        .include_pinned = false,
+        .now_unix_ms_override = base_now_ms + 7500ULL * 1000ULL,
+    }));
+
+    // Second demotion of the cold-backed promoted SharedPinned entry must drop UMA copy with zero SSD write.
+    const auto pin_demote2 = eng->reap_kv_cache(KvCacheReapRequest{
+        .hot_idle_demote_seconds = 900ULL,
+        .cold_ttl_seconds = 0ULL,
+        .include_pinned = true,
+        .now_unix_ms_override = base_now_ms + 9000ULL * 1000ULL,
+    });
+    require(pin_demote2.hot_dedup_dropped_entries >= 1ULL &&
+                pin_demote2.hot_demoted_entries == 0ULL,
+            "second demotion of cold-backed entry must deduplicate with zero SSD write");
+
+    // Clear all cold sessions manually.
+    const auto clear_rep = eng->clear_cold_cache(/*include_pinned=*/true);
+    require(clear_rep.cold_used_bytes_after == 0ULL &&
+                clear_rep.volumes.size() == 1U &&
+                clear_rep.volumes[0].active_sessions == 0ULL,
+            "clear_cold_cache did not clear all cold sessions");
+
+    eng->shutdown();
+    cold->shutdown();
+  } catch (...) {
+    std::error_code ec;
+    std::filesystem::remove_all(nvme_dir, ec);
+    throw;
+  }
+  std::error_code ec;
+  std::filesystem::remove_all(nvme_dir, ec);
+}
 } // namespace
 int main(int argc, char **argv) {
   try {
@@ -1733,6 +1877,7 @@ int main(int argc, char **argv) {
     multiturn_engine_tests(argv[1], argv[2], argv[3]);
     regression_mivr1_and_mivr2(argv[1], argv[2]);
     regression_phase3_runtime(argv[1], argv[2]);
+    regression_kv_reap_and_ttl(argv[1], argv[2]);
     std::cout << "P08 complete checkpoint, multi-entry LRU, cross-seed hits, DFlash and rolling multi-turn passed\n";
     return 0;
   } catch (const std::exception &error) {

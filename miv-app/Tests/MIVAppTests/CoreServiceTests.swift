@@ -930,4 +930,219 @@ extension CoreServiceTests {
         XCTAssertEqual(PinRecordingProtocol.capturedBody?["model"] as? String, "core-model")
         XCTAssertEqual(PinRecordingProtocol.capturedBody?["pinned"] as? Bool, true)
     }
+
+    func testSsdCachePoolSettingsLaunchArgsAndControlAPIs() async throws {
+        // 1) Defaults and legacy decode backward compatibility.
+        let defaults = MIVManagementSettings()
+        XCTAssertEqual(defaults.ssdCacheMode, "auto")
+        XCTAssertEqual(defaults.kvHotIdleDemoteSeconds, 900)
+        XCTAssertEqual(defaults.kvColdTtlSeconds, 3600)
+        XCTAssertFalse(defaults.kvColdTtlIncludePinned)
+        XCTAssertTrue(defaults.ssdCacheVolumes.isEmpty)
+
+        let legacy = try JSONDecoder().decode(MIVManagementSettings.self, from: Data("{}".utf8))
+        XCTAssertEqual(legacy.ssdCacheMode, "auto")
+        XCTAssertEqual(legacy.kvHotIdleDemoteSeconds, 900)
+        XCTAssertEqual(legacy.kvColdTtlSeconds, 3600)
+        XCTAssertFalse(legacy.kvColdTtlIncludePinned)
+
+        // 2) Multi-volume Codable round-trip, effective pool math, and launch arguments.
+        var custom = MIVManagementSettings()
+        custom.ssdCacheMode = "manual"
+        custom.kvHotIdleDemoteSeconds = 600
+        custom.kvColdTtlSeconds = 7200
+        custom.kvColdTtlIncludePinned = true
+        custom.ssdCacheVolumes = [
+            MIVSsdCacheVolume(path: "/tmp/ssd-primary", priority: 0, enabled: true, maxGB: 60, label: "Primary"),
+            MIVSsdCacheVolume(path: "/tmp/ssd-secondary", priority: 1, enabled: true, maxGB: 40, label: "Secondary"),
+            MIVSsdCacheVolume(path: "/tmp/ssd-disabled", priority: 2, enabled: false, maxGB: 200, label: "Disabled"),
+        ]
+        let encoded = try JSONEncoder().encode(custom)
+        let roundTripped = try JSONDecoder().decode(MIVManagementSettings.self, from: encoded)
+        XCTAssertEqual(roundTripped, custom)
+        XCTAssertEqual(MIVManagement.effectiveSsdPoolTotalGB(for: roundTripped), 100.0)
+
+        let args = MIVManagement.launchArguments(for: roundTripped)
+        func flagVal(_ flag: String) -> String? {
+            guard let i = args.firstIndex(of: flag), i + 1 < args.count else { return nil }
+            return args[i + 1]
+        }
+        XCTAssertEqual(flagVal("--ssd-cache-mode"), "manual")
+        XCTAssertEqual(flagVal("--kv-hot-idle-demote-seconds"), "600")
+        XCTAssertEqual(flagVal("--kv-cold-ttl-seconds"), "7200")
+        XCTAssertTrue(args.contains("--kv-cold-ttl-include-pinned"))
+        let volsJSON = try XCTUnwrap(flagVal("--ssd-cache-volumes-json"))
+        let parsedVols = try XCTUnwrap(
+            try JSONSerialization.jsonObject(with: Data(volsJSON.utf8)) as? [[String: Any]]
+        )
+        XCTAssertEqual(parsedVols.count, 3)
+        XCTAssertEqual(parsedVols[0]["path"] as? String, "/tmp/ssd-primary")
+        XCTAssertEqual(parsedVols[0]["priority"] as? Int, 0)
+        XCTAssertEqual(parsedVols[1]["priority"] as? Int, 1)
+        XCTAssertEqual(parsedVols[2]["enabled"] as? Bool, false)
+
+        // 3) Decode CoreHealth.ssdCachePool and exercise CoreConnection storage/reap/clear APIs.
+        let decoder = JSONDecoder()
+        decoder.keyDecodingStrategy = .convertFromSnakeCase
+        let healthWithPoolJSON = #"""
+        {
+            "status": "ok",
+            "version": "0.1.0",
+            "ssd_cache_pool": {
+                "mode": "auto",
+                "hot_idle_demote_seconds": 900,
+                "cold_ttl_seconds": 3600,
+                "cold_ttl_include_pinned": false,
+                "total_quota_bytes": 107374182400,
+                "total_used_bytes": 2147483648,
+                "total_dormant_used_bytes": 0,
+                "total_sessions": 3,
+                "last_sweep_unix_ms": 1700000100000,
+                "cumulative_hot_demoted_entries": 4,
+                "cumulative_hot_dedup_dropped_entries": 1,
+                "cumulative_cold_ttl_deleted_sessions": 2,
+                "cumulative_cold_quota_evicted_sessions": 0,
+                "volumes": [
+                    {
+                        "cache_root": "/tmp/ssd-primary",
+                        "mount_point": "/",
+                        "priority": 0,
+                        "enabled": true,
+                        "is_internal": true,
+                        "mounted": true,
+                        "failure_reason": "",
+                        "is_manual_cap": false,
+                        "quota_bytes": 107374182400,
+                        "total_bytes": 500000000000,
+                        "available_bytes": 300000000000,
+                        "used_bytes": 2147483648,
+                        "page_used_bytes": 1073741824,
+                        "session_used_bytes": 1073741824,
+                        "active_sessions": 3,
+                        "dormant_used_bytes": 0,
+                        "dormant_sessions": 0,
+                        "oldest_session_unix_ms": 1700000000000
+                    }
+                ]
+            }
+        }
+        """#
+        let decodedHealth = try decoder.decode(CoreHealth.self, from: Data(healthWithPoolJSON.utf8))
+        XCTAssertEqual(decodedHealth.ssdCachePool?.mode, "auto")
+        XCTAssertEqual(decodedHealth.ssdCachePool?.totalSessions, 3)
+        XCTAssertEqual(decodedHealth.ssdCachePool?.volumes.first?.cacheRoot, "/tmp/ssd-primary")
+
+        final class SsdControlProtocol: URLProtocol {
+            static var requests: [(method: String, path: String, token: String?, body: [String: Any]?)] = []
+            override class func canInit(with request: URLRequest) -> Bool { true }
+            override class func canonicalRequest(for request: URLRequest) -> URLRequest { request }
+            override func startLoading() {
+                var bodyData = request.httpBody
+                if bodyData == nil, let stream = request.httpBodyStream {
+                    stream.open()
+                    var data = Data()
+                    var buf = [UInt8](repeating: 0, count: 1024)
+                    while stream.hasBytesAvailable {
+                        let read = stream.read(&buf, maxLength: buf.count)
+                        if read > 0 { data.append(contentsOf: buf[0..<read]) } else { break }
+                    }
+                    stream.close()
+                    bodyData = data
+                }
+                let bodyObj = bodyData.flatMap { try? JSONSerialization.jsonObject(with: $0) as? [String: Any] }
+                let path = request.url?.path ?? ""
+                Self.requests.append((request.httpMethod ?? "GET", path, request.value(forHTTPHeaderField: "X-MIV-Admin-Token"), bodyObj))
+
+                let jsonPayload: String
+                switch path {
+                case "/v1/storage/volumes":
+                    jsonPayload = #"""
+                    {
+                        "volumes": [
+                            {
+                                "id": "/",
+                                "name": "Macintosh HD",
+                                "mount_point": "/",
+                                "default_cache_path": "/Users/test/Library/Caches/miv/kvmem",
+                                "is_internal": true,
+                                "mounted": true,
+                                "writable": true,
+                                "total_bytes": 1000000000000,
+                                "available_bytes": 500000000000,
+                                "recommended_auto_gb": 69.0
+                            }
+                        ],
+                        "pool": null
+                    }
+                    """#
+                case "/v1/cache/reap":
+                    jsonPayload = #"""
+                    {
+                        "reap": {
+                            "hot_demoted_entries": 2,
+                            "hot_demoted_uma_bytes": 67108864,
+                            "hot_dedup_dropped_entries": 0,
+                            "cold_ttl_deleted_sessions": 1,
+                            "cold_ttl_freed_bytes": 1048576,
+                            "cold_quota_evicted_sessions": 0,
+                            "cold_quota_freed_bytes": 0,
+                            "cold_used_bytes_after": 2097152,
+                            "oldest_cold_session_unix_ms": 1700000000000,
+                            "volumes": []
+                        },
+                        "pool": null
+                    }
+                    """#
+                default:
+                    jsonPayload = #"""
+                    {
+                        "freed_bytes": 4194304,
+                        "hibernate": false,
+                        "scope": "cold",
+                        "hot_freed_bytes": 0,
+                        "cold_freed_bytes": 4194304,
+                        "cold_deleted_sessions": 2
+                    }
+                    """#
+                }
+                let resp = HTTPURLResponse(url: request.url!, statusCode: 200, httpVersion: "HTTP/1.1",
+                                           headerFields: ["Content-Type": "application/json"])!
+                client?.urlProtocol(self, didReceive: resp, cacheStoragePolicy: .notAllowed)
+                client?.urlProtocol(self, didLoad: Data(jsonPayload.utf8))
+                client?.urlProtocolDidFinishLoading(self)
+            }
+            override func stopLoading() {}
+        }
+
+        let cfg = URLSessionConfiguration.ephemeral
+        cfg.protocolClasses = [SsdControlProtocol.self]
+        let conn = CoreConnection(
+            base: URL(string: "http://ssdpool.test")!,
+            key: "sample",
+            adminToken: "admin-tok",
+            session: URLSession(configuration: cfg)
+        )
+        let volsResp = try await conn.storageVolumes()
+        XCTAssertEqual(volsResp.volumes.first?.name, "Macintosh HD")
+        XCTAssertEqual(volsResp.volumes.first?.recommendedAutoGb, 69.0)
+
+        let reapResp = try await conn.reapCache()
+        XCTAssertEqual(reapResp.reap.hotDemotedEntries, 2)
+        XCTAssertEqual(reapResp.reap.coldTtlDeletedSessions, 1)
+
+        let clearResp = try await conn.clearCache(scope: "cold", includePinned: false)
+        XCTAssertEqual(clearResp.scope, "cold")
+        XCTAssertEqual(clearResp.coldDeletedSessions, 2)
+        XCTAssertEqual(clearResp.freedBytes, 4_194_304)
+
+        XCTAssertEqual(SsdControlProtocol.requests.count, 3)
+        XCTAssertEqual(SsdControlProtocol.requests[0].path, "/v1/storage/volumes")
+        XCTAssertEqual(SsdControlProtocol.requests[0].method, "GET")
+        XCTAssertEqual(SsdControlProtocol.requests[0].token, "admin-tok")
+        XCTAssertEqual(SsdControlProtocol.requests[1].path, "/v1/cache/reap")
+        XCTAssertEqual(SsdControlProtocol.requests[1].method, "POST")
+        XCTAssertEqual(SsdControlProtocol.requests[2].path, "/v1/cache/clear")
+        XCTAssertEqual(SsdControlProtocol.requests[2].body?["scope"] as? String, "cold")
+        XCTAssertEqual(SsdControlProtocol.requests[2].body?["include_pinned"] as? Bool, false)
+    }
 }

@@ -1417,7 +1417,7 @@ final class ModelLibraryTests: XCTestCase {
         q4Presets[2].apply(to: &q4KvMem, preferredDraftDir: "/models/Qwen4-35B-A3B-Dflash2-MIVFP4")
         XCTAssertEqual(q4KvMem["kv_accel_mode"], "kvmem")
         XCTAssertEqual(q4KvMem["rolling_prefix_cache"], "true")
-        XCTAssertEqual(q4KvMem["kvmem_disk_gb"], "32")
+        XCTAssertEqual(q4KvMem["kvmem_disk_gb"], "-1")
         XCTAssertEqual(q4KvMem["spec_backend"], "dflash2")
         XCTAssertEqual(q4KvMem["draft_dir"], "/models/Qwen4-35B-A3B-Dflash2-MIVFP4")
         XCTAssertEqual(MIVModelContextQuickOption.options(for: .qwen4_35b_a3b).map(\.id), ["q4_35b_native_1m", "q4_35b_native_1m_kvmem"])
@@ -1602,5 +1602,71 @@ final class ModelLibraryTests: XCTestCase {
 
         unpinned.pinned = true
         XCTAssertEqual(try unpinned.overlay()["pinned"] as? Bool, true)
+    }
+
+    func testKvMemDiskGbAutoAndSharedPoolValidation() throws {
+        let negOne = try ModelField.typed(["kvmem_disk_gb": "-1"], fields: ModelField.engine)
+        XCTAssertEqual(negOne["kvmem_disk_gb"] as? Double, -1.0)
+
+        let autoVal = try ModelField.typed(["kvmem_disk_gb": "auto"], fields: ModelField.engine)
+        XCTAssertEqual(autoVal["kvmem_disk_gb"] as? Double, -1.0)
+
+        XCTAssertThrowsError(try ModelField.typed(["kvmem_disk_gb": "-0.5"], fields: ModelField.engine))
+        XCTAssertThrowsError(try ModelField.typed(["kvmem_disk_gb": "-2"], fields: ModelField.engine))
+
+        XCTAssertNil(
+            MIVKVAccelValidation.detailedWarning(
+                engine: ["kv_accel_mode": "kvmem", "kvmem_disk_gb": "-1"],
+                sharedSsdPoolTotalGB: 100.0,
+                sharedSsdPoolEnabled: true
+            )
+        )
+        XCTAssertNil(
+            MIVKVAccelValidation.detailedWarning(
+                engine: ["kv_accel_mode": "kvmem", "kvmem_disk_gb": "auto"],
+                sharedSsdPoolTotalGB: 100.0,
+                sharedSsdPoolEnabled: true
+            )
+        )
+        XCTAssertNil(
+            MIVKVAccelValidation.detailedWarning(
+                engine: ["kv_accel_mode": "kvmem", "kvmem_disk_gb": "100"],
+                sharedSsdPoolTotalGB: 100.0,
+                sharedSsdPoolEnabled: true
+            )
+        )
+
+        let overPool = MIVKVAccelValidation.detailedWarning(
+            engine: ["kv_accel_mode": "kvmem", "kvmem_disk_gb": "101"],
+            sharedSsdPoolTotalGB: 100.0,
+            sharedSsdPoolEnabled: true
+        )
+        XCTAssertEqual(overPool?.section, .kvmem)
+        XCTAssertNotNil(overPool?.message)
+
+        let poolOffPos = MIVKVAccelValidation.detailedWarning(
+            engine: ["kv_accel_mode": "kvmem", "kvmem_disk_gb": "10"],
+            sharedSsdPoolTotalGB: nil,
+            sharedSsdPoolEnabled: false
+        )
+        XCTAssertEqual(poolOffPos?.section, .kvmem)
+
+        XCTAssertNil(
+            MIVKVAccelValidation.detailedWarning(
+                engine: ["kv_accel_mode": "kvmem", "kvmem_disk_gb": "-1"],
+                sharedSsdPoolTotalGB: nil,
+                sharedSsdPoolEnabled: false
+            )
+        )
+        XCTAssertNil(
+            MIVKVAccelValidation.detailedWarning(
+                engine: ["kv_accel_mode": "kvmem", "kvmem_disk_gb": "0"],
+                sharedSsdPoolTotalGB: nil,
+                sharedSsdPoolEnabled: false
+            )
+        )
+
+        XCTAssertFalse(SettingsSearch.results(for: "SSD").isEmpty)
+        XCTAssertFalse(SettingsSearch.results(for: "冷缓存").isEmpty)
     }
 }

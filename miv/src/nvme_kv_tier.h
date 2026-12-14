@@ -15,6 +15,14 @@
 
 namespace omlx::m5 {
 
+struct NvmeVolumeConfig {
+  std::string disk_path;
+  double disk_gb = 32.0;
+  std::uint64_t quota_bytes_override = 0;
+  std::uint32_t priority = 0;
+  bool enabled = true;
+};
+
 struct NvmeKvTierConfig {
   // Empty => defaults to user cache directory (~/Library/Caches/omlx-m5/kvmem
   // or $TMPDIR/omlx-m5-kvmem). Supports leading "~/".
@@ -23,6 +31,9 @@ struct NvmeKvTierConfig {
   double disk_gb = 32.0;
   // Optional exact byte quota override (primarily for deterministic testing).
   std::uint64_t quota_bytes_override = 0;
+  // Optional priority-ordered multi-volume configuration. When empty, falls back
+  // to the single-volume fields above (disk_path, disk_gb, quota_bytes_override).
+  std::vector<NvmeVolumeConfig> volumes;
   // Fixed payload capacity per cold KV page block (bytes). 0 => auto-sized
   // from the first written page block (4 KiB aligned).
   std::uint32_t page_block_bytes = 0;
@@ -33,6 +44,9 @@ struct NvmeKvTierConfig {
   // content-addressed `psess_<scoped_key>.kvsc` files indexed by atomic
   // `manifest.v2.bin` across server restarts.
   bool persist_on_shutdown = false;
+  // Optional TTL applied on startup when importing persisted cold sessions.
+  std::uint64_t startup_cold_ttl_seconds = 0;
+  bool startup_cold_ttl_include_pinned = false;
   // Optional model digest used to scope persistent caches into a deterministic
   // per-model subdirectory (`<disk_path>/<model_digest_16>` or
   // `~/Library/Caches/miv/kvmem/<model_digest_16>`). Empty preserves legacy
@@ -112,6 +126,40 @@ struct NvmePersistedSessionMeta {
   std::vector<std::byte> user_metadata;
 };
 
+struct NvmeVolumeStats {
+  std::string root_dir;
+  bool mounted = false;
+  std::string failure_reason;
+  std::uint64_t quota_bytes = 0;
+  std::uint64_t used_bytes = 0;
+  std::uint64_t page_used_bytes = 0;
+  std::uint64_t session_used_bytes = 0;
+  std::uint64_t active_sessions = 0;
+  std::uint64_t oldest_session_unix_ms = 0;
+};
+
+struct NvmeReapReport {
+  std::uint64_t evicted_sessions = 0;
+  std::uint64_t freed_bytes = 0;
+  std::vector<std::uint64_t> removed_scoped_keys;
+};
+
+struct DormantSessionInfo {
+  std::filesystem::path file_path;
+  std::uint64_t scoped_key = 0;
+  std::uint64_t disk_bytes = 0;
+  std::uint64_t last_access_unix_ms = 0;
+  bool pinned = false;
+};
+
+struct DormantDirSummary {
+  std::filesystem::path dir_path;
+  std::uint64_t used_bytes = 0;
+  std::uint64_t session_count = 0;
+  std::uint64_t oldest_access_unix_ms = 0;
+  std::vector<DormantSessionInfo> sessions;
+};
+
 struct NvmeKvTierStats {
   std::uint64_t quota_bytes = 0;
   std::uint64_t used_bytes = 0;
@@ -124,6 +172,8 @@ struct NvmeKvTierStats {
   std::uint64_t session_bytes_written = 0;
   std::uint64_t total_bytes_read = 0;
   std::uint64_t lru_evictions = 0;
+  std::uint64_t cold_ttl_evictions = 0;
+  std::uint64_t global_quota_evictions = 0;
   std::uint64_t crc_errors = 0;
   std::uint64_t orphans_cleaned = 0;
   std::uint64_t page_recalls = 0;
@@ -131,6 +181,8 @@ struct NvmeKvTierStats {
   bool nocache_enabled = false;
   std::uint64_t stale_sessions_evicted = 0;
   std::uint64_t persisted_sessions_loaded = 0;
+  std::string init_failure_reason;
+  std::vector<NvmeVolumeStats> volumes;
 };
 
 // Uninitialized 4 KiB-aligned pre-framed page buffer (`[64 B header][payload][pad]`)
@@ -189,6 +241,7 @@ public:
   NvmeKvTier &operator=(NvmeKvTier &&) = delete;
 
   [[nodiscard]] bool ready() const noexcept;
+  [[nodiscard]] const std::string &init_failure_reason() const noexcept;
   [[nodiscard]] bool persists_on_shutdown() const noexcept;
   [[nodiscard]] std::uint64_t quota_bytes() const noexcept;
   [[nodiscard]] const std::filesystem::path &root_dir() const noexcept;
@@ -298,10 +351,36 @@ public:
   has_session(std::uint64_t session_key,
               RopeScalingMode rope_mode = RopeScalingMode::off,
               double rope_yarn_factor = 1.0) const;
+  [[nodiscard]] bool
+  touch_session(std::uint64_t session_key,
+                RopeScalingMode rope_mode = RopeScalingMode::off,
+                double rope_yarn_factor = 1.0);
   [[nodiscard]] std::vector<std::uint64_t> list_sessions() const;
   bool remove_session(std::uint64_t session_key,
                       RopeScalingMode rope_mode = RopeScalingMode::off,
                       double rope_yarn_factor = 1.0);
+
+  [[nodiscard]] NvmeReapReport
+  expire_cold_sessions(std::uint64_t cold_ttl_seconds,
+                       bool include_pinned = false,
+                       std::uint64_t now_unix_ms_override = 0);
+  [[nodiscard]] NvmeReapReport
+  evict_oldest_sessions_to_free(std::uint64_t target_free_bytes,
+                                std::optional<std::size_t> volume_idx = std::nullopt,
+                                bool include_pinned = false);
+  [[nodiscard]] NvmeReapReport clear_all_sessions(bool include_pinned = true);
+  void set_volume_quotas(std::span<const std::uint64_t> new_quotas);
+
+  [[nodiscard]] static bool
+  is_volume_mounted_for_path(const std::filesystem::path &path);
+  [[nodiscard]] static DormantDirSummary
+  inspect_dormant_model_dir(const std::filesystem::path &dir);
+  [[nodiscard]] static NvmeReapReport
+  reap_dormant_model_dir(const std::filesystem::path &dir,
+                         std::uint64_t cold_ttl_seconds,
+                         std::uint64_t target_free_bytes = 0,
+                         bool include_pinned = false,
+                         std::uint64_t now_unix_ms_override = 0);
 
   // Safe PID-aware orphan file cleanup in root_dir(). Automatically invoked at
   // startup; safe to call anytime without touching live sibling processes.

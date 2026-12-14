@@ -48,6 +48,16 @@ public:
   [[nodiscard]] virtual StatsReport stats() const = 0;
   [[nodiscard]] virtual TrimCacheReport
   trim_cache(std::uint64_t target_free_bytes = 0) = 0;
+  [[nodiscard]] virtual KvCacheReapReport
+  reap_kv_cache(const KvCacheReapRequest &request) {
+    (void)request;
+    return {};
+  }
+  [[nodiscard]] virtual KvCacheReapReport
+  clear_cold_cache(bool include_pinned = true) {
+    (void)include_pinned;
+    return {};
+  }
   virtual void set_scheduler_hint(const SchedulerHint &hint) = 0;
   [[nodiscard]] virtual bool reload_lora(const std::string &lora_adapter,
                                          const std::string &lora_mode = "bypass",
@@ -122,6 +132,16 @@ public:
       resident_bytes_.store(report.resident_bytes, std::memory_order_relaxed);
     }
     return report;
+  }
+
+  [[nodiscard]] KvCacheReapReport
+  reap_kv_cache(const KvCacheReapRequest &request) override {
+    return engine_->reap_kv_cache(request);
+  }
+
+  [[nodiscard]] KvCacheReapReport
+  clear_cold_cache(bool include_pinned = true) override {
+    return engine_->clear_cold_cache(include_pinned);
   }
 
   void set_scheduler_hint(const SchedulerHint &hint) override {

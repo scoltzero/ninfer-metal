@@ -1085,10 +1085,34 @@ struct MIVPerformanceScreen: View {
     @State private var cacheEnabled: Bool
     @State private var hotCacheMaxSize: String
     @State private var initialCacheBlocksText: String
+    @State private var ssdCacheMode: String
+    @State private var hotIdleMinutesText: String
+    @State private var coldTtlMinutesText: String
+    @State private var coldTtlIncludePinned: Bool
+    @State private var detectedVolumes: [MIVDetectedVolume]
+    @State private var volumeDrafts: [SsdVolumeDraft]
+    @State private var baselineDrafts: [SsdVolumeDraft]
+    @State private var livePoolSnapshot: CoreSsdCachePool?
+    @State private var cacheActionBusy = false
+    @State private var cacheActionMessage: String?
 
     @State private var lastError: String?
     @State private var isSaving = false
     @State private var showResetNotice = false
+
+    fileprivate struct SsdVolumeDraft: Equatable, Identifiable {
+        let id = UUID()
+        var path: String
+        var label: String
+        var enabled: Bool
+        var capText: String
+
+        static func == (lhs: Self, rhs: Self) -> Bool {
+            lhs.path.trimmingCharacters(in: .whitespacesAndNewlines) == rhs.path.trimmingCharacters(in: .whitespacesAndNewlines)
+                && lhs.enabled == rhs.enabled
+                && lhs.capText.trimmingCharacters(in: .whitespacesAndNewlines) == rhs.capText.trimmingCharacters(in: .whitespacesAndNewlines)
+        }
+    }
 
     init(service: CoreService) {
         self.service = service
@@ -1111,6 +1135,49 @@ struct MIVPerformanceScreen: View {
         _cacheEnabled = State(initialValue: s.prefixEnabled ?? true)
         _hotCacheMaxSize = State(initialValue: s.hotCacheMaxSize)
         _initialCacheBlocksText = State(initialValue: s.initialCacheBlocks)
+
+        let detected = MIVManagement.detectLocalVolumes()
+        let initialDrafts = Self.makeVolumeDrafts(saved: s.ssdCacheVolumes, detected: detected)
+        _ssdCacheMode = State(initialValue: MIVManagementSettings.normalizedSsdCacheMode(s.ssdCacheMode))
+        _hotIdleMinutesText = State(initialValue: String(max(0, s.kvHotIdleDemoteSeconds) / 60))
+        _coldTtlMinutesText = State(initialValue: String(max(0, s.kvColdTtlSeconds) / 60))
+        _coldTtlIncludePinned = State(initialValue: s.kvColdTtlIncludePinned)
+        _detectedVolumes = State(initialValue: detected)
+        _volumeDrafts = State(initialValue: initialDrafts)
+        _baselineDrafts = State(initialValue: initialDrafts)
+        _livePoolSnapshot = State(initialValue: service.health?.ssdCachePool)
+    }
+
+    private static func makeVolumeDrafts(
+        saved: [MIVSsdCacheVolume],
+        detected: [MIVDetectedVolume]
+    ) -> [SsdVolumeDraft] {
+        if saved.isEmpty {
+            return detected.map { vol in
+                SsdVolumeDraft(
+                    path: vol.defaultCachePath,
+                    label: vol.name,
+                    enabled: vol.mounted && vol.writable,
+                    capText: ""
+                )
+            }
+        }
+        return saved.sorted { $0.priority < $1.priority }.map { vol in
+            let mp = MIVManagement.mountPoint(for: vol.path)
+            let matched = detected.first { $0.mountPoint == mp }
+            let label = (vol.label?.isEmpty == false ? vol.label : nil)
+                ?? matched?.name
+                ?? (mp == "/" ? "Macintosh HD" : URL(fileURLWithPath: mp).lastPathComponent)
+            let capText: String
+            if let maxGB = vol.maxGB, maxGB >= 0 {
+                capText = maxGB.truncatingRemainder(dividingBy: 1) == 0
+                    ? String(format: "%.0f", maxGB)
+                    : String(format: "%.1f", maxGB)
+            } else {
+                capText = ""
+            }
+            return SsdVolumeDraft(path: vol.path, label: label, enabled: vol.enabled, capText: capText)
+        }
     }
 
     private var prefillWorkspaceModeDescription: String {
@@ -1195,6 +1262,13 @@ struct MIVPerformanceScreen: View {
         if cacheEnabled != (s.prefixEnabled ?? true) { return true }
         if hotCacheMaxSize.trimmingCharacters(in: .whitespaces) != s.hotCacheMaxSize { return true }
         if initialCacheBlocksText.trimmingCharacters(in: .whitespaces) != s.initialCacheBlocks { return true }
+        if ssdCacheMode != MIVManagementSettings.normalizedSsdCacheMode(s.ssdCacheMode) { return true }
+        let hotMinVal = max(0, Int(hotIdleMinutesText.trimmingCharacters(in: .whitespaces)) ?? (s.kvHotIdleDemoteSeconds / 60))
+        if hotMinVal != max(0, s.kvHotIdleDemoteSeconds) / 60 { return true }
+        let coldMinVal = max(0, Int(coldTtlMinutesText.trimmingCharacters(in: .whitespaces)) ?? (s.kvColdTtlSeconds / 60))
+        if coldMinVal != max(0, s.kvColdTtlSeconds) / 60 { return true }
+        if coldTtlIncludePinned != s.kvColdTtlIncludePinned { return true }
+        if volumeDrafts != baselineDrafts { return true }
         return false
     }
 
@@ -1411,6 +1485,8 @@ struct MIVPerformanceScreen: View {
                 }
             }
 
+            ssdColdPoolSection
+
             FooterBar(error: lastError) {
                 Button(String(localized: "settings.button.reset_defaults", defaultValue: "Reset Defaults")) {
                     resetDefaults()
@@ -1454,6 +1530,13 @@ struct MIVPerformanceScreen: View {
         cacheEnabled = true
         hotCacheMaxSize = "4GB"
         initialCacheBlocksText = ""
+        ssdCacheMode = "auto"
+        hotIdleMinutesText = "15"
+        coldTtlMinutesText = "60"
+        coldTtlIncludePinned = false
+        let detected = MIVManagement.detectLocalVolumes()
+        detectedVolumes = detected
+        volumeDrafts = Self.makeVolumeDrafts(saved: [], detected: detected)
     }
 
     private func apply() async {
@@ -1508,11 +1591,22 @@ struct MIVPerformanceScreen: View {
             nextPrefs.autoRestoreCooldownSeconds = cooldownSeconds
             nextPrefs.memoryBudget = nil
             nextPrefs.idleTimeoutSeconds = idleSecs
+            let hotMins = try parseNonNegativeInt(hotIdleMinutesText, fallback: 15, field: "热转冷空闲时间")
+            let coldMins = try parseNonNegativeInt(coldTtlMinutesText, fallback: 60, field: "冷缓存过期删除时间")
+            let normalizedMode = MIVManagementSettings.normalizedSsdCacheMode(ssdCacheMode)
+            let builtVolumes = try buildSsdVolumesForSave(mode: normalizedMode)
+
             nextPrefs.prefixEnabled = cacheEnabled
-            nextPrefs.hotCacheOnly = true
+            nextPrefs.hotCacheOnly = (normalizedMode == "off")
             nextPrefs.hotCacheMaxSize = hotTrim.isEmpty ? "0" : hotTrim
             nextPrefs.prefixBudget = parsedHot
             nextPrefs.initialCacheBlocks = initialCacheBlocksText.trimmingCharacters(in: .whitespaces)
+            nextPrefs.ssdCacheMode = normalizedMode
+            nextPrefs.kvHotIdleDemoteSeconds = hotMins * 60
+            nextPrefs.kvColdTtlSeconds = coldMins * 60
+            nextPrefs.kvColdTtlIncludePinned = coldTtlIncludePinned
+            nextPrefs.ssdCacheVolumes = builtVolumes
+            baselineDrafts = volumeDrafts
 
             try service.setFallbackPolicy(.init(
                 enabled: modelFallback,
@@ -1543,6 +1637,479 @@ struct MIVPerformanceScreen: View {
             }
             await service.refresh()
             lastError = nil
+        } catch {
+            lastError = error.localizedDescription
+        }
+    }
+}
+
+
+private extension MIVPerformanceScreen {
+    var activePoolSnapshot: CoreSsdCachePool? {
+        livePoolSnapshot ?? service.health?.ssdCachePool
+    }
+
+    var totalPlannedPoolGB: Double {
+        let mode = MIVManagementSettings.normalizedSsdCacheMode(ssdCacheMode)
+        if mode == "off" { return 0 }
+        var sum = 0.0
+        for draft in volumeDrafts {
+            guard draft.enabled, MIVManagement.isVolumeMounted(draft.path) else { continue }
+            if let explicit = Double(draft.capText.trimmingCharacters(in: .whitespaces)), explicit >= 0 {
+                sum += explicit
+            } else if mode == "auto" {
+                sum += recommendedAutoGB(forPath: draft.path)
+            }
+        }
+        return sum
+    }
+
+    func recommendedAutoGB(forPath path: String) -> Double {
+        let mp = MIVManagement.mountPoint(for: path)
+        if let matched = detectedVolumes.first(where: { $0.mountPoint == mp }) {
+            return matched.recommendedAutoGB
+        }
+        let isInternal = !path.trimmingCharacters(in: .whitespacesAndNewlines).hasPrefix("/Volumes/")
+        if let attrs = try? FileManager.default.attributesOfFileSystem(forPath: "/"),
+           let freeNum = attrs[.systemFreeSize] as? NSNumber {
+            return MIVManagement.recommendedAutoSsdGB(availableBytes: freeNum.int64Value, isInternal: isInternal)
+        }
+        return 0
+    }
+
+    func formatGB(_ gb: Double) -> String {
+        gb.truncatingRemainder(dividingBy: 1) == 0 ? String(format: "%.0f", gb) : String(format: "%.1f", gb)
+    }
+
+    func formatBytes(_ bytes: Int64) -> String {
+        let gib = Double(bytes) / Double(1 << 30)
+        if gib >= 1.0 {
+            return String(format: "%.1f GiB", gib)
+        }
+        let mib = Double(bytes) / Double(1 << 20)
+        return String(format: "%.0f MiB", max(0, mib))
+    }
+
+    @ViewBuilder
+    var ssdColdPoolSection: some View {
+        let mode = MIVManagementSettings.normalizedSsdCacheMode(ssdCacheMode)
+        let poolSubtitle: String = {
+            if mode == "off" {
+                return "已关闭 SSD 冷缓存池；单模型将不允许配置 SSD 冷归档空间。"
+            }
+            return "公用总池上限 \(formatGB(totalPlannedPoolGB)) GiB · 按磁盘优先级依次写入，写满后自动溢出下一块；闲置先转冷再到期自动清理。"
+        }()
+
+        SectionHeader("SSD 冷缓存池 & 自动清理", subtitle: poolSubtitle)
+            .padding(.top, 22)
+
+        ListGroup {
+            Row(
+                label: "SSD 缓存池模式",
+                sublabel: mode == "auto"
+                    ? "自动检测本机及已挂载外置 SSD 空间，按推荐比例分配每块盘上限（仍可手动勾选、排序及覆盖单盘上限）。"
+                    : (mode == "manual"
+                        ? "由用户显式固定挂载目录、优先级顺序与每块磁盘的最大缓存容量（GiB）。"
+                        : "仅保留统一内存热缓存，不使用公用 SSD 冷缓存池。")
+            ) {
+                Segmented(
+                    selection: $ssdCacheMode,
+                    options: [
+                        ("auto", "自动 (推荐)"),
+                        ("manual", "手动指定"),
+                        ("off", "关闭"),
+                    ]
+                )
+                .frame(width: 240)
+            }
+            .onChange(of: ssdCacheMode) { _, newMode in
+                if newMode == "manual" {
+                    for idx in volumeDrafts.indices where volumeDrafts[idx].enabled && volumeDrafts[idx].capText.trimmingCharacters(in: .whitespaces).isEmpty {
+                        let rec = recommendedAutoGB(forPath: volumeDrafts[idx].path)
+                        if rec > 0 {
+                            volumeDrafts[idx].capText = formatGB(rec)
+                        }
+                    }
+                }
+            }
+
+            if mode != "off" {
+                Row(
+                    label: "热转冷空闲时间（分钟）",
+                    sublabel: "会话空闲超过此时间后，从统一内存热缓存迁入 SSD 冷缓存；填 0 表示不主动降级。"
+                ) {
+                    HStack(spacing: 6) {
+                        quickMinuteChip("5m", target: "5", binding: $hotIdleMinutesText)
+                        quickMinuteChip("15m", target: "15", binding: $hotIdleMinutesText)
+                        quickMinuteChip("30m", target: "30", binding: $hotIdleMinutesText)
+                        quickMinuteChip("关闭", target: "0", binding: $hotIdleMinutesText)
+                        TextInput(text: $hotIdleMinutesText, placeholder: "15", mono: true, suffix: "分钟", width: .controlCompact)
+                    }
+                }
+
+                Row(
+                    label: "冷缓存过期删除 TTL（分钟）",
+                    sublabel: "SSD 冷缓存会话空闲超过此时间后自动删除以释放磁盘空间；填 0 表示仅按容量淘汰。"
+                ) {
+                    HStack(spacing: 6) {
+                        quickMinuteChip("30m", target: "30", binding: $coldTtlMinutesText)
+                        quickMinuteChip("1h", target: "60", binding: $coldTtlMinutesText)
+                        quickMinuteChip("6h", target: "360", binding: $coldTtlMinutesText)
+                        quickMinuteChip("24h", target: "1440", binding: $coldTtlMinutesText)
+                        quickMinuteChip("不限", target: "0", binding: $coldTtlMinutesText)
+                        TextInput(text: $coldTtlMinutesText, placeholder: "60", mono: true, suffix: "分钟", width: .controlCompact)
+                    }
+                }
+
+                Row(
+                    label: "过期删除包含 Pinned 共享前缀",
+                    sublabel: "关闭时（默认），标记为 SharedPinned 的固定共享前缀缓存不会被冷缓存 TTL 自动删除。"
+                ) {
+                    RowSwitch(isOn: $coldTtlIncludePinned)
+                }
+
+                FreeRow {
+                    VStack(alignment: .leading, spacing: 10) {
+                        HStack(alignment: .center, spacing: 8) {
+                            VStack(alignment: .leading, spacing: 2) {
+                                Text("存储磁盘与优先级顺序")
+                                    .font(.omlxText(DesignTokens.FontSize.body, weight: .medium))
+                                    .foregroundStyle(theme.text)
+                                Text("优先级 #1 优先写入，写满后依次溢出到下一块启用的已挂载磁盘。")
+                                    .font(.omlxText(11.5))
+                                    .foregroundStyle(theme.textSecondary)
+                            }
+                            Spacer()
+                            Button("扫描磁盘") {
+                                Task { await scanStorageVolumes(mergeNew: true) }
+                            }
+                            .buttonStyle(.omlx(.normal, size: .small))
+
+                            Button("添加目录...") {
+                                if let chosen = pickCacheDirectory(initialPath: NSHomeDirectory()) {
+                                    let clean = chosen.path
+                                    if !volumeDrafts.contains(where: { $0.path == clean }) {
+                                        let label = URL(fileURLWithPath: clean).lastPathComponent
+                                        let rec = recommendedAutoGB(forPath: clean)
+                                        let defaultCap = mode == "manual" && rec > 0 ? formatGB(rec) : ""
+                                        volumeDrafts.append(SsdVolumeDraft(path: clean, label: label, enabled: true, capText: defaultCap))
+                                    }
+                                }
+                            }
+                            .buttonStyle(.omlx(.normal, size: .small))
+                        }
+
+                        if volumeDrafts.isEmpty {
+                            Text("尚未配置 SSD 缓存路径，点击“扫描磁盘”或“添加目录...”添加。")
+                                .font(.omlxText(11.5))
+                                .foregroundStyle(theme.textSecondary)
+                        } else {
+                            VStack(spacing: 8) {
+                                ForEach(Array(volumeDrafts.enumerated()), id: \.element.id) { index, draft in
+                                    ssdVolumeCard(index: index, draft: draft, mode: mode)
+                                }
+                            }
+                        }
+                    }
+                }
+
+                FreeRow(isLast: true) {
+                    VStack(alignment: .leading, spacing: 8) {
+                        HStack(alignment: .center, spacing: 10) {
+                            VStack(alignment: .leading, spacing: 2) {
+                                if let snap = activePoolSnapshot {
+                                    Text("实时用量：\(formatBytes(snap.totalUsedBytes)) / \(formatBytes(snap.totalQuotaBytes)) · \(snap.totalSessions) 个冷会话 · 累计降级 \(snap.cumulativeHotDemotedEntries) · 过期删除 \(snap.cumulativeColdTtlDeletedSessions)")
+                                        .font(.omlxText(11.5))
+                                        .foregroundStyle(theme.textSecondary)
+                                } else {
+                                    Text("后端服务未运行时显示预计配置；点击“应用更改”后立即启用定时清理。")
+                                        .font(.omlxText(11.5))
+                                        .foregroundStyle(theme.textSecondary)
+                                }
+                                if let msg = cacheActionMessage, !msg.isEmpty {
+                                    Text(msg)
+                                        .font(.omlxText(11.5))
+                                        .foregroundStyle(theme.greenDot)
+                                }
+                            }
+                            Spacer()
+                            Button("立即清理过期缓存") {
+                                Task { await runReapNow() }
+                            }
+                            .buttonStyle(.omlx(.normal, size: .small))
+                            .disabled(service.health == nil || cacheActionBusy)
+
+                            Button("清空 SSD 冷缓存") {
+                                Task { await clearColdCacheNow() }
+                            }
+                            .buttonStyle(.omlx(.destructive, size: .small))
+                            .disabled(service.health == nil || cacheActionBusy)
+                        }
+                    }
+                }
+            } else {
+                Row(
+                    label: "SSD 冷缓存状态",
+                    sublabel: "当前已关闭公用 SSD 缓存池，如需启用请切换到“自动”或“手动指定”。",
+                    isLast: true
+                ) {
+                    StatusPill(status: .custom(color: theme.textSecondary, label: "已关闭", fillBg: true))
+                }
+            }
+        }
+        .task {
+            await scanStorageVolumes(mergeNew: false)
+        }
+        .onChange(of: service.health?.ssdCachePool) { _, newSnap in
+            if let newSnap {
+                livePoolSnapshot = newSnap
+            }
+        }
+    }
+
+    @ViewBuilder
+    func quickMinuteChip(_ title: String, target: String, binding: Binding<String>) -> some View {
+        let isSelected = binding.wrappedValue.trimmingCharacters(in: .whitespaces) == target
+        Button(title) {
+            binding.wrappedValue = target
+        }
+        .buttonStyle(.omlx(isSelected ? .primary : .normal, size: .small))
+    }
+
+    @ViewBuilder
+    func ssdVolumeCard(index: Int, draft: SsdVolumeDraft, mode: String) -> some View {
+        let mounted = MIVManagement.isVolumeMounted(draft.path)
+        let mp = MIVManagement.mountPoint(for: draft.path)
+        let matched = detectedVolumes.first { $0.mountPoint == mp }
+        let recGB = recommendedAutoGB(forPath: draft.path)
+        let liveVol = activePoolSnapshot?.volumes.first {
+            $0.cacheRoot == draft.path || $0.mountPoint == mp
+        }
+        let isInternal = !(draft.path.trimmingCharacters(in: .whitespaces).hasPrefix("/Volumes/"))
+
+        VStack(alignment: .leading, spacing: 6) {
+            HStack(alignment: .center, spacing: 8) {
+                Toggle("", isOn: Binding(
+                    get: { volumeDrafts[index].enabled },
+                    set: { volumeDrafts[index].enabled = $0 }
+                ))
+                .labelsHidden()
+                .toggleStyle(.checkbox)
+
+                Text("#\(index + 1)")
+                    .font(.omlxMono(11.5, weight: .semibold))
+                    .foregroundStyle(theme.textSecondary)
+                    .frame(width: 24, alignment: .leading)
+
+                Text(draft.label)
+                    .font(.omlxText(12.5, weight: .semibold))
+                    .foregroundStyle(theme.text)
+
+                StatusPill(status: .custom(
+                    color: mounted ? (isInternal ? theme.textSecondary : theme.greenDot) : theme.amberDot,
+                    label: mounted ? (isInternal ? "内置磁盘" : "外置磁盘") : "未挂载",
+                    fillBg: true
+                ))
+
+                if let matched {
+                    Text("可用 \(formatBytes(matched.availableBytes)) / 共 \(formatBytes(matched.totalBytes))")
+                        .font(.omlxText(11))
+                        .foregroundStyle(theme.textSecondary)
+                }
+
+                Spacer(minLength: 8)
+
+                TextInput(
+                    text: Binding(
+                        get: { volumeDrafts[index].capText },
+                        set: { volumeDrafts[index].capText = $0 }
+                    ),
+                    placeholder: mode == "auto" ? "自动 (\(formatGB(recGB)))" : "必填",
+                    mono: true,
+                    suffix: "GiB",
+                    width: .controlCompact
+                )
+                .disabled(!volumeDrafts[index].enabled)
+
+                Button {
+                    guard index > 0 else { return }
+                    volumeDrafts.swapAt(index, index - 1)
+                } label: {
+                    Image(systemName: "arrow.up")
+                }
+                .buttonStyle(.omlx(.plain, size: .small))
+                .disabled(index == 0)
+                .help("提高优先级")
+
+                Button {
+                    guard index + 1 < volumeDrafts.count else { return }
+                    volumeDrafts.swapAt(index, index + 1)
+                } label: {
+                    Image(systemName: "arrow.down")
+                }
+                .buttonStyle(.omlx(.plain, size: .small))
+                .disabled(index + 1 >= volumeDrafts.count)
+                .help("降低优先级")
+
+                Button("目录...") {
+                    if let picked = pickCacheDirectory(initialPath: draft.path) {
+                        volumeDrafts[index].path = picked.path
+                        let pickedMp = MIVManagement.mountPoint(for: picked.path)
+                        if let m = detectedVolumes.first(where: { $0.mountPoint == pickedMp }) {
+                            volumeDrafts[index].label = m.name
+                        }
+                    }
+                }
+                .buttonStyle(.omlx(.normal, size: .small))
+
+                if volumeDrafts.count > 1 {
+                    Button {
+                        volumeDrafts.remove(at: index)
+                    } label: {
+                        Image(systemName: "trash")
+                    }
+                    .buttonStyle(.omlx(.plain, size: .small))
+                    .help("移除此位置")
+                }
+            }
+
+            HStack(spacing: 8) {
+                Text(draft.path)
+                    .font(.omlxMono(11))
+                    .foregroundStyle(theme.textSecondary)
+                    .lineLimit(1)
+                    .truncationMode(.middle)
+                Spacer()
+                if let liveVol {
+                    Text("已用 \(formatBytes(liveVol.usedBytes)) / 配额 \(formatBytes(liveVol.quotaBytes)) · \(liveVol.activeSessions) 会话")
+                        .font(.omlxMono(11))
+                        .foregroundStyle(theme.textSecondary)
+                }
+            }
+
+            if let liveVol, liveVol.quotaBytes > 0 {
+                let ratio = min(1.0, max(0.0, Double(liveVol.usedBytes) / Double(liveVol.quotaBytes)))
+                ProgressBar(progress: ratio, tint: ratio > 0.85 ? theme.amberDot : nil)
+            }
+        }
+        .padding(10)
+        .background(
+            RoundedRectangle(cornerRadius: 8, style: .continuous)
+                .fill(theme.codeBg.opacity(0.55))
+        )
+    }
+
+    func pickCacheDirectory(initialPath: String) -> URL? {
+        let panel = NSOpenPanel()
+        panel.canChooseDirectories = true
+        panel.canChooseFiles = false
+        panel.canCreateDirectories = true
+        let expanded = (initialPath as NSString).expandingTildeInPath
+        if FileManager.default.fileExists(atPath: expanded) {
+            panel.directoryURL = URL(fileURLWithPath: expanded)
+        }
+        return panel.runModal() == .OK ? panel.url : nil
+    }
+
+    func parseNonNegativeInt(_ raw: String, fallback: Int, field: String) throws -> Int {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        if trimmed.isEmpty { return fallback }
+        guard let v = Int(trimmed), v >= 0 else {
+            throw CoreFailure("\(field) 必须为非负整数（分钟）。")
+        }
+        return v
+    }
+
+    func buildSsdVolumesForSave(mode: String) throws -> [MIVSsdCacheVolume] {
+        var result: [MIVSsdCacheVolume] = []
+        for (idx, draft) in volumeDrafts.enumerated() {
+            let trimmedPath = draft.path.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !trimmedPath.isEmpty else { continue }
+            let capTrim = draft.capText.trimmingCharacters(in: .whitespacesAndNewlines)
+            var capGB: Double? = nil
+            if !capTrim.isEmpty {
+                guard let parsed = Double(capTrim), parsed.isFinite, parsed >= 0 else {
+                    throw CoreFailure("磁盘「\(draft.label)」上限容量必须为非负数字（GiB）。")
+                }
+                capGB = parsed
+            } else if mode == "manual", draft.enabled {
+                throw CoreFailure("手动模式下，启用的磁盘「\(draft.label)」必须填写上限空间（GiB）。")
+            }
+            result.append(MIVSsdCacheVolume(
+                path: trimmedPath,
+                priority: idx,
+                enabled: draft.enabled,
+                maxGB: capGB,
+                label: draft.label
+            ))
+        }
+        return result
+    }
+
+    func scanStorageVolumes(mergeNew: Bool) async {
+        var detected = MIVManagement.detectLocalVolumes()
+        if service.health != nil, let resp = try? await service.fetchStorageVolumes() {
+            let mapped = resp.volumes.map {
+                MIVDetectedVolume(
+                    id: $0.id,
+                    name: $0.name,
+                    mountPoint: $0.mountPoint,
+                    defaultCachePath: $0.defaultCachePath,
+                    isInternal: $0.isInternal,
+                    mounted: $0.mounted,
+                    writable: $0.writable,
+                    totalBytes: $0.totalBytes,
+                    availableBytes: $0.availableBytes,
+                    recommendedAutoGB: $0.recommendedAutoGb
+                )
+            }
+            if !mapped.isEmpty {
+                detected = mapped
+            }
+            if let snap = resp.pool {
+                livePoolSnapshot = snap
+            }
+        }
+        detectedVolumes = detected
+        if mergeNew {
+            let existingMounts = Set(volumeDrafts.map { MIVManagement.mountPoint(for: $0.path) })
+            for vol in detected where !existingMounts.contains(vol.mountPoint) {
+                let defaultCap = MIVManagementSettings.normalizedSsdCacheMode(ssdCacheMode) == "manual"
+                    ? formatGB(vol.recommendedAutoGB)
+                    : ""
+                volumeDrafts.append(SsdVolumeDraft(
+                    path: vol.defaultCachePath,
+                    label: vol.name,
+                    enabled: vol.mounted && vol.writable,
+                    capText: defaultCap
+                ))
+            }
+        }
+    }
+
+    func runReapNow() async {
+        cacheActionBusy = true
+        defer { cacheActionBusy = false }
+        do {
+            let resp = try await service.reapSsdCache()
+            if let pool = resp.pool {
+                livePoolSnapshot = pool
+            }
+            cacheActionMessage = "已清理：热转冷 \(resp.reap.hotDemotedEntries) 条，过期删除 \(resp.reap.coldTtlDeletedSessions) 个会话（释放 \(formatBytes(resp.reap.coldTtlFreedBytes + resp.reap.coldQuotaFreedBytes))）。"
+        } catch {
+            lastError = error.localizedDescription
+        }
+    }
+
+    func clearColdCacheNow() async {
+        cacheActionBusy = true
+        defer { cacheActionBusy = false }
+        do {
+            let res = try await service.clearRuntimeCache(scope: "cold", includePinned: coldTtlIncludePinned)
+            if let resp = try? await service.reapSsdCache(), let pool = resp.pool {
+                livePoolSnapshot = pool
+            }
+            cacheActionMessage = "已清空冷缓存：删除 \(res.coldDeletedSessions ?? 0) 个会话，释放 \(formatBytes(res.coldFreedBytes ?? res.freedBytes))。"
         } catch {
             lastError = error.localizedDescription
         }

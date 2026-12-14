@@ -25,6 +25,50 @@ parse_unsupported_media_policy(std::string_view value);
 [[nodiscard]] const char *
 unsupported_media_policy_to_string(UnsupportedMediaPolicy policy) noexcept;
 
+struct SsdCacheVolumeConfig {
+  std::string path;
+  std::uint32_t priority = 0;
+  bool enabled = true;
+  std::optional<double> max_gb;
+};
+
+struct DetectedStorageVolume {
+  std::string id;
+  std::string name;
+  std::string mount_point;
+  std::string default_cache_path;
+  bool is_internal = true;
+  bool mounted = true;
+  bool writable = true;
+  std::uint64_t total_bytes = 0;
+  std::uint64_t available_bytes = 0;
+  double recommended_auto_gb = 0.0;
+};
+
+struct ResolvedSsdPoolVolume {
+  std::string cache_root;
+  std::string mount_point;
+  std::uint32_t priority = 0;
+  bool enabled = true;
+  bool is_internal = true;
+  bool mounted = true;
+  std::string failure_reason;
+  bool is_manual_cap = false;
+  std::uint64_t total_bytes = 0;
+  std::uint64_t available_bytes = 0;
+  std::uint64_t effective_quota_bytes = 0;
+};
+
+struct SsdCachePoolPlan {
+  std::string mode = "auto"; // "auto" | "manual" | "off"
+  std::uint64_t hot_idle_demote_seconds = 900;
+  std::uint64_t cold_ttl_seconds = 3600;
+  bool cold_ttl_include_pinned = false;
+  std::uint64_t total_quota_bytes = 0;
+  double total_quota_gb = 0.0;
+  std::vector<ResolvedSsdPoolVolume> volumes;
+};
+
 enum class StrictJsonSchemaPolicy : std::uint8_t {
   Reject = 0,
   BestEffort = 1,
@@ -91,7 +135,7 @@ struct ModelServeConfig {
   bool actkv_adaptive_budget = true;
   double actkv_lrfu_decay = 0.95;
   std::string kvmem_disk_path;
-  double kvmem_disk_gb = 32.0;
+  double kvmem_disk_gb = -1.0; // -1.0 = auto (uses shared SSD cache pool)
   std::uint32_t kvmem_recall_top_pages = 16;
 
   // Tracks explicit per-model KV accel settings so global env defaults do not
@@ -326,8 +370,15 @@ struct ServeConfig {
   bool actkv_adaptive_budget = true;
   double actkv_lrfu_decay = 0.95;
   std::string kvmem_disk_path;
-  double kvmem_disk_gb = 32.0;
+  double kvmem_disk_gb = -1.0; // -1.0 = auto (uses shared SSD cache pool)
   std::uint32_t kvmem_recall_top_pages = 16;
+
+  // Global Shared SSD KV Cache Pool + Hot->Cold->Delete TTL lifecycle ([engine])
+  std::string ssd_cache_mode = "auto"; // "auto" | "manual" | "off"
+  std::vector<SsdCacheVolumeConfig> ssd_cache_volumes;
+  std::uint64_t kv_hot_idle_demote_seconds = 900;
+  std::uint64_t kv_cold_ttl_seconds = 3600;
+  bool kv_cold_ttl_include_pinned = false;
 
   // Global RoPE scaling defaults (Dynamic / Static YaRN)
   RopeScalingMode rope_scaling_mode = RopeScalingMode::off;
@@ -439,6 +490,27 @@ std::uint64_t resolve_total_memory_budget_bytes(const ServeConfig &config);
 
 // Canonical ANE request for both the load plan and the App's model description.
 PrefillAneMode configured_prefill_ane_mode(const ModelServeConfig &model) noexcept;
+
+// Enumerates local writable storage volumes (macOS internal + /Volumes/*).
+[[nodiscard]] std::vector<DetectedStorageVolume> detect_local_storage_volumes();
+
+// Computes default auto SSD quota (GiB) from available capacity.
+[[nodiscard]] double compute_recommended_auto_ssd_gb(
+    std::uint64_t available_bytes, std::uint64_t total_bytes,
+    bool is_internal) noexcept;
+
+// Resolves global shared SSD KV cache pool plan (priority order & quotas).
+[[nodiscard]] SsdCachePoolPlan
+resolve_ssd_cache_pool_plan(const ServeConfig &config);
+
+// Rejects per-model kvmem_disk_gb values exceeding the configured shared pool.
+void validate_model_kvmem_against_pool(const ModelServeConfig &model_cfg,
+                                       const SsdCachePoolPlan &plan);
+
+// Applies resolved multi-volume SSD pool quotas and cold TTL settings to LoadOptions.
+void apply_ssd_cache_pool_to_load_options(const ModelServeConfig &model_cfg,
+                                          const SsdCachePoolPlan &plan,
+                                          LoadOptions &opts);
 
 // Converts ModelServeConfig or ServeConfig into omlx::m5::LoadOptions.
 LoadOptions to_load_options(const ModelServeConfig &model_cfg);

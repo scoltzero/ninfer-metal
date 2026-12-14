@@ -241,8 +241,9 @@ public:
           {"pid", static_cast<std::int64_t>(::getpid())},
           {"phys_footprint_bytes", current_phys_footprint()},
           {"capabilities",
-           {"ar", "trim_cache", "memory_budget_bytes", "set_scheduler_hint",
-            "cancel", "stats", "capacity", "subscribe_events"}},
+           {"ar", "trim_cache", "reap_kv_cache", "clear_cold_cache",
+            "memory_budget_bytes", "set_scheduler_hint", "cancel", "stats",
+            "capacity", "subscribe_events"}},
           {"kv_formats", {"bf16"}},
       };
     }
@@ -316,6 +317,10 @@ public:
       kvmem_disk_path_ = params.value("kvmem_disk_path", std::string{});
       kvmem_disk_gb_ = params.value("kvmem_disk_gb", 32.0);
       kvmem_recall_top_pages_ = params.value("kvmem_recall_top_pages", 16U);
+      kvmem_volumes_ =
+          params.contains("kvmem_volumes") && params.at("kvmem_volumes").is_array()
+              ? params.at("kvmem_volumes")
+              : Json::array();
       rope_scaling_mode_ = params.value("rope_scaling_mode", std::string("off"));
       rope_yarn_factor_ = params.value("rope_yarn_factor", 0.0);
       rope_yarn_original_max_position_embeddings_ =
@@ -412,6 +417,36 @@ public:
           {"evicted_entries", 1},
           {"resident_bytes", phys},
           {"phys_footprint_bytes", phys},
+      };
+    }
+    if (method == "reap_kv_cache") {
+      std::lock_guard lock(mutex_);
+      ++reap_kv_cache_calls_;
+      last_reap_request_ = params;
+      write_audit_locked();
+      return {
+          {"hot_demoted_entries", 1},
+          {"hot_demoted_uma_bytes", 1024ULL * 1024ULL},
+          {"hot_dedup_dropped_entries", 0},
+          {"cold_ttl_deleted_sessions", 1},
+          {"cold_ttl_freed_bytes", 2048ULL * 1024ULL},
+          {"cold_quota_evicted_sessions", 0},
+          {"cold_quota_freed_bytes", 0},
+          {"cold_used_bytes_after", 4096ULL},
+          {"oldest_cold_session_unix_ms", 1700000000000ULL},
+          {"volumes", Json::array()},
+      };
+    }
+    if (method == "clear_cold_cache") {
+      std::lock_guard lock(mutex_);
+      ++clear_cold_cache_calls_;
+      write_audit_locked();
+      return {
+          {"cold_quota_evicted_sessions", 2},
+          {"cold_quota_freed_bytes", 8192ULL},
+          {"cold_used_bytes_after", 0ULL},
+          {"oldest_cold_session_unix_ms", 0ULL},
+          {"volumes", Json::array()},
       };
     }
     if (method == "set_scheduler_hint") {
@@ -524,6 +559,7 @@ private:
           {"kvmem_disk_path", kvmem_disk_path_},
           {"kvmem_disk_gb", kvmem_disk_gb_},
           {"kvmem_recall_top_pages", kvmem_recall_top_pages_},
+          {"kvmem_volumes", kvmem_volumes_},
           {"rope_scaling_mode", rope_scaling_mode_},
           {"rope_yarn_factor", rope_yarn_factor_},
           {"rope_yarn_original_max_position_embeddings",
@@ -533,6 +569,9 @@ private:
           {"rope_yarn_mscale", rope_yarn_mscale_},
           {"scheduler_hint_history", scheduler_hint_history_},
           {"trim_cache_calls", trim_cache_calls_},
+          {"reap_kv_cache_calls", reap_kv_cache_calls_},
+          {"last_reap_request", last_reap_request_},
+          {"clear_cold_cache_calls", clear_cold_cache_calls_},
           {"last_trim_target_bytes", last_trim_target_bytes_},
           {"shutdown_received", shutdown_received_},
       };
@@ -786,6 +825,7 @@ private:
   std::string kvmem_disk_path_;
   double kvmem_disk_gb_ = 32.0;
   std::uint32_t kvmem_recall_top_pages_ = 16;
+  Json kvmem_volumes_ = Json::array();
   std::string rope_scaling_mode_ = "off";
   double rope_yarn_factor_ = 0.0;
   std::uint32_t rope_yarn_original_max_position_embeddings_ = 0;
@@ -796,6 +836,9 @@ private:
   std::vector<bool> scheduler_hint_history_;
   std::uint64_t contended_hint_trues_ = 0;
   std::uint64_t trim_cache_calls_ = 0;
+  std::uint64_t reap_kv_cache_calls_ = 0;
+  Json last_reap_request_ = Json::object();
+  std::uint64_t clear_cold_cache_calls_ = 0;
   std::uint64_t last_trim_target_bytes_ = 0;
   std::uint64_t prefix_evictions_ = 0;
   bool shutdown_received_ = false;

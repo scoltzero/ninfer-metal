@@ -2009,10 +2009,21 @@ public:
          (enable_w4a4_ws && w4a4_keep_qk_a8));
     kv_accel_config = load_options_kv_accel_config(options);
     rope_scaling_config = load_options_rope_scaling_config(options);
+    const bool has_nvme_budget = [&]() {
+      if (!options.kvmem_volumes.empty()) {
+        for (const auto &v : options.kvmem_volumes) {
+          if (v.enabled && v.disk_gb > 0.0) {
+            return true;
+          }
+        }
+        return false;
+      }
+      return kv_accel_config.kvmem_disk_gb > 0.0;
+    }();
     const bool mount_nvme_tier =
         (kv_accel_uses_kvmem(kv_accel_config.mode) ||
          options.prefix_cache_nvme_spill) &&
-        kv_accel_config.kvmem_disk_gb > 0.0;
+        has_nvme_budget;
     this->max_context_tokens = max_context;
     const auto prelim_adapter = create_kv_architecture_adapter(config);
     const auto prelim_kv_res = prelim_adapter->resolve(KvAccelSupportQuery{
@@ -2869,13 +2880,26 @@ public:
       try {
         const std::uint32_t io_threads = std::clamp<std::uint32_t>(
             std::thread::hardware_concurrency() / 4U, 4U, 8U);
-        auto tier = std::make_unique<NvmeKvTier>(NvmeKvTierConfig{
+        NvmeKvTierConfig tier_cfg{
             .disk_path = kv_accel_config.kvmem_disk_path,
             .disk_gb = kv_accel_config.kvmem_disk_gb,
             .io_threads = io_threads,
             .persist_on_shutdown = options.prefix_cache_persist_on_shutdown,
+            .startup_cold_ttl_seconds = options.kv_cold_ttl_seconds,
+            .startup_cold_ttl_include_pinned =
+                options.kv_cold_ttl_include_pinned,
             .model_digest = model_digest,
-        });
+        };
+        tier_cfg.volumes.reserve(options.kvmem_volumes.size());
+        for (const auto &v : options.kvmem_volumes) {
+          tier_cfg.volumes.push_back(NvmeVolumeConfig{
+              .disk_path = v.disk_path,
+              .disk_gb = v.disk_gb,
+              .priority = v.priority,
+              .enabled = v.enabled,
+          });
+        }
+        auto tier = std::make_unique<NvmeKvTier>(std::move(tier_cfg));
         if (tier->ready()) {
           nvme_tier = std::move(tier);
         }
@@ -14832,6 +14856,186 @@ TrimCacheReport NativeBackend::trim_cache(std::uint64_t target_free_bytes) {
       .resident_bytes = after_alloc,
       .evicted_entries = evicted,
   };
+}
+
+namespace {
+
+void populate_nvme_reap_usage(const NvmeKvTier &tier, KvCacheReapReport &out) {
+  const NvmeKvTierStats st = tier.stats();
+  out.cold_used_bytes_after = st.used_bytes;
+  out.volumes.clear();
+  out.volumes.reserve(st.volumes.size());
+  std::uint64_t min_oldest = 0ULL;
+  for (const auto &v : st.volumes) {
+    if (v.oldest_session_unix_ms > 0ULL &&
+        (min_oldest == 0ULL || v.oldest_session_unix_ms < min_oldest)) {
+      min_oldest = v.oldest_session_unix_ms;
+    }
+    out.volumes.push_back(KvCacheVolumeUsage{
+        .root_dir = v.root_dir,
+        .mounted = v.mounted,
+        .failure_reason = v.failure_reason,
+        .quota_bytes = v.quota_bytes,
+        .used_bytes = v.used_bytes,
+        .page_used_bytes = v.page_used_bytes,
+        .session_used_bytes = v.session_used_bytes,
+        .active_sessions = v.active_sessions,
+        .oldest_session_unix_ms = v.oldest_session_unix_ms,
+    });
+  }
+  out.oldest_cold_session_unix_ms = min_oldest;
+}
+
+} // namespace
+
+KvCacheReapReport
+NativeBackend::reap_kv_cache(const KvCacheReapRequest &request) {
+  assert_owner();
+  KvCacheReapReport report{};
+  if (!ar_program_ || !ar_program_->program) {
+    return report;
+  }
+  auto &owner = *ar_program_;
+  if (!owner.nvme_tier || !owner.nvme_tier->ready()) {
+    return report;
+  }
+
+  if (!request.updated_volume_quotas_bytes.empty()) {
+    owner.nvme_tier->set_volume_quotas(request.updated_volume_quotas_bytes);
+  }
+
+  const std::uint64_t now_ms = request.now_unix_ms_override > 0ULL
+                                   ? request.now_unix_ms_override
+                                   : prefix_detail::prefix_unix_now_ms();
+  std::uint64_t pinned_after = 0ULL;
+  {
+    prefix_detail::PayloadLock cache_lock(
+        owner.prefix_payload_mutex, owner.prefix_cache_mutex, "reap_kv_cache",
+        0ULL);
+    owner.prefix_cache.drain_completed_archives(&cache_lock);
+    if ((request.cold_ttl_seconds > 0ULL ||
+         request.target_cold_free_bytes > 0ULL) &&
+        (request.now_unix_ms_override > 0ULL ||
+         request.target_cold_free_bytes > 0ULL)) {
+      {
+        prefix_detail::PayloadLock::Unlocked unlocked(&cache_lock,
+                                                      "reap_flush_cold");
+        owner.prefix_cache.flush_cold_writes();
+        owner.nvme_tier->flush();
+      }
+      owner.prefix_cache.drain_completed_archives(&cache_lock);
+    }
+
+    if (request.cold_ttl_seconds > 0ULL) {
+      NvmeReapReport ttl_rep;
+      {
+        prefix_detail::PayloadLock::Unlocked unlocked(&cache_lock,
+                                                      "reap_cold_ttl");
+        ttl_rep = owner.nvme_tier->expire_cold_sessions(
+            request.cold_ttl_seconds, request.include_pinned, now_ms);
+      }
+      (void)owner.prefix_cache.sync_removed_cold_scoped_keys(
+          ttl_rep.removed_scoped_keys);
+      report.cold_ttl_deleted_sessions = ttl_rep.evicted_sessions;
+      report.cold_ttl_freed_bytes = ttl_rep.freed_bytes;
+    }
+
+    if (request.target_cold_free_bytes > 0ULL) {
+      NvmeReapReport evict_rep;
+      {
+        prefix_detail::PayloadLock::Unlocked unlocked(&cache_lock,
+                                                      "reap_cold_quota");
+        evict_rep = owner.nvme_tier->evict_oldest_sessions_to_free(
+            request.target_cold_free_bytes, request.target_volume_index,
+            request.include_pinned);
+      }
+      (void)owner.prefix_cache.sync_removed_cold_scoped_keys(
+          evict_rep.removed_scoped_keys);
+      report.cold_quota_evicted_sessions = evict_rep.evicted_sessions;
+      report.cold_quota_freed_bytes = evict_rep.freed_bytes;
+    }
+
+    pinned_after = owner.prefix_cache.pinned_count();
+    if (request.hot_idle_demote_seconds > 0ULL) {
+      auto prog_at = [&owner](std::size_t s) -> QwenForward & {
+        return owner.program_at(s);
+      };
+      const auto idle_rep = owner.prefix_cache.demote_idle_hot_entries(
+          request.hot_idle_demote_seconds, request.include_pinned, now_ms,
+          request.max_demote_entries, request.max_demote_bytes, prog_at,
+          &cache_lock);
+      pinned_after = owner.prefix_cache.pinned_count();
+      owner.refresh_prefix_uma_accounting_locked();
+      report.hot_demoted_entries = idle_rep.demoted_entries;
+      report.hot_demoted_uma_bytes = idle_rep.freed_uma_bytes;
+      report.hot_dedup_dropped_entries = idle_rep.dedup_dropped_entries;
+    }
+  }
+
+  if (report.hot_demoted_entries > 0ULL ||
+      report.hot_dedup_dropped_entries > 0ULL) {
+    {
+      std::scoped_lock lock(stats_mutex_);
+      backend_stats_.prefix_pinned_entries = pinned_after;
+    }
+    if (owner.active_occupied_count() == 0U &&
+        report.hot_demoted_uma_bytes > 0ULL) {
+      owner.program->trim_uma_checkpoint_pool(2);
+      owner.refresh_slot_kv_uma_accounting();
+    }
+  }
+
+  if (request.now_unix_ms_override > 0ULL && report.hot_demoted_entries > 0ULL) {
+    owner.prefix_cache.flush_cold_writes();
+    {
+      prefix_detail::PayloadLock drain_lock(
+          owner.prefix_payload_mutex, owner.prefix_cache_mutex, "reap_drain",
+          0ULL);
+      owner.prefix_cache.drain_completed_archives(&drain_lock);
+    }
+    owner.nvme_tier->flush();
+  }
+
+  populate_nvme_reap_usage(*owner.nvme_tier, report);
+  return report;
+}
+
+KvCacheReapReport NativeBackend::clear_cold_cache(bool include_pinned) {
+  assert_owner();
+  KvCacheReapReport report{};
+  if (!ar_program_ || !ar_program_->program || !ar_program_->nvme_tier ||
+      !ar_program_->nvme_tier->ready()) {
+    return report;
+  }
+  auto &owner = *ar_program_;
+  NvmeReapReport rep{};
+  {
+    prefix_detail::PayloadLock cache_lock(
+        owner.prefix_payload_mutex, owner.prefix_cache_mutex,
+        "clear_cold_cache", 0ULL);
+    {
+      prefix_detail::PayloadLock::Unlocked unlocked(&cache_lock,
+                                                    "clear_cold_flush");
+      owner.prefix_cache.flush_cold_writes();
+      owner.nvme_tier->flush();
+    }
+    owner.prefix_cache.drain_completed_archives(&cache_lock);
+    {
+      prefix_detail::PayloadLock::Unlocked unlocked(&cache_lock,
+                                                    "clear_cold_sessions");
+      rep = owner.nvme_tier->clear_all_sessions(include_pinned);
+    }
+    if (include_pinned) {
+      (void)owner.prefix_cache.clear_cold_sessions_only(&cache_lock);
+    } else {
+      (void)owner.prefix_cache.sync_removed_cold_scoped_keys(
+          rep.removed_scoped_keys);
+    }
+  }
+  report.cold_quota_evicted_sessions = rep.evicted_sessions;
+  report.cold_quota_freed_bytes = rep.freed_bytes;
+  populate_nvme_reap_usage(*owner.nvme_tier, report);
+  return report;
 }
 
 void NativeBackend::set_scheduler_hint(const SchedulerHint &hint) {

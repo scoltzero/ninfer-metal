@@ -59,6 +59,7 @@ struct ModelInstance {
   std::uint64_t estimated_resident_bytes_override = 0;
   bool pinned = false;
   bool kvmem_persisted_capable = false;
+  std::uint64_t kvmem_cap_bytes = 0; // 0 = auto (uses shared SSD pool)
   std::string lora_adapter;
   std::string lora_mode = "merge";
   std::optional<PrefillAneMode> configured_ane_mode;
@@ -103,6 +104,55 @@ struct MemoryGuardOptions {
 using omlx::m5::compute_default_uma_memory_budget_bytes;
 using omlx::m5::default_uma_memory_budget_bytes;
 using omlx::m5::detect_physical_memory_bytes;
+
+struct SsdCachePoolConfig {
+  std::string mode = "auto";
+  std::vector<SsdCacheVolumeConfig> volumes;
+  std::string fallback_disk_path;
+  double fallback_disk_gb = -1.0;
+  std::uint64_t hot_idle_demote_seconds = 900;
+  std::uint64_t cold_ttl_seconds = 3600;
+  bool cold_ttl_include_pinned = false;
+  std::uint32_t sweep_interval_seconds = 30;
+};
+
+struct SsdPoolVolumeSnapshot {
+  std::string cache_root;
+  std::string mount_point;
+  std::uint32_t priority = 0;
+  bool enabled = true;
+  bool is_internal = true;
+  bool mounted = true;
+  std::string failure_reason;
+  bool is_manual_cap = false;
+  std::uint64_t quota_bytes = 0;
+  std::uint64_t total_bytes = 0;
+  std::uint64_t available_bytes = 0;
+  std::uint64_t used_bytes = 0;
+  std::uint64_t page_used_bytes = 0;
+  std::uint64_t session_used_bytes = 0;
+  std::uint64_t active_sessions = 0;
+  std::uint64_t dormant_used_bytes = 0;
+  std::uint64_t dormant_sessions = 0;
+  std::uint64_t oldest_session_unix_ms = 0;
+};
+
+struct SsdCachePoolSnapshot {
+  std::string mode = "auto";
+  std::uint64_t hot_idle_demote_seconds = 900;
+  std::uint64_t cold_ttl_seconds = 3600;
+  bool cold_ttl_include_pinned = false;
+  std::uint64_t total_quota_bytes = 0;
+  std::uint64_t total_used_bytes = 0;
+  std::uint64_t total_dormant_used_bytes = 0;
+  std::uint64_t total_sessions = 0;
+  std::uint64_t last_sweep_unix_ms = 0;
+  std::uint64_t cumulative_hot_demoted_entries = 0;
+  std::uint64_t cumulative_hot_dedup_dropped_entries = 0;
+  std::uint64_t cumulative_cold_ttl_deleted_sessions = 0;
+  std::uint64_t cumulative_cold_quota_evicted_sessions = 0;
+  std::vector<SsdPoolVolumeSnapshot> volumes;
+};
 
 class MultiModelHost final {
 public:
@@ -222,6 +272,17 @@ public:
   void start_memory_guard(MemoryGuardOptions options);
   void stop_memory_guard();
   void notify_memory_pressure();
+
+  // Shared SSD KV cache pool coordinator (hot->cold idle demotion, cold TTL GC,
+  // dormant subdir TTL, and cross-model per-volume quota enforcement).
+  void configure_ssd_cache_pool(SsdCachePoolConfig config);
+  void start_ssd_cache_coordinator();
+  void stop_ssd_cache_coordinator();
+  [[nodiscard]] SsdCachePoolPlan current_ssd_cache_pool_plan() const;
+  [[nodiscard]] SsdCachePoolSnapshot ssd_cache_pool_snapshot() const;
+  KvCacheReapReport run_ssd_cache_sweep_once(std::uint64_t now_unix_ms_override = 0);
+  KvCacheReapReport clear_all_cold_caches(bool include_pinned = true,
+                                          bool include_dormant = true);
   [[nodiscard]] bool admission_paused() const noexcept {
     return admission_paused_.load(std::memory_order_acquire);
   }
@@ -266,6 +327,7 @@ private:
   void lifecycle_worker_loop();
   void idle_reaper_loop();
   void memory_guard_loop();
+  void ssd_cache_coordinator_loop();
   bool yield_model_for_pressure(const std::string &model_id,
                                 std::string_view reason,
                                 bool auto_restore_eligible);
@@ -337,6 +399,13 @@ private:
   bool guard_wakeup_requested_ = false;
   std::optional<std::chrono::steady_clock::time_point> headroom_ok_since_;
   std::thread guard_thread_;
+
+  mutable std::mutex ssd_pool_mutex_;
+  std::condition_variable ssd_pool_cv_;
+  SsdCachePoolConfig ssd_pool_config_{};
+  SsdCachePoolSnapshot ssd_pool_snapshot_{};
+  bool ssd_pool_stopping_ = false;
+  std::thread ssd_pool_thread_;
 };
 
 } // namespace omlx::m5::serve

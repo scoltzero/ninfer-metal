@@ -858,6 +858,29 @@ extension CoreService {
         }
         lines.append("chunked_prefill = \(mgmt.chunkedPrefill ? "true" : "false")")
         lines.append("prefill_workspace_mode = \"\(mgmt.prefillWorkspaceMode)\"")
+        let ssdMode = MIVManagementSettings.normalizedSsdCacheMode(mgmt.ssdCacheMode)
+        lines.append("ssd_cache_mode = \"\(ssdMode)\"")
+        lines.append("")
+        lines.append("[ssd_cache]")
+        lines.append("mode = \"\(ssdMode)\"")
+        lines.append("kv_hot_idle_demote_seconds = \(max(0, mgmt.kvHotIdleDemoteSeconds))")
+        lines.append("kv_cold_ttl_seconds = \(max(0, mgmt.kvColdTtlSeconds))")
+        lines.append("kv_cold_ttl_include_pinned = \(mgmt.kvColdTtlIncludePinned ? "true" : "false")")
+        for (idx, vol) in mgmt.ssdCacheVolumes.enumerated() {
+            let trimmed = vol.path.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !trimmed.isEmpty else { continue }
+            let escapedPath = trimmed
+                .replacingOccurrences(of: "\\", with: "\\\\")
+                .replacingOccurrences(of: "\"", with: "\\\"")
+            lines.append("")
+            lines.append("[[ssd_cache_volumes]]")
+            lines.append("path = \"\(escapedPath)\"")
+            lines.append("priority = \(idx)")
+            lines.append("enabled = \(vol.enabled ? "true" : "false")")
+            if let cap = vol.maxGB, cap >= 0 {
+                lines.append(String(format: "max_gb = %.2f", cap))
+            }
+        }
         if let spec = settings.speculativeBackend, !spec.isEmpty {
             lines.append("")
             lines.append("[speculative]")
@@ -1272,5 +1295,19 @@ private final class ManagedOutputTail {
             let suffix = decoded.utf8.suffix(Self.capacity).drop(while: { ($0 & 0xc0) == 0x80 })
             return (String(decoding: suffix, as: UTF8.self), listening, progressFilter.transitions)
         }
+    }
+}
+
+extension CoreService {
+    func clearRuntimeCache(scope: String, includePinned: Bool = false) async throws -> CoreCacheClearResult {
+        try await adminConnection().clearCache(scope: scope, includePinned: includePinned)
+    }
+
+    func reapSsdCache() async throws -> CoreCacheReapResponse {
+        try await adminConnection().reapCache()
+    }
+
+    func fetchStorageVolumes() async throws -> CoreStorageVolumesResponse {
+        try await adminConnection().storageVolumes()
     }
 }

@@ -1899,7 +1899,7 @@ void test_mseries_backendd_uds_spi_contract_and_passthrough(
               ld.at("actkv_sink_pages").get<U32>() == 2U &&
               std::abs(ld.at("actkv_lrfu_decay").get<double>() - 0.95) < 1e-9 &&
               ld.at("actkv_adaptive_budget").get<bool>() == true &&
-              std::abs(ld.at("kvmem_disk_gb").get<double>() - 32.0) < 1e-9 &&
+              std::abs(ld.at("kvmem_disk_gb").get<double>() - (-1.0)) < 1e-9 &&
               ld.at("kvmem_disk_path").get<std::string>().empty() &&
               ld.at("kvmem_recall_top_pages").get<U32>() == 16U &&
               ld.at("rope_scaling_mode") == "off" &&

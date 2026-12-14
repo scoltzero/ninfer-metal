@@ -410,6 +410,15 @@ struct LoadOptions {
 
   bool prefix_cache_nvme_spill = true;
   bool prefix_cache_persist_on_shutdown = true;
+  struct NvmeVolumeSpec {
+    std::string disk_path;
+    double disk_gb = 0.0;
+    std::uint32_t priority = 0;
+    bool enabled = true;
+  };
+  std::vector<NvmeVolumeSpec> kvmem_volumes;
+  std::uint64_t kv_cold_ttl_seconds = 0;
+  bool kv_cold_ttl_include_pinned = false;
   // [VISION:Qwen-VL] Per-model maximum input pixel budget (0 = model default 2073600).
   std::int64_t vision_max_pixels = 0;
   std::shared_ptr<GpuExecutionArbiter> gpu_arbiter;
@@ -420,6 +429,43 @@ struct TrimCacheReport {
   std::uint64_t freed_bytes = 0;
   std::uint64_t resident_bytes = 0;
   std::uint64_t evicted_entries = 0;
+};
+
+struct KvCacheVolumeUsage {
+  std::string root_dir;
+  bool mounted = true;
+  std::string failure_reason;
+  std::uint64_t quota_bytes = 0;
+  std::uint64_t used_bytes = 0;
+  std::uint64_t page_used_bytes = 0;
+  std::uint64_t session_used_bytes = 0;
+  std::uint64_t active_sessions = 0;
+  std::uint64_t oldest_session_unix_ms = 0;
+};
+
+struct KvCacheReapRequest {
+  std::uint64_t hot_idle_demote_seconds = 0;
+  std::uint64_t cold_ttl_seconds = 0;
+  std::uint64_t target_cold_free_bytes = 0;
+  std::optional<std::size_t> target_volume_index;
+  bool include_pinned = false;
+  std::uint32_t max_demote_entries = 4;
+  std::uint64_t max_demote_bytes = 512ULL << 20;
+  std::uint64_t now_unix_ms_override = 0;
+  std::vector<std::uint64_t> updated_volume_quotas_bytes;
+};
+
+struct KvCacheReapReport {
+  std::uint64_t hot_demoted_entries = 0;
+  std::uint64_t hot_demoted_uma_bytes = 0;
+  std::uint64_t hot_dedup_dropped_entries = 0;
+  std::uint64_t cold_ttl_deleted_sessions = 0;
+  std::uint64_t cold_ttl_freed_bytes = 0;
+  std::uint64_t cold_quota_evicted_sessions = 0;
+  std::uint64_t cold_quota_freed_bytes = 0;
+  std::uint64_t cold_used_bytes_after = 0;
+  std::uint64_t oldest_cold_session_unix_ms = 0;
+  std::vector<KvCacheVolumeUsage> volumes;
 };
 
 struct SchedulerHint {

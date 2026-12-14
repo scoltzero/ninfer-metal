@@ -293,6 +293,16 @@ int main(int argc, char **argv) {
     const std::uint64_t total_budget =
         omlx::m5::serve::resolve_total_memory_budget_bytes(config);
     auto host = std::make_shared<omlx::m5::serve::MultiModelHost>(total_budget);
+    host->configure_ssd_cache_pool(omlx::m5::serve::SsdCachePoolConfig{
+        .mode = config.ssd_cache_mode,
+        .volumes = config.ssd_cache_volumes,
+        .fallback_disk_path = config.kvmem_disk_path,
+        .fallback_disk_gb = config.kvmem_disk_gb,
+        .hot_idle_demote_seconds = config.kv_hot_idle_demote_seconds,
+        .cold_ttl_seconds = config.kv_cold_ttl_seconds,
+        .cold_ttl_include_pinned = config.kv_cold_ttl_include_pinned,
+        .sweep_interval_seconds = 30U,
+    });
     if (config.prefix_cache_gb.has_value()) {
       host->set_shared_prefix_cache_budget_gb(*config.prefix_cache_gb);
     }
@@ -375,6 +385,7 @@ int main(int argc, char **argv) {
       std::cerr << "[ninfer-metal-serve] Idle model unload enabled: "
                 << config.idle_timeout_seconds << "s\n";
     }
+    host->start_ssd_cache_coordinator();
 
     omlx::m5::serve::ServeHttpServer http_server(config, host, registry);
     const int bound_port = http_server.bind();

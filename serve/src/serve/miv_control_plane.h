@@ -339,6 +339,10 @@ private:
   [[nodiscard]] MivControlResponse
   handle_cache_clear(const MivControlRequest &req);
   [[nodiscard]] MivControlResponse
+  handle_cache_reap(const MivControlRequest &req) const;
+  [[nodiscard]] MivControlResponse
+  handle_storage_volumes() const;
+  [[nodiscard]] MivControlResponse
   handle_get_config_toml(const MivControlRequest &req) const;
   [[nodiscard]] MivControlResponse
   handle_validate_config_toml(const MivControlRequest &req) const;

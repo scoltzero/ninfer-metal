@@ -517,6 +517,80 @@ Json transition_object(const ModelTransitionState &t) {
   return obj;
 }
 
+Json ssd_cache_pool_snapshot_json(const SsdCachePoolSnapshot &snap) {
+  Json vols = Json::array();
+  for (const auto &v : snap.volumes) {
+    vols.push_back({
+        {"cache_root", v.cache_root},
+        {"mount_point", v.mount_point},
+        {"priority", v.priority},
+        {"enabled", v.enabled},
+        {"is_internal", v.is_internal},
+        {"mounted", v.mounted},
+        {"failure_reason", v.failure_reason},
+        {"is_manual_cap", v.is_manual_cap},
+        {"quota_bytes", v.quota_bytes},
+        {"total_bytes", v.total_bytes},
+        {"available_bytes", v.available_bytes},
+        {"used_bytes", v.used_bytes},
+        {"page_used_bytes", v.page_used_bytes},
+        {"session_used_bytes", v.session_used_bytes},
+        {"active_sessions", v.active_sessions},
+        {"dormant_used_bytes", v.dormant_used_bytes},
+        {"dormant_sessions", v.dormant_sessions},
+        {"oldest_session_unix_ms", v.oldest_session_unix_ms},
+    });
+  }
+  return {
+      {"mode", snap.mode},
+      {"hot_idle_demote_seconds", snap.hot_idle_demote_seconds},
+      {"cold_ttl_seconds", snap.cold_ttl_seconds},
+      {"cold_ttl_include_pinned", snap.cold_ttl_include_pinned},
+      {"total_quota_bytes", snap.total_quota_bytes},
+      {"total_used_bytes", snap.total_used_bytes},
+      {"total_dormant_used_bytes", snap.total_dormant_used_bytes},
+      {"total_sessions", snap.total_sessions},
+      {"last_sweep_unix_ms", snap.last_sweep_unix_ms},
+      {"cumulative_hot_demoted_entries", snap.cumulative_hot_demoted_entries},
+      {"cumulative_hot_dedup_dropped_entries",
+       snap.cumulative_hot_dedup_dropped_entries},
+      {"cumulative_cold_ttl_deleted_sessions",
+       snap.cumulative_cold_ttl_deleted_sessions},
+      {"cumulative_cold_quota_evicted_sessions",
+       snap.cumulative_cold_quota_evicted_sessions},
+      {"volumes", std::move(vols)},
+  };
+}
+
+Json kv_cache_reap_report_json(const KvCacheReapReport &r) {
+  Json vols = Json::array();
+  for (const auto &v : r.volumes) {
+    vols.push_back({
+        {"root_dir", v.root_dir},
+        {"mounted", v.mounted},
+        {"failure_reason", v.failure_reason},
+        {"quota_bytes", v.quota_bytes},
+        {"used_bytes", v.used_bytes},
+        {"page_used_bytes", v.page_used_bytes},
+        {"session_used_bytes", v.session_used_bytes},
+        {"active_sessions", v.active_sessions},
+        {"oldest_session_unix_ms", v.oldest_session_unix_ms},
+    });
+  }
+  return {
+      {"hot_demoted_entries", r.hot_demoted_entries},
+      {"hot_demoted_uma_bytes", r.hot_demoted_uma_bytes},
+      {"hot_dedup_dropped_entries", r.hot_dedup_dropped_entries},
+      {"cold_ttl_deleted_sessions", r.cold_ttl_deleted_sessions},
+      {"cold_ttl_freed_bytes", r.cold_ttl_freed_bytes},
+      {"cold_quota_evicted_sessions", r.cold_quota_evicted_sessions},
+      {"cold_quota_freed_bytes", r.cold_quota_freed_bytes},
+      {"cold_used_bytes_after", r.cold_used_bytes_after},
+      {"oldest_cold_session_unix_ms", r.oldest_cold_session_unix_ms},
+      {"volumes", std::move(vols)},
+  };
+}
+
 bool is_model_available(const std::shared_ptr<ModelInstance> &model) {
   if (!model || !model->router || !model->router->is_running()) {
     return false;
@@ -1607,6 +1681,7 @@ MivAuthDecision MivControlPlane::check_auth(
   const auto [path, _] = split_path_and_query(raw_path);
   if (path == "/v1/models/load" || path == "/v1/models/unload" ||
       path == "/v1/models/pin" || path == "/v1/cache/clear" ||
+      path == "/v1/cache/reap" || path == "/v1/storage/volumes" ||
       path == "/v1/usage/requests" ||
       path == "/v1/config/toml" || path == "/v1/config/validate-toml") {
     return authorize_admin(get_header);
@@ -2479,6 +2554,8 @@ MivControlPlane::handle_load_model(const MivControlRequest &req) const {
   const bool replace = body.value("replace", false);
   try {
     auto mcfg = resolve_dynamic_model_config(config_, model_entry, defaults);
+    validate_model_kvmem_against_pool(mcfg,
+                                      host_->current_ssd_cache_pool_plan());
     (void)to_load_options(mcfg);
     const auto state =
         host_->start_async_load(std::move(mcfg), registry_, replace);
@@ -2552,25 +2629,114 @@ MivControlPlane::handle_pin_model(const MivControlRequest &req) const {
 
 MivControlResponse
 MivControlPlane::handle_cache_clear(const MivControlRequest &req) {
-  if (prompt_prep_cache_ != nullptr) {
-    prompt_prep_cache_->clear();
-  }
   bool hibernate = false;
+  std::string scope = "hot";
+  bool include_pinned = true;
+  Json body = Json::object();
+  if (!req.body.empty()) {
+    const Json parsed = Json::parse(req.body, nullptr, false);
+    if (parsed.is_object()) {
+      body = parsed;
+    }
+  }
   if (const auto q = req.query_param("hibernate"); q.has_value()) {
     const std::string hv = trim_and_lower_ascii(*q);
     hibernate = (hv == "true" || hv == "1" || hv == "yes" || hv == "on");
+  } else if (body.contains("hibernate") && body.at("hibernate").is_boolean()) {
+    hibernate = body.at("hibernate").get<bool>();
+  }
+  if (const auto sq = req.query_param("scope"); sq.has_value()) {
+    scope = trim_and_lower_ascii(*sq);
+  } else if (body.contains("scope") && body.at("scope").is_string()) {
+    scope = trim_and_lower_ascii(body.at("scope").get<std::string>());
+  }
+  if (scope != "hot" && scope != "cold" && scope != "all") {
+    return make_openai_error_response(
+        400, "scope must be 'hot', 'cold', or 'all'",
+        "invalid_request_error", "invalid_scope");
+  }
+  if (const auto pq = req.query_param("include_pinned"); pq.has_value()) {
+    const std::string pv = trim_and_lower_ascii(*pq);
+    include_pinned = !(pv == "false" || pv == "0" || pv == "no" || pv == "off");
+  } else if (body.contains("include_pinned") &&
+             body.at("include_pinned").is_boolean()) {
+    include_pinned = body.at("include_pinned").get<bool>();
+  }
+
+  std::uint64_t hot_freed = 0ULL;
+  if (scope == "hot" || scope == "all") {
+    if (prompt_prep_cache_ != nullptr) {
+      prompt_prep_cache_->clear();
+    }
+    const std::uint64_t target_bytes =
+        hibernate ? std::numeric_limits<std::uint64_t>::max() : 0ULL;
+    hot_freed = host_->trim_idle_caches(target_bytes);
+  }
+
+  std::uint64_t cold_freed = 0ULL;
+  std::uint64_t cold_deleted = 0ULL;
+  if (scope == "cold" || scope == "all") {
+    const auto cold_rep = host_->clear_all_cold_caches(
+        include_pinned, /*include_dormant=*/true);
+    cold_freed = cold_rep.cold_quota_freed_bytes;
+    cold_deleted = cold_rep.cold_quota_evicted_sessions;
+  }
+
+  return make_json_response(
+      200, {{"freed_bytes", hot_freed + cold_freed},
+            {"hibernate", hibernate},
+            {"scope", scope},
+            {"hot_freed_bytes", hot_freed},
+            {"cold_freed_bytes", cold_freed},
+            {"cold_deleted_sessions", cold_deleted}});
+}
+
+MivControlResponse
+MivControlPlane::handle_cache_reap(const MivControlRequest &req) const {
+  std::uint64_t now_override = 0ULL;
+  if (const auto q = req.query_param("now_unix_ms_override"); q.has_value()) {
+    try {
+      now_override = std::stoull(*q);
+    } catch (...) {
+      return make_openai_error_response(
+          400, "now_unix_ms_override must be an unsigned integer",
+          "invalid_request_error", "invalid_request");
+    }
   } else if (!req.body.empty()) {
-    const Json b = Json::parse(req.body, nullptr, false);
-    if (b.is_object() && b.contains("hibernate") &&
-        b.at("hibernate").is_boolean()) {
-      hibernate = b.at("hibernate").get<bool>();
+    const Json body = Json::parse(req.body, nullptr, false);
+    if (body.is_object() && body.contains("now_unix_ms_override") &&
+        body.at("now_unix_ms_override").is_number_unsigned()) {
+      now_override = body.at("now_unix_ms_override").get<std::uint64_t>();
     }
   }
-  const std::uint64_t target_bytes =
-      hibernate ? std::numeric_limits<std::uint64_t>::max() : 0ULL;
-  const auto freed = host_->trim_idle_caches(target_bytes);
+  const auto reap_rep = host_->run_ssd_cache_sweep_once(now_override);
+  const auto snap = host_->ssd_cache_pool_snapshot();
   return make_json_response(
-      200, {{"freed_bytes", freed}, {"hibernate", hibernate}});
+      200, {{"reap", kv_cache_reap_report_json(reap_rep)},
+            {"pool", ssd_cache_pool_snapshot_json(snap)}});
+}
+
+MivControlResponse MivControlPlane::handle_storage_volumes() const {
+  const auto detected = detect_local_storage_volumes();
+  Json vols_json = Json::array();
+  for (const auto &v : detected) {
+    vols_json.push_back({
+        {"id", v.id},
+        {"name", v.name},
+        {"mount_point", v.mount_point},
+        {"default_cache_path", v.default_cache_path},
+        {"is_internal", v.is_internal},
+        {"mounted", v.mounted},
+        {"writable", v.writable},
+        {"total_bytes", v.total_bytes},
+        {"available_bytes", v.available_bytes},
+        {"recommended_auto_gb", v.recommended_auto_gb},
+    });
+  }
+  return make_json_response(
+      200, {{"volumes", std::move(vols_json)},
+            {"pool", ssd_cache_pool_snapshot_json(
+                         host_->ssd_cache_pool_snapshot())}});
 }
 
 MivControlResponse
@@ -3235,6 +3401,8 @@ MivControlResponse MivControlPlane::handle_health() const {
        {"admission_paused", host_->admission_paused()},
        {"memory_budget_bytes", host_->effective_memory_budget_bytes()},
        {"memory_pressure", std::move(memory_pressure_json)},
+       {"ssd_cache_pool",
+        ssd_cache_pool_snapshot_json(host_->ssd_cache_pool_snapshot())},
        {"lora_adapter", primary_lora_adapter},
        {"lora_mode", primary_lora_mode},
        {"lora_buffer_bytes", total_lora_buffer_bytes},
@@ -3858,6 +4026,9 @@ MivControlPlane::handle_route(const MivControlRequest &req) {
     if (path == "/v1/config/toml") {
       return maybe_strip_head(handle_get_config_toml(req));
     }
+    if (path == "/v1/storage/volumes") {
+      return maybe_strip_head(handle_storage_volumes());
+    }
     if (path == "/v1/integrations/snippet") {
       return maybe_strip_head(handle_integrations_snippet(req));
     }
@@ -3881,6 +4052,9 @@ MivControlPlane::handle_route(const MivControlRequest &req) {
     }
     if (path == "/v1/cache/clear") {
       return handle_cache_clear(req);
+    }
+    if (path == "/v1/cache/reap") {
+      return handle_cache_reap(req);
     }
     if (path == "/v1/config/validate-toml") {
       return handle_validate_config_toml(req);

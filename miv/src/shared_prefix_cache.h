@@ -41,6 +41,13 @@ namespace omlx::m5::detail {
 
 namespace prefix_detail {
 
+inline std::uint64_t prefix_unix_now_ms() noexcept {
+  const auto now = std::chrono::system_clock::now().time_since_epoch();
+  const auto ms =
+      std::chrono::duration_cast<std::chrono::milliseconds>(now).count();
+  return ms > 0 ? static_cast<std::uint64_t>(ms) : 0ULL;
+}
+
 inline bool prefix_trace_enabled() noexcept {
   static const bool enabled = [] {
     const char *value = std::getenv("OMLX_M5_TRACE_REQUESTS");
@@ -453,6 +460,8 @@ public:
     std::uint64_t accounted_bytes = 0;
     std::uint64_t frequency = 1;
     std::uint64_t last_access_tick = 0;
+    std::uint64_t last_access_unix_ms = 0;
+    std::uint64_t cold_backed_session_key = 0;
     double recovery_cost = 0.0;
     RopeScalingMode rope_scaling_mode = RopeScalingMode::off;
     double rope_yarn_factor = 1.0;
@@ -489,6 +498,7 @@ public:
     bool has_anchor_logits = false;
     bool has_mtp = false;
     std::uint64_t last_access_tick = 0;
+    std::uint64_t last_access_unix_ms = 0;
     RopeScalingMode rope_scaling_mode = RopeScalingMode::off;
     double rope_yarn_factor = 1.0;
     std::string compat_identity;
@@ -538,6 +548,12 @@ public:
     std::uint64_t nvme_cold_promotions = 0;
     std::uint64_t ancestor_evictions = 0;
     std::uint64_t pinned_demotions = 0;
+  };
+
+  struct IdleDemoteReport {
+    std::uint64_t demoted_entries = 0;
+    std::uint64_t dedup_dropped_entries = 0;
+    std::uint64_t freed_uma_bytes = 0;
   };
 
   using SerializeMtpFn =
@@ -656,6 +672,10 @@ public:
       entry.has_anchor_logits = meta.has_anchor_logits;
       entry.has_mtp = meta.has_mtp;
       entry.last_access_tick = ++clock_tick_;
+      entry.last_access_unix_ms =
+          meta.last_access_unix_ms > 0ULL
+              ? meta.last_access_unix_ms
+              : prefix_detail::prefix_unix_now_ms();
       entry.rope_scaling_mode = meta.rope_scaling_mode;
       entry.rope_yarn_factor = meta.rope_yarn_factor;
       entry.session_id_hash = meta.session_id_hash;
@@ -1386,6 +1406,7 @@ public:
 
     auto &entry_mut = cold_sessions_[cold_idx];
     entry_mut.last_access_tick = ++clock_tick_;
+    entry_mut.last_access_unix_ms = prefix_detail::prefix_unix_now_ms();
     ++cold_session_restores_total_;
     ++hit_telemetry_.nvme_cold_hits;
     out.restored = true;
@@ -1425,13 +1446,14 @@ public:
         if (promoted && last_inserted_id_ != 0ULL) {
           out.promoted_entry_id = last_inserted_id_;
           ++hit_telemetry_.nvme_cold_promotions;
-          if (promo_has_logits) {
-            if (const auto idx = find_entry_index_by_id(out.promoted_entry_id);
-                idx.has_value()) {
+          if (const auto idx = find_entry_index_by_id(out.promoted_entry_id);
+              idx.has_value()) {
+            auto &pe = entries_[*idx];
+            pe.cold_backed_session_key = entry_mut.session_key;
+            if (promo_has_logits) {
               const std::uint64_t logits_bytes =
                   std::uint64_t(out.last_logits.size()) *
                   sizeof(std::uint16_t);
-              auto &pe = entries_[*idx];
               pe.last_logits = out.last_logits;
               pe.sampled_key = promo_skey;
               pe.sampled_token = promo_tok;
@@ -1507,6 +1529,7 @@ public:
     auto &entry = entries_.at(entry_index);
     ++entry.frequency;
     entry.last_access_tick = ++clock_tick_;
+    entry.last_access_unix_ms = prefix_detail::prefix_unix_now_ms();
     observe_mattson_stack(entry.prompt_hash);
     record_kind_hit(entry.kind);
 
@@ -1679,6 +1702,7 @@ public:
         direct_cold.session_id_hash = session_id_hash;
         direct_cold.kv_page_bytes_all_layers = kv_page_bytes_all;
         direct_cold.last_access_tick = ++clock_tick_;
+        direct_cold.last_access_unix_ms = prefix_detail::prefix_unix_now_ms();
         direct_cold.rope_scaling_mode = prog.effective_rope_scaling().mode;
         direct_cold.rope_yarn_factor =
             prog.effective_rope_scaling().effective_factor;
@@ -1703,6 +1727,7 @@ public:
           std::ranges::equal(entries_[i].token_span(), tokens)) {
         if (entries_[i].pinned && pool && !pool->dense_history()) {
           entries_[i].last_access_tick = ++clock_tick_;
+          entries_[i].last_access_unix_ms = prefix_detail::prefix_unix_now_ms();
           last_inserted_id_ = entries_[i].id;
           if (out_inserted)
             *out_inserted = true;
@@ -1719,6 +1744,7 @@ public:
             existing.non_kv_bytes += mtp_non_kv;
             existing.accounted_bytes += mtp_non_kv + mtp_kv_bytes;
             existing.continuation.accounted_bytes = existing.accounted_bytes;
+            existing.cold_backed_session_key = 0ULL;
             total_non_kv_bytes_ += mtp_non_kv;
             if (existing.pinned)
               total_pinned_bytes_ += mtp_non_kv;
@@ -1736,6 +1762,7 @@ public:
             existing.session_id_hash = session_id_hash;
           }
           existing.last_access_tick = ++clock_tick_;
+          existing.last_access_unix_ms = prefix_detail::prefix_unix_now_ms();
           last_inserted_id_ = existing.id;
           if (existing.pinned) {
             enforce_pinned_budget_cap(last_inserted_id_);
@@ -1766,6 +1793,7 @@ public:
             existing.kind = PrefixCheckpointKind::SharedPinned;
           }
           existing.last_access_tick = ++clock_tick_;
+          existing.last_access_unix_ms = prefix_detail::prefix_unix_now_ms();
           last_inserted_id_ = existing.id;
           if (out_inserted)
             *out_inserted = true;
@@ -1880,6 +1908,7 @@ public:
     entry.accounted_bytes = full_entry_bytes;
     entry.frequency = 1;
     entry.last_access_tick = ++clock_tick_;
+    entry.last_access_unix_ms = prefix_detail::prefix_unix_now_ms();
     entry.recovery_cost = compute_recovery_cost(tokens.size());
     entry.rope_scaling_mode = prog.effective_rope_scaling().mode;
     entry.rope_yarn_factor = prog.effective_rope_scaling().effective_factor;
@@ -2364,6 +2393,7 @@ public:
     }
 
     meta.last_access_tick = ++clock_tick_;
+    meta.last_access_unix_ms = prefix_detail::prefix_unix_now_ms();
     const std::size_t new_cold_idx = cold_sessions_.size();
     cold_index_by_key_[session_key] = new_cold_idx;
     radix_insert_cold(session_key, meta.page_hashes);
@@ -2526,6 +2556,133 @@ public:
       }
     }
     return count;
+  }
+
+  template <class SlotProgramFn>
+  IdleDemoteReport demote_idle_hot_entries(
+      std::uint64_t idle_seconds, bool include_pinned, std::uint64_t now_ms,
+      std::uint32_t max_demote_entries, std::uint64_t max_demote_bytes,
+      SlotProgramFn &&program_at,
+      prefix_detail::PayloadLock *cache_lock = nullptr) {
+    IdleDemoteReport report{};
+    drain_completed_archives(cache_lock);
+    if (idle_seconds == 0ULL || !nvme_tier_active()) {
+      return report;
+    }
+    const std::uint64_t max_u64 = std::numeric_limits<std::uint64_t>::max();
+    const std::uint64_t idle_ms =
+        (idle_seconds <= max_u64 / 1000ULL) ? (idle_seconds * 1000ULL) : max_u64;
+    const std::uint64_t cutoff_ms =
+        (now_ms > idle_ms) ? (now_ms - idle_ms) : 0ULL;
+
+    struct Candidate {
+      std::uint64_t last_access_unix_ms = 0;
+      std::uint64_t id = 0;
+    };
+    std::vector<Candidate> candidates;
+    candidates.reserve(entries_.size());
+    for (const auto &e : entries_) {
+      if (e.waiting_leases > 0U || e.token_span().empty()) {
+        continue;
+      }
+      if (!include_pinned && e.pinned) {
+        continue;
+      }
+      if (e.last_access_unix_ms > 0ULL && e.last_access_unix_ms <= cutoff_ms) {
+        candidates.push_back(Candidate{
+            .last_access_unix_ms = e.last_access_unix_ms,
+            .id = e.id,
+        });
+      }
+    }
+    std::sort(candidates.begin(), candidates.end(),
+              [](const Candidate &a, const Candidate &b) {
+                if (a.last_access_unix_ms != b.last_access_unix_ms) {
+                  return a.last_access_unix_ms < b.last_access_unix_ms;
+                }
+                return a.id < b.id;
+              });
+
+    std::uint64_t archived_bytes = 0ULL;
+    for (const Candidate &cand : candidates) {
+      const auto idx_opt = find_entry_index_by_id(cand.id);
+      if (!idx_opt.has_value()) {
+        continue;
+      }
+      const std::size_t idx = *idx_opt;
+      const Entry &e = entries_[idx];
+      if (e.waiting_leases > 0U) {
+        continue;
+      }
+      const bool already_cold = touch_and_check_already_cold(e, now_ms);
+      if (!already_cold) {
+        if (max_demote_entries > 0U &&
+            report.demoted_entries >= max_demote_entries) {
+          break;
+        }
+        if (max_demote_bytes > 0ULL && report.demoted_entries > 0ULL &&
+            archived_bytes >= max_demote_bytes) {
+          break;
+        }
+      }
+      const std::uint64_t uma_bytes = e.accounted_bytes;
+      release_entry(idx, program_at, /*update_aging=*/false,
+                    /*allow_nvme_archive=*/!already_cold,
+                    /*sync_release=*/false,
+                    /*force_skip_ancestor_check=*/false, cache_lock);
+      report.freed_uma_bytes += uma_bytes;
+      if (already_cold) {
+        ++report.dedup_dropped_entries;
+      } else {
+        ++report.demoted_entries;
+        archived_bytes += uma_bytes;
+      }
+    }
+    return report;
+  }
+
+  std::size_t sync_removed_cold_scoped_keys(
+      const std::vector<std::uint64_t> &removed_scoped_keys) noexcept {
+    if (removed_scoped_keys.empty()) {
+      return 0U;
+    }
+    std::unordered_set<std::uint64_t> removed_set(removed_scoped_keys.begin(),
+                                                  removed_scoped_keys.end());
+    std::size_t erased = 0U;
+    for (std::size_t i = cold_sessions_.size(); i > 0U; --i) {
+      const auto &c = cold_sessions_[i - 1U];
+      const std::uint64_t scoped_key = NvmeKvTier::scoped_session_key(
+          c.session_key, c.rope_scaling_mode, c.rope_yarn_factor);
+      if (removed_set.contains(scoped_key)) {
+        erase_cold_session_at(i - 1U);
+        ++erased;
+      }
+    }
+    for (auto &e : entries_) {
+      if (e.cold_backed_session_key == 0ULL) {
+        continue;
+      }
+      const std::uint64_t scoped_key = NvmeKvTier::scoped_session_key(
+          e.cold_backed_session_key, e.rope_scaling_mode, e.rope_yarn_factor);
+      if (removed_set.contains(scoped_key)) {
+        e.cold_backed_session_key = 0ULL;
+      }
+    }
+    return erased;
+  }
+
+  std::size_t clear_cold_sessions_only(
+      prefix_detail::PayloadLock *cache_lock = nullptr) noexcept {
+    flush_cold_writes();
+    drain_completed_archives(cache_lock);
+    const std::size_t cleared = cold_sessions_.size();
+    while (!cold_sessions_.empty()) {
+      erase_cold_session_at(cold_sessions_.size() - 1U);
+    }
+    for (auto &e : entries_) {
+      e.cold_backed_session_key = 0ULL;
+    }
+    return cleared;
   }
 
   [[nodiscard]] std::array<double, 3> expert_weights() const noexcept {
@@ -2793,6 +2950,47 @@ private:
           cold_identity_matches(c, e.identity) &&
           std::ranges::equal(c.token_span(), e.token_span())) {
         return true;
+      }
+    }
+    return false;
+  }
+
+  [[nodiscard]] bool touch_and_check_already_cold(const Entry &e,
+                                                  std::uint64_t now_ms) noexcept {
+    if (!nvme_tier_active()) {
+      return false;
+    }
+    if (e.cold_backed_session_key != 0ULL &&
+        nvme_tier_->has_session(e.cold_backed_session_key, e.rope_scaling_mode,
+                                e.rope_yarn_factor)) {
+      (void)nvme_tier_->touch_session(e.cold_backed_session_key,
+                                      e.rope_scaling_mode, e.rope_yarn_factor);
+      for (auto &c : cold_sessions_) {
+        if (c.session_key == e.cold_backed_session_key &&
+            c.rope_scaling_mode == e.rope_scaling_mode &&
+            std::abs(c.rope_yarn_factor - e.rope_yarn_factor) <= 1e-6) {
+          c.last_access_unix_ms = now_ms;
+          break;
+        }
+      }
+      return true;
+    }
+    for (std::size_t i = cold_sessions_.size(); i > 0U; --i) {
+      auto &c = cold_sessions_[i - 1U];
+      if (c.prompt_hash == e.prompt_hash &&
+          c.token_span().size() == e.token_span().size() &&
+          c.rope_scaling_mode == e.rope_scaling_mode &&
+          std::abs(c.rope_yarn_factor - e.rope_yarn_factor) <= 1e-6 &&
+          cold_identity_matches(c, e.identity) &&
+          std::ranges::equal(c.token_span(), e.token_span())) {
+        if (nvme_tier_->has_session(c.session_key, c.rope_scaling_mode,
+                                    c.rope_yarn_factor)) {
+          (void)nvme_tier_->touch_session(c.session_key, c.rope_scaling_mode,
+                                          c.rope_yarn_factor);
+          c.last_access_unix_ms = now_ms;
+          return true;
+        }
+        erase_cold_session_at(i - 1U);
       }
     }
     return false;
@@ -3477,6 +3675,7 @@ private:
     meta.has_anchor_logits = entry.has_anchor_logits;
     meta.has_mtp = entry.mtp.has_value() && static_cast<bool>(serialize_mtp_fn_);
     meta.last_access_tick = ++clock_tick_;
+    meta.last_access_unix_ms = prefix_detail::prefix_unix_now_ms();
     meta.rope_scaling_mode = entry.rope_scaling_mode;
     meta.rope_yarn_factor = entry.rope_yarn_factor;
     meta.session_id_hash = entry.session_id_hash;
@@ -3549,7 +3748,7 @@ private:
 
     QwenForward &src_prog = program_at(removed.source_slot);
     if (allow_nvme_archive && nvme_tier_active() &&
-        !already_in_cold_sessions(removed)) {
+        !touch_and_check_already_cold(removed, prefix_detail::prefix_unix_now_ms())) {
       archive_entry_to_nvme_async(std::move(removed), src_prog,
                                   force_skip_ancestor_check, sync_release);
       return;

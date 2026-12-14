@@ -82,10 +82,28 @@ actkv_adaptive_budget = true
 actkv_lrfu_decay = 0.95
 # NVMe SSD archive directory for KVMem ("" = default cache directory; supports ~/ expansion).
 kvmem_disk_path = ""
-# Maximum NVMe SSD quota for KVMem in GiB (>= 0).
-kvmem_disk_gb = 32.0
+# Per-model NVMe SSD quota in GiB (-1 / "auto" = share global SSD pool, >= 0 = cap <= global pool).
+kvmem_disk_gb = -1
 # Maximum cold pages recalled from NVMe per safe boundary in kvmem_actkv mode.
 kvmem_recall_top_pages = 16
+
+# Shared SSD KV Cache Pool & Hot -> Cold -> Delete Lifecycle:
+#   "auto"   - Auto-recommend SSD quotas per drive while honoring priority & per-drive caps
+#   "manual" - Fixed user-selected drives and explicit GiB caps
+#   "off"    - Disable shared SSD cold KV pool
+ssd_cache_mode = "auto"
+# Idle hot UMA sessions older than this move to SSD cold cache (default: 900s = 15m; 0 = disabled).
+kv_hot_idle_demote_seconds = 900
+# Cold SSD sessions older than this are auto-deleted (default: 3600s = 1h; 0 = disabled).
+kv_cold_ttl_seconds = 3600
+# Whether cold TTL also deletes pinned/shared prefix anchors (default: false = exempt).
+kv_cold_ttl_include_pinned = false
+# Optional multi-drive priority pool (lower priority writes first, spills to next when full):
+# [[ssd_cache_volumes]]
+# path = "/"
+# priority = 0
+# enabled = true
+# max_gb = 64.0
 
 # Dynamic / Static YaRN RoPE context extension (512K / 1M ultra-long context):
 #   "off"          - Native RoPE only (default, strict 0-ULP invariance)
@@ -183,7 +201,7 @@ draft_tokens = 0
 # actkv_adaptive_budget = true
 # actkv_lrfu_decay = 0.95
 # kvmem_disk_path = "~/Library/Caches/ninfer-metal/kvmem"
-# kvmem_disk_gb = 32.0
+# kvmem_disk_gb = -1
 # kvmem_recall_top_pages = 16
 # rope_scaling_mode = "dynamic_yarn"
 # rope_yarn_factor = 0.0

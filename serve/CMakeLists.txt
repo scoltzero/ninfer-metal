@@ -234,6 +234,10 @@ target_compile_definitions(
   CPPHTTPLIB_TCP_NODELAY=true)
 target_include_directories(
   omlx_m5_serve_e2e
+  PRIVATE
+  ${_miv_root}/src)
+target_include_directories(
+  omlx_m5_serve_e2e
   SYSTEM PRIVATE
   ${_miv_third_party}
   ${_miv_third_party}/llama-jinja

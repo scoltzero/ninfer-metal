@@ -46,6 +46,7 @@ enum SettingsSearch {
         .init(section: .performance, label: "调度器", aliases: "最大并发请求数 嵌入批处理 分块预填充 并发优先级 长提示词处理 预填工作区 预填工作区模式 性能优先 均衡 省内存 prefill_workspace_mode workspace MTP DFlash2 推测解码"),
         .init(section: .performance, label: "内存与生命周期", aliases: "预填充内存防护 内存防护层级 自定义上限 空闲超时 模型回退 fallback memory guard"),
         .init(section: .performance, label: "缓存", aliases: "启用缓存 仅热缓存 热缓存大小 SSD 缓存目录 初始缓存块 KV prefix cache"),
+        .init(section: .performance, label: "SSD 冷缓存池与自动清理", aliases: "ssd cache pool cold hot idle demote ttl 自动清理 热缓存 冷缓存 磁盘 优先级 外置硬盘 nvme kvmem"),
         .init(section: .appearance, label: "刷新间隔", aliases: "refresh interval 频率 菜单栏"),
         .init(section: .appearance, label: "显示 Dock 图标", aliases: "dock icon 程序坞"),
         .init(section: .appearance, label: "恢复菜单栏图标", aliases: "menu bar restore"),

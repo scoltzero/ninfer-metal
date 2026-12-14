@@ -384,6 +384,46 @@ std::uint64_t read_u64_field(const Json &obj, const char *key,
   return fallback;
 }
 
+KvCacheReapReport parse_kv_cache_reap_report_json(const Json &res) {
+  KvCacheReapReport report;
+  if (!res.is_object()) {
+    return report;
+  }
+  report.hot_demoted_entries = read_u64_field(res, "hot_demoted_entries");
+  report.hot_demoted_uma_bytes = read_u64_field(res, "hot_demoted_uma_bytes");
+  report.hot_dedup_dropped_entries =
+      read_u64_field(res, "hot_dedup_dropped_entries");
+  report.cold_ttl_deleted_sessions =
+      read_u64_field(res, "cold_ttl_deleted_sessions");
+  report.cold_ttl_freed_bytes = read_u64_field(res, "cold_ttl_freed_bytes");
+  report.cold_quota_evicted_sessions =
+      read_u64_field(res, "cold_quota_evicted_sessions");
+  report.cold_quota_freed_bytes =
+      read_u64_field(res, "cold_quota_freed_bytes");
+  report.cold_used_bytes_after = read_u64_field(res, "cold_used_bytes_after");
+  report.oldest_cold_session_unix_ms =
+      read_u64_field(res, "oldest_cold_session_unix_ms");
+  if (res.contains("volumes") && res.at("volumes").is_array()) {
+    for (const auto &v : res.at("volumes")) {
+      if (!v.is_object()) {
+        continue;
+      }
+      KvCacheVolumeUsage vu;
+      vu.root_dir = v.value("root_dir", std::string{});
+      vu.mounted = v.value("mounted", true);
+      vu.failure_reason = v.value("failure_reason", std::string{});
+      vu.quota_bytes = read_u64_field(v, "quota_bytes");
+      vu.used_bytes = read_u64_field(v, "used_bytes");
+      vu.page_used_bytes = read_u64_field(v, "page_used_bytes");
+      vu.session_used_bytes = read_u64_field(v, "session_used_bytes");
+      vu.active_sessions = read_u64_field(v, "active_sessions");
+      vu.oldest_session_unix_ms = read_u64_field(v, "oldest_session_unix_ms");
+      report.volumes.push_back(std::move(vu));
+    }
+  }
+  return report;
+}
+
 } // namespace
 
 struct UdsSidecarBackend::Impl {
@@ -393,6 +433,7 @@ struct UdsSidecarBackend::Impl {
   bool supports_subscribe_events = false;
   bool supports_thinking_budget = false;
   bool supports_sampling_penalties = false;
+  std::unordered_set<std::string> capabilities;
   std::filesystem::path socket_dir;
   std::filesystem::path socket_path;
 
@@ -705,6 +746,8 @@ struct UdsSidecarBackend::Impl {
         {"kvmem_disk_path", lo.kvmem_disk_path},
         {"kvmem_disk_gb", lo.kvmem_disk_gb},
         {"kvmem_recall_top_pages", lo.kvmem_recall_top_pages},
+        {"kv_cold_ttl_seconds", lo.kv_cold_ttl_seconds},
+        {"kv_cold_ttl_include_pinned", lo.kv_cold_ttl_include_pinned},
         {"rope_scaling_mode",
          std::string(rope_scaling_mode_to_string(lo.rope_scaling_mode))},
         {"rope_yarn_factor", lo.rope_yarn_factor},
@@ -722,6 +765,18 @@ struct UdsSidecarBackend::Impl {
     };
     if (!lo.draft_dir.empty()) {
       params["draft_dir"] = lo.draft_dir;
+    }
+    if (!lo.kvmem_volumes.empty()) {
+      Json vols = Json::array();
+      for (const auto &v : lo.kvmem_volumes) {
+        vols.push_back({
+            {"disk_path", v.disk_path},
+            {"disk_gb", v.disk_gb},
+            {"priority", v.priority},
+            {"enabled", v.enabled},
+        });
+      }
+      params["kvmem_volumes"] = std::move(vols);
     }
 
     Json overrides = Json::object();
@@ -807,6 +862,7 @@ struct UdsSidecarBackend::Impl {
             continue;
           }
           const auto &name = cap.get_ref<const std::string &>();
+          capabilities.insert(name);
           supports_subscribe_events |= name == "subscribe_events";
           supports_thinking_budget |= name == "thinking_budget";
           supports_sampling_penalties |= name == "sampling_penalties";
@@ -1404,6 +1460,40 @@ UdsSidecarBackend::trim_cache(std::uint64_t target_free_bytes) {
                                 std::memory_order_relaxed);
   }
   return report;
+}
+
+KvCacheReapReport
+UdsSidecarBackend::reap_kv_cache(const KvCacheReapRequest &request) {
+  if (impl_->shutdown_requested.load(std::memory_order_acquire) ||
+      !impl_->capabilities.contains("reap_kv_cache")) {
+    return {};
+  }
+  Json params = {
+      {"hot_idle_demote_seconds", request.hot_idle_demote_seconds},
+      {"cold_ttl_seconds", request.cold_ttl_seconds},
+      {"target_cold_free_bytes", request.target_cold_free_bytes},
+      {"include_pinned", request.include_pinned},
+      {"max_demote_entries", request.max_demote_entries},
+      {"max_demote_bytes", request.max_demote_bytes},
+      {"now_unix_ms_override", request.now_unix_ms_override},
+  };
+  if (request.target_volume_index.has_value()) {
+    params["target_volume_index"] = *request.target_volume_index;
+  }
+  if (!request.updated_volume_quotas_bytes.empty()) {
+    params["updated_volume_quotas_bytes"] = request.updated_volume_quotas_bytes;
+  }
+  return parse_kv_cache_reap_report_json(
+      impl_->control_call("reap_kv_cache", params));
+}
+
+KvCacheReapReport UdsSidecarBackend::clear_cold_cache(bool include_pinned) {
+  if (impl_->shutdown_requested.load(std::memory_order_acquire) ||
+      !impl_->capabilities.contains("clear_cold_cache")) {
+    return {};
+  }
+  return parse_kv_cache_reap_report_json(impl_->control_call(
+      "clear_cold_cache", {{"include_pinned", include_pinned}}));
 }
 
 void UdsSidecarBackend::set_scheduler_hint(const SchedulerHint &hint) {

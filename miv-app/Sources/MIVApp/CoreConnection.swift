@@ -117,6 +117,104 @@ struct CoreHealth: Decodable {
     let models: [CoreModel]?
     let yieldedModels: [CoreYieldedModel]?
     let loadingModels: [CoreModelTransition]?
+    let ssdCachePool: CoreSsdCachePool?
+}
+
+struct CoreSsdPoolVolume: Codable, Equatable, Identifiable {
+    let cacheRoot: String
+    let mountPoint: String
+    let priority: Int
+    let enabled: Bool
+    let isInternal: Bool
+    let mounted: Bool
+    let failureReason: String
+    let isManualCap: Bool
+    let quotaBytes: Int64
+    let totalBytes: Int64
+    let availableBytes: Int64
+    let usedBytes: Int64
+    let pageUsedBytes: Int64
+    let sessionUsedBytes: Int64
+    let activeSessions: Int
+    let dormantUsedBytes: Int64
+    let dormantSessions: Int
+    let oldestSessionUnixMs: Int64
+
+    var id: String { cacheRoot }
+}
+
+struct CoreSsdCachePool: Codable, Equatable {
+    let mode: String
+    let hotIdleDemoteSeconds: Int
+    let coldTtlSeconds: Int
+    let coldTtlIncludePinned: Bool
+    let totalQuotaBytes: Int64
+    let totalUsedBytes: Int64
+    let totalDormantUsedBytes: Int64
+    let totalSessions: Int
+    let lastSweepUnixMs: Int64
+    let cumulativeHotDemotedEntries: Int
+    let cumulativeHotDedupDroppedEntries: Int
+    let cumulativeColdTtlDeletedSessions: Int
+    let cumulativeColdQuotaEvictedSessions: Int
+    let volumes: [CoreSsdPoolVolume]
+}
+
+struct CoreStorageVolume: Codable, Equatable, Identifiable {
+    let id: String
+    let name: String
+    let mountPoint: String
+    let defaultCachePath: String
+    let isInternal: Bool
+    let mounted: Bool
+    let writable: Bool
+    let totalBytes: Int64
+    let availableBytes: Int64
+    let recommendedAutoGb: Double
+}
+
+struct CoreStorageVolumesResponse: Codable, Equatable {
+    let volumes: [CoreStorageVolume]
+    let pool: CoreSsdCachePool?
+}
+
+struct CoreCacheClearResult: Codable, Equatable {
+    let freedBytes: Int64
+    let hibernate: Bool?
+    let scope: String?
+    let hotFreedBytes: Int64?
+    let coldFreedBytes: Int64?
+    let coldDeletedSessions: Int?
+}
+
+struct CoreCacheReapVolumeSummary: Codable, Equatable {
+    let rootDir: String
+    let mounted: Bool
+    let failureReason: String
+    let quotaBytes: Int64
+    let usedBytes: Int64
+    let pageUsedBytes: Int64
+    let sessionUsedBytes: Int64
+    let activeSessions: Int
+    let oldestSessionUnixMs: Int64
+}
+
+struct CoreCacheReapSummary: Codable, Equatable {
+    let hotDemotedEntries: Int
+    let hotDemotedUmaBytes: Int64
+    let hotDedupDroppedEntries: Int
+    let coldTtlDeletedSessions: Int
+    let coldTtlFreedBytes: Int64
+    let coldQuotaEvictedSessions: Int
+    let coldQuotaFreedBytes: Int64
+    let coldUsedBytesAfter: Int64
+    let oldestColdSessionUnixMs: Int64
+    let volumes: [CoreCacheReapVolumeSummary]
+}
+
+struct CoreCacheReapResponse: Codable, Equatable {
+    let reap: CoreCacheReapSummary
+    let pool: CoreSsdCachePool?
 }
 
 struct CoreReasoningEffortCapabilities: Decodable, Equatable {
@@ -283,8 +381,33 @@ struct CoreConnection {
     }
 
     func clearCache() async throws -> Int64 {
-        struct ClearResp: Decodable { let freedBytes: Int64 }
-        return try await decode(ClearResp.self, from: request("v1/cache/clear", method: "POST", admin: true).0).freedBytes
+        try await clearCache(scope: "all", includePinned: false).freedBytes
+    }
+
+    func clearCache(scope: String, includePinned: Bool = false) async throws -> CoreCacheClearResult {
+        let payload: [String: Any] = [
+            "scope": scope,
+            "include_pinned": includePinned,
+        ]
+        let body = try JSONSerialization.data(withJSONObject: payload)
+        return try await decode(
+            CoreCacheClearResult.self,
+            from: request("v1/cache/clear", method: "POST", body: body, admin: true).0
+        )
+    }
+
+    func reapCache() async throws -> CoreCacheReapResponse {
+        try await decode(
+            CoreCacheReapResponse.self,
+            from: request("v1/cache/reap", method: "POST", body: Data("{}".utf8), admin: true).0
+        )
+    }
+
+    func storageVolumes() async throws -> CoreStorageVolumesResponse {
+        try await decode(
+            CoreStorageVolumesResponse.self,
+            from: request("v1/storage/volumes", method: "GET", admin: true).0
+        )
     }
 
     func loadModel(modelOverlay: [String: Any], defaults: [String: Any], replace: Bool = false) async throws -> CoreModelTransition {

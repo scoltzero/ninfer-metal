@@ -1,5 +1,6 @@
 #include "serve/config.h"
 
+#include "nvme_kv_tier.h"
 #include "omlx_m5/artifact.h"
 #include "omlx_m5/model_config.h"
 #include "omlx_m5/mtp_forward.h"
@@ -10,7 +11,10 @@
 
 #ifdef __APPLE__
 #include <mach-o/dyld.h>
+#include <sys/mount.h>
+#include <sys/stat.h>
 #endif
+#include <unistd.h>
 
 #include <algorithm>
 #include <charconv>
@@ -140,6 +144,19 @@ std::uint32_t parse_u32_arg(std::string_view value,
   return parsed;
 }
 
+std::uint64_t parse_u64_arg(std::string_view value,
+                            std::string_view flag_name) {
+  std::uint64_t parsed = 0;
+  const auto [end, ec] =
+      std::from_chars(value.data(), value.data() + value.size(), parsed);
+  if (ec != std::errc{} || end != value.data() + value.size()) {
+    throw std::invalid_argument(std::string(flag_name) +
+                                " expects an unsigned 64-bit integer, got: " +
+                                std::string(value));
+  }
+  return parsed;
+}
+
 double parse_double_arg(std::string_view value, std::string_view flag_name) {
   std::string copy(value);
   std::size_t consumed = 0;
@@ -155,6 +172,293 @@ double parse_double_arg(std::string_view value, std::string_view flag_name) {
                                 " expects a finite number, got: " + copy);
   }
   return parsed;
+}
+
+[[nodiscard]] bool is_auto_kvmem_gb(double v) noexcept {
+  return std::fabs(v + 1.0) <= 1e-9;
+}
+
+double parse_kvmem_disk_gb_arg(std::string_view value,
+                               std::string_view flag_name) {
+  std::string lower;
+  lower.reserve(value.size());
+  for (unsigned char ch : value) {
+    if (!std::isspace(ch)) {
+      lower.push_back(static_cast<char>(std::tolower(ch)));
+    }
+  }
+  if (lower == "auto") {
+    return -1.0;
+  }
+  const double v = parse_double_arg(value, flag_name);
+  if (!is_auto_kvmem_gb(v) && v < 0.0) {
+    throw std::invalid_argument(std::string(flag_name) +
+                                " must be -1 (auto) or finite >= 0");
+  }
+  return is_auto_kvmem_gb(v) ? -1.0 : v;
+}
+
+void read_toml_optional_kvmem_disk_gb(const toml::table &tbl,
+                                      std::string_view key,
+                                      std::optional<double> &target) {
+  if (const auto *node = tbl.get(key)) {
+    if (const auto s = node->value<std::string>()) {
+      target = parse_kvmem_disk_gb_arg(*s, key);
+    } else if (const auto d = node->value<double>()) {
+      if (!std::isfinite(*d) || (!is_auto_kvmem_gb(*d) && *d < 0.0)) {
+        throw std::invalid_argument("TOML key '" + std::string(key) +
+                                    "' must be -1 (auto) or finite >= 0");
+      }
+      target = is_auto_kvmem_gb(*d) ? -1.0 : *d;
+    } else if (const auto i = node->value<std::int64_t>()) {
+      const double dv = static_cast<double>(*i);
+      if (!is_auto_kvmem_gb(dv) && dv < 0.0) {
+        throw std::invalid_argument("TOML key '" + std::string(key) +
+                                    "' must be -1 (auto) or finite >= 0");
+      }
+      target = is_auto_kvmem_gb(dv) ? -1.0 : dv;
+    } else {
+      throw std::invalid_argument("TOML key '" + std::string(key) +
+                                  "' must be -1, \"auto\", or a number >= 0");
+    }
+  }
+}
+
+void read_toml_kvmem_disk_gb(const toml::table &tbl, std::string_view key,
+                             double &target, bool *was_set = nullptr) {
+  std::optional<double> parsed;
+  read_toml_optional_kvmem_disk_gb(tbl, key, parsed);
+  if (parsed.has_value()) {
+    target = *parsed;
+    if (was_set != nullptr) {
+      *was_set = true;
+    }
+  }
+}
+
+void read_toml_u64(const toml::table &tbl, std::string_view key,
+                   std::uint64_t &target, std::string_view section) {
+  if (const auto *node = tbl.get(key)) {
+    const auto v = node->value<std::int64_t>();
+    if (!v.has_value() || *v < 0) {
+      throw std::invalid_argument(std::string(section) + "." +
+                                  std::string(key) +
+                                  " must be a non-negative integer");
+    }
+    target = static_cast<std::uint64_t>(*v);
+  }
+}
+
+std::string parse_ssd_cache_mode_str(std::string_view value,
+                                     std::string_view source) {
+  std::string out;
+  out.reserve(value.size());
+  for (unsigned char ch : value) {
+    if (!std::isspace(ch)) {
+      out.push_back(static_cast<char>(std::tolower(ch)));
+    }
+  }
+  if (out != "auto" && out != "manual" && out != "off") {
+    throw std::invalid_argument(std::string(source) +
+                                " must be auto, manual, or off, got: " +
+                                std::string(value));
+  }
+  return out;
+}
+
+std::vector<SsdCacheVolumeConfig>
+parse_ssd_cache_volumes_json_str(std::string_view json_str,
+                                 std::string_view source) {
+  const nlohmann::json arr = nlohmann::json::parse(json_str);
+  if (!arr.is_array()) {
+    throw std::invalid_argument(std::string(source) + " must be a JSON array");
+  }
+  std::vector<SsdCacheVolumeConfig> out;
+  out.reserve(arr.size());
+  for (std::size_t i = 0; i < arr.size(); ++i) {
+    const auto &item = arr[i];
+    if (!item.is_object() || !item.contains("path") ||
+        !item.at("path").is_string()) {
+      throw std::invalid_argument(std::string(source) +
+                                  " elements must be objects with string 'path'");
+    }
+    SsdCacheVolumeConfig vol;
+    vol.path = item.at("path").get<std::string>();
+    if (vol.path.empty()) {
+      throw std::invalid_argument(std::string(source) +
+                                  " volume 'path' cannot be empty");
+    }
+    vol.priority = item.contains("priority") && item.at("priority").is_number_integer()
+                       ? static_cast<std::uint32_t>(
+                             std::max<std::int64_t>(0, item.at("priority").get<std::int64_t>()))
+                       : static_cast<std::uint32_t>(i);
+    vol.enabled = item.value("enabled", true);
+    if (item.contains("max_gb") && !item.at("max_gb").is_null()) {
+      if (item.at("max_gb").is_string()) {
+        std::string s = item.at("max_gb").get<std::string>();
+        std::string lower;
+        for (unsigned char ch : s) {
+          if (!std::isspace(ch)) {
+            lower.push_back(static_cast<char>(std::tolower(ch)));
+          }
+        }
+        if (lower != "auto") {
+          const double d = parse_double_arg(s, source);
+          if (d < 0.0) {
+            throw std::invalid_argument(std::string(source) +
+                                        " volume max_gb must be >= 0");
+          }
+          vol.max_gb = d;
+        }
+      } else if (item.at("max_gb").is_number()) {
+        const double d = item.at("max_gb").get<double>();
+        if (!std::isfinite(d) || (!is_auto_kvmem_gb(d) && d < 0.0)) {
+          throw std::invalid_argument(std::string(source) +
+                                      " volume max_gb must be finite >= 0");
+        }
+        if (d >= 0.0) {
+          vol.max_gb = d;
+        }
+      } else {
+        throw std::invalid_argument(std::string(source) +
+                                    " volume max_gb must be a number or null");
+      }
+    }
+    out.push_back(std::move(vol));
+  }
+  return out;
+}
+
+SsdCacheVolumeConfig parse_ssd_cache_volume_toml(const toml::table &entry,
+                                                 std::uint32_t default_priority,
+                                                 std::string_view section) {
+  SsdCacheVolumeConfig vol;
+  if (const auto v = entry["path"].value<std::string>()) {
+    vol.path = *v;
+  } else {
+    throw std::invalid_argument(std::string(section) +
+                                " entry requires string 'path'");
+  }
+  if (vol.path.empty()) {
+    throw std::invalid_argument(std::string(section) +
+                                ".path cannot be empty");
+  }
+  vol.priority = default_priority;
+  if (const auto p = entry["priority"].value<std::int64_t>()) {
+    if (*p < 0 ||
+        *p > static_cast<std::int64_t>(
+                 std::numeric_limits<std::uint32_t>::max())) {
+      throw std::invalid_argument(std::string(section) +
+                                  ".priority must be a non-negative u32");
+    }
+    vol.priority = static_cast<std::uint32_t>(*p);
+  }
+  vol.enabled = true;
+  if (const auto e = entry["enabled"].value<bool>()) {
+    vol.enabled = *e;
+  }
+  if (const auto *mg = entry.get("max_gb")) {
+    if (const auto s = mg->value<std::string>()) {
+      std::string lower;
+      for (unsigned char ch : *s) {
+        if (!std::isspace(ch)) {
+          lower.push_back(static_cast<char>(std::tolower(ch)));
+        }
+      }
+      if (lower != "auto") {
+        const double d = parse_double_arg(*s, section);
+        if (d < 0.0) {
+          throw std::invalid_argument(std::string(section) +
+                                      ".max_gb must be >= 0");
+        }
+        vol.max_gb = d;
+      }
+    } else if (const auto d = mg->value<double>()) {
+      if (!std::isfinite(*d) || (!is_auto_kvmem_gb(*d) && *d < 0.0)) {
+        throw std::invalid_argument(std::string(section) +
+                                    ".max_gb must be finite >= 0");
+      }
+      if (*d >= 0.0) {
+        vol.max_gb = *d;
+      }
+    } else if (const auto i = mg->value<std::int64_t>()) {
+      const double dv = static_cast<double>(*i);
+      if (!is_auto_kvmem_gb(dv) && dv < 0.0) {
+        throw std::invalid_argument(std::string(section) +
+                                    ".max_gb must be >= 0");
+      }
+      if (dv >= 0.0) {
+        vol.max_gb = dv;
+      }
+    } else {
+      throw std::invalid_argument(std::string(section) +
+                                  ".max_gb must be a number");
+    }
+  }
+  return vol;
+}
+
+std::filesystem::path
+nearest_existing_ancestor_path(std::filesystem::path p) noexcept {
+  std::error_code ec;
+  while (!p.empty()) {
+    if (std::filesystem::exists(p, ec)) {
+      return p;
+    }
+    const auto parent = p.parent_path();
+    if (parent == p) {
+      break;
+    }
+    p = parent;
+  }
+  return std::filesystem::path("/");
+}
+
+struct NormalizedVolumeTarget {
+  std::string cache_root;
+  std::string mount_point;
+  bool is_internal = true;
+};
+
+NormalizedVolumeTarget
+normalize_volume_target_path(const std::string &raw_path) {
+  std::string expanded = expand_user_path(raw_path);
+  while (expanded.size() > 1U && expanded.back() == '/') {
+    expanded.pop_back();
+  }
+  if (expanded.empty() || expanded == "/") {
+    return NormalizedVolumeTarget{
+        .cache_root = expand_user_path("~/Library/Caches/miv/kvmem"),
+        .mount_point = "/",
+        .is_internal = true,
+    };
+  }
+  if (expanded == "/Volumes") {
+    return NormalizedVolumeTarget{
+        .cache_root = "/Volumes",
+        .mount_point = "/Volumes",
+        .is_internal = false,
+    };
+  }
+  if (expanded.starts_with("/Volumes/")) {
+    const std::size_t rest_pos = std::string_view("/Volumes/").size();
+    const std::size_t slash = expanded.find('/', rest_pos);
+    const std::string mount_point =
+        (slash == std::string::npos) ? expanded : expanded.substr(0, slash);
+    const std::string cache_root =
+        (slash == std::string::npos) ? (mount_point + "/miv-kvcache")
+                                     : expanded;
+    return NormalizedVolumeTarget{
+        .cache_root = cache_root,
+        .mount_point = mount_point,
+        .is_internal = false,
+    };
+  }
+  return NormalizedVolumeTarget{
+      .cache_root = expanded,
+      .mount_point = "/",
+      .is_internal = true,
+  };
 }
 
 bool dir_has_metallib(const std::filesystem::path &dir) {
@@ -392,8 +696,10 @@ void validate_kv_accel_fields(KvAccelMode mode,
       actkv_lrfu_decay > 1.0) {
     throw std::invalid_argument("actkv_lrfu_decay must be finite and in (0, 1]");
   }
-  if (!std::isfinite(kvmem_disk_gb) || kvmem_disk_gb < 0.0) {
-    throw std::invalid_argument("kvmem_disk_gb must be finite and >= 0");
+  if (!std::isfinite(kvmem_disk_gb) ||
+      (!is_auto_kvmem_gb(kvmem_disk_gb) && kvmem_disk_gb < 0.0)) {
+    throw std::invalid_argument(
+        "kvmem_disk_gb must be -1 (auto) or finite >= 0");
   }
   const KvAccelConfig kv_cfg{
       .mode = mode,
@@ -403,7 +709,7 @@ void validate_kv_accel_fields(KvAccelMode mode,
       .actkv_adaptive_budget = actkv_adaptive_budget,
       .actkv_lrfu_decay = static_cast<float>(actkv_lrfu_decay),
       .kvmem_disk_path = kvmem_disk_path,
-      .kvmem_disk_gb = kvmem_disk_gb,
+      .kvmem_disk_gb = is_auto_kvmem_gb(kvmem_disk_gb) ? 0.0 : kvmem_disk_gb,
       .kvmem_recall_top_pages = kvmem_recall_top_pages,
   };
   check_kv_accel_config(kv_cfg);
@@ -492,8 +798,10 @@ void validate_sidecar_override(const SidecarModelOverride &ov,
     throw std::invalid_argument("actkv_lrfu_decay must be finite and in (0, 1]");
   }
   if (ov.kvmem_disk_gb.has_value() &&
-      (!std::isfinite(*ov.kvmem_disk_gb) || *ov.kvmem_disk_gb < 0.0)) {
-    throw std::invalid_argument("kvmem_disk_gb must be finite and >= 0");
+      (!std::isfinite(*ov.kvmem_disk_gb) ||
+       (!is_auto_kvmem_gb(*ov.kvmem_disk_gb) && *ov.kvmem_disk_gb < 0.0))) {
+    throw std::invalid_argument(
+        "kvmem_disk_gb must be -1 (auto) or finite >= 0");
   }
   if (ov.kv_accel_mode.has_value() && kv_accel_uses_actkv(*ov.kv_accel_mode) &&
       ov.actkv_budget_tokens.has_value() && *ov.actkv_budget_tokens > 0U &&
@@ -713,11 +1021,32 @@ void validate_serve_config(const ServeConfig &config) {
     (void)id;
     validate_sidecar_override(ov, "models");
   }
+  const std::string normalized_ssd_mode =
+      parse_ssd_cache_mode_str(config.ssd_cache_mode, "ssd_cache_mode");
+  for (const auto &v : config.ssd_cache_volumes) {
+    if (v.path.empty()) {
+      throw std::invalid_argument("ssd_cache_volumes[].path cannot be empty");
+    }
+    if (v.max_gb.has_value() &&
+        (!std::isfinite(*v.max_gb) || *v.max_gb < 0.0)) {
+      throw std::invalid_argument(
+          "ssd_cache_volumes[].max_gb must be finite and >= 0");
+    }
+    if (normalized_ssd_mode == "manual" && v.enabled && !v.max_gb.has_value()) {
+      throw std::invalid_argument(
+          "ssd_cache_volumes[].max_gb is required for enabled volumes when "
+          "ssd_cache_mode='manual'");
+    }
+  }
+  const SsdCachePoolPlan pool_plan = resolve_ssd_cache_pool_plan(config);
   for (const auto &m : config.models) {
     validate_model_config(m);
+    validate_model_kvmem_against_pool(m, pool_plan);
   }
   if (config.models.empty() && !config.model_dir.empty()) {
-    validate_model_config(default_model_from_serve_config(config, true));
+    const auto def_model = default_model_from_serve_config(config, true);
+    validate_model_config(def_model);
+    validate_model_kvmem_against_pool(def_model, pool_plan);
   }
 }
 
@@ -1139,6 +1468,9 @@ void expand_serve_config_paths(ServeConfig &config) {
   for (auto &m : config.models) {
     expand_model_paths(m);
   }
+  for (auto &v : config.ssd_cache_volumes) {
+    v.path = expand_user_path(v.path);
+  }
 }
 
 std::optional<std::filesystem::path>
@@ -1556,7 +1888,7 @@ SidecarModelOverride parse_sidecar_model_override(const toml::table &entry,
   if (const auto v = read_toml_optional_string(entry, "kvmem_disk_path")) {
     ov.kvmem_disk_path = *v;
   }
-  read_toml_optional_double(entry, "kvmem_disk_gb", ov.kvmem_disk_gb);
+  read_toml_optional_kvmem_disk_gb(entry, "kvmem_disk_gb", ov.kvmem_disk_gb);
   read_toml_optional_u32(entry, "kvmem_recall_top_pages",
                          ov.kvmem_recall_top_pages, section);
   if (const auto v = read_toml_optional_string(entry, "rope_scaling_mode")) {
@@ -2470,9 +2802,19 @@ void apply_serve_toml_table(const toml::table &tbl, ServeConfig &config,
     if (const auto v = read_toml_optional_string(*engine, "kvmem_disk_path")) {
       config.kvmem_disk_path = *v;
     }
-    read_toml_double(*engine, "kvmem_disk_gb", config.kvmem_disk_gb);
+    read_toml_kvmem_disk_gb(*engine, "kvmem_disk_gb", config.kvmem_disk_gb);
     read_toml_u32(*engine, "kvmem_recall_top_pages",
                   config.kvmem_recall_top_pages, "TOML engine");
+    if (const auto v = read_toml_optional_string(*engine, "ssd_cache_mode")) {
+      config.ssd_cache_mode =
+          parse_ssd_cache_mode_str(*v, "TOML engine.ssd_cache_mode");
+    }
+    read_toml_u64(*engine, "kv_hot_idle_demote_seconds",
+                  config.kv_hot_idle_demote_seconds, "TOML engine");
+    read_toml_u64(*engine, "kv_cold_ttl_seconds",
+                  config.kv_cold_ttl_seconds, "TOML engine");
+    read_toml_bool_or_on_off(*engine, "kv_cold_ttl_include_pinned",
+                             config.kv_cold_ttl_include_pinned);
     if (const auto v = read_toml_optional_string(*engine, "rope_scaling_mode")) {
       config.rope_scaling_mode =
           parse_serve_rope_scaling_mode(*v, "TOML engine.rope_scaling_mode");
@@ -2486,6 +2828,42 @@ void apply_serve_toml_table(const toml::table &tbl, ServeConfig &config,
     read_toml_double(*engine, "rope_yarn_beta_slow",
                      config.rope_yarn_beta_slow);
     read_toml_double(*engine, "rope_yarn_mscale", config.rope_yarn_mscale);
+  }
+
+  if (const auto *ssd_cache = tbl["ssd_cache"].as_table()) {
+    if (const auto v = read_toml_optional_string(*ssd_cache, "mode")) {
+      config.ssd_cache_mode =
+          parse_ssd_cache_mode_str(*v, "TOML ssd_cache.mode");
+    } else if (const auto v2 =
+                   read_toml_optional_string(*ssd_cache, "ssd_cache_mode")) {
+      config.ssd_cache_mode =
+          parse_ssd_cache_mode_str(*v2, "TOML ssd_cache.ssd_cache_mode");
+    }
+    read_toml_u64(*ssd_cache, "kv_hot_idle_demote_seconds",
+                  config.kv_hot_idle_demote_seconds, "TOML ssd_cache");
+    read_toml_u64(*ssd_cache, "kv_cold_ttl_seconds",
+                  config.kv_cold_ttl_seconds, "TOML ssd_cache");
+    read_toml_bool_or_on_off(*ssd_cache, "kv_cold_ttl_include_pinned",
+                             config.kv_cold_ttl_include_pinned);
+  }
+
+  if (const auto *vols_node = tbl.get("ssd_cache_volumes")) {
+    const auto *vols_arr = vols_node->as_array();
+    if (vols_arr == nullptr) {
+      throw std::invalid_argument(
+          "TOML 'ssd_cache_volumes' must be an array of tables ([[ssd_cache_volumes]])");
+    }
+    config.ssd_cache_volumes.clear();
+    std::uint32_t default_prio = 0U;
+    for (const auto &item : *vols_arr) {
+      const auto *entry = item.as_table();
+      if (entry == nullptr) {
+        throw std::invalid_argument(
+            "TOML [[ssd_cache_volumes]] elements must be tables");
+      }
+      config.ssd_cache_volumes.push_back(parse_ssd_cache_volume_toml(
+          *entry, default_prio++, "TOML [[ssd_cache_volumes]]"));
+    }
   }
 
   if (const auto *spec = tbl["speculative"].as_table()) {
@@ -2626,7 +3004,7 @@ void apply_serve_toml_table(const toml::table &tbl, ServeConfig &config,
     if (const auto v = read_toml_optional_string(*sidecar, "kvmem_disk_path")) {
       config.kvmem_disk_path = *v;
     }
-    read_toml_double(*sidecar, "kvmem_disk_gb", config.kvmem_disk_gb);
+    read_toml_kvmem_disk_gb(*sidecar, "kvmem_disk_gb", config.kvmem_disk_gb);
     read_toml_u32(*sidecar, "kvmem_recall_top_pages",
                   config.kvmem_recall_top_pages, "TOML sidecar");
     if (const auto v =
@@ -2876,8 +3254,8 @@ void apply_serve_toml_table(const toml::table &tbl, ServeConfig &config,
       m.kvmem_disk_path = *v;
       m.kvmem_disk_path_explicit = true;
     }
-    read_toml_double(entry, "kvmem_disk_gb", m.kvmem_disk_gb,
-                     &m.kvmem_disk_gb_explicit);
+    read_toml_kvmem_disk_gb(entry, "kvmem_disk_gb", m.kvmem_disk_gb,
+                            &m.kvmem_disk_gb_explicit);
     read_toml_u32(entry, "kvmem_recall_top_pages", m.kvmem_recall_top_pages,
                   section, &m.kvmem_recall_top_pages_explicit);
     if (const auto v = read_toml_optional_string(entry, "rope_scaling_mode")) {
@@ -3120,6 +3498,13 @@ std::string serialize_serve_config_to_toml(const ServeConfig &config) {
         << "\n";
   }
   out << "kvmem_disk_gb = " << config.kvmem_disk_gb << "\n";
+  out << "ssd_cache_mode = " << escape_toml_string(config.ssd_cache_mode)
+      << "\n";
+  out << "kv_hot_idle_demote_seconds = " << config.kv_hot_idle_demote_seconds
+      << "\n";
+  out << "kv_cold_ttl_seconds = " << config.kv_cold_ttl_seconds << "\n";
+  out << "kv_cold_ttl_include_pinned = "
+      << (config.kv_cold_ttl_include_pinned ? "true" : "false") << "\n";
   out << "rope_scaling_mode = "
       << escape_toml_string(rope_scaling_mode_to_string(config.rope_scaling_mode))
       << "\n";
@@ -3131,6 +3516,16 @@ std::string serialize_serve_config_to_toml(const ServeConfig &config) {
     out << "\n[engine.thinking_effort_budgets]\n";
     for (const auto &[tier, budget] : config.thinking_effort_budgets) {
       out << tier << " = " << budget << "\n";
+    }
+  }
+
+  for (const auto &vol : config.ssd_cache_volumes) {
+    out << "\n[[ssd_cache_volumes]]\n";
+    out << "path = " << escape_toml_string(vol.path) << "\n";
+    out << "priority = " << vol.priority << "\n";
+    out << "enabled = " << (vol.enabled ? "true" : "false") << "\n";
+    if (vol.max_gb.has_value()) {
+      out << "max_gb = " << *vol.max_gb << "\n";
     }
   }
 
@@ -3201,6 +3596,13 @@ std::string serialize_serve_config_to_toml(const ServeConfig &config) {
       out << "kv_accel_mode = "
           << escape_toml_string(kv_accel_mode_to_string(m.kv_accel_mode))
           << "\n";
+      if (m.kvmem_disk_gb_explicit || !is_auto_kvmem_gb(m.kvmem_disk_gb)) {
+        out << "kvmem_disk_gb = " << m.kvmem_disk_gb << "\n";
+      }
+      if (!m.kvmem_disk_path.empty()) {
+        out << "kvmem_disk_path = " << escape_toml_string(m.kvmem_disk_path)
+            << "\n";
+      }
       out << "rope_scaling_mode = "
           << escape_toml_string(rope_scaling_mode_to_string(m.rope_scaling_mode))
           << "\n";
@@ -3430,8 +3832,32 @@ ServeConfig parse_serve_config(int argc, char **argv) {
     env_kv_accel.kvmem_disk_path = true;
   }
   if (const char *env = std::getenv("NINFER_KVMEM_DISK_GB"); env && *env) {
-    config.kvmem_disk_gb = parse_double_arg(env, "NINFER_KVMEM_DISK_GB");
+    config.kvmem_disk_gb = parse_kvmem_disk_gb_arg(env, "NINFER_KVMEM_DISK_GB");
     env_kv_accel.kvmem_disk_gb = true;
+  }
+  if (const char *env = std::getenv("NINFER_SSD_CACHE_MODE"); env && *env) {
+    config.ssd_cache_mode =
+        parse_ssd_cache_mode_str(env, "NINFER_SSD_CACHE_MODE");
+  }
+  if (const char *env = std::getenv("NINFER_SSD_CACHE_VOLUMES_JSON");
+      env && *env) {
+    config.ssd_cache_volumes =
+        parse_ssd_cache_volumes_json_str(env, "NINFER_SSD_CACHE_VOLUMES_JSON");
+  }
+  if (const char *env = std::getenv("NINFER_KV_HOT_IDLE_DEMOTE_SECONDS");
+      env && *env) {
+    config.kv_hot_idle_demote_seconds =
+        parse_u64_arg(env, "NINFER_KV_HOT_IDLE_DEMOTE_SECONDS");
+  }
+  if (const char *env = std::getenv("NINFER_KV_COLD_TTL_SECONDS");
+      env && *env) {
+    config.kv_cold_ttl_seconds =
+        parse_u64_arg(env, "NINFER_KV_COLD_TTL_SECONDS");
+  }
+  if (const char *env = std::getenv("NINFER_KV_COLD_TTL_INCLUDE_PINNED");
+      env && *env) {
+    config.kv_cold_ttl_include_pinned =
+        parse_on_off(env, "NINFER_KV_COLD_TTL_INCLUDE_PINNED");
   }
   if (const char *env = std::getenv("NINFER_KVMEM_RECALL_TOP_PAGES");
       env && *env) {
@@ -3819,9 +4245,22 @@ ServeConfig parse_serve_config(int argc, char **argv) {
       cli_overrides.kvmem_disk_path = true;
       config.cli_kvmem_disk_path_override = true;
     } else if (flag == "--kvmem-disk-gb") {
-      config.kvmem_disk_gb = parse_double_arg(next_val(), flag);
+      config.kvmem_disk_gb = parse_kvmem_disk_gb_arg(next_val(), flag);
       cli_overrides.kvmem_disk_gb = true;
       config.cli_kvmem_disk_gb_override = true;
+    } else if (flag == "--ssd-cache-mode") {
+      config.ssd_cache_mode = parse_ssd_cache_mode_str(next_val(), flag);
+    } else if (flag == "--ssd-cache-volumes-json") {
+      config.ssd_cache_volumes =
+          parse_ssd_cache_volumes_json_str(next_val(), flag);
+    } else if (flag == "--kv-hot-idle-demote-seconds") {
+      config.kv_hot_idle_demote_seconds = parse_u64_arg(next_val(), flag);
+    } else if (flag == "--kv-cold-ttl-seconds") {
+      config.kv_cold_ttl_seconds = parse_u64_arg(next_val(), flag);
+    } else if (flag == "--kv-cold-ttl-include-pinned") {
+      config.kv_cold_ttl_include_pinned = true;
+    } else if (flag == "--no-kv-cold-ttl-include-pinned") {
+      config.kv_cold_ttl_include_pinned = false;
     } else if (flag == "--kvmem-recall-top-pages") {
       config.kvmem_recall_top_pages = parse_u32_arg(next_val(), flag);
       cli_overrides.kvmem_recall_top_pages = true;
@@ -4336,6 +4775,298 @@ PrefillAneMode configured_prefill_ane_mode(const ModelServeConfig &m) noexcept {
       m.prefill_ane_mode, m.prefill_ane_offload || m.prefill_engine == "nax_ane");
 }
 
+double compute_recommended_auto_ssd_gb(std::uint64_t available_bytes,
+                                       std::uint64_t total_bytes,
+                                       bool is_internal) noexcept {
+  (void)total_bytes;
+  if (const char *test_override = std::getenv("OMLX_M5_TEST_SSD_AUTO_GB");
+      test_override != nullptr && *test_override != '\0') {
+    std::size_t consumed = 0;
+    try {
+      const double val = std::stod(test_override, &consumed);
+      if (consumed > 0 && std::isfinite(val) && val >= 0.0) {
+        return val;
+      }
+    } catch (...) {
+    }
+  }
+  constexpr double kBytesPerGiB = static_cast<double>(1ULL << 30);
+  const double avail_gb = static_cast<double>(available_bytes) / kBytesPerGiB;
+  const double headroom = is_internal ? 32.0 : 16.0;
+  const double ratio = is_internal ? 0.15 : 0.25;
+  const double cap = is_internal ? 128.0 : 512.0;
+  double rec =
+      std::clamp(std::min(avail_gb * ratio, std::max(0.0, avail_gb - headroom)),
+                 0.0, cap);
+  if (rec >= 2.0) {
+    rec = std::floor(rec);
+  } else {
+    rec = std::floor(rec * 10.0) / 10.0;
+  }
+  return std::max(0.0, rec);
+}
+
+std::vector<DetectedStorageVolume> detect_local_storage_volumes() {
+  std::vector<DetectedStorageVolume> out;
+  std::unordered_set<std::string> seen_mounts;
+
+  // Always report the internal startup volume ('/') using ~/Library/Caches/miv/kvmem.
+  {
+    const std::string internal_cache =
+        expand_user_path("~/Library/Caches/miv/kvmem");
+    const std::filesystem::path probe =
+        nearest_existing_ancestor_path(internal_cache);
+    std::error_code ec;
+    const auto sp = std::filesystem::space(probe, ec);
+    const std::uint64_t total_b = ec ? 0ULL : static_cast<std::uint64_t>(sp.capacity);
+    const std::uint64_t avail_b =
+        ec ? 0ULL : static_cast<std::uint64_t>(sp.available);
+    const bool writable =
+        (::access(probe.c_str(), W_OK | X_OK) == 0);
+    out.push_back(DetectedStorageVolume{
+        .id = "/",
+        .name = "Macintosh HD",
+        .mount_point = "/",
+        .default_cache_path = internal_cache,
+        .is_internal = true,
+        .mounted = true,
+        .writable = writable,
+        .total_bytes = total_b,
+        .available_bytes = avail_b,
+        .recommended_auto_gb =
+            compute_recommended_auto_ssd_gb(avail_b, total_b, true),
+    });
+    seen_mounts.insert("/");
+  }
+
+#ifdef __APPLE__
+  struct statfs *mounts = nullptr;
+  const int count = ::getmntinfo(&mounts, MNT_NOWAIT);
+  if (count > 0 && mounts != nullptr) {
+    for (int i = 0; i < count; ++i) {
+      const std::string mount_pt(mounts[i].f_mntonname);
+      if (!mount_pt.starts_with("/Volumes/")) {
+        continue;
+      }
+      if (mount_pt == "/Volumes" ||
+          mount_pt.starts_with("/Volumes/.") ||
+          mount_pt.find("TimeMachine") != std::string::npos ||
+          mount_pt.find(".timemachine") != std::string::npos) {
+        continue;
+      }
+      if ((mounts[i].f_flags & MNT_LOCAL) == 0 ||
+          (mounts[i].f_flags & MNT_RDONLY) != 0) {
+        continue;
+      }
+      std::string fstype(mounts[i].f_fstypename);
+      for (char &ch : fstype) {
+        ch = static_cast<char>(std::tolower(static_cast<unsigned char>(ch)));
+      }
+      if (fstype != "apfs" && fstype != "hfs" && fstype != "exfat" &&
+          fstype != "msdos" && fstype != "ntfs" && fstype != "ufs") {
+        continue;
+      }
+      struct stat st {};
+      if (::lstat(mount_pt.c_str(), &st) != 0 || S_ISLNK(st.st_mode)) {
+        continue;
+      }
+      if (::access(mount_pt.c_str(), W_OK | X_OK) != 0) {
+        continue;
+      }
+      if (!seen_mounts.insert(mount_pt).second) {
+        continue;
+      }
+      std::error_code ec;
+      const auto sp = std::filesystem::space(mount_pt, ec);
+      const std::uint64_t total_b =
+          ec ? 0ULL : static_cast<std::uint64_t>(sp.capacity);
+      const std::uint64_t avail_b =
+          ec ? 0ULL : static_cast<std::uint64_t>(sp.available);
+      std::string vol_name =
+          std::filesystem::path(mount_pt).filename().string();
+      if (vol_name.empty()) {
+        vol_name = mount_pt;
+      }
+      out.push_back(DetectedStorageVolume{
+          .id = mount_pt,
+          .name = std::move(vol_name),
+          .mount_point = mount_pt,
+          .default_cache_path = mount_pt + "/miv-kvcache",
+          .is_internal = false,
+          .mounted = true,
+          .writable = true,
+          .total_bytes = total_b,
+          .available_bytes = avail_b,
+          .recommended_auto_gb =
+              compute_recommended_auto_ssd_gb(avail_b, total_b, false),
+      });
+    }
+  }
+#endif
+
+  if (out.size() > 1U) {
+    std::sort(out.begin() + 1, out.end(),
+              [](const DetectedStorageVolume &a,
+                 const DetectedStorageVolume &b) {
+                return a.name < b.name;
+              });
+  }
+  return out;
+}
+
+SsdCachePoolPlan resolve_ssd_cache_pool_plan(const ServeConfig &config) {
+  SsdCachePoolPlan plan;
+  plan.mode =
+      parse_ssd_cache_mode_str(config.ssd_cache_mode, "ssd_cache_mode");
+  plan.hot_idle_demote_seconds = config.kv_hot_idle_demote_seconds;
+  plan.cold_ttl_seconds = config.kv_cold_ttl_seconds;
+  plan.cold_ttl_include_pinned = config.kv_cold_ttl_include_pinned;
+  if (plan.mode == "off") {
+    return plan;
+  }
+
+  std::vector<SsdCacheVolumeConfig> specs;
+  if (!config.ssd_cache_volumes.empty()) {
+    specs = config.ssd_cache_volumes;
+    std::stable_sort(specs.begin(), specs.end(),
+                     [](const SsdCacheVolumeConfig &a,
+                        const SsdCacheVolumeConfig &b) {
+                       return a.priority < b.priority;
+                     });
+  } else if (plan.mode == "manual") {
+    if (!config.kvmem_disk_path.empty() || config.kvmem_disk_gb >= 0.0) {
+      specs.push_back(SsdCacheVolumeConfig{
+          .path = config.kvmem_disk_path.empty() ? std::string("/")
+                                                 : config.kvmem_disk_path,
+          .priority = 0U,
+          .enabled = true,
+          .max_gb = config.kvmem_disk_gb >= 0.0
+                        ? std::optional<double>(config.kvmem_disk_gb)
+                        : std::nullopt,
+      });
+    }
+  } else {
+    // Auto mode default: only use internal volume (unless user opted into extra drives).
+    specs.push_back(SsdCacheVolumeConfig{
+        .path = config.kvmem_disk_path.empty() ? std::string("/")
+                                               : config.kvmem_disk_path,
+        .priority = 0U,
+        .enabled = true,
+        .max_gb = std::nullopt,
+    });
+  }
+
+  plan.volumes.reserve(specs.size());
+  for (std::size_t idx = 0; idx < specs.size(); ++idx) {
+    const auto &spec = specs[idx];
+    const auto target = normalize_volume_target_path(spec.path);
+    ResolvedSsdPoolVolume vol;
+    vol.cache_root = target.cache_root;
+    vol.mount_point = target.mount_point;
+    vol.priority = static_cast<std::uint32_t>(idx);
+    vol.enabled = spec.enabled;
+    vol.is_internal = target.is_internal;
+    vol.mounted = NvmeKvTier::is_volume_mounted_for_path(vol.cache_root);
+    if (!vol.mounted) {
+      vol.failure_reason = "external volume is not mounted: " + vol.mount_point;
+      vol.effective_quota_bytes = 0ULL;
+    } else {
+      const std::filesystem::path probe =
+          nearest_existing_ancestor_path(vol.cache_root);
+      std::error_code ec;
+      const auto sp = std::filesystem::space(probe, ec);
+      if (!ec) {
+        vol.total_bytes = static_cast<std::uint64_t>(sp.capacity);
+        vol.available_bytes = static_cast<std::uint64_t>(sp.available);
+      }
+      if (!vol.enabled) {
+        vol.effective_quota_bytes = 0ULL;
+      } else if (spec.max_gb.has_value()) {
+        vol.is_manual_cap = true;
+        vol.effective_quota_bytes = gb_to_bytes(*spec.max_gb);
+      } else {
+        vol.is_manual_cap = false;
+        vol.effective_quota_bytes = gb_to_bytes(compute_recommended_auto_ssd_gb(
+            vol.available_bytes, vol.total_bytes, vol.is_internal));
+      }
+      plan.total_quota_bytes += vol.effective_quota_bytes;
+    }
+    plan.volumes.push_back(std::move(vol));
+  }
+  plan.total_quota_gb =
+      static_cast<double>(plan.total_quota_bytes) /
+      static_cast<double>(1ULL << 30);
+  return plan;
+}
+
+void validate_model_kvmem_against_pool(const ModelServeConfig &model_cfg,
+                                       const SsdCachePoolPlan &plan) {
+  if (model_cfg.kvmem_disk_gb < 0.0 ||
+      std::fabs(model_cfg.kvmem_disk_gb) <= 1e-9) {
+    return; // -1 (auto) and 0 (disabled) are always valid.
+  }
+  const std::string model_label =
+      model_cfg.id.empty() ? resolve_model_id(model_cfg) : model_cfg.id;
+  if (plan.mode == "off") {
+    throw std::invalid_argument(
+        "Model '" + model_label + "' sets kvmem_disk_gb=" +
+        std::to_string(model_cfg.kvmem_disk_gb) +
+        " GiB, but shared SSD cache pool is off (ssd_cache_mode='off'). Set "
+        "kvmem_disk_gb=-1 (auto) or 0, or enable the SSD cache pool.");
+  }
+  if (plan.total_quota_bytes == 0ULL ||
+      model_cfg.kvmem_disk_gb > plan.total_quota_gb + 1e-6) {
+    std::ostringstream oss;
+    oss << std::fixed << std::setprecision(2)
+        << "Model '" << model_label << "' kvmem_disk_gb ("
+        << model_cfg.kvmem_disk_gb << " GiB) exceeds the shared SSD cache pool "
+        << "total quota (" << plan.total_quota_gb
+        << " GiB). Lower kvmem_disk_gb, expand the shared SSD pool, or set "
+        << "kvmem_disk_gb=-1 (auto).";
+    throw std::invalid_argument(oss.str());
+  }
+}
+
+void apply_ssd_cache_pool_to_load_options(const ModelServeConfig &model_cfg,
+                                          const SsdCachePoolPlan &plan,
+                                          LoadOptions &opts) {
+  opts.kv_cold_ttl_seconds = plan.cold_ttl_seconds;
+  opts.kv_cold_ttl_include_pinned = plan.cold_ttl_include_pinned;
+  opts.kvmem_volumes.clear();
+
+  if (plan.mode == "off" ||
+      (model_cfg.kvmem_disk_gb >= 0.0 && model_cfg.kvmem_disk_gb <= 1e-9) ||
+      plan.total_quota_bytes == 0ULL) {
+    opts.kvmem_disk_gb = 0.0;
+    return;
+  }
+
+  constexpr double kBytesPerGiB = static_cast<double>(1ULL << 30);
+  const bool is_auto = model_cfg.kvmem_disk_gb < 0.0;
+  std::string first_active_root;
+  for (const auto &v : plan.volumes) {
+    const bool active = v.enabled && v.mounted && v.effective_quota_bytes > 0ULL;
+    const double vol_gb =
+        static_cast<double>(v.effective_quota_bytes) / kBytesPerGiB;
+    const double cap_gb =
+        !active ? 0.0 : (is_auto ? vol_gb : std::min(model_cfg.kvmem_disk_gb, vol_gb));
+    if (active && first_active_root.empty()) {
+      first_active_root = v.cache_root;
+    }
+    opts.kvmem_volumes.push_back(LoadOptions::NvmeVolumeSpec{
+        .disk_path = v.cache_root,
+        .disk_gb = cap_gb,
+        .priority = v.priority,
+        .enabled = v.enabled && v.mounted,
+    });
+  }
+
+  if (opts.kvmem_disk_path.empty() && !first_active_root.empty()) {
+    opts.kvmem_disk_path = first_active_root;
+  }
+  opts.kvmem_disk_gb = is_auto ? plan.total_quota_gb : model_cfg.kvmem_disk_gb;
+}
+
 LoadOptions to_load_options(const ModelServeConfig &model_cfg) {
   ModelServeConfig resolved = model_cfg;
   expand_model_paths(resolved);
@@ -4426,7 +5157,8 @@ LoadOptions to_load_options(const ModelServeConfig &model_cfg) {
   opts.actkv_adaptive_budget = resolved.actkv_adaptive_budget;
   opts.actkv_lrfu_decay = static_cast<float>(resolved.actkv_lrfu_decay);
   opts.kvmem_disk_path = resolved.kvmem_disk_path;
-  opts.kvmem_disk_gb = resolved.kvmem_disk_gb;
+  opts.kvmem_disk_gb =
+      is_auto_kvmem_gb(resolved.kvmem_disk_gb) ? 32.0 : resolved.kvmem_disk_gb;
   opts.kvmem_recall_top_pages = resolved.kvmem_recall_top_pages;
   opts.rope_scaling_mode = resolved.rope_scaling_mode;
   opts.rope_yarn_factor = resolved.rope_yarn_factor;
@@ -4662,9 +5394,19 @@ std::string format_help_string() {
       << "  --kvmem-disk-path PATH           KVMem NVMe SSD archive directory "
          "(env: NINFER_KVMEM_DISK_PATH)\n"
       << "  --kvmem-disk-gb FLOAT            KVMem NVMe quota in GiB "
-         "(default: 32; env: NINFER_KVMEM_DISK_GB)\n"
+         "(-1 or auto = shared SSD pool, default: -1; env: NINFER_KVMEM_DISK_GB)\n"
       << "  --kvmem-recall-top-pages N       Max cold pages recalled per turn "
          "(default: 16; env: NINFER_KVMEM_RECALL_TOP_PAGES)\n"
+      << "  --ssd-cache-mode MODE            Shared SSD cache pool mode: "
+         "auto|manual|off (default: auto; env: NINFER_SSD_CACHE_MODE)\n"
+      << "  --ssd-cache-volumes-json JSON    Priority-ordered SSD volume specs JSON "
+         "(env: NINFER_SSD_CACHE_VOLUMES_JSON)\n"
+      << "  --kv-hot-idle-demote-seconds N   Hot UMA -> cold SSD idle demotion "
+         "(default: 900s = 15m; 0 = off; env: NINFER_KV_HOT_IDLE_DEMOTE_SECONDS)\n"
+      << "  --kv-cold-ttl-seconds N          Cold SSD idle deletion TTL "
+         "(default: 3600s = 1h; 0 = off; env: NINFER_KV_COLD_TTL_SECONDS)\n"
+      << "  --[no-]kv-cold-ttl-include-pinned Whether cold TTL expires pinned "
+         "prefixes (default: off; env: NINFER_KV_COLD_TTL_INCLUDE_PINNED)\n"
       << "  --rope-scaling-mode MODE         RoPE context extension: "
          "off|dynamic_yarn|static_yarn (env: NINFER_ROPE_SCALING_MODE)\n"
       << "  --rope-yarn-factor FLOAT         YaRN scaling factor (0 = auto; "

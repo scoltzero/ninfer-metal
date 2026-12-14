@@ -448,6 +448,44 @@ public:
     return ok;
   }
 
+  KvCacheReapReport reap_kv_cache(const KvCacheReapRequest &request) {
+    if (worker_done_.load(std::memory_order_acquire)) {
+      return {};
+    }
+    std::future<KvCacheReapReport> future;
+    {
+      std::lock_guard lock(request_mutex_);
+      if (!accepting_ || stop_requested_ ||
+          worker_done_.load(std::memory_order_acquire)) {
+        return {};
+      }
+      PendingReap pending{.request = request};
+      future = pending.promise.get_future();
+      reap_queue_.push_back(std::move(pending));
+    }
+    request_cv_.notify_one();
+    return future.get();
+  }
+
+  KvCacheReapReport clear_cold_cache(bool include_pinned) {
+    if (worker_done_.load(std::memory_order_acquire)) {
+      return {};
+    }
+    std::future<KvCacheReapReport> future;
+    {
+      std::lock_guard lock(request_mutex_);
+      if (!accepting_ || stop_requested_ ||
+          worker_done_.load(std::memory_order_acquire)) {
+        return {};
+      }
+      PendingColdClear pending{.include_pinned = include_pinned};
+      future = pending.promise.get_future();
+      cold_clear_queue_.push_back(std::move(pending));
+    }
+    request_cv_.notify_one();
+    return future.get();
+  }
+
   void shutdown() {
     std::lock_guard shutdown_lock(shutdown_mutex_);
     {
@@ -472,13 +510,51 @@ private:
     std::promise<TrimCacheReport> promise;
   };
 
+  struct PendingReap {
+    KvCacheReapRequest request;
+    std::promise<KvCacheReapReport> promise;
+  };
+
+  struct PendingColdClear {
+    bool include_pinned = true;
+    std::promise<KvCacheReapReport> promise;
+  };
+
   struct PendingLoraReload {
     std::string lora_adapter;
     std::string lora_mode;
     std::promise<std::pair<bool, std::string>> promise;
   };
 
+  void process_pending_reaps() {
+    std::deque<PendingReap> local_reaps;
+    std::deque<PendingColdClear> local_clears;
+    {
+      std::lock_guard lock(request_mutex_);
+      if (reap_queue_.empty() && cold_clear_queue_.empty()) {
+        return;
+      }
+      local_reaps.swap(reap_queue_);
+      local_clears.swap(cold_clear_queue_);
+    }
+    for (auto &item : local_reaps) {
+      try {
+        item.promise.set_value(backend_->reap_kv_cache(item.request));
+      } catch (...) {
+        item.promise.set_value(KvCacheReapReport{});
+      }
+    }
+    for (auto &item : local_clears) {
+      try {
+        item.promise.set_value(backend_->clear_cold_cache(item.include_pinned));
+      } catch (...) {
+        item.promise.set_value(KvCacheReapReport{});
+      }
+    }
+  }
+
   void process_pending_trims() {
+    process_pending_reaps();
     std::deque<PendingTrim> local;
     std::deque<PendingLoraReload> local_reloads;
     {
@@ -512,14 +588,24 @@ private:
 
   void fail_pending_trims() {
     std::deque<PendingTrim> local;
+    std::deque<PendingReap> local_reaps;
+    std::deque<PendingColdClear> local_clears;
     std::deque<PendingLoraReload> local_reloads;
     {
       std::lock_guard lock(request_mutex_);
       local.swap(trim_queue_);
+      local_reaps.swap(reap_queue_);
+      local_clears.swap(cold_clear_queue_);
       local_reloads.swap(lora_reload_queue_);
     }
     for (auto &item : local) {
       item.promise.set_value(TrimCacheReport{});
+    }
+    for (auto &item : local_reaps) {
+      item.promise.set_value(KvCacheReapReport{});
+    }
+    for (auto &item : local_clears) {
+      item.promise.set_value(KvCacheReapReport{});
     }
     for (auto &item : local_reloads) {
       item.promise.set_value({false, "engine is shut down"});
@@ -656,6 +742,7 @@ private:
       });
     };
     for (;;) {
+      process_pending_reaps();
       process_pending_trims();
       // Step 0: Reap hard-aborted tasks in `ready` before admitting queued
       // requests so superseded/cancelled turns immediately free their physical
@@ -684,7 +771,8 @@ private:
           if (ready.empty())
             request_cv_.wait(lock, [this] {
               return stop_requested_ || !request_queue_.empty() ||
-                     !trim_queue_.empty() || !lora_reload_queue_.empty();
+                     !trim_queue_.empty() || !reap_queue_.empty() ||
+                     !cold_clear_queue_.empty() || !lora_reload_queue_.empty();
             });
           if (request_queue_.empty()) break;
           auto next = dequeue_next_request_locked([&ready](const RequestItem &pending) {
@@ -831,6 +919,8 @@ private:
   std::condition_variable request_cv_;
   std::deque<RequestItem> request_queue_;
   std::deque<PendingTrim> trim_queue_;
+  std::deque<PendingReap> reap_queue_;
+  std::deque<PendingColdClear> cold_clear_queue_;
   std::deque<PendingLoraReload> lora_reload_queue_;
   std::unordered_map<std::uint64_t, CancellationHandle> cancellations_;
   std::uint64_t next_request_id_ = 1;
@@ -920,6 +1010,14 @@ std::string Engine::gpu_fault_error() const {
 
 TrimCacheReport Engine::trim_cache(std::uint64_t target_free_bytes) {
   return impl_->trim_cache(target_free_bytes);
+}
+
+KvCacheReapReport Engine::reap_kv_cache(const KvCacheReapRequest &request) {
+  return impl_->reap_kv_cache(request);
+}
+
+KvCacheReapReport Engine::clear_cold_cache(bool include_pinned) {
+  return impl_->clear_cold_cache(include_pinned);
 }
 
 void Engine::set_scheduler_hint(const SchedulerHint &hint) {

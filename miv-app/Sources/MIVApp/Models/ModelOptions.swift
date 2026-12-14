@@ -594,7 +594,7 @@ enum MIVContextExtensionPreset: String, CaseIterable, Identifiable {
                    defaultValue: "上下文 524,288 · Dynamic YaRN（≤256K 自动 1.0x 无损）+ ActKV-Lite UMA 自适应预算。")
         case .dynamic1MKvMem:
             String(localized: "settings.miv.kv_accel.ctx_preset.dynamic_1m_kvmem.sub",
-                   defaultValue: "上下文 1,048,576 · Dynamic YaRN 自动分档 + ActKV-Lite UMA 自适应预算 + 32 GiB NVMe 冷归档。")
+                   defaultValue: "上下文 1,048,576 · Dynamic YaRN 自动分档 + ActKV-Lite UMA 自适应预算 + 自动 (共享 SSD 池) NVMe 冷归档。")
         }
     }
 
@@ -621,7 +621,7 @@ enum MIVContextExtensionPreset: String, CaseIterable, Identifiable {
             engine["actkv_sink_pages"] = "2"
             engine["actkv_adaptive_budget"] = "true"
             engine["actkv_lrfu_decay"] = "0.95"
-            engine["kvmem_disk_gb"] = "32"
+            engine["kvmem_disk_gb"] = "-1"
             engine["kvmem_recall_top_pages"] = "16"
         }
     }
@@ -666,7 +666,7 @@ enum MIVKVAccelPreset: String, CaseIterable, Identifiable {
                    defaultValue: "自动预算 + 2048 保留尾窗 + 2 Sink 页 + LRFU 0.95，降低长轨迹解码带宽。")
         case .kvmemActkv:
             String(localized: "settings.miv.kv_accel.preset.kvmem_actkv.sub",
-                   defaultValue: "结合页级动态淘汰、滚动前缀复用与 32 GiB NVMe 冷归档（单轮最多召回 16 页）。")
+                   defaultValue: "结合页级动态淘汰、滚动前缀复用与自动 (共享 SSD 池) NVMe 冷归档（单轮最多召回 16 页）。")
         }
     }
 
@@ -689,7 +689,7 @@ enum MIVKVAccelPreset: String, CaseIterable, Identifiable {
             engine["actkv_sink_pages"] = "2"
             engine["actkv_adaptive_budget"] = "true"
             engine["actkv_lrfu_decay"] = "0.95"
-            engine["kvmem_disk_gb"] = "32"
+            engine["kvmem_disk_gb"] = "-1"
             engine["kvmem_recall_top_pages"] = "16"
         }
     }
@@ -772,7 +772,7 @@ enum MIVModelPreset: String, CaseIterable, Identifiable {
                    defaultValue: "512K Dynamic YaRN + ActKV-Lite（16K 预算 / 2K 尾窗）+ 路线 A+B，兼顾超长上下文与吞吐。")
         case .extreme1MKvMem:
             String(localized: "settings.miv.preset.extreme_1m_kvmem.sub",
-                   defaultValue: "1M Dynamic YaRN + KVMem 32 GiB NVMe 冷归档 + ActKV-Lite 16K 预算 + 路线 A+B。")
+                   defaultValue: "1M Dynamic YaRN + KVMem 自动 (共享 SSD 池) NVMe 冷归档 + ActKV-Lite 16K 预算 + 路线 A+B。")
         case .strictNativeLossless:
             String(localized: "settings.miv.preset.strict_native_lossless.sub",
                    defaultValue: "BF16 KV + BF16 精确预填，关闭 YaRN、页级淘汰、稀疏与 ANE。")
@@ -1136,11 +1136,11 @@ struct MIVBuiltInPreset: Identifiable, Equatable, Sendable {
                 MIVBuiltInPreset(
                     id: "qwen4_35b_dflash2_1m_kvmem",
                     chipTitle: "全速 DFlash2 + KVMem (原生 1M)",
-                    subtitle: "原生 1M · DFlash2 (D=7) + KVMem 32 GiB NVMe 会话冷归档（默认不开 ActKV，保持 100% 原生 QSA 精度）。提示：≤96 GiB 小内存机器可在「KV 加速」手动切换为 KVMem + ActKV-Lite。",
+                    subtitle: "原生 1M · DFlash2 (D=7) + KVMem 自动配额 (共享 SSD 池) 会话冷归档（默认不开 ActKV，保持 100% 原生 QSA 精度）。提示：≤96 GiB 小内存机器可在「KV 加速」手动切换为 KVMem + ActKV-Lite。",
                     staticEngine: merged(common1M, baseFullSpeedPrefill, [
                         MIVKVAccelMode.key: MIVKVAccelMode.kvmem.rawValue,
                         "rolling_prefix_cache": "true",
-                        "kvmem_disk_gb": "32",
+                        "kvmem_disk_gb": "-1",
                         MIVSpecBackend.key: MIVSpecBackend.dflash2.rawValue,
                         "draft_tokens": "7"
                     ])
@@ -1180,7 +1180,7 @@ struct MIVBuiltInPreset: Identifiable, Equatable, Sendable {
                 MIVBuiltInPreset(
                     id: "flash_next_dflash2_1m_kvmem",
                     chipTitle: "1M 扩展 DFlash2 + KVMem",
-                    subtitle: "Dynamic YaRN 自动分档扩至 1M（≤256K 1x / ≤512K 2x / ≤1M 4x）· 并发收敛为 2 防顶满 UMA · DFlash2 + KVMem 32 GiB 冷归档。提示：内存吃紧可手动改为 KVMem + ActKV-Lite 并将 Engram 设为 SSD。",
+                    subtitle: "Dynamic YaRN 自动分档扩至 1M（≤256K 1x / ≤512K 2x / ≤1M 4x）· 并发收敛为 2 防顶满 UMA · DFlash2 + KVMem 自动配额 (共享 SSD 池)。提示：内存吃紧可手动改为 KVMem + ActKV-Lite 并将 Engram 设为 SSD。",
                     staticEngine: merged(baseFullSpeedPrefill, [
                         "max_context": "1048576",
                         "max_concurrency": "2",
@@ -1189,7 +1189,7 @@ struct MIVBuiltInPreset: Identifiable, Equatable, Sendable {
                         "rope_yarn_factor": "0",
                         MIVKVAccelMode.key: MIVKVAccelMode.kvmem.rawValue,
                         "rolling_prefix_cache": "true",
-                        "kvmem_disk_gb": "32",
+                        "kvmem_disk_gb": "-1",
                         "ple_residency": "auto",
                         MIVSpecBackend.key: MIVSpecBackend.dflash2.rawValue,
                         "draft_tokens": "7"
@@ -1247,7 +1247,7 @@ struct MIVBuiltInPreset: Identifiable, Equatable, Sendable {
                 MIVBuiltInPreset(
                     id: "\(prefix)_1m_kvmem",
                     chipTitle: longTitle,
-                    subtitle: "Dynamic YaRN 自动分档扩至 1M + KVMem 32 GiB NVMe 冷归档（默认不开 ActKV）。提示：小内存机器或需降低超长稠密上下文解码带宽时，可在「KV 加速」手动切换为 KVMem + ActKV-Lite。",
+                    subtitle: "Dynamic YaRN 自动分档扩至 1M + KVMem 自动配额 (共享 SSD 池) 冷归档（默认不开 ActKV）。提示：小内存机器或需降低超长稠密上下文解码带宽时，可在「KV 加速」手动切换为 KVMem + ActKV-Lite。",
                     staticEngine: merged(baseFullSpeedPrefill, longSpec, [
                         "max_context": "1048576",
                         "kv_dtype": "affine4_g128",
@@ -1255,7 +1255,7 @@ struct MIVBuiltInPreset: Identifiable, Equatable, Sendable {
                         "rope_yarn_factor": "0",
                         MIVKVAccelMode.key: MIVKVAccelMode.kvmem.rawValue,
                         "rolling_prefix_cache": "true",
-                        "kvmem_disk_gb": "32"
+                        "kvmem_disk_gb": "-1"
                     ])
                 ),
                 MIVBuiltInPreset(
@@ -1314,7 +1314,7 @@ struct MIVModelContextQuickOption: Identifiable, Equatable, Sendable {
         engine[MIVKVAccelMode.key] = kvMode.rawValue
         if kvMode == .kvmem {
             engine["rolling_prefix_cache"] = "true"
-            engine["kvmem_disk_gb"] = "32"
+            engine["kvmem_disk_gb"] = "-1"
         }
     }
 
@@ -1333,7 +1333,7 @@ struct MIVModelContextQuickOption: Identifiable, Equatable, Sendable {
                 MIVModelContextQuickOption(
                     id: "q4_35b_native_1m_kvmem",
                     title: "原生 1M + KVMem",
-                    subtitle: "上下文 1,048,576 · 关闭 YaRN · 开启 KVMem 32 GiB NVMe 会话冷归档（小内存可手动改为 KVMem + ActKV-Lite）。",
+                    subtitle: "上下文 1,048,576 · 关闭 YaRN · 开启 KVMem 自动 (共享 SSD 池) 会话冷归档（小内存可手动改为 KVMem + ActKV-Lite）。",
                     maxContext: 1_048_576,
                     ropeMode: .off,
                     kvMode: .kvmem
@@ -1352,7 +1352,7 @@ struct MIVModelContextQuickOption: Identifiable, Equatable, Sendable {
                 MIVModelContextQuickOption(
                     id: "fn_yarn_1m_kvmem",
                     title: "1M 动态扩展 + KVMem",
-                    subtitle: "上下文 1,048,576 · Dynamic YaRN 自动分档 + KVMem 32 GiB NVMe 冷归档（小内存可手动改为 KVMem + ActKV-Lite）。",
+                    subtitle: "上下文 1,048,576 · Dynamic YaRN 自动分档 + KVMem 自动 (共享 SSD 池) 冷归档（小内存可手动改为 KVMem + ActKV-Lite）。",
                     maxContext: 1_048_576,
                     ropeMode: .dynamicYarn,
                     kvMode: .kvmem
@@ -1379,7 +1379,7 @@ struct MIVModelContextQuickOption: Identifiable, Equatable, Sendable {
                 MIVModelContextQuickOption(
                     id: "gen_yarn_1m_kvmem",
                     title: "1M 动态扩展 + KVMem",
-                    subtitle: "上下文 1,048,576 · Dynamic YaRN 自动分档 + KVMem 32 GiB NVMe 冷归档（小内存可手动改为 KVMem + ActKV-Lite）。",
+                    subtitle: "上下文 1,048,576 · Dynamic YaRN 自动分档 + KVMem 自动 (共享 SSD 池) 冷归档（小内存可手动改为 KVMem + ActKV-Lite）。",
                     maxContext: 1_048_576,
                     ropeMode: .dynamicYarn,
                     kvMode: .kvmem
@@ -1609,7 +1609,12 @@ enum MIVKVAccelValidation {
     /// Validates KV acceleration, RoPE scaling, and Prefill settings in `engine`,
     /// returning both the human-readable error message and which collapsed advanced
     /// section owns the offending field (if any).
-    static func detailedWarning(engine: [String: String], inherited: [String: String] = [:]) -> MIVKVAccelValidationIssue? {
+    static func detailedWarning(
+        engine: [String: String],
+        inherited: [String: String] = [:],
+        sharedSsdPoolTotalGB: Double? = nil,
+        sharedSsdPoolEnabled: Bool = true
+    ) -> MIVKVAccelValidationIssue? {
         for (fields, section): ([ModelField], MIVKVAdvancedSection?) in [
             (ModelField.kvPrimary, nil),
             (ModelField.kvActKVAdvanced, .actkv),
@@ -1671,11 +1676,48 @@ enum MIVKVAccelValidation {
             )
         }
 
+        if let rawDisk = resolved("kvmem_disk_gb")?.trimmingCharacters(in: .whitespacesAndNewlines),
+           !rawDisk.isEmpty,
+           rawDisk.lowercased() != "auto",
+           let diskGB = Double(rawDisk),
+           diskGB.isFinite,
+           abs(diskGB + 1.0) > 1e-9 {
+            if !sharedSsdPoolEnabled, diskGB > 0 {
+                return MIVKVAccelValidationIssue(
+                    message: String(localized: "settings.miv.kv_accel.error.ssd_pool_off",
+                                    defaultValue: "全局共享 SSD 缓存池已关闭，不能为单模型设置 > 0 GiB 的 NVMe 冷归档配额。请将该值设为 -1（auto）或 0，或在「性能 → SSD 冷缓存池」中启用缓存池。"),
+                    section: .kvmem
+                )
+            }
+            if sharedSsdPoolEnabled, let poolTotal = sharedSsdPoolTotalGB, poolTotal.isFinite, diskGB > poolTotal + 1e-6 {
+                let poolText = poolTotal.truncatingRemainder(dividingBy: 1) == 0
+                    ? String(format: "%.0f", poolTotal)
+                    : String(format: "%.1f", poolTotal)
+                let reqText = diskGB.truncatingRemainder(dividingBy: 1) == 0
+                    ? String(format: "%.0f", diskGB)
+                    : String(format: "%.1f", diskGB)
+                return MIVKVAccelValidationIssue(
+                    message: "当前模型的 NVMe 归档配额（\(reqText) GiB）超过全局共享 SSD 缓存池上限（\(poolText) GiB）。请调低单模型配额、设为 -1（自动），或在「性能 → SSD 冷缓存池」扩大总池容量。",
+                    section: .kvmem
+                )
+            }
+        }
+
         return nil
     }
 
-    static func warning(engine: [String: String], inherited: [String: String] = [:]) -> String? {
-        detailedWarning(engine: engine, inherited: inherited)?.message
+    static func warning(
+        engine: [String: String],
+        inherited: [String: String] = [:],
+        sharedSsdPoolTotalGB: Double? = nil,
+        sharedSsdPoolEnabled: Bool = true
+    ) -> String? {
+        detailedWarning(
+            engine: engine,
+            inherited: inherited,
+            sharedSsdPoolTotalGB: sharedSsdPoolTotalGB,
+            sharedSsdPoolEnabled: sharedSsdPoolEnabled
+        )?.message
     }
 }
 
@@ -1836,7 +1878,7 @@ struct ModelField: Identifiable {
                    .directory),
         ModelField("kvmem_disk_gb",
                    String(localized: "settings.miv.kv_accel.field.disk_gb.label", defaultValue: "NVMe 归档配额（GiB）"),
-                   String(localized: "settings.miv.kv_accel.field.disk_gb.detail", defaultValue: "本地 NVMe 冷归档空间上限，默认 32 GiB，须 >= 0。"),
+                   String(localized: "settings.miv.kv_accel.field.disk_gb.detail", defaultValue: "-1 或 auto（默认）表示按全局共享 SSD 缓存池自动分配；显式指定时须 >= 0 且不可超过共享总池上限。"),
                    .number),
         ModelField("kvmem_recall_top_pages",
                    String(localized: "settings.miv.kv_accel.field.recall_top_pages.label", defaultValue: "单轮最大语义召回页数"),
@@ -1940,9 +1982,15 @@ struct ModelField: Identifiable {
                 guard let n = Int(text), range.contains(n) else { throw invalid }
                 result[field.id] = n
             case .number:
+                if field.id == "kvmem_disk_gb", text.lowercased() == "auto" {
+                    result[field.id] = -1.0
+                    continue
+                }
                 guard let n = Double(text), n.isFinite, abs(n) <= Double(Float.greatestFiniteMagnitude) else { throw invalid }
                 switch field.id {
-                case "memory_budget_gb", "kvmem_disk_gb", "rope_yarn_factor", "rope_yarn_mscale":
+                case "kvmem_disk_gb":
+                    guard abs(n + 1.0) <= 1e-9 || n >= 0.0 else { throw invalid }
+                case "memory_budget_gb", "rope_yarn_factor", "rope_yarn_mscale":
                     guard n >= 0 else { throw invalid }
                 case "temp_phase_thinking", "temp_phase_answer", "temp_phase_tool_call":
                     guard n >= 0, n <= 2 else { throw invalid }

@@ -793,6 +793,40 @@ omlx::m5::LoadOptions load_options(const Json &value,
   }
   parse_double_field("kvmem_disk_gb", result.kvmem_disk_gb);
   parse_u32_field("kvmem_recall_top_pages", result.kvmem_recall_top_pages);
+  if (value.contains("kv_cold_ttl_seconds") &&
+      !value.at("kv_cold_ttl_seconds").is_null()) {
+    const auto &node = value.at("kv_cold_ttl_seconds");
+    if (node.is_number_unsigned()) {
+      result.kv_cold_ttl_seconds = node.get<std::uint64_t>();
+    } else if (node.is_number_integer() && node.get<std::int64_t>() >= 0) {
+      result.kv_cold_ttl_seconds =
+          static_cast<std::uint64_t>(node.get<std::int64_t>());
+    } else {
+      throw std::invalid_argument("kv_cold_ttl_seconds must be non-negative");
+    }
+  }
+  if (value.contains("kv_cold_ttl_include_pinned") &&
+      !value.at("kv_cold_ttl_include_pinned").is_null()) {
+    result.kv_cold_ttl_include_pinned = parse_json_bool_or_toggle(
+        value.at("kv_cold_ttl_include_pinned"), "kv_cold_ttl_include_pinned");
+  }
+  if (value.contains("kvmem_volumes") && !value.at("kvmem_volumes").is_null()) {
+    if (!value.at("kvmem_volumes").is_array()) {
+      throw std::invalid_argument("kvmem_volumes must be an array");
+    }
+    for (const auto &v : value.at("kvmem_volumes")) {
+      if (!v.is_object()) {
+        throw std::invalid_argument("kvmem_volumes items must be objects");
+      }
+      omlx::m5::LoadOptions::NvmeVolumeSpec spec;
+      spec.disk_path =
+          expand_user_path(v.value("disk_path", std::string{}));
+      spec.disk_gb = v.value("disk_gb", 0.0);
+      spec.priority = v.value("priority", 0U);
+      spec.enabled = v.value("enabled", true);
+      result.kvmem_volumes.push_back(std::move(spec));
+    }
+  }
   omlx::m5::check_kv_accel_config(
       omlx::m5::load_options_kv_accel_config(result));
 
@@ -1102,7 +1136,9 @@ Json provider_contract() {
         "actkv_lite",
         "kvmem",
         "rope_dynamic_yarn",
-        "kv_pool_decoupled"}},
+        "kv_pool_decoupled",
+        "reap_kv_cache",
+        "clear_cold_cache"}},
       {"architecture_capabilities",
        {{"topologies",
          Json::array({"gdn_hybrid_gqa", "pure_gqa_swiglu", "dflash2_draft"})},
@@ -1147,7 +1183,7 @@ Json provider_contract() {
         {"actkv_adaptive_budget", true},
         {"actkv_lrfu_decay", 0.95},
         {"kvmem_disk_path", ""},
-        {"kvmem_disk_gb", 32.0},
+        {"kvmem_disk_gb", -1.0},
         {"kvmem_recall_top_pages", 16},
         {"rope_scaling_mode", "off"},
         {"rope_yarn_factor", 0.0},
@@ -1305,9 +1341,9 @@ Json provider_contract() {
            {{"key", "kvmem_disk_gb"},
             {"label", "KVMem NVMe Disk Quota (GiB)"},
             {"type", "bytes_gb"},
-            {"min", 0},
+            {"min", -1},
             {"max", 4096},
-            {"default", 32.0},
+            {"default", -1.0},
             {"reload_required", true}},
            {{"key", "kvmem_recall_top_pages"},
             {"label", "KVMem Cold Page Recall Cap"},
@@ -1426,6 +1462,19 @@ bool base_load_options_equal(const omlx::m5::LoadOptions &a,
         fa.fail_after_tokens != fb.fail_after_tokens ||
         fa.fail_before_first != fb.fail_before_first ||
         fa.vocab_size != fb.vocab_size) {
+      return false;
+    }
+  }
+  if (a.kvmem_volumes.size() != b.kvmem_volumes.size() ||
+      a.kv_cold_ttl_seconds != b.kv_cold_ttl_seconds ||
+      a.kv_cold_ttl_include_pinned != b.kv_cold_ttl_include_pinned) {
+    return false;
+  }
+  for (std::size_t i = 0; i < a.kvmem_volumes.size(); ++i) {
+    if (a.kvmem_volumes[i].disk_path != b.kvmem_volumes[i].disk_path ||
+        a.kvmem_volumes[i].disk_gb != b.kvmem_volumes[i].disk_gb ||
+        a.kvmem_volumes[i].priority != b.kvmem_volumes[i].priority ||
+        a.kvmem_volumes[i].enabled != b.kvmem_volumes[i].enabled) {
       return false;
     }
   }
@@ -1777,6 +1826,65 @@ public:
           {"metal_resident_bytes", report.resident_bytes},
           {"phys_footprint_bytes", phys},
       };
+    }
+    auto reap_report_json = [](const omlx::m5::KvCacheReapReport &r) -> Json {
+      Json vols = Json::array();
+      for (const auto &v : r.volumes) {
+        vols.push_back({
+            {"root_dir", v.root_dir},
+            {"mounted", v.mounted},
+            {"failure_reason", v.failure_reason},
+            {"quota_bytes", v.quota_bytes},
+            {"used_bytes", v.used_bytes},
+            {"page_used_bytes", v.page_used_bytes},
+            {"session_used_bytes", v.session_used_bytes},
+            {"active_sessions", v.active_sessions},
+            {"oldest_session_unix_ms", v.oldest_session_unix_ms},
+        });
+      }
+      return {
+          {"hot_demoted_entries", r.hot_demoted_entries},
+          {"hot_demoted_uma_bytes", r.hot_demoted_uma_bytes},
+          {"hot_dedup_dropped_entries", r.hot_dedup_dropped_entries},
+          {"cold_ttl_deleted_sessions", r.cold_ttl_deleted_sessions},
+          {"cold_ttl_freed_bytes", r.cold_ttl_freed_bytes},
+          {"cold_quota_evicted_sessions", r.cold_quota_evicted_sessions},
+          {"cold_quota_freed_bytes", r.cold_quota_freed_bytes},
+          {"cold_used_bytes_after", r.cold_used_bytes_after},
+          {"oldest_cold_session_unix_ms", r.oldest_cold_session_unix_ms},
+          {"volumes", std::move(vols)},
+      };
+    };
+    if (method == "reap_kv_cache") {
+      omlx::m5::KvCacheReapRequest req;
+      req.hot_idle_demote_seconds =
+          params.value("hot_idle_demote_seconds", 0ULL);
+      req.cold_ttl_seconds = params.value("cold_ttl_seconds", 0ULL);
+      req.target_cold_free_bytes =
+          params.value("target_cold_free_bytes", 0ULL);
+      req.include_pinned = params.value("include_pinned", false);
+      req.max_demote_entries = params.value("max_demote_entries", 4U);
+      req.max_demote_bytes =
+          params.value("max_demote_bytes", 512ULL << 20);
+      req.now_unix_ms_override = params.value("now_unix_ms_override", 0ULL);
+      if (params.contains("target_volume_index") &&
+          !params.at("target_volume_index").is_null()) {
+        req.target_volume_index =
+            params.at("target_volume_index").get<std::size_t>();
+      }
+      if (params.contains("updated_volume_quotas_bytes") &&
+          params.at("updated_volume_quotas_bytes").is_array()) {
+        for (const auto &q : params.at("updated_volume_quotas_bytes")) {
+          if (q.is_number_unsigned()) {
+            req.updated_volume_quotas_bytes.push_back(q.get<std::uint64_t>());
+          }
+        }
+      }
+      return reap_report_json(engine->reap_kv_cache(req));
+    }
+    if (method == "clear_cold_cache") {
+      const bool include_pinned = params.value("include_pinned", true);
+      return reap_report_json(engine->clear_cold_cache(include_pinned));
     }
     if (method == "set_scheduler_hint") {
       bool gpu_contended = false;
