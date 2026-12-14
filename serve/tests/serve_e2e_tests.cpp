@@ -7668,6 +7668,51 @@ void test_thinking_capabilities_and_reasoning_effort_e2e() {
         check(budget.has_value() && budget->budget == 16384,
               "Qwen3.6 BudgetSynthesized effort=high should set thinking_budget=16384");
       }
+
+      // TemplateNative (qwen38-test) with max_tokens >= 64 and reasoning_effort must NOT
+      // receive a synthetic thinking_budget cap unless explicitly requested by caller.
+      for (const char *effort : {"low", "medium", "high"}) {
+        const Json req = {{"model", "qwen38-test"},
+                          {"messages", base_msgs},
+                          {"max_tokens", 2048},
+                          {"reasoning_effort", effort}};
+        auto res = client.Post("/v1/chat/completions", req.dump(), "application/json");
+        check(res && res->status == 200,
+              std::string("Qwen3.8 max_tokens=2048 reasoning_effort=") + effort + " failed");
+        check(!qwen38_backend->last_thinking_budget().has_value(),
+              std::string("TemplateNative Qwen3.8 must not synthesize thinking_budget for effort=") +
+                  effort + " when max_tokens=2048");
+      }
+
+      // Same check on /v1/responses with max_output_tokens=2048 and reasoning.effort="medium".
+      {
+        const Json req = {{"model", "qwen38-test"},
+                          {"input", "Solve 2+2"},
+                          {"store", false},
+                          {"max_output_tokens", 2048},
+                          {"reasoning", {{"effort", "medium"}}}};
+        auto res = client.Post("/v1/responses", req.dump(), "application/json");
+        check(res && res->status == 200,
+              "Qwen3.8 /v1/responses reasoning.effort=medium failed: " +
+                  (res ? std::to_string(res->status) + " " + res->body : "no response"));
+        check(!qwen38_backend->last_thinking_budget().has_value(),
+              "TemplateNative Qwen3.8 /v1/responses must not synthesize thinking_budget");
+      }
+
+      // BudgetSynthesized (qwen36-test) with max_tokens=2048 and reasoning_effort="medium"
+      // must still synthesize min(4096, 2048 * 3 / 5) == 1228.
+      {
+        const Json req = {{"model", "qwen36-test"},
+                          {"messages", base_msgs},
+                          {"max_tokens", 2048},
+                          {"reasoning_effort", "medium"}};
+        auto res = client.Post("/v1/chat/completions", req.dump(), "application/json");
+        check(res && res->status == 200,
+              "Qwen3.6 max_tokens=2048 reasoning_effort=medium failed");
+        const auto budget = qwen36_backend->last_thinking_budget();
+        check(budget.has_value() && budget->budget == 1228,
+              "BudgetSynthesized Qwen3.6 effort=medium max_tokens=2048 should synthesize 1228");
+      }
     }
 
     // 3) POST /v1/messages & /v1/messages/count_tokens on Qwen3.8 with
@@ -10412,6 +10457,35 @@ void test_codex_claude_high_compat_e2e() {
       check(rr && rr->status == 200,
             "Codex rich history + stale tool_choice + defer_loading must return 200: " +
                 (rr ? std::to_string(rr->status) + " " + rr->body : "null"));
+
+      // Replaying a truncated/malformed function_call.arguments string (e.g.
+      // interrupted streaming) plus its error output must sanitize cleanly and return 200.
+      Json broken_fc_history = {
+          {"model", "qwen-compat-e2e"},
+          {"store", false},
+          {"max_output_tokens", 8},
+          {"tools",
+           Json::array({{{"type", "function"},
+                         {"name", "exec_command"},
+                         {"parameters", {{"type", "object"}}}}})},
+          {"input",
+           Json::array({
+               {{"role", "user"}, {"content", "search NAX"}},
+               {{"type", "function_call"},
+                {"call_id", "call_broken_1"},
+                {"name", "exec_command"},
+                {"arguments",
+                 R"({"cmd": "node /Users/luochuhan/.codex/skills/anysearch/scripts/anysearch_cli.js", "yield_time_ms": )"}},
+               {{"type", "function_call_output"},
+                {"call_id", "call_broken_1"},
+                {"output",
+                 "failed to parse function arguments: EOF while parsing a value at line 1 column 105"}},
+           })},
+      };
+      auto r_broken = client.Post("/v1/responses", broken_fc_history.dump(), "application/json");
+      check(r_broken && r_broken->status == 200,
+            "Malformed historical function_call.arguments must not 400 process_messages_failed: " +
+                (r_broken ? std::to_string(r_broken->status) + " " + r_broken->body : "null"));
     }
 
     // 3) Complex JSON Schema unsupported by llguidance falls back to best_effort_unconstrained.

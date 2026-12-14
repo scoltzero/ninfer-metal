@@ -124,6 +124,59 @@ fn coerce_value(raw: &str, declared_type: Option<&str>) -> Value {
     helpers::coerce_by_schema_type(stripped, declared_type).unwrap_or_else(|| safe_val(raw))
 }
 
+/// Find the earliest boundary ending a scalar parameter value: either a proper
+/// `</parameter>` close tag (which is consumed) or a structural tag
+/// (`</function>`, `</tool_call>`, `<parameter=`) emitted when the model
+/// omitted `</parameter>` (which is left in the buffer for State 3).
+fn find_scalar_param_end(s: &str) -> Option<(usize, usize)> {
+    let mut best: Option<(usize, usize)> = None;
+    for (marker, consume) in [
+        ("</parameter>", true),
+        ("</function>", false),
+        ("</tool_call>", false),
+        ("<parameter=", false),
+    ] {
+        if let Some(pos) = s.find(marker) {
+            let consume_end = if consume { pos + marker.len() } else { pos };
+            if best.is_none_or(|(best_pos, _)| pos < best_pos) {
+                best = Some((pos, consume_end));
+            }
+        }
+    }
+    best
+}
+
+/// Coerce a declared scalar (`integer`/`number`/`boolean`) parameter value,
+/// returning `Value::Null` when empty and stripping trailing typo close tags
+/// like `</param>` before falling back to `coerce_value`.
+fn coerce_scalar_value(raw: &str, declared_type: Option<&str>) -> Value {
+    let trimmed = helpers::strip_single_edge_newlines(raw).trim();
+    if trimmed.is_empty() {
+        return Value::Null;
+    }
+    if let Some(v) = helpers::coerce_by_schema_type(trimmed, declared_type) {
+        return v;
+    }
+    if let Some(lt) = trimmed.find("</") {
+        let before = trimmed[..lt].trim();
+        if before.is_empty() {
+            return Value::Null;
+        }
+        if let Some(v) = helpers::coerce_by_schema_type(before, declared_type) {
+            return v;
+        }
+    }
+    coerce_value(raw, declared_type)
+}
+
+/// Detect a complete mismatched close tag (e.g. `</param>`) at EOF so EOF
+/// recovery rescues typo-closed scalars while returning `None` for truly
+/// mid-value truncated outputs (e.g. `42` with no close tag).
+fn find_scalar_eof_typo_close(s: &str) -> Option<usize> {
+    let lt = s.find("</")?;
+    s[lt..].contains('>').then_some(lt)
+}
+
 #[inline]
 fn skip_ascii_ws(s: &str, mut pos: usize) -> usize {
     let bytes = s.as_bytes();
@@ -577,7 +630,20 @@ fn scan_function_body<'a>(body: &'a str, is_eof: bool) -> (Vec<(&'a str, &'a str
                     cursor = after_close;
                     continue;
                 }
-                ParamValueScan::Incomplete => break,
+                ParamValueScan::Incomplete => {
+                    if is_eof {
+                        if let Some(fn_rel) = body[val_start..].find("</function>") {
+                            let slice = &body[val_start..val_start + fn_rel];
+                            if !slice.contains("<parameter=") && !slice.contains("<function=") {
+                                if !key.is_empty() {
+                                    params.push((key, slice));
+                                }
+                                return (params, Some(val_start + fn_rel + "</function>".len()));
+                            }
+                        }
+                    }
+                    break;
+                }
             }
         }
         if !is_eof && ("</function>".starts_with(rem) || "<parameter=".starts_with(rem)) {
@@ -639,7 +705,12 @@ impl QwenXmlParser {
         let param_types = helpers::param_types_for_function(tools, &function_name);
         let mut parameters = serde_json::Map::new();
         for &(key, val) in raw_params {
-            let json_val = coerce_value(val, param_types.get(key).map(String::as_str));
+            let declared_type = param_types.get(key).map(String::as_str);
+            let json_val = if matches!(declared_type, Some("integer" | "number" | "boolean")) {
+                coerce_scalar_value(val, declared_type)
+            } else {
+                coerce_value(val, declared_type)
+            };
             parameters.insert(key.to_string(), json_val);
         }
         let arguments = serde_json::to_string(&parameters)
@@ -1104,15 +1175,17 @@ impl ToolParser for QwenXmlParser {
                             key,
                             declared_type,
                         } => {
-                            if let Some(close_pos) = self.buffer.find("</parameter>") {
-                                let json_value = coerce_value(
-                                    &self.buffer[..close_pos],
+                            if let Some((val_end, consume_end)) =
+                                find_scalar_param_end(&self.buffer)
+                            {
+                                let json_value = coerce_scalar_value(
+                                    &self.buffer[..val_end],
                                     declared_type.as_deref(),
                                 );
                                 let value_json =
                                     serde_json::to_string(&json_value).unwrap_or_default();
                                 let completed_key = std::mem::take(key);
-                                self.buffer.drain(..close_pos + "</parameter>".len());
+                                self.buffer.drain(..consume_end);
                                 self.push_param_fragment(&mut calls, &value_json);
                                 self.commit_completed_param(completed_key, json_value);
                                 continue;
@@ -1173,6 +1246,12 @@ impl ToolParser for QwenXmlParser {
                     }
                     continue;
                 }
+                if self.buffer.starts_with(self.tool_call_end_token) {
+                    self.finish_streaming_function(&mut calls);
+                    self.buffer.drain(..self.tool_call_end_token.len());
+                    self.in_envelope = false;
+                    continue;
+                }
                 if let Some(after_open) = self.buffer.strip_prefix("<parameter=") {
                     let Some(gt_rel) = after_open.find('>') else {
                         break;
@@ -1230,6 +1309,7 @@ impl ToolParser for QwenXmlParser {
                     continue;
                 }
                 if "</function>".starts_with(&self.buffer)
+                    || self.tool_call_end_token.starts_with(&self.buffer)
                     || "<parameter=".starts_with(&self.buffer)
                 {
                     break;
@@ -1287,9 +1367,12 @@ impl ToolParser for QwenXmlParser {
                 }
                 ActiveParam::StreamingString { .. } => return None,
                 ActiveParam::StreamingScalar { declared_type, .. } => {
-                    if let Some(close_pos) = self.buffer.find("</parameter>") {
-                        let json_value = coerce_value(
-                            &self.buffer[..close_pos],
+                    if let Some(val_end) = find_scalar_param_end(&self.buffer)
+                        .map(|(val_end, _)| val_end)
+                        .or_else(|| find_scalar_eof_typo_close(&self.buffer))
+                    {
+                        let json_value = coerce_scalar_value(
+                            &self.buffer[..val_end],
                             declared_type.as_deref(),
                         );
                         let value_json =
@@ -2078,5 +2161,169 @@ mod tests {
             .await
             .unwrap();
         assert!(p_trunc.get_unstreamed_tool_args().is_none());
+    }
+
+    #[tokio::test]
+    async fn test_streaming_scalar_missing_close_tag_and_typo_recovery() {
+        let tools = vec![Tool {
+            tool_type: "function".to_string(),
+            function: Function {
+                name: "exec_command".to_string(),
+                description: None,
+                parameters: serde_json::json!({
+                    "type": "object",
+                    "properties": {
+                        "cmd": {"type": "string"},
+                        "yield_time_ms": {"type": "integer"},
+                        "workdir": {"type": "string"}
+                    }
+                }),
+                strict: None,
+            },
+        }];
+
+        let cmd = r#"node /Users/luochuhan/.codex/skills/anysearch/scripts/anysearch_cli.js batch_search --queries '[{"query":"Apple NAX vector unit M5 GPU"},{"query":"Apple M5 GPU architecture NAX acceleration unit"},{"query":"Apple NAX unit"}]' 2>&1 | head -90"#;
+
+        // Cases with `</function>` supported by both streaming and parse_complete_with_tools.
+        let complete_cases = vec![
+            (
+                "missing </parameter> before </function>",
+                format!(
+                    "<tool_call>\n<function=exec_command>\n<parameter=cmd>\n{cmd}\n</parameter>\n<parameter=yield_time_ms>\n45000\n</function>\n</tool_call>"
+                ),
+                serde_json::json!(45000),
+                None::<&str>,
+            ),
+            (
+                "typo </param> before </function>",
+                format!(
+                    "<tool_call>\n<function=exec_command>\n<parameter=cmd>\n{cmd}\n</parameter>\n<parameter=yield_time_ms>\n45000\n</param>\n</function>\n</tool_call>"
+                ),
+                serde_json::json!(45000),
+                None,
+            ),
+            (
+                "empty scalar before </function>",
+                format!(
+                    "<tool_call>\n<function=exec_command>\n<parameter=cmd>\n{cmd}\n</parameter>\n<parameter=yield_time_ms>\n</function>\n</tool_call>"
+                ),
+                Value::Null,
+                None,
+            ),
+        ];
+
+        for (label, payload, expected_yield, expected_workdir) in &complete_cases {
+            let (_, complete_calls) = QwenXmlParser::new()
+                .parse_complete_with_tools(payload, &tools)
+                .await
+                .unwrap();
+            assert_eq!(complete_calls.len(), 1, "complete failed for {label}");
+            let complete_args: Value =
+                serde_json::from_str(&complete_calls[0].function.arguments).unwrap();
+            assert_eq!(complete_args["cmd"], *cmd, "{label}");
+            assert_eq!(complete_args["yield_time_ms"], *expected_yield, "{label}");
+
+            for chunk_size in [1usize, 3, 7, 13] {
+                let mut parser = QwenXmlParser::new();
+                let mut streamed = String::new();
+                for ch in payload.as_bytes().chunks(chunk_size) {
+                    let r = parser
+                        .parse_incremental(std::str::from_utf8(ch).unwrap(), &tools)
+                        .await
+                        .unwrap();
+                    for item in r.calls {
+                        streamed.push_str(&item.parameters);
+                    }
+                }
+                if let Some(unstreamed) = parser.get_unstreamed_tool_args() {
+                    for item in unstreamed {
+                        streamed.push_str(&item.parameters);
+                    }
+                }
+                let parsed: Value = serde_json::from_str(&streamed).unwrap_or_else(|e| {
+                    panic!("invalid JSON for {label} chunk={chunk_size}: {e}\nstreamed={streamed}")
+                });
+                assert_eq!(parsed["cmd"], *cmd, "{label} chunk={chunk_size}");
+                assert_eq!(
+                    parsed["yield_time_ms"], *expected_yield,
+                    "{label} chunk={chunk_size}"
+                );
+                if let Some(wd) = expected_workdir {
+                    assert_eq!(parsed["workdir"], *wd, "{label} chunk={chunk_size}");
+                }
+            }
+        }
+
+        // Streaming-specific structural cases: missing </function> before </tool_call> and missing </parameter> before next <parameter=>.
+        let streaming_cases = vec![
+            (
+                "missing </parameter> and </function> before </tool_call>",
+                format!(
+                    "<tool_call>\n<function=exec_command>\n<parameter=cmd>\n{cmd}\n</parameter>\n<parameter=yield_time_ms>\n45000\n</tool_call>"
+                ),
+                serde_json::json!(45000),
+                None,
+            ),
+            (
+                "missing </parameter> before next <parameter=workdir>",
+                format!(
+                    "<tool_call>\n<function=exec_command>\n<parameter=cmd>\n{cmd}\n</parameter>\n<parameter=yield_time_ms>\n45000\n<parameter=workdir>\n/tmp\n</parameter>\n</function>\n</tool_call>"
+                ),
+                serde_json::json!(45000),
+                Some("/tmp"),
+            ),
+        ];
+
+        for (label, payload, expected_yield, expected_workdir) in &streaming_cases {
+            for chunk_size in [1usize, 3, 7, 13] {
+                let mut parser = QwenXmlParser::new();
+                let mut streamed = String::new();
+                for ch in payload.as_bytes().chunks(chunk_size) {
+                    let r = parser
+                        .parse_incremental(std::str::from_utf8(ch).unwrap(), &tools)
+                        .await
+                        .unwrap();
+                    for item in r.calls {
+                        streamed.push_str(&item.parameters);
+                    }
+                }
+                if let Some(unstreamed) = parser.get_unstreamed_tool_args() {
+                    for item in unstreamed {
+                        streamed.push_str(&item.parameters);
+                    }
+                }
+                let parsed: Value = serde_json::from_str(&streamed).unwrap_or_else(|e| {
+                    panic!("invalid JSON for {label} chunk={chunk_size}: {e}\nstreamed={streamed}")
+                });
+                assert_eq!(parsed["cmd"], *cmd, "{label} chunk={chunk_size}");
+                assert_eq!(
+                    parsed["yield_time_ms"], *expected_yield,
+                    "{label} chunk={chunk_size}"
+                );
+                if let Some(wd) = expected_workdir {
+                    assert_eq!(parsed["workdir"], *wd, "{label} chunk={chunk_size}");
+                }
+            }
+        }
+
+        // Typo </param> at EOF without </function> or </tool_call> is recovered by get_unstreamed_tool_args.
+        let mut p_typo_eof = QwenXmlParser::new();
+        let mut typo_eof_acc = String::new();
+        let typo_eof_payload = format!(
+            "<tool_call><function=exec_command><parameter=cmd>{cmd}</parameter><parameter=yield_time_ms>45000</param>"
+        );
+        let r_typo = p_typo_eof
+            .parse_incremental(&typo_eof_payload, &tools)
+            .await
+            .unwrap();
+        for c in r_typo.calls {
+            typo_eof_acc.push_str(&c.parameters);
+        }
+        for c in p_typo_eof.get_unstreamed_tool_args().unwrap() {
+            typo_eof_acc.push_str(&c.parameters);
+        }
+        let v_typo: Value = serde_json::from_str(&typo_eof_acc).unwrap();
+        assert_eq!(v_typo["cmd"], cmd);
+        assert_eq!(v_typo["yield_time_ms"], 45000);
     }
 }

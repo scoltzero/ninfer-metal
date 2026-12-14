@@ -302,6 +302,42 @@ fn normalize_responses_tool_choice(body: &mut Value) -> bool {
     changed
 }
 
+fn normalize_tool_call_arguments_field(obj: &mut serde_json::Map<String, Value>) -> bool {
+    match obj.get("arguments") {
+        None | Some(Value::Null) => {
+            obj.insert("arguments".into(), Value::String("{}".into()));
+            true
+        }
+        Some(Value::Object(_)) => {
+            let s = obj["arguments"].to_string();
+            obj.insert("arguments".into(), Value::String(s));
+            true
+        }
+        Some(Value::String(s)) if s.trim().is_empty() => {
+            if s != "{}" {
+                obj.insert("arguments".into(), Value::String("{}".into()));
+                true
+            } else {
+                false
+            }
+        }
+        Some(Value::String(s)) => {
+            if matches!(serde_json::from_str::<Value>(s), Ok(Value::Object(_))) {
+                false
+            } else {
+                let wrapped = json!({ "_raw_arguments": s }).to_string();
+                obj.insert("arguments".into(), Value::String(wrapped));
+                true
+            }
+        }
+        Some(other) => {
+            let wrapped = json!({ "_raw_arguments": other }).to_string();
+            obj.insert("arguments".into(), Value::String(wrapped));
+            true
+        }
+    }
+}
+
 fn normalize_responses(body: &mut Value) -> Result<bool, StructuredError> {
     let mut changed = false;
     let mut discovered = Vec::new();
@@ -494,6 +530,13 @@ fn normalize_responses(body: &mut Value) -> Result<bool, StructuredError> {
                     changed = true;
                 }
                 _ => {}
+            }
+            if kind(&item) == "function_call" {
+                if let Some(obj) = item.as_object_mut() {
+                    if normalize_tool_call_arguments_field(obj) {
+                        changed = true;
+                    }
+                }
             }
             next.push(item);
         }
@@ -1273,23 +1316,8 @@ fn normalize_chat(body: &mut Value) -> Result<bool, StructuredError> {
                                 }
                             }
                         }
-                        match fn_obj.get("arguments") {
-                            None | Some(Value::Null) => {
-                                fn_obj.insert("arguments".into(), Value::String("{}".into()));
-                                changed = true;
-                            }
-                            Some(Value::Object(_)) => {
-                                let s = fn_obj["arguments"].to_string();
-                                fn_obj.insert("arguments".into(), Value::String(s));
-                                changed = true;
-                            }
-                            Some(Value::String(s)) if s.trim().is_empty() => {
-                                if s != "{}" {
-                                    fn_obj.insert("arguments".into(), Value::String("{}".into()));
-                                    changed = true;
-                                }
-                            }
-                            _ => {}
+                        if normalize_tool_call_arguments_field(fn_obj) {
+                            changed = true;
                         }
                     }
                 }
@@ -1764,5 +1792,52 @@ mod tests {
         assert_eq!(body["tool_choice"], json!({"type": "function", "name": "apply_patch"}));
         assert_eq!(body["input"][0]["output"], r#"{"ok":true,"lines":3}"#);
         assert_eq!(body["input"][1]["output"], r#"{"status":"done"}"#);
+    }
+
+    #[test]
+    fn sanitizes_malformed_and_non_object_historical_tool_arguments() {
+        let broken_args =
+            r#"{"cmd": "node /Users/luochuhan/.codex/skills/anysearch/scripts/anysearch_cli.js", "yield_time_ms": "#;
+        let valid_args = r#"{"cmd":  "ls -la"}"#;
+
+        let mut resp = json!({
+            "input": [
+                {"type": "function_call", "call_id": "c_broken", "name": "exec_command", "arguments": broken_args},
+                {"type": "function_call", "call_id": "c_array", "name": "exec_command", "arguments": "[1, 2]"},
+                {"type": "function_call", "call_id": "c_blank", "name": "exec_command", "arguments": "  "},
+                {"type": "function_call", "call_id": "c_valid", "name": "exec_command", "arguments": valid_args}
+            ]
+        });
+        assert!(normalize(RESPONSES_PATH, &mut resp).unwrap());
+        let wrapped_broken: Value =
+            serde_json::from_str(resp["input"][0]["arguments"].as_str().unwrap()).unwrap();
+        assert_eq!(wrapped_broken["_raw_arguments"], broken_args);
+        let wrapped_array: Value =
+            serde_json::from_str(resp["input"][1]["arguments"].as_str().unwrap()).unwrap();
+        assert_eq!(wrapped_array["_raw_arguments"], "[1, 2]");
+        assert_eq!(resp["input"][2]["arguments"], "{}");
+        // Valid JSON object strings must stay byte-for-byte identical.
+        assert_eq!(resp["input"][3]["arguments"], valid_args);
+
+        let mut chat = json!({
+            "messages": [
+                {"role": "assistant", "content": null, "tool_calls": [
+                    {"id": "tc_broken", "type": "function", "function": {"name": "exec_command", "arguments": broken_args}},
+                    {"id": "tc_valid", "type": "function", "function": {"name": "exec_command", "arguments": valid_args}}
+                ]}
+            ]
+        });
+        assert!(normalize(CHAT_PATH, &mut chat).unwrap());
+        let chat_wrapped: Value = serde_json::from_str(
+            chat["messages"][0]["tool_calls"][0]["function"]["arguments"]
+                .as_str()
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(chat_wrapped["_raw_arguments"], broken_args);
+        assert_eq!(
+            chat["messages"][0]["tool_calls"][1]["function"]["arguments"],
+            valid_args
+        );
     }
 }

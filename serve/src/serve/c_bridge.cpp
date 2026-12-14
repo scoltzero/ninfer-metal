@@ -701,7 +701,8 @@ std::optional<std::int32_t> scale_effort_budget_for_max_tokens(
     const ThinkingCapabilities &caps, std::string_view effort,
     const std::map<std::string, std::int32_t> &budgets,
     std::int32_t max_new_tokens) {
-  if (!caps.supported || !caps.supports_thinking_budget || effort.empty()) {
+  if (!caps.supported || !caps.supports_thinking_budget ||
+      caps.mode != ThinkingControlMode::BudgetSynthesized || effort.empty()) {
     return std::nullopt;
   }
   std::string key(effort);
@@ -719,9 +720,7 @@ std::optional<std::int32_t> scale_effort_budget_for_max_tokens(
   }
   const std::int32_t cfg_val = *base;
   if (max_new_tokens < 64) {
-    return caps.mode == ThinkingControlMode::BudgetSynthesized
-               ? std::optional<std::int32_t>(cfg_val)
-               : std::nullopt;
+    return cfg_val;
   }
   std::int32_t scaled = cfg_val;
   if (key == "minimal") {
