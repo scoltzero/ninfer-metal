@@ -12,6 +12,7 @@
 #include <string_view>
 #include <thread>
 #include <unordered_map>
+#include <unordered_set>
 
 namespace omlx::m5 {
 
@@ -34,6 +35,11 @@ namespace omlx::m5 {
 // Queries current process physical memory footprint (`task_vm_info.phys_footprint`)
 // on macOS as a real-world OS safety guard alongside ledger accounting.
 [[nodiscard]] std::uint64_t process_physical_footprint_bytes() noexcept;
+
+// Queries another process's physical memory footprint (`ri_phys_footprint` via
+// libproc `proc_pid_rusage`) on macOS; returns 0 on failure or non-macOS.
+[[nodiscard]] std::uint64_t
+query_process_phys_footprint_bytes(std::int32_t pid) noexcept;
 
 enum class UmaGuardTier : std::uint8_t {
   Safe = 0,
@@ -204,6 +210,9 @@ public:
 
   // Configures the host-level 3-ceiling dynamic guard & hysteresis.
   void configure_host_guard(UmaHostGuardConfig config);
+  void register_child_pid(std::int32_t pid) noexcept;
+  void unregister_child_pid(std::int32_t pid) noexcept;
+  [[nodiscard]] std::uint64_t child_processes_footprint_bytes() const noexcept;
   void record_memory_release(std::uint64_t freed_bytes) noexcept;
   void set_pressure_callback(std::function<void(UmaPressureLevel, int)> cb);
   void start_os_pressure_monitor();
@@ -301,6 +310,8 @@ private:
 
   mutable std::mutex guard_mu_;
   UmaHostGuardConfig host_guard_;
+  mutable std::mutex child_pids_mu_;
+  std::unordered_set<std::int32_t> child_pids_;
   mutable std::uint64_t release_credit_bytes_ = 0;
   std::chrono::steady_clock::time_point release_credit_ts_{};
   mutable std::uint64_t release_credit_baseline_phys_ = 0;

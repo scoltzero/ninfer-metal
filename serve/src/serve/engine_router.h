@@ -136,6 +136,7 @@ public:
   [[nodiscard]] std::uint64_t resident_memory_bytes() const;
   [[nodiscard]] std::string provider_id() const;
   [[nodiscard]] std::string backend_mode() const;
+  [[nodiscard]] std::int32_t backend_child_pid() const noexcept;
   [[nodiscard]] std::shared_ptr<ServeBackend> backend() const noexcept {
     return backend_;
   }

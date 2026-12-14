@@ -440,7 +440,7 @@ public:
       future = pending.promise.get_future();
       lora_reload_queue_.push_back(std::move(pending));
     }
-    request_cv_.notify_one();
+      request_cv_.notify_one();
     auto [ok, err_msg] = future.get();
     if (!ok && error != nullptr) {
       *error = std::move(err_msg);
@@ -796,11 +796,14 @@ private:
         try {
           auto task = backend_->start(
               std::move(item.request), item.cancelled, item.cancel_flags,
-              [this, request_id = item.id](std::vector<std::int32_t> tokens) {
+              [this, request_id = item.id](
+                  std::vector<std::int32_t> tokens,
+                  std::vector<TokenLogprobStep> logprobs) {
                 emitted_tokens_.fetch_add(tokens.size(),
                                           std::memory_order_relaxed);
                 push_event({.request_id = request_id,
                             .tokens = std::move(tokens),
+                            .logprobs = std::move(logprobs),
                             .kind = EventKind::tokens});
               });
           release_waiting_lease(item.waiting_entry_id);

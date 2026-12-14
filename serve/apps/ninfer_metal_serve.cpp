@@ -21,6 +21,10 @@
 #include <thread>
 #include <unistd.h>
 
+#ifdef __APPLE__
+#include <sys/event.h>
+#endif
+
 namespace {
 
 std::atomic<int> g_signal_pipe_write_fd{-1};
@@ -417,6 +421,59 @@ int main(int argc, char **argv) {
       }
     });
 
+    std::thread parent_watchdog;
+#ifdef __APPLE__
+    if (config.parent_pid > 1) {
+      const pid_t watched_parent = static_cast<pid_t>(config.parent_pid);
+      parent_watchdog = std::thread([watched_parent, &exiting] {
+        const int kq = ::kqueue();
+        if (kq < 0) {
+          return;
+        }
+        struct kevent kev {};
+        EV_SET(&kev, static_cast<uintptr_t>(watched_parent), EVFILT_PROC,
+               EV_ADD | EV_ENABLE | EV_ONESHOT, NOTE_EXIT, 0, nullptr);
+        if (::kevent(kq, &kev, 1, nullptr, 0, nullptr) < 0) {
+          if (errno == ESRCH && !exiting.load(std::memory_order_acquire)) {
+            std::cerr << "\n[ninfer-metal-serve] Parent PID " << watched_parent
+                      << " already exited; initiating graceful shutdown...\n";
+            handle_shutdown_signal(SIGTERM);
+          }
+          ::close(kq);
+          return;
+        }
+        // Check once more after arming kqueue in case parent exited between fork and EV_ADD.
+        if (::kill(watched_parent, 0) != 0 && errno == ESRCH &&
+            !exiting.load(std::memory_order_acquire)) {
+          std::cerr << "\n[ninfer-metal-serve] Parent PID " << watched_parent
+                    << " exited; initiating graceful shutdown...\n";
+          handle_shutdown_signal(SIGTERM);
+          ::close(kq);
+          return;
+        }
+        struct timespec ts {};
+        ts.tv_sec = 0;
+        ts.tv_nsec = 200 * 1000 * 1000;
+        while (!exiting.load(std::memory_order_acquire)) {
+          struct kevent ev {};
+          const int n = ::kevent(kq, nullptr, 0, &ev, 1, &ts);
+          if (n > 0 && (ev.fflags & NOTE_EXIT) != 0) {
+            if (!exiting.load(std::memory_order_acquire)) {
+              std::cerr << "\n[ninfer-metal-serve] Parent PID " << watched_parent
+                        << " exited; initiating graceful shutdown...\n";
+              handle_shutdown_signal(SIGTERM);
+            }
+            break;
+          }
+          if (n < 0 && errno != EINTR) {
+            break;
+          }
+        }
+        ::close(kq);
+      });
+    }
+#endif
+
     std::cerr << "[ninfer-metal-serve] Listening on http://" << config.host
               << ':' << bound_port << " (" << host->model_count()
               << " model(s), auth="
@@ -426,6 +483,9 @@ int main(int argc, char **argv) {
     http_server.listen_after_bind();
 
     exiting.store(true, std::memory_order_release);
+    if (parent_watchdog.joinable()) {
+      parent_watchdog.join();
+    }
     {
       const char wake = 1;
       const auto written = ::write(sig_pipe[1], &wake, 1);

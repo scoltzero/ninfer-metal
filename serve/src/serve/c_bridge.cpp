@@ -28,8 +28,10 @@
 #include <fstream>
 #include <iomanip>
 #include <limits>
+#include <list>
 #include <locale>
 #include <memory>
+#include <mutex>
 #include <optional>
 #include <random>
 #include <span>
@@ -929,6 +931,124 @@ std::uint32_t sanitize_messages_for_text_only_model(
   return stripped_count;
 }
 
+// [P2-4] Bounded content-addressed LRU cache of preprocessed BF16 image patches.
+// Keyed by raw encoded-image SHA-256 + vision preprocess geometry/normalization
+// so multi-turn VLM requests skip PNG/JPEG decoding & vImage resizing.
+class VisionPreprocessCache {
+public:
+  struct Key {
+    std::array<std::uint8_t, 32> sha256{};
+    std::int64_t effective_max_pixels = 0;
+    std::int64_t min_pixels = 0;
+    std::int32_t patch_size = 0;
+    std::int32_t temporal_patch_size = 0;
+    std::int32_t spatial_merge_size = 0;
+    std::array<std::uint32_t, 3> mean_bits{};
+    std::array<std::uint32_t, 3> std_bits{};
+    bool operator==(const Key &) const noexcept = default;
+  };
+
+  struct KeyHash {
+    std::size_t operator()(const Key &k) const noexcept {
+      std::uint64_t h = 0;
+      std::memcpy(&h, k.sha256.data(), sizeof(h));
+      h ^= static_cast<std::uint64_t>(k.effective_max_pixels) * 0x9E3779B97F4A7C15ULL;
+      h ^= static_cast<std::uint64_t>(k.min_pixels) * 0xBF58476D1CE4E5B9ULL;
+      h ^= (static_cast<std::uint64_t>(k.patch_size) << 16) ^
+           (static_cast<std::uint64_t>(k.temporal_patch_size) << 8) ^
+           static_cast<std::uint64_t>(k.spatial_merge_size);
+      for (int i = 0; i < 3; ++i) {
+        h ^= (static_cast<std::uint64_t>(k.mean_bits[i]) << (i * 11)) ^
+             (static_cast<std::uint64_t>(k.std_bits[i]) << (i * 13 + 3));
+      }
+      return static_cast<std::size_t>(h);
+    }
+  };
+
+  static Key make_key(const std::array<std::uint8_t, 32> &digest,
+                      const QwenVisionConfig &cfg,
+                      std::int64_t effective_max_pixels) noexcept {
+    Key k;
+    k.sha256 = digest;
+    k.effective_max_pixels = effective_max_pixels;
+    k.min_pixels = cfg.min_pixels;
+    k.patch_size = cfg.patch_size;
+    k.temporal_patch_size = cfg.temporal_patch_size;
+    k.spatial_merge_size = cfg.spatial_merge_size;
+    for (std::size_t i = 0; i < 3U; ++i) {
+      std::uint32_t mb = 0;
+      std::uint32_t sb = 0;
+      std::memcpy(&mb, &cfg.image_mean[i], sizeof(mb));
+      std::memcpy(&sb, &cfg.image_std[i], sizeof(sb));
+      k.mean_bits[i] = mb;
+      k.std_bits[i] = sb;
+    }
+    return k;
+  }
+
+  explicit VisionPreprocessCache(
+      std::size_t max_entries = 64U,
+      std::size_t max_bytes = 64ULL * 1024ULL * 1024ULL)
+      : max_entries_(max_entries), max_bytes_(max_bytes) {}
+
+  [[nodiscard]] std::optional<PreprocessedVisionImage> get(const Key &k) {
+    std::lock_guard<std::mutex> lock(mu_);
+    auto it = map_.find(k);
+    if (it == map_.end()) {
+      return std::nullopt;
+    }
+    lru_.splice(lru_.begin(), lru_, it->second);
+    return it->second->value;
+  }
+
+  void put(const Key &k, const PreprocessedVisionImage &img) {
+    const std::size_t item_bytes =
+        img.patches_bf16.size() * sizeof(std::uint16_t);
+    if (item_bytes == 0U || item_bytes > max_bytes_) {
+      return;
+    }
+    std::lock_guard<std::mutex> lock(mu_);
+    if (auto it = map_.find(k); it != map_.end()) {
+      total_bytes_ -= it->second->bytes;
+      it->second->value = img;
+      it->second->bytes = item_bytes;
+      total_bytes_ += item_bytes;
+      lru_.splice(lru_.begin(), lru_, it->second);
+    } else {
+      lru_.push_front(Entry{k, img, item_bytes});
+      map_.emplace(k, lru_.begin());
+      total_bytes_ += item_bytes;
+    }
+    while ((map_.size() > max_entries_ || total_bytes_ > max_bytes_) &&
+           !lru_.empty()) {
+      const auto &tail = lru_.back();
+      total_bytes_ -= tail.bytes;
+      map_.erase(tail.key);
+      lru_.pop_back();
+    }
+  }
+
+  void clear() {
+    std::lock_guard<std::mutex> lock(mu_);
+    map_.clear();
+    lru_.clear();
+    total_bytes_ = 0U;
+  }
+
+private:
+  struct Entry {
+    Key key;
+    PreprocessedVisionImage value;
+    std::size_t bytes = 0U;
+  };
+  std::size_t max_entries_;
+  std::size_t max_bytes_;
+  std::size_t total_bytes_ = 0U;
+  std::list<Entry> lru_;
+  std::unordered_map<Key, typename std::list<Entry>::iterator, KeyHash> map_;
+  std::mutex mu_;
+};
+
 // [VISION:Qwen-VL] Extract inline base64 images from OpenAI Chat (`image_url`),
 // OpenAI Responses (`input_image`), and Anthropic Messages (`image`, including
 // nested `tool_result.content[]`), reject remote HTTP(S) URLs with HTTP 400,
@@ -938,7 +1058,9 @@ std::uint32_t sanitize_messages_for_text_only_model(
 std::uint32_t extract_vision_images_with_placeholders(
     OrderedJson &messages, const QwenVisionConfig &vcfg,
     std::int64_t max_pixels, UnsupportedMediaPolicy policy,
-    VisionRequestInput &out_vis, std::vector<std::string> &out_markers) {
+    VisionRequestInput &out_vis, std::vector<std::string> &out_markers,
+    VisionPreprocessCache *vision_cache, bool header_only_vision,
+    bool uma_under_pressure) {
   std::uint32_t stripped_non_image_count = 0;
   if (!messages.is_array()) {
     return stripped_non_image_count;
@@ -1094,9 +1216,40 @@ std::uint32_t extract_vision_images_with_placeholders(
     }
     total_encoded_image_bytes += est_bytes;
 
+    std::vector<std::byte> raw_bytes;
     PreprocessedVisionImage pre;
     try {
-      pre = omlx::m5::preprocess_vision_image_base64(payload, vcfg, max_pixels);
+      if (header_only_vision) {
+        pre = omlx::m5::inspect_vision_image_header_only_base64(payload, vcfg,
+                                                                max_pixels);
+      } else {
+        raw_bytes = omlx::m5::decode_base64_image_data(payload);
+        if (raw_bytes.size() > 20ULL * 1024ULL * 1024ULL) {
+          throw std::invalid_argument(
+              "preprocess_vision_image: encoded image exceeds 20 MiB limit");
+        }
+        const std::array<std::uint8_t, 32> digest =
+            omlx::m5::sha256_bytes(raw_bytes);
+        const std::int64_t eff_max_pixels = std::clamp<std::int64_t>(
+            max_pixels > 0 ? max_pixels : vcfg.max_pixels, vcfg.min_pixels,
+            16777216LL);
+        VisionPreprocessCache::Key cache_key;
+        if (vision_cache != nullptr) {
+          cache_key = VisionPreprocessCache::make_key(digest, vcfg,
+                                                      eff_max_pixels);
+          if (uma_under_pressure) {
+            vision_cache->clear();
+          } else if (auto cached = vision_cache->get(cache_key)) {
+            pre = std::move(*cached);
+          }
+        }
+        if (pre.grid_h == 0 || pre.grid_w == 0 || pre.patches_bf16.empty()) {
+          pre = omlx::m5::preprocess_vision_image(raw_bytes, vcfg, max_pixels);
+          if (vision_cache != nullptr && !uma_under_pressure) {
+            vision_cache->put(cache_key, pre);
+          }
+        }
+      }
     } catch (const std::exception &err) {
       throw BridgeHttpError(400, "invalid_request_error", "invalid_image",
                             "messages",
@@ -2529,6 +2682,7 @@ struct MivGatewayContext {
   std::shared_ptr<MultiModelHost> host;
   ProviderRegistry registry;
   PromptPreparationCache prompt_prep_cache;
+  VisionPreprocessCache vision_preprocess_cache;
   MivControlPlane control_plane;
   std::shared_ptr<SpecTelemetryCounters> spec_counters =
       std::make_shared<SpecTelemetryCounters>();
@@ -2536,6 +2690,7 @@ struct MivGatewayContext {
   MivGatewayContext(ServeConfig cfg, std::shared_ptr<MultiModelHost> h,
                     ProviderRegistry reg)
       : config(cfg), host(std::move(h)), registry(reg), prompt_prep_cache(),
+        vision_preprocess_cache(),
         control_plane(std::move(cfg), host, std::move(reg),
                       &prompt_prep_cache) {}
 };
@@ -2662,7 +2817,8 @@ struct PreparedChatInternal {
 };
 
 PreparedChatInternal prepare_chat_internal(MivGatewayContext &ctx,
-                                           const MivChatRequestParams &params) {
+                                           const MivChatRequestParams &params,
+                                           bool header_only_vision = false) {
   const std::string_view req_model =
       sv_from_c(params.model_id, params.model_id_len);
   const std::string_view req_path =
@@ -2707,6 +2863,9 @@ PreparedChatInternal prepare_chat_internal(MivGatewayContext &ctx,
   }
   const auto &target = resolved.model;
   ctx.host->touch_model_activity(target->id);
+  const bool uma_under_pressure =
+      ctx.host != nullptr && ctx.host->uma_arbiter() != nullptr &&
+      ctx.host->uma_arbiter()->last_pressure_level() >= UmaPressureLevel::Soft;
 
   PreparedChatInternal out;
   out.model = target;
@@ -2793,7 +2952,8 @@ PreparedChatInternal prepare_chat_internal(MivGatewayContext &ctx,
                   normalized_msgs, target->vision_config,
                   target->vision_max_pixels,
                   ctx.config.unsupported_media_policy, extracted_vision,
-                  vision_markers)
+                  vision_markers, &ctx.vision_preprocess_cache,
+                  header_only_vision, uma_under_pressure)
             : sanitize_messages_for_text_only_model(
                   normalized_msgs, ctx.config.unsupported_media_policy);
     if (params.cache_control_msg_indices != nullptr &&
@@ -2823,7 +2983,8 @@ PreparedChatInternal prepare_chat_internal(MivGatewayContext &ctx,
                     body.at("messages"), target->vision_config,
                     target->vision_max_pixels,
                     ctx.config.unsupported_media_policy, extracted_vision,
-                    vision_markers)
+                    vision_markers, &ctx.vision_preprocess_cache,
+                    header_only_vision, uma_under_pressure)
               : sanitize_messages_for_text_only_model(
                     body.at("messages"), ctx.config.unsupported_media_policy);
     }
@@ -2844,7 +3005,8 @@ PreparedChatInternal prepare_chat_internal(MivGatewayContext &ctx,
                   body.at("messages"), target->vision_config,
                   target->vision_max_pixels,
                   ctx.config.unsupported_media_policy, extracted_vision,
-                  vision_markers)
+                  vision_markers, &ctx.vision_preprocess_cache,
+                  header_only_vision, uma_under_pressure)
             : sanitize_messages_for_text_only_model(
                   body.at("messages"), ctx.config.unsupported_media_policy);
     normalized_msgs = body.at("messages");
@@ -3387,6 +3549,9 @@ int32_t miv_bridge_handle_control_route(
     if (!handled.has_value()) {
       out_response->handled = false;
       return MIV_BRIDGE_OK;
+    }
+    if (handled->status == 200 && req.path == "/v1/cache/clear") {
+      ctx->vision_preprocess_cache.clear();
     }
 
     if (handled->status == 200 && req.path == "/metrics" &&
@@ -4144,7 +4309,8 @@ int32_t miv_bridge_prepare_chat_only(
   }
   *out_prepared = MivPreparedSubmitOut{};
   try {
-    const auto prep = prepare_chat_internal(*ctx, *params);
+    const auto prep = prepare_chat_internal(*ctx, *params,
+                                            /*header_only_vision=*/true);
     fill_prepared_out_from_chat(prep, 0ULL, out_prepared);
     return MIV_BRIDGE_OK;
   } catch (const RequestCancelledException &) {
@@ -4178,7 +4344,8 @@ int32_t miv_bridge_submit_chat(MivGatewayContext *ctx,
     *out_prepared = MivPreparedSubmitOut{};
   }
   try {
-    auto prep = prepare_chat_internal(*ctx, *params);
+    auto prep = prepare_chat_internal(*ctx, *params,
+                                      /*header_only_vision=*/false);
     if (params->is_cancelled != nullptr &&
         params->is_cancelled(params->cancel_ctx)) {
       return MIV_BRIDGE_ERR_CANCELLED;
@@ -4209,6 +4376,11 @@ int32_t miv_bridge_submit_chat(MivGatewayContext *ctx,
       submit_req.think_end_tokens = std::move(think_end);
     }
     submit_req.vision_input = prep.vision_input;
+    submit_req.return_logprobs = params->return_logprobs;
+    submit_req.top_logprobs =
+        std::clamp<std::int32_t>(params->top_logprobs, 0, 20);
+    auto prefill_progress = std::make_shared<PrefillProgressState>();
+    submit_req.prefill_progress = prefill_progress;
 
     RequestStream req_stream = [&]() {
       try {
@@ -4235,12 +4407,19 @@ int32_t miv_bridge_submit_chat(MivGatewayContext *ctx,
     auto *handle =
         new MivStreamHandle(prep.model, std::move(req_stream), ctx->spec_counters);
     if (prep.model != nullptr) {
+      std::weak_ptr<EngineRouter> weak_router = prep.model->router;
       handle->client_lease = ctx->control_plane.acquire_client_lease(
           prep.model->id,
           make_header_lookup(params->headers, params->headers_count),
           prep.prompt_plan.prompt_tokens != nullptr
               ? prep.prompt_plan.prompt_tokens->size()
-              : 0U);
+              : 0U,
+          std::to_string(req_id), std::move(prefill_progress),
+          [weak_router, req_id]() {
+            if (auto r = weak_router.lock()) {
+              (void)r->cancel(req_id);
+            }
+          });
     }
     *out_stream = handle;
     return MIV_BRIDGE_OK;
@@ -4608,6 +4787,12 @@ int32_t miv_bridge_submit_tokens(MivGatewayContext *ctx,
       submit_req.think_end_tokens = std::move(think_end);
     }
 
+    submit_req.return_logprobs = params->return_logprobs;
+    submit_req.top_logprobs =
+        std::clamp<std::int32_t>(params->top_logprobs, 0, 20);
+    auto prefill_progress = std::make_shared<PrefillProgressState>();
+    submit_req.prefill_progress = prefill_progress;
+
     RequestStream req_stream = [&]() {
       try {
         return target->router->submit(std::move(submit_req), supersede_key);
@@ -4666,9 +4851,17 @@ int32_t miv_bridge_submit_tokens(MivGatewayContext *ctx,
 
     auto *handle =
         new MivStreamHandle(target, std::move(req_stream), ctx->spec_counters);
-    handle->client_lease =
-        ctx->control_plane.acquire_client_lease(target->id, get_header,
-                                                params->prompt_tokens_len);
+    {
+      std::weak_ptr<EngineRouter> weak_router = target->router;
+      handle->client_lease = ctx->control_plane.acquire_client_lease(
+          target->id, get_header, params->prompt_tokens_len,
+          std::to_string(req_id), std::move(prefill_progress),
+          [weak_router, req_id]() {
+            if (auto r = weak_router.lock()) {
+              (void)r->cancel(req_id);
+            }
+          });
+    }
     *out_stream = handle;
     return MIV_BRIDGE_OK;
   } catch (const BridgeHttpError &err) {
@@ -4874,6 +5067,8 @@ int32_t miv_stream_start_push(
       } guard{user_ctx, on_done};
 
       std::string decoded_buf;
+      std::vector<MivTokenLogprobStepView> lp_steps_buf;
+      std::vector<MivTokenLogprobEntryView> lp_top_buf;
       bool saw_terminal = false;
       auto cancel_deadline = std::chrono::steady_clock::time_point::max();
       while (true) {
@@ -4942,6 +5137,34 @@ int32_t miv_stream_start_push(
         view.finish_reason_len = ev.finish_reason.size();
         view.error = ev.error.data();
         view.error_len = ev.error.size();
+        lp_steps_buf.clear();
+        lp_top_buf.clear();
+        if (!ev.logprobs.empty()) {
+          lp_steps_buf.reserve(ev.logprobs.size());
+          for (const auto &step_lp : ev.logprobs) {
+            const std::uint32_t off =
+                static_cast<std::uint32_t>(lp_top_buf.size());
+            const std::uint32_t len =
+                static_cast<std::uint32_t>(step_lp.top_logprobs.size());
+            for (const auto &top : step_lp.top_logprobs) {
+              lp_top_buf.push_back(MivTokenLogprobEntryView{
+                  .token_id = top.token_id,
+                  .logprob = top.logprob,
+              });
+            }
+            lp_steps_buf.push_back(MivTokenLogprobStepView{
+                .token_id = step_lp.token_id,
+                .logprob = step_lp.logprob,
+                .top_offset = off,
+                .top_len = len,
+            });
+          }
+          view.logprob_steps = lp_steps_buf.data();
+          view.logprob_steps_len = lp_steps_buf.size();
+          view.top_logprobs_flat =
+              lp_top_buf.empty() ? nullptr : lp_top_buf.data();
+          view.top_logprobs_flat_len = lp_top_buf.size();
+        }
         stream->note_event(ev);
         if (ev.request_stats.has_value()) {
           stream->record_terminal_stats(ev);

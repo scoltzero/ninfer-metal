@@ -190,6 +190,7 @@ struct MIVStatusScreen: View {
     @AppStorage(UsageRange.storageKey) private var usageRangeRaw = UsageRange.d7.rawValue
     @AppStorage(UsageChartStyle.storageKey) private var usageStyleRaw = UsageChartStyle.bar.rawValue
     @State private var expandedMetric: LiveMetric?
+    @State private var cancellingRequestIDs: Set<String> = []
     @State private var showingClearStatsConfirm = false
     @State private var showingClearHotConfirm = false
     @State private var cacheNotice: String?
@@ -403,6 +404,36 @@ struct MIVStatusScreen: View {
         let active = model.activeRequests ?? 0
         let clients = (model.clients ?? []).filter { ($0.activeRequests ?? 0) > 0 }
             .sorted { ($0.activeRequests ?? 0) > ($1.activeRequests ?? 0) }
+        let longPrefillRequests = clients.flatMap { client in
+            (client.requests ?? []).filter(\.isLongPrefill)
+        }
+        let hasLongPrefill = !longPrefillRequests.isEmpty
+        let generatingTotal = clients.reduce(0) { sum, client in
+            if let gen = client.generatingActive {
+                return sum + gen
+            }
+            let pre = client.prefillActive ?? 0
+            return sum + max(0, (client.activeRequests ?? 0) - pre)
+        }
+        let pillBadge: StatusPill.Status = {
+            if hasLongPrefill && generatingTotal > 0 {
+                return .custom(color: theme.blueDot, label: "预填充 + 生成", fillBg: true)
+            }
+            if hasLongPrefill {
+                return .custom(color: theme.blueDot, label: "预填充中", fillBg: true)
+            }
+            if active > 0 {
+                return .custom(color: theme.greenDot, label: String(localized: "status.active_now.badge.generating", defaultValue: "Generating"), fillBg: true)
+            }
+            return .custom(color: theme.textTertiary, label: String(localized: "status.active_now.badge.loaded", defaultValue: "Loaded"), fillBg: true)
+        }()
+        let prefillClients = clients.filter { client in
+            (client.requests ?? []).contains(where: \.isLongPrefill)
+        }
+        let compactClients = clients.filter { client in
+            !(client.requests ?? []).contains(where: \.isLongPrefill)
+        }
+
         FreeRow(isLast: isLast, verticalPadding: 9) {
             VStack(alignment: .leading, spacing: 7) {
                 HStack(spacing: 8) {
@@ -422,13 +453,17 @@ struct MIVStatusScreen: View {
                         .font(.omlxMono(DesignTokens.FontSize.callout))
                         .foregroundStyle(theme.textSecondary)
                         .help("活跃请求 / 最大并发")
-                    StatusPill(status: active > 0
-                        ? .custom(color: theme.greenDot, label: String(localized: "status.active_now.badge.generating", defaultValue: "Generating"), fillBg: true)
-                        : .custom(color: theme.textTertiary, label: String(localized: "status.active_now.badge.loaded", defaultValue: "Loaded"), fillBg: true))
+                    StatusPill(status: pillBadge)
                 }
-                if !clients.isEmpty {
+
+                // Inline merged Key + Long Prefill progress cards (zero duplication with Key capsules).
+                ForEach(prefillClients, id: \.self) { client in
+                    mergedPrefillClientCard(client)
+                }
+
+                if !compactClients.isEmpty {
                     FlowLayout(spacing: 6, lineSpacing: 6) {
-                        ForEach(clients, id: \.self) { client in
+                        ForEach(compactClients, id: \.self) { client in
                             HStack(spacing: 5) {
                                 Image(systemName: "key.fill")
                                     .font(.system(size: 9, weight: .semibold))
@@ -448,6 +483,117 @@ struct MIVStatusScreen: View {
                 }
             }
         }
+    }
+
+    @ViewBuilder
+    private func mergedPrefillClientCard(_ client: CoreModelClient) -> some View {
+        let longReqs = (client.requests ?? []).filter(\.isLongPrefill)
+        let otherActive = max(0, (client.activeRequests ?? 0) - longReqs.count)
+        VStack(alignment: .leading, spacing: 6) {
+            ForEach(longReqs) { req in
+                let pct = Int((req.progressFraction * 100.0).rounded())
+                let proc = Self.formatTokenCount(req.processedTokens ?? 0)
+                let tot = Self.formatTokenCount(req.totalTokens ?? 0)
+                let cached = req.cachedTokens ?? 0
+                let harnessLabel: String = {
+                    let h = (req.harness ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+                    if h.isEmpty || h == "未知" { return client.displayName }
+                    return "\(h) · \(client.displayName)"
+                }()
+                VStack(alignment: .leading, spacing: 4) {
+                    HStack(spacing: 6) {
+                        Image(systemName: "key.fill")
+                            .font(.system(size: 9, weight: .semibold))
+                            .foregroundStyle(theme.accent)
+                        Text(harnessLabel)
+                            .font(.omlxText(DesignTokens.FontSize.subheadline, weight: .medium))
+                            .foregroundStyle(theme.text)
+                            .lineLimit(1)
+                        if otherActive > 0 && req.id == longReqs.first?.id {
+                            Text("+\(otherActive) 生成中")
+                                .font(.omlxMono(DesignTokens.FontSize.caption, weight: .semibold))
+                                .foregroundStyle(theme.greenDot)
+                                .padding(.horizontal, 5)
+                                .padding(.vertical, 1)
+                                .background(theme.greenDot.opacity(0.12), in: Capsule())
+                        }
+                        Spacer(minLength: 4)
+                        Text("Prefill \(pct)%")
+                            .font(.omlxMono(DesignTokens.FontSize.caption, weight: .semibold))
+                            .foregroundStyle(theme.blueDot)
+                        Text(cached > 0 ? "\(proc) / \(tot)（命中 \(Self.formatTokenCount(cached))）" : "\(proc) / \(tot)")
+                            .font(.omlxMono(DesignTokens.FontSize.caption))
+                            .monospacedDigit()
+                            .foregroundStyle(theme.textSecondary)
+                        Button {
+                            guard !cancellingRequestIDs.contains(req.id) else { return }
+                            cancellingRequestIDs.insert(req.id)
+                            Task {
+                                defer { cancellingRequestIDs.remove(req.id) }
+                                do {
+                                    try await service.cancelActiveRequest(id: req.id)
+                                } catch {
+                                    navigation.notice = error.localizedDescription
+                                }
+                            }
+                        } label: {
+                            Image(systemName: "xmark")
+                                .font(.system(size: 9, weight: .bold))
+                                .foregroundStyle(theme.textSecondary)
+                                .frame(width: 16, height: 16)
+                                .background(theme.textTertiary.opacity(0.16), in: Circle())
+                        }
+                        .buttonStyle(.plain)
+                        .disabled(cancellingRequestIDs.contains(req.id))
+                        .help("取消此长预填充请求")
+                    }
+                    ProgressBar(progress: max(0.015, req.progressFraction), colors: [theme.blueDot, theme.accent])
+                    HStack(spacing: 8) {
+                        if let spd = req.speedTps, spd > 0 {
+                            Text(String(format: "%.0f tok/s", spd))
+                                .font(.omlxMono(DesignTokens.FontSize.caption, weight: .medium))
+                                .foregroundStyle(theme.accent)
+                                .monospacedDigit()
+                        } else {
+                            Text("计算中…")
+                                .font(.omlxText(DesignTokens.FontSize.caption))
+                                .foregroundStyle(theme.textTertiary)
+                        }
+                        Spacer()
+                        if let eta = req.etaSeconds, eta > 0 {
+                            Text("剩余约 \(Self.formatEtaSeconds(eta))")
+                                .font(.omlxMono(DesignTokens.FontSize.caption))
+                                .foregroundStyle(theme.textSecondary)
+                                .monospacedDigit()
+                        }
+                    }
+                }
+            }
+        }
+        .padding(.horizontal, 9)
+        .padding(.vertical, 7)
+        .background(theme.controlBg, in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+    }
+
+    private static func formatTokenCount(_ count: Int) -> String {
+        if count >= 100_000 {
+            return String(format: "%.0fK", Double(count) / 1000.0)
+        }
+        if count >= 10_000 {
+            return String(format: "%.1fK", Double(count) / 1000.0)
+        }
+        if count >= 1_000 {
+            return String(format: "%.1fK", Double(count) / 1000.0)
+        }
+        return "\(count)"
+    }
+
+    private static func formatEtaSeconds(_ seconds: Double) -> String {
+        let s = max(1, Int(seconds.rounded()))
+        if s >= 60 {
+            return "\(s / 60)m \(s % 60)s"
+        }
+        return "\(s)s"
     }
 
     // MARK: System memory

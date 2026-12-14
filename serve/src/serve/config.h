@@ -271,6 +271,7 @@ struct ServeConfig {
       StrictJsonSchemaPolicy::BestEffort;
   std::string fast_model;
   bool prefix_cache_gb_explicit = false;
+  std::int32_t parent_pid = 0;
 
   // [model] (single-model / default template)
   std::string model_dir;

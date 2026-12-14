@@ -4036,6 +4036,8 @@ ServeConfig parse_serve_config(int argc, char **argv) {
       config.embedding_batch_size = std::max<std::uint32_t>(1u, parse_u32_arg(next_val(), flag));
     } else if (flag == "--memory-budget-gb") {
       config.memory_budget_gb = parse_double_arg(next_val(), flag);
+    } else if (flag == "--parent-pid") {
+      config.parent_pid = parse_int_arg(next_val(), flag);
     } else if (flag == "--cors") {
       if (inline_value.has_value()) {
         config.cors = parse_on_off(*inline_value, flag);
@@ -5340,6 +5342,8 @@ std::string format_help_string() {
          "(default: 32)\n"
       << "  --memory-budget-gb FLOAT         Total UMA memory budget cap in "
          "GiB (default: tiered 65%-81% physical RAM)\n"
+      << "  --parent-pid PID                 Auto-exit gracefully if parent PID "
+         "terminates\n"
       << "  --cors [on|off]                  Enable/disable CORS headers "
          "(default: on)\n"
       << "  --no-cors                        Disable CORS headers\n\n"

@@ -17,7 +17,10 @@ use smg::{
     smg_grpc_client::sglang_proto::sampling_params::Constraint,
 };
 
-use crate::ffi::{Bridge, MivGrammarCallbacks};
+use crate::{
+    ffi::{Bridge, MivGrammarCallbacks},
+    inference::MESSAGES_PATH,
+};
 
 /// Per-model llguidance tokenizer environment, built once from the C++ vocab.
 pub struct GrammarEnv {
@@ -184,7 +187,10 @@ impl LlgConstraint {
         if let Some(err) = matcher.get_error() {
             return Err(format!("invalid structured output constraint: {err}"));
         }
-        let allow_leading_ws = matches!(constraint, Constraint::JsonSchema(_));
+        let allow_leading_ws = matches!(
+            constraint,
+            Constraint::JsonSchema(_) | Constraint::EbnfGrammar(_)
+        );
         Ok(Self {
             env,
             prompt_think,
@@ -426,5 +432,302 @@ unsafe extern "C" fn cb_accept_committed(ctx: *mut c_void, toks: *const i32, len
 unsafe extern "C" fn cb_destroy(ctx: *mut c_void) {
     if !ctx.is_null() {
         drop(unsafe { Box::from_raw(ctx as *mut LlgConstraint) });
+    }
+}
+
+struct DeclaredTool {
+    name: String,
+    schema: serde_json::Value,
+}
+
+fn sanitize_parameters_schema(raw: Option<&serde_json::Value>) -> serde_json::Value {
+    match raw {
+        Some(serde_json::Value::Object(map)) if !map.is_empty() => {
+            serde_json::Value::Object(map.clone())
+        }
+        _ => serde_json::json!({"type": "object"}),
+    }
+}
+
+fn extract_declared_tools(json: &serde_json::Value) -> Vec<DeclaredTool> {
+    let Some(arr) = json.get("tools").and_then(serde_json::Value::as_array) else {
+        return Vec::new();
+    };
+    let mut out = Vec::with_capacity(arr.len());
+    for item in arr {
+        let Some(obj) = item.as_object() else { continue };
+        // OpenAI Chat: {"type":"function","function":{"name":...,"parameters":...}}
+        if let Some(func) = obj.get("function").and_then(serde_json::Value::as_object) {
+            if let Some(name) = func.get("name").and_then(serde_json::Value::as_str) {
+                if !name.is_empty() {
+                    out.push(DeclaredTool {
+                        name: name.to_string(),
+                        schema: sanitize_parameters_schema(func.get("parameters")),
+                    });
+                }
+            }
+            continue;
+        }
+        // OpenAI Responses: {"type":"function","name":...,"parameters":...}
+        if obj.get("type").and_then(serde_json::Value::as_str) == Some("function") {
+            if let Some(name) = obj.get("name").and_then(serde_json::Value::as_str) {
+                if !name.is_empty() {
+                    out.push(DeclaredTool {
+                        name: name.to_string(),
+                        schema: sanitize_parameters_schema(obj.get("parameters")),
+                    });
+                }
+            }
+            continue;
+        }
+        // Anthropic Messages: {"name":...,"input_schema":...}
+        if let Some(name) = obj.get("name").and_then(serde_json::Value::as_str) {
+            if !name.is_empty() && obj.contains_key("input_schema") {
+                out.push(DeclaredTool {
+                    name: name.to_string(),
+                    schema: sanitize_parameters_schema(obj.get("input_schema")),
+                });
+            }
+        }
+    }
+    out
+}
+
+fn parse_allowed_tool_names(path: &str, tc: &serde_json::Value, declared: &[DeclaredTool]) -> Option<Vec<String>> {
+    if let Some(s) = tc.as_str() {
+        return match s {
+            "required" => Some(declared.iter().map(|t| t.name.clone()).collect()),
+            _ => None,
+        };
+    }
+    let obj = tc.as_object()?;
+    let ttype = obj.get("type").and_then(serde_json::Value::as_str).unwrap_or("");
+    if path.starts_with(MESSAGES_PATH) {
+        return match ttype {
+            "any" => Some(declared.iter().map(|t| t.name.clone()).collect()),
+            "tool" => obj
+                .get("name")
+                .and_then(serde_json::Value::as_str)
+                .map(|n| vec![n.to_string()]),
+            _ => None,
+        };
+    }
+    match ttype {
+        "required" | "any" => Some(declared.iter().map(|t| t.name.clone()).collect()),
+        "function" => {
+            let name = obj
+                .get("function")
+                .and_then(|f| f.get("name"))
+                .and_then(serde_json::Value::as_str)
+                .or_else(|| obj.get("name").and_then(serde_json::Value::as_str))?;
+            Some(vec![name.to_string()])
+        }
+        "tool" => obj
+            .get("name")
+            .and_then(serde_json::Value::as_str)
+            .map(|n| vec![n.to_string()]),
+        "allowed_tools" => {
+            let mode = obj.get("mode").and_then(serde_json::Value::as_str).unwrap_or("auto");
+            if mode != "required" {
+                return None;
+            }
+            let tools = obj.get("tools").and_then(serde_json::Value::as_array)?;
+            let mut names = Vec::with_capacity(tools.len());
+            for item in tools {
+                if let Some(n) = item
+                    .get("function")
+                    .and_then(|f| f.get("name"))
+                    .and_then(serde_json::Value::as_str)
+                    .or_else(|| item.get("name").and_then(serde_json::Value::as_str))
+                {
+                    names.push(n.to_string());
+                }
+            }
+            (!names.is_empty()).then_some(names)
+        }
+        _ => None,
+    }
+}
+
+fn lark_quote(s: &str) -> String {
+    serde_json::to_string(s).unwrap_or_else(|_| "\"\"".to_string())
+}
+
+/// Builds an `llguidance` Lark constraint enforcing `tool_choice` (`"required"`,
+/// Anthropic `{"type":"any"}`, or a pinned tool/function name) when the active
+/// model uses a Qwen/Hermes tool syntax and no explicit `response_format`
+/// constraint is set. Returns `None` for `"auto"`, `"none"`, empty `tools`,
+/// or non-Qwen/Hermes tool dialects.
+pub fn build_tool_choice_constraint(
+    path: &str,
+    json: &serde_json::Value,
+    tool_parser: Option<&str>,
+) -> Option<Constraint> {
+    let tc = json.get("tool_choice")?;
+    if tc.is_null() {
+        return None;
+    }
+    let declared = extract_declared_tools(json);
+    if declared.is_empty() {
+        return None;
+    }
+    let allowed_names = parse_allowed_tool_names(path, tc, &declared)?;
+    let allowed: Vec<&DeclaredTool> = declared
+        .iter()
+        .filter(|t| allowed_names.iter().any(|n| n == &t.name))
+        .collect();
+    if allowed.is_empty() {
+        return None;
+    }
+
+    match tool_parser {
+        Some("qwen3_coder") => {
+            let fn_alts: Vec<String> = allowed
+                .iter()
+                .map(|t| lark_quote(&format!("<function={}>", t.name)))
+                .collect();
+            let lark = format!(
+                "start: WS call+\n\
+                 call: \"<tool_call>\" WS fn_call WS \"</tool_call>\" WS\n\
+                 fn_call: fn_open WS param* \"</function>\"\n\
+                 fn_open: {}\n\
+                 param: param_open param_val WS\n\
+                 param_open: \"<parameter=\" PARAM_NAME \">\"\n\
+                 param_val[suffix=\"</parameter>\", lazy]: /.*/s\n\
+                 PARAM_NAME: /[A-Za-z0-9_.\\-]+/\n\
+                 WS: /[ \\t\\r\\n]*/\n",
+                fn_alts.join(" | ")
+            );
+            Some(Constraint::EbnfGrammar(lark))
+        }
+        Some("qwen25") | Some("hermes") | Some("miv_qwen") | None => {
+            let (open_tag, close_tag) = if tool_parser == Some("hermes") {
+                ("<|tool_call_start|>", "<|tool_call_end|>")
+            } else {
+                ("<tool_call>", "</tool_call>")
+            };
+            let call_schemas: Vec<serde_json::Value> = allowed
+                .iter()
+                .map(|t| {
+                    serde_json::json!({
+                        "type": "object",
+                        "properties": {
+                            "name": {"type": "string", "const": t.name},
+                            "arguments": t.schema,
+                        },
+                        "required": ["name", "arguments"],
+                        "additionalProperties": false,
+                    })
+                })
+                .collect();
+            let schema = if call_schemas.len() == 1 {
+                call_schemas.into_iter().next()?
+            } else {
+                serde_json::json!({"anyOf": call_schemas})
+            };
+            let schema_line = serde_json::to_string(&schema).ok()?;
+            let lark = format!(
+                "start: WS call+\n\
+                 call: {} WS call_json WS {} WS\n\
+                 call_json: %json {}\n\
+                 WS: /[ \\t\\r\\n]*/\n",
+                lark_quote(open_tag),
+                lark_quote(close_tag),
+                schema_line
+            );
+            Some(Constraint::EbnfGrammar(lark))
+        }
+        // Specialized non-Qwen formats keep native template/sampling behavior.
+        Some(_) => None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::inference::CHAT_PATH;
+
+    fn test_factory() -> ParserFactory {
+        // Minimal byte-level vocab covering ASCII printable characters + whitespace + EOS.
+        let mut words: Vec<Vec<u8>> = (0u8..=127u8).map(|b| vec![b]).collect();
+        let eos_id = words.len() as u32;
+        words.push(b"<|im_end|>".to_vec());
+        let vocab_size = words.len() as u32;
+        build_parser_factory_from_token_bytes(words, vocab_size, eos_id).expect("factory")
+    }
+
+    fn accepts_text(factory: &ParserFactory, constraint: &Constraint, text: &str) -> bool {
+        let Ok(mut matcher) = new_sglang_constraint_matcher(factory, constraint) else {
+            return false;
+        };
+        if matcher.get_error().is_some() {
+            return false;
+        }
+        for &b in text.as_bytes() {
+            let tok = u32::from(b);
+            let Ok(vob) = matcher.compute_mask() else {
+                return false;
+            };
+            if !vob.is_allowed(tok) {
+                return false;
+            }
+            if matcher.consume_token(tok).is_err() {
+                return false;
+            }
+        }
+        matcher
+            .compute_mask()
+            .is_ok_and(|vob| vob.is_allowed(128))
+    }
+
+    #[test]
+    fn tool_choice_constraint_respects_mode_and_dialect() {
+        let body_auto = serde_json::json!({
+            "tools": [{"type":"function","function":{"name":"read_file","parameters":{"type":"object","properties":{"path":{"type":"string"}},"required":["path"]}}}],
+            "tool_choice": "auto"
+        });
+        assert!(build_tool_choice_constraint(CHAT_PATH, &body_auto, Some("qwen25")).is_none());
+
+        let body_req = serde_json::json!({
+            "tools": [
+                {"type":"function","function":{"name":"read_file","parameters":{"type":"object","properties":{"path":{"type":"string"}},"required":["path"]}}},
+                {"type":"function","function":{"name":"write_file","parameters":{"type":"object","properties":{"code":{"type":"string"}},"required":["code"]}}}
+            ],
+            "tool_choice": {"type": "function", "function": {"name": "write_file"}}
+        });
+
+        let factory = test_factory();
+        let json_c = build_tool_choice_constraint(CHAT_PATH, &body_req, Some("qwen25")).expect("qwen25 constraint");
+        assert!(accepts_text(
+            &factory,
+            &json_c,
+            "<tool_call>\n{\"name\": \"write_file\", \"arguments\": {\"code\": \"x\"}}\n</tool_call>"
+        ));
+        assert!(!accepts_text(&factory, &json_c, "Sure, I can help with that."));
+        assert!(!accepts_text(
+            &factory,
+            &json_c,
+            "<tool_call>\n{\"name\": \"read_file\", \"arguments\": {\"path\": \"/tmp/a\"}}\n</tool_call>"
+        ));
+
+        let xml_c = build_tool_choice_constraint(CHAT_PATH, &body_req, Some("qwen3_coder")).expect("qwen3_coder constraint");
+        assert!(accepts_text(
+            &factory,
+            &xml_c,
+            "<tool_call>\n<function=write_file>\n<parameter=code>if a < b {}</parameter>\n</function>\n</tool_call>"
+        ));
+        assert!(!accepts_text(&factory, &xml_c, "Plain answer without tool"));
+        assert!(!accepts_text(
+            &factory,
+            &xml_c,
+            "<tool_call>\n<function=read_file>\n<parameter=path>/tmp/a</parameter>\n</function>\n</tool_call>"
+        ));
+
+        let anth_any = serde_json::json!({
+            "tools": [{"name":"ping","input_schema":{"type":"object"}}],
+            "tool_choice": {"type": "any"}
+        });
+        assert!(build_tool_choice_constraint(MESSAGES_PATH, &anth_any, Some("qwen25")).is_some());
+        assert!(build_tool_choice_constraint(CHAT_PATH, &body_req, Some("mistral")).is_none());
     }
 }

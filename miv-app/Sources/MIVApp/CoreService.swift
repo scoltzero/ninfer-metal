@@ -45,6 +45,7 @@ final class CoreService: ObservableObject {
     let defaults: UserDefaults
     private let explicitExecutable: URL?
     private var process: Process?
+    private var backgroundActivity: NSObjectProtocol?
     private var outputTail: ManagedOutputTail?
     private var sessionAdminToken: String?
     private var pendingLocalTransitions: [String: CoreModelTransition] = [:]
@@ -387,6 +388,7 @@ final class CoreService: ObservableObject {
         }
         args.append("--explicit-providers-only")
         args.append("--allow-empty")
+        args += ["--parent-pid", "\(ProcessInfo.processInfo.processIdentifier)"]
         args += MIVManagement.launchArguments()
         var childEnv = try managementEnvironment(for: settings)
         if settings.allowLAN && apiKey.isEmpty {
@@ -462,6 +464,10 @@ final class CoreService: ObservableObject {
         runningRoutingFile = routing
         runningModelOverlay = overlay
         process = child
+        backgroundActivity = ProcessInfo.processInfo.beginActivity(
+            options: [.userInitiatedAllowingIdleSystemSleep, .latencyCritical],
+            reason: "MIV local inference server active"
+        )
         serverStartedAt = Date()
         isRunning = true
         isStopping = false
@@ -543,6 +549,10 @@ final class CoreService: ObservableObject {
             runningModelOverlay = nil
         }
         process = nil
+        if let act = backgroundActivity {
+            ProcessInfo.processInfo.endActivity(act)
+            backgroundActivity = nil
+        }
         if !isStopping {
             if child.terminationReason == .uncaughtSignal && child.terminationStatus == SIGKILL {
                 serviceMessage = "核心进程被系统强制终止（SIGKILL / 疑似系统内存不足 Jetsam）。建议调低内存防护层级或减少并发模型后再启动。"
@@ -1099,9 +1109,11 @@ struct LoadProgressStreamFilter {
 
 /// A single pipe preserves the ordering of the child's stdout and stderr writes.
 /// A serial queue owns the fixed-size ring, independently of UI polling.
-private final class ManagedOutputTail {
+final class ManagedOutputTail {
     private static let capacity = 48 * 1024
-    private static let maxLogFileBytes: UInt64 = 10 * 1024 * 1024
+    static let defaultMaxLogFileBytes: UInt64 = 20 * 1024 * 1024
+    private let maxLogBytes: UInt64
+    private var writtenLogBytes: UInt64 = 0
     let writer: FileHandle
     private let reader: FileHandle
     private let source: DispatchSourceRead
@@ -1124,21 +1136,24 @@ private final class ManagedOutputTail {
         return f
     }()
 
-    init(host: String, port: Int, logFile: URL? = nil) throws {
+    init(host: String, port: Int, logFile: URL? = nil, maxLogBytes: UInt64 = defaultMaxLogFileBytes) throws {
         let pipe = Pipe()
         reader = pipe.fileHandleForReading
         writer = pipe.fileHandleForWriting
         marker = Data("[ninfer-metal-serve] Listening on http://\(host):\(port) (".utf8)
         self.logFileURL = logFile
+        self.maxLogBytes = max(1024, maxLogBytes)
         if let logFile {
             let fm = FileManager.default
             try? fm.createDirectory(at: logFile.deletingLastPathComponent(), withIntermediateDirectories: true)
-            Self.rotateIfNeeded(at: logFile)
+            Self.rotateIfNeeded(at: logFile, maxBytes: self.maxLogBytes)
             if !fm.fileExists(atPath: logFile.path) {
                 fm.createFile(atPath: logFile.path, contents: nil, attributes: [.posixPermissions: 0o600])
             }
             if let fh = try? FileHandle(forWritingTo: logFile) {
                 _ = try? fh.seekToEnd()
+                let curSize = (try? fm.attributesOfItem(atPath: logFile.path)[.size] as? UInt64) ?? 0
+                writtenLogBytes = curSize
                 logFileHandle = fh
             }
         }
@@ -1160,10 +1175,10 @@ private final class ManagedOutputTail {
 
     deinit { source.cancel() }
 
-    private static func rotateIfNeeded(at url: URL) {
+    private static func rotateIfNeeded(at url: URL, maxBytes: UInt64 = defaultMaxLogFileBytes) {
         let fm = FileManager.default
         guard let attrs = try? fm.attributesOfItem(atPath: url.path),
-              let size = attrs[.size] as? UInt64, size >= maxLogFileBytes else { return }
+              let size = attrs[.size] as? UInt64, size >= maxBytes else { return }
         for i in stride(from: 3, through: 1, by: -1) {
             let src = url.deletingPathExtension().appendingPathExtension("log.\(i)")
             let dst = url.deletingPathExtension().appendingPathExtension("log.\(i + 1)")
@@ -1219,7 +1234,34 @@ private final class ManagedOutputTail {
         } else {
             formatted = "\(stamp) - ninfer-metal-serve - INFO - \(trimmed)\n"
         }
-        try? fh.write(contentsOf: Data(formatted.utf8))
+        let data = Data(formatted.utf8)
+        try? fh.write(contentsOf: data)
+        writtenLogBytes += UInt64(data.count)
+        if let url = logFileURL, writtenLogBytes >= maxLogBytes {
+            try? fh.close()
+            logFileHandle = nil
+            Self.rotateIfNeeded(at: url, maxBytes: maxLogBytes)
+            let fm = FileManager.default
+            if !fm.fileExists(atPath: url.path) {
+                fm.createFile(atPath: url.path, contents: nil, attributes: [.posixPermissions: 0o600])
+            }
+            if let nextHandle = try? FileHandle(forWritingTo: url) {
+                logFileHandle = nextHandle
+                writtenLogBytes = 0
+            }
+        }
+    }
+
+    func flushForTesting() {
+        queue.sync {
+            flushLogBuffer()
+        }
+    }
+
+    func writeLineForTesting(_ raw: String) {
+        queue.sync {
+            writeFormattedLine(raw)
+        }
     }
 
     private func ingestLogBytes(_ slice: ArraySlice<UInt8>) {
@@ -1309,5 +1351,15 @@ extension CoreService {
 
     func fetchStorageVolumes() async throws -> CoreStorageVolumesResponse {
         try await adminConnection().storageVolumes()
+    }
+
+    func cancelActiveRequest(id: String) async throws {
+        if settings.mode == .managed {
+            try await adminConnection().cancelRequest(id: id)
+        } else {
+            guard let base = browserURL else { throw CoreFailure("服务地址无效。") }
+            try await CoreConnection(base: base, key: apiKey).cancelRequest(id: id)
+        }
+        await refresh()
     }
 }

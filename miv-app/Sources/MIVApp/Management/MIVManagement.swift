@@ -324,6 +324,19 @@ enum MIVManagement {
         )
     }
 
+    static func wiredLimitRecommendationMB(
+        for s: MIVManagementSettings,
+        totalGB: Double = physicalMemoryGB,
+        metalCapGB: Double = metalRecommendedMaxWorkingSetGB()
+    ) -> (staticCeilingGB: Double, metalCapGB: Double, targetMB: Int)? {
+        guard s.prefillMemoryGuard, metalCapGB > 0 else { return nil }
+        let est = estimatedMemoryCeiling(for: s, totalGB: totalGB, metalCapGB: metalCapGB)
+        guard est.staticCeilingGB > metalCapGB + 0.5 else { return nil }
+        // User confirmed no extra 5% deduction: 3-Ceiling tiers already embed OS reserve + dynamic headroom.
+        let targetMB = Int(ceil(est.staticCeilingGB * 1024.0))
+        return (est.staticCeilingGB, metalCapGB, max(1, targetMB))
+    }
+
     static func workerEnvironment() -> [String: String] {
         var env = ProcessInfo.processInfo.environment
         let s = settings

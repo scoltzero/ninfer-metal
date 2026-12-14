@@ -28,6 +28,8 @@ struct MIVModelMetadata: Equatable, Sendable {
     var canQuantize: Bool = false
     var canRepack: Bool = false
     var capabilityReason: String = ""
+    var isIncomplete: Bool = false
+    var missingFiles: [String] = []
 
     var formattedSize: String {
         let b = Double(max(0, sizeBytes))
@@ -752,20 +754,55 @@ extension CoreService {
         var totalBytes: Int64 = 0
         var hasSafetensors = false
         var hasGGUF = false
+        var emptyWeightFiles: [String] = []
+        var indexFiles: [URL] = []
         for file in entries {
             let resolved = file.resolvingSymlinksInPath()
+            let name = file.lastPathComponent.lowercased()
+            var fileSize: Int64 = 0
             if let vals = try? resolved.resourceValues(forKeys: [.fileSizeKey, .isRegularFileKey]),
                vals.isRegularFile == true {
-                totalBytes += Int64(vals.fileSize ?? 0)
+                fileSize = Int64(vals.fileSize ?? 0)
+                totalBytes += fileSize
             }
-            let name = file.lastPathComponent.lowercased()
             if name == "model.miv" || name == "model.omlxm5" || name.hasSuffix(".miv") {
                 meta.hasNativeMIV = true
+                if fileSize == 0 {
+                    emptyWeightFiles.append(file.lastPathComponent)
+                }
+            } else if name.hasSuffix(".safetensors.index.json") {
+                indexFiles.append(file)
             } else if name.hasSuffix(".safetensors") {
                 hasSafetensors = true
+                if fileSize == 0 {
+                    emptyWeightFiles.append(file.lastPathComponent)
+                }
             } else if name.hasSuffix(".gguf") {
                 hasGGUF = true
+                if fileSize == 0 {
+                    emptyWeightFiles.append(file.lastPathComponent)
+                }
             }
+        }
+        var missingShards = emptyWeightFiles
+        for indexURL in indexFiles {
+            if let data = try? Data(contentsOf: indexURL),
+               let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+               let weightMap = obj["weight_map"] as? [String: String] {
+                let uniqueFiles = Set(weightMap.values).sorted()
+                for relPath in uniqueFiles {
+                    let shardURL = url.appendingPathComponent(relPath).resolvingSymlinksInPath()
+                    let vals = try? shardURL.resourceValues(forKeys: [.fileSizeKey, .isRegularFileKey])
+                    let ok = vals?.isRegularFile == true && (vals?.fileSize ?? 0) > 0
+                    if !ok {
+                        missingShards.append(relPath)
+                    }
+                }
+            }
+        }
+        if !missingShards.isEmpty {
+            meta.missingFiles = Array(Set(missingShards)).sorted()
+            meta.isIncomplete = true
         }
         meta.sizeBytes = totalBytes
         meta.canConvertMIV = hasSafetensors && !meta.hasNativeMIV
@@ -855,7 +892,16 @@ extension CoreService {
             }
         }
         // Fast baseline capability classification (refined asynchronously by packer inspect_source_checkpoint).
-        if meta.hasNativeMIV {
+        if meta.isIncomplete && (!meta.hasNativeMIV || emptyWeightFiles.contains(where: { $0.lowercased().hasSuffix(".miv") || $0.lowercased() == "model.omlxm5" })) {
+            meta.capability = .unsupported
+            meta.canQuantize = false
+            meta.canRepack = false
+            let preview = meta.missingFiles.prefix(3).joined(separator: ", ")
+            let suffix = meta.missingFiles.count > 3 ? " 等 \(meta.missingFiles.count) 个" : ""
+            meta.capabilityReason = meta.missingFiles.isEmpty
+                ? "模型权重文件不完整或已损坏"
+                : "模型分片缺失或损坏（\(preview)\(suffix)）"
+        } else if meta.hasNativeMIV {
             meta.capability = .ready
             meta.canQuantize = hasSafetensors && !meta.isDraft && (meta.weightFormat == "BF16" || meta.weightFormat == "FP16" || meta.weightFormat == "FP8")
         } else if hasGGUF || quantMethod.contains("awq") || quantMethod.contains("gptq") || quantMethod.contains("bitsandbytes") {

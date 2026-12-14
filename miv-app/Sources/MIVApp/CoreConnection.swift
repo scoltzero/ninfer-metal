@@ -262,9 +262,52 @@ struct CoreModel: Decodable, Identifiable {
     let clients: [CoreModelClient]?
 }
 
+struct CoreActiveRequest: Decodable, Hashable, Identifiable {
+    let id: String
+    let harness: String?
+    let phase: String?
+    let processedTokens: Int?
+    let totalTokens: Int?
+    let cachedTokens: Int?
+    let speedTps: Double?
+    let etaSeconds: Double?
+    let elapsedSeconds: Double?
+    let outputTokens: Int?
+
+    var isPrefill: Bool { phase == "prefill" }
+
+    var isLongPrefill: Bool {
+        guard isPrefill else { return false }
+        return (totalTokens ?? 0) >= 4096 || (elapsedSeconds ?? 0.0) >= 1.5
+    }
+
+    var progressFraction: Double {
+        let total = max(1, totalTokens ?? 0)
+        let proc = max(0, min(total, processedTokens ?? 0))
+        return Double(proc) / Double(total)
+    }
+}
+
 struct CoreModelClient: Decodable, Hashable {
     let name: String
     let activeRequests: Int?
+    let prefillActive: Int?
+    let generatingActive: Int?
+    let requests: [CoreActiveRequest]?
+
+    init(
+        name: String,
+        activeRequests: Int? = nil,
+        prefillActive: Int? = nil,
+        generatingActive: Int? = nil,
+        requests: [CoreActiveRequest]? = nil
+    ) {
+        self.name = name
+        self.activeRequests = activeRequests
+        self.prefillActive = prefillActive
+        self.generatingActive = generatingActive
+        self.requests = requests
+    }
 
     /// Server reserves `$`-prefixed names for keys without a user label.
     var displayName: String {
@@ -438,6 +481,11 @@ struct CoreConnection {
         ]
         let body = try JSONSerialization.data(withJSONObject: payload)
         _ = try await request("v1/models/pin", method: "POST", body: body, admin: true)
+    }
+
+    func cancelRequest(id: String) async throws {
+        let encoded = id.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed) ?? id
+        _ = try await request("v1/requests/\(encoded)/cancel", method: "POST", body: Data("{}".utf8), admin: true)
     }
 
     func dashboardAvailable() async -> Bool {

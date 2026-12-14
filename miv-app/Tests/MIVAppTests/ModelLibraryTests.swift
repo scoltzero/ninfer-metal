@@ -1669,4 +1669,35 @@ final class ModelLibraryTests: XCTestCase {
         XCTAssertFalse(SettingsSearch.results(for: "SSD").isEmpty)
         XCTAssertFalse(SettingsSearch.results(for: "冷缓存").isEmpty)
     }
+
+    func testP2InspectModelDirectoryFlagsMissingOrEmptyShards() throws {
+        let fm = FileManager.default
+        let tmpDir = fm.temporaryDirectory.appendingPathComponent("miv-shard-check-\(UUID().uuidString)")
+        try fm.createDirectory(at: tmpDir, withIntermediateDirectories: true)
+        defer { try? fm.removeItem(at: tmpDir) }
+
+        let config = #"{"architectures":["Qwen3_5ForConditionalGeneration"],"model_type":"qwen3_5"}"#
+        try config.write(to: tmpDir.appendingPathComponent("config.json"), atomically: true, encoding: .utf8)
+        let index = #"{"weight_map":{"a":"model-00001-of-00002.safetensors","b":"model-00002-of-00002.safetensors"}}"#
+        try index.write(to: tmpDir.appendingPathComponent("model.safetensors.index.json"), atomically: true, encoding: .utf8)
+        try Data([1, 2, 3, 4]).write(to: tmpDir.appendingPathComponent("model-00001-of-00002.safetensors"))
+
+        let missingMeta = CoreService.inspectModelDirectory(tmpDir, isInHFCache: false)
+        XCTAssertTrue(missingMeta.isIncomplete)
+        XCTAssertEqual(missingMeta.missingFiles, ["model-00002-of-00002.safetensors"])
+        XCTAssertEqual(missingMeta.capability, .unsupported)
+
+        // Present as 0-byte file must also be flagged incomplete.
+        fm.createFile(atPath: tmpDir.appendingPathComponent("model-00002-of-00002.safetensors").path, contents: Data())
+        let zeroByteMeta = CoreService.inspectModelDirectory(tmpDir, isInHFCache: false)
+        XCTAssertTrue(zeroByteMeta.isIncomplete)
+        XCTAssertEqual(zeroByteMeta.capability, .unsupported)
+
+        // Non-empty second shard makes it valid.
+        try Data([5, 6, 7, 8]).write(to: tmpDir.appendingPathComponent("model-00002-of-00002.safetensors"))
+        let completeMeta = CoreService.inspectModelDirectory(tmpDir, isInHFCache: false)
+        XCTAssertFalse(completeMeta.isIncomplete)
+        XCTAssertTrue(completeMeta.missingFiles.isEmpty)
+        XCTAssertEqual(completeMeta.capability, .needsRepack)
+    }
 }

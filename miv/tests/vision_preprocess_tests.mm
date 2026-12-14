@@ -263,6 +263,41 @@ void test_limits_and_large_thumbnail() {
   }
 }
 
+void test_header_only_vision_inspection_parity() {
+  omlx::m5::QwenVisionConfig cfg;
+  cfg.enabled = true;
+  cfg.image_token_id = 248056;
+  cfg.vision_start_token_id = 248053;
+  cfg.vision_end_token_id = 248054;
+  cfg.out_hidden_size = 2048;
+
+  for (int orientation : {1, 6}) {
+    const auto png = make_test_image(
+        640, 360, (__bridge CFStringRef)UTTypePNG.identifier, orientation);
+    const auto full = omlx::m5::preprocess_vision_image(png, cfg);
+    const auto hdr = omlx::m5::inspect_vision_image_header_only(png, cfg);
+    expect(hdr.patches_bf16.empty(),
+           "header-only vision inspection must not decode pixel patches");
+    expect(hdr.sha256 == full.sha256 && hdr.sha256 == omlx::m5::sha256_bytes(png),
+           "header-only SHA-256 mismatch");
+    expect(hdr.grid_t == full.grid_t && hdr.grid_h == full.grid_h &&
+               hdr.grid_w == full.grid_w,
+           "header-only grid dimensions must match full preprocess");
+    expect(hdr.num_visual_tokens(cfg.spatial_merge_size) ==
+               full.num_visual_tokens(cfg.spatial_merge_size),
+           "header-only visual token count mismatch");
+
+    const std::string data_uri = "data:image/png;base64," + to_base64(png);
+    const auto hdr_b64 =
+        omlx::m5::inspect_vision_image_header_only_base64(data_uri, cfg);
+    expect(hdr_b64.patches_bf16.empty(),
+           "header-only base64 inspection must leave patches empty");
+    expect(hdr_b64.sha256 == full.sha256 && hdr_b64.grid_h == full.grid_h &&
+               hdr_b64.grid_w == full.grid_w,
+           "header-only base64 parity mismatch");
+  }
+}
+
 }  // namespace
 
 int main(int argc, char **argv) {
@@ -296,6 +331,7 @@ int main(int argc, char **argv) {
   test_smart_resize_cases();
   test_decode_resize_pack_and_override();
   test_limits_and_large_thumbnail();
+  test_header_only_vision_inspection_parity();
   std::cout << "omlx_m5_vision_preprocess_tests: PASS\n";
   return 0;
 }

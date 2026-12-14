@@ -401,7 +401,12 @@ impl MivGatewayServer {
         }
         drop(listener);
         state.cancel_all_streams();
-        let _ = tokio::time::timeout(Duration::from_millis(50), graceful.shutdown()).await;
+        let grace_ms = std::env::var("MIV_SHUTDOWN_GRACE_MS")
+            .ok()
+            .and_then(|v| v.parse::<u64>().ok())
+            .unwrap_or(3000)
+            .clamp(50, 30_000);
+        let _ = tokio::time::timeout(Duration::from_millis(grace_ms), graceful.shutdown()).await;
         conns.abort_all();
         while conns.join_next().await.is_some() {}
         if let Some(plane) = state.plane.get() {
@@ -427,6 +432,9 @@ fn build_router(state: Arc<GatewayAppState>, smg_app: Router) -> Router {
         .route("/v1/server-info", any(handle_control))
         .route("/v1/usage/requests", get(control_routes::forward))
         .route("/v1/cache/clear", any(handle_control))
+        .route("/v1/cache/reap", any(handle_control))
+        .route("/v1/requests/{id}/cancel", any(handle_control))
+        .route("/v1/storage/volumes", any(handle_control))
         .route("/v1/config/toml", any(handle_control))
         .route("/v1/config/validate-toml", any(handle_control))
         .route("/v1/integrations/snippet", any(handle_control))

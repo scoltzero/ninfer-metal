@@ -90,18 +90,71 @@ struct MivResolvedModel {
   bool retry_after_1s = false;
 };
 
-// In-flight request counts per (model id, API-key name). Reported by /health
-// as `models[].clients` so the app can show who is using which model.
+// In-flight request counts & prefill progress per (model id, API-key name).
+// Reported by /health as `models[].clients` so the app can show who is using
+// which model, track long prefill progress inline, and cancel single requests.
 // Reserved client names: "$master", "$anonymous", "$unknown".
+struct MivActiveRequestSnapshot {
+  std::string id;
+  std::string client;
+  std::string harness;
+  std::string phase; // "prefill" | "generating"
+  std::uint64_t processed_tokens = 0;
+  std::uint64_t total_tokens = 0;
+  std::uint64_t cached_tokens = 0;
+  double speed_tps = 0.0;
+  std::optional<double> eta_seconds;
+  double elapsed_seconds = 0.0;
+  std::uint64_t output_tokens = 0;
+};
+
+struct MivActiveClientDetail {
+  std::string name;
+  int active_requests = 0;
+  int prefill_active = 0;
+  int generating_active = 0;
+  std::vector<MivActiveRequestSnapshot> requests;
+};
+
 class MivActiveClientRegistry final {
 public:
   void add(const std::string &model, const std::string &client, int delta);
+  void register_request(
+      std::string id, std::string model, std::string client,
+      std::string harness, std::uint64_t prompt_tokens,
+      std::shared_ptr<PrefillProgressState> progress,
+      std::function<void()> cancel_fn);
+  void mark_request_generating(std::string_view id,
+                               std::size_t added_tokens) noexcept;
+  void remove_request(std::string_view id);
+  [[nodiscard]] bool cancel_request(std::string_view id);
+
   [[nodiscard]] std::vector<std::pair<std::string, int>>
   clients_for(std::string_view model) const;
+  [[nodiscard]] std::vector<MivActiveClientDetail>
+  detailed_clients_for(std::string_view model) const;
 
 private:
+  struct InFlightEntry {
+    std::string id;
+    std::string model;
+    std::string client;
+    std::string harness;
+    std::uint64_t prompt_tokens = 0;
+    std::uint64_t output_tokens = 0;
+    bool generating_seen = false;
+    std::chrono::steady_clock::time_point started_at;
+    std::chrono::steady_clock::time_point prefill_sample_at;
+    std::uint64_t prefill_sample_processed = 0;
+    double last_prefill_speed_tps = 0.0;
+    std::shared_ptr<PrefillProgressState> progress;
+    std::function<void()> cancel_fn;
+  };
+
   mutable std::mutex mu_;
   std::map<std::pair<std::string, std::string>, int> counts_;
+  std::unordered_map<std::string, std::shared_ptr<InFlightEntry>> requests_;
+  std::vector<std::string> request_order_;
 };
 
 // One completed (or cancelled) inference request, kept in a bounded ring
@@ -141,9 +194,11 @@ private:
 class MivClientLease final {
 public:
   MivClientLease(std::shared_ptr<MivActiveClientRegistry> registry,
-                 std::shared_ptr<MivUsageLog> usage, std::string model,
-                 std::string client, std::string harness,
-                 std::uint64_t prompt_tokens);
+                 std::shared_ptr<MivUsageLog> usage, std::string request_id,
+                 std::string model, std::string client, std::string harness,
+                 std::uint64_t prompt_tokens,
+                 std::shared_ptr<PrefillProgressState> progress = {},
+                 std::function<void()> cancel_fn = {});
   ~MivClientLease() { finish("cancelled", false, 0); }
   MivClientLease(const MivClientLease &) = delete;
   MivClientLease &operator=(const MivClientLease &) = delete;
@@ -155,6 +210,7 @@ public:
 private:
   std::shared_ptr<MivActiveClientRegistry> registry_;
   std::shared_ptr<MivUsageLog> usage_;
+  std::string request_id_;
   std::string model_;
   std::string client_;
   std::string harness_;
@@ -273,7 +329,10 @@ public:
   [[nodiscard]] std::unique_ptr<MivClientLease>
   acquire_client_lease(std::string model_id,
                        const HeaderValueLookupFn &get_header,
-                       std::uint64_t prompt_tokens = 0) const;
+                       std::uint64_t prompt_tokens = 0,
+                       std::string request_id = {},
+                       std::shared_ptr<PrefillProgressState> progress = {},
+                       std::function<void()> cancel_fn = {}) const;
 
 private:
   struct AuxRuntimeSnapshot;
@@ -284,6 +343,31 @@ private:
     std::string opus_model;
     std::string sonnet_model;
     std::string haiku_model;
+  };
+  struct FileStatSignature {
+    std::int64_t mtime_sec = 0;
+    std::int64_t mtime_nsec = 0;
+    std::uint64_t size = 0;
+    std::uint64_t inode = 0;
+    bool operator==(const FileStatSignature &) const = default;
+  };
+  struct AccessRulesData {
+    std::string mode;
+    std::string master;
+    std::vector<std::pair<std::string, std::string>> keys; // (key, name)
+  };
+  struct CachedAccessFile {
+    std::string path;
+    FileStatSignature sig{};
+    bool loaded = false;
+    bool valid = false;
+    AccessRulesData rules;
+  };
+  struct CachedFallbackFile {
+    std::string path;
+    FileStatSignature sig{};
+    bool loaded = false;
+    FallbackPolicyData policy;
   };
 
   [[nodiscard]] std::shared_ptr<const AuxRuntimeSnapshot>
@@ -311,6 +395,8 @@ private:
   resolve_model_slot(std::string_view candidate,
                      const FallbackPolicyData &policy) const;
 
+  [[nodiscard]] std::optional<AccessRulesData>
+  read_access_rules_cached(std::string_view path, bool *io_error_out = nullptr) const;
   [[nodiscard]] FallbackPolicyData read_fallback_policy() const;
   [[nodiscard]] std::string
   effective_fast_model_id(const FallbackPolicyData &policy) const;
@@ -338,6 +424,8 @@ private:
   handle_pin_model(const MivControlRequest &req) const;
   [[nodiscard]] MivControlResponse
   handle_cache_clear(const MivControlRequest &req);
+  [[nodiscard]] MivControlResponse
+  handle_cancel_request(std::string_view request_id) const;
   [[nodiscard]] MivControlResponse
   handle_cache_reap(const MivControlRequest &req) const;
   [[nodiscard]] MivControlResponse
@@ -368,6 +456,10 @@ private:
   std::shared_ptr<MivActiveClientRegistry> active_clients_ =
       std::make_shared<MivActiveClientRegistry>();
   std::shared_ptr<MivUsageLog> usage_log_ = std::make_shared<MivUsageLog>();
+
+  mutable std::shared_mutex file_cache_mutex_;
+  mutable CachedAccessFile access_file_cache_;
+  mutable CachedFallbackFile fallback_file_cache_;
 
   mutable std::shared_mutex aux_mutex_;
   mutable std::shared_ptr<const AuxRuntimeSnapshot> aux_snapshot_;

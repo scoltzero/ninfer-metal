@@ -778,11 +778,22 @@ private struct MIVLibraryRow: View {
                     favoriteButton
                     ModelIconTile(systemSymbol: meta.systemSymbol)
                     VStack(alignment: .leading, spacing: 2) {
-                        Text(model.title)
-                            .font(.omlxText(DesignTokens.FontSize.body, weight: .medium))
-                            .foregroundStyle(meta.capability == .unsupported ? theme.textSecondary : theme.text)
-                            .lineLimit(1)
-                            .truncationMode(.tail)
+                        HStack(spacing: 6) {
+                            Text(model.title)
+                                .font(.omlxText(DesignTokens.FontSize.body, weight: .medium))
+                                .foregroundStyle(meta.capability == .unsupported ? theme.textSecondary : theme.text)
+                                .lineLimit(1)
+                                .truncationMode(.tail)
+                            if meta.isIncomplete {
+                                Text("文件不完整")
+                                    .font(.omlxText(DesignTokens.FontSize.caption, weight: .semibold))
+                                    .foregroundStyle(theme.warningText)
+                                    .padding(.horizontal, 6)
+                                    .padding(.vertical, 1)
+                                    .background(theme.warningBg, in: Capsule())
+                                    .help(meta.capabilityReason)
+                            }
+                        }
                         details
                     }
                     Spacer(minLength: 8)

@@ -1232,11 +1232,15 @@ struct MIVPerformanceScreen: View {
         )
     }
 
-    private var wiredLimitWarning: String? {
-        guard prefillMemoryGuard, memoryGuardTier == "custom",
-              let v = Double(memoryGuardCustomCeilingText),
-              v > MIVManagement.metalRecommendedMaxWorkingSetGB() else { return nil }
-        return String(format: "自定义上限（%.0f GB）高于当前系统 Metal 联动内存上限（%.1f GB）。如需提高系统上限，可在终端执行：", v, MIVManagement.metalRecommendedMaxWorkingSetGB())
+    private var wiredLimitRecommendation: (message: String, targetMB: Int)? {
+        guard let rec = MIVManagement.wiredLimitRecommendationMB(for: previewGuardSettings) else {
+            return nil
+        }
+        let msg = String(
+            format: "当前档位静态上限（%.1f GB）高于系统 Metal 联动内存上限（%.1f GB），实际有效上限将被系统卡在 %.1f GB。如需放开限制，可在终端执行：",
+            rec.staticCeilingGB, rec.metalCapGB, rec.metalCapGB
+        )
+        return (msg, rec.targetMB)
     }
 
     private var hasPendingChanges: Bool {
@@ -1387,18 +1391,17 @@ struct MIVPerformanceScreen: View {
                                 .font(.omlxText(11.5))
                                 .foregroundStyle(theme.textSecondary)
                                 .fixedSize(horizontal: false, vertical: true)
-                            if let warning = wiredLimitWarning {
-                                let targetMB = Int((Double(memoryGuardCustomCeilingText) ?? 0) * 1024)
+                            if let rec = wiredLimitRecommendation {
                                 HStack(alignment: .top, spacing: 8) {
                                     Image(systemName: "exclamationmark.triangle.fill")
                                         .font(.system(size: 12))
                                         .foregroundStyle(theme.warningText)
                                     VStack(alignment: .leading, spacing: 6) {
-                                        Text(warning)
+                                        Text(rec.message)
                                             .font(.omlxText(DesignTokens.FontSize.subheadline))
                                             .foregroundStyle(theme.text)
                                             .fixedSize(horizontal: false, vertical: true)
-                                        CodeChip(value: "sudo sysctl iogpu.wired_limit_mb=\(targetMB)")
+                                        CodeChip(value: "sudo sysctl iogpu.wired_limit_mb=\(rec.targetMB)")
                                     }
                                     Spacer(minLength: 0)
                                 }

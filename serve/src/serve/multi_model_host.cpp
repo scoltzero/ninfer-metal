@@ -690,7 +690,32 @@ MultiModelHost::load_model(const ModelServeConfig &model_cfg,
       const auto snap = uma_arbiter_->snapshot();
       if (snap.host_guard_enabled) {
         hwm_ratio = omlx::m5::uma_guard_tier_soft_ratio(snap.tier);
-        if (snap.host_free_headroom_bytes > 0ULL) {
+        // Compute steady-state ceiling (min(static, metal_cap, explicit_total) - peer_resident)
+        // so transient vm_stat reclaim lag right after unload_model() does not force slow SSD mmap.
+        std::uint64_t steady_cap = snap.static_ceiling_bytes;
+        if (steady_cap == 0ULL) {
+          steady_cap = snap.effective_budget_bytes;
+        }
+        if (snap.metal_cap_effective_bytes > 0ULL) {
+          steady_cap = (steady_cap > 0ULL)
+                           ? std::min(steady_cap, snap.metal_cap_effective_bytes)
+                           : snap.metal_cap_effective_bytes;
+        }
+        if (explicit_total_memory_budget_ && total_memory_budget_bytes_ > 0ULL) {
+          steady_cap = (steady_cap > 0ULL)
+                           ? std::min(steady_cap, total_memory_budget_bytes_)
+                           : total_memory_budget_bytes_;
+        }
+        const std::uint64_t peer_resident = total_resident_memory_bytes();
+        const std::uint64_t steady_budget =
+            (steady_cap > peer_resident) ? (steady_cap - peer_resident) : 0ULL;
+        if (steady_cap > 0ULL) {
+          live_budget = (live_budget > 0ULL)
+                            ? std::min(live_budget, steady_budget)
+                            : steady_budget;
+        }
+        if (snap.pressure_level != UmaPressureLevel::Ok &&
+            snap.host_free_headroom_bytes > 0ULL) {
           live_budget = (live_budget > 0ULL)
                             ? std::min(live_budget, snap.host_free_headroom_bytes)
                             : snap.host_free_headroom_bytes;
@@ -1085,6 +1110,12 @@ MultiModelHost::add_model(ModelInstance instance) {
   }
 
   shared->router->set_activity_callback([this] { update_contention_hints(); });
+  if (uma_arbiter_ != nullptr) {
+    const std::int32_t cpid = shared->router->backend_child_pid();
+    if (cpid > 0) {
+      uma_arbiter_->register_child_pid(cpid);
+    }
+  }
   return shared;
 }
 
@@ -1275,7 +1306,15 @@ bool MultiModelHost::unload_model(std::string_view model_id, bool force) {
     std::erase(model_order_, victim);
     models_generation_.fetch_add(1ULL, std::memory_order_acq_rel);
   }
+  std::uint64_t freed_bytes = victim->estimated_resident_bytes_override;
+  std::int32_t child_pid = -1;
   if (victim->router != nullptr) {
+    child_pid = victim->router->backend_child_pid();
+    try {
+      freed_bytes =
+          std::max(freed_bytes, victim->router->resident_memory_bytes());
+    } catch (...) {
+    }
     victim->router->set_activity_callback({});
     victim->router->stop();
   }
@@ -1285,6 +1324,14 @@ bool MultiModelHost::unload_model(std::string_view model_id, bool force) {
   }
   const std::string unloaded_id = victim->id;
   victim.reset();
+  if (uma_arbiter_ != nullptr) {
+    if (child_pid > 0) {
+      uma_arbiter_->unregister_child_pid(child_pid);
+    }
+    if (freed_bytes > 0ULL) {
+      uma_arbiter_->record_memory_release(freed_bytes);
+    }
+  }
   update_contention_hints();
   std::cerr << "[ninfer-metal-serve] Unloaded model '" << unloaded_id << "'\n";
   return true;
@@ -1713,6 +1760,12 @@ void MultiModelHost::stop_all() {
   }
   for (const auto &m : snapshot) {
     if (m != nullptr && m->router != nullptr) {
+      if (uma_arbiter_ != nullptr) {
+        const std::int32_t cpid = m->router->backend_child_pid();
+        if (cpid > 0) {
+          uma_arbiter_->unregister_child_pid(cpid);
+        }
+      }
       m->router->stop();
     }
   }
@@ -2135,7 +2188,9 @@ bool MultiModelHost::yield_model_for_pressure(const std::string &model_id,
     models_generation_.fetch_add(1ULL, std::memory_order_acq_rel);
   }
 
+  std::int32_t victim_child_pid = -1;
   if (victim->router != nullptr) {
+    victim_child_pid = victim->router->backend_child_pid();
     victim->router->set_activity_callback({});
     if (entry.kvmem_persisted) {
       try {
@@ -2153,8 +2208,13 @@ bool MultiModelHost::yield_model_for_pressure(const std::string &model_id,
   victim.reset();
   update_contention_hints();
 
-  if (uma_arbiter_ != nullptr && entry.estimated_resident_bytes > 0ULL) {
-    uma_arbiter_->record_memory_release(entry.estimated_resident_bytes);
+  if (uma_arbiter_ != nullptr) {
+    if (victim_child_pid > 0) {
+      uma_arbiter_->unregister_child_pid(victim_child_pid);
+    }
+    if (entry.estimated_resident_bytes > 0ULL) {
+      uma_arbiter_->record_memory_release(entry.estimated_resident_bytes);
+    }
   }
   emit_yield_progress_stderr(entry);
   std::cerr << "[ninfer-metal-serve] Yielded model '" << entry.id
@@ -2585,8 +2645,12 @@ void MultiModelHost::memory_guard_loop() {
             break;
           }
         }
-        if (!has_work_or_active && !yielded_models().empty()) {
-          has_work_or_active = true;
+        if (!has_work_or_active) {
+          const auto yielded = yielded_models();
+          has_work_or_active = std::any_of(
+              yielded.begin(), yielded.end(), [](const YieldedModelEntry &y) {
+                return y.pinned && y.auto_restore_eligible;
+              });
         }
       }
     }

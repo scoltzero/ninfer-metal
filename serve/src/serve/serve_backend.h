@@ -74,6 +74,9 @@ public:
 
   [[nodiscard]] virtual std::string provider_id() const = 0;
   [[nodiscard]] virtual std::string backend_mode() const = 0;
+  [[nodiscard]] virtual std::int32_t backend_child_pid() const noexcept {
+    return -1;
+  }
 };
 
 class LocalEngineBackend final : public ServeBackend {

@@ -53,6 +53,9 @@ public:
 
   [[nodiscard]] std::string provider_id() const override;
   [[nodiscard]] std::string backend_mode() const override { return "sidecar"; }
+  [[nodiscard]] std::int32_t backend_child_pid() const noexcept override {
+    return static_cast<std::int32_t>(child_pid());
+  }
 
   [[nodiscard]] pid_t child_pid() const noexcept;
   [[nodiscard]] const std::filesystem::path &socket_path() const noexcept;

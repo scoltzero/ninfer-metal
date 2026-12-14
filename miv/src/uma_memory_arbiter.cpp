@@ -3,8 +3,11 @@
 
 #ifdef __APPLE__
 #include <dispatch/dispatch.h>
+#include <libproc.h>
 #include <mach/mach.h>
+#include <sys/resource.h>
 #include <sys/sysctl.h>
+#include <unistd.h>
 #endif
 
 #include <algorithm>
@@ -168,6 +171,23 @@ std::uint64_t process_physical_footprint_bytes() noexcept {
                   &count) == KERN_SUCCESS) {
     return static_cast<std::uint64_t>(vm_info.phys_footprint);
   }
+#endif
+  return 0ULL;
+}
+
+std::uint64_t
+query_process_phys_footprint_bytes(std::int32_t pid) noexcept {
+#ifdef __APPLE__
+  if (pid <= 0 || pid == static_cast<std::int32_t>(::getpid())) {
+    return 0ULL;
+  }
+  rusage_info_v4 ri{};
+  if (::proc_pid_rusage(static_cast<int>(pid), RUSAGE_INFO_V4,
+                        reinterpret_cast<rusage_info_t *>(&ri)) == 0) {
+    return static_cast<std::uint64_t>(ri.ri_phys_footprint);
+  }
+#else
+  (void)pid;
 #endif
   return 0ULL;
 }
@@ -363,6 +383,51 @@ void UmaMemoryArbiter::configure_host_guard(UmaHostGuardConfig config) {
   last_pressure_level_.store(UmaPressureLevel::Ok, std::memory_order_release);
 }
 
+void UmaMemoryArbiter::register_child_pid(std::int32_t pid) noexcept {
+  if (pid <= 0) {
+    return;
+  }
+#ifdef __APPLE__
+  if (pid == static_cast<std::int32_t>(::getpid())) {
+    return;
+  }
+#endif
+  try {
+    std::scoped_lock lock(child_pids_mu_);
+    child_pids_.insert(pid);
+  } catch (...) {
+  }
+}
+
+void UmaMemoryArbiter::unregister_child_pid(std::int32_t pid) noexcept {
+  if (pid <= 0) {
+    return;
+  }
+  try {
+    std::scoped_lock lock(child_pids_mu_);
+    child_pids_.erase(pid);
+  } catch (...) {
+  }
+}
+
+std::uint64_t UmaMemoryArbiter::child_processes_footprint_bytes() const noexcept {
+  std::vector<std::int32_t> pids;
+  try {
+    std::scoped_lock lock(child_pids_mu_);
+    if (child_pids_.empty()) {
+      return 0ULL;
+    }
+    pids.assign(child_pids_.begin(), child_pids_.end());
+  } catch (...) {
+    return 0ULL;
+  }
+  std::uint64_t total = 0ULL;
+  for (const std::int32_t pid : pids) {
+    total = sat_add(total, query_process_phys_footprint_bytes(pid));
+  }
+  return total;
+}
+
 void UmaMemoryArbiter::record_memory_release(std::uint64_t freed_bytes) noexcept {
   if (freed_bytes == 0ULL) {
     return;
@@ -536,7 +601,10 @@ UmaMemoryArbiter::compute_host_guard_metrics(
                                                       : total_ram);
   }
 
-  const std::uint64_t own_phys = stats.own_phys_footprint_bytes;
+  const std::uint64_t child_fp =
+      cfg.sampler ? 0ULL : child_processes_footprint_bytes();
+  const std::uint64_t own_phys =
+      sat_add(stats.own_phys_footprint_bytes, child_fp);
   const std::uint64_t own_gfx = stats.own_graphics_footprint_bytes;
   const std::uint64_t own_cpu = sat_sub(own_phys, own_gfx);
   const std::uint64_t extra_external =
@@ -739,7 +807,8 @@ UmaMemorySnapshot UmaMemoryArbiter::snapshot_with_transient(
     }
   }
 
-  const std::uint64_t proc_fp = process_physical_footprint_bytes();
+  const std::uint64_t proc_fp = sat_add(
+      process_physical_footprint_bytes(), child_processes_footprint_bytes());
   const std::uint64_t used = pinned + warm;
   const HostGuardMetrics hg =
       compute_host_guard_metrics(used, update_hysteresis);

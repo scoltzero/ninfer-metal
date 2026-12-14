@@ -28,6 +28,10 @@ qwen_vl_smart_resize(std::int32_t height, std::int32_t width,
                      std::int32_t factor, std::int64_t min_pixels,
                      std::int64_t max_pixels);
 
+// Compute SHA-256 digest of raw bytes.
+[[nodiscard]] std::array<std::uint8_t, 32>
+sha256_bytes(std::span<const std::byte> data) noexcept;
+
 // Decode raw image bytes (ImageIO + CoreGraphics), EXIF-orient to sRGB,
 // bicubic-resize via vImage, normalize, and pack into `[N_patches, 3*2*16*16]`
 // BF16 in exact Qwen-VL spatial-merge patch order.
@@ -36,6 +40,18 @@ qwen_vl_smart_resize(std::int32_t height, std::int32_t width,
     std::int64_t max_pixels_override = 0);
 
 [[nodiscard]] PreprocessedVisionImage preprocess_vision_image_base64(
+    std::string_view b64_or_data_uri, const QwenVisionConfig &cfg,
+    std::int64_t max_pixels_override = 0);
+
+// Inspect encoded image header via CGImageSourceCopyPropertiesAtIndex to
+// compute content SHA-256 and exact (grid_t, grid_h, grid_w) without decoding
+// pixel buffers (`patches_bf16` stays empty). Falls back to full preprocess
+// only when the image container omits pixel dimensions in its header.
+[[nodiscard]] PreprocessedVisionImage inspect_vision_image_header_only(
+    std::span<const std::byte> encoded_bytes, const QwenVisionConfig &cfg,
+    std::int64_t max_pixels_override = 0);
+
+[[nodiscard]] PreprocessedVisionImage inspect_vision_image_header_only_base64(
     std::string_view b64_or_data_uri, const QwenVisionConfig &cfg,
     std::int64_t max_pixels_override = 0);
 

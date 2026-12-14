@@ -101,7 +101,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
                 await ledger.poll(service: service)
                 metricItems.sync()
                 systemItems.apply(activity.system)
-                try? await Task.sleep(for: .seconds(MenubarMetricPrefs.refreshInterval))
+                let hasActivePrefill = (service.health?.models ?? []).contains { model in
+                    (model.clients ?? []).contains { ($0.prefillActive ?? 0) > 0 }
+                }
+                let interval = hasActivePrefill
+                    ? min(0.5, MenubarMetricPrefs.refreshInterval)
+                    : MenubarMetricPrefs.refreshInterval
+                try? await Task.sleep(for: .seconds(interval))
             }
         }
     }

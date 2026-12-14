@@ -1,14 +1,16 @@
 #pragma once
 
 #include <atomic>
+#include <concepts>
 #include <cstdint>
 #include <functional>
 #include <memory>
-#include <stdexcept>
-#include <span>
 #include <optional>
+#include <span>
+#include <stdexcept>
 #include <string>
 #include <thread>
+#include <utility>
 #include <vector>
 
 #include "omlx_m5/types.h"
@@ -27,7 +29,34 @@ struct WaitingPrefixMatch {
   std::uint32_t matched_tokens = 0;
 };
 
-using EmitTokens = std::function<void(std::vector<std::int32_t>)>;
+struct EmitTokens {
+  std::function<void(std::vector<std::int32_t>, std::vector<TokenLogprobStep>)>
+      fn;
+
+  EmitTokens() = default;
+  EmitTokens(std::nullptr_t) noexcept {}
+
+  template <typename Fn>
+    requires std::invocable<Fn &, std::vector<std::int32_t>,
+                            std::vector<TokenLogprobStep>>
+  EmitTokens(Fn &&f) : fn(std::forward<Fn>(f)) {}
+
+  template <typename Fn>
+    requires(!std::invocable<Fn &, std::vector<std::int32_t>,
+                             std::vector<TokenLogprobStep>> &&
+             std::invocable<Fn &, std::vector<std::int32_t>>)
+  EmitTokens(Fn &&f)
+      : fn([cb = std::forward<Fn>(f)](std::vector<std::int32_t> tokens,
+                                      std::vector<TokenLogprobStep>) mutable {
+          cb(std::move(tokens));
+        }) {}
+
+  explicit operator bool() const noexcept { return static_cast<bool>(fn); }
+  void operator()(std::vector<std::int32_t> tokens,
+                  std::vector<TokenLogprobStep> logprobs = {}) const {
+    fn(std::move(tokens), std::move(logprobs));
+  }
+};
 
 // One non-preemptible operation per advance; nullopt yields to another ready
 // request. The task owns all per-request progress and must clean up on cancel.

@@ -201,6 +201,8 @@ typedef struct MivChatRequestParams {
   // Optional cancellation probe callback invoked during long BPE tokenization.
   bool (*is_cancelled)(const void *cancel_ctx);
   const void *cancel_ctx;
+  bool return_logprobs;
+  int32_t top_logprobs;
 } MivChatRequestParams;
 
 // Output metadata from miv_bridge_prepare_chat_only / miv_bridge_submit_chat /
@@ -303,6 +305,8 @@ typedef struct MivTokenSubmitParams {
   size_t headers_count;
   const char *raw_body_json;
   size_t raw_body_json_len;
+  bool return_logprobs;
+  int32_t top_logprobs;
 } MivTokenSubmitParams;
 
 enum MivStreamEventKind {
@@ -352,6 +356,18 @@ typedef struct MivStreamEvent {
   MivRequestStatsOut stats;
 } MivStreamEvent;
 
+typedef struct MivTokenLogprobEntryView {
+  int32_t token_id;
+  float logprob;
+} MivTokenLogprobEntryView;
+
+typedef struct MivTokenLogprobStepView {
+  int32_t token_id;
+  float logprob;
+  uint32_t top_offset;
+  uint32_t top_len;
+} MivTokenLogprobStepView;
+
 // Borrowed view passed to zero-latency push callback (`miv_stream_start_push`).
 typedef struct MivStreamEventView {
   uint64_t request_id;
@@ -366,6 +382,10 @@ typedef struct MivStreamEventView {
   size_t error_len;
   bool has_stats;
   MivRequestStatsOut stats;
+  const MivTokenLogprobStepView *logprob_steps;
+  size_t logprob_steps_len;
+  const MivTokenLogprobEntryView *top_logprobs_flat;
+  size_t top_logprobs_flat_len;
 } MivStreamEventView;
 
 // ---------------------------------------------------------------------------

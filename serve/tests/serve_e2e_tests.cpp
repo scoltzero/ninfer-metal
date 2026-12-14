@@ -12513,6 +12513,309 @@ void test_ssd_cache_coordinator_and_control_endpoints() {
   }
 }
 
+void test_p2_audit_improvements() {
+  // 1) P2-1 + P2-2: UmaMemoryArbiter::record_memory_release & child PID footprint
+  {
+    auto arb = std::make_shared<UmaMemoryArbiter>(64ULL << 30);
+    UmaHostGuardConfig hcfg;
+    hcfg.enabled = true;
+    hcfg.tier = UmaGuardTier::Balanced;
+    arb->configure_host_guard(hcfg);
+    arb->record_memory_release(1ULL << 30);
+    const auto snap1 = arb->snapshot();
+    check(snap1.release_credit_bytes > 0ULL,
+          "P2-1: record_memory_release must grant temporary headroom release credit");
+
+    // Self-PID must never be double-counted; a real child process must contribute > 0 bytes.
+    arb->register_child_pid(static_cast<std::int32_t>(::getpid()));
+    check(arb->child_processes_footprint_bytes() == 0ULL,
+          "P2-2: self pid must not be double-counted in child_processes_footprint_bytes");
+    arb->unregister_child_pid(static_cast<std::int32_t>(::getpid()));
+
+    pid_t child_pid = -1;
+    char sleep_cmd[] = "/bin/sleep";
+    char sleep_arg[] = "2";
+    char *sleep_argv[] = {sleep_cmd, sleep_arg, nullptr};
+#ifdef __APPLE__
+    char **envp = *_NSGetEnviron();
+#else
+    char **envp = environ;
+#endif
+    const int sp_rc =
+        ::posix_spawn(&child_pid, "/bin/sleep", nullptr, nullptr, sleep_argv, envp);
+    check(sp_rc == 0 && child_pid > 0, "P2-2: posix_spawn(/bin/sleep) failed");
+    arb->register_child_pid(static_cast<std::int32_t>(child_pid));
+    std::uint64_t fp = 0ULL;
+    for (int retry = 0; retry < 20; ++retry) {
+      fp = arb->child_processes_footprint_bytes();
+      if (fp > 0ULL) break;
+      std::this_thread::sleep_for(std::chrono::milliseconds(15));
+    }
+    check(fp > 0ULL,
+          "P2-2: registered alive child pid must contribute positive footprint bytes");
+    arb->unregister_child_pid(static_cast<std::int32_t>(child_pid));
+    check(arb->child_processes_footprint_bytes() == 0ULL,
+          "P2-2: unregister_child_pid must remove pid from footprint sum");
+    ::kill(child_pid, SIGTERM);
+    int status = 0;
+    ::waitpid(child_pid, &status, 0);
+  }
+
+  // 2) P2-8: --parent-pid CLI parsing
+  {
+    std::vector<std::string> args = {
+        "ninfer-metal-serve", "--no-default-config", "--allow-empty",
+        "--parent-pid", "42424"};
+    std::vector<char *> argv;
+    for (auto &a : args) argv.push_back(a.data());
+    const ServeConfig cli_cfg =
+        parse_serve_config(static_cast<int>(argv.size()), argv.data());
+    check(cli_cfg.parent_pid == 42424,
+          "P2-8: parse_serve_config must parse --parent-pid");
+  }
+
+  // 3) P2-5 (logprobs sync + SSE), P2-6 (access & fallback stat-cache reload),
+  //    P2-7 (/health prefill telemetry + POST /v1/requests/{id}/cancel admin auth + live cancel)
+  {
+    const auto assets = build_synthetic_assets();
+    const auto tmp_dir =
+        std::filesystem::temp_directory_path() / "miv_p2_audit_e2e";
+    std::filesystem::create_directories(tmp_dir);
+    const auto access_file = tmp_dir / "access.json";
+    const auto fallback_file = tmp_dir / "fallback.json";
+
+    auto write_file_str = [](const std::filesystem::path &p,
+                             const std::string &content) {
+      std::ofstream ofs(p, std::ios::binary | std::ios::trunc);
+      ofs.write(content.data(), static_cast<std::streamsize>(content.size()));
+    };
+    write_file_str(
+        access_file,
+        R"({"mode":"required","master":"p2-master-secret","keys":[{"key":"p2-user-1","name":"k-one"}]})");
+    write_file_str(fallback_file, R"({"enabled":false})");
+
+    ::setenv("MIV_ADMIN_TOKEN", "p2-admin-secret", 1);
+    ::setenv("MIV_ACCESS_FILE", access_file.c_str(), 1);
+    struct CleanupP2 {
+      std::filesystem::path dir;
+      ~CleanupP2() {
+        ::unsetenv("MIV_ADMIN_TOKEN");
+        ::unsetenv("MIV_ACCESS_FILE");
+        std::error_code ec;
+        std::filesystem::remove_all(dir, ec);
+      }
+    } cleanup_env{tmp_dir};
+
+    auto host = std::make_shared<MultiModelHost>(64ULL << 30);
+    host->set_model_instance_factory_for_testing([&](const ModelServeConfig &mcfg) {
+      LoadOptions opts;
+      opts.max_context = 512;
+      opts.max_concurrency = 2;
+      opts.sampling_contract = "legacy_rejection_v1";
+      FakeBackendOptions fake_opts;
+      fake_opts.vocab_size = assets.vocab_size;
+      if (mcfg.id == "p2-slow") {
+        fake_opts.event_batch_size = 1;
+        fake_opts.step_delay_us = 250000;
+      }
+      std::shared_ptr<Engine> engine(Engine::create_fake(opts, fake_opts));
+      ModelInstance inst;
+      inst.id = mcfg.id;
+      inst.pinned = true;
+      inst.estimated_resident_bytes_override = 1ULL << 30;
+      inst.router = std::make_shared<EngineRouter>(engine, assets.eos_ids);
+      inst.tokenizer = assets.tokenizer;
+      inst.chat_template = assets.chat_template;
+      inst.max_context = 512;
+      inst.max_concurrency = 2;
+      inst.source_config = mcfg;
+      return inst;
+    });
+
+    ModelServeConfig fast_cfg;
+    fast_cfg.id = "p2-fast";
+    fast_cfg.model_dir = "/tmp/nonexistent-p2-fast";
+    fast_cfg.pinned = true;
+    ModelServeConfig slow_cfg;
+    slow_cfg.id = "p2-slow";
+    slow_cfg.model_dir = "/tmp/nonexistent-p2-slow";
+    slow_cfg.pinned = true;
+    static_cast<void>(host->load_model(fast_cfg, ProviderRegistry{}));
+    static_cast<void>(host->load_model(slow_cfg, ProviderRegistry{}));
+
+    ServeConfig cfg;
+    cfg.host = "127.0.0.1";
+    cfg.port = 0;
+    cfg.allow_empty = true;
+    cfg.api_key = "p2-master-secret";
+    cfg.model_fallback_file = fallback_file.string();
+
+    ServeHttpServer server(cfg, host);
+    const int port = server.bind();
+    check(port > 0, "P2 E2E server bind failed");
+    std::thread th([&] { server.listen_after_bind(); });
+    const auto stop_srv = [&] {
+      server.stop();
+      if (th.joinable()) th.join();
+      host->stop_all();
+    };
+
+    try {
+      httplib::Client hc("127.0.0.1", port);
+      hc.set_read_timeout(10, 0);
+      const httplib::Headers k1_hdrs{{"Authorization", "Bearer p2-user-1"}};
+      const httplib::Headers admin_hdrs{
+          {"Authorization", "Bearer p2-master-secret"},
+          {"X-MIV-Admin-Token", "p2-admin-secret"}};
+
+      // P2-5: Chat Completions sync with logprobs=true & top_logprobs=3
+      auto r_lp_sync = hc.Post(
+          "/v1/chat/completions", k1_hdrs,
+          R"({"model":"p2-fast","messages":[{"role":"user","content":"hi"}],"logprobs":true,"top_logprobs":3,"max_tokens":3})",
+          "application/json");
+      check(r_lp_sync && r_lp_sync->status == 200,
+            "P2-5 logprobs sync chat failed: " +
+                (r_lp_sync ? r_lp_sync->body : "<null>"));
+      const Json j_lp = Json::parse(r_lp_sync->body);
+      const auto &lp_content =
+          j_lp.at("choices").at(0).at("logprobs").at("content");
+      check(lp_content.is_array() && !lp_content.empty(),
+            "P2-5 sync chat choices[0].logprobs.content must be non-empty array");
+      check(lp_content.at(0).contains("token") &&
+                lp_content.at(0).at("logprob").is_number() &&
+                lp_content.at(0).at("top_logprobs").is_array() &&
+                lp_content.at(0).at("top_logprobs").size() == 3U,
+            "P2-5 sync logprobs item must carry token, logprob, and 3 top_logprobs");
+
+      // P2-5: Chat Completions SSE with logprobs=true & top_logprobs=2
+      auto r_lp_sse = hc.Post(
+          "/v1/chat/completions", k1_hdrs,
+          R"({"model":"p2-fast","stream":true,"messages":[{"role":"user","content":"hi"}],"logprobs":true,"top_logprobs":2,"max_tokens":3})",
+          "application/json");
+      check(r_lp_sse && r_lp_sse->status == 200,
+            "P2-5 logprobs SSE chat failed");
+      std::size_t sse_lp_items = 0U;
+      {
+        std::istringstream iss(r_lp_sse->body);
+        std::string line;
+        while (std::getline(iss, line)) {
+          if (line.rfind("data: ", 0) != 0) continue;
+          const std::string payload = line.substr(6);
+          if (payload.find("[DONE]") != std::string::npos) continue;
+          const auto cj = Json::parse(payload, nullptr, false);
+          if (cj.is_object() && cj.contains("choices") &&
+              !cj.at("choices").empty() &&
+              cj.at("choices").at(0).contains("logprobs") &&
+              cj.at("choices").at(0).at("logprobs").is_object()) {
+            const auto &c =
+                cj.at("choices").at(0).at("logprobs").value("content", Json::array());
+            for (const auto &item : c) {
+              check(item.at("top_logprobs").size() == 2U,
+                    "P2-5 SSE logprobs item must include 2 top_logprobs");
+              ++sse_lp_items;
+            }
+          }
+        }
+      }
+      check(sse_lp_items > 0U,
+            "P2-5 SSE chat stream must emit non-empty choices[0].logprobs.content");
+
+      // P2-6: stat-cache hit + immediate invalidation on access & fallback files
+      const httplib::Headers k2_hdrs{{"Authorization", "Bearer p2-user-2"}};
+      auto r_k2_denied = hc.Get("/v1/models", k2_hdrs);
+      check(r_k2_denied && r_k2_denied->status == 401,
+            "P2-6 unissued key p2-user-2 must be rejected initially");
+      write_file_str(
+          access_file,
+          R"({"mode":"required","master":"p2-master-secret","keys":[{"key":"p2-user-1","name":"k-one"},{"key":"p2-user-2","name":"k-two"}]})");
+      auto r_k2_allowed = hc.Get("/v1/models", k2_hdrs);
+      check(r_k2_allowed && r_k2_allowed->status == 200,
+            "P2-6 edited MIV_ACCESS_FILE must invalidate cache immediately");
+
+      auto r_fb_off = hc.Post(
+          "/v1/chat/completions", k2_hdrs,
+          R"({"model":"nonexistent-alias","messages":[{"role":"user","content":"hi"}],"max_tokens":1})",
+          "application/json");
+      check(r_fb_off && r_fb_off->status == 404,
+            "P2-6 missing model with fallback disabled must 404");
+      write_file_str(fallback_file, R"({"enabled":true,"preferred":"p2-fast"})");
+      auto r_fb_on = hc.Post(
+          "/v1/chat/completions", k2_hdrs,
+          R"({"model":"nonexistent-alias","messages":[{"role":"user","content":"hi"}],"max_tokens":1})",
+          "application/json");
+      check(r_fb_on && r_fb_on->status == 200 &&
+                Json::parse(r_fb_on->body).at("model") == "p2-fast",
+            "P2-6 edited model_fallback_file must invalidate cache immediately");
+
+      // P2-7: /health active request schema + POST /v1/requests/{id}/cancel
+      auto r_cancel_unauth = hc.Post("/v1/requests/999999/cancel", k1_hdrs, "", "application/json");
+      check(r_cancel_unauth &&
+                (r_cancel_unauth->status == 401 || r_cancel_unauth->status == 403),
+            "P2-7 /v1/requests/{id}/cancel must reject non-admin token");
+      auto r_cancel_404 = hc.Post("/v1/requests/999999/cancel", admin_hdrs, "", "application/json");
+      check(r_cancel_404 && r_cancel_404->status == 404,
+            "P2-7 unknown request cancel must return 404");
+
+      std::atomic<int> slow_status{0};
+      std::thread slow_req([&] {
+        httplib::Client shc("127.0.0.1", port);
+        shc.set_read_timeout(15, 0);
+        auto sr = shc.Post(
+            "/v1/chat/completions", k2_hdrs,
+            R"({"model":"p2-slow","messages":[{"role":"user","content":"slow cancel test"}],"max_tokens":40})",
+            "application/json");
+        if (sr) slow_status.store(sr->status, std::memory_order_release);
+      });
+
+      std::string active_req_id;
+      const auto poll_deadline =
+          std::chrono::steady_clock::now() + std::chrono::seconds(5);
+      while (std::chrono::steady_clock::now() < poll_deadline) {
+        auto rh = hc.Get("/health");
+        if (rh && rh->status == 200) {
+          const auto hj = Json::parse(rh->body, nullptr, false);
+          if (hj.is_object() && hj.contains("models")) {
+            for (const auto &m : hj.at("models")) {
+              if (m.value("id", "") == "p2-slow" && m.contains("clients")) {
+                for (const auto &c : m.at("clients")) {
+                  if (c.contains("prefill_active") &&
+                      c.contains("generating_active") &&
+                      c.contains("requests") && c.at("requests").is_array() &&
+                      !c.at("requests").empty()) {
+                    const auto &r0 = c.at("requests").at(0);
+                    if (r0.contains("id") && r0.contains("phase") &&
+                        r0.contains("harness")) {
+                      active_req_id = r0.at("id").get<std::string>();
+                      break;
+                    }
+                  }
+                }
+              }
+              if (!active_req_id.empty()) break;
+            }
+          }
+        }
+        if (!active_req_id.empty()) break;
+        std::this_thread::sleep_for(std::chrono::milliseconds(40));
+      }
+      check(!active_req_id.empty(),
+            "P2-7 /health must expose active client requests[] telemetry during in-flight request");
+
+      auto r_cancel_ok = hc.Post(
+          "/v1/requests/" + active_req_id + "/cancel", admin_hdrs, "",
+          "application/json");
+      check(r_cancel_ok && r_cancel_ok->status == 200,
+            "P2-7 admin cancel of active request must return 200");
+      if (slow_req.joinable()) slow_req.join();
+
+      stop_srv();
+    } catch (...) {
+      stop_srv();
+      throw;
+    }
+  }
+}
+
 } // namespace
 
 int main(int argc, char **argv) {
@@ -12635,6 +12938,11 @@ int main(int argc, char **argv) {
                  "(LAN auth guard, /v1/cache/clear admin enforcement, idle_timeout yield + "
                  "Claude slot resolution, Gemma 4 thinking tags, reasoning-aware stop & "
                  "Aux supervision)\n";
+
+    test_p2_audit_improvements();
+    std::cout << "[serve_e2e] PASS: P2 audit improvements "
+                 "(release credit, child pid footprint, --parent-pid, logprobs sync+SSE, "
+                 "access/fallback stat-cache, /health request telemetry & /v1/requests/{id}/cancel)\n";
 
     test_gateway_worker_sync_replace_aba_and_recovery();
     std::cout << "[serve_e2e] PASS: Gateway worker sync across replace=true "

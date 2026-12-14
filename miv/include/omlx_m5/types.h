@@ -1,6 +1,7 @@
 #pragma once
 
 #include <array>
+#include <atomic>
 #include <bit>
 #include <cstddef>
 #include <cstdint>
@@ -593,6 +594,14 @@ enum class SessionStreamRole : std::uint8_t {
   BoundedAuxiliary = 2,
 };
 
+struct PrefillProgressState {
+  std::atomic<std::uint32_t> processed_tokens{0};
+  std::atomic<std::uint32_t> total_tokens{0};
+  std::atomic<std::uint32_t> cached_tokens{0};
+  // 0 = queued, 1 = prefill, 2 = generating, 3 = done
+  std::atomic<std::uint8_t> phase{0};
+};
+
 struct SubmitRequest {
   std::vector<std::int32_t> prompt_tokens;
   std::int32_t max_new_tokens = 1;
@@ -614,6 +623,11 @@ struct SubmitRequest {
   std::optional<PromptLookupMode> prompt_lookup;
   // [VISION:Qwen-VL] Preprocessed images + prompt token spans (nullptr for text-only).
   std::shared_ptr<const VisionRequestInput> vision_input;
+  // Lock-free CPU prefill progress shared with control plane /health telemetry.
+  std::shared_ptr<PrefillProgressState> prefill_progress;
+  // [P2-5] On-demand token logprobs & top_logprobs (clamped 0..20 at API boundary).
+  bool return_logprobs = false;
+  std::int32_t top_logprobs = 0;
 };
 
 struct DraftPositionStats {
@@ -673,9 +687,21 @@ struct RequestStats {
   double prefix_payload_cpu_ms = 0.0;
 };
 
+struct TokenLogprobEntry {
+  std::int32_t token_id = 0;
+  float logprob = 0.0F;
+};
+
+struct TokenLogprobStep {
+  std::int32_t token_id = 0;
+  float logprob = 0.0F;
+  std::vector<TokenLogprobEntry> top_logprobs;
+};
+
 struct TokenEvent {
   std::uint64_t request_id = 0;
   std::vector<std::int32_t> tokens;
+  std::vector<TokenLogprobStep> logprobs;
   EventKind kind = EventKind::tokens;
   std::string finish_reason;
   std::string error;

@@ -47,10 +47,10 @@ use tonic::{transport::Endpoint, Request, Response, Status};
 use crate::{
     ffi::{
         LoadedModelMetadata, MivGrammarCallbacks, MivTokenSubmitParams, OwnedStreamEvent,
-        PreparedSubmit, StreamHandle, StructuredError, MIV_EVENT_ABORTED, MIV_EVENT_FAILED,
-        MIV_EVENT_FINISHED, MIV_EVENT_STARTED, MIV_EVENT_TOKENS,
+        OwnedTokenLogprob, PreparedSubmit, StreamHandle, StructuredError, MIV_EVENT_ABORTED,
+        MIV_EVENT_FAILED, MIV_EVENT_FINISHED, MIV_EVENT_STARTED, MIV_EVENT_TOKENS,
     },
-    grammar::LlgConstraint,
+    grammar::{build_tool_choice_constraint, LlgConstraint},
     inference::{
         ctx_from_metadata, ChatParams, CtxInjector, ReqCtx, COMPLETIONS_PATH, MESSAGES_PATH,
         RESPONSES_PATH,
@@ -161,6 +161,7 @@ fn trailing_incomplete_utf8_tokens(
 
 pub struct MivScheduler {
     model_id: String,
+    tool_parser: Option<String>,
     think_open_tag: String,
     think_close_tag: String,
     state: Weak<GatewayAppState>,
@@ -269,6 +270,8 @@ impl MivScheduler {
             headers_count: headers.as_ref().map_or(0, |h| h.len()),
             raw_body_json: body.as_ptr().cast(),
             raw_body_json_len: body.len(),
+            return_logprobs: req.return_logprob,
+            top_logprobs: req.top_logprobs_num.clamp(0, 20),
         };
         state.bridge.submit_tokens(&params, grammar)
     }
@@ -331,6 +334,7 @@ struct StreamState {
     active: Weak<GatewayAppState>,
     tokenizer: Arc<BridgeTokenizer>,
     skip_special_tokens: bool,
+    return_logprob: bool,
     req_ctx: Option<Arc<ReqCtx>>,
     request_id: String,
     streaming: bool,
@@ -339,13 +343,44 @@ struct StreamState {
     cached: u32,
     prefix_ids: Vec<u32>,
     utf8_hold_ids: Vec<u32>,
+    utf8_hold_logprobs: Vec<OwnedTokenLogprob>,
     pending_complete: Option<pb::GenerateComplete>,
     output: Vec<u32>,
+    output_logprobs: Vec<OwnedTokenLogprob>,
     l3_model_id: String,
     l3_prompt_tokens: Vec<i32>,
     l3_pregen_offset: u32,
     l3_emitted_tokens: Vec<i32>,
     done: bool,
+}
+
+fn build_proto_output_logprobs(steps: &[OwnedTokenLogprob]) -> Option<pb::OutputLogProbs> {
+    if steps.is_empty() {
+        return None;
+    }
+    let mut token_logprobs = Vec::with_capacity(steps.len());
+    let mut token_ids = Vec::with_capacity(steps.len());
+    let mut top_logprobs = Vec::with_capacity(steps.len());
+    for step in steps {
+        token_logprobs.push(step.logprob);
+        token_ids.push(step.token_id);
+        let mut values = Vec::with_capacity(step.top_tokens.len());
+        let mut ids = Vec::with_capacity(step.top_tokens.len());
+        for &(id, lp) in &step.top_tokens {
+            values.push(lp);
+            ids.push(id);
+        }
+        top_logprobs.push(pb::TopLogProbs {
+            values,
+            token_ids: ids,
+        });
+    }
+    Some(pb::OutputLogProbs {
+        token_logprobs,
+        token_ids,
+        top_logprobs,
+        token_ids_logprobs: Vec::new(),
+    })
 }
 
 impl Drop for StreamState {
@@ -431,9 +466,22 @@ async fn next_stream_response(s: &mut StreamState) -> Option<Result<pb::Generate
                     }
                 }
 
+                let mut lps = Vec::new();
+                if s.return_logprob && !ev.logprobs.is_empty() {
+                    if !s.utf8_hold_logprobs.is_empty() {
+                        lps.append(&mut s.utf8_hold_logprobs);
+                    }
+                    lps.extend(ev.logprobs);
+                } else if s.return_logprob && !s.utf8_hold_logprobs.is_empty() {
+                    lps.append(&mut s.utf8_hold_logprobs);
+                }
+
                 if !s.streaming {
                     s.completion += ids.len() as u32;
                     s.output.extend_from_slice(&ids);
+                    if !lps.is_empty() {
+                        s.output_logprobs.extend(lps);
+                    }
                     continue;
                 }
 
@@ -446,6 +494,10 @@ async fn next_stream_response(s: &mut StreamState) -> Option<Result<pb::Generate
                     let emit_len = ids.len() - hold;
                     s.utf8_hold_ids.extend_from_slice(&ids[emit_len..]);
                     ids.truncate(emit_len);
+                    if !lps.is_empty() {
+                        let keep_lp = lps.len().saturating_sub(hold);
+                        s.utf8_hold_logprobs.extend(lps.drain(keep_lp..));
+                    }
                 }
                 if ids.is_empty() {
                     continue;
@@ -456,6 +508,7 @@ async fn next_stream_response(s: &mut StreamState) -> Option<Result<pb::Generate
                     prompt_tokens: s.prompt_tokens,
                     completion_tokens: s.completion,
                     cached_tokens: s.cached,
+                    output_logprobs: build_proto_output_logprobs(&lps),
                     ..Default::default()
                 };
                 return Some(Ok(pb::GenerateResponse {
@@ -487,10 +540,14 @@ async fn next_stream_response(s: &mut StreamState) -> Option<Result<pb::Generate
                 if !s.utf8_hold_ids.is_empty() {
                     tail.append(&mut s.utf8_hold_ids);
                 }
+                let tail_lps = std::mem::take(&mut s.utf8_hold_logprobs);
                 if !s.streaming {
                     if !tail.is_empty() {
                         s.completion += tail.len() as u32;
                         s.output.extend_from_slice(&tail);
+                    }
+                    if !tail_lps.is_empty() {
+                        s.output_logprobs.extend(tail_lps);
                     }
                     s.done = true;
                     let complete = pb::GenerateComplete {
@@ -499,6 +556,7 @@ async fn next_stream_response(s: &mut StreamState) -> Option<Result<pb::Generate
                         prompt_tokens: s.prompt_tokens,
                         completion_tokens: s.completion,
                         cached_tokens: s.cached,
+                        output_logprobs: build_proto_output_logprobs(&s.output_logprobs),
                         ..Default::default()
                     };
                     return Some(Ok(pb::GenerateResponse {
@@ -523,6 +581,7 @@ async fn next_stream_response(s: &mut StreamState) -> Option<Result<pb::Generate
                         prompt_tokens: s.prompt_tokens,
                         completion_tokens: s.completion,
                         cached_tokens: s.cached,
+                        output_logprobs: build_proto_output_logprobs(&tail_lps),
                         ..Default::default()
                     };
                     return Some(Ok(pb::GenerateResponse {
@@ -598,6 +657,7 @@ struct PendingStreamSubmit {
     ctx: Option<Arc<ReqCtx>>,
     request_id: String,
     skip_special_tokens: bool,
+    return_logprob: bool,
 }
 
 enum StreamingDriver {
@@ -686,6 +746,7 @@ fn direct_streaming_response(pending: PendingStreamSubmit) -> BoxStream<pb::Gene
                             active: Arc::downgrade(&p.state),
                             tokenizer: p.tokenizer,
                             skip_special_tokens: p.skip_special_tokens,
+                            return_logprob: p.return_logprob,
                             req_ctx: p.ctx,
                             request_id: p.request_id,
                             streaming: true,
@@ -695,8 +756,10 @@ fn direct_streaming_response(pending: PendingStreamSubmit) -> BoxStream<pb::Gene
                             cached: 0,
                             prefix_ids,
                             utf8_hold_ids: Vec::new(),
+                            utf8_hold_logprobs: Vec::new(),
                             pending_complete: None,
                             output: Vec::new(),
+                            output_logprobs: Vec::new(),
                             l3_model_id: prepared.resolved_model_id,
                             l3_prompt_tokens: prepared.prompt_tokens,
                             l3_pregen_offset: prepared.pregen_checkpoint_offset,
@@ -721,7 +784,7 @@ impl SglangScheduler for MivScheduler {
         let ctx = ctx_from_metadata(request.metadata());
         let req = request.into_inner();
         let sp = req.sampling_params.clone().unwrap_or_default();
-        let constraint = sp
+        let explicit_constraint = sp
             .constraint
             .clone()
             .filter(|c| !constraint_is_empty(c))
@@ -730,6 +793,16 @@ impl SglangScheduler for MivScheduler {
                     .and_then(|c| request_json_schema(&c.path, &c.json))
                     .map(Constraint::JsonSchema)
             });
+        let tool_choice_constraint = if explicit_constraint.is_none() {
+            ctx.as_ref().and_then(|c| {
+                build_tool_choice_constraint(&c.path, &c.json, self.tool_parser.as_deref())
+            })
+        } else {
+            None
+        };
+        let is_tool_choice_grammar =
+            explicit_constraint.is_none() && tool_choice_constraint.is_some();
+        let constraint = explicit_constraint.or(tool_choice_constraint);
 
         let schema_hint = match &constraint {
             Some(Constraint::JsonSchema(s)) => Some(s.clone()),
@@ -737,6 +810,7 @@ impl SglangScheduler for MivScheduler {
         };
         let mut best_effort_json = false;
         let think_init = Arc::new(AtomicU8::new(0));
+        let mut active_grammar_compiled = false;
         let grammar = match &constraint {
             None => None,
             Some(c) => {
@@ -751,55 +825,67 @@ impl SglangScheduler for MivScheduler {
                 .await
                 .map_err(|e| Status::internal(e.to_string()))?;
                 match built {
-                    Ok(g) => Some(g.into_callbacks()),
+                    Ok(g) => {
+                        active_grammar_compiled = true;
+                        Some(g.into_callbacks())
+                    }
                     Err(msg) => {
-                        let reject_policy =
-                            state.bridge.server_config().strict_json_schema_policy == "reject";
-                        if !reject_policy {
-                            best_effort_json = true;
-                            if let Some(c) = &ctx {
-                                if let Ok(mut h) = c.resp_headers.lock() {
-                                    h.push((
-                                        "x-miv-structured-output-mode",
-                                        "best_effort_unconstrained".to_string(),
-                                    ));
-                                }
-                            }
+                        if is_tool_choice_grammar {
                             None
                         } else {
-                            if let Some(c) = &ctx {
-                                c.set_error(StructuredError {
-                                    http_status: 400,
-                                    error_type: "invalid_request_error".into(),
-                                    error_code: "invalid_response_format".into(),
-                                    error_param: "response_format".into(),
-                                    message: msg.clone(),
-                                    retry_after_1s: false,
-                                });
+                            let reject_policy =
+                                state.bridge.server_config().strict_json_schema_policy == "reject";
+                            if !reject_policy {
+                                best_effort_json = true;
+                                if let Some(c) = &ctx {
+                                    if let Ok(mut h) = c.resp_headers.lock() {
+                                        h.push((
+                                            "x-miv-structured-output-mode",
+                                            "best_effort_unconstrained".to_string(),
+                                        ));
+                                    }
+                                }
+                                None
+                            } else {
+                                if let Some(c) = &ctx {
+                                    c.set_error(StructuredError {
+                                        http_status: 400,
+                                        error_type: "invalid_request_error".into(),
+                                        error_code: "invalid_response_format".into(),
+                                        error_param: "response_format".into(),
+                                        message: msg.clone(),
+                                        retry_after_1s: false,
+                                    });
+                                }
+                                return Err(Status::invalid_argument(msg));
                             }
-                            return Err(Status::invalid_argument(msg));
                         }
                     }
                 }
             }
         };
 
+        let has_explicit_constraint =
+            schema_hint.is_some() || (!is_tool_choice_grammar && active_grammar_compiled);
         let mut chat = ctx.as_ref().and_then(|c| {
             ChatParams::from_request(
                 &c.path,
                 &c.headers,
                 &c.body,
                 &c.json,
-                constraint.is_some(),
+                has_explicit_constraint,
                 c.resolved_messages_json.as_deref(),
             )
         });
         if let Some(p) = &mut chat {
             p.best_effort_json = best_effort_json;
             p.schema_hint = schema_hint;
+            p.return_logprobs = req.return_logprob;
+            p.top_logprobs = req.top_logprobs_num.clamp(0, 20);
         }
-        let has_constraint = constraint.is_some() && !best_effort_json;
+        let has_constraint = has_explicit_constraint && !best_effort_json;
         let skip_special_tokens = sp.skip_special_tokens;
+        let return_logprob = req.return_logprob;
 
         // Streaming path: start `execute_submit` on the blocking pool and return the
         // response stream immediately so SMG flushes HTTP 200 SSE headers and keepalives
@@ -860,6 +946,7 @@ impl SglangScheduler for MivScheduler {
                 ctx,
                 request_id,
                 skip_special_tokens,
+                return_logprob,
             })));
         }
 
@@ -929,6 +1016,7 @@ impl SglangScheduler for MivScheduler {
             active: Arc::downgrade(&state),
             tokenizer: self.tokenizer.clone(),
             skip_special_tokens,
+            return_logprob,
             req_ctx: ctx,
             request_id: req.request_id,
             streaming: false,
@@ -937,8 +1025,10 @@ impl SglangScheduler for MivScheduler {
             cached: 0,
             prefix_ids,
             utf8_hold_ids: Vec::new(),
+            utf8_hold_logprobs: Vec::new(),
             pending_complete: None,
             output: Vec::new(),
+            output_logprobs: Vec::new(),
             l3_model_id: prepared.resolved_model_id,
             l3_prompt_tokens: prepared.prompt_tokens,
             l3_pregen_offset: prepared.pregen_checkpoint_offset,
@@ -1248,6 +1338,7 @@ impl SmgPlane {
 
         let (channel, server) = inproc_channel(MivScheduler {
             model_id: meta.id.clone(),
+            tool_parser: meta.tool_parser.clone(),
             think_open_tag: meta.think_open_tag.clone(),
             think_close_tag: meta.think_close_tag.clone(),
             state: Arc::downgrade(state),

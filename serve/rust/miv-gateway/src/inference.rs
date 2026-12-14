@@ -2009,6 +2009,8 @@ pub struct ChatParams {
     pub best_effort_json: bool,
     pub schema_hint: Option<String>,
     pub cancel_flag: Option<Arc<AtomicBool>>,
+    pub return_logprobs: bool,
+    pub top_logprobs: i32,
 }
 
 unsafe extern "C" fn chat_is_cancelled_cb(ctx: *const std::ffi::c_void) -> bool {
@@ -2063,6 +2065,8 @@ impl ChatParams {
             best_effort_json: false,
             schema_hint: None,
             cancel_flag: None,
+            return_logprobs: false,
+            top_logprobs: 0,
         })
     }
 
@@ -2112,6 +2116,8 @@ impl ChatParams {
             default_max_tokens: 0,
             is_cancelled,
             cancel_ctx,
+            return_logprobs: self.return_logprobs,
+            top_logprobs: self.top_logprobs,
         };
         f(&p)
     }

@@ -1145,4 +1145,112 @@ extension CoreServiceTests {
         XCTAssertEqual(SsdControlProtocol.requests[2].body?["scope"] as? String, "cold")
         XCTAssertEqual(SsdControlProtocol.requests[2].body?["include_pinned"] as? Bool, false)
     }
+
+    func testP2WiredLimitRecommendationHasNoExtra5PercentDeduction() {
+        var s = MIVManagementSettings()
+        s.prefillMemoryGuard = true
+        for tier in ["safe", "balanced", "aggressive", "custom"] {
+            s.memoryGuardTier = tier
+            if tier == "custom" {
+                s.memoryGuardCustomCeilingGb = 230.0
+            }
+            let totalGB = 256.0
+            let est = MIVManagement.estimatedMemoryCeiling(for: s, totalGB: totalGB, metalCapGB: 192.0)
+            let rec = MIVManagement.wiredLimitRecommendationMB(for: s, totalGB: totalGB, metalCapGB: 192.0)
+            let expectedMB = Int(ceil(est.staticCeilingGB * 1024.0))
+            XCTAssertNotNil(rec, "tier \(tier) above 192 GB metalCap should recommend higher wired_limit")
+            XCTAssertEqual(rec?.targetMB, expectedMB, "P2-3: must match staticCeilingGB * 1024 without extra 5% deduction")
+
+            XCTAssertNil(
+                MIVManagement.wiredLimitRecommendationMB(for: s, totalGB: totalGB, metalCapGB: est.staticCeilingGB),
+                "tier \(tier) at parity with metalCap must not emit recommendation"
+            )
+        }
+        s.prefillMemoryGuard = false
+        XCTAssertNil(MIVManagement.wiredLimitRecommendationMB(for: s, totalGB: 256.0, metalCapGB: 128.0))
+    }
+
+    func testP2CoreModelClientDecodingAndLongPrefillThreshold() throws {
+        let decoder = JSONDecoder()
+        decoder.keyDecodingStrategy = .convertFromSnakeCase
+        let json = #"""
+        {
+            "status": "ok",
+            "version": "test",
+            "models": [{
+                "id": "qwen3.5",
+                "clients": [
+                    {
+                        "name": "legacy-key",
+                        "active_requests": 1
+                    },
+                    {
+                        "name": "codex-key",
+                        "active_requests": 2,
+                        "prefill_active": 1,
+                        "generating_active": 1,
+                        "requests": [
+                            {
+                                "id": "42",
+                                "harness": "Codex CLI",
+                                "phase": "prefill",
+                                "processed_tokens": 32768,
+                                "total_tokens": 131072,
+                                "cached_tokens": 8192,
+                                "speed_tps": 1850.5,
+                                "eta_seconds": 53.1,
+                                "elapsed_seconds": 13.3,
+                                "output_tokens": 0
+                            },
+                            {
+                                "id": "43",
+                                "harness": "Claude Code",
+                                "phase": "prefill",
+                                "processed_tokens": 512,
+                                "total_tokens": 1024,
+                                "cached_tokens": 0,
+                                "speed_tps": 1500.0,
+                                "eta_seconds": 0.3,
+                                "elapsed_seconds": 0.4,
+                                "output_tokens": 0
+                            }
+                        ]
+                    }
+                ]
+            }]
+        }
+        """#
+        let health = try decoder.decode(CoreHealth.self, from: Data(json.utf8))
+        let clients = try XCTUnwrap(health.models?.first?.clients)
+        XCTAssertEqual(clients.count, 2)
+        XCTAssertNil(clients[0].requests)
+        XCTAssertEqual(clients[1].prefillActive, 1)
+        XCTAssertEqual(clients[1].generatingActive, 1)
+        let reqs = try XCTUnwrap(clients[1].requests)
+        XCTAssertEqual(reqs.count, 2)
+        XCTAssertTrue(reqs[0].isLongPrefill)
+        XCTAssertFalse(reqs[1].isLongPrefill)
+        XCTAssertEqual(reqs[0].id, "42")
+        XCTAssertEqual(reqs[0].harness, "Codex CLI")
+    }
+
+    func testP2ManagedOutputTailOnlineLogRotation() throws {
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent("miv-log-rot-\(UUID().uuidString)")
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: dir) }
+
+        let logURL = dir.appendingPathComponent("server.log")
+        let tail = try ManagedOutputTail(host: "127.0.0.1", port: 8000, logFile: logURL, maxLogBytes: 1024)
+        for i in 0..<40 {
+            tail.writeLineForTesting("[serve] log rotation check line \(i) " + String(repeating: "x", count: 80))
+        }
+        tail.flushForTesting()
+
+        let rotated1 = dir.appendingPathComponent("server.log.1")
+        XCTAssertTrue(FileManager.default.fileExists(atPath: logURL.path))
+        XCTAssertTrue(FileManager.default.fileExists(atPath: rotated1.path))
+        let activeAttrs = try FileManager.default.attributesOfItem(atPath: logURL.path)
+        let activeSize = (activeAttrs[.size] as? UInt64) ?? 0
+        XCTAssertLessThan(activeSize, 1024)
+    }
 }

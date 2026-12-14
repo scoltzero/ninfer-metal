@@ -20,6 +20,7 @@ extern char **environ;
 #include <poll.h>
 #include <spawn.h>
 #include <sys/socket.h>
+#include <sys/stat.h>
 #include <sys/wait.h>
 #include <unistd.h>
 
@@ -896,6 +897,11 @@ void MivControlPlane::stop_managed_aux() const noexcept {
     }
     const pid_t pid = managed_aux_pid_;
     managed_aux_pid_ = -1;
+    if (host_ != nullptr) {
+      if (const auto arb = host_->uma_arbiter()) {
+        arb->unregister_child_pid(static_cast<std::int32_t>(pid));
+      }
+    }
     {
       std::unique_lock aux_lock(aux_mutex_);
       if (aux_snapshot_ != nullptr) {
@@ -933,7 +939,13 @@ void MivControlPlane::reap_dead_managed_aux() const noexcept {
     int status = 0;
     const pid_t w = ::waitpid(managed_aux_pid_, &status, WNOHANG);
     if (w == managed_aux_pid_ || (w < 0 && errno == ECHILD)) {
+      const pid_t reaped_pid = managed_aux_pid_;
       managed_aux_pid_ = -1;
+      if (host_ != nullptr) {
+        if (const auto arb = host_->uma_arbiter()) {
+          arb->unregister_child_pid(static_cast<std::int32_t>(reaped_pid));
+        }
+      }
       std::unique_lock aux_lock(aux_mutex_);
       if (aux_snapshot_ != nullptr) {
         auto next = std::make_shared<AuxRuntimeSnapshot>(*aux_snapshot_);
@@ -1046,7 +1058,13 @@ MivControlPlane::ensure_aux_started_on_demand() const {
     int status = 0;
     const pid_t w = ::waitpid(managed_aux_pid_, &status, WNOHANG);
     if (w == managed_aux_pid_ || (w < 0 && errno == ECHILD)) {
+      const pid_t reaped_pid = managed_aux_pid_;
       managed_aux_pid_ = -1;
+      if (host_ != nullptr) {
+        if (const auto arb = host_->uma_arbiter()) {
+          arb->unregister_child_pid(static_cast<std::int32_t>(reaped_pid));
+        }
+      }
       std::unique_lock aux_lock(aux_mutex_);
       if (aux_snapshot_ != nullptr) {
         auto cleared = std::make_shared<AuxRuntimeSnapshot>(*aux_snapshot_);
@@ -1206,6 +1224,11 @@ MivControlPlane::ensure_aux_started_on_demand() const {
   }
 
   managed_aux_pid_ = child_pid;
+  if (host_ != nullptr) {
+    if (const auto arb = host_->uma_arbiter()) {
+      arb->register_child_pid(static_cast<std::int32_t>(child_pid));
+    }
+  }
   auto next =
       std::make_shared<AuxRuntimeSnapshot>(snap ? *snap : AuxRuntimeSnapshot{});
   next->url = "http://127.0.0.1:" + std::to_string(discovered_port);
@@ -1285,6 +1308,93 @@ std::string MivControlPlane::get_merged_mcp_tools_json(
   return tools.dump();
 }
 
+std::optional<MivControlPlane::AccessRulesData>
+MivControlPlane::read_access_rules_cached(std::string_view path,
+                                          bool *io_error_out) const {
+  if (io_error_out != nullptr) {
+    *io_error_out = false;
+  }
+  if (path.empty()) {
+    return std::nullopt;
+  }
+  const std::string path_str(path);
+  struct stat st {};
+  if (::stat(path_str.c_str(), &st) != 0) {
+    if (io_error_out != nullptr) {
+      *io_error_out = true;
+    }
+    return std::nullopt;
+  }
+  FileStatSignature sig{};
+#ifdef __APPLE__
+  sig.mtime_sec = static_cast<std::int64_t>(st.st_mtimespec.tv_sec);
+  sig.mtime_nsec = static_cast<std::int64_t>(st.st_mtimespec.tv_nsec);
+#else
+  sig.mtime_sec = static_cast<std::int64_t>(st.st_mtime);
+#endif
+  sig.size = static_cast<std::uint64_t>(st.st_size);
+  sig.inode = static_cast<std::uint64_t>(st.st_ino);
+
+  {
+    std::shared_lock rlock(file_cache_mutex_);
+    if (access_file_cache_.loaded && access_file_cache_.path == path_str &&
+        access_file_cache_.sig == sig) {
+      if (!access_file_cache_.valid) {
+        if (io_error_out != nullptr) {
+          *io_error_out = true;
+        }
+        return std::nullopt;
+      }
+      return access_file_cache_.rules;
+    }
+  }
+
+  AccessRulesData parsed;
+  bool valid = false;
+  try {
+    std::ifstream input(path_str);
+    const auto rules = Json::parse(input);
+    parsed.mode = rules.at("mode").get<std::string>();
+    parsed.master = rules.at("master").get<std::string>();
+    const auto &keys = rules.at("keys");
+    if (!keys.is_array()) {
+      throw std::invalid_argument("invalid key list");
+    }
+    parsed.keys.reserve(keys.size());
+    for (const auto &item : keys) {
+      if (!item.is_object()) {
+        throw std::invalid_argument("invalid key item");
+      }
+      parsed.keys.emplace_back(item.at("key").get<std::string>(),
+                               item.value("name", std::string{}));
+    }
+    if (parsed.mode != "open" && parsed.mode != "localhost_open" &&
+        parsed.mode != "inference" && parsed.mode != "required" &&
+        parsed.mode != "inherit") {
+      throw std::invalid_argument("unknown access policy");
+    }
+    valid = true;
+  } catch (const std::exception &) {
+    valid = false;
+  }
+
+  {
+    std::unique_lock wlock(file_cache_mutex_);
+    access_file_cache_.path = path_str;
+    access_file_cache_.sig = sig;
+    access_file_cache_.loaded = true;
+    access_file_cache_.valid = valid;
+    access_file_cache_.rules = valid ? parsed : AccessRulesData{};
+  }
+  if (!valid) {
+    if (io_error_out != nullptr) {
+      *io_error_out = true;
+    }
+    return std::nullopt;
+  }
+  return parsed;
+}
+
 MivAuthDecision MivControlPlane::authorize_user(
     std::string_view method, std::string_view path,
     const HeaderValueLookupFn &get_header, bool allow_inference_bypass,
@@ -1304,61 +1414,52 @@ MivAuthDecision MivControlPlane::authorize_user(
   };
 
   if (const char *file = std::getenv("MIV_ACCESS_FILE"); file && *file) {
-    try {
-      std::ifstream input(file);
-      const auto rules = Json::parse(input);
-      const auto mode = rules.at("mode").get<std::string>();
-      const auto master = rules.at("master").get<std::string>();
-      const auto &keys = rules.at("keys");
-      if (!keys.is_array()) {
-        throw std::invalid_argument("invalid key list");
-      }
-      const std::string &effective = master.empty() ? config_.api_key : master;
-      if (!allow_sub_keys && !matches(effective)) {
-        for (const auto &item : keys) {
-          if (matches(item.at("key").get<std::string>())) {
-            return make_auth_denied(
-                403, "Sub-keys are not permitted to access admin endpoints",
-                "permission_error", "insufficient_permissions");
-          }
-        }
-      }
-      if (mode == "open") {
-        return MivAuthDecision{.allowed = true};
-      }
-      if (mode == "localhost_open" && is_localhost_remote(remote_addr)) {
-        return MivAuthDecision{.allowed = true};
-      }
-      const bool is_inference_get =
-          (ascii_iequals(method, "GET") || ascii_iequals(method, "HEAD")) &&
-          (path == "/v1/models" || path.starts_with("/v1/models/") ||
-           path == "/v1/v1/models" || path.starts_with("/v1/v1/models/") ||
-           path == "/v1/responses" || path.starts_with("/v1/responses/") ||
-           path == "/v1/v1/responses" || path.starts_with("/v1/v1/responses/") ||
-           path == "/responses" || path.starts_with("/responses/"));
-      if (allow_inference_bypass && mode == "inference" &&
-          (ascii_iequals(method, "POST") || is_inference_get)) {
-        return MivAuthDecision{.allowed = true};
-      }
-      if (mode != "required" && mode != "inherit" && mode != "inference" &&
-          mode != "localhost_open") {
-        throw std::invalid_argument("unknown access policy");
-      }
-      if ((mode == "inherit" && effective.empty() && keys.empty()) ||
-          matches(effective)) {
-        return MivAuthDecision{.allowed = true};
-      }
-      if (allow_sub_keys) {
-        for (const auto &item : keys) {
-          if (matches(item.at("key").get<std::string>())) {
-            return MivAuthDecision{.allowed = true};
-          }
-        }
-      }
-    } catch (const std::exception &) {
+    bool io_err = false;
+    const auto rules_opt = read_access_rules_cached(file, &io_err);
+    if (io_err || !rules_opt.has_value()) {
       return make_auth_denied(503,
                               "Cannot read service authentication settings",
                               "server_error", "authentication_unavailable");
+    }
+    const auto &rules = *rules_opt;
+    const std::string &effective =
+        rules.master.empty() ? config_.api_key : rules.master;
+    if (!allow_sub_keys && !matches(effective)) {
+      for (const auto &[k, _name] : rules.keys) {
+        if (matches(k)) {
+          return make_auth_denied(
+              403, "Sub-keys are not permitted to access admin endpoints",
+              "permission_error", "insufficient_permissions");
+        }
+      }
+    }
+    if (rules.mode == "open") {
+      return MivAuthDecision{.allowed = true};
+    }
+    if (rules.mode == "localhost_open" && is_localhost_remote(remote_addr)) {
+      return MivAuthDecision{.allowed = true};
+    }
+    const bool is_inference_get =
+        (ascii_iequals(method, "GET") || ascii_iequals(method, "HEAD")) &&
+        (path == "/v1/models" || path.starts_with("/v1/models/") ||
+         path == "/v1/v1/models" || path.starts_with("/v1/v1/models/") ||
+         path == "/v1/responses" || path.starts_with("/v1/responses/") ||
+         path == "/v1/v1/responses" || path.starts_with("/v1/v1/responses/") ||
+         path == "/responses" || path.starts_with("/responses/"));
+    if (allow_inference_bypass && rules.mode == "inference" &&
+        (ascii_iequals(method, "POST") || is_inference_get)) {
+      return MivAuthDecision{.allowed = true};
+    }
+    if ((rules.mode == "inherit" && effective.empty() && rules.keys.empty()) ||
+        matches(effective)) {
+      return MivAuthDecision{.allowed = true};
+    }
+    if (allow_sub_keys) {
+      for (const auto &[k, _name] : rules.keys) {
+        if (matches(k)) {
+          return MivAuthDecision{.allowed = true};
+        }
+      }
     }
   } else if (config_.api_key.empty() || matches(config_.api_key)) {
     return MivAuthDecision{.allowed = true};
@@ -1385,6 +1486,107 @@ void MivActiveClientRegistry::add(const std::string &model,
   }
 }
 
+void MivActiveClientRegistry::register_request(
+    std::string id, std::string model, std::string client,
+    std::string harness, std::uint64_t prompt_tokens,
+    std::shared_ptr<PrefillProgressState> progress,
+    std::function<void()> cancel_fn) {
+  const auto now = std::chrono::steady_clock::now();
+  std::scoped_lock lock(mu_);
+  auto key = std::make_pair(model, client);
+  counts_[std::move(key)] += 1;
+  if (id.empty()) {
+    return;
+  }
+  auto entry = std::make_shared<InFlightEntry>();
+  entry->id = id;
+  entry->model = std::move(model);
+  entry->client = std::move(client);
+  entry->harness = std::move(harness);
+  entry->prompt_tokens = prompt_tokens;
+  entry->started_at = now;
+  entry->prefill_sample_at = now;
+  entry->progress = std::move(progress);
+  entry->cancel_fn = std::move(cancel_fn);
+  if (!requests_.contains(id)) {
+    request_order_.push_back(id);
+  }
+  requests_[std::move(id)] = std::move(entry);
+}
+
+void MivActiveClientRegistry::mark_request_generating(
+    std::string_view id, std::size_t added_tokens) noexcept {
+  if (id.empty()) {
+    return;
+  }
+  try {
+    std::scoped_lock lock(mu_);
+    const auto it = requests_.find(std::string(id));
+    if (it == requests_.end() || it->second == nullptr) {
+      return;
+    }
+    it->second->generating_seen = true;
+    it->second->output_tokens += added_tokens;
+    if (it->second->progress != nullptr) {
+      const auto tot =
+          it->second->progress->total_tokens.load(std::memory_order_relaxed);
+      if (tot > 0U) {
+        it->second->progress->processed_tokens.store(tot,
+                                                     std::memory_order_relaxed);
+      }
+      it->second->progress->phase.store(2U, std::memory_order_release);
+    }
+  } catch (...) {
+  }
+}
+
+void MivActiveClientRegistry::remove_request(std::string_view id) {
+  if (id.empty()) {
+    return;
+  }
+  std::scoped_lock lock(mu_);
+  const std::string key_id(id);
+  const auto it = requests_.find(key_id);
+  if (it == requests_.end()) {
+    return;
+  }
+  if (it->second != nullptr) {
+    const auto ckey = std::make_pair(it->second->model, it->second->client);
+    const auto cit = counts_.find(ckey);
+    if (cit != counts_.end()) {
+      if (cit->second <= 1) {
+        counts_.erase(cit);
+      } else {
+        --(cit->second);
+      }
+    }
+  }
+  requests_.erase(it);
+  std::erase(request_order_, key_id);
+}
+
+bool MivActiveClientRegistry::cancel_request(std::string_view id) {
+  if (id.empty()) {
+    return false;
+  }
+  std::function<void()> fn;
+  {
+    std::scoped_lock lock(mu_);
+    const auto it = requests_.find(std::string(id));
+    if (it == requests_.end() || it->second == nullptr) {
+      return false;
+    }
+    fn = it->second->cancel_fn;
+  }
+  if (fn) {
+    try {
+      fn();
+    } catch (...) {
+    }
+  }
+  return static_cast<bool>(fn);
+}
+
 std::vector<std::pair<std::string, int>>
 MivActiveClientRegistry::clients_for(std::string_view model) const {
   std::vector<std::pair<std::string, int>> out;
@@ -1394,6 +1596,121 @@ MivActiveClientRegistry::clients_for(std::string_view model) const {
       out.emplace_back(key.second, count);
     }
   }
+  return out;
+}
+
+std::vector<MivActiveClientDetail>
+MivActiveClientRegistry::detailed_clients_for(std::string_view model) const {
+  const auto now = std::chrono::steady_clock::now();
+  std::map<std::string, MivActiveClientDetail> by_client;
+  std::scoped_lock lock(mu_);
+  for (const auto &[key, count] : counts_) {
+    if (key.first == model && count > 0) {
+      auto &d = by_client[key.second];
+      d.name = key.second;
+      d.active_requests = count;
+    }
+  }
+  for (const auto &rid : request_order_) {
+    const auto it = requests_.find(rid);
+    if (it == requests_.end() || it->second == nullptr ||
+        it->second->model != model) {
+      continue;
+    }
+    InFlightEntry &e = *it->second;
+    auto &d = by_client[e.client];
+    d.name = e.client;
+    if (d.active_requests == 0) {
+      d.active_requests = 1;
+    }
+
+    std::uint64_t total = e.prompt_tokens;
+    std::uint64_t processed = 0;
+    std::uint64_t cached = 0;
+    bool is_prefill = !e.generating_seen;
+    if (e.progress != nullptr) {
+      const std::uint8_t raw_phase =
+          e.progress->phase.load(std::memory_order_acquire);
+      const std::uint64_t ptot =
+          e.progress->total_tokens.load(std::memory_order_relaxed);
+      const std::uint64_t pproc =
+          e.progress->processed_tokens.load(std::memory_order_relaxed);
+      const std::uint64_t pcache =
+          e.progress->cached_tokens.load(std::memory_order_relaxed);
+      if (ptot > 0U) {
+        total = ptot;
+      }
+      processed = pproc;
+      cached = std::min(pcache, total);
+      if (raw_phase == 2U || e.generating_seen ||
+          (total > 0U && processed >= total && raw_phase != 0U)) {
+        is_prefill = false;
+      } else {
+        is_prefill = true;
+      }
+    }
+
+    const double elapsed =
+        std::max(0.0, std::chrono::duration<double>(now - e.started_at).count());
+    double speed_tps = e.last_prefill_speed_tps;
+    if (is_prefill) {
+      ++d.prefill_active;
+      const std::uint64_t base_proc = std::max(processed, cached);
+      const double sample_dt =
+          std::chrono::duration<double>(now - e.prefill_sample_at).count();
+      if (base_proc > e.prefill_sample_processed && sample_dt > 0.02) {
+        const double inst_tps =
+            static_cast<double>(base_proc - e.prefill_sample_processed) /
+            sample_dt;
+        speed_tps = (speed_tps > 0.0) ? (0.4 * speed_tps + 0.6 * inst_tps)
+                                      : inst_tps;
+        e.prefill_sample_processed = base_proc;
+        e.prefill_sample_at = now;
+        e.last_prefill_speed_tps = speed_tps;
+      } else if (speed_tps <= 0.0 && base_proc > cached && elapsed > 0.05) {
+        speed_tps = static_cast<double>(base_proc - cached) / elapsed;
+        e.prefill_sample_processed = base_proc;
+        e.prefill_sample_at = now;
+        e.last_prefill_speed_tps = speed_tps;
+      }
+    } else {
+      ++d.generating_active;
+      processed = std::max(processed, total);
+    }
+
+    std::optional<double> eta_s;
+    if (is_prefill && speed_tps > 1.0 && total > processed) {
+      eta_s = static_cast<double>(total - processed) / speed_tps;
+    }
+
+    MivActiveRequestSnapshot snap;
+    snap.id = e.id;
+    snap.client = e.client;
+    snap.harness = e.harness;
+    snap.phase = is_prefill ? "prefill" : "generating";
+    snap.processed_tokens = processed;
+    snap.total_tokens = total;
+    snap.cached_tokens = cached;
+    snap.speed_tps = std::round(speed_tps * 10.0) / 10.0;
+    if (eta_s.has_value()) {
+      snap.eta_seconds = std::round(*eta_s * 10.0) / 10.0;
+    }
+    snap.elapsed_seconds = std::round(elapsed * 10.0) / 10.0;
+    snap.output_tokens = e.output_tokens;
+    d.requests.push_back(std::move(snap));
+  }
+
+  std::vector<MivActiveClientDetail> out;
+  out.reserve(by_client.size());
+  for (auto &[_, detail] : by_client) {
+    out.push_back(std::move(detail));
+  }
+  std::sort(out.begin(), out.end(),
+            [](const MivActiveClientDetail &a, const MivActiveClientDetail &b) {
+              return a.active_requests > b.active_requests ||
+                     (a.active_requests == b.active_requests &&
+                      a.name < b.name);
+            });
   return out;
 }
 
@@ -1443,19 +1760,29 @@ nlohmann::json MivUsageLog::since(std::uint64_t after,
   return {{"epoch", epoch_}, {"last_id", last_id}, {"records", std::move(out)}};
 }
 
-MivClientLease::MivClientLease(std::shared_ptr<MivActiveClientRegistry> registry,
-                               std::shared_ptr<MivUsageLog> usage,
-                               std::string model, std::string client,
-                               std::string harness, std::uint64_t prompt_tokens)
+MivClientLease::MivClientLease(
+    std::shared_ptr<MivActiveClientRegistry> registry,
+    std::shared_ptr<MivUsageLog> usage, std::string request_id,
+    std::string model, std::string client, std::string harness,
+    std::uint64_t prompt_tokens,
+    std::shared_ptr<PrefillProgressState> progress,
+    std::function<void()> cancel_fn)
     : registry_(std::move(registry)), usage_(std::move(usage)),
-      model_(std::move(model)), client_(std::move(client)),
-      harness_(std::move(harness)), prompt_tokens_(prompt_tokens),
+      request_id_(std::move(request_id)), model_(std::move(model)),
+      client_(std::move(client)), harness_(std::move(harness)),
+      prompt_tokens_(prompt_tokens),
       wall_ms_(std::chrono::duration_cast<std::chrono::milliseconds>(
                    std::chrono::system_clock::now().time_since_epoch())
                    .count()),
       start_(std::chrono::steady_clock::now()) {
   if (registry_) {
-    registry_->add(model_, client_, 1);
+    if (!request_id_.empty()) {
+      registry_->register_request(request_id_, model_, client_, harness_,
+                                  prompt_tokens_, std::move(progress),
+                                  std::move(cancel_fn));
+    } else {
+      registry_->add(model_, client_, 1);
+    }
   }
 }
 
@@ -1464,17 +1791,24 @@ void MivClientLease::on_tokens(std::size_t count) noexcept {
     return;
   }
   const auto now = std::chrono::steady_clock::now();
-  std::scoped_lock lock(mu_);
-  if (finished_) {
-    return;
+  bool should_mark = false;
+  {
+    std::scoped_lock lock(mu_);
+    if (finished_) {
+      return;
+    }
+    if (!has_first_) {
+      has_first_ = true;
+      first_ = now;
+      first_event_tokens_ = count;
+    }
+    last_ = now;
+    output_tokens_ += count;
+    should_mark = !request_id_.empty();
   }
-  if (!has_first_) {
-    has_first_ = true;
-    first_ = now;
-    first_event_tokens_ = count;
+  if (should_mark && registry_) {
+    registry_->mark_request_generating(request_id_, count);
   }
-  last_ = now;
-  output_tokens_ += count;
 }
 
 void MivClientLease::finish(std::string_view reason, bool has_cached,
@@ -1508,7 +1842,11 @@ void MivClientLease::finish(std::string_view reason, bool has_cached,
       }
     }
     if (registry_) {
-      registry_->add(model_, client_, -1);
+      if (!request_id_.empty()) {
+        registry_->remove_request(request_id_);
+      } else {
+        registry_->add(model_, client_, -1);
+      }
     }
     if (usage_) {
       usage_->push(std::move(rec));
@@ -1603,22 +1941,15 @@ MivControlPlane::identify_client(const HeaderValueLookupFn &get_header) const {
   }
   std::string master = config_.api_key;
   if (const char *file = std::getenv("MIV_ACCESS_FILE"); file && *file) {
-    try {
-      std::ifstream input(file);
-      const auto rules = Json::parse(input);
-      if (const auto m = rules.value("master", std::string{}); !m.empty()) {
-        master = m;
+    if (const auto rules = read_access_rules_cached(file); rules.has_value()) {
+      if (!rules->master.empty()) {
+        master = rules->master;
       }
-      if (const auto it = rules.find("keys"); it != rules.end() && it->is_array()) {
-        for (const auto &item : *it) {
-          if (item.is_object() &&
-              constant_time_equals(token, item.value("key", std::string{}))) {
-            const auto name = item.value("name", std::string{});
-            return name.empty() ? std::string("$unnamed") : name;
-          }
+      for (const auto &[k, name] : rules->keys) {
+        if (constant_time_equals(token, k)) {
+          return name.empty() ? std::string("$unnamed") : name;
         }
       }
-    } catch (...) {
     }
   }
   if (!master.empty() && constant_time_equals(token, master)) {
@@ -1629,10 +1960,13 @@ MivControlPlane::identify_client(const HeaderValueLookupFn &get_header) const {
 
 std::unique_ptr<MivClientLease> MivControlPlane::acquire_client_lease(
     std::string model_id, const HeaderValueLookupFn &get_header,
-    std::uint64_t prompt_tokens) const {
+    std::uint64_t prompt_tokens, std::string request_id,
+    std::shared_ptr<PrefillProgressState> progress,
+    std::function<void()> cancel_fn) const {
   return std::make_unique<MivClientLease>(
-      active_clients_, usage_log_, std::move(model_id),
-      identify_client(get_header), detect_harness(get_header), prompt_tokens);
+      active_clients_, usage_log_, std::move(request_id), std::move(model_id),
+      identify_client(get_header), detect_harness(get_header), prompt_tokens,
+      std::move(progress), std::move(cancel_fn));
 }
 
 MivAuthDecision MivControlPlane::authorize_admin(
@@ -1679,10 +2013,13 @@ MivAuthDecision MivControlPlane::check_auth(
     return MivAuthDecision{.allowed = true};
   }
   const auto [path, _] = split_path_and_query(raw_path);
+  const bool is_request_cancel =
+      path.starts_with("/v1/requests/") && path.ends_with("/cancel") &&
+      path.size() > std::string_view("/v1/requests//cancel").size();
   if (path == "/v1/models/load" || path == "/v1/models/unload" ||
       path == "/v1/models/pin" || path == "/v1/cache/clear" ||
       path == "/v1/cache/reap" || path == "/v1/storage/volumes" ||
-      path == "/v1/usage/requests" ||
+      path == "/v1/usage/requests" || is_request_cancel ||
       path == "/v1/config/toml" || path == "/v1/config/validate-toml") {
     return authorize_admin(get_header);
   }
@@ -1752,37 +2089,65 @@ MivControlPlane::read_fallback_policy() const {
   if (config_.model_fallback_file.empty()) {
     return out;
   }
-  std::ifstream stream(config_.model_fallback_file);
-  if (!stream) {
+  struct stat st {};
+  if (::stat(config_.model_fallback_file.c_str(), &st) != 0) {
     return out;
   }
-  const Json policy = Json::parse(stream, nullptr, false);
-  if (!policy.is_object()) {
-    return out;
-  }
-  out.enabled = policy.contains("enabled") && policy.at("enabled") == true;
-  if (const auto id = policy.find("preferred");
-      id != policy.end() && id->is_string()) {
-    out.preferred = id->get<std::string>();
-  }
-  if (const auto fm = policy.find("fastModel");
-      fm != policy.end() && fm->is_string()) {
-    out.fast_model = fm->get<std::string>();
-  } else if (const auto fm2 = policy.find("fast_model");
-             fm2 != policy.end() && fm2->is_string()) {
-    out.fast_model = fm2->get<std::string>();
-  }
-  auto read_opt_str = [&](const char *k1, const char *k2, std::string &dst) {
-    if (const auto it = policy.find(k1); it != policy.end() && it->is_string()) {
-      dst = it->get<std::string>();
-    } else if (const auto it2 = policy.find(k2);
-               it2 != policy.end() && it2->is_string()) {
-      dst = it2->get<std::string>();
+  FileStatSignature sig{};
+#ifdef __APPLE__
+  sig.mtime_sec = static_cast<std::int64_t>(st.st_mtimespec.tv_sec);
+  sig.mtime_nsec = static_cast<std::int64_t>(st.st_mtimespec.tv_nsec);
+#else
+  sig.mtime_sec = static_cast<std::int64_t>(st.st_mtime);
+#endif
+  sig.size = static_cast<std::uint64_t>(st.st_size);
+  sig.inode = static_cast<std::uint64_t>(st.st_ino);
+
+  {
+    std::shared_lock rlock(file_cache_mutex_);
+    if (fallback_file_cache_.loaded &&
+        fallback_file_cache_.path == config_.model_fallback_file &&
+        fallback_file_cache_.sig == sig) {
+      return fallback_file_cache_.policy;
     }
-  };
-  read_opt_str("opusModel", "opus_model", out.opus_model);
-  read_opt_str("sonnetModel", "sonnet_model", out.sonnet_model);
-  read_opt_str("haikuModel", "haiku_model", out.haiku_model);
+  }
+
+  std::ifstream stream(config_.model_fallback_file);
+  if (stream) {
+    const Json policy = Json::parse(stream, nullptr, false);
+    if (policy.is_object()) {
+      out.enabled = policy.contains("enabled") && policy.at("enabled") == true;
+      if (const auto id = policy.find("preferred");
+          id != policy.end() && id->is_string()) {
+        out.preferred = id->get<std::string>();
+      }
+      if (const auto fm = policy.find("fastModel");
+          fm != policy.end() && fm->is_string()) {
+        out.fast_model = fm->get<std::string>();
+      } else if (const auto fm2 = policy.find("fast_model");
+                 fm2 != policy.end() && fm2->is_string()) {
+        out.fast_model = fm2->get<std::string>();
+      }
+      auto read_opt_str = [&](const char *k1, const char *k2, std::string &dst) {
+        if (const auto it = policy.find(k1); it != policy.end() && it->is_string()) {
+          dst = it->get<std::string>();
+        } else if (const auto it2 = policy.find(k2);
+                   it2 != policy.end() && it2->is_string()) {
+          dst = it2->get<std::string>();
+        }
+      };
+      read_opt_str("opusModel", "opus_model", out.opus_model);
+      read_opt_str("sonnetModel", "sonnet_model", out.sonnet_model);
+      read_opt_str("haikuModel", "haiku_model", out.haiku_model);
+    }
+  }
+  {
+    std::unique_lock wlock(file_cache_mutex_);
+    fallback_file_cache_.path = config_.model_fallback_file;
+    fallback_file_cache_.sig = sig;
+    fallback_file_cache_.loaded = true;
+    fallback_file_cache_.policy = out;
+  }
   return out;
 }
 
@@ -2628,6 +2993,17 @@ MivControlPlane::handle_pin_model(const MivControlRequest &req) const {
 }
 
 MivControlResponse
+MivControlPlane::handle_cancel_request(std::string_view request_id) const {
+  if (request_id.empty() || !active_clients_->cancel_request(request_id)) {
+    return make_openai_error_response(
+        404, "Active request '" + std::string(request_id) + "' not found",
+        "invalid_request_error", "request_not_found");
+  }
+  return make_json_response(
+      200, {{"id", std::string(request_id)}, {"status", "cancelled"}});
+}
+
+MivControlResponse
 MivControlPlane::handle_cache_clear(const MivControlRequest &req) {
   bool hibernate = false;
   std::string scope = "hot";
@@ -3345,8 +3721,30 @@ MivControlResponse MivControlPlane::handle_health() const {
     add_kv_accel_request(models_json.back(), *m);
     add_rope_scaling_request(models_json.back(), *m);
     auto clients_json = Json::array();
-    for (const auto &[name, active] : active_clients_->clients_for(m->id)) {
-      clients_json.push_back({{"name", name}, {"active_requests", active}});
+    for (const auto &c : active_clients_->detailed_clients_for(m->id)) {
+      Json reqs_json = Json::array();
+      for (const auto &r : c.requests) {
+        reqs_json.push_back({
+            {"id", r.id},
+            {"harness", r.harness},
+            {"phase", r.phase},
+            {"processed_tokens", r.processed_tokens},
+            {"total_tokens", r.total_tokens},
+            {"cached_tokens", r.cached_tokens},
+            {"speed_tps", r.speed_tps},
+            {"eta_seconds", r.eta_seconds.has_value() ? Json(*r.eta_seconds)
+                                                      : Json(nullptr)},
+            {"elapsed_seconds", r.elapsed_seconds},
+            {"output_tokens", r.output_tokens},
+        });
+      }
+      clients_json.push_back({
+          {"name", c.name},
+          {"active_requests", c.active_requests},
+          {"prefill_active", c.prefill_active},
+          {"generating_active", c.generating_active},
+          {"requests", std::move(reqs_json)},
+      });
     }
     models_json.back()["clients"] = std::move(clients_json);
   }
@@ -4055,6 +4453,12 @@ MivControlPlane::handle_route(const MivControlRequest &req) {
     }
     if (path == "/v1/cache/reap") {
       return handle_cache_reap(req);
+    }
+    if (path.starts_with("/v1/requests/") && path.ends_with("/cancel") &&
+        path.size() > std::string_view("/v1/requests//cancel").size()) {
+      const auto id_sv = path.substr(
+          13U, path.size() - 13U - std::string_view("/cancel").size());
+      return handle_cancel_request(id_sv);
     }
     if (path == "/v1/config/validate-toml") {
       return handle_validate_config_toml(req);

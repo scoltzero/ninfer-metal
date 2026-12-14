@@ -196,6 +196,8 @@ pub struct MivChatRequestParams {
     pub default_max_tokens: i32,
     pub is_cancelled: Option<unsafe extern "C" fn(*const c_void) -> bool>,
     pub cancel_ctx: *const c_void,
+    pub return_logprobs: bool,
+    pub top_logprobs: i32,
 }
 
 #[repr(C)]
@@ -248,6 +250,8 @@ pub struct MivTokenSubmitParams {
     pub headers_count: usize,
     pub raw_body_json: *const c_char,
     pub raw_body_json_len: usize,
+    pub return_logprobs: bool,
+    pub top_logprobs: i32,
 }
 
 pub const MIV_EVENT_STARTED: u8 = 0;
@@ -275,6 +279,22 @@ pub struct MivRequestStatsOut {
 }
 
 #[repr(C)]
+#[derive(Clone, Copy)]
+pub struct MivTokenLogprobEntryView {
+    pub token_id: i32,
+    pub logprob: f32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct MivTokenLogprobStepView {
+    pub token_id: i32,
+    pub logprob: f32,
+    pub top_offset: u32,
+    pub top_len: u32,
+}
+
+#[repr(C)]
 pub struct MivStreamEventView {
     pub request_id: u64,
     pub kind: u8,
@@ -288,6 +308,10 @@ pub struct MivStreamEventView {
     pub error_len: usize,
     pub has_stats: bool,
     pub stats: MivRequestStatsOut,
+    pub logprob_steps: *const MivTokenLogprobStepView,
+    pub logprob_steps_len: usize,
+    pub top_logprobs_flat: *const MivTokenLogprobEntryView,
+    pub top_logprobs_flat_len: usize,
 }
 
 extern "C" {
@@ -1221,9 +1245,17 @@ unsafe impl Send for StreamHandle {}
 unsafe impl Sync for StreamHandle {}
 
 
+#[derive(Clone, Debug)]
+pub struct OwnedTokenLogprob {
+    pub token_id: u32,
+    pub logprob: f32,
+    pub top_tokens: Vec<(u32, f32)>,
+}
+
 pub struct OwnedStreamEvent {
     pub kind: u8,
     pub tokens: Vec<i32>,
+    pub logprobs: Vec<OwnedTokenLogprob>,
     pub finish_reason: String,
     pub error: String,
     pub stats: Option<MivRequestStatsOut>,
@@ -1272,9 +1304,39 @@ unsafe extern "C" fn push_on_event(user: *mut c_void, ev: *const MivStreamEventV
     } else {
         unsafe { slice::from_raw_parts(ev.tokens, ev.tokens_len) }.to_vec()
     };
+    let logprobs = if ev.logprob_steps.is_null() || ev.logprob_steps_len == 0 {
+        Vec::new()
+    } else {
+        let steps = unsafe { slice::from_raw_parts(ev.logprob_steps, ev.logprob_steps_len) };
+        let flat = if ev.top_logprobs_flat.is_null() || ev.top_logprobs_flat_len == 0 {
+            &[][..]
+        } else {
+            unsafe { slice::from_raw_parts(ev.top_logprobs_flat, ev.top_logprobs_flat_len) }
+        };
+        let mut out = Vec::with_capacity(steps.len());
+        for s in steps {
+            let start = s.top_offset as usize;
+            let end = start.saturating_add(s.top_len as usize).min(flat.len());
+            let top_tokens = if start < end {
+                flat[start..end]
+                    .iter()
+                    .filter_map(|e| u32::try_from(e.token_id).ok().map(|id| (id, e.logprob)))
+                    .collect()
+            } else {
+                Vec::new()
+            };
+            out.push(OwnedTokenLogprob {
+                token_id: u32::try_from(s.token_id).unwrap_or(0),
+                logprob: s.logprob,
+                top_tokens,
+            });
+        }
+        out
+    };
     let owned = OwnedStreamEvent {
         kind: ev.kind,
         tokens,
+        logprobs,
         finish_reason: unsafe { owned_string(ev.finish_reason, ev.finish_reason_len) },
         error: unsafe { owned_string(ev.error, ev.error_len) },
         stats: ev.has_stats.then_some(ev.stats),

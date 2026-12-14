@@ -27,6 +27,8 @@
 #include <fstream>
 #include <iostream>
 #include <limits>
+#include <list>
+#include <mutex>
 #include <nlohmann/json.hpp>
 #include <numeric>
 #include <optional>
@@ -2208,8 +2210,9 @@ public:
     const std::uint64_t live_wired_limit =
         query_live_metal_wired_limit_bytes();
     const std::uint64_t rec_ws_bytes =
-        std::max(context.capabilities().recommended_working_set_bytes,
-                 live_wired_limit);
+        (live_wired_limit > 0ULL)
+            ? live_wired_limit
+            : context.capabilities().recommended_working_set_bytes;
     const std::uint64_t initial_alloc_bytes = context.current_allocated_bytes();
     // options.memory_budget_bytes is a per-model allocation budget (passed by
     // MultiModelHost as the remaining host UMA budget after already-loaded
@@ -4656,7 +4659,94 @@ public:
   std::unique_ptr<QwenForward> program;
   std::unique_ptr<DFlashForward> draft;
   std::unique_ptr<MtpForward> mtp;
+// [P2-4] Bounded host-side LRU cache of ViT + PatchMerger output embeddings
+// keyed by (image.sha256, grid_t, grid_h, grid_w) so repeated images in
+// multi-turn conversations skip ViT re-encoding.
+class VisionFeatureCache {
+public:
+  struct Key {
+    std::array<std::uint8_t, 32> sha256{};
+    std::int32_t grid_t = 0;
+    std::int32_t grid_h = 0;
+    std::int32_t grid_w = 0;
+    bool operator==(const Key &) const noexcept = default;
+  };
+
+  struct KeyHash {
+    std::size_t operator()(const Key &k) const noexcept {
+      std::uint64_t h = 0;
+      std::memcpy(&h, k.sha256.data(), sizeof(h));
+      h ^= static_cast<std::uint64_t>(k.grid_t) * 0x9E3779B97F4A7C15ULL;
+      h ^= (static_cast<std::uint64_t>(k.grid_h) << 32) ^
+           static_cast<std::uint64_t>(k.grid_w);
+      return static_cast<std::size_t>(h);
+    }
+  };
+
+  explicit VisionFeatureCache(
+      std::size_t max_entries = 64U,
+      std::size_t max_bytes = 128ULL * 1024ULL * 1024ULL)
+      : max_entries_(max_entries), max_bytes_(max_bytes) {}
+
+  [[nodiscard]] std::optional<std::vector<std::byte>> get(const Key &k) {
+    std::lock_guard<std::mutex> lock(mu_);
+    auto it = map_.find(k);
+    if (it == map_.end()) {
+      return std::nullopt;
+    }
+    lru_.splice(lru_.begin(), lru_, it->second);
+    return it->second->embeds_bf16;
+  }
+
+  void put(const Key &k, std::vector<std::byte> embeds_bf16) {
+    const std::size_t item_bytes = embeds_bf16.size();
+    if (item_bytes == 0U || item_bytes > max_bytes_) {
+      return;
+    }
+    std::lock_guard<std::mutex> lock(mu_);
+    if (auto it = map_.find(k); it != map_.end()) {
+      total_bytes_ -= it->second->embeds_bf16.size();
+      it->second->embeds_bf16 = std::move(embeds_bf16);
+      total_bytes_ += item_bytes;
+      lru_.splice(lru_.begin(), lru_, it->second);
+    } else {
+      lru_.push_front(Entry{k, std::move(embeds_bf16)});
+      map_.emplace(k, lru_.begin());
+      total_bytes_ += item_bytes;
+    }
+    while ((map_.size() > max_entries_ || total_bytes_ > max_bytes_) &&
+           !lru_.empty()) {
+      const auto &tail = lru_.back();
+      total_bytes_ -= tail.embeds_bf16.size();
+      map_.erase(tail.key);
+      lru_.pop_back();
+    }
+  }
+
+  std::uint64_t clear() {
+    std::lock_guard<std::mutex> lock(mu_);
+    const std::uint64_t freed = total_bytes_;
+    map_.clear();
+    lru_.clear();
+    total_bytes_ = 0U;
+    return freed;
+  }
+
+private:
+  struct Entry {
+    Key key;
+    std::vector<std::byte> embeds_bf16;
+  };
+  std::size_t max_entries_;
+  std::size_t max_bytes_;
+  std::size_t total_bytes_ = 0U;
+  std::list<Entry> lru_;
+  std::unordered_map<Key, typename std::list<Entry>::iterator, KeyHash> map_;
+  std::mutex mu_;
+};
+
   std::unique_ptr<QwenVisionEngine> vision_engine;
+  VisionFeatureCache vision_feature_cache;
   std::vector<MtpDepthController> mtp_controllers;
   std::unique_ptr<TargetGpuVerifier> gpu_verifier;
 
@@ -4762,6 +4852,90 @@ override_or_default(const LoadOptions &options, std::string_view key,
              : std::filesystem::path(found->second);
 }
 
+[[nodiscard]] inline TokenLogprobStep
+compute_logprob_step_f32(std::span<const float> logits,
+                         std::int32_t chosen_token,
+                         std::int32_t top_k) {
+  TokenLogprobStep out;
+  out.token_id = chosen_token;
+  if (logits.empty()) {
+    return out;
+  }
+  const std::size_t vocab = logits.size();
+  float max_v = -std::numeric_limits<float>::infinity();
+  for (std::size_t i = 0; i < vocab; ++i) {
+    const float v = logits[i];
+    if (std::isfinite(v) && v > max_v) {
+      max_v = v;
+    }
+  }
+  if (!std::isfinite(max_v)) {
+    return out;
+  }
+  double sum_exp = 0.0;
+  for (std::size_t i = 0; i < vocab; ++i) {
+    const float v = logits[i];
+    if (std::isfinite(v)) {
+      sum_exp += std::exp(static_cast<double>(v) - static_cast<double>(max_v));
+    }
+  }
+  const double log_z =
+      static_cast<double>(max_v) + (sum_exp > 0.0 ? std::log(sum_exp) : 0.0);
+  if (chosen_token >= 0 && static_cast<std::size_t>(chosen_token) < vocab &&
+      std::isfinite(logits[static_cast<std::size_t>(chosen_token)])) {
+    out.logprob = static_cast<float>(
+        static_cast<double>(logits[static_cast<std::size_t>(chosen_token)]) -
+        log_z);
+  }
+  const std::size_t k = std::min<std::size_t>(
+      static_cast<std::size_t>(std::clamp<std::int32_t>(top_k, 0, 20)), vocab);
+  if (k > 0U) {
+    struct Cand {
+      float logit = -std::numeric_limits<float>::infinity();
+      std::int32_t id = 0;
+    };
+    std::vector<Cand> top;
+    top.reserve(k + 1U);
+    auto worst = [&]() -> std::size_t {
+      std::size_t idx = 0U;
+      for (std::size_t j = 1U; j < top.size(); ++j) {
+        if (top[j].logit < top[idx].logit ||
+            (top[j].logit == top[idx].logit && top[j].id > top[idx].id)) {
+          idx = j;
+        }
+      }
+      return idx;
+    };
+    std::size_t worst_idx = 0U;
+    for (std::size_t i = 0; i < vocab; ++i) {
+      const float v = logits[i];
+      if (!std::isfinite(v)) {
+        continue;
+      }
+      if (top.size() < k) {
+        top.push_back(Cand{v, static_cast<std::int32_t>(i)});
+        if (top.size() == k) {
+          worst_idx = worst();
+        }
+      } else if (v > top[worst_idx].logit) {
+        top[worst_idx] = Cand{v, static_cast<std::int32_t>(i)};
+        worst_idx = worst();
+      }
+    }
+    std::sort(top.begin(), top.end(), [](const Cand &a, const Cand &b) {
+      return a.logit > b.logit || (a.logit == b.logit && a.id < b.id);
+    });
+    out.top_logprobs.reserve(top.size());
+    for (const auto &c : top) {
+      out.top_logprobs.push_back(TokenLogprobEntry{
+          .token_id = c.id,
+          .logprob = static_cast<float>(static_cast<double>(c.logit) - log_z),
+      });
+    }
+  }
+  return out;
+}
+
 class TokenPublisher final {
 public:
   TokenPublisher(const std::vector<std::vector<std::int32_t>> &stop_sequences,
@@ -4783,8 +4957,12 @@ public:
     }
   }
 
-  bool push(std::int32_t token) {
+  bool push(std::int32_t token,
+            std::optional<TokenLogprobStep> lp = std::nullopt) {
     pending_.push_back(token);
+    if (lp.has_value()) {
+      pending_logprobs_.push_back(std::move(*lp));
+    }
     if (max_think_len_ > 0U) {
       recent_.push_back(token);
       if (recent_.size() > max_think_len_) {
@@ -4795,6 +4973,9 @@ public:
         eos_token_ids_.end()) {
       matched_stop_len_ = 1U;
       pending_.pop_back();
+      if (pending_logprobs_.size() > pending_.size()) {
+        pending_logprobs_.resize(pending_.size());
+      }
       flush_all();
       stopped_ = true;
       return false;
@@ -4812,6 +4993,9 @@ public:
             std::equal(stop.rbegin(), stop.rend(), pending_.rbegin())) {
           matched_stop_len_ = stop.size();
           pending_.resize(pending_.size() - stop.size());
+          if (pending_logprobs_.size() > pending_.size()) {
+            pending_logprobs_.resize(pending_.size());
+          }
           flush_all();
           stopped_ = true;
           return false;
@@ -4824,8 +5008,21 @@ public:
             : 0U;
     if (pending_.size() > holdback) {
       const auto count = pending_.size() - holdback;
+      std::vector<TokenLogprobStep> lp_slice;
+      if (pending_logprobs_.size() >= count) {
+        lp_slice.assign(
+            std::make_move_iterator(pending_logprobs_.begin()),
+            std::make_move_iterator(pending_logprobs_.begin() +
+                                    static_cast<std::ptrdiff_t>(count)));
+        pending_logprobs_.erase(pending_logprobs_.begin(),
+                                pending_logprobs_.begin() +
+                                    static_cast<std::ptrdiff_t>(count));
+      } else {
+        pending_logprobs_.clear();
+      }
       emit_({pending_.begin(),
-             pending_.begin() + static_cast<std::ptrdiff_t>(count)});
+             pending_.begin() + static_cast<std::ptrdiff_t>(count)},
+            std::move(lp_slice));
       pending_.erase(pending_.begin(),
                      pending_.begin() + static_cast<std::ptrdiff_t>(count));
     }
@@ -4889,8 +5086,15 @@ private:
 
   void flush_all() {
     if (!pending_.empty()) {
-      emit_(std::move(pending_));
+      std::vector<TokenLogprobStep> lp_out;
+      if (pending_logprobs_.size() == pending_.size()) {
+        lp_out = std::move(pending_logprobs_);
+      }
+      pending_logprobs_.clear();
+      emit_(std::move(pending_), std::move(lp_out));
       pending_.clear();
+    } else {
+      pending_logprobs_.clear();
     }
   }
 
@@ -4902,6 +5106,7 @@ private:
   bool in_thinking_ = false;
   const EmitTokens &emit_;
   std::vector<std::int32_t> pending_;
+  std::vector<TokenLogprobStep> pending_logprobs_;
   std::vector<std::int32_t> recent_;
   std::size_t maximum_stop_ = 0;
   std::size_t matched_stop_len_ = 0;
@@ -5158,14 +5363,19 @@ public:
     bool restored_is_pinned = false;
     std::vector<ColdKvPageSummary> restored_evicted_summaries;
     std::uint64_t matched_unpinned_session_hash = 0ULL;
-    if (owner_.prefix_cache.enabled()) {
+    if (owner_.prefix_cache.enabled() &&
+        (!request_.return_logprobs || prefix_key_.size() > 1U)) {
       prefix_detail::PayloadLock cache_lock(
           owner_.prefix_payload_mutex, owner_.prefix_cache_mutex, "restore",
           slot_, &request_stats_.prefix_payload_cpu_ms);
       owner_.prefix_cache.drain_completed_archives(&cache_lock);
+      const std::span<const std::uint32_t> lookup_key =
+          request_.return_logprobs
+              ? prefix_key_.first(prefix_key_.size() - 1U)
+              : prefix_key_;
       std::optional<SharedPrefixCache<SamplingKey>::MatchResult> match;
       std::optional<SharedPrefixCache<SamplingKey>::ColdMatchResult> cold_match;
-      if (pre_matched.has_value()) {
+      if (!request_.return_logprobs && pre_matched.has_value()) {
         if (pre_matched->hot_match.has_value()) {
           if (const auto idx = owner_.prefix_cache.find_entry_index_by_id(
                   pre_matched->hot_match->entry_id);
@@ -5174,7 +5384,7 @@ public:
             match->entry_index = *idx;
           } else {
             match = owner_.prefix_cache.find_best_prehashed(
-                session_execution_identity_, prefix_key_,
+                session_execution_identity_, lookup_key,
                 pre_matched->page_hashes, owner_.effective_prefill_contract(),
                 !has_vision_input_ && owner_.mtp_shared_kv_pages != 0U);
           }
@@ -5183,20 +5393,20 @@ public:
           cold_match = pre_matched->cold_match;
         } else if (owner_.prefix_cache.nvme_tier_active()) {
           cold_match = owner_.prefix_cache.find_best_cold_prehashed(
-              session_execution_identity_, prefix_key_,
+              session_execution_identity_, lookup_key,
               pre_matched->page_hashes, owner_.effective_prefill_contract(),
               !has_vision_input_ && owner_.mtp_shared_kv_pages != 0U);
         }
         pre_matched_page_hashes_ = std::move(pre_matched->page_hashes);
       } else {
-        auto page_hashes = prefix_detail::compute_page_hashes(prefix_key_);
+        auto page_hashes = prefix_detail::compute_page_hashes(lookup_key);
         match = owner_.prefix_cache.find_best_prehashed(
-            session_execution_identity_, prefix_key_, page_hashes,
+            session_execution_identity_, lookup_key, page_hashes,
             owner_.effective_prefill_contract(),
             !has_vision_input_ && owner_.mtp_shared_kv_pages != 0U);
         if (owner_.prefix_cache.nvme_tier_active()) {
           cold_match = owner_.prefix_cache.find_best_cold_prehashed(
-              session_execution_identity_, prefix_key_, page_hashes,
+              session_execution_identity_, lookup_key, page_hashes,
               owner_.effective_prefill_contract(),
               !has_vision_input_ && owner_.mtp_shared_kv_pages != 0U);
         }
@@ -5372,8 +5582,98 @@ public:
       if (offset_ >= vision_last_end_offset_) {
         program().set_mrope_position_delta(vision_mrope_.mrope_position_delta);
       } else {
-        vision_encoded_ = owner_.vision_engine->encode_images(
-            request_.vision_input->images);
+        const auto &images = request_.vision_input->images;
+        const bool uma_soft_or_higher =
+            owner_.uma_arbiter != nullptr &&
+            owner_.uma_arbiter->last_pressure_level() >=
+                UmaPressureLevel::Soft;
+        if (uma_soft_or_higher) {
+          (void)owner_.vision_feature_cache.clear();
+          vision_encoded_ = owner_.vision_engine->encode_images(images);
+        } else {
+          const auto &vc = owner_.vision_engine->config();
+          const std::size_t row_bytes =
+              static_cast<std::size_t>(vc.out_hidden_size) *
+              sizeof(std::uint16_t);
+          std::vector<std::optional<std::vector<std::byte>>> per_image(
+              images.size());
+          std::vector<std::size_t> miss_indices;
+          std::vector<PreprocessedVisionImage> missed_images;
+          miss_indices.reserve(images.size());
+          missed_images.reserve(images.size());
+          for (std::size_t idx = 0; idx < images.size(); ++idx) {
+            const auto &im = images[idx];
+            const NativeQwenState::VisionFeatureCache::Key fkey{
+                im.sha256, im.grid_t, im.grid_h, im.grid_w};
+            if (auto cached = owner_.vision_feature_cache.get(fkey)) {
+              const std::size_t expected_bytes =
+                  im.num_visual_tokens(vc.spatial_merge_size) * row_bytes;
+              if (cached->size() == expected_bytes) {
+                per_image[idx] = std::move(cached);
+                continue;
+              }
+            }
+            miss_indices.push_back(idx);
+            missed_images.push_back(im);
+          }
+          if (miss_indices.size() == images.size()) {
+            MetalBuffer encoded = owner_.vision_engine->encode_images(images);
+            std::size_t off = 0;
+            for (std::size_t idx = 0; idx < images.size(); ++idx) {
+              const auto &im = images[idx];
+              const std::size_t img_bytes =
+                  im.num_visual_tokens(vc.spatial_merge_size) * row_bytes;
+              if (img_bytes > 0U) {
+                const auto span = encoded.view(off, img_bytes);
+                owner_.vision_feature_cache.put(
+                    NativeQwenState::VisionFeatureCache::Key{
+                        im.sha256, im.grid_t, im.grid_h, im.grid_w},
+                    std::vector<std::byte>(span.begin(), span.end()));
+                off += img_bytes;
+              }
+            }
+            vision_encoded_ = std::move(encoded);
+          } else {
+            if (!missed_images.empty()) {
+              MetalBuffer missed_encoded =
+                  owner_.vision_engine->encode_images(missed_images);
+              std::size_t off = 0;
+              for (const std::size_t orig_idx : miss_indices) {
+                const auto &im = images[orig_idx];
+                const std::size_t img_bytes =
+                    im.num_visual_tokens(vc.spatial_merge_size) * row_bytes;
+                std::vector<std::byte> bytes;
+                if (img_bytes > 0U) {
+                  const auto span = missed_encoded.view(off, img_bytes);
+                  bytes.assign(span.begin(), span.end());
+                  off += img_bytes;
+                  owner_.vision_feature_cache.put(
+                      NativeQwenState::VisionFeatureCache::Key{
+                          im.sha256, im.grid_t, im.grid_h, im.grid_w},
+                      bytes);
+                }
+                per_image[orig_idx] = std::move(bytes);
+              }
+            }
+            std::size_t total_bytes = 0;
+            for (const auto &entry : per_image) {
+              if (entry.has_value()) {
+                total_bytes += entry->size();
+              }
+            }
+            if (total_bytes > 0U) {
+              MetalBuffer combined = owner_.context.make_buffer(total_bytes);
+              std::size_t dst_off = 0;
+              for (const auto &entry : per_image) {
+                if (entry.has_value() && !entry->empty()) {
+                  owner_.context.upload_into(combined, *entry, dst_off);
+                  dst_off += entry->size();
+                }
+              }
+              vision_encoded_ = std::move(combined);
+            }
+          }
+        }
         if (offset_ == 0U) {
           program().set_mrope_position_delta(0);
         }
@@ -5385,6 +5685,7 @@ public:
     request_stats_.prefix_created_tokens = prefix_created_tokens_;
     request_stats_.matched_checkpoint_kind = matched_checkpoint_kind_;
     on_prefix_restored(offset_, restored_is_pinned, restored_evicted_summaries);
+    sync_prefill_progress();
     if (draft()) {
       sync_draft_target_ring(*draft(), program().feature_ring_rows());
       auto &cached = owner_.slot_dflash_prefix.at(slot_);
@@ -5406,7 +5707,8 @@ public:
       if (pending_draft_common_end_ == 0U)
         draft()->reset();
     }
-    if (!has_vision_input_ && mtp() && !is_structured_classifier()) {
+    if (!request_.return_logprobs && !has_vision_input_ && mtp() &&
+        !is_structured_classifier()) {
       if (auto *mc = mtp_controller())
         mc->on_new_request(std::uint32_t(prompt_.size()), sampling_.temperature);
       bool reused_mtp_kv = restored_mtp_prefix;
@@ -5487,6 +5789,7 @@ public:
   }
 
   ~NativeTask() override {
+    sync_prefill_progress(3U);
     if (phase_timing::enabled() && pt_.published > 0) {
       try {
         emit_phase_receipt();
@@ -6054,23 +6357,38 @@ public:
       apply_controlled_sample(step_, needs_anchor_resample_);
       pending_anchor_logits_.clear();
       needs_anchor_resample_ = false;
+      if (request_.return_logprobs && !pending_step_logprob_.has_value()) {
+        auto logits = program().read_logits(1U);
+        if (!logits.empty()) {
+          pending_step_logprob_ = compute_logprob_step_f32(
+              logits, std::int32_t(step_.token), request_.top_logprobs);
+        }
+      }
       return;
     }
-    if (!needs_anchor_resample_)
-      return;
-    step_.token = owner_.sample_anchor(pending_anchor_logits_, prompt_.size(),
-                                       sampling_);
-    const auto skey = make_sampling_key(request_.sampling);
-    {
-      std::scoped_lock cache_lock(owner_.prefix_cache_mutex);
-      owner_.prefix_cache.update_anchor_sample(session_execution_identity_,
-                                               prompt_, skey, step_.token);
+    if (needs_anchor_resample_) {
+      step_.token = owner_.sample_anchor(pending_anchor_logits_, prompt_.size(),
+                                         sampling_);
+      const auto skey = make_sampling_key(request_.sampling);
+      {
+        std::scoped_lock cache_lock(owner_.prefix_cache_mutex);
+        owner_.prefix_cache.update_anchor_sample(session_execution_identity_,
+                                                 prompt_, skey, step_.token);
+      }
+      pending_anchor_logits_.clear();
+      needs_anchor_resample_ = false;
     }
-    pending_anchor_logits_.clear();
-    needs_anchor_resample_ = false;
+    if (request_.return_logprobs && !pending_step_logprob_.has_value()) {
+      auto logits = program().read_logits(1U);
+      if (!logits.empty()) {
+        pending_step_logprob_ = compute_logprob_step_f32(
+            logits, std::int32_t(step_.token), request_.top_logprobs);
+      }
+    }
   }
 
-  bool publish_token(std::int32_t token) {
+  bool publish_token(std::int32_t token,
+                     std::optional<TokenLogprobStep> lp = std::nullopt) {
     if (trace_native_requests() && produced_ <= 1) {
       const auto now = std::chrono::steady_clock::now().time_since_epoch();
       std::fprintf(stderr, "miv native_token slot=%zu prompt=%zu prior=%zu "
@@ -6081,7 +6399,7 @@ public:
     const bool was_in_thinking = controls_ && controls_->in_thinking();
     if (phase_timing::enabled())
       phase_timing::note_emit();
-    const bool continued = publisher_.push(token);
+    const bool continued = publisher_.push(token, std::move(lp));
     if (phase_timing::enabled())
       pt_.note_publish(phase_timing::now_us());
     if (controls_ && continued)
@@ -7123,8 +7441,31 @@ public:
     owner_.refresh_slot_kv_uma_accounting();
   }
 
+  void sync_prefill_progress(std::uint8_t phase_override = 255U) noexcept {
+    if (request_.prefill_progress == nullptr) {
+      return;
+    }
+    const auto total = static_cast<std::uint32_t>(prompt_.size());
+    const auto processed = static_cast<std::uint32_t>(
+        std::min<std::size_t>(offset_, prompt_.size()));
+    const auto cached = static_cast<std::uint32_t>(
+        std::min<std::size_t>(matched_tokens_, prompt_.size()));
+    request_.prefill_progress->total_tokens.store(
+        total, std::memory_order_relaxed);
+    request_.prefill_progress->cached_tokens.store(
+        cached, std::memory_order_relaxed);
+    request_.prefill_progress->processed_tokens.store(
+        processed, std::memory_order_relaxed);
+    const std::uint8_t phase =
+        phase_override <= 3U
+            ? phase_override
+            : static_cast<std::uint8_t>(offset_ < prompt_.size() ? 1U : 2U);
+    request_.prefill_progress->phase.store(phase, std::memory_order_release);
+  }
+
   void on_prefill_chunk(std::span<const std::uint32_t> chunk,
                         bool is_last_chunk, bool save_final_prefix) {
+    sync_prefill_progress(is_last_chunk ? 2U : 1U);
     if (!chunk.empty()) {
       const std::size_t chunk_start = committed_tokens_.size();
       if (chunk_start + chunk.size() <= prefix_key_.size()) {
@@ -7785,6 +8126,8 @@ public:
 
   [[nodiscard]] bool batchable() const {
     if (!owner_.slot_batch_enabled)
+      return false;
+    if (request_.return_logprobs)
       return false;
     if (owner_.config.is_qwen4_exp && qwen4_packed_batch_disabled())
       return false;
@@ -9225,10 +9568,14 @@ private:
   QwenForward &program() { return owner_.program_at(slot_); }
   const QwenForward &program() const { return owner_.program_at(slot_); }
   DFlashForward *draft() {
-    return has_vision_input_ ? nullptr : owner_.draft_at(slot_);
+    return (has_vision_input_ || request_.return_logprobs)
+               ? nullptr
+               : owner_.draft_at(slot_);
   }
   const DFlashForward *draft() const {
-    return has_vision_input_ ? nullptr : owner_.draft_at(slot_);
+    return (has_vision_input_ || request_.return_logprobs)
+               ? nullptr
+               : owner_.draft_at(slot_);
   }
   MtpForward *mtp() { return owner_.mtp_at(slot_); }
   const MtpForward *mtp() const { return owner_.mtp_at(slot_); }
@@ -9236,7 +9583,8 @@ private:
     return owner_.mtp_controller_at(slot_);
   }
   [[nodiscard]] bool mtp_active() const noexcept {
-    return !has_vision_input_ && mtp() != nullptr && mtp_primed_ && !mtp_exited_;
+    return !has_vision_input_ && !request_.return_logprobs &&
+           mtp() != nullptr && mtp_primed_ && !mtp_exited_;
   }
   TargetGpuVerifier *verifier() { return owner_.verifier_at(slot_); }
   const TargetGpuVerifier *verifier() const { return owner_.verifier_at(slot_); }
@@ -10002,7 +10350,8 @@ private:
     const auto token = std::int32_t(step_.token);
     const bool pt_on = phase_timing::enabled();
     const double pt_pub0 = pt_on ? phase_timing::now_us() : 0.0;
-    if (!publish_token(token)) {
+    if (!publish_token(token,
+                       std::exchange(pending_step_logprob_, std::nullopt))) {
       if (produced_ == 0U) {
         flush_pending_post_ttft_prefix_save();
       }
@@ -10030,6 +10379,7 @@ private:
       flush_pending_post_ttft_prefix_save();
     }
     const bool pld_active =
+        !request_.return_logprobs &&
         effective_prompt_lookup_mode() == PromptLookupMode::On &&
         verifier() != nullptr;
     if (!in_flight_ar_.has_value() && pld_active &&
@@ -10047,6 +10397,7 @@ private:
     }
     const auto ar_begin = RoundCostRecorder::Clock::now();
     const bool solo_async =
+        !request_.return_logprobs &&
         owner_.active_occupied_count() == 1U &&
         !pld_active &&
         !use_verify_parity_t1() &&
@@ -10124,6 +10475,13 @@ private:
         ++pt_.ar_sync_steps;
       }
       apply_controlled_sample(step_);
+      if (request_.return_logprobs) {
+        auto logits = program().read_logits(1U);
+        if (!logits.empty()) {
+          pending_step_logprob_ = compute_logprob_step_f32(
+              logits, std::int32_t(step_.token), request_.top_logprobs);
+        }
+      }
     }
     const double pt_post0 = pt_on ? phase_timing::now_us() : 0.0;
     if (pt_on) {
@@ -11858,6 +12216,7 @@ private:
   EffectiveRopeScaling session_rope_scaling_{};
   std::string session_execution_identity_;
   std::vector<std::byte> pending_anchor_logits_;
+  std::optional<TokenLogprobStep> pending_step_logprob_;
   bool pending_prefill_ = false, pending_was_first_chunk_ = false,
        pending_verify_ = false, pending_mtp_verify_ = false,
        pending_mtp_probe_ = false, pending_mtp_heterogeneous_ = false,
@@ -14774,6 +15133,7 @@ TrimCacheReport NativeBackend::trim_cache(std::uint64_t target_free_bytes) {
     if (owner.blend_cache && owner.blend_cache->enabled()) {
       freed_cached += owner.blend_cache->trim_to_bytes(0);
     }
+    freed_cached += owner.vision_feature_cache.clear();
     reset_idle_slots(/*reset_program_kv=*/true);
     owner.program->trim_uma_checkpoint_pool(2);
     owner.refresh_slot_kv_uma_accounting();
@@ -14794,6 +15154,9 @@ TrimCacheReport NativeBackend::trim_cache(std::uint64_t target_free_bytes) {
       const std::uint64_t blend_freed =
           owner.blend_cache->trim_to_bytes(target_blend);
       freed_cached += blend_freed;
+    }
+    if (freed_cached < target_free_bytes) {
+      freed_cached += owner.vision_feature_cache.clear();
     }
     if (freed_cached < target_free_bytes &&
         owner.kv_accel_resolution.p1_actkv_enabled) {

@@ -20,6 +20,27 @@ std::int32_t next_fake_token(std::int32_t base, std::int32_t offset,
   return static_cast<std::int32_t>(rem);
 }
 
+TokenLogprobStep make_fake_logprob_step(std::int32_t token, std::int32_t top_k,
+                                        std::int32_t vocab_size) {
+  TokenLogprobStep step;
+  step.token_id = token;
+  step.logprob = -0.1F;
+  const std::int32_t k =
+      std::min(std::clamp(top_k, 0, 20), vocab_size);
+  if (k > 0) {
+    step.top_logprobs.reserve(static_cast<std::size_t>(k));
+    step.top_logprobs.push_back(
+        TokenLogprobEntry{.token_id = token, .logprob = -0.1F});
+    for (std::int32_t j = 1; j < k; ++j) {
+      step.top_logprobs.push_back(TokenLogprobEntry{
+          .token_id = next_fake_token(token, j - 1, vocab_size),
+          .logprob = -2.0F - 0.5F * static_cast<float>(j),
+      });
+    }
+  }
+  return step;
+}
+
 } // namespace
 
 FakeBackend::FakeBackend(FakeBackendOptions options, LoadOptions load_options)
@@ -79,24 +100,30 @@ ExecutionResult FakeBackend::execute(std::uint64_t /*request_id*/,
   const std::int32_t base =
       request.prompt_tokens.empty() ? 0 : request.prompt_tokens.back();
   std::vector<std::int32_t> batch;
+  std::vector<TokenLogprobStep> lp_batch;
   batch.reserve(static_cast<std::size_t>(options_.event_batch_size));
+  if (request.return_logprobs) {
+    lp_batch.reserve(static_cast<std::size_t>(options_.event_batch_size));
+  }
+
+  auto flush_batch = [&]() {
+    if (!batch.empty()) {
+      emit_tokens(std::move(batch), std::move(lp_batch));
+      batch.clear();
+      lp_batch.clear();
+    }
+  };
 
   for (std::int32_t i = 0; i < request.max_new_tokens; ++i) {
     if (cancelled.load(std::memory_order_acquire)) {
-      if (!batch.empty()) {
-        emit_tokens(std::move(batch));
-        batch.clear();
-      }
+      flush_batch();
       return {
           .kind = EventKind::aborted,
           .finish_reason = "cancelled",
       };
     }
     if (options_.fail_after_tokens >= 0 && i >= options_.fail_after_tokens) {
-      if (!batch.empty()) {
-        emit_tokens(std::move(batch));
-        batch.clear();
-      }
+      flush_batch();
       return {
           .kind = EventKind::failed,
           .finish_reason = "error",
@@ -109,15 +136,19 @@ ExecutionResult FakeBackend::execute(std::uint64_t /*request_id*/,
     }
     const auto token = next_fake_token(base, i, options_.vocab_size);
     batch.push_back(token);
+    if (request.return_logprobs) {
+      lp_batch.push_back(make_fake_logprob_step(
+          token, request.top_logprobs, options_.vocab_size));
+    }
     if (batch.size() == static_cast<std::size_t>(options_.event_batch_size)) {
-      emit_tokens(std::move(batch));
-      batch.clear();
+      flush_batch();
       batch.reserve(static_cast<std::size_t>(options_.event_batch_size));
+      if (request.return_logprobs) {
+        lp_batch.reserve(static_cast<std::size_t>(options_.event_batch_size));
+      }
     }
   }
-  if (!batch.empty()) {
-    emit_tokens(std::move(batch));
-  }
+  flush_batch();
   return {};
 }
 
@@ -138,21 +169,23 @@ public:
                              .finish_reason = "error",
                              .error = "injected failure before first token"};
     std::vector<std::int32_t> batch;
+    std::vector<TokenLogprobStep> lp_batch;
+    auto flush_batch = [&]() {
+      if (!batch.empty()) {
+        emit_(std::move(batch), std::move(lp_batch));
+        batch.clear();
+        lp_batch.clear();
+      }
+    };
     for (int count = 0; count < options_.event_batch_size &&
                         index_ < request_.max_new_tokens; ++count, ++index_) {
       if (cancelled_->load(std::memory_order_acquire)) {
-        if (!batch.empty()) {
-          emit_(std::move(batch));
-          batch.clear();
-        }
+        flush_batch();
         return ExecutionResult{.kind = EventKind::aborted,
                                .finish_reason = "cancelled"};
       }
       if (options_.fail_after_tokens >= 0 && index_ >= options_.fail_after_tokens) {
-        if (!batch.empty()) {
-          emit_(std::move(batch));
-          batch.clear();
-        }
+        flush_batch();
         return ExecutionResult{.kind = EventKind::failed,
                                .finish_reason = "error",
                                .error = "injected failure after token emission"};
@@ -160,9 +193,14 @@ public:
       if (options_.step_delay_us > 0)
         std::this_thread::sleep_for(
             std::chrono::microseconds(options_.step_delay_us));
-      batch.push_back(next_fake_token(base_, index_, options_.vocab_size));
+      const auto token = next_fake_token(base_, index_, options_.vocab_size);
+      batch.push_back(token);
+      if (request_.return_logprobs) {
+        lp_batch.push_back(make_fake_logprob_step(
+            token, request_.top_logprobs, options_.vocab_size));
+      }
     }
-    if (!batch.empty()) emit_(std::move(batch));
+    flush_batch();
     if (index_ == request_.max_new_tokens) return ExecutionResult{};
     return std::nullopt;
   }

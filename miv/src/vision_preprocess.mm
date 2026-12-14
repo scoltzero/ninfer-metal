@@ -541,4 +541,85 @@ PreprocessedVisionImage preprocess_vision_image_base64(
   return preprocess_vision_image(bytes, cfg, max_pixels_override);
 }
 
+std::array<std::uint8_t, 32>
+sha256_bytes(std::span<const std::byte> data) noexcept {
+  std::array<std::uint8_t, 32> digest{};
+  CC_SHA256(data.data(), static_cast<CC_LONG>(data.size()), digest.data());
+  return digest;
+}
+
+PreprocessedVisionImage inspect_vision_image_header_only(
+    std::span<const std::byte> encoded_bytes, const QwenVisionConfig &cfg,
+    std::int64_t max_pixels_override) {
+  if (encoded_bytes.empty()) {
+    throw std::invalid_argument(
+        "inspect_vision_image_header_only: empty image bytes");
+  }
+  if (encoded_bytes.size() > kMaxEncodedImageBytes) {
+    throw std::invalid_argument(
+        "inspect_vision_image_header_only: encoded image exceeds 20 MiB limit");
+  }
+  if (!cfg.enabled || cfg.patch_size <= 0 || cfg.temporal_patch_size <= 0 ||
+      cfg.spatial_merge_size <= 0 || cfg.in_channels != 3) {
+    throw std::invalid_argument(
+        "inspect_vision_image_header_only: invalid QwenVisionConfig");
+  }
+
+  PreprocessedVisionImage out;
+  CC_SHA256(encoded_bytes.data(), static_cast<CC_LONG>(encoded_bytes.size()),
+            out.sha256.data());
+
+  CFScopedRef<CFDataRef> cf_data(CFDataCreateWithBytesNoCopy(
+      kCFAllocatorDefault,
+      reinterpret_cast<const UInt8 *>(encoded_bytes.data()),
+      static_cast<CFIndex>(encoded_bytes.size()), kCFAllocatorNull));
+  if (cf_data.ref == nullptr) {
+    throw std::runtime_error("failed to wrap encoded image bytes in CFData");
+  }
+  CFScopedRef<CGImageSourceRef> source(
+      CGImageSourceCreateWithData(cf_data.ref, nullptr));
+  if (source.ref == nullptr || CGImageSourceGetCount(source.ref) == 0) {
+    throw std::invalid_argument(
+        "unsupported or corrupted image data in multimodal request");
+  }
+
+  const ImageHeaderInfo header = inspect_image_header(source.ref);
+  if (header.raw_w == 0 || header.raw_h == 0) {
+    out = preprocess_vision_image(encoded_bytes, cfg, max_pixels_override);
+    out.patches_bf16.clear();
+    out.patches_bf16.shrink_to_fit();
+    return out;
+  }
+
+  if (header.raw_w > kMaxRawImageDimension ||
+      header.raw_h > kMaxRawImageDimension ||
+      static_cast<std::uint64_t>(header.raw_w) *
+              static_cast<std::uint64_t>(header.raw_h) >
+          kMaxRawImagePixels) {
+    throw std::invalid_argument("image dimensions out of supported range");
+  }
+
+  const std::int64_t effective_max_pixels = std::clamp<std::int64_t>(
+      max_pixels_override > 0 ? max_pixels_override : cfg.max_pixels,
+      cfg.min_pixels, 16777216LL);
+  const bool hdr_swap = (header.orientation >= 5 && header.orientation <= 8);
+  const size_t hdr_src_w = hdr_swap ? header.raw_h : header.raw_w;
+  const size_t hdr_src_h = hdr_swap ? header.raw_w : header.raw_h;
+  const ResizedImageDims dst_dims = qwen_vl_smart_resize(
+      static_cast<std::int32_t>(hdr_src_h),
+      static_cast<std::int32_t>(hdr_src_w), cfg.resize_factor(), cfg.min_pixels,
+      effective_max_pixels);
+  out.grid_t = 1;
+  out.grid_h = dst_dims.height / cfg.patch_size;
+  out.grid_w = dst_dims.width / cfg.patch_size;
+  return out;
+}
+
+PreprocessedVisionImage inspect_vision_image_header_only_base64(
+    std::string_view b64_or_data_uri, const QwenVisionConfig &cfg,
+    std::int64_t max_pixels_override) {
+  const auto bytes = decode_base64_image_data(b64_or_data_uri);
+  return inspect_vision_image_header_only(bytes, cfg, max_pixels_override);
+}
+
 }  // namespace omlx::m5

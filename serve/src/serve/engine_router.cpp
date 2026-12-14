@@ -50,6 +50,7 @@ struct RequestStream::State {
   bool in_thinking = false;
   std::size_t max_stop_len = 0;
   std::vector<std::int32_t> pending_tokens;
+  std::vector<TokenLogprobStep> pending_logprobs;
   std::string supersede_key;
 };
 
@@ -497,14 +498,24 @@ void EngineRouter::dispatch_event(TokenEvent event) {
         state->last_token_time = now;
       }
       std::vector<std::int32_t> ready;
+      std::vector<TokenLogprobStep> ready_logprobs;
       ready.reserve(event.tokens.size());
+      const bool has_logprobs = event.logprobs.size() == event.tokens.size();
+      if (has_logprobs) {
+        ready_logprobs.reserve(event.logprobs.size());
+      }
       auto suffix_matches = [](const std::vector<std::int32_t> &buf,
                                const std::vector<std::int32_t> &seq) {
         return !seq.empty() && seq.size() <= buf.size() &&
                std::equal(seq.rbegin(), seq.rend(), buf.rbegin());
       };
-      for (const std::int32_t tok : event.tokens) {
+      for (std::size_t tok_idx = 0; tok_idx < event.tokens.size(); ++tok_idx) {
+        const std::int32_t tok = event.tokens[tok_idx];
         state->pending_tokens.push_back(tok);
+        if (has_logprobs) {
+          state->pending_logprobs.push_back(
+              std::move(event.logprobs[tok_idx]));
+        }
         if (state->max_think_len > 0U) {
           state->recent_tokens.push_back(tok);
           if (state->recent_tokens.size() > state->max_think_len) {
@@ -547,9 +558,21 @@ void EngineRouter::dispatch_event(TokenEvent event) {
         if (matched_stop) {
           state->pending_tokens.resize(state->pending_tokens.size() -
                                        matched_len);
+          if (state->pending_logprobs.size() > state->pending_tokens.size()) {
+            state->pending_logprobs.resize(state->pending_tokens.size());
+          }
           ready.insert(ready.end(), state->pending_tokens.begin(),
                        state->pending_tokens.end());
           state->pending_tokens.clear();
+          if (state->pending_logprobs.size() == ready.size()) {
+            ready_logprobs = std::move(state->pending_logprobs);
+          } else if (!state->pending_logprobs.empty()) {
+            ready_logprobs.insert(
+                ready_logprobs.end(),
+                std::make_move_iterator(state->pending_logprobs.begin()),
+                std::make_move_iterator(state->pending_logprobs.end()));
+          }
+          state->pending_logprobs.clear();
           if (!ready.empty()) {
             state->generated_tokens += ready.size();
             generated_tokens_total_.fetch_add(ready.size(),
@@ -557,6 +580,7 @@ void EngineRouter::dispatch_event(TokenEvent event) {
             state->events.push_back(TokenEvent{
                 .request_id = event.request_id,
                 .tokens = std::move(ready),
+                .logprobs = std::move(ready_logprobs),
                 .kind = EventKind::tokens,
             });
           }
@@ -594,6 +618,17 @@ void EngineRouter::dispatch_event(TokenEvent event) {
               state->pending_tokens.begin(),
               state->pending_tokens.begin() +
                   static_cast<std::ptrdiff_t>(flush_n));
+          if (state->pending_logprobs.size() >= flush_n) {
+            ready_logprobs.insert(
+                ready_logprobs.end(),
+                std::make_move_iterator(state->pending_logprobs.begin()),
+                std::make_move_iterator(state->pending_logprobs.begin() +
+                                        static_cast<std::ptrdiff_t>(flush_n)));
+            state->pending_logprobs.erase(
+                state->pending_logprobs.begin(),
+                state->pending_logprobs.begin() +
+                    static_cast<std::ptrdiff_t>(flush_n));
+          }
         }
       }
 
@@ -604,6 +639,7 @@ void EngineRouter::dispatch_event(TokenEvent event) {
         state->events.push_back(TokenEvent{
             .request_id = event.request_id,
             .tokens = std::move(ready),
+            .logprobs = std::move(ready_logprobs),
             .kind = EventKind::tokens,
         });
       }
@@ -626,9 +662,11 @@ void EngineRouter::dispatch_event(TokenEvent event) {
         state->events.push_back(TokenEvent{
             .request_id = event.request_id,
             .tokens = std::move(state->pending_tokens),
+            .logprobs = std::move(state->pending_logprobs),
             .kind = EventKind::tokens,
         });
         state->pending_tokens.clear();
+        state->pending_logprobs.clear();
       }
       if (!state->metric_finalized) {
         state->metric_finalized = true;
@@ -702,6 +740,10 @@ std::string EngineRouter::provider_id() const {
 
 std::string EngineRouter::backend_mode() const {
   return backend_->backend_mode();
+}
+
+std::int32_t EngineRouter::backend_child_pid() const noexcept {
+  return backend_ != nullptr ? backend_->backend_child_pid() : -1;
 }
 
 void EngineRouter::finalize_request_speed_metrics_locked(
