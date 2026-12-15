@@ -1460,6 +1460,136 @@ void test_multi_model_config_and_aliases(
         native.path_overrides.at("batch_mode") == "off" && edited.memory_budget_bytes == (5ULL << 29),
         "a model page setting did not reach the native load plan");
 
+  // Per-model SSD offload & companion engram_artifact isolation + ssd_offload alias.
+  {
+    const auto ple_overlay_path = tmp_dir / "app-models-ple.json";
+    std::ofstream(ple_overlay_path) << R"({
+      "models":[{
+        "directory":"/tmp/models/qwen",
+        "source_id":"qwen-main",
+        "engine":{"ple_residency":"mmap","engram_artifact":"/tmp/engram_q4.miv"}
+      }]
+    })";
+    auto ple_args = args;
+    ple_args.insert(ple_args.end(), {"--model-overrides", ple_overlay_path.string()});
+    std::vector<char *> ple_argv;
+    for (auto &arg : ple_args) ple_argv.push_back(arg.data());
+    const auto ple_layered = resolve_model_configs(parse_serve_config(
+        static_cast<int>(ple_argv.size()), ple_argv.data()));
+    check(ple_layered.size() == 2 &&
+              to_load_options(ple_layered[0]).ple_residency == "mmap" &&
+              to_load_options(ple_layered[0]).path_overrides.at("engram_artifact") ==
+                  "/tmp/engram_q4.miv" &&
+              to_load_options(ple_layered[1]).ple_residency == "auto" &&
+              ple_layered[1].engram_artifact.empty(),
+          "per-model ple_residency/engram_artifact did not stay isolated");
+
+    const auto dyn_on = resolve_dynamic_model_config(
+        parse_serve_config(static_cast<int>(ple_argv.size()), ple_argv.data()),
+        nlohmann::json::parse(R"({
+          "directory":"/tmp/models/dyn-ple",
+          "engine":{"ssd_offload":true,"engram_artifact":"/tmp/engram_q4.miv"}
+        })"),
+        nlohmann::json::object());
+    check(dyn_on.ple_residency == "mmap" &&
+              dyn_on.engram_artifact == "/tmp/engram_q4.miv",
+          "ssd_offload=true did not resolve to ple_residency=mmap");
+
+    const auto dyn_off = resolve_dynamic_model_config(
+        parse_serve_config(static_cast<int>(ple_argv.size()), ple_argv.data()),
+        nlohmann::json::parse(R"({
+          "directory":"/tmp/models/dyn-ple",
+          "engine":{"ssd_offload":false}
+        })"),
+        nlohmann::json::object());
+    check(dyn_off.ple_residency == "resident",
+          "ssd_offload=false did not resolve to ple_residency=resident");
+
+    const auto dyn_prec = resolve_dynamic_model_config(
+        parse_serve_config(static_cast<int>(ple_argv.size()), ple_argv.data()),
+        nlohmann::json::parse(R"({
+          "directory":"/tmp/models/dyn-ple",
+          "engine":{"ple_residency":"auto","ssd_offload":true}
+        })"),
+        nlohmann::json::object());
+    check(dyn_prec.ple_residency == "auto",
+          "explicit ple_residency must take precedence over ssd_offload alias");
+
+    // Companion mtp.miv auto-discovery when spec_backend is explicitly "mtp"
+    // (must resolve sibling mtp.miv without explicit mtp_artifact override, and
+    // must NOT attach when spec_backend is "none").
+    const auto mtp_dir = tmp_dir / "decoupled-mtp-model";
+    std::filesystem::create_directories(mtp_dir);
+    const auto mtp_file = mtp_dir / "mtp.miv";
+    std::ofstream(mtp_file) << "stub-mtp";
+    const auto dyn_mtp = resolve_dynamic_model_config(
+        parse_serve_config(static_cast<int>(ple_argv.size()), ple_argv.data()),
+        nlohmann::json::parse(std::string(R"({"directory":")") +
+                              mtp_dir.string() +
+                              R"(","engine":{"spec_backend":"mtp"}})"),
+        nlohmann::json::object());
+    check(dyn_mtp.mtp_artifact == mtp_file.string() &&
+              to_load_options(dyn_mtp).path_overrides.at("mtp_artifact") ==
+                  mtp_file.string(),
+          "explicit spec_backend=mtp must auto-discover companion mtp.miv");
+    const auto dyn_mtp_none = resolve_dynamic_model_config(
+        parse_serve_config(static_cast<int>(ple_argv.size()), ple_argv.data()),
+        nlohmann::json::parse(std::string(R"({"directory":")") +
+                              mtp_dir.string() +
+                              R"(","engine":{"spec_backend":"none"}})"),
+        nlohmann::json::object());
+    check(dyn_mtp_none.mtp_artifact.empty(),
+          "spec_backend=none must not attach companion mtp.miv");
+
+    // Companion engram auto-discovery priority:
+    // 1) engram.miv beats engram_q4.miv
+    // 2) engram_q6.miv beats engram_q4.miv when engram.miv is absent
+    // 3) engram_q4.miv is used seamlessly when only Q4 was downloaded
+    // 4) companion engram_q4.miv is never selected as a main/draft artifact
+    const auto both_dir = tmp_dir / "engram-both-q6-q4";
+    std::filesystem::create_directories(both_dir);
+    std::ofstream(both_dir / "engram.miv") << "q6-default";
+    std::ofstream(both_dir / "engram_q4.miv") << "q4";
+    const auto dyn_both = resolve_dynamic_model_config(
+        parse_serve_config(static_cast<int>(ple_argv.size()), ple_argv.data()),
+        nlohmann::json::parse(std::string(R"({"directory":")") +
+                              both_dir.string() + R"("})"),
+        nlohmann::json::object());
+    check(dyn_both.engram_artifact == (both_dir / "engram.miv").string(),
+          "engram.miv (default Q6) must take precedence over engram_q4.miv");
+
+    const auto named_dir = tmp_dir / "engram-named-q6-q4";
+    std::filesystem::create_directories(named_dir);
+    std::ofstream(named_dir / "engram_q6.miv") << "q6-named";
+    std::ofstream(named_dir / "engram_q4.miv") << "q4";
+    const auto dyn_named = resolve_dynamic_model_config(
+        parse_serve_config(static_cast<int>(ple_argv.size()), ple_argv.data()),
+        nlohmann::json::parse(std::string(R"({"directory":")") +
+                              named_dir.string() + R"("})"),
+        nlohmann::json::object());
+    check(dyn_named.engram_artifact == (named_dir / "engram_q6.miv").string(),
+          "engram_q6.miv must take precedence over engram_q4.miv");
+
+    const auto q4_only_dir = tmp_dir / "engram-q4-only";
+    std::filesystem::create_directories(q4_only_dir);
+    std::ofstream(q4_only_dir / "engram_q4.miv") << "q4-only";
+    std::ofstream(q4_only_dir / "custom_weights.miv") << "weights";
+    const auto dyn_q4_only = resolve_dynamic_model_config(
+        parse_serve_config(static_cast<int>(ple_argv.size()), ple_argv.data()),
+        nlohmann::json::parse(std::string(R"({"directory":")") +
+                              q4_only_dir.string() + R"("})"),
+        nlohmann::json::object());
+    check(dyn_q4_only.engram_artifact == (q4_only_dir / "engram_q4.miv").string(),
+          "engram_q4.miv must auto-discover when engram.miv is absent");
+
+    auto q4_draft_probe = dyn_q4_only;
+    q4_draft_probe.spec_backend = SpeculativeBackend::dflash2;
+    q4_draft_probe.draft_dir = q4_only_dir.string();
+    check(to_load_options(q4_draft_probe).path_overrides.at("draft_artifact") ==
+              (q4_only_dir / "custom_weights.miv").string(),
+          "companion engram_q4.miv must be excluded from main/draft artifact discovery");
+  }
+
   // Repeatable --model-dir CLI & --kernel-dir alias
   std::vector<std::string> cli_args = {
       "ninfer-metal-serve",

@@ -133,8 +133,8 @@ final class ModelLibraryTests: XCTestCase {
                        Set(["prefill_linear_mode", "prefill_attention_mode",
                             "prefill_sparse_minference", MIVANEMode.key, "prefill_cache_blend"]))
 
-        // MIV Core tab retains only Engram storage in engine fields; legacy debug/path fields are retired.
-        XCTAssertEqual(Set(ModelField.miv.map(\.id)), Set(["ple_residency"]))
+        // MIV Core tab retains Engram storage and companion artifact selection in engine fields; legacy debug/path fields are retired.
+        XCTAssertEqual(Set(ModelField.miv.map(\.id)), Set(["ple_residency", "engram_artifact"]))
         for retiredKey in ["artifact", "metallib_dir", "batch_mode", "sampling_contract",
                            "prefill_linear_mode", "prefill_attention_mode", "prefill_sparse_minference",
                            "prefill_cache_blend", MIVANEMode.key] {
@@ -1101,12 +1101,15 @@ final class ModelLibraryTests: XCTestCase {
     }
 
     func testEngramSearchAliasesAndNativeMivTextClassification() throws {
-        for query in ["ple_residency", "Engram", "Engram 存储位置"] {
+        for query in ["ple_residency", "Engram", "Engram 存储位置", "SSD Offload"] {
             let matches = SettingsSearch.results(for: query).filter {
                 $0.section == .models && $0.modelPage == ModelPage.miv.rawValue
             }
             XCTAssertFalse(matches.isEmpty, "SettingsSearch should index \(query) -> MIV Core")
         }
+        XCTAssertFalse(SettingsSearch.results(for: "SSD Offload").filter {
+            $0.section == .models && $0.modelPage == ModelPage.overview.rawValue
+        }.isEmpty, "SettingsSearch should index SSD Offload -> Model Overview")
 
         let tmp = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         try FileManager.default.createDirectory(at: tmp, withIntermediateDirectories: true)
@@ -1114,17 +1117,158 @@ final class ModelLibraryTests: XCTestCase {
         let cfg: [String: Any] = [
             "model_type": "qwen4_exp",
             "vision_config": ["hidden_size": 1024],
-            "text_config": ["model_type": "qwen4_exp_text", "num_experts": 512],
+            "text_config": [
+                "model_type": "qwen4_exp_text",
+                "num_experts": 512,
+                "ple_layer_ids": [2],
+                "ple_embed_dim": 2560,
+                "ngram_size": 3
+            ],
         ]
         try JSONSerialization.data(withJSONObject: cfg).write(to: tmp.appendingPathComponent("config.json"))
         let rawMeta = CoreService.inspectModelDirectory(tmp, isInHFCache: false)
         XCTAssertEqual(rawMeta.modelType, "vlm")
+        XCTAssertTrue(rawMeta.hasEngramPLE)
 
         try Data("miv".utf8).write(to: tmp.appendingPathComponent("model.miv"))
         let mivMeta = CoreService.inspectModelDirectory(tmp, isInHFCache: false)
         XCTAssertTrue(mivMeta.hasNativeMIV)
         XCTAssertEqual(mivMeta.modelType, "vlm")
         XCTAssertFalse(mivMeta.hasEmbeddedMTP)
+        XCTAssertTrue(mivMeta.hasEngramPLE)
+
+        // Companion decoupled engram artifacts: default engram.miv (Q6) ordered first, Q4 variant preserved,
+        // plus real MIV2 header precision probing and Q4-only / Q6-named fallback priority.
+        func writeStubEngramMiv(at url: URL, format: String) throws {
+            let manifestObj: [String: Any] = [
+                "schema": "miv.artifact/2",
+                "container_version": 2,
+                "objects": [[
+                    "id": 0,
+                    "name": "model.language_model.layers.2.ple.ngram_embeddings.0",
+                    "format": format,
+                    "layout": format.hasSuffix("_row_v1") ? "engram_row_interleaved_v1" : "oq_rowsplit_k32_v1",
+                ]]
+            ]
+            let manifestData = try JSONSerialization.data(withJSONObject: manifestObj, options: [])
+            var header = Data("MIV2\0\0\0\0".utf8)
+            func appendLE32(_ v: UInt32) {
+                var le = v.littleEndian
+                header.append(Data(bytes: &le, count: 4))
+            }
+            func appendLE64(_ v: UInt64) {
+                var le = v.littleEndian
+                header.append(Data(bytes: &le, count: 8))
+            }
+            appendLE32(2) // version
+            appendLE32(64) // header_bytes
+            appendLE64(64) // manifest_offset
+            appendLE64(UInt64(manifestData.count)) // manifest_bytes
+            appendLE64(64 + UInt64(manifestData.count)) // payload_offset
+            appendLE64(0) // payload_bytes
+            appendLE32(1) // object_count
+            appendLE32(0) // manifest_crc (not verified by UI probe)
+            appendLE32(0) // header_crc
+            appendLE32(0x8) // flags
+            var payload = Data()
+            payload.append(header)
+            payload.append(manifestData)
+            try payload.write(to: url)
+        }
+
+        try writeStubEngramMiv(at: tmp.appendingPathComponent("engram_q4.miv"), format: "oq_affine_q4_g32_bf16_row_v1")
+        try writeStubEngramMiv(at: tmp.appendingPathComponent("engram.miv"), format: "oq_affine_q6_g32_bf16_row_v1")
+        let decoupledMeta = CoreService.inspectModelDirectory(tmp, isInHFCache: false)
+        XCTAssertEqual(decoupledMeta.engramArtifacts.map(\.fileName), ["engram.miv", "engram_q4.miv"])
+        XCTAssertEqual(decoupledMeta.engramArtifacts.map(\.isDefault), [true, false])
+        XCTAssertEqual(decoupledMeta.engramArtifacts.map { $0.precisionTag ?? "" }, ["Q6", "Q4"])
+        XCTAssertEqual(decoupledMeta.engramArtifacts.map(\.isRowInterleaved), [true, true])
+
+        var selEngine: [String: String] = [:]
+        let defSel = MIVEngramSelectionState(engine: selEngine, candidates: decoupledMeta.engramArtifacts)
+        XCTAssertTrue(defSel.isUsingDefault)
+        XCTAssertEqual(defSel.selectedCandidate?.fileName, "engram.miv")
+
+        // Selecting Q4 sets explicit engram_artifact; selecting Q6 clears it back to auto default.
+        MIVEngramSelectionState.select(decoupledMeta.engramArtifacts[1], in: &selEngine, candidates: decoupledMeta.engramArtifacts)
+        XCTAssertEqual(selEngine["engram_artifact"], decoupledMeta.engramArtifacts[1].path)
+        let q4Sel = MIVEngramSelectionState(engine: selEngine, candidates: decoupledMeta.engramArtifacts)
+        XCTAssertFalse(q4Sel.isUsingDefault)
+        XCTAssertEqual(q4Sel.selectedCandidate?.precisionTag, "Q4")
+
+        MIVEngramSelectionState.select(decoupledMeta.engramArtifacts[0], in: &selEngine, candidates: decoupledMeta.engramArtifacts)
+        XCTAssertNil(selEngine["engram_artifact"])
+
+        // Explicit Q6 preferred over Q4 when engram.miv is absent.
+        let namedTmp = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: namedTmp, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: namedTmp) }
+        try Data("miv".utf8).write(to: namedTmp.appendingPathComponent("model.miv"))
+        try writeStubEngramMiv(at: namedTmp.appendingPathComponent("engram_q4.miv"), format: "oq_affine_q4_g32_bf16_row_v1")
+        try writeStubEngramMiv(at: namedTmp.appendingPathComponent("engram_q6.miv"), format: "oq_affine_q6_g32_bf16_row_v1")
+        let namedMeta = CoreService.inspectModelDirectory(namedTmp, isInHFCache: false)
+        XCTAssertEqual(namedMeta.engramArtifacts.map(\.fileName), ["engram_q6.miv", "engram_q4.miv"])
+        XCTAssertEqual(namedMeta.engramArtifacts.map(\.isDefault), [true, false])
+
+        // Q4-only download automatically promotes engram_q4.miv to default.
+        let q4OnlyTmp = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: q4OnlyTmp, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: q4OnlyTmp) }
+        try Data("miv".utf8).write(to: q4OnlyTmp.appendingPathComponent("model.miv"))
+        try writeStubEngramMiv(at: q4OnlyTmp.appendingPathComponent("engram_q4.miv"), format: "oq_affine_q4_g32_bf16_row_v1")
+        let q4OnlyMeta = CoreService.inspectModelDirectory(q4OnlyTmp, isInHFCache: false)
+        XCTAssertEqual(q4OnlyMeta.engramArtifacts.map(\.fileName), ["engram_q4.miv"])
+        XCTAssertEqual(q4OnlyMeta.engramArtifacts.map(\.isDefault), [true])
+        XCTAssertEqual(q4OnlyMeta.engramArtifacts.first?.precisionTag, "Q4")
+
+        // Non-PLE dense model does not expose SSD Offload switch.
+        let denseTmp = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: denseTmp, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: denseTmp) }
+        try JSONSerialization.data(withJSONObject: ["model_type": "qwen3"]).write(to: denseTmp.appendingPathComponent("config.json"))
+        let denseMeta = CoreService.inspectModelDirectory(denseTmp, isInHFCache: false)
+        XCTAssertFalse(denseMeta.hasEngramPLE)
+        XCTAssertTrue(denseMeta.engramArtifacts.isEmpty)
+    }
+
+    func testPerModelSsdOffloadToggleStateAndOverlayEmission() throws {
+        var engine: [String: String] = [:]
+        let initial = MIVPleSsdOffloadState(engine: engine)
+        XCTAssertEqual(initial.configuredMode, "auto")
+        XCTAssertFalse(initial.isExplicitOverride)
+        XCTAssertFalse(initial.isOffloadOn)
+
+        let autoRunningMmap = MIVPleSsdOffloadState(engine: engine, runningEffective: "mmap")
+        XCTAssertFalse(autoRunningMmap.isExplicitOverride)
+        XCTAssertTrue(autoRunningMmap.isOffloadOn)
+
+        MIVPleSsdOffloadState.setOffload(true, in: &engine)
+        XCTAssertEqual(engine["ple_residency"], "mmap")
+        let explicitOn = MIVPleSsdOffloadState(engine: engine)
+        XCTAssertTrue(explicitOn.isExplicitOverride)
+        XCTAssertTrue(explicitOn.isOffloadOn)
+
+        MIVPleSsdOffloadState.setOffload(false, in: &engine)
+        XCTAssertEqual(engine["ple_residency"], "resident")
+        let explicitOff = MIVPleSsdOffloadState(engine: engine)
+        XCTAssertTrue(explicitOff.isExplicitOverride)
+        XCTAssertFalse(explicitOff.isOffloadOn)
+
+        MIVPleSsdOffloadState.restoreAuto(in: &engine)
+        XCTAssertNil(engine["ple_residency"])
+
+        var inheritedEngine: [String: String] = ["ple_residency": "resident"]
+        MIVPleSsdOffloadState.restoreAuto(in: &inheritedEngine, inherited: ["ple_residency": "mmap"])
+        XCTAssertEqual(inheritedEngine["ple_residency"], "auto")
+
+        var model = MIVLibraryModel(directory: "/tmp/models/flash-next-p3v2")
+        model.engine["ple_residency"] = "mmap"
+        model.engine["engram_artifact"] = "~/models/engram_q4.miv"
+        let overlay = try model.overlay()
+        let overlayEngine = try XCTUnwrap(overlay["engine"] as? [String: Any])
+        XCTAssertEqual(overlayEngine["ple_residency"] as? String, "mmap")
+        XCTAssertEqual(overlayEngine["engram_artifact"] as? String,
+                       ("~/models/engram_q4.miv" as NSString).expandingTildeInPath)
     }
 
     func testPresetCrossSwitchingHygieneLongContextRouteABAndMTPRange() throws {

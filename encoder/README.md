@@ -44,10 +44,54 @@ On an Apple Silicon Mac with the Xcode Metal toolchain installed, the optional M
 sh encoder/metal/build.sh /path/to/encoder-tools
 python3 encoder/m5_mivfp4_quantize.py \
   --source /path/to/Qwen3.8-Flash-Next \
-  --output-dir /Volumes/p44pro/models/Qwen3.8-Flash-Next-MIVFP4e \
+  --output-dir /Volumes/p44pro/models/Qwen3.8-Flash-Next-MIVFP4e-P3v2 \
   --source-repo Qwen/Qwen3.8-Flash-Next \
-  --tier mivfp4e --closed-loop --preserve-mtp --nax-pretile \
+  --tier mivfp4e --closed-loop --expert-closed-loop \
+  --target-bpw 4.5066 --hc-snr-fallback-db 18.5 \
+  --mtp-output-mode separate --ple-output-mode separate \
+  --ple-layout row_interleaved --ple-format q6 \
+  --nax-pretile --resume \
   --metal-encoder-dir /path/to/encoder-tools
+```
+
+## Three-File Decoupled Packaging (`P3v2`) & Standalone `--engram-only` Export
+
+For Qwen4-family hybrid PLE models (`Qwen3.8-Flash-Next` and `Qwen4-35B-A3B`), `--mtp-output-mode separate` and `--ple-output-mode separate` (default) emit three independent `.miv` files:
+
+- `model.miv`: Trunk weights (without `mtp.*` or `ple_ngram.*` bloat),
+- `mtp.miv`: Companion 1L MTP head (auto-discovered when `--spec-backend mtp` or `auto` without DFlash2),
+- `engram.miv`: Single-plane `row_interleaved` PLE table (`1-IOPS/row` lookup with `MAP_PRIVATE + MADV_RANDOM` + async `MTLSharedEvent` prefetch under `--ple-residency mmap` / `MIV.app` **SSD Offload**).
+
+### 1. Export Standalone `q6` / `q4` Engram from BF16 (`--engram-only`)
+
+Skip trunk calibration/quantization and stream-export a standalone `row_interleaved` Engram artifact directly from raw BF16 weights, then switch at runtime with `--engram-artifact /path/to/engram_q4.miv` or in `MIV.app`:
+
+```bash
+# Qwen3.8-Flash-Next compact q4 (29.80 GiB) alongside default P3v2 q6 (41.72 GiB)
+python3 encoder/m5_mivfp4_quantize.py \
+  --source /path/to/Qwen3.8-Flash-Next \
+  --source-repo Qwen/Qwen3.8-Flash-Next \
+  --engram-only --ple-layout row_interleaved --ple-format q4 \
+  --engram-output /path/to/Qwen3.8-Flash-Next-MIVFP4e-P3v2/engram_q4.miv
+
+# Qwen4-35B-A3B high-precision q6 (16.69 GiB) or compact q4 (11.92 GiB) from BF16
+python3 encoder/m5_mivfp4_quantize.py \
+  --source /path/to/Qwen4-35B-A3B \
+  --source-repo Qwen/Qwen4-35B-A3B \
+  --engram-only --ple-layout row_interleaved --ple-format q6 \
+  --engram-output /path/to/Qwen4-35B-A3B-MIVFP4e-v2/engram.miv
+```
+
+### 2. Lossless 3-File + Row-Interleaved Split of an Existing Single-File Qwen4 Package
+
+Repack an already-quantized single-file `Qwen4-35B-A3B-MIVFP4e` `model.miv` into bit-identical (`0-ULP`) decoupled `model.miv` + `mtp.miv` + row-interleaved `engram_q4.miv` without re-quantizing trunk weights (optionally generating `engram.miv` `q6` from BF16 via `--bf16-source` or `--engram-only` above):
+
+```bash
+python3 encoder/split_qwen4_three_file.py \
+  --input-dir /path/to/legacy-single-file-Qwen4-35B-A3B-MIVFP4e \
+  --output-dir /path/to/Qwen4-35B-A3B-MIVFP4e-v2 \
+  --bf16-source /path/to/Qwen4-35B-A3B \
+  --default-ple q6
 ```
 
 > [!IMPORTANT]

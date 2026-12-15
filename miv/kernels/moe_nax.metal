@@ -12077,6 +12077,288 @@ BUCKET_512(32)
 BUCKET_512(64)
 #undef BUCKET_512
 
+// [MODEL:Qwen3.8-Flash-Next] WI6.7: Parallel 512-expert BM=64 bucketing kernels.
+// Replaces serial 8-thread loop in bucket_512<64> while keeping totals/experts/valid/padding bit-exact.
+[[max_total_threads_per_threadgroup(256)]]
+kernel void omlx_m5_moe_bucket_512_1tg256_bm64(
+    device const uint *ids [[buffer(0)]],
+    device uint *experts [[buffer(1)]],
+    device uint *valid [[buffer(2)]],
+    device uint *assign [[buffer(3)]],
+    device uint *totals [[buffer(4)]],
+    constant MoeNaxBucketParams &p [[buffer(5)]],
+    uint tid [[thread_index_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]],
+    uint sg [[simdgroup_index_in_threadgroup]]) {
+  constexpr uint BM = 64u;
+  threadgroup atomic_uint hist[512];
+  threadgroup uint s8[512];
+  threadgroup uint sg8[8], sgw[8], half_totals[2];
+
+  const uint n = p.tokens * p.top_k;
+  atomic_store_explicit(&hist[tid], 0u, memory_order_relaxed);
+  atomic_store_explicit(&hist[tid + 256u], 0u, memory_order_relaxed);
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+
+  for (uint a = tid; a < n; a += 256u) {
+    const uint e = ids[a];
+    if (e < 512u) {
+      atomic_fetch_add_explicit(&hist[e], 1u, memory_order_relaxed);
+    }
+  }
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+
+  uint counts[2];
+  uint my8[2];
+  uint myw[2];
+  #pragma clang loop unroll(full)
+  for (uint j = 0u; j < 2u; ++j) {
+    const uint e = tid + 256u * j;
+    const uint count = atomic_load_explicit(&hist[e], memory_order_relaxed);
+    atomic_store_explicit(&hist[e], 0u, memory_order_relaxed);
+    counts[j] = count;
+    my8[j] = (count + 7u) >> 3u;
+    myw[j] = (count + BM - 1u) / BM;
+  }
+
+  // Parallel SIMD exclusive prefix sum for experts 0..255
+  const uint ex8_0 = simd_prefix_exclusive_sum(my8[0]);
+  const uint exw_0 = simd_prefix_exclusive_sum(myw[0]);
+  if (lane == 31u) {
+    sg8[sg] = ex8_0 + my8[0];
+    sgw[sg] = exw_0 + myw[0];
+  }
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  if (sg == 0u) {
+    const uint v8 = (lane < 8u) ? sg8[lane] : 0u;
+    const uint vw = (lane < 8u) ? sgw[lane] : 0u;
+    const uint p8 = simd_prefix_exclusive_sum(v8);
+    const uint pw = simd_prefix_exclusive_sum(vw);
+    if (lane < 8u) {
+      sg8[lane] = p8;
+      sgw[lane] = pw;
+    }
+    if (lane == 7u) {
+      half_totals[0] = p8 + v8;
+      half_totals[1] = pw + vw;
+    }
+  }
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  const uint half8 = half_totals[0];
+  const uint halfw = half_totals[1];
+  s8[tid] = ex8_0 + sg8[sg];
+  const uint my_sw0 = exw_0 + sgw[sg];
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+
+  // Parallel SIMD exclusive prefix sum for experts 256..511
+  const uint ex8_1 = simd_prefix_exclusive_sum(my8[1]);
+  const uint exw_1 = simd_prefix_exclusive_sum(myw[1]);
+  if (lane == 31u) {
+    sg8[sg] = ex8_1 + my8[1];
+    sgw[sg] = exw_1 + myw[1];
+  }
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  if (sg == 0u) {
+    const uint v8 = (lane < 8u) ? sg8[lane] : 0u;
+    const uint vw = (lane < 8u) ? sgw[lane] : 0u;
+    const uint p8 = simd_prefix_exclusive_sum(v8);
+    const uint pw = simd_prefix_exclusive_sum(vw);
+    if (lane < 8u) {
+      sg8[lane] = p8;
+      sgw[lane] = pw;
+    }
+    if (lane == 7u) {
+      const uint tot8 = min(half8 + p8 + v8, p.max_tiles);
+      const uint totw = min(halfw + pw + vw, p.max_tiles);
+      totals[0] = tot8;
+      totals[1] = totw;
+      totals[2] = max(tot8, 1u);
+      totals[3] = max(totw, 1u);
+    }
+  }
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  s8[tid + 256u] = half8 + ex8_1 + sg8[sg];
+  const uint my_sw1 = halfw + exw_1 + sgw[sg];
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+
+  #pragma clang loop unroll(full)
+  for (uint j = 0u; j < 2u; ++j) {
+    const uint e = tid + 256u * j;
+    const uint count = counts[j];
+    const uint base8 = s8[e];
+    const uint basew = (j == 0u) ? my_sw0 : my_sw1;
+    for (uint k = count; k < ((count + 7u) & ~7u); ++k) {
+      const uint t8 = base8 + (k >> 3u);
+      if (t8 < p.max_tiles) {
+        assign[t8 * 8u + (k & 7u)] = 0xffffffffu;
+      }
+    }
+    for (uint k = 0u; k < count; k += BM) {
+      const uint tile = basew + k / BM;
+      if (tile < p.max_tiles) {
+        const uint first_8 = base8 + (k >> 3u);
+        experts[tile] = (first_8 << 16u) | e;
+        const uint rem = count - k;
+        valid[tile] = (first_8 < p.max_tiles)
+            ? min(min(BM, rem), (p.max_tiles - first_8) * 8u)
+            : 0u;
+      }
+    }
+  }
+
+  for (uint a = tid; a < n; a += 256u) {
+    const uint e = ids[a];
+    if (e < 512u) {
+      const uint slot = atomic_fetch_add_explicit(&hist[e], 1u, memory_order_relaxed);
+      const uint t8 = s8[e] + (slot >> 3u);
+      if (t8 < p.max_tiles) {
+        assign[t8 * 8u + (slot & 7u)] = a;
+      }
+    }
+  }
+}
+
+constant constexpr uint kBucket512ParChunks = 64u;
+
+[[max_total_threads_per_threadgroup(256)]]
+kernel void omlx_m5_moe_bucket_512_par64_hist(
+    device const uint *ids [[buffer(0)]],
+    device uint *chunk_hist [[buffer(1)]],
+    constant MoeNaxBucketParams &p [[buffer(2)]],
+    uint tid [[thread_index_in_threadgroup]],
+    uint tg [[threadgroup_position_in_grid]]) {
+  threadgroup atomic_uint hist[512];
+  atomic_store_explicit(&hist[tid], 0u, memory_order_relaxed);
+  atomic_store_explicit(&hist[tid + 256u], 0u, memory_order_relaxed);
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+
+  const uint n = p.tokens * p.top_k;
+  const uint chunk = (n + kBucket512ParChunks - 1u) / kBucket512ParChunks;
+  const uint a0 = min(tg * chunk, n);
+  const uint a1 = min(a0 + chunk, n);
+  for (uint a = a0 + tid; a < a1; a += 256u) {
+    const uint e = ids[a];
+    if (e < 512u) {
+      atomic_fetch_add_explicit(&hist[e], 1u, memory_order_relaxed);
+    }
+  }
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+
+  device uint *dst = chunk_hist + tg * 512u;
+  dst[tid] = atomic_load_explicit(&hist[tid], memory_order_relaxed);
+  dst[tid + 256u] = atomic_load_explicit(&hist[tid + 256u], memory_order_relaxed);
+}
+
+[[max_total_threads_per_threadgroup(512)]]
+kernel void omlx_m5_moe_bucket_512_par64_scan_bm64(
+    device uint *chunk_hist [[buffer(0)]],
+    device uint *experts [[buffer(1)]],
+    device uint *valid [[buffer(2)]],
+    device uint *assign [[buffer(3)]],
+    device uint *totals [[buffer(4)]],
+    constant MoeNaxBucketParams &p [[buffer(5)]],
+    uint tid [[thread_index_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]],
+    uint sg [[simdgroup_index_in_threadgroup]]) {
+  constexpr uint BM = 64u;
+  threadgroup uint sg8[16], sgw[16];
+
+  uint sum = 0u;
+  for (uint s = 0u; s < kBucket512ParChunks; ++s) {
+    const uint idx = s * 512u + tid;
+    const uint v = chunk_hist[idx];
+    chunk_hist[idx] = sum;
+    sum += v;
+  }
+
+  const uint my8 = (sum + 7u) >> 3u;
+  const uint myw = (sum + BM - 1u) / BM;
+  const uint ex8 = simd_prefix_exclusive_sum(my8);
+  const uint exw = simd_prefix_exclusive_sum(myw);
+  if (lane == 31u) {
+    sg8[sg] = ex8 + my8;
+    sgw[sg] = exw + myw;
+  }
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+
+  if (sg == 0u) {
+    const uint v8 = (lane < 16u) ? sg8[lane] : 0u;
+    const uint vw = (lane < 16u) ? sgw[lane] : 0u;
+    const uint p8 = simd_prefix_exclusive_sum(v8);
+    const uint pw = simd_prefix_exclusive_sum(vw);
+    if (lane < 16u) {
+      sg8[lane] = p8;
+      sgw[lane] = pw;
+    }
+    if (lane == 15u) {
+      const uint tot8 = min(p8 + v8, p.max_tiles);
+      const uint totw = min(pw + vw, p.max_tiles);
+      totals[0] = tot8;
+      totals[1] = totw;
+      totals[2] = max(tot8, 1u);
+      totals[3] = max(totw, 1u);
+    }
+  }
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+
+  const uint base8 = ex8 + sg8[sg];
+  const uint basew = exw + sgw[sg];
+  chunk_hist[kBucket512ParChunks * 512u + tid] = base8;
+
+  for (uint k = sum; k < ((sum + 7u) & ~7u); ++k) {
+    const uint t8 = base8 + (k >> 3u);
+    if (t8 < p.max_tiles) {
+      assign[t8 * 8u + (k & 7u)] = 0xffffffffu;
+    }
+  }
+  for (uint k = 0u; k < sum; k += BM) {
+    const uint tile = basew + k / BM;
+    if (tile < p.max_tiles) {
+      const uint first_8 = base8 + (k >> 3u);
+      experts[tile] = (first_8 << 16u) | tid;
+      const uint rem = sum - k;
+      valid[tile] = (first_8 < p.max_tiles)
+          ? min(min(BM, rem), (p.max_tiles - first_8) * 8u)
+          : 0u;
+    }
+  }
+}
+
+[[max_total_threads_per_threadgroup(256)]]
+kernel void omlx_m5_moe_bucket_512_par64_scatter(
+    device const uint *ids [[buffer(0)]],
+    device const uint *chunk_hist [[buffer(1)]],
+    device uint *assign [[buffer(2)]],
+    constant MoeNaxBucketParams &p [[buffer(3)]],
+    uint tid [[thread_index_in_threadgroup]],
+    uint tg [[threadgroup_position_in_grid]]) {
+  threadgroup atomic_uint off[512];
+  threadgroup uint b8[512];
+
+  device const uint *src = chunk_hist + tg * 512u;
+  device const uint *base_src = chunk_hist + kBucket512ParChunks * 512u;
+  atomic_store_explicit(&off[tid], src[tid], memory_order_relaxed);
+  atomic_store_explicit(&off[tid + 256u], src[tid + 256u], memory_order_relaxed);
+  b8[tid] = base_src[tid];
+  b8[tid + 256u] = base_src[tid + 256u];
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+
+  const uint n = p.tokens * p.top_k;
+  const uint chunk = (n + kBucket512ParChunks - 1u) / kBucket512ParChunks;
+  const uint a0 = min(tg * chunk, n);
+  const uint a1 = min(a0 + chunk, n);
+  for (uint a = a0 + tid; a < a1; a += 256u) {
+    const uint e = ids[a];
+    if (e < 512u) {
+      const uint slot = atomic_fetch_add_explicit(&off[e], 1u, memory_order_relaxed);
+      const uint t8 = b8[e] + (slot >> 3u);
+      if (t8 < p.max_tiles) {
+        assign[t8 * 8u + (slot & 7u)] = a;
+      }
+    }
+  }
+}
+
 // ============================================================================
 // Round-2 Barrier-Crushing Persistent / Atomic-Synced MoE9 MIVFP4 Mega-Kernels
 //
@@ -17686,7 +17968,7 @@ kernel void omlx_m5_moe11_mivfp4_gauss_q4_shared_swiglu_fwht_from_gu_bt(
 }
 
 // 1x-weight-read shared_down_bm8_f32 for F=640 (10 groups, <= 48 GPR, co-dispatched in Wave 2).
-template <uint SharedMode>
+template <uint SharedMode, uint MaxRows = 8u>
 __attribute__((always_inline)) inline void moe11_q4_shared_down_bm8_f32_f640_impl(
     device const float *mid_f32,
     device const bfloat *shared_gate_buf,
@@ -17699,7 +17981,7 @@ __attribute__((always_inline)) inline void moe11_q4_shared_down_bm8_f32_f640_imp
     uint lane,
     uint sg,
     uint3 tg) {
-  const uint rows = min(p.rows, 8u);
+  const uint rows = min(p.rows, MaxRows);
   const uint row_sg = tg.x * 4u + sg;
   if (rows == 0u || row_sg >= p.h) {
     return;
@@ -17864,6 +18146,40 @@ kernel void omlx_m5_moe11_mivfp4_gauss_q4_shared_down_bm8_f32_q8_f640(
     uint sg [[simdgroup_index_in_threadgroup]],
     uint3 tg [[threadgroup_position_in_grid]]) {
   moe11_q4_shared_down_bm8_f32_f640_impl<3u>(
+      mid_f32, shared_gate_buf, shared_dc, shared_dms, delta_out, nullptr, p, tid, lane, sg, tg);
+}
+
+// [MODEL:Qwen3.8-Flash-Next] WI6.8a: T=9..16 variant (MaxRows=16u, <= 48 GPR, 0 B spill).
+[[max_total_threads_per_threadgroup(128)]]
+kernel void omlx_m5_moe11_mivfp4_gauss_q4_shared_down_bm16_f32_miv_f640(
+    device const float *mid_f32 [[buffer(0)]],
+    device const bfloat *shared_gate_buf [[buffer(1)]],
+    device const uchar *shared_dc [[buffer(2)]],
+    device const uint *shared_dms [[buffer(3)]],
+    device bfloat *delta_out [[buffer(4)]],
+    constant Moe9GemmBtParams &p [[buffer(5)]],
+    uint tid [[thread_index_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]],
+    uint sg [[simdgroup_index_in_threadgroup]],
+    uint3 tg [[threadgroup_position_in_grid]]) {
+  threadgroup half2 lut2[256];
+  moe11_q4_shared_down_bm8_f32_f640_impl<1u, 16u>(
+      mid_f32, shared_gate_buf, shared_dc, shared_dms, delta_out, lut2, p, tid, lane, sg, tg);
+}
+
+[[max_total_threads_per_threadgroup(128)]]
+kernel void omlx_m5_moe11_mivfp4_gauss_q4_shared_down_bm16_f32_q8_f640(
+    device const float *mid_f32 [[buffer(0)]],
+    device const bfloat *shared_gate_buf [[buffer(1)]],
+    device const uchar *shared_dc [[buffer(2)]],
+    device const uint *shared_dms [[buffer(3)]],
+    device bfloat *delta_out [[buffer(4)]],
+    constant Moe9GemmBtParams &p [[buffer(5)]],
+    uint tid [[thread_index_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]],
+    uint sg [[simdgroup_index_in_threadgroup]],
+    uint3 tg [[threadgroup_position_in_grid]]) {
+  moe11_q4_shared_down_bm8_f32_f640_impl<3u, 16u>(
       mid_f32, shared_gate_buf, shared_dc, shared_dms, delta_out, nullptr, p, tid, lane, sg, tg);
 }
 

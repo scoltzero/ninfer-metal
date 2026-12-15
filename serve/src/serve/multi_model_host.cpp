@@ -315,7 +315,8 @@ std::uint32_t contended_prefill_chunk_cap(const ModelScaleProfile &profile) noex
 
 std::pair<std::uint64_t, std::uint64_t> inspect_artifact_ple_split(
     const std::filesystem::path &model_dir,
-    const std::string &explicit_artifact = {}) noexcept {
+    const std::string &explicit_artifact = {},
+    const std::string &explicit_engram_artifact = {}) noexcept {
   std::filesystem::path cand;
   std::error_code ec;
   if (!explicit_artifact.empty() &&
@@ -344,6 +345,62 @@ std::pair<std::uint64_t, std::uint64_t> inspect_artifact_ple_split(
           ple_bytes += pl.bytes;
         } else {
           base_bytes += pl.bytes;
+        }
+      }
+    }
+    if (ple_bytes == 0ULL) {
+      std::filesystem::path engram_cand;
+      if (!explicit_engram_artifact.empty() &&
+          std::filesystem::is_regular_file(explicit_engram_artifact, ec)) {
+        engram_cand = explicit_engram_artifact;
+      } else {
+        static constexpr std::array<const char *, 14> kPreferredNames = {
+            "engram.miv",     "engram.omlxm5",
+            "engram_q6.miv",  "engram-q6.miv",  "engram_q6.omlxm5",  "engram-q6.omlxm5",
+            "engram_fp8.miv", "engram-fp8.miv", "engram_fp8.omlxm5", "engram-fp8.omlxm5",
+            "engram_q4.miv",  "engram-q4.miv",  "engram_q4.omlxm5",  "engram-q4.omlxm5",
+        };
+        for (const char *ename : kPreferredNames) {
+          const auto ep = model_dir / ename;
+          if (std::filesystem::is_regular_file(ep, ec)) {
+            engram_cand = ep;
+            break;
+          }
+        }
+        if (engram_cand.empty()) {
+          std::vector<std::filesystem::path> extra;
+          for (const auto &entry :
+               std::filesystem::directory_iterator(model_dir, ec)) {
+            if (!entry.is_regular_file(ec)) {
+              continue;
+            }
+            const auto ext = entry.path().extension().string();
+            if (ext != ".miv" && ext != ".omlxm5") {
+              continue;
+            }
+            const auto fname = entry.path().filename().string();
+            if (fname.starts_with("engram_") || fname.starts_with("engram-")) {
+              extra.push_back(entry.path());
+            }
+          }
+          if (!extra.empty()) {
+            std::sort(extra.begin(), extra.end());
+            engram_cand = extra.front();
+          }
+        }
+      }
+      if (!engram_cand.empty()) {
+        try {
+          const auto engram_art = omlx::m5::ArtifactModel::open(engram_cand, false);
+          for (const auto &obj : engram_art.objects()) {
+            const auto comp = omlx::m5::classify_model_component(obj.name);
+            if (comp == omlx::m5::ModelComponent::ple_ngram) {
+              for (const auto &pl : obj.planes) {
+                ple_bytes += pl.bytes;
+              }
+            }
+          }
+        } catch (...) {
         }
       }
     }
@@ -812,7 +869,7 @@ MultiModelHost::load_model(const ModelServeConfig &model_cfg,
   const std::uint64_t raw_est_bytes = estimate_model_artifact_bytes(
       model_dir, resolution.resolved_artifact_path);
   const auto [base_art_bytes, ple_art_bytes] = inspect_artifact_ple_split(
-      model_dir, resolution.resolved_artifact_path);
+      model_dir, resolution.resolved_artifact_path, model_cfg.engram_artifact);
   const std::size_t loaded_peers = model_count();
   const std::size_t total_peers =
       std::max<std::size_t>(loaded_peers,
@@ -875,11 +932,15 @@ MultiModelHost::load_model(const ModelServeConfig &model_cfg,
       resolved_ple_residency = "mmap";
     }
   }
+  const std::uint64_t resident_est_bytes =
+      (base_art_bytes > 0ULL && ple_art_bytes > 0ULL)
+          ? std::max(raw_est_bytes, base_art_bytes + ple_art_bytes)
+          : raw_est_bytes;
   const std::uint64_t initial_est_bytes =
       (resolved_ple_residency == "mmap" && base_art_bytes > 0ULL &&
        ple_art_bytes > 0ULL)
           ? base_art_bytes
-          : raw_est_bytes;
+          : resident_est_bytes;
   (void)evict_idle_unpinned_for_target(initial_est_bytes, model_id,
                                        "lru_capacity_eviction");
 

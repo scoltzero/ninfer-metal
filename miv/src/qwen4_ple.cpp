@@ -5,6 +5,7 @@
 #include <cerrno>
 #include <cstdlib>
 #include <cstring>
+#include <exception>
 #include <fcntl.h>
 #include <limits>
 #include <stdexcept>
@@ -13,6 +14,9 @@
 #include <sys/stat.h>
 #include <system_error>
 #include <unistd.h>
+#if defined(__APPLE__)
+#include <dispatch/dispatch.h>
+#endif
 
 namespace omlx::m5 {
 namespace {
@@ -49,12 +53,29 @@ bool ple_mmap_disabled() noexcept {
   return env != nullptr && std::string_view(env) == "1";
 }
 
+bool ple_interleaved_use_mmap() noexcept {
+  const char *env = std::getenv("OMLX_M5_PLE_INTERLEAVED_USE_MMAP");
+  if (env == nullptr || env[0] == '\0')
+    return true;
+  const std::string_view v(env);
+  return !(v == "0" || v == "false" || v == "FALSE" || v == "off" ||
+           v == "OFF");
+}
+
+bool artifact_has_object(const ArtifactModel &art,
+                         std::string_view name) noexcept {
+  return std::any_of(art.objects().begin(), art.objects().end(),
+                     [&](const ArtifactObject &o) { return o.name == name; });
+}
+
 } // namespace
 
 PleNgramTable::PleNgramTable(const ArtifactModel &artifact,
                              const QwenModelConfig &c,
-                             const std::string &layer_prefix)
-    : heads_per_order_(c.heads_per_ngram), eos_(c.eos_token_id) {
+                             const std::string &layer_prefix,
+                             const ArtifactModel *engram_artifact)
+    : from_external_engram(engram_artifact != nullptr),
+      heads_per_order_(c.heads_per_ngram), eos_(c.eos_token_id) {
   const std::string prefix = layer_prefix + ".ple.ple_embedding.";
   const uint64_t heads = uint64_t(c.ngram_size - 1) * heads_per_order_;
   if (!heads || !heads_per_order_ || c.eos_token_id < 0 ||
@@ -62,40 +83,93 @@ PleNgramTable::PleNgramTable(const ArtifactModel &artifact,
       c.split_ngram_parts < 1)
     throw std::invalid_argument("invalid PLE dimensions or EOS token");
   width = c.ple_embed_dim / heads;
-  multipliers_ =
-      i64_vector(artifact, prefix + "layer_multipliers", c.ngram_size);
-  offsets_ = i64_vector(artifact, prefix + "ngram_heads_offsets", heads);
-  sizes_ = i64_vector(artifact, prefix + "ngram_heads_vocab_sizes", heads);
+  if (width == 0 || (width % 32U) != 0)
+    throw std::invalid_argument("PLE shard width must be positive and divisible by 32");
+  const auto meta_src = [&](std::string_view name) -> const ArtifactModel & {
+    return (engram_artifact != nullptr &&
+            artifact_has_object(*engram_artifact, name))
+               ? *engram_artifact
+               : artifact;
+  };
+  const ArtifactModel &ple_src =
+      (engram_artifact != nullptr) ? *engram_artifact : artifact;
+  multipliers_ = i64_vector(meta_src(prefix + "layer_multipliers"),
+                            prefix + "layer_multipliers", c.ngram_size);
+  offsets_ = i64_vector(meta_src(prefix + "ngram_heads_offsets"),
+                        prefix + "ngram_heads_offsets", heads);
+  sizes_ = i64_vector(meta_src(prefix + "ngram_heads_vocab_sizes"),
+                      prefix + "ngram_heads_vocab_sizes", heads);
   const std::string table = prefix + "ngram_embedding.";
-  const auto &scalar = artifact.object(table + "weight_scale");
+  const std::string scale_name = table + "weight_scale";
+  const auto &scale_art = meta_src(scale_name);
+  const auto &scalar = scale_art.object(scale_name);
   if (scalar.format != "direct_bf16_v1" ||
       scalar.shape != std::vector<uint64_t>{1})
     throw std::invalid_argument("invalid PLE weight_scale");
   uint16_t scale;
   std::memcpy(
       &scale,
-      artifact.plane_bytes(scalar, artifact.plane(scalar, "data")).data(),
+      scale_art.plane_bytes(scalar, scale_art.plane(scalar, "data")).data(),
       sizeof(scale));
   weight_scale = std::bit_cast<float>(uint32_t(scale) << 16);
   uint64_t end = 0;
   for (int i = 0; i < c.split_ngram_parts; ++i) {
-    const auto &obj = artifact.object(table + "shards." + std::to_string(i));
-    const unsigned shard_bits = obj.format == "oq_affine_q4_g32_bf16_v1"   ? 4
-                                : obj.format == "oq_affine_q8_g32_bf16_v1" ? 8
-                                                                           : 0;
-    if (!shard_bits || (bits && bits != shard_bits) ||
-        obj.layout != "oq_rowsplit_k32_v1" || obj.shape.size() != 2 ||
-        obj.shape[1] != width || obj.padded_k != width ||
-        obj.shape[0] > INT64_MAX - end)
-      throw std::invalid_argument("invalid PLE shard: " + obj.name);
+    const auto &obj = ple_src.object(table + "shards." + std::to_string(i));
+    if (obj.shape.size() != 2 || obj.shape[1] != width ||
+        obj.padded_k != width || obj.shape[0] > INT64_MAX - end)
+      throw std::invalid_argument("invalid PLE shard geometry: " + obj.name);
+    PleRowFormat shard_fmt = PleRowFormat::Split3Q4;
+    unsigned shard_bits = 0;
+    uint64_t shard_rb = 0;
+    if (obj.layout == "engram_row_interleaved_v1") {
+      if (obj.format == "oq_affine_q4_g32_bf16_row_v1") {
+        shard_fmt = PleRowFormat::RowInterleavedQ4;
+        shard_bits = 4;
+        shard_rb = uint64_t(width) / 2ULL + uint64_t(width / 32U) * 4ULL;
+      } else if (obj.format == "oq_affine_q6_g32_bf16_row_v1") {
+        shard_fmt = PleRowFormat::RowInterleavedQ6;
+        shard_bits = 6;
+        shard_rb = (uint64_t(width) * 3ULL) / 4ULL + uint64_t(width / 32U) * 4ULL;
+      } else if (obj.format == "fp8_e4m3_ue8m0_g32_row_v1") {
+        shard_fmt = PleRowFormat::RowInterleavedFp8;
+        shard_bits = 8;
+        shard_rb = uint64_t(width) + uint64_t(width / 32U);
+      } else {
+        throw std::invalid_argument("invalid row-interleaved PLE shard: " +
+                                    obj.name);
+      }
+    } else if (obj.layout == "oq_rowsplit_k32_v1") {
+      if (obj.format == "oq_affine_q4_g32_bf16_v1") {
+        shard_fmt = PleRowFormat::Split3Q4;
+        shard_bits = 4;
+      } else if (obj.format == "oq_affine_q8_g32_bf16_v1") {
+        shard_fmt = PleRowFormat::Split3Q8;
+        shard_bits = 8;
+      } else {
+        throw std::invalid_argument("invalid split3 PLE shard: " + obj.name);
+      }
+      shard_rb = uint64_t(width) * shard_bits / 8ULL + uint64_t(width / 32U) * 4ULL;
+    } else {
+      throw std::invalid_argument("invalid PLE shard layout: " + obj.name);
+    }
+    if (!shards.empty() && row_format != shard_fmt)
+      throw std::invalid_argument("mixed PLE shard formats in table: " +
+                                  obj.name);
+    row_format = shard_fmt;
     bits = shard_bits;
+    row_bytes_value = shard_rb;
     const auto offset = [&](const char *plane) {
-      return artifact.summary().payload_offset +
-             artifact.plane(obj, plane).offset;
+      return ple_src.summary().payload_offset +
+             ple_src.plane(obj, plane).offset;
     };
-    shards.push_back({obj.id, end, end + obj.shape[0],
-                      offset(bits == 4 ? "base_code" : "code"), offset("scale"),
-                      offset("bias")});
+    if (is_row_interleaved()) {
+      shards.push_back({obj.id, end, end + obj.shape[0], offset("data"), 0ULL,
+                        0ULL});
+    } else {
+      shards.push_back({obj.id, end, end + obj.shape[0],
+                        offset(bits == 4 ? "base_code" : "code"),
+                        offset("scale"), offset("bias")});
+    }
     end += obj.shape[0];
   }
   for (size_t h = 0; h < heads; ++h)
@@ -103,22 +177,30 @@ PleNgramTable::PleNgramTable(const ArtifactModel &artifact,
         uint64_t(sizes_[h]) > end - uint64_t(offsets_[h]))
       throw std::invalid_argument(
           "PLE head addresses rows outside the embedding table");
-  fd_ = artifact.duplicate_file_descriptor();
+  fd_ = ple_src.duplicate_file_descriptor();
 
   // Map the minimal page-aligned file window covering all PLE shards with
   // read-only MAP_PRIVATE so SSD-offload mmap mode avoids synchronous ::pread()
   // syscall storms (falling back transparently to ::pread() if mmap fails).
   if (fd_ >= 0 && !shards.empty() && !ple_mmap_disabled()) {
-    const uint64_t code_stride = uint64_t(width) * bits / 8;
-    const uint64_t sb_stride = uint64_t(width / 32) * 2;
     uint64_t map_min = std::numeric_limits<uint64_t>::max();
     uint64_t map_max = 0;
-    for (const auto &s : shards) {
-      const uint64_t nrows = s.end_row - s.first_row;
-      map_min = std::min({map_min, s.code_offset, s.scale_offset, s.bias_offset});
-      map_max = std::max({map_max, s.code_offset + nrows * code_stride,
-                          s.scale_offset + nrows * sb_stride,
-                          s.bias_offset + nrows * sb_stride});
+    if (is_row_interleaved()) {
+      for (const auto &s : shards) {
+        const uint64_t nrows = s.end_row - s.first_row;
+        map_min = std::min(map_min, s.code_offset);
+        map_max = std::max(map_max, s.code_offset + nrows * row_bytes_value);
+      }
+    } else {
+      const uint64_t code_stride = uint64_t(width) * bits / 8;
+      const uint64_t sb_stride = uint64_t(width / 32) * 2;
+      for (const auto &s : shards) {
+        const uint64_t nrows = s.end_row - s.first_row;
+        map_min = std::min({map_min, s.code_offset, s.scale_offset, s.bias_offset});
+        map_max = std::max({map_max, s.code_offset + nrows * code_stride,
+                            s.scale_offset + nrows * sb_stride,
+                            s.bias_offset + nrows * sb_stride});
+      }
     }
     struct stat st {};
     if (::fstat(fd_, &st) == 0 && st.st_size >= 0 &&
@@ -148,7 +230,8 @@ void PleNgramTable::advise_rows(std::span<const uint64_t> rows) const {
   // active, or F_RDADVISE on the fallback fd path.
   const auto page = static_cast<uint64_t>(::getpagesize());
   std::vector<uint64_t> pages;
-  pages.reserve(rows.size() * 3);
+  const bool interleaved = is_row_interleaved();
+  pages.reserve(rows.size() * (interleaved ? 1U : 3U));
   for (auto id : rows) {
     const auto s = std::ranges::upper_bound(shards, id, {}, &Shard::end_row);
     if (s == shards.end())
@@ -160,9 +243,13 @@ void PleNgramTable::advise_rows(std::span<const uint64_t> rows) const {
       if ((pos + stride - 1) / page != pos / page)
         pages.push_back((pos + stride - 1) / page);
     };
-    add(s->code_offset, uint64_t(width) * bits / 8);
-    add(s->scale_offset, width / 32 * 2);
-    add(s->bias_offset, width / 32 * 2);
+    if (interleaved) {
+      add(s->code_offset, row_bytes_value);
+    } else {
+      add(s->code_offset, uint64_t(width) * bits / 8);
+      add(s->scale_offset, width / 32 * 2);
+      add(s->bias_offset, width / 32 * 2);
+    }
   }
   std::ranges::sort(pages);
   pages.erase(std::unique(pages.begin(), pages.end()), pages.end());
@@ -229,6 +316,11 @@ PleNgramTable::indices(std::span<const uint32_t> tokens,
 
 PleNgramTable::PackedRows
 PleNgramTable::read_rows(std::span<const uint64_t> rows) const {
+  if (is_row_interleaved()) {
+    throw std::logic_error(
+        "read_rows() not supported on row-interleaved PLE; use "
+        "read_rows_interleaved_into()");
+  }
   const size_t code_bytes = width * bits / 8, groups = width / 32;
   const size_t sb_bytes = groups * 2;
   PackedRows out;
@@ -261,6 +353,131 @@ PleNgramTable::read_rows(std::span<const uint64_t> rows) const {
                       std::span(out.biases).subspan(i * groups, groups)));
   }
   rows_read_.fetch_add(rows.size(), std::memory_order_relaxed);
+  return out;
+}
+
+void PleNgramTable::read_rows_interleaved_into(
+    std::span<const std::uint64_t> rows, std::span<std::byte> dest) const {
+  if (!is_row_interleaved()) {
+    throw std::logic_error(
+        "read_rows_interleaved_into() requires engram_row_interleaved_v1");
+  }
+  const size_t rb = static_cast<size_t>(row_bytes_value);
+  if (rows.empty())
+    return;
+  if (dest.size() < rows.size() * rb) {
+    throw std::invalid_argument(
+        "row-interleaved PLE destination span too small");
+  }
+  if (rows.size() >= 16U) {
+    advise_rows(rows);
+  }
+  struct RowReq {
+    uint64_t offset;
+    size_t out_idx;
+  };
+  std::vector<RowReq> reqs;
+  reqs.reserve(rows.size());
+  for (size_t i = 0; i < rows.size(); ++i) {
+    const auto shard =
+        std::ranges::upper_bound(shards, rows[i], {}, &Shard::end_row);
+    if (shard == shards.end())
+      throw std::out_of_range("PLE row outside shards");
+    const uint64_t local = rows[i] - shard->first_row;
+    reqs.push_back({shard->code_offset + local * rb, i});
+  }
+  std::sort(reqs.begin(), reqs.end(), [](const RowReq &a, const RowReq &b) {
+    return (a.offset < b.offset) ||
+           (a.offset == b.offset && a.out_idx < b.out_idx);
+  });
+  struct UniqueGroup {
+    uint64_t offset;
+    size_t first_out;
+    size_t dup_begin;
+    size_t dup_count;
+  };
+  std::vector<UniqueGroup> groups;
+  std::vector<size_t> dup_outs;
+  groups.reserve(reqs.size());
+  for (size_t i = 0; i < reqs.size();) {
+    size_t j = i + 1;
+    while (j < reqs.size() && reqs[j].offset == reqs[i].offset)
+      ++j;
+    const size_t dup_begin = dup_outs.size();
+    for (size_t k = i + 1; k < j; ++k)
+      dup_outs.push_back(reqs[k].out_idx);
+    groups.push_back(
+        {reqs[i].offset, reqs[i].out_idx, dup_begin, dup_outs.size() - dup_begin});
+    i = j;
+  }
+
+  const bool use_mmap = (mmap_base_ != nullptr) && ple_interleaved_use_mmap();
+  const auto fetch_group = [&](const UniqueGroup &g) {
+    std::byte *dst = dest.data() + g.first_out * rb;
+    if (use_mmap && g.offset >= mmap_file_offset_ &&
+        g.offset - mmap_file_offset_ + rb <= mmap_size_) {
+      std::memcpy(dst, mmap_base_ + (g.offset - mmap_file_offset_), rb);
+    } else if (fd_ >= 0) {
+      read_at(fd_, g.offset, std::span<std::byte>(dst, rb));
+    } else if (mmap_base_ != nullptr && g.offset >= mmap_file_offset_ &&
+               g.offset - mmap_file_offset_ + rb <= mmap_size_) {
+      std::memcpy(dst, mmap_base_ + (g.offset - mmap_file_offset_), rb);
+    } else {
+      throw std::runtime_error("PLE file descriptor and mmap both unavailable");
+    }
+    for (size_t k = 0; k < g.dup_count; ++k) {
+      std::memcpy(dest.data() + dup_outs[g.dup_begin + k] * rb, dst, rb);
+    }
+  };
+
+#if defined(__APPLE__)
+  if (groups.size() >= 16U) {
+    constexpr size_t kMinChunk = 4U;
+    constexpr size_t kMaxWorkers = 16U;
+    const size_t workers = std::min<size_t>(
+        kMaxWorkers, (groups.size() + kMinChunk - 1U) / kMinChunk);
+    const size_t chunk = (groups.size() + workers - 1U) / workers;
+    std::vector<std::exception_ptr> errors(workers);
+    struct ApplyCtx {
+      const decltype(fetch_group) *fn;
+      const UniqueGroup *groups;
+      size_t n_groups;
+      size_t chunk;
+      std::exception_ptr *errors;
+    } ctx{&fetch_group, groups.data(), groups.size(), chunk, errors.data()};
+    dispatch_apply_f(
+        workers, dispatch_get_global_queue(QOS_CLASS_USER_INTERACTIVE, 0), &ctx,
+        [](void *raw, size_t w) {
+          auto *c = static_cast<ApplyCtx *>(raw);
+          const size_t begin = w * c->chunk;
+          if (begin >= c->n_groups)
+            return;
+          const size_t end = std::min(c->n_groups, begin + c->chunk);
+          try {
+            for (size_t idx = begin; idx < end; ++idx) {
+              (*c->fn)(c->groups[idx]);
+            }
+          } catch (...) {
+            c->errors[w] = std::current_exception();
+          }
+        });
+    for (const auto &err : errors) {
+      if (err)
+        std::rethrow_exception(err);
+    }
+    rows_read_.fetch_add(rows.size(), std::memory_order_relaxed);
+    return;
+  }
+#endif
+  for (const auto &g : groups)
+    fetch_group(g);
+  rows_read_.fetch_add(rows.size(), std::memory_order_relaxed);
+}
+
+std::vector<std::byte>
+PleNgramTable::read_rows_interleaved(std::span<const std::uint64_t> rows) const {
+  std::vector<std::byte> out(rows.size() * size_t(row_bytes_value));
+  read_rows_interleaved_into(rows, out);
   return out;
 }
 } // namespace omlx::m5

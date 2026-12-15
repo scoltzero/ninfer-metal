@@ -212,7 +212,9 @@ plan_qwen_forward_memory(const QwenModelConfig &c, U32 max_context,
       for (const auto layer : c.ple_layer_ids) {
         const auto pre = "ple." + std::to_string(layer) + ".";
         tensor(pre + "indices", heads, 0, 8);
-        tensor(pre + "codes", positive(c.ple_embed_dim), 0, 1);
+        tensor(pre + "codes",
+               positive(c.ple_embed_dim) + positive(c.ple_embed_dim) / 8ULL, 0,
+               1);
         tensor(pre + "scales", positive(c.ple_embed_dim) / 32);
         tensor(pre + "biases", positive(c.ple_embed_dim) / 32);
         append(pre + "conv_state", multiply(multiply(width, ring), 2), true,

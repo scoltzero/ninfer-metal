@@ -4370,7 +4370,7 @@ __attribute__((always_inline)) inline void qsa_bt8_qhead_to_tg_d128(
   }
 }
 
-template <bool UseYarn>
+template <bool UseYarn, uint MaxNewSlots = 3u>
 __attribute__((always_inline)) inline void qsa_bt8_append_pool_row_d128(
     device const bfloat *qk, device const bfloat *kw, device bfloat *raw,
     device bfloat *pooled, threadgroup bfloat *tg_new_pv, uint prior_blocks,
@@ -4421,9 +4421,9 @@ __attribute__((always_inline)) inline void qsa_bt8_append_pool_row_d128(
   pooled[dest + lane + 32u] = o1;
   pooled[dest + lane + 64u] = a2;
   pooled[dest + lane + 96u] = a3;
-  if (tg_new_pv != nullptr && blk_idx >= prior_blocks) {
+  if (MaxNewSlots > 0u && tg_new_pv != nullptr && blk_idx >= prior_blocks) {
     const uint slot = blk_idx - prior_blocks;
-    if (slot < 3u) {
+    if (slot < MaxNewSlots) {
       threadgroup bfloat *dst_pv = tg_new_pv + slot * 128u;
       dst_pv[lane] = o0;
       dst_pv[lane + 32u] = o1;
@@ -4433,7 +4433,7 @@ __attribute__((always_inline)) inline void qsa_bt8_append_pool_row_d128(
   }
 }
 
-template <bool UseYarn, bool KvAccel>
+template <bool UseYarn, bool KvAccel, uint MaxRows = 8u, uint MaxNewSlots = 3u>
 inline void qwen4_index_bt8_shared_scores_impl(
     device const bfloat *qk, device const bfloat *q_weight,
     device const bfloat *k_weight, device bfloat *raw, device bfloat *pooled,
@@ -4443,7 +4443,7 @@ inline void qwen4_index_bt8_shared_scores_impl(
     threadgroup bfloat *tg_new_pv, uint lane, uint sg, uint3 g, uint3 tgs,
     int rope_delta = 0) {
   const uint rows = p.rows;
-  if (rows == 0u || rows > 8u)
+  if (rows == 0u || rows > MaxRows)
     return;
   const uint page_tokens = KvAccel ? max(1u, kv_cfg.x) : 1u;
   const bool track_page_scores = KvAccel && ((kv_cfg.y & 1u) != 0u);
@@ -4467,52 +4467,62 @@ inline void qwen4_index_bt8_shared_scores_impl(
   const uint max_count = (p.start + rows) / p.ratio;
 
   if (active_mask == 0u) {
-    if (g.x == 0u && sg < rows) {
-      if (fast_d128_r64) {
-        qsa_bt8_append_pool_row_d128<UseYarn>(
-            qk, k_weight, raw, pooled, nullptr, prior_blocks, yarn_table, p, sg,
-            lane, inv_freq_j, rope_delta);
-      } else {
-        qsa_append_pool_row<UseYarn>(qk, k_weight, raw, pooled, yarn_table, p,
-                                     sg, lane, rope_delta);
+    if (g.x == 0u) {
+      for (uint r = sg; r < rows; r += 8u) {
+        if (fast_d128_r64) {
+          qsa_bt8_append_pool_row_d128<UseYarn, MaxNewSlots>(
+              qk, k_weight, raw, pooled, nullptr, prior_blocks, yarn_table, p,
+              r, lane, inv_freq_j, rope_delta);
+        } else {
+          qsa_append_pool_row<UseYarn>(qk, k_weight, raw, pooled, yarn_table, p,
+                                       r, lane, rope_delta);
+        }
       }
     }
     return;
   }
 
   // Stage Q[t, h=0..3, 128] using 1 SG per token `t` (8 SGs = up to 8 tokens
-  // in parallel, 1 cos/sin per token shared across all 4 heads!).
-  if (sg < rows && (((active_mask >> sg) & 1u) != 0u)) {
-    if (fast_d128_r64) {
-      float cs = 1.0f, sn = 0.0f, mscale = 1.0f;
-      bool use_mscale = false;
-      const uint rpos = uint(max(0, int(p.start + sg) + rope_delta));
-      qsa_bt8_sincos_for_pos<UseYarn>(yarn_table, rpos, lane,
-                                      inv_freq_j, cs, sn, mscale, use_mscale);
-      #pragma clang loop unroll(full)
-      for (uint h = 0u; h < 4u; ++h) {
-        qsa_bt8_qhead_to_tg_d128(qk, q_weight, tg_q + sg * 512u + h * 128u, p,
-                                 h, lane, sg, cs, sn, mscale, use_mscale);
-      }
-    } else {
-      for (uint h = 0u; h < 4u; ++h) {
-        qsa_index_query_head_to_tg<UseYarn>(
-            qk, q_weight, tg_q + sg * 512u + h * 128u, yarn_table, p, h, lane,
-            sg, rope_delta);
+  // per wave, 1 cos/sin per token shared across all 4 heads!).
+  for (uint r = sg; r < rows; r += 8u) {
+    if (((active_mask >> r) & 1u) != 0u) {
+      if (fast_d128_r64) {
+        float cs = 1.0f, sn = 0.0f, mscale = 1.0f;
+        bool use_mscale = false;
+        const uint rpos = uint(max(0, int(p.start + r) + rope_delta));
+        qsa_bt8_sincos_for_pos<UseYarn>(yarn_table, rpos, lane,
+                                        inv_freq_j, cs, sn, mscale, use_mscale);
+        #pragma clang loop unroll(full)
+        for (uint h = 0u; h < 4u; ++h) {
+          qsa_bt8_qhead_to_tg_d128(qk, q_weight, tg_q + r * 512u + h * 128u, p,
+                                   h, lane, r, cs, sn, mscale, use_mscale);
+        }
+      } else {
+        for (uint h = 0u; h < 4u; ++h) {
+          qsa_index_query_head_to_tg<UseYarn>(
+              qk, q_weight, tg_q + r * 512u + h * 128u, yarn_table, p, h, lane,
+              r, rope_delta);
+        }
       }
     }
   }
-  if (g.x == 0u && sg < rows) {
-    if (fast_d128_r64) {
-      qsa_bt8_append_pool_row_d128<UseYarn>(
-          qk, k_weight, raw, pooled, tg_new_pv, prior_blocks, yarn_table, p, sg,
-          lane, inv_freq_j, rope_delta);
-    } else {
-      qsa_append_pool_row<UseYarn>(qk, k_weight, raw, pooled, yarn_table, p, sg,
-                                   lane, rope_delta);
+  if (g.x == 0u) {
+    for (uint r = sg; r < rows; r += 8u) {
+      if (fast_d128_r64) {
+        qsa_bt8_append_pool_row_d128<UseYarn, MaxNewSlots>(
+            qk, k_weight, raw, pooled, tg_new_pv, prior_blocks, yarn_table, p,
+            r, lane, inv_freq_j, rope_delta);
+      } else {
+        qsa_append_pool_row<UseYarn>(qk, k_weight, raw, pooled, yarn_table, p,
+                                     r, lane, rope_delta);
+      }
     }
   }
-  threadgroup_barrier(mem_flags::mem_threadgroup);
+  if (MaxNewSlots == 0u && g.x == 0u) {
+    threadgroup_barrier(mem_flags::mem_threadgroup | mem_flags::mem_device);
+  } else {
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+  }
 
   const float div = precise::sqrt(float(p.d));
   const uint max_blocks_clean = p.max_blocks & 0x7FFFFFFFu;
@@ -4520,14 +4530,17 @@ inline void qwen4_index_bt8_shared_scores_impl(
       reinterpret_cast<threadgroup const bfloat4 *>(tg_q);
 
   // TG 0 handles newly completed blocks [prior_blocks .. max_count - 1] in
-  // parallel across SGs (0 extra DRAM pool pass when fast_d128_r64).
+  // parallel across SGs (0 extra DRAM pool pass when tg_new_pv != nullptr).
   if (g.x == 0u) {
     const uint n_new = (max_count > prior_blocks) ? (max_count - prior_blocks) : 0u;
     if (fast_d128_r64) {
       if (sg < n_new) {
         const uint b = prior_blocks + sg;
-        const float4 pv = float4(reinterpret_cast<threadgroup const bfloat4 *>(
-            tg_new_pv + sg * 128u)[lane]);
+        const float4 pv = (MaxNewSlots > 0u)
+            ? float4(reinterpret_cast<threadgroup const bfloat4 *>(
+                  tg_new_pv + sg * 128u)[lane])
+            : float4(reinterpret_cast<device const bfloat4 *>(
+                  pooled + ulong(b) * 128ul)[lane]);
         const uint lp = KvAccel ? qsa_kv_accel_lpage(b, p.ratio, page_tokens) : 0u;
         const bool evicted =
             (KvAccel && lane == 0u) ? (pages[lp] == 0xFFFFFFFFu) : false;
@@ -4572,11 +4585,17 @@ inline void qwen4_index_bt8_shared_scores_impl(
     } else if (sg == 0u) {
       const uint l4 = lane * 4u;
       for (uint b = prior_blocks; b < max_count; ++b) {
-        qsa_pool_block_to_tg<UseYarn>(qk, k_weight, raw, tg_new_pv, yarn_table,
-                                      p, b * p.ratio, lane);
-        simdgroup_barrier(mem_flags::mem_threadgroup);
-        const float4 pv = float4(float(tg_new_pv[l4]), float(tg_new_pv[l4 + 1u]),
-                                 float(tg_new_pv[l4 + 2u]), float(tg_new_pv[l4 + 3u]));
+        float4 pv;
+        if (MaxNewSlots > 0u) {
+          qsa_pool_block_to_tg<UseYarn>(qk, k_weight, raw, tg_new_pv, yarn_table,
+                                        p, b * p.ratio, lane);
+          simdgroup_barrier(mem_flags::mem_threadgroup);
+          pv = float4(float(tg_new_pv[l4]), float(tg_new_pv[l4 + 1u]),
+                      float(tg_new_pv[l4 + 2u]), float(tg_new_pv[l4 + 3u]));
+        } else {
+          pv = float4(reinterpret_cast<device const bfloat4 *>(
+              pooled + ulong(b) * 128ul)[lane]);
+        }
         const uint lp = KvAccel ? qsa_kv_accel_lpage(b, p.ratio, page_tokens) : 0u;
         const bool evicted =
             (KvAccel && lane == 0u) ? (pages[lp] == 0xFFFFFFFFu) : false;
@@ -4617,7 +4636,9 @@ inline void qwen4_index_bt8_shared_scores_impl(
           atomic_fetch_max_explicit(&page_scores_u32[lp], max_raw_u,
                                     memory_order_relaxed);
         }
-        simdgroup_barrier(mem_flags::mem_threadgroup);
+        if (MaxNewSlots > 0u) {
+          simdgroup_barrier(mem_flags::mem_threadgroup);
+        }
       }
     }
     if (tgs.x > 1u)
@@ -4733,6 +4754,70 @@ kernel void qwen4_index_bt8_shared_scores_yarn(
   qwen4_index_bt8_shared_scores_impl<true, false>(
       qk, q_weight, k_weight, raw, pooled, scores_u32, nullptr, nullptr,
       yarn_table, p, uint2(64u, 0u), tg_q, tg_new_pv, lane, sg, g, tgs);
+}
+
+// [MODEL:Qwen3.8-Flash-Next] WI6.8a: T=9..16 Shared Pooled-Key Indexer (0-ULP bit-exact, 16,384 B TG SRAM).
+[[max_total_threads_per_threadgroup(256)]]
+kernel void qwen4_index_bt16_shared_scores_kv_accel(
+    device const bfloat *qk, device const bfloat *q_weight,
+    device const bfloat *k_weight, device bfloat *raw, device bfloat *pooled,
+    device uint *scores_u32, device const uint *pages,
+    device atomic_uint *page_scores_u32, constant QsaParams &p,
+    constant uint2 &kv_cfg, uint lane [[thread_index_in_simdgroup]],
+    uint sg [[simdgroup_index_in_threadgroup]],
+    uint3 g [[threadgroup_position_in_grid]],
+    uint3 tgs [[threadgroups_per_grid]]) {
+  threadgroup bfloat tg_q[16 * 512];
+  qwen4_index_bt8_shared_scores_impl<false, true, 16u, 0u>(
+      qk, q_weight, k_weight, raw, pooled, scores_u32, pages, page_scores_u32,
+      nullptr, p, kv_cfg, tg_q, nullptr, lane, sg, g, tgs);
+}
+
+[[max_total_threads_per_threadgroup(256)]]
+kernel void qwen4_index_bt16_shared_scores_kv_accel_yarn(
+    device const bfloat *qk, device const bfloat *q_weight,
+    device const bfloat *k_weight, device bfloat *raw, device bfloat *pooled,
+    device uint *scores_u32, device const uint *pages,
+    device atomic_uint *page_scores_u32, device const uchar *yarn_table,
+    constant QsaParams &p, constant uint2 &kv_cfg,
+    uint lane [[thread_index_in_simdgroup]],
+    uint sg [[simdgroup_index_in_threadgroup]],
+    uint3 g [[threadgroup_position_in_grid]],
+    uint3 tgs [[threadgroups_per_grid]]) {
+  threadgroup bfloat tg_q[16 * 512];
+  qwen4_index_bt8_shared_scores_impl<true, true, 16u, 0u>(
+      qk, q_weight, k_weight, raw, pooled, scores_u32, pages, page_scores_u32,
+      yarn_table, p, kv_cfg, tg_q, nullptr, lane, sg, g, tgs);
+}
+
+[[max_total_threads_per_threadgroup(256)]]
+kernel void qwen4_index_bt16_shared_scores(
+    device const bfloat *qk, device const bfloat *q_weight,
+    device const bfloat *k_weight, device bfloat *raw, device bfloat *pooled,
+    device uint *scores_u32, constant QsaParams &p,
+    uint lane [[thread_index_in_simdgroup]],
+    uint sg [[simdgroup_index_in_threadgroup]],
+    uint3 g [[threadgroup_position_in_grid]],
+    uint3 tgs [[threadgroups_per_grid]]) {
+  threadgroup bfloat tg_q[16 * 512];
+  qwen4_index_bt8_shared_scores_impl<false, false, 16u, 0u>(
+      qk, q_weight, k_weight, raw, pooled, scores_u32, nullptr, nullptr,
+      nullptr, p, uint2(64u, 0u), tg_q, nullptr, lane, sg, g, tgs);
+}
+
+[[max_total_threads_per_threadgroup(256)]]
+kernel void qwen4_index_bt16_shared_scores_yarn(
+    device const bfloat *qk, device const bfloat *q_weight,
+    device const bfloat *k_weight, device bfloat *raw, device bfloat *pooled,
+    device uint *scores_u32, device const uchar *yarn_table,
+    constant QsaParams &p, uint lane [[thread_index_in_simdgroup]],
+    uint sg [[simdgroup_index_in_threadgroup]],
+    uint3 g [[threadgroup_position_in_grid]],
+    uint3 tgs [[threadgroups_per_grid]]) {
+  threadgroup bfloat tg_q[16 * 512];
+  qwen4_index_bt8_shared_scores_impl<true, false, 16u, 0u>(
+      qk, q_weight, k_weight, raw, pooled, scores_u32, nullptr, nullptr,
+      yarn_table, p, uint2(64u, 0u), tg_q, nullptr, lane, sg, g, tgs);
 }
 
 [[max_total_threads_per_threadgroup(32)]]
@@ -6242,7 +6327,10 @@ __attribute__((always_inline)) inline void qsa_mma_store_o_row8(
   simdgroup_store(r7, &out8[base + 56u], 256ul, ulong2(0ul, 0ul), false);
 }
 
-template <uint KV_MODE, bool SELF_MERGE, bool FP32_PARTIAL = false>
+// [MODEL:Qwen3.8-Flash-Next] Stage 6 (WI6.6a): optional GridOrderTFirst=true (`g.x = token`, `g.y = split * tgs_per_tok + rem`)
+// to co-locate TGs sharing the same `(split, kvh)` KV slice across tokens in SLC/L2.
+template <uint KV_MODE, bool SELF_MERGE, bool FP32_PARTIAL = false,
+          bool GridOrderTFirst = false>
 __attribute__((always_inline)) inline void qsa_attention_gqa12_mma_hd256_core(
     device const bfloat *q, device const bfloat *gate, device const uchar *kc,
     device const uchar *vc, device bfloat *out,
@@ -6259,16 +6347,28 @@ __attribute__((always_inline)) inline void qsa_attention_gqa12_mma_hd256_core(
   const uint gqa = p.query_heads / p.key_value_heads;
   const uint gqa_groups_per_kv = (gqa + 11u) / 12u;
   const uint tgs_per_tok = p.key_value_heads * gqa_groups_per_kv;
-  const uint base_id = g.y;
-  const uint t = base_id / tgs_per_tok;
-  if (t >= p.tokens)
-    return;
-  const uint split = g.x;
   const uint split_count = max(1u, qsa.split_count);
-  if (split >= split_count)
-    return;
-
-  const uint rem = base_id - t * tgs_per_tok;
+  uint t = 0u;
+  uint split = 0u;
+  uint rem = 0u;
+  if (GridOrderTFirst) {
+    t = g.x;
+    if (t >= p.tokens)
+      return;
+    split = g.y / tgs_per_tok;
+    if (split >= split_count)
+      return;
+    rem = g.y - split * tgs_per_tok;
+  } else {
+    const uint base_id = g.y;
+    t = base_id / tgs_per_tok;
+    if (t >= p.tokens)
+      return;
+    split = g.x;
+    if (split >= split_count)
+      return;
+    rem = base_id - t * tgs_per_tok;
+  }
   const uint kvh = rem / gqa_groups_per_kv;
   const uint sub = rem - kvh * gqa_groups_per_kv;
   const uint kv_head_end = (kvh + 1u) * gqa;
@@ -6567,7 +6667,7 @@ __attribute__((always_inline)) inline void qsa_attention_gqa12_mma_hd256_core(
   const uint e_active_splits = tg.meta[1];
   const uint e_head0 = tg.meta[2];
   const uint e_t = tg.meta[3];
-  const uint e_split = g.x;
+  const uint e_split = GridOrderTFirst ? (g.y / tgs_per_tok) : g.x;
   const uint e_split_count = max(1u, qsa.split_count);
 
   // 2-Pass Split-Partial Epilogue (ZERO cross-TG atomics, ZERO seq_cst fences;
@@ -6902,6 +7002,24 @@ kernel void qwen4_sparse_attention_gqa12_mma_split_partial_affine4_planar_hd256(
     uint3 g [[threadgroup_position_in_grid]]) {
   threadgroup QsaMmaTgShared<2u> tg;
   qsa_attention_gqa12_mma_hd256_core<2u, false>(
+      q, nullptr, kc, vc, nullptr, partial_max, partial_sum, partial_output,
+      nullptr, nullptr, nullptr, nullptr, pages, selected, p, qsa, tg, tid,
+      lane, sg, g);
+}
+
+// [MODEL:Qwen3.8-Flash-Next] Stage 6 (WI6.6a): Token-first GridOrder=2 (4-SG, 128 thr/TG, Affine4 planar)
+[[max_total_threads_per_threadgroup(128)]]
+kernel void qwen4_sparse_attention_gqa12_mma_split_partial_affine4_planar_go2_hd256(
+    device const bfloat *q, device const uchar *kc, device const uchar *vc,
+    device float *partial_max, device float *partial_sum,
+    device half *partial_output, device const uint *pages,
+    device const uint *selected, constant QfPagedAttentionParams &p,
+    constant QsaSplitParams &qsa, uint tid [[thread_index_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]],
+    uint sg [[simdgroup_index_in_threadgroup]],
+    uint3 g [[threadgroup_position_in_grid]]) {
+  threadgroup QsaMmaTgShared<2u> tg;
+  qsa_attention_gqa12_mma_hd256_core<2u, false, false, true>(
       q, nullptr, kc, vc, nullptr, partial_max, partial_sum, partial_output,
       nullptr, nullptr, nullptr, nullptr, pages, selected, p, qsa, tg, tid,
       lane, sg, g);
@@ -8436,6 +8554,73 @@ kernel void qwen4_index_bt8_shared_scores_kv_accel_delta_yarn(
   qwen4_index_bt8_shared_scores_impl<true, true>(
       qk, q_weight, k_weight, raw, pooled, scores_u32, pages, page_scores_u32,
       yarn_table, pd.base, kv_cfg, tg_q, tg_new_pv, lane, sg, g, tgs,
+      pd.rope_delta);
+}
+
+[[max_total_threads_per_threadgroup(256)]]
+kernel void qwen4_index_bt16_shared_scores_delta(
+    device const bfloat *qk, device const bfloat *q_weight,
+    device const bfloat *k_weight, device bfloat *raw, device bfloat *pooled,
+    device uint *scores_u32, constant QsaParamsDelta &pd,
+    uint lane [[thread_index_in_simdgroup]],
+    uint sg [[simdgroup_index_in_threadgroup]],
+    uint3 g [[threadgroup_position_in_grid]],
+    uint3 tgs [[threadgroups_per_grid]]) {
+  threadgroup bfloat tg_q[16 * 512];
+  qwen4_index_bt8_shared_scores_impl<false, false, 16u, 0u>(
+      qk, q_weight, k_weight, raw, pooled, scores_u32, nullptr, nullptr,
+      nullptr, pd.base, uint2(64u, 0u), tg_q, nullptr, lane, sg, g, tgs,
+      pd.rope_delta);
+}
+
+[[max_total_threads_per_threadgroup(256)]]
+kernel void qwen4_index_bt16_shared_scores_delta_yarn(
+    device const bfloat *qk, device const bfloat *q_weight,
+    device const bfloat *k_weight, device bfloat *raw, device bfloat *pooled,
+    device uint *scores_u32, device const uchar *yarn_table,
+    constant QsaParamsDelta &pd, uint lane [[thread_index_in_simdgroup]],
+    uint sg [[simdgroup_index_in_threadgroup]],
+    uint3 g [[threadgroup_position_in_grid]],
+    uint3 tgs [[threadgroups_per_grid]]) {
+  threadgroup bfloat tg_q[16 * 512];
+  qwen4_index_bt8_shared_scores_impl<true, false, 16u, 0u>(
+      qk, q_weight, k_weight, raw, pooled, scores_u32, nullptr, nullptr,
+      yarn_table, pd.base, uint2(64u, 0u), tg_q, nullptr, lane, sg, g, tgs,
+      pd.rope_delta);
+}
+
+[[max_total_threads_per_threadgroup(256)]]
+kernel void qwen4_index_bt16_shared_scores_kv_accel_delta(
+    device const bfloat *qk, device const bfloat *q_weight,
+    device const bfloat *k_weight, device bfloat *raw, device bfloat *pooled,
+    device uint *scores_u32, device const uint *pages,
+    device atomic_uint *page_scores_u32, constant QsaParamsDelta &pd,
+    constant uint2 &kv_cfg, uint lane [[thread_index_in_simdgroup]],
+    uint sg [[simdgroup_index_in_threadgroup]],
+    uint3 g [[threadgroup_position_in_grid]],
+    uint3 tgs [[threadgroups_per_grid]]) {
+  threadgroup bfloat tg_q[16 * 512];
+  qwen4_index_bt8_shared_scores_impl<false, true, 16u, 0u>(
+      qk, q_weight, k_weight, raw, pooled, scores_u32, pages, page_scores_u32,
+      nullptr, pd.base, kv_cfg, tg_q, nullptr, lane, sg, g, tgs,
+      pd.rope_delta);
+}
+
+[[max_total_threads_per_threadgroup(256)]]
+kernel void qwen4_index_bt16_shared_scores_kv_accel_delta_yarn(
+    device const bfloat *qk, device const bfloat *q_weight,
+    device const bfloat *k_weight, device bfloat *raw, device bfloat *pooled,
+    device uint *scores_u32, device const uint *pages,
+    device atomic_uint *page_scores_u32, device const uchar *yarn_table,
+    constant QsaParamsDelta &pd, constant uint2 &kv_cfg,
+    uint lane [[thread_index_in_simdgroup]],
+    uint sg [[simdgroup_index_in_threadgroup]],
+    uint3 g [[threadgroup_position_in_grid]],
+    uint3 tgs [[threadgroups_per_grid]]) {
+  threadgroup bfloat tg_q[16 * 512];
+  qwen4_index_bt8_shared_scores_impl<true, true, 16u, 0u>(
+      qk, q_weight, k_weight, raw, pooled, scores_u32, pages, page_scores_u32,
+      yarn_table, pd.base, kv_cfg, tg_q, nullptr, lane, sg, g, tgs,
       pd.rope_delta);
 }
 

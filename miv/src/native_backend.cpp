@@ -12,6 +12,7 @@
 #include <algorithm>
 #if defined(__APPLE__)
 #include <dispatch/dispatch.h>
+#include <sys/sysctl.h>
 #endif
 #include <array>
 #include <bit>
@@ -722,6 +723,91 @@ resolve_external_mtp_artifact_path(const LoadOptions &options) {
     return std::filesystem::path(it->second);
   }
   return std::nullopt;
+}
+
+std::optional<std::filesystem::path>
+resolve_explicit_external_engram_artifact_path(const LoadOptions &options) {
+  if (const auto it = options.path_overrides.find("engram_artifact");
+      it != options.path_overrides.end() && !it->second.empty()) {
+    return std::filesystem::path(it->second);
+  }
+  if (const auto it = options.path_overrides.find("engram_artifact_path");
+      it != options.path_overrides.end() && !it->second.empty()) {
+    return std::filesystem::path(it->second);
+  }
+  return std::nullopt;
+}
+
+std::optional<std::filesystem::path>
+find_sibling_engram_artifact_path(const std::filesystem::path &artifact_path,
+                                  const std::filesystem::path &model_dir) {
+  std::error_code ec;
+  const std::array<std::filesystem::path, 2> dirs{artifact_path.parent_path(),
+                                                  model_dir};
+  static constexpr std::array<const char *, 14> kPreferredEngramNames = {
+      "engram.miv",     "engram.omlxm5",
+      "engram_q6.miv",  "engram-q6.miv",  "engram_q6.omlxm5",  "engram-q6.omlxm5",
+      "engram_fp8.miv", "engram-fp8.miv", "engram_fp8.omlxm5", "engram-fp8.omlxm5",
+      "engram_q4.miv",  "engram-q4.miv",  "engram_q4.omlxm5",  "engram-q4.omlxm5",
+  };
+  for (const auto &dir : dirs) {
+    if (dir.empty()) {
+      continue;
+    }
+    for (const char *name : kPreferredEngramNames) {
+      const auto cand = dir / name;
+      if (std::filesystem::is_regular_file(cand, ec)) {
+        return cand;
+      }
+    }
+    std::vector<std::filesystem::path> extra;
+    for (const auto &entry : std::filesystem::directory_iterator(dir, ec)) {
+      if (!entry.is_regular_file(ec)) {
+        continue;
+      }
+      const auto ext = entry.path().extension().string();
+      if (ext != ".miv" && ext != ".omlxm5") {
+        continue;
+      }
+      const auto fname = entry.path().filename().string();
+      if (fname.starts_with("engram_") || fname.starts_with("engram-")) {
+        extra.push_back(entry.path());
+      }
+    }
+    if (!extra.empty()) {
+      std::sort(extra.begin(), extra.end());
+      return extra.front();
+    }
+  }
+  return std::nullopt;
+}
+
+std::optional<std::filesystem::path>
+find_sibling_mtp_artifact_path(const std::filesystem::path &artifact_path,
+                               const std::filesystem::path &model_dir) {
+  std::error_code ec;
+  const std::array<std::filesystem::path, 2> dirs{artifact_path.parent_path(),
+                                                  model_dir};
+  for (const auto &dir : dirs) {
+    if (dir.empty()) {
+      continue;
+    }
+    for (const char *name : {"mtp.miv", "mtp.omlxm5"}) {
+      const auto cand = dir / name;
+      if (std::filesystem::is_regular_file(cand, ec)) {
+        return cand;
+      }
+    }
+  }
+  return std::nullopt;
+}
+
+bool has_ple_ngram_weights(const ArtifactModel &artifact) {
+  return std::any_of(artifact.objects().begin(), artifact.objects().end(),
+                     [](const ArtifactObject &obj) {
+                       return classify_model_component(obj.name) ==
+                              ModelComponent::ple_ngram;
+                     });
 }
 
 bool resolve_mtp_enabled(const LoadOptions &options, bool has_embedded_mtp,
@@ -1520,8 +1606,12 @@ public:
     }
     const bool speculative =
         options.speculative.backend == SpeculativeBackend::dflash2;
-    const auto ext_mtp_path = resolve_external_mtp_artifact_path(options);
+    auto ext_mtp_path = resolve_external_mtp_artifact_path(options);
     const bool embedded_mtp_present = has_mtp_weights(*artifact);
+    if (!ext_mtp_path.has_value() && !embedded_mtp_present && !speculative &&
+        options.speculative.backend == SpeculativeBackend::mtp) {
+      ext_mtp_path = find_sibling_mtp_artifact_path(artifact_path, model_dir);
+    }
     bool mtp_enabled = resolve_mtp_enabled(
         options, embedded_mtp_present, ext_mtp_path.has_value(), speculative);
     const std::uint32_t default_mtp_draft_tokens =
@@ -1554,6 +1644,30 @@ public:
           *ext_mtp_artifact, context,
           {.components = {ModelComponent::mtp},
            .require_verified_payload = false}));
+    }
+
+    std::optional<ArtifactModel> ext_engram_artifact;
+    std::optional<ModelMaterializationPlan> ext_engram_materialization;
+    std::string ext_engram_filename = "embedded";
+    if (config.is_qwen4_exp && !config.ple_layer_ids.empty()) {
+      auto ext_engram_path =
+          resolve_explicit_external_engram_artifact_path(options);
+      if (!ext_engram_path.has_value() && !has_ple_ngram_weights(*artifact)) {
+        ext_engram_path =
+            find_sibling_engram_artifact_path(artifact_path, model_dir);
+      }
+      if (ext_engram_path.has_value()) {
+        ext_engram_filename = ext_engram_path->filename().string();
+        ext_engram_artifact.emplace(ArtifactModel::open(*ext_engram_path, false));
+        if (!has_ple_ngram_weights(*ext_engram_artifact)) {
+          throw std::invalid_argument(
+              "engram_artifact contains no ModelComponent::ple_ngram weights");
+        }
+        ext_engram_materialization.emplace(plan_model_materialization(
+            *ext_engram_artifact, context,
+            {.components = {ModelComponent::ple_ngram},
+             .require_verified_payload = false}));
+      }
     }
 
     const auto silicon_tuning = resolve_silicon_tuning(context);
@@ -1896,7 +2010,9 @@ public:
         max_context, false, config.num_experts > 1, workspace_mode,
         qwen_allow_8k_prefill_workspace(config, phys_mem_override_bytes));
     this->primary_ws_rows = primary_ws_rows;
-    layers = build_qwen_layer_catalog(*artifact, config, max_context, 64);
+    layers = build_qwen_layer_catalog(
+        *artifact, config, max_context, 64,
+        ext_engram_artifact ? &*ext_engram_artifact : nullptr);
     {
       std::uint32_t emb_obj = UINT32_MAX;
       std::uint32_t head_obj = UINT32_MAX;
@@ -2467,12 +2583,42 @@ public:
       }
       if (any_ple_in_artifact) {
         effective_ple_residency = any_ple_selected ? "resident" : "mmap";
+      } else if (ext_engram_materialization.has_value()) {
+        std::uint64_t physical = phys_mem_override_bytes;
+        if (physical == 0) {
+#if defined(__APPLE__)
+          std::size_t size = sizeof(physical);
+          ::sysctlbyname("hw.memsize", &physical, &size, nullptr, 0);
+#endif
+        }
+        const std::uint64_t base_plus_overhead =
+            (ple_runtime_overhead_bytes <=
+             std::numeric_limits<std::uint64_t>::max() -
+                 planned_weights.resident_bytes)
+                ? (planned_weights.resident_bytes + ple_runtime_overhead_bytes)
+                : std::numeric_limits<std::uint64_t>::max();
+        const bool select_ext_ple = resolve_auto_ple_residency({
+            .physical_memory_bytes = physical,
+            .available_uma_budget_bytes = effective_ple_uma_budget,
+            .base_model_and_runtime_bytes = base_plus_overhead,
+            .ple_table_bytes = ext_engram_materialization->resident_bytes,
+            .max_concurrency = std::uint32_t(options.max_concurrency),
+            .max_context = max_context,
+            .peer_model_count = peer_model_count,
+            .high_watermark_ratio = ple_hwm_ratio,
+        });
+        effective_ple_residency = select_ext_ple ? "resident" : "mmap";
       }
     }
 
+    std::uint64_t ext_engram_resident_bytes =
+        (ext_engram_materialization.has_value() &&
+         effective_ple_residency == "resident")
+            ? ext_engram_materialization->resident_bytes
+            : 0ULL;
     auto base_budget = qwen_load_budget(
-        planned_weights.resident_bytes + companion_weights +
-            vision_weight_est_bytes + est_lora_bytes,
+        planned_weights.resident_bytes + ext_engram_resident_bytes +
+            companion_weights + vision_weight_est_bytes + est_lora_bytes,
         memory, effective_ws_limit, context.current_allocated_bytes());
     std::uint64_t base_required_bytes =
         base_budget.required_bytes +
@@ -2481,15 +2627,9 @@ public:
     if (options.ple_residency == "auto" &&
         effective_ple_residency == "resident" &&
         base_required_bytes > base_budget.available_bytes) {
-      auto mmap_weights = plan_model_materialization(
-          *artifact, context,
-          {.components = main_components,
-           .require_verified_payload = false,
-           .ple_residency = "mmap",
-           .memory_budget_bytes = per_model_budget_bytes});
-      if (mmap_weights.resident_bytes < planned_weights.resident_bytes) {
+      if (ext_engram_resident_bytes > 0ULL) {
         effective_ple_residency = "mmap";
-        planned_weights = std::move(mmap_weights);
+        ext_engram_resident_bytes = 0ULL;
         base_budget = qwen_load_budget(
             planned_weights.resident_bytes + companion_weights +
                 vision_weight_est_bytes + est_lora_bytes,
@@ -2498,6 +2638,25 @@ public:
             base_budget.required_bytes +
             std::uint64_t(options.max_concurrency - 1) *
                 base_budget.runtime_reserve_bytes;
+      } else {
+        auto mmap_weights = plan_model_materialization(
+            *artifact, context,
+            {.components = main_components,
+             .require_verified_payload = false,
+             .ple_residency = "mmap",
+             .memory_budget_bytes = per_model_budget_bytes});
+        if (mmap_weights.resident_bytes < planned_weights.resident_bytes) {
+          effective_ple_residency = "mmap";
+          planned_weights = std::move(mmap_weights);
+          base_budget = qwen_load_budget(
+              planned_weights.resident_bytes + companion_weights +
+                  vision_weight_est_bytes + est_lora_bytes,
+              memory, effective_ws_limit, context.current_allocated_bytes());
+          base_required_bytes =
+              base_budget.required_bytes +
+              std::uint64_t(options.max_concurrency - 1) *
+                  base_budget.runtime_reserve_bytes;
+        }
       }
     }
 
@@ -2566,8 +2725,8 @@ public:
         }
         append_qwen4_hc_and_batch_workspaces(memory);
         base_budget = qwen_load_budget(
-            planned_weights.resident_bytes + companion_weights +
-                vision_weight_est_bytes + est_lora_bytes,
+            planned_weights.resident_bytes + ext_engram_resident_bytes +
+                companion_weights + vision_weight_est_bytes + est_lora_bytes,
             memory, effective_ws_limit, context.current_allocated_bytes());
         base_required_bytes =
             base_budget.required_bytes +
@@ -2789,8 +2948,8 @@ public:
     if (memory.largest_buffer_bytes > context.capabilities().max_buffer_length)
       throw std::invalid_argument("Qwen planned buffer exceeds device limit");
     auto budget = qwen_load_budget(
-        planned_weights.resident_bytes + companion_weights +
-            vision_weight_est_bytes + est_lora_bytes,
+        planned_weights.resident_bytes + ext_engram_resident_bytes +
+            companion_weights + vision_weight_est_bytes + est_lora_bytes,
         memory, effective_ws_limit, context.current_allocated_bytes());
     budget.required_bytes +=
         std::uint64_t(options.max_concurrency - 1) *
@@ -2800,15 +2959,9 @@ public:
     if ((!budget.fits || budget.required_bytes > final_uma_avail) &&
         options.ple_residency == "auto" &&
         effective_ple_residency != "mmap") {
-      auto mmap_weights = plan_model_materialization(
-          *artifact, context,
-          {.components = main_components,
-           .require_verified_payload = false,
-           .ple_residency = "mmap",
-           .memory_budget_bytes = per_model_budget_bytes});
-      if (mmap_weights.resident_bytes < planned_weights.resident_bytes) {
+      if (ext_engram_resident_bytes > 0ULL) {
         effective_ple_residency = "mmap";
-        planned_weights = std::move(mmap_weights);
+        ext_engram_resident_bytes = 0ULL;
         budget = qwen_load_budget(
             planned_weights.resident_bytes + companion_weights +
                 vision_weight_est_bytes + est_lora_bytes,
@@ -2817,6 +2970,25 @@ public:
             std::uint64_t(options.max_concurrency - 1) *
             budget.runtime_reserve_bytes;
         budget.fits = budget.required_bytes <= budget.available_bytes;
+      } else {
+        auto mmap_weights = plan_model_materialization(
+            *artifact, context,
+            {.components = main_components,
+             .require_verified_payload = false,
+             .ple_residency = "mmap",
+             .memory_budget_bytes = per_model_budget_bytes});
+        if (mmap_weights.resident_bytes < planned_weights.resident_bytes) {
+          effective_ple_residency = "mmap";
+          planned_weights = std::move(mmap_weights);
+          budget = qwen_load_budget(
+              planned_weights.resident_bytes + companion_weights +
+                  vision_weight_est_bytes + est_lora_bytes,
+              memory, effective_ws_limit, context.current_allocated_bytes());
+          budget.required_bytes +=
+              std::uint64_t(options.max_concurrency - 1) *
+              budget.runtime_reserve_bytes;
+          budget.fits = budget.required_bytes <= budget.available_bytes;
+        }
       }
     }
     if (!budget.fits && mtp_enabled) {
@@ -2849,7 +3021,8 @@ public:
                                       .ple_residency = effective_ple_residency,
                                       .memory_budget_bytes = per_model_budget_bytes});
       budget = qwen_load_budget(
-          ar_weights.resident_bytes + vision_weight_est_bytes + est_lora_bytes,
+          ar_weights.resident_bytes + ext_engram_resident_bytes +
+              vision_weight_est_bytes + est_lora_bytes,
           memory, effective_ws_limit, context.current_allocated_bytes());
       budget.required_bytes +=
           std::uint64_t(options.max_concurrency - 1) *
@@ -2877,10 +3050,17 @@ public:
     }
 
     const LoadProgressTracker progress_tracker(options.progress_callback);
-    const bool has_companion_artifact =
+    const bool has_resident_engram =
+        ext_engram_artifact.has_value() && effective_ple_residency == "resident";
+    const bool has_spec_or_mtp =
         speculative || (mtp_enabled && ext_mtp_artifact.has_value());
-    const double verify_end = has_companion_artifact ? 0.44 : 0.48;
-    const double upload_end = has_companion_artifact ? 0.86 : 0.92;
+    const bool has_companion_artifact = has_resident_engram || has_spec_or_mtp;
+    const double verify_end = has_resident_engram
+                                  ? (has_spec_or_mtp ? 0.36 : 0.38)
+                                  : (has_spec_or_mtp ? 0.44 : 0.48);
+    const double upload_end = has_resident_engram
+                                  ? (has_spec_or_mtp ? 0.72 : 0.74)
+                                  : (has_spec_or_mtp ? 0.86 : 0.92);
     progress_tracker.emit_phase("preparing", 0,
                                 artifact->summary().payload_bytes, 0.02);
     artifact->verify_payload(
@@ -2929,6 +3109,31 @@ public:
                                 main_upload_bytes,
                                 has_companion_artifact ? 0.88 : 0.94);
     const auto model_digest = execution_artifact_digest(*artifact);
+    std::string ext_engram_digest;
+    if (ext_engram_artifact.has_value()) {
+      if (has_resident_engram) {
+        const double e_verify_end = has_spec_or_mtp ? 0.79 : 0.82;
+        const double e_upload_end = has_spec_or_mtp ? 0.87 : 0.92;
+        ext_engram_artifact->verify_payload(progress_tracker.make_byte_callback(
+            "engram_verifying", upload_end, e_verify_end));
+        engram_external_weights = materialize_model(
+            *ext_engram_artifact,
+            plan_model_materialization(
+                *ext_engram_artifact, context,
+                {.components = {ModelComponent::ple_ngram},
+                 .require_verified_payload = true}),
+            context,
+            progress_tracker.make_byte_callback("engram_uploading",
+                                                e_verify_end, e_upload_end));
+        progress_tracker.emit_phase("initializing", main_upload_bytes,
+                                    main_upload_bytes,
+                                    has_spec_or_mtp ? 0.88 : 0.94);
+      }
+      ext_engram_digest =
+          execution_artifact_manifest_digest(*ext_engram_artifact);
+      ext_engram_artifact.reset();
+    }
+    engram_artifact_filename = ext_engram_filename;
     artifact_file_path = artifact->path();
     artifact_summary = artifact->summary();
     if (vision_weight_est_bytes > 0ULL) {
@@ -3021,7 +3226,8 @@ public:
         enable_m4_short_routes, diagnostic_route, enable_attention_split,
         slot_batch_enabled, moe_route, lin_policy, sampling_contract,
         attn_policy, false, slot_kv_dtype, nullptr, enable_flash_nax_prefill,
-        shared_kv_pages, merged_lora, bypass_lora, primary_prefill_opts);
+        shared_kv_pages, merged_lora, bypass_lora, primary_prefill_opts,
+        engram_external_weights.valid() ? &engram_external_weights : nullptr);
     kv_accel_resolution = program->kv_accel_resolution();
     kv_arch_adapter_name = std::string(program->kv_arch_adapter().name());
     if (kv_accel_resolution.p1_actkv_enabled) {
@@ -3160,7 +3366,8 @@ public:
           slot_batch_enabled, slot_moe_override, lin_policy, sampling_contract,
           attn_policy, false, slot_kv_dtype, program.get(),
           enable_flash_nax_prefill, 0U, merged_lora, bypass_lora,
-          secondary_prefill_opts);
+          secondary_prefill_opts,
+          engram_external_weights.valid() ? &engram_external_weights : nullptr);
       if (slot_speculative) {
         if (slot_gpu_verify)
           slot.verifier = std::make_unique<TargetGpuVerifier>(
@@ -3210,6 +3417,11 @@ public:
 
     disable_spec_chain = []() noexcept {
       const char *v = std::getenv("OMLX_M5_DISABLE_SPEC_CHAIN");
+      return v != nullptr &&
+             (std::string_view(v) == "1" || std::string_view(v) == "true");
+    }();
+    disable_ple_async_chain = []() noexcept {
+      const char *v = std::getenv("OMLX_M5_DISABLE_PLE_ASYNC_CHAIN");
       return v != nullptr &&
              (std::string_view(v) == "1" || std::string_view(v) == "true");
     }();
@@ -3460,6 +3672,9 @@ public:
       execution_fields.emplace("mtp_draft_tokens",
                                std::to_string(mtp_draft_tokens));
     }
+    if (!ext_engram_digest.empty()) {
+      execution_fields.emplace("engram", ext_engram_digest);
+    }
     if (loaded_lora.has_value()) {
       execution_fields.emplace("lora", loaded_lora->fingerprint);
       execution_fields.emplace("lora_mode", effective_lora_mode);
@@ -3699,7 +3914,8 @@ public:
 
     if (gpu_arbiter != nullptr) {
       const std::uint64_t resident_w =
-          planned_weights.resident_bytes + companion_weights;
+          planned_weights.resident_bytes + ext_engram_resident_bytes +
+          companion_weights;
       std::uint64_t active_w = resident_w;
       if (config.num_experts > 0 && config.num_experts_per_token > 0) {
         const double frac =
@@ -4722,7 +4938,9 @@ public:
   std::string companion_id;
   MetalContext context;
   QwenModelConfig config;
-  MaterializedModel weights, draft_weights, mtp_external_weights;
+  MaterializedModel weights, draft_weights, mtp_external_weights,
+      engram_external_weights;
+  std::string engram_artifact_filename = "embedded";
   QwenLayerCatalog layers;
   std::unique_ptr<QwenForward> program;
   std::unique_ptr<DFlashForward> draft;
@@ -4840,9 +5058,12 @@ private:
     if (!config.is_qwen4_exp)
       return false;
     for (const auto &layer : layers.layers()) {
-      if (layer.ple && !layer.ple->shards.empty() &&
-          !weights.has_object(layer.ple->shards.front().object_id)) {
-        return true;
+      if (layer.ple && !layer.ple->shards.empty()) {
+        const MaterializedModel &ple_w =
+            layer.ple->from_external_engram ? engram_external_weights : weights;
+        if (!ple_w.valid() || !ple_w.has_object(layer.ple->shards.front().object_id)) {
+          return true;
+        }
       }
     }
     return false;
@@ -4885,6 +5106,7 @@ private:
   std::vector<std::optional<SpecBridgeProfile>> slot_spec_bridges;
   std::vector<std::optional<SlotTreeBridge>> slot_tree_bridges;
   bool disable_spec_chain = false;
+  bool disable_ple_async_chain = false;
   std::shared_ptr<GpuExecutionArbiter> gpu_arbiter;
   std::uint32_t gpu_arbiter_client_id = 0;
   bool gpu_arbiter_active = false;
@@ -11327,11 +11549,13 @@ private:
          request_.grammar_constraint != nullptr ||
          controls_->needs_intervention_within(k + 1U));
     auto *bridge = owner_.spec_bridge_at(slot_);
+    const bool ple_async_chain =
+        ple_staging_needed && !owner_.disable_ple_async_chain;
     const bool can_chain_spec =
         owner_.active_occupied_count() == 1U && k > 0U && !cpu_sel &&
-        !has_controls && !ple_staging_needed && verifier() != nullptr &&
-        verifier()->can_enqueue_select(true) &&
-        program().can_enqueue_verify(k + 1U) &&
+        !has_controls && (!ple_staging_needed || ple_async_chain) &&
+        verifier() != nullptr && verifier()->can_enqueue_select(true) &&
+        program().can_enqueue_verify(k + 1U, ple_async_chain) &&
         (sampling_.temperature <= 0.0F || eff_top_k <= 64U) &&
         !owner_.disable_spec_chain && bridge != nullptr &&
         bridge->profile.icb.has_value();
@@ -11364,7 +11588,8 @@ private:
       MetalIcbProfile *verify_icb = cost.measure(RoundCostRecorder::verify, [&] {
         return with_page_pressure([&] {
           return program().prepare_verify_gpu_tokens(width, sampling_,
-                                                     &qwen_cap);
+                                                     &qwen_cap,
+                                                     ple_async_chain);
         });
       });
       struct VerifyAbortGuard {
@@ -11399,16 +11624,40 @@ private:
       const bool commit_other =
           std::exchange(deferred_commit_other_timed_, false);
       const double pt_sub0 = pt_on ? phase_timing::now_us() : 0.0;
-      auto batch_sub =
-          (commit_icb != nullptr)
-              ? owner_.context.replay_icb_batch(
-                    std::array<MetalIcbProfile *, 5>{
-                        commit_icb, draft_prep.icb, &(*bridge->profile.icb),
-                        verify_icb, select_prep.icb})
-              : owner_.context.replay_icb_batch(
-                    std::array<MetalIcbProfile *, 4>{
-                        draft_prep.icb, &(*bridge->profile.icb), verify_icb,
-                        select_prep.icb});
+      MetalSubmission batch_sub{};
+      if (ple_async_chain) {
+        const std::uint32_t ple_split_idx =
+            program().prepared_verify_ple_split_index().value_or(0U);
+        std::array<MetalIcbProfile *, 3> pre_arr{};
+        std::size_t pre_count = 0U;
+        if (commit_icb != nullptr) {
+          pre_arr[pre_count++] = commit_icb;
+        }
+        pre_arr[pre_count++] = draft_prep.icb;
+        pre_arr[pre_count++] = &(*bridge->profile.icb);
+        std::array<MetalIcbProfile *, 1> post_arr{select_prep.icb};
+        auto &prog_ref = program();
+        batch_sub = owner_.context.replay_icb_batch_with_async_host_stage(
+            std::span<MetalIcbProfile *const>(pre_arr.data(), pre_count),
+            *verify_icb, ple_split_idx, post_arr, [&]() {
+              prog_ref.stage_ple_from_gpu_tokens(width, verify_pos);
+            });
+        {
+          std::scoped_lock lock(backend_.stats_mutex_);
+          ++backend_.backend_stats_.spec_ple_async_chain_rounds;
+        }
+      } else {
+        batch_sub =
+            (commit_icb != nullptr)
+                ? owner_.context.replay_icb_batch(
+                      std::array<MetalIcbProfile *, 5>{
+                          commit_icb, draft_prep.icb, &(*bridge->profile.icb),
+                          verify_icb, select_prep.icb})
+                : owner_.context.replay_icb_batch(
+                      std::array<MetalIcbProfile *, 4>{
+                          draft_prep.icb, &(*bridge->profile.icb), verify_icb,
+                          select_prep.icb});
+      }
       const double pt_sub1 = pt_on ? phase_timing::now_us() : 0.0;
       flush_in_flight_commit();
       const double pt_flush1 = pt_on ? phase_timing::now_us() : 0.0;
@@ -14941,9 +15190,36 @@ void NativeBackend::populate_stats(StatsReport &stats) const {
       const auto &table = *layer.ple;
       const auto bytes = table.shards.back().end_row * table.row_bytes(),
                  rows = table.rows_read();
+      const MaterializedModel &ple_w =
+          table.from_external_engram ? ar_program_->engram_external_weights
+                                     : ar_program_->weights;
       const bool resident =
-          ar_program_->weights.has_object(table.shards.front().object_id);
+          ple_w.valid() && ple_w.has_object(table.shards.front().object_id);
       stats.ple_residency_effective = resident ? "resident" : "mmap";
+      if (stats.ple_format.empty()) {
+        switch (table.row_format) {
+        case PleNgramTable::PleRowFormat::RowInterleavedQ6:
+          stats.ple_format = "q6";
+          break;
+        case PleNgramTable::PleRowFormat::RowInterleavedQ4:
+          stats.ple_format = "q4";
+          break;
+        case PleNgramTable::PleRowFormat::RowInterleavedFp8:
+          stats.ple_format = "fp8";
+          break;
+        case PleNgramTable::PleRowFormat::Split3Q8:
+          stats.ple_format = "q8";
+          break;
+        case PleNgramTable::PleRowFormat::Split3Q4:
+          stats.ple_format = "q4_split3";
+          break;
+        }
+      }
+      if (stats.ple_artifact_file.empty()) {
+        stats.ple_artifact_file = table.from_external_engram
+                                      ? ar_program_->engram_artifact_filename
+                                      : std::string("embedded");
+      }
       stats.ple_table_bytes += bytes;
       stats.ple_resident_bytes += resident ? bytes : 0;
       stats.ple_rows_read += rows;
@@ -15029,6 +15305,8 @@ void NativeBackend::populate_stats(StatsReport &stats) const {
   stats.fallback_reason = backend_stats_.fallback_reason;
   stats.spec_search_gated_rounds = backend_stats_.spec_search_gated_rounds;
   stats.spec_search_probe_rounds = backend_stats_.spec_search_probe_rounds;
+  stats.spec_ple_async_chain_rounds =
+      backend_stats_.spec_ple_async_chain_rounds;
   stats.prefix_shared_hits = backend_stats_.prefix_shared_hits;
   stats.prefix_pinned_entries = backend_stats_.prefix_pinned_entries;
   stats.contended_prefill_chunks = backend_stats_.contended_prefill_chunks;

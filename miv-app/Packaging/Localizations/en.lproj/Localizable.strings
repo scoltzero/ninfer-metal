@@ -2240,10 +2240,19 @@
 "—" = "—";
 
 "settings.engram.storage" = "Engram storage";
-"settings.engram.detail" = "Applies to Qwen3.8-Flash-Next after reload. SSD mode reads N-gram rows on demand.";
+"settings.engram.detail" = "Applies to models with PLE Engram tables (e.g. Qwen3.8-Flash-Next / Qwen4) after reload. SSD mode reads N-gram rows on demand via zero-syscall mmap.";
 "settings.engram.auto" = "Automatic";
 "settings.engram.ssd" = "Read from SSD";
 "settings.engram.resident" = "Keep in unified memory";
+"settings.engram.artifact" = "Engram weight file";
+"settings.engram.artifact.detail" = "Optional override for companion Engram .miv file (e.g. switch between engram.miv and engram_q4.miv); leave empty to load the default engram.miv.";
+"settings.miv.ssd_offload.label" = "SSD Offload";
+"settings.miv.ssd_offload.detail" = "Read the Engram N-gram table on demand from SSD via zero-syscall mmap to free unified memory with near-zero slowdown; save and reload to apply.";
+"settings.miv.ssd_offload.restore_auto" = "Auto";
+"settings.engram.precision" = "Engram precision";
+"settings.engram.precision.detail" = "Automatically loads %@ by default (falls back automatically if only one precision file is present); save and reload to apply.%@";
+"models.active.phase.engram_verifying" = "Verifying Engram weights";
+"models.active.phase.engram_uploading" = "Loading Engram weights";
 
 "settings.miv.temp_route.section.title" = "Model Temperature Routing";
 "settings.miv.temp_route.section.sub" = "Automatically selects temperature by (Thinking × Tools) whenever a client omits explicit temperature.";

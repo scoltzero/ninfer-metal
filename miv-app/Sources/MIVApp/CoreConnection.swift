@@ -290,6 +290,8 @@ struct CoreModel: Decodable, Identifiable {
     let ropeYarnFactorEffective: Double?
     let ropeYarnActive: Bool?
     let kvPhysicalPoolPages, kvLogicalMaxPages: UInt64?
+    let pleResidencyEffective, pleFormat, pleArtifactFile: String?
+    let pleTableBytes, pleResidentBytes, pleRowsRead, pleReadBytes: UInt64?
     let reasoningEfforts: [String]?
     let capabilities: CoreModelCapabilities?
     /// In-flight requests per API key (from /health `models[].clients`).

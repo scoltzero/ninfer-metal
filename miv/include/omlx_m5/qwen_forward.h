@@ -429,7 +429,8 @@ public:
               std::uint32_t kv_pool_pages = 0,
               std::shared_ptr<const QwenMergedLoraOverrides> merged_lora = nullptr,
               std::shared_ptr<const QwenBypassLoraRuntime> bypass_lora = nullptr,
-              QwenPrefillOptions prefill_options = {});
+              QwenPrefillOptions prefill_options = {},
+              const MaterializedModel *engram_weights = nullptr);
   ~QwenForward();
   QwenForward(QwenForward &&) noexcept;
   QwenForward &operator=(QwenForward &&) noexcept;
@@ -519,7 +520,9 @@ public:
                                          const GpuSamplingOptions & = {},
                                          bool inspect_tensors = false,
                                          bool profile_stages = false);
-  [[nodiscard]] bool can_enqueue_verify(std::size_t count) const noexcept;
+  [[nodiscard]] bool
+  can_enqueue_verify(std::size_t count,
+                     bool allow_ple_staging = false) const noexcept;
   [[nodiscard]] MetalPendingSubmission
   enqueue_verify(std::span<const std::uint32_t> tokens,
                  const GpuSamplingOptions &sampling = {});
@@ -716,7 +719,11 @@ public:
   [[nodiscard]] MetalIcbProfile *
   prepare_verify_gpu_tokens(std::uint32_t count,
                             const GpuSamplingOptions &sampling = {},
-                            std::uint32_t *out_capacity = nullptr);
+                            std::uint32_t *out_capacity = nullptr,
+                            bool allow_ple_staging = false);
+  [[nodiscard]] std::optional<std::uint32_t>
+  prepared_verify_ple_split_index() const noexcept;
+  void stage_ple_from_gpu_tokens(std::uint32_t count, std::uint32_t position);
   [[nodiscard]] MetalIcbProfile *
   prepare_tree_verify_gpu_tokens(const GpuSamplingOptions &sampling = {},
                                  std::uint32_t *out_capacity = nullptr);

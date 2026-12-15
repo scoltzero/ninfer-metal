@@ -127,7 +127,14 @@ final class CoreServiceTests: XCTestCase {
             "rope_yarn_factor_effective": 4.0,
             "rope_yarn_active": true,
             "kv_physical_pool_pages": 320,
-            "kv_logical_max_pages": 16384
+            "kv_logical_max_pages": 16384,
+            "ple_residency_effective": "mmap",
+            "ple_format": "q6",
+            "ple_artifact_file": "engram.miv",
+            "ple_table_bytes": 44800000000,
+            "ple_resident_bytes": 0,
+            "ple_rows_read": 24,
+            "ple_read_bytes": 768
         }
         """#
         let model = try decoder.decode(CoreModel.self, from: Data(fullPayload.utf8))
@@ -147,6 +154,13 @@ final class CoreServiceTests: XCTestCase {
         XCTAssertEqual(model.ropeYarnActive, true)
         XCTAssertEqual(model.kvPhysicalPoolPages, 320)
         XCTAssertEqual(model.kvLogicalMaxPages, 16_384)
+        XCTAssertEqual(model.pleResidencyEffective, "mmap")
+        XCTAssertEqual(model.pleFormat, "q6")
+        XCTAssertEqual(model.pleArtifactFile, "engram.miv")
+        XCTAssertEqual(model.pleTableBytes, 44_800_000_000)
+        XCTAssertEqual(model.pleResidentBytes, 0)
+        XCTAssertEqual(model.pleRowsRead, 24)
+        XCTAssertEqual(model.pleReadBytes, 768)
 
         let fallbackPayload = #"""
         {
@@ -163,6 +177,9 @@ final class CoreServiceTests: XCTestCase {
         }
         """#
         let health = try decoder.decode(CoreHealth.self, from: Data(fallbackPayload.utf8))
+        XCTAssertNil(health.models?.first?.pleResidencyEffective)
+        XCTAssertNil(health.models?.first?.pleTableBytes)
+        XCTAssertNil(health.models?.first?.pleResidentBytes)
         let mla = try XCTUnwrap(health.models?.first)
         XCTAssertEqual(mla.kvArchAdapter, "mla_latent")
         XCTAssertEqual(mla.kvAccelMode, "actkv_lite")

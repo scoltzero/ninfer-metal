@@ -1,10 +1,13 @@
 #include "omlx_m5/artifact.h"
 #include "omlx_m5/layer_schedule.h"
+#include "omlx_m5/materialization.h"
 #include "omlx_m5/model_config.h"
 #include "omlx_m5/qwen4_ple.h"
+#include "omlx_m5/qwen_forward.h"
 #include "omlx_m5/qwen_memory.h"
 #include "omlx_m5/quantization.h"
 #include "affine_nax_cache.h"
+#include "native_backend.h"
 
 #import <Foundation/Foundation.h>
 #import <IOKit/IOKitLib.h>
@@ -19,9 +22,12 @@
 #include <cstdlib>
 #include <cstring>
 #include <filesystem>
+#include <fstream>
 #include <iostream>
 #include <stdexcept>
 #include <string>
+#include <string_view>
+#include <thread>
 #include <tuple>
 #include <vector>
 
@@ -6775,8 +6781,6 @@ void test_flash_next_hc_nax_bm8(MetalTest &m, const char *qwen_path) {
           auto act_ref = m.buffer(size_t(T) * R * 2u);
           auto inj_ref = m.buffer(size_t(T) * HC * 4u);
           auto mix_ref = m.buffer(size_t(T) * H * 2u);
-          auto nm_ref = m.buffer(size_t(T) * K * 2u);
-          auto fw_ref = m.buffer(size_t(T) * K * 2u);
           auto feat_ref = m.buffer(size_t(T) * kTaps * H * 2u);
           std::memcpy(static_cast<uint16_t *>(inj_ref.contents) + T * HC,
                       inj_init.contents, size_t(T) * HC * 2u);
@@ -6784,21 +6788,56 @@ void test_flash_next_hc_nax_bm8(MetalTest &m, const char *qwen_path) {
           id<MTLBuffer> iw_use = v2_chk ? iw_v2 : iw_rs;
           id<MTLBuffer> is_use = v2_chk ? isb_v2 : is_rs;
           id<MTLBuffer> ib_use = v2_chk ? isb_v2 : ib_rs;
+          for (uint32_t seg0 = 0u; seg0 < T; seg0 += 8u) {
+            const uint32_t seg_r = std::min<uint32_t>(8u, T - seg0);
+            auto hc_seg = m.buffer(size_t(seg_r) * K * 2u);
+            auto del_seg = m.buffer(size_t(seg_r) * H * 2u);
+            auto dst_seg = m.buffer(size_t(seg_r) * K * 2u);
+            auto act_seg = m.buffer(size_t(seg_r) * R * 2u);
+            auto inj_seg = m.buffer(size_t(seg_r) * HC * 4u);
+            auto mix_seg = m.buffer(size_t(seg_r) * H * 2u);
+            auto nm_seg = m.buffer(size_t(seg_r) * K * 2u);
+            auto fw_seg = m.buffer(size_t(seg_r) * K * 2u);
+            auto feat_seg = m.buffer(size_t(seg_r) * kTaps * H * 2u);
+            std::memcpy(hc_seg.contents,
+                        static_cast<const uint16_t *>(hc_init.contents) + size_t(seg0) * K,
+                        size_t(seg_r) * K * 2u);
+            std::memcpy(del_seg.contents,
+                        static_cast<const uint16_t *>(delta.contents) + size_t(seg0) * H,
+                        size_t(seg_r) * H * 2u);
+            std::memcpy(static_cast<uint16_t *>(inj_seg.contents) + seg_r * HC,
+                        static_cast<const uint16_t *>(inj_init.contents) + size_t(seg0) * HC,
+                        size_t(seg_r) * HC * 2u);
+            HcParamsCpu ap_ref{seg_r, inj_chk, def_chk, flags, R, num_tgs,
+                               seg_r * HC, 0u, EPS, 10u + T + (seg0 >> 3u)};
+            NSArray<id<MTLBuffer>> *ref_bufs = mt_chk
+                ? @[
+                    hc_seg, del_seg, nw, dst_seg, dw_miv, dms_miv, dms_miv, iw_use,
+                    is_use, ib_use, uw_miv, ums_miv, ums_miv, act_seg, inj_seg,
+                    mix_seg, sync_buf, nm_seg, fw_seg, feat_seg
+                  ]
+                : @[
+                    hc_seg, del_seg, nw, dst_seg, dw_miv, dms_miv, dms_miv, iw_use,
+                    is_use, ib_use, uw_miv, ums_miv, ums_miv, act_seg, inj_seg,
+                    mix_seg, sync_buf, nm_seg, fw_seg
+                  ];
+            m.dispatch(mt_chk ? p_ref_mt : p_ref, ref_bufs, &ap_ref, sizeof(ap_ref),
+                       MTLSizeMake(32, num_tgs * 16u, 1), MTLSizeMake(32, 16u, 1));
+            std::memcpy(static_cast<uint16_t *>(dst_ref.contents) + size_t(seg0) * K,
+                        dst_seg.contents, size_t(seg_r) * K * 2u);
+            std::memcpy(static_cast<uint16_t *>(act_ref.contents) + size_t(seg0) * R,
+                        act_seg.contents, size_t(seg_r) * R * 2u);
+            std::memcpy(static_cast<uint16_t *>(inj_ref.contents) + size_t(seg0) * HC,
+                        inj_seg.contents, size_t(seg_r) * HC * 2u);
+            std::memcpy(static_cast<uint16_t *>(mix_ref.contents) + size_t(seg0) * H,
+                        mix_seg.contents, size_t(seg_r) * H * 2u);
+            if (mt_chk) {
+              std::memcpy(static_cast<uint16_t *>(feat_ref.contents) + size_t(seg0) * kTaps * H,
+                          feat_seg.contents, size_t(seg_r) * kTaps * H * 2u);
+            }
+          }
           HcParamsCpu ap{T, inj_chk, def_chk, flags, R, num_tgs, T * HC, 0u,
                          EPS, 10u + T};
-          NSArray<id<MTLBuffer>> *ref_bufs = mt_chk
-              ? @[
-                  hc_init, delta, nw, dst_ref, dw_miv, dms_miv, dms_miv, iw_use,
-                  is_use, ib_use, uw_miv, ums_miv, ums_miv, act_ref, inj_ref,
-                  mix_ref, sync_buf, nm_ref, fw_ref, feat_ref
-                ]
-              : @[
-                  hc_init, delta, nw, dst_ref, dw_miv, dms_miv, dms_miv, iw_use,
-                  is_use, ib_use, uw_miv, ums_miv, ums_miv, act_ref, inj_ref,
-                  mix_ref, sync_buf, nm_ref, fw_ref
-                ];
-          m.dispatch(mt_chk ? p_ref_mt : p_ref, ref_bufs, &ap, sizeof(ap),
-                     MTLSizeMake(32, num_tgs * 16u, 1), MTLSizeMake(32, 16u, 1));
 
           auto dst_nax = m.buffer(size_t(T) * K * 2u);
           auto act_nax = m.buffer(size_t(T) * R * 2u);
@@ -6947,6 +6986,417 @@ void test_flash_next_hc_nax_bm8(MetalTest &m, const char *qwen_path) {
   }
   std::cout << "[PASS] Flash-Next Apple10 NAX BM=8 HC mega-kernel "
                "(T=2,4,5,8 x def={0,1} x inj={0,1} x v2={0,1}; cosine>=0.9999; 20x ICB 0-deadlock)\n";
+}
+
+// WI6.8a: Flash-Next 1-Dispatch Apple10 NAX BM=16 HC mega-kernel (T=9,12,16)
+void test_flash_next_hc_nax_bm16(MetalTest &m, const char *qwen_path) {
+  if (![m.device supportsFamily:(MTLGPUFamily)1010]) {
+    std::cout << "[SKIP] test_flash_next_hc_nax_bm16 (requires Apple10 NAX)\n";
+    return;
+  }
+  const std::filesystem::path nax_path =
+      std::filesystem::path(qwen_path).parent_path() /
+      "omlx_m5_affine_nax.metallib";
+  if (!std::filesystem::exists(nax_path)) {
+    std::cout << "[SKIP] test_flash_next_hc_nax_bm16 (missing "
+              << nax_path.string() << ")\n";
+    return;
+  }
+  NSError *error = nil;
+  id<MTLLibrary> nax_lib = [m.device
+      newLibraryWithURL:[NSURL fileURLWithPath:[NSString
+                                                   stringWithUTF8String:nax_path.c_str()]]
+                  error:&error];
+  require(nax_lib != nil, "failed to load omlx_m5_affine_nax.metallib");
+
+  auto nax_pipeline = [&](NSString *name) {
+    id<MTLFunction> fn = [nax_lib newFunctionWithName:name];
+    require(fn != nil, std::string("missing NAX BM16 HC function: ") + [name UTF8String]);
+    MTLComputePipelineDescriptor *desc =
+        [[MTLComputePipelineDescriptor alloc] init];
+    desc.computeFunction = fn;
+    desc.supportIndirectCommandBuffers = YES;
+    NSError *perr = nil;
+    auto p = [m.device newComputePipelineStateWithDescriptor:desc
+                                                     options:MTLPipelineOptionNone
+                                                  reflection:nil
+                                                       error:&perr];
+    require(p != nil, std::string("NAX BM16 ICB PSO failed: ") + [name UTF8String]);
+    return p;
+  };
+
+  auto p_ref = m.pipeline(@"qwen4_hc_all_mivfp4_fwht_bt_t512");
+  auto p_ref_mt = m.pipeline(@"qwen4_hc_all_mivfp4_fwht_mean_tap_bt_t512");
+  auto p_nax = nax_pipeline(@"omlx_m5_qwen4_hc_all_mivfp4_fwht_nax_bm16_t256");
+  auto p_nax_mt =
+      nax_pipeline(@"omlx_m5_qwen4_hc_all_mivfp4_fwht_mean_tap_nax_bm16_t256");
+
+  const bool shader_val =
+      (std::getenv("MTL_SHADER_VALIDATION") != nullptr &&
+       std::string(std::getenv("MTL_SHADER_VALIDATION")) != "0");
+  auto inspect_agx = [&](id<MTLComputePipelineState> pso)
+      -> std::tuple<bool, uint32_t, uint32_t> {
+    Class cls = object_getClass(pso);
+    while (cls != Nil) {
+      Ivar iv = class_getInstanceVariable(cls, "_impl");
+      if (iv != nullptr) {
+        const char *enc = ivar_getTypeEncoding(iv);
+        if (enc != nullptr && std::strstr(enc, "RuntimeState") != nullptr) {
+          const auto *base =
+              reinterpret_cast<const uint8_t *>((__bridge const void *)pso);
+          const auto *u32 =
+              reinterpret_cast<const uint32_t *>(base + ivar_getOffset(iv));
+          return {true, u32[42], u32[45]};
+        }
+        break;
+      }
+      cls = class_getSuperclass(cls);
+    }
+    return {false, 0u, 0u};
+  };
+  if (!shader_val) {
+    require(p_nax.staticThreadgroupMemoryLength <= 16384u &&
+                p_nax_mt.staticThreadgroupMemoryLength <= 16384u,
+            "Flash-Next NAX BM=16 HC TG SRAM > 16384 B");
+    for (const auto &[kname, pso] :
+         std::array<std::pair<const char *, id<MTLComputePipelineState>>, 2>{
+             {{"hc_nax_bm16_t256", p_nax}, {"hc_mean_tap_nax_bm16_t256", p_nax_mt}}}) {
+      const auto [avail, gpr, spill] = inspect_agx(pso);
+      if (avail) {
+        require(spill == 0u,
+                std::string(kname) + " has non-zero register spill: " +
+                    std::to_string(spill));
+        require(gpr <= 96u,
+                std::string(kname) + " GPR=" + std::to_string(gpr) + " > 96");
+      }
+    }
+  }
+
+  constexpr uint32_t H = 2560u, HC = 4u, K = 10240u, R = 320u, GS = 64u;
+  constexpr uint32_t kTaps = 5u, kSyncSlots = 64u, kSyncSlotWords = 16u;
+  constexpr float EPS = 1e-6f;
+  constexpr uint32_t kMeanBaseFlags = (1u << 3u) | (1u << 4u) | (1u << 5u) | (1u << 6u);
+
+  auto fill_bf16 = [&](id<MTLBuffer> b, float scale, uint32_t seed) {
+    auto *p = static_cast<uint16_t *>(b.contents);
+    for (size_t i = 0; i < b.length / 2u; ++i) {
+      const int32_t q = int32_t((i * 37u + seed * 13u) % 23u) - 11;
+      p[i] = float_to_bf16(scale * float(q));
+    }
+  };
+  auto make_miv = [&](uint32_t rows, uint32_t cols, uint32_t seed) {
+    const uint32_t groups = cols / GS;
+    const uint32_t padded_n = (rows + 15u) & ~15u;
+    auto cw = m.buffer(size_t(padded_n >> 4u) * groups * 512u);
+    auto ms = m.buffer(size_t(groups) * rows * 4u);
+    auto *cp = static_cast<uint8_t *>(cw.contents);
+    auto *mp = static_cast<uint32_t *>(ms.contents);
+    for (uint32_t r = 0; r < rows; ++r) {
+      for (uint32_t g = 0; g < groups; ++g) {
+        const uint16_t sc = float_to_bf16(0.0005f * float(1 + ((r + g + seed) % 5)));
+        const uint32_t u0 = (r * 3u + g + seed) & 15u;
+        const uint32_t u1 = (r * 5u + g * 2u + seed) & 15u;
+        const uint32_t u2 = (r * 7u + g * 3u + seed) & 15u;
+        const uint32_t u3 = (r * 11u + g * 5u + seed) & 15u;
+        mp[size_t(g) * rows + r] =
+            uint32_t(sc) | (u0 << 16u) | (u1 << 20u) | (u2 << 24u) | (u3 << 28u);
+        for (uint32_t c = 0; c < GS; ++c) {
+          const uint8_t code = uint8_t(((r * 13u + g * 7u + c * 3u + seed) & 15u) |
+                                       (((r * 5u + g + c * 7u + seed) & 15u) << 4u));
+          const uint32_t slot = ((c & 12u) << 2u) | ((c >> 2u) & 12u) | (c & 3u);
+          cp[((size_t(r >> 4u) * groups + g) * 512u) + (r & 15u) * 32u + (slot >> 1u)] = code;
+        }
+      }
+    }
+    return std::pair{cw, ms};
+  };
+
+  auto [dw_miv, dms_miv] = make_miv(R, K, 11u);
+  auto [uw_miv, ums_miv] = make_miv(K, R, 29u);
+  const uint32_t groups_k = K / GS;
+  auto iw_rs = m.buffer(size_t(HC) * K);
+  auto is_rs = m.buffer(size_t(HC) * groups_k * 2u);
+  auto ib_rs = m.buffer(size_t(HC) * groups_k * 2u);
+  auto iw_v2 = m.buffer(size_t(groups_k) * 1024u);
+  auto isb_v2 = m.buffer(size_t(groups_k) * 16u * 4u);
+  {
+    auto *iw = static_cast<uint8_t *>(iw_rs.contents);
+    auto *is = static_cast<uint16_t *>(is_rs.contents);
+    auto *ib = static_cast<uint16_t *>(ib_rs.contents);
+    auto *iw2 = static_cast<uint8_t *>(iw_v2.contents);
+    auto *sb2 = static_cast<uint32_t *>(isb_v2.contents);
+    for (uint32_t r = 0; r < HC; ++r) {
+      for (uint32_t g = 0; g < groups_k; ++g) {
+        const uint16_t sc_bf = float_to_bf16(0.002f * float(1 + ((r + g) % 5)));
+        const uint16_t bi_bf = float_to_bf16(-0.125f);
+        is[size_t(r) * groups_k + g] = sc_bf;
+        ib[size_t(r) * groups_k + g] = bi_bf;
+        sb2[size_t(g) * 16u + r] = uint32_t(sc_bf) | (uint32_t(bi_bf) << 16u);
+        for (uint32_t dr = 0; dr < 4u; ++dr) {
+          for (uint32_t kl = 0; kl < 4u; ++kl) {
+            for (uint32_t q = 0; q < 4u; ++q) {
+              const uint32_t c = dr * 16u + kl * 4u + q;
+              const uint8_t v = uint8_t((r * 17u + g * 9u + c * 5u + 7u) & 255u);
+              iw[size_t(r) * K + g * GS + c] = v;
+              iw2[size_t(g) * 1024u + r * 64u + kl * 16u + dr * 4u + q] = v;
+            }
+          }
+        }
+      }
+    }
+  }
+  auto nw = m.buffer(size_t(K) * 2u);
+  fill_bf16(nw, 0.05f, 37u);
+  auto sync_buf = m.buffer(size_t(kSyncSlots) * kSyncSlotWords * 4u);
+  const uint32_t phys_cores = probe_real_phys_gpu_cores();
+  const uint32_t num_tgs = std::min<uint32_t>(80u, std::max<uint32_t>(1u, phys_cores));
+
+  auto cosine_bf16 = [](const uint16_t *a, const uint16_t *b, size_t n) {
+    double dot = 0.0, na = 0.0, nb = 0.0;
+    for (size_t i = 0; i < n; ++i) {
+      const double fa = bf16_to_float(a[i]);
+      const double fb = bf16_to_float(b[i]);
+      dot += fa * fb;
+      na += fa * fa;
+      nb += fb * fb;
+    }
+    return (na > 0.0 && nb > 0.0) ? (dot / std::sqrt(na * nb)) : 1.0;
+  };
+
+  struct HcParamsCpu {
+    uint32_t rows, inject, deferred, flags, up_stride, num_tgs, inj_in_off,
+        inj_out_off;
+    float eps;
+    uint32_t sync_slot;
+  };
+
+  for (uint32_t T : {9u, 12u, 16u}) {
+    for (uint32_t def_chk : {0u, 1u}) {
+      for (uint32_t inj_chk : {0u, 1u}) {
+        const uint32_t v2_max = inj_chk ? 1u : 0u;
+        for (uint32_t v2_chk = 0u; v2_chk <= v2_max; ++v2_chk) {
+          const uint32_t mt_chk = (def_chk + inj_chk + T) & 1u;
+          const uint32_t tap_idx = (T + def_chk) % kTaps;
+          const uint32_t tap_flags =
+              mt_chk ? (0x8000u | (kTaps << 16u) | (tap_idx << 24u)) : 0u;
+          const uint32_t flags =
+              kMeanBaseFlags | (v2_chk ? 2u : 0u) | tap_flags;
+
+          auto hc_init = m.buffer(size_t(T) * K * 2u);
+          auto delta = m.buffer(size_t(T) * H * 2u);
+          auto inj_init = m.buffer(size_t(T) * HC * 2u);
+          fill_bf16(hc_init, 0.0625f, 211u + T * 7u + def_chk * 3u);
+          fill_bf16(delta, 0.04f, 223u + T * 5u + inj_chk * 11u);
+          fill_bf16(inj_init, 0.12f, 233u + T);
+
+          auto dst_ref = m.buffer(size_t(T) * K * 2u);
+          auto act_ref = m.buffer(size_t(T) * R * 2u);
+          auto inj_ref = m.buffer(size_t(T) * HC * 4u);
+          auto mix_ref = m.buffer(size_t(T) * H * 2u);
+          auto feat_ref = m.buffer(size_t(T) * kTaps * H * 2u);
+          std::memcpy(static_cast<uint16_t *>(inj_ref.contents) + T * HC,
+                      inj_init.contents, size_t(T) * HC * 2u);
+
+          id<MTLBuffer> iw_use = v2_chk ? iw_v2 : iw_rs;
+          id<MTLBuffer> is_use = v2_chk ? isb_v2 : is_rs;
+          id<MTLBuffer> ib_use = v2_chk ? isb_v2 : ib_rs;
+          for (uint32_t seg0 = 0u; seg0 < T; seg0 += 8u) {
+            const uint32_t seg_r = std::min<uint32_t>(8u, T - seg0);
+            auto hc_seg = m.buffer(size_t(seg_r) * K * 2u);
+            auto del_seg = m.buffer(size_t(seg_r) * H * 2u);
+            auto dst_seg = m.buffer(size_t(seg_r) * K * 2u);
+            auto act_seg = m.buffer(size_t(seg_r) * R * 2u);
+            auto inj_seg = m.buffer(size_t(seg_r) * HC * 4u);
+            auto mix_seg = m.buffer(size_t(seg_r) * H * 2u);
+            auto nm_seg = m.buffer(size_t(seg_r) * K * 2u);
+            auto fw_seg = m.buffer(size_t(seg_r) * K * 2u);
+            auto feat_seg = m.buffer(size_t(seg_r) * kTaps * H * 2u);
+            std::memcpy(hc_seg.contents,
+                        static_cast<const uint16_t *>(hc_init.contents) + size_t(seg0) * K,
+                        size_t(seg_r) * K * 2u);
+            std::memcpy(del_seg.contents,
+                        static_cast<const uint16_t *>(delta.contents) + size_t(seg0) * H,
+                        size_t(seg_r) * H * 2u);
+            std::memcpy(static_cast<uint16_t *>(inj_seg.contents) + seg_r * HC,
+                        static_cast<const uint16_t *>(inj_init.contents) + size_t(seg0) * HC,
+                        size_t(seg_r) * HC * 2u);
+            HcParamsCpu ap_ref{seg_r, inj_chk, def_chk, flags, R, num_tgs,
+                               seg_r * HC, 0u, EPS, 10u + T + (seg0 >> 3u)};
+            NSArray<id<MTLBuffer>> *ref_bufs = mt_chk
+                ? @[
+                    hc_seg, del_seg, nw, dst_seg, dw_miv, dms_miv, dms_miv, iw_use,
+                    is_use, ib_use, uw_miv, ums_miv, ums_miv, act_seg, inj_seg,
+                    mix_seg, sync_buf, nm_seg, fw_seg, feat_seg
+                  ]
+                : @[
+                    hc_seg, del_seg, nw, dst_seg, dw_miv, dms_miv, dms_miv, iw_use,
+                    is_use, ib_use, uw_miv, ums_miv, ums_miv, act_seg, inj_seg,
+                    mix_seg, sync_buf, nm_seg, fw_seg
+                  ];
+            m.dispatch(mt_chk ? p_ref_mt : p_ref, ref_bufs, &ap_ref, sizeof(ap_ref),
+                       MTLSizeMake(32, num_tgs * 16u, 1), MTLSizeMake(32, 16u, 1));
+            std::memcpy(static_cast<uint16_t *>(dst_ref.contents) + size_t(seg0) * K,
+                        dst_seg.contents, size_t(seg_r) * K * 2u);
+            std::memcpy(static_cast<uint16_t *>(act_ref.contents) + size_t(seg0) * R,
+                        act_seg.contents, size_t(seg_r) * R * 2u);
+            std::memcpy(static_cast<uint16_t *>(inj_ref.contents) + size_t(seg0) * HC,
+                        inj_seg.contents, size_t(seg_r) * HC * 2u);
+            std::memcpy(static_cast<uint16_t *>(mix_ref.contents) + size_t(seg0) * H,
+                        mix_seg.contents, size_t(seg_r) * H * 2u);
+            if (mt_chk) {
+              std::memcpy(static_cast<uint16_t *>(feat_ref.contents) + size_t(seg0) * kTaps * H,
+                          feat_seg.contents, size_t(seg_r) * kTaps * H * 2u);
+            }
+          }
+          HcParamsCpu ap{T, inj_chk, def_chk, flags, R, num_tgs, T * HC, 0u,
+                         EPS, 10u + T};
+
+          auto dst_nax = m.buffer(size_t(T) * K * 2u);
+          auto act_nax = m.buffer(size_t(T) * R * 2u);
+          auto inj_nax = m.buffer(size_t(T) * HC * 4u);
+          auto mix_nax = m.buffer(size_t(T) * H * 2u);
+          auto nm_nax = m.buffer(size_t(T) * K * 2u);
+          auto fw_nax = m.buffer(std::max<size_t>(size_t(T) * K * 2u, 425984u));
+          auto feat_nax = m.buffer(size_t(T) * kTaps * H * 2u);
+          std::memcpy(static_cast<uint16_t *>(inj_nax.contents) + T * HC,
+                      inj_init.contents, size_t(T) * HC * 2u);
+          ap.sync_slot = 30u + T;
+          NSArray<id<MTLBuffer>> *nax_bufs = mt_chk
+              ? @[
+                  hc_init, delta, nw, dst_nax, dw_miv, dms_miv, dms_miv, iw_use,
+                  is_use, ib_use, uw_miv, ums_miv, ums_miv, act_nax, inj_nax,
+                  mix_nax, sync_buf, nm_nax, fw_nax, feat_nax
+                ]
+              : @[
+                  hc_init, delta, nw, dst_nax, dw_miv, dms_miv, dms_miv, iw_use,
+                  is_use, ib_use, uw_miv, ums_miv, ums_miv, act_nax, inj_nax,
+                  mix_nax, sync_buf, nm_nax, fw_nax
+                ];
+          m.dispatch(mt_chk ? p_nax_mt : p_nax, nax_bufs, &ap, sizeof(ap),
+                     MTLSizeMake(32, num_tgs * 8u, 1), MTLSizeMake(32, 8u, 1));
+
+          if (def_chk) {
+            require(std::memcmp(dst_ref.contents, dst_nax.contents,
+                                size_t(T) * K * 2u) == 0,
+                    "Flash-Next NAX BM16 hc_dst != ref (0-ULP) at T=" +
+                        std::to_string(T));
+          }
+          if (mt_chk) {
+            require(std::memcmp(feat_ref.contents, feat_nax.contents,
+                                size_t(T) * kTaps * H * 2u) == 0,
+                    "Flash-Next NAX BM16 tap_features != ref (0-ULP) at T=" +
+                        std::to_string(T));
+          }
+          if (inj_chk) {
+            uint16_t inj_ulp = 0;
+            const auto *ir = static_cast<const uint16_t *>(inj_ref.contents);
+            const auto *in = static_cast<const uint16_t *>(inj_nax.contents);
+            for (size_t i = 0; i < size_t(T) * HC; ++i) {
+              inj_ulp = std::max(inj_ulp, bf16_ulp_diff(ir[i], in[i]));
+            }
+            require(inj_ulp <= 1u,
+                    "Flash-Next NAX BM16 inj ULP > 1 (" + std::to_string(inj_ulp) +
+                        ") at T=" + std::to_string(T) + " v2=" + std::to_string(v2_chk));
+          }
+          const double cos_act = cosine_bf16(
+              static_cast<const uint16_t *>(act_ref.contents),
+              static_cast<const uint16_t *>(act_nax.contents), size_t(T) * R);
+          const double cos_mix = cosine_bf16(
+              static_cast<const uint16_t *>(mix_ref.contents),
+              static_cast<const uint16_t *>(mix_nax.contents), size_t(T) * H);
+          require(cos_act >= 0.9999,
+                  "Flash-Next NAX BM16 act cosine=" + std::to_string(cos_act) +
+                      " < 0.9999 at T=" + std::to_string(T));
+          require(cos_mix >= 0.9999,
+                  "Flash-Next NAX BM16 mix cosine=" + std::to_string(cos_mix) +
+                      " < 0.9999 at T=" + std::to_string(T));
+        }
+      }
+    }
+  }
+
+  for (uint32_t mt_chk : {0u, 1u}) {
+    constexpr uint32_t T = 16u;
+    auto hc_init = m.buffer(size_t(T) * K * 2u);
+    auto delta = m.buffer(size_t(T) * H * 2u);
+    auto inj_init = m.buffer(size_t(T) * HC * 2u);
+    fill_bf16(hc_init, 0.05f, 401u + mt_chk);
+    fill_bf16(delta, 0.03f, 411u + mt_chk);
+    fill_bf16(inj_init, 0.1f, 423u + mt_chk);
+    auto dst = m.buffer(size_t(T) * K * 2u);
+    auto act = m.buffer(size_t(T) * R * 2u);
+    auto inj = m.buffer(size_t(T) * HC * 4u);
+    auto mix = m.buffer(size_t(T) * H * 2u);
+    auto nm = m.buffer(size_t(T) * K * 2u);
+    auto fw = m.buffer(425984u);
+    auto feat = m.buffer(size_t(T) * kTaps * H * 2u);
+    auto pbuf = m.buffer(sizeof(HcParamsCpu));
+    std::memcpy(static_cast<uint16_t *>(inj.contents) + T * HC, inj_init.contents,
+                size_t(T) * HC * 2u);
+    const uint32_t tap_flags = mt_chk ? (0x8000u | (kTaps << 16u) | (3u << 24u)) : 0u;
+    HcParamsCpu ap{T, 1u, 1u, kMeanBaseFlags | tap_flags, R, num_tgs,
+                   T * HC, 0u, EPS, 55u + mt_chk};
+    std::memcpy(pbuf.contents, &ap, sizeof(ap));
+
+    MTLIndirectCommandBufferDescriptor *icb_desc =
+        [[MTLIndirectCommandBufferDescriptor alloc] init];
+    icb_desc.commandTypes = MTLIndirectCommandTypeConcurrentDispatchThreads;
+    icb_desc.inheritBuffers = NO;
+    icb_desc.inheritPipelineState = NO;
+    icb_desc.maxKernelBufferBindCount = 24;
+    id<MTLIndirectCommandBuffer> icb =
+        [m.device newIndirectCommandBufferWithDescriptor:icb_desc
+                                         maxCommandCount:1
+                                                 options:MTLResourceStorageModeShared];
+    id<MTLIndirectComputeCommand> c = [icb indirectComputeCommandAtIndex:0];
+    [c setComputePipelineState:(mt_chk ? p_nax_mt : p_nax)];
+    [c setKernelBuffer:hc_init offset:0 atIndex:0];
+    [c setKernelBuffer:delta offset:0 atIndex:1];
+    [c setKernelBuffer:nw offset:0 atIndex:2];
+    [c setKernelBuffer:dst offset:0 atIndex:3];
+    [c setKernelBuffer:dw_miv offset:0 atIndex:4];
+    [c setKernelBuffer:dms_miv offset:0 atIndex:5];
+    [c setKernelBuffer:dms_miv offset:0 atIndex:6];
+    [c setKernelBuffer:iw_rs offset:0 atIndex:7];
+    [c setKernelBuffer:is_rs offset:0 atIndex:8];
+    [c setKernelBuffer:ib_rs offset:0 atIndex:9];
+    [c setKernelBuffer:uw_miv offset:0 atIndex:10];
+    [c setKernelBuffer:ums_miv offset:0 atIndex:11];
+    [c setKernelBuffer:ums_miv offset:0 atIndex:12];
+    [c setKernelBuffer:act offset:0 atIndex:13];
+    [c setKernelBuffer:inj offset:0 atIndex:14];
+    [c setKernelBuffer:mix offset:0 atIndex:15];
+    [c setKernelBuffer:sync_buf offset:0 atIndex:16];
+    [c setKernelBuffer:nm offset:0 atIndex:17];
+    [c setKernelBuffer:fw offset:0 atIndex:18];
+    if (mt_chk) {
+      [c setKernelBuffer:feat offset:0 atIndex:19];
+      [c setKernelBuffer:pbuf offset:0 atIndex:20];
+    } else {
+      [c setKernelBuffer:pbuf offset:0 atIndex:19];
+    }
+    [c concurrentDispatchThreads:MTLSizeMake(32, num_tgs * 8u, 1)
+             threadsPerThreadgroup:MTLSizeMake(32, 8u, 1)];
+
+    for (int it = 0; it < 20; ++it) {
+      auto cb = [m.queue commandBuffer];
+      auto enc = [cb computeCommandEncoder];
+      for (id<MTLBuffer> b in @[
+             hc_init, delta, nw, dst, dw_miv, dms_miv, iw_rs, is_rs, ib_rs,
+             uw_miv, ums_miv, act, inj, mix, sync_buf, nm, fw, feat, pbuf
+           ]) {
+        [enc useResource:b usage:MTLResourceUsageRead | MTLResourceUsageWrite];
+      }
+      [enc executeCommandsInBuffer:icb withRange:NSMakeRange(0, 1)];
+      [enc endEncoding];
+      [cb commit];
+      [cb waitUntilCompleted];
+      require(cb.status == MTLCommandBufferStatusCompleted,
+              "Flash-Next NAX BM16 ICB replay failed");
+    }
+  }
+  std::cout << "[PASS] Flash-Next Apple10 NAX BM=16 HC mega-kernel "
+               "(T=9,12,16 x def={0,1} x inj={0,1} x v2={0,1} x mt={0,1}; 0-ULP dst/tap, 20x ICB 0-deadlock)\n";
 }
 
 void test_qwen4_35b_hc_nax_bm8(MetalTest &m, const char *qwen_path) {
@@ -7409,11 +7859,626 @@ void test_qwen4_35b_hc_nax_bm8(MetalTest &m, const char *qwen_path) {
             << " ms, mix: " << t8_ref_mx << " -> " << t8_nax_mx << " ms)\n";
 }
 
+void test_external_engram_parity(const std::filesystem::path &metallib_dir,
+                                 const std::filesystem::path &bundled_dir,
+                                 const std::filesystem::path &decoupled_dir) {
+  auto bundled_art = ArtifactModel::open(bundled_dir / "model.miv", true);
+  auto dec_model_art = ArtifactModel::open(decoupled_dir / "model.miv", true);
+  auto dec_engram_art = ArtifactModel::open(decoupled_dir / "engram.miv", true);
+
+  auto count_ple_shards = [](const ArtifactModel &art) -> std::size_t {
+    return static_cast<std::size_t>(std::count_if(
+        art.objects().begin(), art.objects().end(),
+        [](const ArtifactObject &obj) {
+          return classify_model_component(obj.name) ==
+                 ModelComponent::ple_ngram;
+        }));
+  };
+  require(count_ple_shards(bundled_art) > 0,
+          "bundled model.miv must contain embedded PLE shards");
+  require(count_ple_shards(dec_model_art) == 0,
+          "decoupled model.miv must contain zero PLE shards");
+  require(count_ple_shards(dec_engram_art) == count_ple_shards(bundled_art),
+          "decoupled engram.miv PLE shard count mismatch");
+  require(!dec_engram_art.objects().empty() &&
+              dec_engram_art.objects().front().id < dec_model_art.objects().size(),
+          "expected engram.miv object_id=0 to collide with model.miv object_ids");
+
+  const auto cfg_path = (std::filesystem::is_regular_file(
+                             decoupled_dir / "config.json"))
+                            ? (decoupled_dir / "config.json")
+                            : (decoupled_dir / "source/config.json");
+  auto cfg_bundled = load_qwen_model_config(cfg_path);
+  reconcile_qwen_config_with_artifact(cfg_bundled, bundled_art);
+  auto cfg_decoupled = load_qwen_model_config(cfg_path);
+  reconcile_qwen_config_with_artifact(cfg_decoupled, dec_model_art);
+
+  auto ctx = MetalContext::create();
+  const std::array<std::uint32_t, 6> prompt{5u, 11u, 23u, 7u, 19u, 3u};
+
+  auto run_qwen_logits = [&](const ArtifactModel &art, const ArtifactModel *eng,
+                             const QwenModelConfig &c,
+                             bool resident_ple) -> std::vector<float> {
+    const std::string main_ple = (eng == nullptr && resident_ple)
+                                     ? std::string("resident")
+                                     : std::string("mmap");
+    auto mat_plan = plan_model_materialization(
+        art, ctx,
+        {.components = {ModelComponent::text},
+         .require_verified_payload = true,
+         .ple_residency = main_ple});
+    auto weights = materialize_model(art, std::move(mat_plan), ctx);
+    std::optional<MaterializedModel> eng_weights;
+    if (eng != nullptr && resident_ple) {
+      auto eng_plan = plan_model_materialization(
+          *eng, ctx,
+          {.components = {ModelComponent::ple_ngram},
+           .require_verified_payload = true});
+      eng_weights.emplace(materialize_model(*eng, std::move(eng_plan), ctx));
+    }
+    auto catalog = build_qwen_layer_catalog(art, c, 64u, 64u, eng);
+    bool checked_ple = false;
+    for (const auto &layer : catalog.layers()) {
+      if (layer.ple) {
+        require(layer.ple->from_external_engram == (eng != nullptr),
+                "unexpected PleNgramTable::from_external_engram flag");
+        checked_ple = true;
+      }
+    }
+    require(checked_ple, "expected at least one PLE layer in catalog");
+    const bool apple9 = ctx.capabilities().profile.probe.apple_gpu_family >= 9;
+    QwenForward fwd(ctx, weights, catalog, c, 64u, metallib_dir, {}, false,
+                    false, ctx.capabilities().device_name == "Apple M4",
+                    std::nullopt, apple9, false, std::nullopt,
+                    LinearNumericPolicy::RowExactPortableV1,
+                    SamplingContract::PositionCoupledV1,
+                    AttentionNumericPolicy::RowExactV1, false, "bf16", nullptr,
+                    false, 0u, nullptr, nullptr, {},
+                    eng_weights ? &*eng_weights : nullptr);
+    GpuSamplingOptions sampling;
+    sampling.contract = SamplingContract::PositionCoupledV1;
+    auto res = fwd.run(prompt, sampling, /*inspect_tensors=*/true);
+    require(res.logits.size() ==
+                prompt.size() * static_cast<std::size_t>(c.vocab_size),
+            "unexpected inspected logits size");
+    return res.logits;
+  };
+
+  const auto logits_bundled_res =
+      run_qwen_logits(bundled_art, nullptr, cfg_bundled, true);
+  const auto logits_bundled_mmap =
+      run_qwen_logits(bundled_art, nullptr, cfg_bundled, false);
+  const auto logits_decoupled_res =
+      run_qwen_logits(dec_model_art, &dec_engram_art, cfg_decoupled, true);
+  const auto logits_decoupled_mmap =
+      run_qwen_logits(dec_model_art, &dec_engram_art, cfg_decoupled, false);
+
+  auto assert_zero_bit_parity = [&](const std::vector<float> &other,
+                                    const char *label) {
+    require(other.size() == logits_bundled_res.size(),
+            std::string("logits size mismatch for ") + label);
+    require(std::memcmp(logits_bundled_res.data(), other.data(),
+                        other.size() * sizeof(float)) == 0,
+            std::string("0-bit logit parity mismatch for ") + label);
+  };
+  assert_zero_bit_parity(logits_bundled_mmap, "bundled mmap");
+  assert_zero_bit_parity(logits_decoupled_res, "decoupled resident");
+  assert_zero_bit_parity(logits_decoupled_mmap, "decoupled mmap");
+
+  struct NativeRunSummary {
+    std::vector<std::int32_t> tokens;
+    std::string ple_residency_effective;
+    std::uint64_t ple_resident_bytes = 0;
+    std::uint64_t ple_table_bytes = 0;
+  };
+  auto run_native = [&](const std::filesystem::path &dir,
+                        const std::string &residency) -> NativeRunSummary {
+    LoadOptions lo;
+    lo.model_dir = dir.string();
+    lo.max_concurrency = 1;
+    lo.max_context = 1024;
+    lo.ple_residency = residency;
+    lo.speculative.backend = SpeculativeBackend::none;
+    lo.sampling_contract = "position_coupled_v1";
+    lo.path_overrides["kernel_directory"] = metallib_dir.string();
+
+    detail::NativeBackend backend(lo);
+    backend.bind_owner(std::this_thread::get_id());
+
+    SubmitRequest req;
+    req.prompt_tokens = {5, 11, 23, 7, 19, 3};
+    req.max_new_tokens = 4;
+    req.sampling.temperature = 0.0F;
+
+    std::atomic<bool> cancelled{false};
+    std::vector<std::int32_t> generated;
+    auto res = backend.execute(
+        1ULL, req, cancelled,
+        detail::EmitTokens([&](std::vector<std::int32_t> toks) {
+          generated.insert(generated.end(), toks.begin(), toks.end());
+        }));
+    require(res.error.empty() && res.kind == EventKind::finished,
+            "NativeBackend execute failed: " + res.error);
+    require(generated.size() == 4u, "expected 4 generated tokens");
+
+    StatsReport st;
+    backend.populate_stats(st);
+    return {std::move(generated), std::move(st.ple_residency_effective),
+            st.ple_resident_bytes, st.ple_table_bytes};
+  };
+
+  const auto nat_bundled = run_native(bundled_dir, "resident");
+  require(nat_bundled.ple_residency_effective == "resident" &&
+              nat_bundled.ple_resident_bytes == nat_bundled.ple_table_bytes &&
+              nat_bundled.ple_table_bytes > 0,
+          "bundled resident NativeBackend stats mismatch");
+
+  const auto nat_dec_res = run_native(decoupled_dir, "resident");
+  require(nat_dec_res.ple_residency_effective == "resident" &&
+              nat_dec_res.ple_resident_bytes == nat_dec_res.ple_table_bytes,
+          "decoupled resident NativeBackend stats mismatch");
+  require(nat_dec_res.tokens == nat_bundled.tokens,
+          "decoupled resident token output mismatch vs bundled");
+
+  const auto nat_dec_mmap = run_native(decoupled_dir, "mmap");
+  require(nat_dec_mmap.ple_residency_effective == "mmap" &&
+              nat_dec_mmap.ple_resident_bytes == 0 &&
+              nat_dec_mmap.ple_table_bytes == nat_bundled.ple_table_bytes,
+          "decoupled mmap NativeBackend stats mismatch");
+  require(nat_dec_mmap.tokens == nat_bundled.tokens,
+          "decoupled mmap token output mismatch vs bundled");
+
+  const auto nat_dec_auto = run_native(decoupled_dir, "auto");
+  require((nat_dec_auto.ple_residency_effective == "resident" ||
+           nat_dec_auto.ple_residency_effective == "mmap") &&
+              nat_dec_auto.ple_table_bytes == nat_bundled.ple_table_bytes,
+          "decoupled auto NativeBackend stats mismatch");
+  require(nat_dec_auto.tokens == nat_bundled.tokens,
+          "decoupled auto token output mismatch vs bundled");
+
+  std::cout << "[PASS] External engram.miv 0-bit logit parity + NativeBackend "
+               "(bundled/decoupled x resident/mmap/auto, 0-bit diff)\n";
+}
+
+void test_row_interleaved_parity(const std::filesystem::path &metallib_dir,
+                                 const std::filesystem::path &split3_dir,
+                                 const std::filesystem::path &ri_q4_dir,
+                                 const std::filesystem::path &ri_q6_dir,
+                                 const std::filesystem::path &ri_fp8_dir,
+                                 const std::filesystem::path &dflash_dir) {
+  auto ctx = MetalContext::create();
+  const auto resolve_cfg = [&](const std::filesystem::path &dir) {
+    const auto cfg_path = std::filesystem::is_regular_file(dir / "config.json")
+                              ? (dir / "config.json")
+                              : (dir / "source/config.json");
+    return cfg_path;
+  };
+
+  struct EnvGuard {
+    std::string name;
+    explicit EnvGuard(std::string n, const char *val) : name(std::move(n)) {
+      if (val != nullptr) {
+        ::setenv(name.c_str(), val, 1);
+      } else {
+        ::unsetenv(name.c_str());
+      }
+    }
+    ~EnvGuard() { ::unsetenv(name.c_str()); }
+  };
+
+  // 1. PleNgramTable row_bytes, is_row_interleaved, and concurrent pread == mmap
+  //    (with duplicate rows + >= 40 rows for GCD fan-out).
+  auto verify_table_io = [&](const std::filesystem::path &dir,
+                             PleNgramTable::PleRowFormat expected_fmt,
+                             std::uint64_t expected_row_bytes) {
+    auto art = ArtifactModel::open(dir / "model.miv", true);
+    auto eng = ArtifactModel::open(dir / "engram.miv", true);
+    auto cfg = load_qwen_model_config(resolve_cfg(dir));
+    reconcile_qwen_config_with_artifact(cfg, art);
+    auto cat = build_qwen_layer_catalog(art, cfg, 64u, 64u, &eng);
+    const PleNgramTable *ple_ptr = nullptr;
+    std::string ple_prefix;
+    for (const auto &l : cat.layers()) {
+      if (l.ple) {
+        ple_ptr = l.ple.get();
+        ple_prefix = l.prefix;
+        break;
+      }
+    }
+    require(ple_ptr != nullptr, "missing PLE layer in " + dir.string());
+    const auto &t_default = *ple_ptr;
+    require(t_default.from_external_engram, "expected external engram");
+    require(t_default.is_row_interleaved(), "expected is_row_interleaved()");
+    require(t_default.row_format == expected_fmt, "unexpected PleRowFormat");
+    require(t_default.row_bytes() == expected_row_bytes,
+            "unexpected row_bytes()");
+
+    std::vector<std::uint32_t> toks{3u, 11u, 17u, 29u, 3u, 11u,
+                                    17u, 41u, 53u, 3u, 11u, 17u};
+    std::vector<std::uint32_t> hist;
+    const auto rows = t_default.indices(toks, hist);
+    require(rows.size() >= 40u, "expected >=40 PLE rows for GCD fanout");
+    const auto raw_default = t_default.read_rows_interleaved(rows);
+
+    std::vector<std::byte> raw_pread;
+    {
+      EnvGuard pread_only("OMLX_M5_PLE_INTERLEAVED_USE_MMAP", "0");
+      PleNgramTable t_pread(art, cfg, ple_prefix, &eng);
+      raw_pread = t_pread.read_rows_interleaved(rows);
+    }
+
+    EnvGuard mmap_on("OMLX_M5_PLE_INTERLEAVED_USE_MMAP", "1");
+    PleNgramTable t_mmap(art, cfg, ple_prefix, &eng);
+    const auto raw_mmap = t_mmap.read_rows_interleaved(rows);
+    require(raw_default.size() == rows.size() * expected_row_bytes &&
+                raw_default.size() == raw_pread.size() &&
+                raw_default.size() == raw_mmap.size(),
+            "row-interleaved buffer size mismatch");
+    require(std::memcmp(raw_default.data(), raw_pread.data(),
+                        raw_default.size()) == 0,
+            "default mmap vs ::pread 0-bit mismatch in " + dir.string());
+    require(std::memcmp(raw_default.data(), raw_mmap.data(),
+                        raw_default.size()) == 0,
+            "default mmap vs explicit USE_MMAP=1 0-bit mismatch in " +
+                dir.string());
+  };
+
+  verify_table_io(ri_q4_dir, PleNgramTable::PleRowFormat::RowInterleavedQ4,
+                  32u / 2u + 4u);
+  verify_table_io(ri_q6_dir, PleNgramTable::PleRowFormat::RowInterleavedQ6,
+                  (32u * 3u) / 4u + 4u);
+  verify_table_io(ri_fp8_dir, PleNgramTable::PleRowFormat::RowInterleavedFp8,
+                  32u + 1u);
+
+  // 2. QwenForward 0-ULP logit parity (resident vs mmap; ri_q4 == split3) and
+  //    verify ple_first_dispatch_index > 0 in mmap mode!
+  const std::array<std::uint32_t, 6> prompt{5u, 11u, 23u, 7u, 19u, 3u};
+  auto run_fwd = [&](const std::filesystem::path &dir, bool resident,
+                     bool check_verify_split) -> std::vector<float> {
+    auto art = ArtifactModel::open(dir / "model.miv", true);
+    auto eng = ArtifactModel::open(dir / "engram.miv", true);
+    auto cfg = load_qwen_model_config(resolve_cfg(dir));
+    reconcile_qwen_config_with_artifact(cfg, art);
+    auto mat_plan = plan_model_materialization(
+        art, ctx,
+        {.components = {ModelComponent::text},
+         .require_verified_payload = true,
+         .ple_residency = "mmap"});
+    auto weights = materialize_model(art, std::move(mat_plan), ctx);
+    std::optional<MaterializedModel> eng_w;
+    if (resident) {
+      auto eng_plan = plan_model_materialization(
+          eng, ctx,
+          {.components = {ModelComponent::ple_ngram},
+           .require_verified_payload = true});
+      eng_w.emplace(materialize_model(eng, std::move(eng_plan), ctx));
+    }
+    auto catalog = build_qwen_layer_catalog(art, cfg, 64u, 64u, &eng);
+    const bool apple9 = ctx.capabilities().profile.probe.apple_gpu_family >= 9;
+    QwenForward fwd(ctx, weights, catalog, cfg, 64u, metallib_dir, {}, false,
+                    check_verify_split,
+                    ctx.capabilities().device_name == "Apple M4",
+                    std::nullopt, apple9, true, std::nullopt,
+                    LinearNumericPolicy::RowExactPortableV1,
+                    SamplingContract::PositionCoupledV1,
+                    AttentionNumericPolicy::RowExactV1, false, "bf16", nullptr,
+                    false, 0u, nullptr, nullptr, {},
+                    eng_w ? &*eng_w : nullptr);
+    GpuSamplingOptions sampling;
+    sampling.contract = SamplingContract::PositionCoupledV1;
+    auto res = fwd.run(prompt, sampling, /*inspect_tensors=*/true);
+    require(res.logits.size() ==
+                prompt.size() * static_cast<std::size_t>(cfg.vocab_size),
+            "unexpected inspected logits size");
+    for (float v : res.logits) {
+      require(std::isfinite(v), "non-finite logit in " + dir.string());
+    }
+    if (check_verify_split && !resident) {
+      require(fwd.can_enqueue_verify(4u, true),
+              "expected can_enqueue_verify(..., allow_ple_staging=true)");
+      static_cast<void>(
+          fwd.prepare_verify_gpu_tokens(4u, sampling, nullptr, true));
+      const auto split_idx = fwd.prepared_verify_ple_split_index();
+      require(split_idx.has_value() && *split_idx > 0u,
+              "expected ple_first_dispatch_index > 0 in mmap verify profile");
+      fwd.abort_verify();
+    }
+    return res.logits;
+  };
+
+  const auto l_s3_res = run_fwd(split3_dir, true, false);
+  const auto l_s3_mmap = run_fwd(split3_dir, false, false);
+  const auto l_q4_res = run_fwd(ri_q4_dir, true, false);
+  const auto l_q4_mmap = run_fwd(ri_q4_dir, false, true);
+  const auto l_q6_res = run_fwd(ri_q6_dir, true, false);
+  const auto l_q6_mmap = run_fwd(ri_q6_dir, false, false);
+  const auto l_fp8_res = run_fwd(ri_fp8_dir, true, false);
+  const auto l_fp8_mmap = run_fwd(ri_fp8_dir, false, false);
+
+  auto assert_eq_f = [&](const std::vector<float> &a,
+                       const std::vector<float> &b, const char *msg) {
+    require(a.size() == b.size() &&
+                std::memcmp(a.data(), b.data(), a.size() * sizeof(float)) == 0,
+            std::string("0-ULP logit parity failed: ") + msg);
+  };
+  assert_eq_f(l_s3_res, l_s3_mmap, "split3 res vs mmap");
+  assert_eq_f(l_s3_res, l_q4_res, "split3 res vs ri_q4 res");
+  assert_eq_f(l_s3_res, l_q4_mmap, "split3 res vs ri_q4 mmap");
+  assert_eq_f(l_q6_res, l_q6_mmap, "ri_q6 res vs mmap");
+  assert_eq_f(l_fp8_res, l_fp8_mmap, "ri_fp8 res vs mmap");
+
+  // 3. NativeBackend + DFlash2 MTLSharedEvent async mmap speculative chain vs
+  //    resident and OMLX_M5_DISABLE_PLE_ASYNC_CHAIN=1 rollback.
+  struct SpecSummary {
+    std::vector<std::int32_t> tokens;
+    std::uint64_t async_chain_rounds = 0;
+  };
+  auto run_dflash = [&](const std::filesystem::path &dir,
+                        const std::string &residency,
+                        const char *disable_async_env) -> SpecSummary {
+    EnvGuard g("OMLX_M5_DISABLE_PLE_ASYNC_CHAIN", disable_async_env);
+    LoadOptions lo;
+    lo.model_dir = dir.string();
+    lo.draft_dir = dflash_dir.string();
+    lo.max_concurrency = 1;
+    lo.max_context = 1024;
+    lo.ple_residency = residency;
+    lo.speculative.backend = SpeculativeBackend::dflash2;
+    lo.speculative.draft_tokens = 4;
+    lo.sampling_contract = "position_coupled_v1";
+    lo.path_overrides["kernel_directory"] = metallib_dir.string();
+
+    detail::NativeBackend backend(lo);
+    backend.bind_owner(std::this_thread::get_id());
+
+    SubmitRequest req;
+    req.prompt_tokens = {5, 11, 23, 7, 19, 3};
+    req.max_new_tokens = 8;
+    req.sampling.temperature = 0.0F;
+
+    std::atomic<bool> cancelled{false};
+    std::vector<std::int32_t> generated;
+    auto res = backend.execute(
+        1ULL, req, cancelled,
+        detail::EmitTokens([&](std::vector<std::int32_t> toks) {
+          generated.insert(generated.end(), toks.begin(), toks.end());
+        }));
+    require(res.error.empty() && res.kind == EventKind::finished,
+            "NativeBackend DFlash2 execute failed: " + res.error);
+    require(generated.size() == 8u, "expected 8 generated tokens");
+    StatsReport st;
+    backend.populate_stats(st);
+    return {std::move(generated), st.spec_ple_async_chain_rounds};
+  };
+
+  for (const auto &dir : {ri_q4_dir, ri_q6_dir, ri_fp8_dir}) {
+    const auto s_res = run_dflash(dir, "resident", nullptr);
+    const auto s_mmap_on = run_dflash(dir, "mmap", nullptr);
+    const auto s_mmap_off = run_dflash(dir, "mmap", "1");
+    require(s_mmap_on.async_chain_rounds > 0u,
+            "expected spec_ple_async_chain_rounds > 0 when MTLSharedEvent async "
+            "mmap chain is enabled");
+    require(s_mmap_off.async_chain_rounds == 0u,
+            "expected spec_ple_async_chain_rounds == 0 when "
+            "OMLX_M5_DISABLE_PLE_ASYNC_CHAIN=1");
+    require(s_res.tokens == s_mmap_on.tokens,
+            "0-bit token parity failed: resident vs mmap async chain ON (" +
+                dir.filename().string() + ")");
+    require(s_res.tokens == s_mmap_off.tokens,
+            "0-bit token parity failed: resident vs mmap async chain OFF (" +
+                dir.filename().string() + ")");
+  }
+
+  std::cout << "[PASS] Row-interleaved PLE (q4/q6/fp8 0-ULP + concurrent pread "
+               "+ MTLSharedEvent async mmap DFlash2 chain 0-bit parity)\n";
+}
+
+void eval_kl_mode(const std::filesystem::path &metallib_dir,
+                  const std::filesystem::path &ref_dir,
+                  const std::filesystem::path &cand_dir,
+                  const std::filesystem::path &tokens_file,
+                  const std::string &ple_residency) {
+  std::vector<std::uint32_t> tokens;
+  {
+    std::ifstream ifs(tokens_file);
+    require(bool(ifs), "failed to open tokens file: " + tokens_file.string());
+    std::string raw((std::istreambuf_iterator<char>(ifs)),
+                    std::istreambuf_iterator<char>());
+    for (char &ch : raw) {
+      if (ch == ',' || ch == '[' || ch == ']' || ch == '\n' || ch == '\r' ||
+          ch == '\t') {
+        ch = ' ';
+      }
+    }
+    std::size_t pos = 0;
+    while (pos < raw.size()) {
+      while (pos < raw.size() && raw[pos] == ' ')
+        ++pos;
+      if (pos >= raw.size())
+        break;
+      std::size_t end = pos;
+      while (end < raw.size() && raw[end] != ' ')
+        ++end;
+      tokens.push_back(static_cast<std::uint32_t>(
+          std::stoul(raw.substr(pos, end - pos))));
+      pos = end;
+    }
+  }
+  require(tokens.size() >= 2u, "eval-kl requires >= 2 tokens");
+
+  auto ctx = MetalContext::create();
+  const bool resident = (ple_residency == "resident");
+  const U32 max_ctx =
+      std::max<U32>(512u, static_cast<U32>(tokens.size() + 32u));
+
+  std::uint32_t vocab_size = 0;
+  auto run_dir_logits = [&](const std::filesystem::path &dir)
+      -> std::vector<float> {
+    auto art = ArtifactModel::open(dir / "model.miv", true);
+    std::optional<ArtifactModel> eng;
+    if (std::filesystem::is_regular_file(dir / "engram.miv")) {
+      eng.emplace(ArtifactModel::open(dir / "engram.miv", true));
+    }
+    auto cfg = load_qwen_model_config(dir / "config.json");
+    reconcile_qwen_config_with_artifact(cfg, art);
+    vocab_size = static_cast<std::uint32_t>(cfg.vocab_size);
+
+    auto mat_plan = plan_model_materialization(
+        art, ctx,
+        {.components = {ModelComponent::text},
+         .require_verified_payload = true,
+         .ple_residency = (eng.has_value() || !resident) ? "mmap" : "resident"});
+    auto weights = materialize_model(art, std::move(mat_plan), ctx);
+
+    std::optional<MaterializedModel> eng_w;
+    if (eng.has_value() && resident) {
+      auto eng_plan = plan_model_materialization(
+          *eng, ctx,
+          {.components = {ModelComponent::ple_ngram},
+           .require_verified_payload = true});
+      eng_w.emplace(materialize_model(*eng, std::move(eng_plan), ctx));
+    }
+
+    auto catalog = build_qwen_layer_catalog(
+        art, cfg, max_ctx, 64u, eng ? &*eng : nullptr);
+    const bool apple9 = ctx.capabilities().profile.probe.apple_gpu_family >= 9;
+    QwenForward fwd(ctx, weights, catalog, cfg, max_ctx, metallib_dir, {}, false,
+                    false, ctx.capabilities().device_name == "Apple M4",
+                    std::nullopt, apple9, false, std::nullopt,
+                    LinearNumericPolicy::RowExactPortableV1,
+                    SamplingContract::PositionCoupledV1,
+                    AttentionNumericPolicy::RowExactV1,
+                    /*inspect_tensors_workspace=*/true, "bf16", nullptr, false,
+                    0u, nullptr, nullptr, {}, eng_w ? &*eng_w : nullptr);
+    GpuSamplingOptions sampling;
+    sampling.contract = SamplingContract::PositionCoupledV1;
+    auto res = fwd.run(tokens, sampling, /*inspect_tensors=*/true);
+    require(res.logits.size() ==
+                tokens.size() * static_cast<std::size_t>(vocab_size),
+            "eval-kl unexpected logits size");
+    return res.logits;
+  };
+
+  const std::vector<float> ref_logits = run_dir_logits(ref_dir);
+  const std::uint32_t ref_vocab = vocab_size;
+  const std::vector<float> cand_logits = run_dir_logits(cand_dir);
+  require(vocab_size == ref_vocab && ref_logits.size() == cand_logits.size(),
+          "eval-kl ref/cand vocab or logits mismatch");
+
+  const std::size_t T = tokens.size();
+  const std::size_t V = vocab_size;
+  const std::size_t eval_pos = T - 1u;
+
+  std::vector<double> kls;
+  kls.reserve(eval_pos);
+  double nll_ref_sum = 0.0;
+  double nll_cand_sum = 0.0;
+  std::size_t top1_agree = 0;
+  double diff_sq_sum = 0.0;
+  double dot_sum = 0.0;
+  double ref_sq_sum = 0.0;
+  double cand_sq_sum = 0.0;
+
+  for (std::size_t t = 0; t < eval_pos; ++t) {
+    const float *r = ref_logits.data() + t * V;
+    const float *c = cand_logits.data() + t * V;
+    double max_r = -std::numeric_limits<double>::infinity();
+    double max_c = -std::numeric_limits<double>::infinity();
+    std::size_t arg_r = 0;
+    std::size_t arg_c = 0;
+    for (std::size_t v = 0; v < V; ++v) {
+      const double rv = r[v];
+      const double cv = c[v];
+      require(std::isfinite(rv) && std::isfinite(cv),
+              "eval-kl encountered non-finite logit");
+      if (rv > max_r) {
+        max_r = rv;
+        arg_r = v;
+      }
+      if (cv > max_c) {
+        max_c = cv;
+        arg_c = v;
+      }
+      const double d = rv - cv;
+      diff_sq_sum += d * d;
+      dot_sum += rv * cv;
+      ref_sq_sum += rv * rv;
+      cand_sq_sum += cv * cv;
+    }
+    if (arg_r == arg_c) {
+      ++top1_agree;
+    }
+    double sum_exp_r = 0.0;
+    double sum_exp_c = 0.0;
+    for (std::size_t v = 0; v < V; ++v) {
+      sum_exp_r += std::exp(double(r[v]) - max_r);
+      sum_exp_c += std::exp(double(c[v]) - max_c);
+    }
+    const double lse_r = max_r + std::log(sum_exp_r);
+    const double lse_c = max_c + std::log(sum_exp_c);
+    const std::uint32_t next_tok = tokens[t + 1u];
+    require(next_tok < V, "eval-kl token id >= vocab_size");
+    nll_ref_sum += -(double(r[next_tok]) - lse_r);
+    nll_cand_sum += -(double(c[next_tok]) - lse_c);
+
+    double kl = 0.0;
+    for (std::size_t v = 0; v < V; ++v) {
+      const double lp_r = double(r[v]) - lse_r;
+      const double lp_c = double(c[v]) - lse_c;
+      const double p_r = std::exp(lp_r);
+      if (p_r > 0.0) {
+        kl += p_r * (lp_r - lp_c);
+      }
+    }
+    kls.push_back(std::max(0.0, kl));
+  }
+
+  std::vector<double> kls_sorted = kls;
+  std::sort(kls_sorted.begin(), kls_sorted.end());
+  double kl_sum = 0.0;
+  for (double x : kls)
+    kl_sum += x;
+  const double kl_mean = kl_sum / double(eval_pos);
+  const std::size_t p95_idx =
+      std::min<std::size_t>(kls_sorted.size() - 1u,
+                            static_cast<std::size_t>(0.95 * double(kls_sorted.size())));
+  const double kl_p95 = kls_sorted[p95_idx];
+  const double kl_max = kls_sorted.back();
+  const double ppl_ref = std::exp(nll_ref_sum / double(eval_pos));
+  const double ppl_cand = std::exp(nll_cand_sum / double(eval_pos));
+  const double top1 = double(top1_agree) / double(eval_pos);
+  const double rmse = std::sqrt(diff_sq_sum / double(eval_pos * V));
+  const double cos =
+      dot_sum / (std::sqrt(ref_sq_sum) * std::sqrt(cand_sq_sum));
+
+  std::cout << "{\"tokens\":" << T << ",\"eval_positions\":" << eval_pos
+            << ",\"vocab\":" << V << ",\"ppl_ref\":" << ppl_ref
+            << ",\"ppl_cand\":" << ppl_cand << ",\"kl_mean\":" << kl_mean
+            << ",\"kl_p95\":" << kl_p95 << ",\"kl_max\":" << kl_max
+            << ",\"top1_agree\":" << top1 << ",\"logit_rmse\":" << rmse
+            << ",\"logit_cos\":" << cos << "}\n";
+}
+
 } // namespace
 
 int main(int argc, char **argv) {
   @autoreleasepool {
     try {
+      if (argc == 5 && std::string_view(argv[1]) == "--engram-parity") {
+        test_external_engram_parity(argv[2], argv[3], argv[4]);
+        return 0;
+      }
+      if (argc == 8 &&
+          std::string_view(argv[1]) == "--row-interleaved-parity") {
+        test_row_interleaved_parity(argv[2], argv[3], argv[4], argv[5],
+                                    argv[6], argv[7]);
+        return 0;
+      }
+      if ((argc == 6 || argc == 7) && std::string_view(argv[1]) == "--eval-kl") {
+        eval_kl_mode(argv[2], argv[3], argv[4], argv[5],
+                     argc == 7 ? std::string(argv[6]) : std::string("mmap"));
+        return 0;
+      }
       require(argc == 2 || argc == 3,
               "expected qwen_forward metallib path [optional qwen4 fixture dir]");
       test_nax_eligibility_and_memory_plan();
@@ -7427,6 +8492,7 @@ int main(int argc, char **argv) {
       test_flash_next_hc_mean_tap_and_gpr(metal);
       test_stage3_flash_next_hc_gn_inject_a8_h2560(metal);
       test_flash_next_hc_nax_bm8(metal, argv[1]);
+      test_flash_next_hc_nax_bm16(metal, argv[1]);
       test_qwen4_35b_hc_nax_bm8(metal, argv[1]);
       test_qwen4_35b_a3b_hc_h2048_r256_and_moe_oq_bt(metal);
       test_widened_norms(metal);

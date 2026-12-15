@@ -1721,6 +1721,95 @@ enum MIVKVAccelValidation {
     }
 }
 
+struct MIVPleSsdOffloadState: Equatable {
+    let explicitValue: String?
+    let configuredMode: String // "auto" | "mmap" | "resident"
+    let runningEffective: String?
+
+    init(engine: [String: String], inherited: [String: String] = [:], runningEffective: String? = nil) {
+        let rawExplicit = engine["ple_residency"]?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        let explicit = (rawExplicit?.isEmpty == false) ? rawExplicit : nil
+        let rawInherited = inherited["ple_residency"]?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        let inheritedVal = (rawInherited?.isEmpty == false) ? rawInherited : nil
+        self.explicitValue = explicit
+        self.configuredMode = explicit ?? inheritedVal ?? "auto"
+        let normEff = runningEffective?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        self.runningEffective = (normEff?.isEmpty == false) ? normEff : nil
+    }
+
+    var isExplicitOverride: Bool {
+        explicitValue == "mmap" || explicitValue == "resident"
+    }
+
+    var isOffloadOn: Bool {
+        switch configuredMode {
+        case "mmap": return true
+        case "resident": return false
+        default: return runningEffective == "mmap"
+        }
+    }
+
+    static func setOffload(_ enabled: Bool, in engine: inout [String: String]) {
+        engine["ple_residency"] = enabled ? "mmap" : "resident"
+    }
+
+    static func restoreAuto(in engine: inout [String: String], inherited: [String: String] = [:]) {
+        let inheritedVal = inherited["ple_residency"]?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() ?? ""
+        if inheritedVal == "mmap" || inheritedVal == "resident" {
+            engine["ple_residency"] = "auto"
+        } else {
+            engine.removeValue(forKey: "ple_residency")
+        }
+    }
+}
+
+struct MIVEngramSelectionState: Equatable {
+    let defaultCandidate: MIVEngramArtifactCandidate?
+    let selectedCandidate: MIVEngramArtifactCandidate?
+    let customExternalPath: String?
+
+    init(engine: [String: String], candidates: [MIVEngramArtifactCandidate]) {
+        let def = candidates.first(where: { $0.isDefault }) ?? candidates.first
+        self.defaultCandidate = def
+        let raw = (engine["engram_artifact"] ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        if raw.isEmpty {
+            self.selectedCandidate = def
+            self.customExternalPath = nil
+        } else {
+            let expanded = (raw as NSString).expandingTildeInPath
+            let norm = URL(fileURLWithPath: expanded).standardizedFileURL.path
+            if let hit = candidates.first(where: {
+                URL(fileURLWithPath: $0.path).standardizedFileURL.path == norm || $0.path == raw
+            }) {
+                self.selectedCandidate = hit
+                self.customExternalPath = nil
+            } else {
+                self.selectedCandidate = nil
+                self.customExternalPath = raw
+            }
+        }
+    }
+
+    var isUsingDefault: Bool {
+        guard customExternalPath == nil else { return false }
+        guard let selectedCandidate, let defaultCandidate else { return customExternalPath == nil }
+        return selectedCandidate.path == defaultCandidate.path
+    }
+
+    static func select(_ candidate: MIVEngramArtifactCandidate?, in engine: inout [String: String], candidates: [MIVEngramArtifactCandidate]) {
+        guard let candidate else {
+            engine.removeValue(forKey: "engram_artifact")
+            return
+        }
+        let def = candidates.first(where: { $0.isDefault }) ?? candidates.first
+        if let def, candidate.path == def.path {
+            engine.removeValue(forKey: "engram_artifact")
+        } else {
+            engine["engram_artifact"] = candidate.path
+        }
+    }
+}
+
 struct ModelField: Identifiable {
     enum Kind {
         case integer(ClosedRange<Int>), number, choice([(String, String)]), text, file, directory
@@ -1952,13 +2041,21 @@ struct ModelField: Identifiable {
         ModelField("chat_template","对话模板","为此模型指定 Jinja 对话模板文件。",.file)
     ]
 
+    static let engramArtifactField = ModelField(
+        "engram_artifact",
+        String(localized: "settings.engram.artifact", defaultValue: "Engram 权重文件"),
+        String(localized: "settings.engram.artifact.detail", defaultValue: "可选覆盖伴生 Engram .miv 文件（如在 engram.miv 与 engram_q4.miv 间切换）；留空自动加载默认 engram.miv。"),
+        .file
+    )
+
     static let miv = [
         ModelField("ple_residency",
                    String(localized: "settings.engram.storage", defaultValue: "Engram 存储位置"),
-                   String(localized: "settings.engram.detail", defaultValue: "Qwen3.8-Flash-Next 重载后生效。SSD 模式按需读取 N-gram 行。"),
+                   String(localized: "settings.engram.detail", defaultValue: "适用于 Qwen3.8-Flash-Next / Qwen4 等带 PLE Engram 表的模型，重载后生效。SSD 模式默认使用零系统调用 mmap 按需读取。"),
                    .choice([("auto", String(localized: "settings.engram.auto", defaultValue: "自动")),
                             ("mmap", String(localized: "settings.engram.ssd", defaultValue: "SSD 按需读取")),
-                            ("resident", String(localized: "settings.engram.resident", defaultValue: "常驻统一内存"))]))
+                            ("resident", String(localized: "settings.engram.resident", defaultValue: "常驻统一内存"))])),
+        engramArtifactField
     ]
 
     static let visionMaxPixelsField = ModelField(

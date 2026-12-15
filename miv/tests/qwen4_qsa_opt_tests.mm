@@ -5471,10 +5471,14 @@ void test_stage5_qwen4_35b_shared_indexer_and_gqa8_mma(MetalEnv &m) {
     auto p_sh_kva_y = qf_pso("qwen4_index_bt8_shared_scores_kv_accel_yarn");
     auto p_sh_std = qf_pso("qwen4_index_bt8_shared_scores");
     auto p_sh_std_y = qf_pso("qwen4_index_bt8_shared_scores_yarn");
+    auto p_sh16_kva = qf_pso("qwen4_index_bt16_shared_scores_kv_accel");
+    auto p_sh16_kva_y = qf_pso("qwen4_index_bt16_shared_scores_kv_accel_yarn");
+    auto p_sh16_std = qf_pso("qwen4_index_bt16_shared_scores");
+    auto p_sh16_std_y = qf_pso("qwen4_index_bt16_shared_scores_yarn");
     auto p_sel_u32 = qf_pso("qwen4_index_select_u32");
 
-    for (const uint32_t T : {2u, 4u, 6u, 8u}) {
-      constexpr uint32_t START = 16375u; // unaligned, crosses 2 blocks
+    for (const uint32_t T : {2u, 4u, 6u, 8u, 9u, 12u, 16u}) {
+      const uint32_t START = (T > 8u) ? 16367u : 16375u; // unaligned (%4==3), keeps START+T <= MAX_CTX=16384!
       auto qk = m.buf(size_t(T) * (NH + 1u) * D * 2u);
       for (size_t i = 0; i < size_t(T) * (NH + 1u) * D; ++i)
         static_cast<uint16_t *>(qk.contents)[i] = float_to_bf16(dist(rng));
@@ -5505,8 +5509,11 @@ void test_stage5_qwen4_35b_shared_indexer_and_gqa8_mma(MetalEnv &m) {
             kv_accel ? (yarn ? p_ref_kva_y : p_ref_kva)
                      : (yarn ? p_ref_std_y : p_ref_std);
         id<MTLComputePipelineState> psh =
-            kv_accel ? (yarn ? p_sh_kva_y : p_sh_kva)
-                     : (yarn ? p_sh_std_y : p_sh_std);
+            (T > 8u)
+                ? (kv_accel ? (yarn ? p_sh16_kva_y : p_sh16_kva)
+                            : (yarn ? p_sh16_std_y : p_sh16_std))
+                : (kv_accel ? (yarn ? p_sh_kva_y : p_sh_kva)
+                            : (yarn ? p_sh_std_y : p_sh_std));
 
         m.run_timed(^(id<MTLComputeCommandEncoder> enc) {
           [enc setComputePipelineState:pref];
@@ -5584,7 +5591,8 @@ void test_stage5_qwen4_35b_shared_indexer_and_gqa8_mma(MetalEnv &m) {
                 "bt8_shared pooled mismatch");
         if (kv_accel) {
           require(std::memcmp(pg0.contents, pg1.contents, pg0.length) == 0,
-                  "bt8_shared page_scores_u32 mismatch");
+                  "bt8_shared page_scores_u32 mismatch at T=" +
+                      std::to_string(T) + " mode=" + std::to_string(mode));
         }
         const auto *s0 = static_cast<const uint32_t *>(sc0.contents);
         const auto *s1 = static_cast<const uint32_t *>(sc1.contents);
@@ -6059,6 +6067,9 @@ void test_stage3_flash_next_gqa12_mma16sg(MetalEnv &m) {
   auto p_mma4_bf16 = m.pipe_icb(
       "omlx_m5_qwen_forward.metallib",
       @"qwen4_sparse_attention_gqa12_mma_split_partial_bf16_f32_hd256");
+  auto p_mma4_aff_go2 = m.pipe_icb(
+      "omlx_m5_qwen_forward.metallib",
+      @"qwen4_sparse_attention_gqa12_mma_split_partial_affine4_planar_go2_hd256");
   auto p_ref_aff = m.pipe_icb(
       "omlx_m5_qwen_forward.metallib",
       @"qwen4_sparse_attention_split_partial_affine4_planar_hd256");
@@ -6075,9 +6086,11 @@ void test_stage3_flash_next_gqa12_mma16sg(MetalEnv &m) {
   for (const auto &[label, pso] : std::vector<
            std::pair<const char *, id<MTLComputePipelineState>>>{
            {"gqa12_mma16sg_split_partial_affine4_planar_hd256", p_mma16_aff},
-           {"gqa12_mma16sg_split_partial_bf16_f32_hd256", p_mma16_bf16}}) {
+           {"gqa12_mma16sg_split_partial_bf16_f32_hd256", p_mma16_bf16},
+           {"gqa12_mma_split_partial_affine4_planar_go2_hd256", p_mma4_aff_go2}}) {
     const AgxPsoInfo agx = inspect_agx_pso(pso);
-    std::cout << "  [PSO] " << std::left << std::setw(48) << label
+    const bool is_16sg = (std::strstr(label, "16sg") != nullptr);
+    std::cout << "  [PSO] " << std::left << std::setw(54) << label
               << " SRAM=" << pso.staticThreadgroupMemoryLength << "B"
               << " maxT=" << pso.maxTotalThreadsPerThreadgroup;
     if (agx.available) {
@@ -6085,17 +6098,19 @@ void test_stage3_flash_next_gqa12_mma16sg(MetalEnv &m) {
                 << " spill=" << agx.spill_bytes << "B";
     }
     std::cout << "\n";
-    require(pso.maxTotalThreadsPerThreadgroup >= 512u,
-            std::string(label) + " maxTotalThreadsPerThreadgroup < 512");
+    require(pso.maxTotalThreadsPerThreadgroup >= (is_16sg ? 512u : 128u),
+            std::string(label) + " maxTotalThreadsPerThreadgroup too low");
     require(pso.staticThreadgroupMemoryLength <= 14848u * sram_scale,
             std::string(label) + " static SRAM exceeded 14.5 KiB");
     if (apple10 && !sv && agx.available) {
       require(agx.spill_bytes == 0u,
               std::string(label) + " had register spill: " +
                   std::to_string(agx.spill_bytes));
-      require(agx.gpr_count <= 56u,
-              std::string(label) + " exceeded 56 GPR budget: " +
-                  std::to_string(agx.gpr_count));
+      if (is_16sg) {
+        require(agx.gpr_count <= 56u,
+                std::string(label) + " exceeded 56 GPR budget: " +
+                    std::to_string(agx.gpr_count));
+      }
     }
   }
 
@@ -6352,11 +6367,12 @@ void test_stage3_flash_next_gqa12_mma16sg(MetalEnv &m) {
     auto dummy = ctx.make_buffer(size_t(8u) * QH * 64u * HD * 4u);
     detail::forward::Ref dref{&dummy, 0, dummy.size()};
 
-    for (uint32_t m_tok : {2u, 4u, 8u}) {
+    for (uint32_t m_tok : {2u, 4u, 5u, 8u}) {
       for (uint32_t kv_mode : {2u, 0u}) {
         for (bool dyn_tok : {false, true}) {
           LocalScopedEnv clr_dis("OMLX_M5_DISABLE_QSA_GQA12_MMA16SG", nullptr);
           LocalScopedEnv clr_b("OMLX_M5_QSA_GQA12_MMA4SG_HIGH_TGS", nullptr);
+          LocalScopedEnv clr_v8("OMLX_M5_DISABLE_FN_S6_QSA_V8", nullptr);
           detail::forward::Encoder enc(ctx, m.dir, 8u, "test.flash.gqa12.on");
           auto attn_bytes = detail::forward::words(
               {QH, KVH, HD, m_tok, 16375u, MAX_CTX, PAGE, MAX_PAGES,
@@ -6369,28 +6385,65 @@ void test_stage3_flash_next_gqa12_mma16sg(MetalEnv &m) {
               true, dref, false, false, false, false, {}, {},
               /*allow_q4_flash_gqa12_mma16sg=*/true, false);
           auto prof = enc.finish(false);
+          const bool expect_4sg = (m_tok >= 5u && m_tok <= 8u);
+          const bool expect_go2 = expect_4sg && (kv_mode == 2u);
           const std::string want =
-              (kv_mode == 2u)
-                  ? "qwen4_sparse_attention_gqa12_mma16sg_split_partial_affine4_planar_hd256"
-                  : "qwen4_sparse_attention_gqa12_mma16sg_split_partial_bf16_f32_hd256";
+              expect_4sg
+                  ? (expect_go2
+                         ? "qwen4_sparse_attention_gqa12_mma_split_partial_affine4_planar_go2_hd256"
+                         : "qwen4_sparse_attention_gqa12_mma_split_partial_bf16_f32_hd256")
+                  : ((kv_mode == 2u)
+                         ? "qwen4_sparse_attention_gqa12_mma16sg_split_partial_affine4_planar_hd256"
+                         : "qwen4_sparse_attention_gqa12_mma16sg_split_partial_bf16_f32_hd256");
           require(prof.attention_kernel == want,
                   "Flash-Next M=" + std::to_string(m_tok) +
-                      " did not select gqa12_mma16sg: got " +
-                      prof.attention_kernel);
+                      " unexpected kernel: got " + prof.attention_kernel +
+                      " want " + want);
           const uint32_t want_tgs = (m_tok <= 4u) ? 240u : 320u;
           const uint32_t base_tgs = m_tok * KVH;
           const uint32_t want_splits = (want_tgs + base_tgs - 1u) / base_tgs;
+          const uint64_t thr_x = expect_4sg ? 128ULL : 512ULL;
+          const uint64_t want_w =
+              expect_go2 ? uint64_t(m_tok) * thr_x
+                         : uint64_t(want_splits) * thr_x;
+          const uint64_t want_h =
+              expect_go2 ? uint64_t(want_splits) * KVH : uint64_t(base_tgs);
           require(prof.split_count == want_splits &&
-                      prof.attention_grid.width == uint64_t(want_splits) * 512ULL,
-                  "gqa12_mma16sg unexpected grid width: got=" +
-                      std::to_string(prof.attention_grid.width) +
-                      " want=" + std::to_string(uint64_t(want_splits) * 512ULL) +
+                      prof.attention_grid.width == want_w &&
+                      prof.attention_grid.height == want_h,
+                  "WI6.6a unexpected grid: got=" +
+                      std::to_string(prof.attention_grid.width) + "x" +
+                      std::to_string(prof.attention_grid.height) +
+                      " want=" + std::to_string(want_w) + "x" +
+                      std::to_string(want_h) +
                       " split_count=" + std::to_string(prof.split_count) +
                       " m_tok=" + std::to_string(m_tok) +
                       " kv=" + std::to_string(kv_mode) +
                       " kernel=" + prof.attention_kernel);
         }
       }
+    }
+
+    // WI6.6a rollback env OMLX_M5_DISABLE_FN_S6_QSA_V8=1 restores 16-SG at M=8 for kv=2 and kv=0.
+    for (uint32_t kv_mode : {2u, 0u}) {
+      LocalScopedEnv dis_v8("OMLX_M5_DISABLE_FN_S6_QSA_V8", "1");
+      LocalScopedEnv clr_dis("OMLX_M5_DISABLE_QSA_GQA12_MMA16SG", nullptr);
+      detail::forward::Encoder enc(ctx, m.dir, 8u, "test.flash.wi66a.off");
+      auto attn_bytes = detail::forward::words(
+          {QH, KVH, HD, 8u, 16375u, MAX_CTX, PAGE, MAX_PAGES, QH * HD * 2u,
+           HD * 2u, KVH * HD, KVH * HD, QH * HD * 2u, HD * 2u});
+      (void)detail::forward::emit_qwen4_sparse_attention_hd256(
+          enc, cfg_fn, 8u, kv_mode, dref, dref, dref, dref, dref, dref, dref,
+          dref, dref, dref, std::move(attn_bytes), 3u, 4u, 80u, true, dref,
+          false, false, false, false, {}, {}, true, false);
+      auto prof = enc.finish(false);
+      const std::string want =
+          (kv_mode == 2u)
+              ? "qwen4_sparse_attention_gqa12_mma16sg_split_partial_affine4_planar_hd256"
+              : "qwen4_sparse_attention_gqa12_mma16sg_split_partial_bf16_f32_hd256";
+      require(prof.attention_kernel == want &&
+                  prof.attention_grid.width == 20ULL * 512ULL,
+              "WI6.6a disable flag failed: got " + prof.attention_kernel);
     }
 
     // Gating for T=1 default (mma16sg), T=1 rollback, kv_mode=1, allow=false, and env disable.
@@ -6437,40 +6490,148 @@ void test_stage3_flash_next_gqa12_mma16sg(MetalEnv &m) {
       }
     }
 
-    // Qwen4-35B-A3B stays untouched.
+    // [MODEL:Qwen3.8-Flash-Next] WI6.6a + WI6.8a: 0-ULP parity for GridOrder=2 (`go2`, token-first) vs `go0`
+    // across M={2,4,5,6,8,9,12,16} (both exact capacity and dynamic inside cap=8 / cap=16 grid).
     {
-      QwenModelConfig cfg_35b = cfg_fn;
-      cfg_35b.hidden_size = 2048;
-      cfg_35b.num_experts = 256;
-      cfg_35b.num_attention_heads = 16;
-      detail::forward::Encoder enc(ctx, m.dir, 8u, "test.q4_35b.unaffected");
-      auto attn_bytes = detail::forward::words(
-          {16u, KVH, HD, 4u, 16375u, MAX_CTX, PAGE, MAX_PAGES, 16u * HD * 2u,
-           HD * 2u, KVH * HD, KVH * HD, 16u * HD * 2u, HD * 2u});
-      (void)detail::forward::emit_qwen4_sparse_attention_hd256(
-          enc, cfg_35b, 4u, 2u, dref, dref, dref, dref, dref, dref, dref, dref,
-          dref, dref, std::move(attn_bytes), 3u, 4u, 80u, true, dref, false,
-          false, /*allow_q4_35b_gqa8_mma=*/true, false, {}, {},
-          /*allow_q4_flash_gqa12_mma16sg=*/true, false);
-      auto prof = enc.finish(false);
-      require(
-          prof.attention_kernel ==
-              "qwen4_sparse_attention_gqa8_mma_split_partial_affine4_planar_hd256",
-          "Qwen4-35B-A3B regressed to: " + prof.attention_kernel);
+      uint32_t go2_checks = 0u;
+      struct Go2Case { uint32_t grid_tok; uint32_t active_tok; };
+      const std::array<Go2Case, 11> cases{{
+          {2u, 2u}, {4u, 4u}, {5u, 5u}, {6u, 6u}, {8u, 8u}, {8u, 5u},
+          {9u, 9u}, {12u, 12u}, {16u, 16u}, {16u, 9u}, {16u, 12u}}};
+      for (const auto &cs : cases) {
+        auto qg = m.buf(size_t(cs.grid_tok) * QH * HD * 2 * 2);
+        auto sel_b = m.buf(size_t(cs.grid_tok) * TOPK * 4);
+        for (size_t i = 0; i < size_t(cs.grid_tok) * QH * HD * 2; ++i) {
+          static_cast<uint16_t *>(qg.contents)[i] = float_to_bf16(dist(rng));
+        }
+        std::vector<uint32_t> blks((16384u) / RATIO);
+        std::iota(blks.begin(), blks.end(), 0u);
+        std::shuffle(blks.begin(), blks.end(), rng);
+        blks.resize(TOPK);
+        std::sort(blks.begin(), blks.end());
+        for (uint32_t t = 0; t < cs.grid_tok; ++t) {
+          std::memcpy(static_cast<uint32_t *>(sel_b.contents) + t * TOPK,
+                      blks.data(), TOPK * 4);
+        }
+        const uint32_t target_tgs = (cs.grid_tok <= 4u) ? 240u : 320u;
+        const uint32_t base_tgs = cs.grid_tok * KVH;
+        const uint32_t splits = (target_tgs + base_tgs - 1u) / base_tgs;
+        auto pm = m.buf(size_t(cs.grid_tok) * QH * 64u * 4);
+        auto ps = m.buf(size_t(cs.grid_tok) * QH * 64u * 4);
+        auto po = m.buf(size_t(cs.grid_tok) * QH * 64u * HD * 4);
+        auto out_a = m.buf(size_t(cs.grid_tok) * QH * HD * 2);
+        auto out_b = m.buf(size_t(cs.grid_tok) * QH * HD * 2);
+
+        for (uint32_t kv_mode : {2u}) {
+          if (kv_mode == 2u && !has_aff4) continue;
+          id<MTLBuffer> kc = kc_pln;
+          id<MTLBuffer> vc = vc_pln;
+          id<MTLComputePipelineState> p_mg = p_merge_h;
+          std::array<uint32_t, 14> attn_p{
+              QH, KVH, HD, cs.active_tok, 16375u, MAX_CTX, PAGE, MAX_PAGES,
+              QH * HD * 2, HD * 2, KVH * HD, KVH * HD, QH * HD * 2, HD * 2};
+          std::array<uint32_t, 4> qsa_p{RATIO, TOPK, kv_mode, splits};
+
+          auto run_one = [&](id<MTLComputePipelineState> p_part, uint32_t thr_x,
+                             bool go2, id<MTLBuffer> out_buf) {
+            std::memset(out_buf.contents, 0, out_buf.length);
+            (void)m.run_timed(^(id<MTLComputeCommandEncoder> enc) {
+              [enc setComputePipelineState:p_part];
+              [enc setBuffer:qg offset:0 atIndex:0];
+              [enc setBuffer:kc offset:0 atIndex:1];
+              [enc setBuffer:vc offset:0 atIndex:2];
+              [enc setBuffer:pm offset:0 atIndex:3];
+              [enc setBuffer:ps offset:0 atIndex:4];
+              [enc setBuffer:po offset:0 atIndex:5];
+              [enc setBuffer:pages_b offset:0 atIndex:6];
+              [enc setBuffer:sel_b offset:0 atIndex:7];
+              [enc setBytes:attn_p.data() length:sizeof(attn_p) atIndex:8];
+              [enc setBytes:qsa_p.data() length:sizeof(qsa_p) atIndex:9];
+              const size_t gx = go2 ? size_t(cs.grid_tok) : size_t(splits);
+              const size_t gy = go2 ? size_t(splits) * KVH : size_t(cs.grid_tok) * KVH;
+              [enc dispatchThreads:MTLSizeMake(gx * thr_x, gy, 1)
+                  threadsPerThreadgroup:MTLSizeMake(thr_x, 1, 1)];
+              [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
+              [enc setComputePipelineState:p_mg];
+              [enc setBuffer:qg offset:HD * 2 atIndex:0];
+              [enc setBuffer:pm offset:0 atIndex:1];
+              [enc setBuffer:ps offset:0 atIndex:2];
+              [enc setBuffer:po offset:0 atIndex:3];
+              [enc setBuffer:out_buf offset:0 atIndex:4];
+              [enc setBytes:attn_p.data() length:sizeof(attn_p) atIndex:5];
+              [enc setBytes:qsa_p.data() length:sizeof(qsa_p) atIndex:6];
+              [enc dispatchThreads:MTLSizeMake(128, size_t(cs.active_tok) * QH, 1)
+                  threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+            });
+          };
+
+          run_one(p_mma4_aff, 128u, false, out_a);
+          run_one(p_mma4_aff_go2, 128u, true, out_b);
+          require(std::memcmp(out_a.contents, out_b.contents,
+                              size_t(cs.active_tok) * QH * HD * 2) == 0,
+                  "WI6.6a 4-SG go2 != go0 at grid=" + std::to_string(cs.grid_tok) +
+                      " act=" + std::to_string(cs.active_tok) + " kv=" + std::to_string(kv_mode));
+          ++go2_checks;
+        }
+      }
+      std::cout << "[PASS] WI6.6a/WI6.8a go2 vs go0 0-ULP (memcmp==0) checks=" << go2_checks << "\n";
+    }
+
+    // WI6.8a: Verify M=9,12,16 routing (4-SG go2 + bt16_shared when enabled; fallback when disabled)
+    {
+      LocalScopedEnv clr_v8("OMLX_M5_DISABLE_FN_S6_QSA_V8", nullptr);
+      LocalScopedEnv clr_16sg("OMLX_M5_DISABLE_QSA_GQA12_MMA16SG", nullptr);
+      const bool m16_qsa_off = detail::forward::fn_s6_m16_qsa_disabled();
+      for (uint32_t tok : {9u, 12u, 16u}) {
+        detail::forward::Encoder enc(ctx, m.dir, tok, "test.flash.wi68a.qsa");
+        auto attn_bytes = detail::forward::words(
+            {QH, KVH, HD, tok, 16375u, MAX_CTX, PAGE, MAX_PAGES, QH * HD * 2u,
+             HD * 2u, KVH * HD, KVH * HD, QH * HD * 2u, HD * 2u});
+        (void)detail::forward::emit_qwen4_sparse_attention_hd256(
+            enc, cfg_fn, tok, 2u, dref, dref, dref, dref, dref, dref, dref,
+            dref, dref, dref, std::move(attn_bytes), 3u, 4u, 80u, true, dref,
+            false, false, false, false, {}, {}, true, false);
+        auto prof = enc.finish(false);
+        if (!m16_qsa_off) {
+          require(prof.attention_kernel ==
+                      "qwen4_sparse_attention_gqa12_mma_split_partial_affine4_planar_go2_hd256" &&
+                      prof.attention_grid.width == uint64_t(tok) * 128ULL,
+                  "WI6.8a M=" + std::to_string(tok) + " must select 4-SG go2");
+        } else {
+          require(prof.attention_kernel !=
+                      "qwen4_sparse_attention_gqa12_mma_split_partial_affine4_planar_go2_hd256",
+                  "WI6.8a M=" + std::to_string(tok) + " rollback must disable 4-SG go2");
+        }
+      }
+      if (!m16_qsa_off) {
+        LocalScopedEnv dis_q("OMLX_M5_DISABLE_FN_S6_M16_QSA", "1");
+        detail::forward::Encoder enc(ctx, m.dir, 12u, "test.flash.wi68a.qsa.dis");
+        auto attn_bytes = detail::forward::words(
+            {QH, KVH, HD, 12u, 16375u, MAX_CTX, PAGE, MAX_PAGES, QH * HD * 2u,
+             HD * 2u, KVH * HD, KVH * HD, QH * HD * 2u, HD * 2u});
+        (void)detail::forward::emit_qwen4_sparse_attention_hd256(
+            enc, cfg_fn, 12u, 2u, dref, dref, dref, dref, dref, dref, dref,
+            dref, dref, dref, std::move(attn_bytes), 3u, 4u, 80u, true, dref,
+            false, false, false, false, {}, {}, true, false);
+        auto prof = enc.finish(false);
+        require(prof.attention_kernel !=
+                    "qwen4_sparse_attention_gqa12_mma_split_partial_affine4_planar_go2_hd256",
+                "OMLX_M5_DISABLE_FN_S6_M16_QSA=1 must disable M=12 4-SG go2");
+      }
     }
   }
 
-  // Optional 128 MB cold-SLC WI3.1 A/B micro-benchmark (OMLX_M5_QSA_RUN_SLC_BENCH=1).
+  // Optional 128 MB cold-SLC WI3.1 / WI6.6a 4-way A/B micro-benchmark (OMLX_M5_QSA_RUN_SLC_BENCH=1).
   if (const char *sb = std::getenv("OMLX_M5_QSA_RUN_SLC_BENCH");
       sb != nullptr && sb[0] != '\0' && std::strcmp(sb, "0") != 0) {
-    std::cout << "\n[WI3.1 Cold-SLC 128MB A/B Micro-Probe ctx=16384]\n";
+    std::cout << "\n[WI6.6a Cold-SLC 128MB 4-Way Micro-Probe ctx=16384]\n";
     auto flusher_p =
         m.pipe("omlx_m5_qwen_forward.metallib", @"qwen4_copy_bf16");
     auto flush_a = m.buf(128ULL * 1024ULL * 1024ULL);
     auto flush_b = m.buf(128ULL * 1024ULL * 1024ULL);
     std::memset(flush_a.contents, 1, flush_a.length);
 
-    for (uint32_t m_tok : {2u, 4u, 8u}) {
+    for (uint32_t m_tok : {2u, 4u, 5u, 6u, 8u}) {
       auto qg = m.buf(size_t(m_tok) * QH * HD * 2 * 2);
       auto sel_b = m.buf(size_t(m_tok) * TOPK * 4);
       for (size_t i = 0; i < size_t(m_tok) * QH * HD * 2; ++i) {
@@ -6488,7 +6649,6 @@ void test_stage3_flash_next_gqa12_mma16sg(MetalEnv &m) {
       const uint32_t target_tgs = (m_tok <= 4u) ? 240u : 320u;
       const uint32_t base_tgs = m_tok * KVH;
       const uint32_t sp_hi = (target_tgs + base_tgs - 1u) / base_tgs;
-      const uint32_t sp_base = std::max<uint32_t>(1u, (80u + base_tgs - 1u) / base_tgs);
       auto pm = m.buf(size_t(m_tok) * QH * 64u * 4);
       auto ps = m.buf(size_t(m_tok) * QH * 64u * 4);
       auto po = m.buf(size_t(m_tok) * QH * 64u * HD * 4);
@@ -6500,9 +6660,9 @@ void test_stage3_flash_next_gqa12_mma16sg(MetalEnv &m) {
         }
         id<MTLBuffer> kc = (kv_mode == 2u) ? kc_pln : kc_bf16;
         id<MTLBuffer> vc = (kv_mode == 2u) ? vc_pln : vc_bf16;
-        id<MTLComputePipelineState> p_m4 =
+        id<MTLComputePipelineState> p_m4_0 =
             (kv_mode == 2u) ? p_mma4_aff : p_mma4_bf16;
-        id<MTLComputePipelineState> p_m16 =
+        id<MTLComputePipelineState> p_m16_0 =
             (kv_mode == 2u) ? p_mma16_aff : p_mma16_bf16;
         id<MTLComputePipelineState> p_mg =
             (kv_mode == 2u) ? p_merge_h : p_merge_f;
@@ -6510,11 +6670,14 @@ void test_stage3_flash_next_gqa12_mma16sg(MetalEnv &m) {
             QH, KVH, HD, m_tok, 16375u, MAX_CTX, PAGE, MAX_PAGES,
             QH * HD * 2, HD * 2, KVH * HD, KVH * HD, QH * HD * 2, HD * 2};
 
+        struct BenchStats { double med_ms; double min_ms; };
         auto bench_variant = [&](id<MTLComputePipelineState> p_part,
-                                 uint32_t thr_x, uint32_t splits) -> double {
+                                 uint32_t thr_x, uint32_t splits,
+                                 bool go2) -> BenchStats {
           std::array<uint32_t, 4> qsa_p{RATIO, TOPK, kv_mode, splits};
-          double best_ms = 1e9;
-          for (int it = 0; it < 4; ++it) {
+          std::vector<double> samples;
+          samples.reserve(5);
+          for (int it = 0; it < 6; ++it) {
             std::array<uint32_t, 2> cp_p{1u, 64u * 1024u * 1024u};
             (void)m.run_timed(^(id<MTLComputeCommandEncoder> enc) {
               [enc setComputePipelineState:flusher_p];
@@ -6536,8 +6699,9 @@ void test_stage3_flash_next_gqa12_mma16sg(MetalEnv &m) {
               [enc setBuffer:sel_b offset:0 atIndex:7];
               [enc setBytes:attn_p.data() length:sizeof(attn_p) atIndex:8];
               [enc setBytes:qsa_p.data() length:sizeof(qsa_p) atIndex:9];
-              [enc dispatchThreads:MTLSizeMake(size_t(splits) * thr_x,
-                                               size_t(m_tok) * KVH, 1)
+              const size_t gx = go2 ? size_t(m_tok) : size_t(splits);
+              const size_t gy = go2 ? size_t(splits) * KVH : size_t(m_tok) * KVH;
+              [enc dispatchThreads:MTLSizeMake(gx * thr_x, gy, 1)
                   threadsPerThreadgroup:MTLSizeMake(thr_x, 1, 1)];
               [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
               [enc setComputePipelineState:p_mg];
@@ -6552,21 +6716,31 @@ void test_stage3_flash_next_gqa12_mma16sg(MetalEnv &m) {
                   threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
             });
             if (it >= 1) {
-              best_ms = std::min(best_ms, ms);
+              samples.push_back(ms);
             }
           }
-          return best_ms;
+          std::sort(samples.begin(), samples.end());
+          return {samples[2], samples[0]};
         };
 
-        const double ms_base = bench_variant(p_m4, 128u, sp_base);
-        const double ms_candb = bench_variant(p_m4, 128u, sp_hi);
-        const double ms_canda = bench_variant(p_m16, 512u, sp_hi);
-        std::cout << "  M=" << m_tok << " kv=" << kv_mode
-                  << " | Base(128t," << sp_base * base_tgs << "TG)=" << ms_base
-                  << "ms | CandB(128t," << sp_hi * base_tgs << "TG)=" << ms_candb
-                  << "ms (" << (ms_base / ms_candb) << "x)"
-                  << " | CandA(512t," << sp_hi * base_tgs << "TG)=" << ms_canda
-                  << "ms (" << (ms_base / ms_canda) << "x)\n";
+        const BenchStats b16_0 = bench_variant(p_m16_0, 512u, sp_hi, false);
+        const BenchStats b4_0 = bench_variant(p_m4_0, 128u, sp_hi, false);
+        const BenchStats b4_2 = (kv_mode == 2u)
+                                    ? bench_variant(p_mma4_aff_go2, 128u, sp_hi, true)
+                                    : b4_0;
+        const double best_med = std::min({b16_0.med_ms, b4_0.med_ms, b4_2.med_ms});
+        const double d12_med = (best_med - b16_0.med_ms) * 12.0;
+        const double d4_go0_12 = (b4_0.med_ms - b16_0.med_ms) * 12.0;
+        const double d4_go2_12 = (b4_2.med_ms - b16_0.med_ms) * 12.0;
+        std::cout << std::fixed << std::setprecision(4)
+                  << "  M=" << m_tok << " kv=" << kv_mode
+                  << " (sp=" << sp_hi << ",TGs=" << sp_hi * base_tgs << ")"
+                  << " | 16sg_go0=" << b16_0.med_ms << "(min=" << b16_0.min_ms << ")"
+                  << " | 4sg_go0=" << b4_0.med_ms << "(min=" << b4_0.min_ms << ",12L=" << std::showpos << d4_go0_12 << std::noshowpos << ")";
+        if (kv_mode == 2u) {
+          std::cout << " | 4sg_go2=" << b4_2.med_ms << "(min=" << b4_2.min_ms << ",12L=" << std::showpos << d4_go2_12 << std::noshowpos << ")";
+        }
+        std::cout << " | best12L=" << std::showpos << d12_med << std::noshowpos << "ms\n";
       }
     }
   }

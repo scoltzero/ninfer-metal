@@ -9,6 +9,13 @@ void stage_ple_block_rows(const Block &block,
   if (rows.empty())
     return;
   const auto &ple = *block.ple;
+  auto *codes_buf = const_cast<MetalBuffer *>(block.codes.buffer);
+  if (ple.is_row_interleaved()) {
+    const U64 need_bytes = U64(rows.size()) * ple.row_bytes();
+    auto dst = codes_buf->mutable_view(block.codes.offset, need_bytes);
+    ple.read_rows_interleaved_into(rows, dst);
+    return;
+  }
   // Issue sorted/coalesced MADV_WILLNEED (mmap) or F_RDADVISE (pread) up front
   // so NVMe/UBC queues all random N-gram pages asynchronously in parallel.
   if (rows.size() >= 16U) {
@@ -16,7 +23,6 @@ void stage_ple_block_rows(const Block &block,
   }
   const std::size_t code_bytes = std::size_t(ple.width) * ple.bits / 8U;
   const std::size_t sb_bytes = std::size_t(ple.width / 32U) * 2U;
-  auto *codes_buf = const_cast<MetalBuffer *>(block.codes.buffer);
   auto *scales_buf = const_cast<MetalBuffer *>(block.scales.buffer);
   auto *biases_buf = const_cast<MetalBuffer *>(block.biases.buffer);
 #if defined(__APPLE__)
@@ -154,6 +160,15 @@ struct PleShardDescGpu {
   U32 pad = 0;
 };
 static_assert(sizeof(PleShardDescGpu) == 56);
+
+struct PleInterleavedShardDescGpu {
+  U64 first_row = 0;
+  U64 end_row = 0;
+  U64 data_offset = 0;
+  U32 data_seg = 0;
+  U32 pad = 0;
+};
+static_assert(sizeof(PleInterleavedShardDescGpu) == 32);
 
 static constexpr std::size_t kPleMaxSegmentsPerDispatch = 20u;
 struct PleResidentBatch {
@@ -473,7 +488,8 @@ const std::vector<PleResidentBatch> &get_ple_resident_batches(const Block &b) {
   std::size_t idx = 0;
   while (idx < table.shards.size()) {
     std::vector<const MetalBuffer *> unique_bufs;
-    std::vector<PleShardDescGpu> descs;
+    std::vector<PleShardDescGpu> split_descs;
+    std::vector<PleInterleavedShardDescGpu> row_descs;
     const auto find_or_add = [&](const MetalBuffer *buf) -> std::optional<U32> {
       for (std::size_t k = 0; k < unique_bufs.size(); ++k)
         if (unique_bufs[k] == buf)
@@ -485,40 +501,57 @@ const std::vector<PleResidentBatch> &get_ple_resident_batches(const Block &b) {
     };
     const U64 batch_first = table.shards[idx].first_row;
     U64 batch_end = batch_first;
+    const auto &ple_w = ple_weights_for(table);
+    const bool interleaved = table.is_row_interleaved();
     while (idx < table.shards.size()) {
       const auto &shard = table.shards[idx];
-      const auto view = weights.parent_view(shard.object_id);
-      const Ref c_ref = plane(view, table.bits == 4 ? "base_code" : "code");
-      const Ref s_ref = plane(view, "scale");
-      const Ref b_ref = plane(view, "bias");
-      const std::size_t saved_bufs = unique_bufs.size();
-      const auto c_seg = find_or_add(c_ref.buffer);
-      const auto s_seg = c_seg ? find_or_add(s_ref.buffer) : std::nullopt;
-      const auto b_seg = s_seg ? find_or_add(b_ref.buffer) : std::nullopt;
-      if (!b_seg) {
-        unique_bufs.resize(saved_bufs);
-        break;
+      const auto view = ple_w.parent_view(shard.object_id);
+      if (interleaved) {
+        const Ref d_ref = plane(view, "data");
+        const auto d_seg = find_or_add(d_ref.buffer);
+        if (!d_seg)
+          break;
+        row_descs.push_back({.first_row = shard.first_row,
+                             .end_row = shard.end_row,
+                             .data_offset = d_ref.offset,
+                             .data_seg = *d_seg,
+                             .pad = 0u});
+      } else {
+        const Ref c_ref = plane(view, table.bits == 4 ? "base_code" : "code");
+        const Ref s_ref = plane(view, "scale");
+        const Ref b_ref = plane(view, "bias");
+        const std::size_t saved_bufs = unique_bufs.size();
+        const auto c_seg = find_or_add(c_ref.buffer);
+        const auto s_seg = c_seg ? find_or_add(s_ref.buffer) : std::nullopt;
+        const auto b_seg = s_seg ? find_or_add(b_ref.buffer) : std::nullopt;
+        if (!b_seg) {
+          unique_bufs.resize(saved_bufs);
+          break;
+        }
+        split_descs.push_back({.first_row = shard.first_row,
+                               .end_row = shard.end_row,
+                               .code_offset = c_ref.offset,
+                               .scale_offset = s_ref.offset,
+                               .bias_offset = b_ref.offset,
+                               .code_seg = *c_seg,
+                               .scale_seg = *s_seg,
+                               .bias_seg = *b_seg,
+                               .pad = 0u});
       }
-      descs.push_back({.first_row = shard.first_row,
-                       .end_row = shard.end_row,
-                       .code_offset = c_ref.offset,
-                       .scale_offset = s_ref.offset,
-                       .bias_offset = b_ref.offset,
-                       .code_seg = *c_seg,
-                       .scale_seg = *s_seg,
-                       .bias_seg = *b_seg,
-                       .pad = 0u});
       batch_end = shard.end_row;
       ++idx;
     }
-    if (descs.empty())
+    const std::size_t desc_count =
+        interleaved ? row_descs.size() : split_descs.size();
+    if (desc_count == 0)
       throw std::logic_error("PLE shard exceeds per-dispatch segment limit");
     auto desc_buf = std::make_unique<MetalBuffer>(
-        context.upload(std::as_bytes(std::span(descs))));
+        interleaved ? context.upload(std::as_bytes(std::span(row_descs)))
+                    : context.upload(std::as_bytes(std::span(split_descs))));
     PleResidentBatch batch{};
     batch.first_row = batch_first;
     batch.end_row = batch_end;
-    batch.num_shards = static_cast<U32>(descs.size());
+    batch.num_shards = static_cast<U32>(desc_count);
     batch.descs = Ref{desc_buf.get(), 0, desc_buf->size()};
     for (std::size_t k = 0; k < kPleMaxSegmentsPerDispatch; ++k) {
       batch.segs[k] = k < unique_bufs.size()
@@ -953,6 +986,64 @@ void hc_read(Encoder &e, const MaterializedWeightView &nw,
         *inj_slot = next_inj;
       return;
     }
+    // [MODEL:Qwen3.8-Flash-Next] WI6.8a: 1-dispatch Apple10 NAX BM=16 HC mega-kernel for T=9..16.
+    const bool use_flash_hc_nax_bm16 =
+        is_qwen38_flash_next && rank == 320U && pure_miv_fwht && t >= 9u &&
+        t <= 16u && (!deferred || hc_src.buffer != hc_dst.buffer) &&
+        hc_all_bt_enabled() && hc_all_mivfp4_bt_t512_eligible() &&
+        (!can_fuse_tap_base || can_fuse_mean_tap_base) &&
+        affine_nax_apple10_or_forced(e) &&
+        !detail::forward::env_flag_enabled("OMLX_M5_DISABLE_FLASH_HC_NAX_BM8") &&
+        !detail::forward::fn_s6_m16_hc_disabled();
+    if (use_flash_hc_nax_bm16) {
+      const char *nax_hc_bm16_fn =
+          can_fuse_mean_tap_base
+              ? "omlx_m5_qwen4_hc_all_mivfp4_fwht_mean_tap_nax_bm16_t256"
+              : "omlx_m5_qwen4_hc_all_mivfp4_fwht_nax_bm16_t256";
+      const Ref hc_fwht =
+          down.has_fwht64() ? ensure_hc_normed_fwht_buf(w) : hc_normed;
+      if (hc_fwht.bytes >= 414720ULL &&
+          has_optional_kernel("affine_nax", nax_hc_bm16_fn)) {
+        const U32 bm16_tgs =
+            hc_all_select_grid_tgs(silicon_tuning.gpu_cores, max_blks_t512);
+        const U32 sync_slot = (hc_sync_slot_cursor_++) & (kHcSyncSlotCount - 1u);
+        const auto bm16_words = words(
+            {t, U32(injection != nullptr), U32(deferred),
+             flags | (can_fuse_mean_tap_base ? tap_flags : 0u),
+             U32(eff_k(up_w)), bm16_tgs, inj_in_off, inj_out_off,
+             word(float(config.rms_norm_eps)), sync_slot});
+        if (can_fuse_mean_tap_base) {
+          auto &all = e.emit(
+              "affine_nax", nax_hc_bm16_fn,
+              {.width = 32, .height = U64(bm16_tgs) * 8ULL, .depth = 1},
+              {.width = 32, .height = 8},
+              {hc_src, delta, direct(nw, w), hc_dst, hc_code(down),
+               hc_scale(down), hc_bias(down), hc_code(inj), hc_scale(inj),
+               hc_bias(inj), hc_code(up_w), hc_scale(up_w), hc_bias(up_w),
+               hc_down, hc_inject, norm, ensure_hc_sync_buf(), hc_normed,
+               hc_fwht, tap_features});
+          e.dynamic(all, 20, bm16_words, tok_w0);
+          if (tap_fused_out != nullptr)
+            *tap_fused_out = true;
+        } else {
+          auto &all = e.emit(
+              "affine_nax", nax_hc_bm16_fn,
+              {.width = 32, .height = U64(bm16_tgs) * 8ULL, .depth = 1},
+              {.width = 32, .height = 8},
+              {hc_src, delta, direct(nw, w), hc_dst, hc_code(down),
+               hc_scale(down), hc_bias(down), hc_code(inj), hc_scale(inj),
+               hc_bias(inj), hc_code(up_w), hc_scale(up_w), hc_bias(up_w),
+               hc_down, hc_inject, norm, ensure_hc_sync_buf(), hc_normed,
+               hc_fwht});
+          e.dynamic(all, 19, bm16_words, tok_w0);
+        }
+        if (deferred && hc_in_up != nullptr)
+          *hc_in_up = !src_is_up;
+        if (injection != nullptr && inj_slot != nullptr)
+          *inj_slot = next_inj;
+        return;
+      }
+    }
     if (any_mivfp4 && t >= 2u && hc_down_mivfp4_bt_eligible()) {
       const bool down_fwht = down.has_fwht64();
       const Ref hc_fwht =
@@ -1204,13 +1295,19 @@ void hc_read(Encoder &e, const MaterializedWeightView &nw,
   auto align256 = [](U64 bytes) -> U64 { return (bytes + 255ULL) & ~255ULL; };
   const U64 qa_down_bytes = align256(U64(up_mix_mp) * U64(rank));
   const U64 sa_down_bytes = align256(U64(rank / 64U) * U64(up_mix_mp) * 4ULL);
+  // [MODEL:Qwen4-35B-A3B] Fuse W4A8 up_w + qwen4_mix[_a8_g64] (WI9.5b).
+  // [MODEL:Qwen3.8-Flash-Next] Unlock 0-ULP W4A8 up_mix for H=2560, R=320, E=512 (WI6.2).
+  const bool up_mix_model_ok =
+      (h == 2048U && config.num_experts == 256 &&
+       !detail::forward::env_flag_enabled(
+           "OMLX_M5_DISABLE_Q4_S9_OUT_PROJ_W4A8")) ||
+      (h == 2560U && config.num_experts == 512 &&
+       !detail::forward::env_flag_enabled("OMLX_M5_DISABLE_FN_S6_UP_MIX"));
   const TiledAffineWeight *up_mix_tw =
-      (fuse_act_a8 && config.is_qwen4_exp && h == 2048U &&
-       config.num_experts == 256 && streams == 4U &&
-       !inspect_tensors_workspace && affine_nax_active() &&
-       hc_up.buffer != nullptr &&
-       hc_up.bytes >= qa_down_bytes + 2ULL * sa_down_bytes &&
-       !detail::forward::env_flag_enabled("OMLX_M5_DISABLE_Q4_S9_OUT_PROJ_W4A8"))
+      (fuse_act_a8 && config.is_qwen4_exp && up_mix_model_ok &&
+       streams == 4U && !inspect_tensors_workspace && affine_nax_active() &&
+       hc_up.buffer != nullptr && custom_hc_in.buffer != hc_up.buffer &&
+       hc_up.bytes >= qa_down_bytes + 2ULL * sa_down_bytes)
           ? affine_nax_cache->find(up_w.object_id)
           : nullptr;
   const char *up_mix_fn =
@@ -1299,25 +1396,61 @@ void ple_lookup(Encoder &e, const Block &b, const Impl &so) {
     const Ref off_ref = plane(b.get("ngram_heads_offsets"), "data");
     const Ref sz_ref = plane(b.get("ngram_heads_vocab_sizes"), "data");
     for (const auto &batch : batches) {
-      auto &d = e.emit(
-          "qwen_forward", "qwen4_ple_hash_lookup_resident",
-          {.width = 32, .height = U64(t) * heads * groups_per_head},
-          {.width = 32},
-          {so.ple_tokens, mul_ref, off_ref, sz_ref, batch.descs, ple_embed,
-           batch.segs[0], batch.segs[1], batch.segs[2], batch.segs[3],
-           batch.segs[4], batch.segs[5], batch.segs[6], batch.segs[7],
-           batch.segs[8], batch.segs[9], batch.segs[10], batch.segs[11],
-           batch.segs[12], batch.segs[13], batch.segs[14], batch.segs[15],
-           batch.segs[16], batch.segs[17], batch.segs[18], batch.segs[19]});
-      e.dynamic(d, 26,
-                words({t, 0, U32(config.ngram_size),
-                       U32(config.heads_per_ngram), U32(config.eos_token_id),
-                       heads, table.width, table.bits, batch.num_shards,
-                       groups_per_head, U32(batch.first_row),
-                       U32(batch.first_row >> 32), U32(batch.end_row),
-                       U32(batch.end_row >> 32), word(table.weight_scale), 0u}),
-                0, 1);
+      if (table.is_row_interleaved()) {
+        auto &d = e.emit(
+            "qwen_forward", "qwen4_ple_hash_lookup_resident_interleaved",
+            {.width = 32, .height = U64(t) * heads * groups_per_head},
+            {.width = 32},
+            {so.ple_tokens, mul_ref, off_ref, sz_ref, batch.descs, ple_embed,
+             batch.segs[0], batch.segs[1], batch.segs[2], batch.segs[3],
+             batch.segs[4], batch.segs[5], batch.segs[6], batch.segs[7],
+             batch.segs[8], batch.segs[9], batch.segs[10], batch.segs[11],
+             batch.segs[12], batch.segs[13], batch.segs[14], batch.segs[15],
+             batch.segs[16], batch.segs[17], batch.segs[18], batch.segs[19]});
+        e.dynamic(d, 26,
+                  words({t, 0, U32(config.ngram_size),
+                         U32(config.heads_per_ngram), U32(config.eos_token_id),
+                         heads, table.width, table.interleaved_format_code(),
+                         U32(table.row_bytes()), batch.num_shards,
+                         groups_per_head, 0u, U32(batch.first_row),
+                         U32(batch.first_row >> 32), U32(batch.end_row),
+                         U32(batch.end_row >> 32), word(table.weight_scale),
+                         0u}),
+                  0, 1);
+      } else {
+        auto &d = e.emit(
+            "qwen_forward", "qwen4_ple_hash_lookup_resident",
+            {.width = 32, .height = U64(t) * heads * groups_per_head},
+            {.width = 32},
+            {so.ple_tokens, mul_ref, off_ref, sz_ref, batch.descs, ple_embed,
+             batch.segs[0], batch.segs[1], batch.segs[2], batch.segs[3],
+             batch.segs[4], batch.segs[5], batch.segs[6], batch.segs[7],
+             batch.segs[8], batch.segs[9], batch.segs[10], batch.segs[11],
+             batch.segs[12], batch.segs[13], batch.segs[14], batch.segs[15],
+             batch.segs[16], batch.segs[17], batch.segs[18], batch.segs[19]});
+        e.dynamic(d, 26,
+                  words({t, 0, U32(config.ngram_size),
+                         U32(config.heads_per_ngram), U32(config.eos_token_id),
+                         heads, table.width, table.bits, batch.num_shards,
+                         groups_per_head, U32(batch.first_row),
+                         U32(batch.first_row >> 32), U32(batch.end_row),
+                         U32(batch.end_row >> 32), word(table.weight_scale), 0u}),
+                  0, 1);
+      }
     }
+    return;
+  }
+  if (!e.profile.ple_first_dispatch_index.has_value()) {
+    e.profile.ple_first_dispatch_index = e.dispatch_count();
+  }
+  if (table.is_row_interleaved()) {
+    auto &d = e.emit("qwen_forward", "qwen4_ple_lookup_interleaved",
+                     {.width = U64(t) * config.ple_embed_dim}, {.width = 128},
+                     {b.codes, ple_embed});
+    e.dynamic(d, 2,
+              words({t, heads, table.width, table.interleaved_format_code(),
+                     U32(table.row_bytes()), word(table.weight_scale), 0u, 0u}),
+              0);
     return;
   }
   auto &d = e.emit("qwen_forward", "qwen4_ple_lookup",
@@ -1471,39 +1604,77 @@ void emit_qwen4_packed_ple_layer(Encoder &e, const Block &b,
       const U32 pos_ph = 0xFF000000U | U32(s);
       Ref slot_ple_embed = row_slice_ref(ple_embed, r_off, w_s, ple_k);
       for (const auto &batch : batches) {
-        auto &d = e.emit(
-            "qwen_forward", "qwen4_ple_hash_lookup_resident",
-            {.width = 32, .height = U64(w_s) * heads * groups_per_head},
-            {.width = 32},
-            {sp.ple_tokens, mul_ref, off_ref, sz_ref, batch.descs, slot_ple_embed,
-             batch.segs[0], batch.segs[1], batch.segs[2], batch.segs[3],
-             batch.segs[4], batch.segs[5], batch.segs[6], batch.segs[7],
-             batch.segs[8], batch.segs[9], batch.segs[10], batch.segs[11],
-             batch.segs[12], batch.segs[13], batch.segs[14], batch.segs[15],
-             batch.segs[16], batch.segs[17], batch.segs[18], batch.segs[19]},
-            first_lookup);
-        first_lookup = false;
-        const U64 off_lk = e.dynamic(
-            d, 26,
-            words({w_s, pos_ph, U32(config.ngram_size),
-                   U32(config.heads_per_ngram), U32(config.eos_token_id), heads,
-                   table.width, table.bits, batch.num_shards, groups_per_head,
-                   U32(batch.first_row), U32(batch.first_row >> 32),
-                   U32(batch.end_row), U32(batch.end_row >> 32),
-                   word(table.weight_scale), 0u}));
-        on_pos_patch(U32(s), off_lk, 1U);
+        if (table.is_row_interleaved()) {
+          auto &d = e.emit(
+              "qwen_forward", "qwen4_ple_hash_lookup_resident_interleaved",
+              {.width = 32, .height = U64(w_s) * heads * groups_per_head},
+              {.width = 32},
+              {sp.ple_tokens, mul_ref, off_ref, sz_ref, batch.descs,
+               slot_ple_embed, batch.segs[0], batch.segs[1], batch.segs[2],
+               batch.segs[3], batch.segs[4], batch.segs[5], batch.segs[6],
+               batch.segs[7], batch.segs[8], batch.segs[9], batch.segs[10],
+               batch.segs[11], batch.segs[12], batch.segs[13], batch.segs[14],
+               batch.segs[15], batch.segs[16], batch.segs[17], batch.segs[18],
+               batch.segs[19]},
+              first_lookup);
+          first_lookup = false;
+          const U64 off_lk = e.dynamic(
+              d, 26,
+              words({w_s, pos_ph, U32(config.ngram_size),
+                     U32(config.heads_per_ngram), U32(config.eos_token_id),
+                     heads, table.width, table.interleaved_format_code(),
+                     U32(table.row_bytes()), batch.num_shards, groups_per_head,
+                     0u, U32(batch.first_row), U32(batch.first_row >> 32),
+                     U32(batch.end_row), U32(batch.end_row >> 32),
+                     word(table.weight_scale), 0u}));
+          on_pos_patch(U32(s), off_lk, 1U);
+        } else {
+          auto &d = e.emit(
+              "qwen_forward", "qwen4_ple_hash_lookup_resident",
+              {.width = 32, .height = U64(w_s) * heads * groups_per_head},
+              {.width = 32},
+              {sp.ple_tokens, mul_ref, off_ref, sz_ref, batch.descs,
+               slot_ple_embed, batch.segs[0], batch.segs[1], batch.segs[2],
+               batch.segs[3], batch.segs[4], batch.segs[5], batch.segs[6],
+               batch.segs[7], batch.segs[8], batch.segs[9], batch.segs[10],
+               batch.segs[11], batch.segs[12], batch.segs[13], batch.segs[14],
+               batch.segs[15], batch.segs[16], batch.segs[17], batch.segs[18],
+               batch.segs[19]},
+              first_lookup);
+          first_lookup = false;
+          const U64 off_lk = e.dynamic(
+              d, 26,
+              words({w_s, pos_ph, U32(config.ngram_size),
+                     U32(config.heads_per_ngram), U32(config.eos_token_id),
+                     heads, table.width, table.bits, batch.num_shards,
+                     groups_per_head, U32(batch.first_row),
+                     U32(batch.first_row >> 32), U32(batch.end_row),
+                     U32(batch.end_row >> 32), word(table.weight_scale), 0u}));
+          on_pos_patch(U32(s), off_lk, 1U);
+        }
       }
     }
   } else {
     // 1-2. Staged mmap PLE: stage_ple_packed() already gathered per-slot N-gram
     // rows into contiguous b.codes/b.scales/b.biases and committed sp.ple_tokens.
-    const U64 end = U64(total_m) * heads;
-    auto &d = e.emit("qwen_forward", "qwen4_ple_lookup",
-                     {.width = U64(total_m) * ple_k}, {.width = 128},
-                     {b.indices, b.codes, b.scales, b.biases, ple_embed}, true);
-    e.dynamic(d, 5,
-              words({total_m, heads, table.width, table.bits, 0u, 0u, U32(end),
-                     U32(end >> 32), word(table.weight_scale), 1u}));
+    if (table.is_row_interleaved()) {
+      auto &d = e.emit("qwen_forward", "qwen4_ple_lookup_interleaved",
+                       {.width = U64(total_m) * ple_k}, {.width = 128},
+                       {b.codes, ple_embed}, true);
+      e.dynamic(d, 2,
+                words({total_m, heads, table.width,
+                       table.interleaved_format_code(), U32(table.row_bytes()),
+                       word(table.weight_scale), 0u, 0u}));
+    } else {
+      const U64 end = U64(total_m) * heads;
+      auto &d = e.emit("qwen_forward", "qwen4_ple_lookup",
+                       {.width = U64(total_m) * ple_k}, {.width = 128},
+                       {b.indices, b.codes, b.scales, b.biases, ple_embed},
+                       true);
+      e.dynamic(d, 5,
+                words({total_m, heads, table.width, table.bits, 0u, 0u, U32(end),
+                       U32(end >> 32), word(table.weight_scale), 1u}));
+    }
   }
 
   // 3. Shared 1x kp + vp NAX GEMMs across all total_m rows.
@@ -1680,7 +1851,10 @@ std::optional<U32> flash_next_deferrable_mean_tap(std::size_t cur_bi, U32 rows,
         streams == 4U && rank == 320U)) {
     return std::nullopt;
   }
-  if (use_w4a8 || rows == 0U || rows > 8U || features_ref.buffer == nullptr ||
+  const U32 max_tap_rows =
+      detail::forward::fn_s6_m16_hc_disabled() ? 8U : 16U;
+  if (use_w4a8 || rows == 0U || rows > max_tap_rows ||
+      features_ref.buffer == nullptr ||
       feature_layers.size() > 255U || hc_hidden.buffer == hc_up.buffer) {
     return std::nullopt;
   }

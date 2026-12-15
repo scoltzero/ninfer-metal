@@ -1126,6 +1126,10 @@ void apply_model_override(ModelServeConfig &m, const ServeConfig &config,
       !(respect_cli_overrides && config.cli_mtp_artifact_override)) {
     m.mtp_artifact = *ov->mtp_artifact;
   }
+  if (ov->engram_artifact.has_value() &&
+      !(respect_cli_overrides && config.cli_engram_artifact_override)) {
+    m.engram_artifact = *ov->engram_artifact;
+  }
   if (ov->kernel_dir.has_value() &&
       !(respect_cli_overrides && config.cli_kernel_dir_override)) {
     m.kernel_dir = *ov->kernel_dir;
@@ -1388,6 +1392,7 @@ ModelServeConfig default_model_from_serve_config(const ServeConfig &config,
   m.draft_dir = config.draft_dir;
   m.draft_artifact = config.draft_artifact;
   m.mtp_artifact = config.mtp_artifact;
+  m.engram_artifact = config.engram_artifact;
   m.kernel_dir = config.kernel_dir;
   m.chat_template = config.chat_template;
   m.lora_adapter = config.lora_adapter;
@@ -1457,6 +1462,7 @@ void expand_model_paths(ModelServeConfig &m) {
   m.draft_dir = expand_user_path(m.draft_dir);
   m.draft_artifact = expand_user_path(m.draft_artifact);
   m.mtp_artifact = expand_user_path(m.mtp_artifact);
+  m.engram_artifact = expand_user_path(m.engram_artifact);
   m.kernel_dir = expand_user_path(m.kernel_dir);
   m.chat_template = expand_user_path(m.chat_template);
   m.lora_adapter = expand_user_path(m.lora_adapter);
@@ -1475,6 +1481,9 @@ void expand_sidecar_override_paths(SidecarModelOverride &ov) {
   }
   if (ov.mtp_artifact.has_value()) {
     ov.mtp_artifact = expand_user_path(*ov.mtp_artifact);
+  }
+  if (ov.engram_artifact.has_value()) {
+    ov.engram_artifact = expand_user_path(*ov.engram_artifact);
   }
   if (ov.kernel_dir.has_value()) {
     ov.kernel_dir = expand_user_path(*ov.kernel_dir);
@@ -1497,6 +1506,7 @@ void expand_serve_config_paths(ServeConfig &config) {
   config.draft_dir = expand_user_path(config.draft_dir);
   config.draft_artifact = expand_user_path(config.draft_artifact);
   config.mtp_artifact = expand_user_path(config.mtp_artifact);
+  config.engram_artifact = expand_user_path(config.engram_artifact);
   config.kernel_dir = expand_user_path(config.kernel_dir);
   config.chat_template = expand_user_path(config.chat_template);
   config.lora_adapter = expand_user_path(config.lora_adapter);
@@ -1513,6 +1523,57 @@ void expand_serve_config_paths(ServeConfig &config) {
   for (auto &v : config.ssd_cache_volumes) {
     v.path = expand_user_path(v.path);
   }
+}
+
+bool is_companion_sidecar_filename(std::string_view fname) {
+  std::string lower;
+  lower.reserve(fname.size());
+  for (unsigned char ch : fname) {
+    lower.push_back(static_cast<char>(std::tolower(ch)));
+  }
+  return lower == "mtp.miv" || lower == "mtp.omlxm5" ||
+         lower == "engram.miv" || lower == "engram.omlxm5" ||
+         lower.starts_with("mtp_") || lower.starts_with("mtp-") ||
+         lower.starts_with("engram_") || lower.starts_with("engram-");
+}
+
+std::optional<std::filesystem::path>
+find_preferred_companion_engram(const std::filesystem::path &model_dir) {
+  std::error_code ec;
+  if (!std::filesystem::is_directory(model_dir, ec)) {
+    return std::nullopt;
+  }
+  static constexpr std::array<const char *, 14> kPreferredNames = {
+      "engram.miv",     "engram.omlxm5",
+      "engram_q6.miv",  "engram-q6.miv",  "engram_q6.omlxm5",  "engram-q6.omlxm5",
+      "engram_fp8.miv", "engram-fp8.miv", "engram_fp8.omlxm5", "engram-fp8.omlxm5",
+      "engram_q4.miv",  "engram-q4.miv",  "engram_q4.omlxm5",  "engram-q4.omlxm5",
+  };
+  for (const char *name : kPreferredNames) {
+    const auto cand = model_dir / name;
+    if (std::filesystem::is_regular_file(cand, ec)) {
+      return cand;
+    }
+  }
+  std::vector<std::filesystem::path> extra;
+  for (const auto &entry : std::filesystem::directory_iterator(model_dir, ec)) {
+    if (!entry.is_regular_file(ec)) {
+      continue;
+    }
+    const auto ext = entry.path().extension().string();
+    if (ext != ".miv" && ext != ".omlxm5") {
+      continue;
+    }
+    const auto fname = entry.path().filename().string();
+    if (fname.starts_with("engram_") || fname.starts_with("engram-")) {
+      extra.push_back(entry.path());
+    }
+  }
+  if (!extra.empty()) {
+    std::sort(extra.begin(), extra.end());
+    return extra.front();
+  }
+  return std::nullopt;
 }
 
 std::optional<std::filesystem::path>
@@ -1538,7 +1599,7 @@ find_omlxm5_in_dir(const std::filesystem::path &dir) {
       if (!fname.empty() && fname.front() == '.') {
         continue;
       }
-      if (fname == "mtp.miv" || fname == "mtp.omlxm5") {
+      if (is_companion_sidecar_filename(fname)) {
         continue;
       }
       matches.push_back(entry.path());
@@ -1822,6 +1883,12 @@ SidecarModelOverride parse_sidecar_model_override(const toml::table &entry,
                  read_toml_optional_string(entry, "mtp_artifact_path")) {
     ov.mtp_artifact = *v2;
   }
+  if (const auto v = read_toml_optional_string(entry, "engram_artifact")) {
+    ov.engram_artifact = *v;
+  } else if (const auto v2 =
+                 read_toml_optional_string(entry, "engram_artifact_path")) {
+    ov.engram_artifact = *v2;
+  }
   if (const auto v = read_toml_optional_string(entry, "metallib_dir")) {
     ov.kernel_dir = *v;
   } else if (const auto v2 = read_toml_optional_string(entry, "kernel_dir")) {
@@ -1842,6 +1909,16 @@ SidecarModelOverride parse_sidecar_model_override(const toml::table &entry,
     ov.max_context = static_cast<std::int32_t>(*v);
   }
   ov.ple_residency = read_toml_optional_string(entry, "ple_residency");
+  if (!ov.ple_residency.has_value()) {
+    std::optional<bool> ssd_offload;
+    read_toml_optional_bool_or_on_off(entry, "ple_ssd_offload", ssd_offload);
+    if (!ssd_offload.has_value()) {
+      read_toml_optional_bool_or_on_off(entry, "ssd_offload", ssd_offload);
+    }
+    if (ssd_offload.has_value()) {
+      ov.ple_residency = *ssd_offload ? "mmap" : "resident";
+    }
+  }
   if (const auto v = read_toml_optional_string(entry, "kv_dtype")) {
     ov.kv_dtype = *v;
   }
@@ -2097,6 +2174,7 @@ void apply_library_config(ServeConfig &config, const std::string &file) {
         model.draft_dir.clear();
         model.draft_artifact.clear();
         model.mtp_artifact.clear();
+        model.engram_artifact.clear();
         model.chat_template.clear();
         model.lora_adapter.clear();
       }
@@ -2648,6 +2726,12 @@ void apply_serve_toml_table(const toml::table &tbl, ServeConfig &config,
                    (*model)["mtp_artifact_path"].value<std::string>()) {
       config.mtp_artifact = *v2;
     }
+    if (const auto v = (*model)["engram_artifact"].value<std::string>()) {
+      config.engram_artifact = *v;
+    } else if (const auto v2 =
+                   (*model)["engram_artifact_path"].value<std::string>()) {
+      config.engram_artifact = *v2;
+    }
     if (const auto v = (*model)["metallib_dir"].value<std::string>()) {
       config.kernel_dir = *v;
     } else if (const auto v2 = (*model)["kernel_dir"].value<std::string>()) {
@@ -3105,6 +3189,7 @@ void apply_serve_toml_table(const toml::table &tbl, ServeConfig &config,
     m.draft_dir.clear();
     m.draft_artifact.clear();
     m.mtp_artifact.clear();
+    m.engram_artifact.clear();
     m.chat_template.clear();
 
     if (const auto v = entry["id"].value<std::string>()) {
@@ -3142,6 +3227,12 @@ void apply_serve_toml_table(const toml::table &tbl, ServeConfig &config,
                    entry["mtp_artifact_path"].value<std::string>()) {
       m.mtp_artifact = *v2;
     }
+    if (const auto v = entry["engram_artifact"].value<std::string>()) {
+      m.engram_artifact = *v;
+    } else if (const auto v2 =
+                   entry["engram_artifact_path"].value<std::string>()) {
+      m.engram_artifact = *v2;
+    }
     if (const auto v = entry["metallib_dir"].value<std::string>()) {
       m.kernel_dir = *v;
     } else if (const auto v2 = entry["kernel_dir"].value<std::string>()) {
@@ -3164,8 +3255,18 @@ void apply_serve_toml_table(const toml::table &tbl, ServeConfig &config,
     if (const auto v = entry["max_context"].value<std::int64_t>()) {
       m.max_context = static_cast<std::int32_t>(*v);
     }
-    if (const auto v = entry["ple_residency"].value<std::string>())
+    if (const auto v = entry["ple_residency"].value<std::string>()) {
       m.ple_residency = *v;
+    } else {
+      std::optional<bool> ssd_offload;
+      read_toml_optional_bool_or_on_off(entry, "ple_ssd_offload", ssd_offload);
+      if (!ssd_offload.has_value()) {
+        read_toml_optional_bool_or_on_off(entry, "ssd_offload", ssd_offload);
+      }
+      if (ssd_offload.has_value()) {
+        m.ple_residency = *ssd_offload ? "mmap" : "resident";
+      }
+    }
     if (const auto v = entry["kv_dtype"].value<std::string>()) {
       m.kv_dtype = *v;
     }
@@ -3388,6 +3489,8 @@ void apply_serve_toml_table(const toml::table &tbl, ServeConfig &config,
         resolve_relative_to_base(config.draft_artifact, base_dir);
     config.mtp_artifact =
         resolve_relative_to_base(config.mtp_artifact, base_dir);
+    config.engram_artifact =
+        resolve_relative_to_base(config.engram_artifact, base_dir);
     config.kernel_dir = resolve_relative_to_base(config.kernel_dir, base_dir);
     config.chat_template =
         resolve_relative_to_base(config.chat_template, base_dir);
@@ -3399,6 +3502,7 @@ void apply_serve_toml_table(const toml::table &tbl, ServeConfig &config,
       m.artifact = resolve_relative_to_base(m.artifact, base_dir);
       m.draft_artifact = resolve_relative_to_base(m.draft_artifact, base_dir);
       m.mtp_artifact = resolve_relative_to_base(m.mtp_artifact, base_dir);
+      m.engram_artifact = resolve_relative_to_base(m.engram_artifact, base_dir);
       m.kernel_dir = resolve_relative_to_base(m.kernel_dir, base_dir);
       m.chat_template = resolve_relative_to_base(m.chat_template, base_dir);
       m.lora_adapter = resolve_relative_to_base(m.lora_adapter, base_dir);
@@ -3796,6 +3900,7 @@ ServeConfig parse_serve_config(int argc, char **argv) {
     bool draft_dir = false;
     bool draft_artifact = false;
     bool mtp_artifact = false;
+    bool engram_artifact = false;
     bool kernel_dir = false;
     bool chat_template = false;
     bool model_id = false;
@@ -4083,6 +4188,10 @@ ServeConfig parse_serve_config(int argc, char **argv) {
       config.mtp_artifact = std::string(next_val());
       cli_overrides.mtp_artifact = true;
       config.cli_mtp_artifact_override = true;
+    } else if (flag == "--engram-artifact") {
+      config.engram_artifact = std::string(next_val());
+      cli_overrides.engram_artifact = true;
+      config.cli_engram_artifact_override = true;
     } else if (flag == "--metallib-dir" || flag == "--kernel-dir") {
       config.kernel_dir = std::string(next_val());
       cli_overrides.kernel_dir = true;
@@ -4495,6 +4604,9 @@ ServeConfig parse_serve_config(int argc, char **argv) {
       if (cli_overrides.mtp_artifact) {
         m.mtp_artifact = config.mtp_artifact;
       }
+      if (cli_overrides.engram_artifact) {
+        m.engram_artifact = config.engram_artifact;
+      }
       if (cli_overrides.kernel_dir) {
         m.kernel_dir = config.kernel_dir;
       }
@@ -4724,6 +4836,33 @@ std::string resolve_model_id(const ServeConfig &config) {
   return derive_model_id_from_dir(config.model_dir);
 }
 
+void resolve_companion_engram(ModelServeConfig &model_cfg) {
+  if (!model_cfg.engram_artifact.empty() || model_cfg.model_dir.empty()) {
+    return;
+  }
+  if (const auto cand =
+          find_preferred_companion_engram(std::filesystem::path(model_cfg.model_dir));
+      cand.has_value()) {
+    model_cfg.engram_artifact = cand->string();
+  }
+}
+
+void resolve_companion_mtp(ModelServeConfig &model_cfg) {
+  if (model_cfg.spec_backend != SpeculativeBackend::mtp ||
+      !model_cfg.mtp_artifact.empty() || model_cfg.model_dir.empty()) {
+    return;
+  }
+  std::error_code ec;
+  const std::filesystem::path model_dir(model_cfg.model_dir);
+  for (const char *name : {"mtp.miv", "mtp.omlxm5"}) {
+    const auto cand = model_dir / name;
+    if (std::filesystem::is_regular_file(cand, ec)) {
+      model_cfg.mtp_artifact = cand.string();
+      return;
+    }
+  }
+}
+
 std::vector<ModelServeConfig> resolve_model_configs(const ServeConfig &config) {
   std::vector<ModelServeConfig> result;
   if (!config.models.empty()) {
@@ -4735,7 +4874,9 @@ std::vector<ModelServeConfig> resolve_model_configs(const ServeConfig &config) {
   assign_unique_names(result);
   for (auto &m : result) {
     expand_model_paths(m);
+    resolve_companion_engram(m);
     resolve_auto_speculative(m);
+    resolve_companion_mtp(m);
     if (m.provider.empty()) {
       m.provider = "auto";
     }
@@ -4800,6 +4941,7 @@ ModelServeConfig resolve_dynamic_model_config(
       model.draft_dir.clear();
       model.draft_artifact.clear();
       model.mtp_artifact.clear();
+      model.engram_artifact.clear();
       model.chat_template.clear();
       model.lora_adapter.clear();
     }
@@ -4809,7 +4951,9 @@ ModelServeConfig resolve_dynamic_model_config(
 
   apply_library_entry_overrides(model, base_config, model_entry);
   expand_model_paths(model);
+  resolve_companion_engram(model);
   resolve_auto_speculative(model);
+  resolve_companion_mtp(model);
   if (model.provider.empty()) {
     model.provider = "auto";
   }
@@ -5205,7 +5349,9 @@ void apply_ssd_cache_pool_to_load_options(const ModelServeConfig &model_cfg,
 LoadOptions to_load_options(const ModelServeConfig &model_cfg) {
   ModelServeConfig resolved = model_cfg;
   expand_model_paths(resolved);
+  resolve_companion_engram(resolved);
   resolve_auto_speculative(resolved);
+  resolve_companion_mtp(resolved);
   // [MODEL:Qwen4-35B-A3B] Also resolve sibling fused DFlash2-Q8 (is_causal=true) or BF16 companion
   // when `--spec-backend dflash2` is explicitly selected without `--draft-dir`.
   if (resolved.spec_backend == SpeculativeBackend::dflash2 &&
@@ -5325,6 +5471,9 @@ LoadOptions to_load_options(const ModelServeConfig &model_cfg) {
   if (!resolved.mtp_artifact.empty()) {
     opts.path_overrides["mtp_artifact"] = resolved.mtp_artifact;
   }
+  if (!resolved.engram_artifact.empty()) {
+    opts.path_overrides["engram_artifact"] = resolved.engram_artifact;
+  }
   if (resolved.rolling_prefix_cache.has_value()) {
     opts.path_overrides["rolling_prefix_cache"] =
         *resolved.rolling_prefix_cache ? "on" : "off";
@@ -5432,6 +5581,8 @@ std::string format_help_string() {
       << "  --draft-artifact PATH            Explicit draft .miv artifact "
          "override\n"
       << "  --mtp-artifact PATH              External MTP head .miv "
+         "artifact override\n"
+      << "  --engram-artifact PATH           External PLE/Engram .miv "
          "artifact override\n"
       << "  --chat-template PATH             Explicit Jinja chat template file "
          "override\n"

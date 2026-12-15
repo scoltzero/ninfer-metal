@@ -2240,10 +2240,19 @@
 "—" = "—";
 
 "settings.engram.storage" = "Engram 存储位置";
-"settings.engram.detail" = "Qwen3.8-Flash-Next 重载后生效。SSD 模式按需读取 N-gram 行。";
+"settings.engram.detail" = "适用于 Qwen3.8-Flash-Next / Qwen4 等带 PLE Engram 表的模型，重载后生效。SSD 模式默认使用零系统调用 mmap 按需读取。";
 "settings.engram.auto" = "自动";
 "settings.engram.ssd" = "SSD 按需读取";
 "settings.engram.resident" = "常驻统一内存";
+"settings.engram.artifact" = "Engram 权重文件";
+"settings.engram.artifact.detail" = "可选覆盖伴生 Engram .miv 文件（如在 engram.miv 与 engram_q4.miv 间切换）；留空自动加载默认 engram.miv。";
+"settings.miv.ssd_offload.label" = "SSD Offload";
+"settings.miv.ssd_offload.detail" = "将 Engram N-gram 表以零拷贝 mmap 按需从 SSD 读取，释放统一内存并保持近零掉速；修改后保存并重载生效。";
+"settings.miv.ssd_offload.restore_auto" = "恢复自动";
+"settings.engram.precision" = "Engram 精度";
+"settings.engram.precision.detail" = "默认自动加载 %@（仅含单一精度文件时会自动回退）；切换后保存并重载生效。%@";
+"models.active.phase.engram_verifying" = "校验 Engram 权重";
+"models.active.phase.engram_uploading" = "加载 Engram 权重";
 
 "settings.miv.temp_route.section.title" = "模型温度路由";
 "settings.miv.temp_route.section.sub" = "当客户端请求未显式指定 temperature 时，按「思考状态 × 工具调用」自动选择温度。";

@@ -109,6 +109,21 @@ constexpr U32 kDFlashConcatLayerQkvBaseId = 0xF0000200u;
   }
   return 32U;
 }
+// [MODEL:Qwen3.8-Flash-Next] Stage 6 (WI6.4a): B=1 GQA=4 T<=8 Apple10 NAX split-KV.
+// Rollback: OMLX_M5_DISABLE_FN_S6_DF2_GQA4_T8=1.
+[[nodiscard]] bool dflash_b1_gqa4_t8_nax_disabled() noexcept {
+  const char *v = std::getenv("OMLX_M5_DISABLE_FN_S6_DF2_GQA4_T8");
+  return v != nullptr && std::string_view(v) == "1";
+}
+[[nodiscard]] U32 dflash_b1_gqa4_t8_nax_splits() noexcept {
+  if (const char *v = std::getenv("OMLX_M5_FN_S6_DF2_GQA4_T8_SPLITS")) {
+    const unsigned long parsed = std::strtoul(v, nullptr, 10);
+    if (parsed >= 8UL && parsed <= 64UL) {
+      return U32(parsed);
+    }
+  }
+  return 15U;
+}
 
 bool is_supported_dflash_linear_format(std::string_view fmt) noexcept {
   return fmt == "direct_bf16_v1" || fmt == "mxfp4_e2m1_g32_e8m0_v1" ||
@@ -845,6 +860,16 @@ public:
                                "OMLX_M5_DISABLE_Q4_S9_DFLASH_B1") &&
           std::getenv("OMLX_M5_DRAFT_ATTN_SPLITS") == nullptr &&
           !dflash_b1_gqa8_nax_disabled();
+      // [MODEL:Qwen3.8-Flash-Next] Stage 6 (WI6.4a): B=1 GQA=4 T<=8 Apple10 NAX
+      // split-KV reads K/V once per KV head across all 4 Q heads (2x KV BW reduction).
+      const bool use_gqa4_t8_nax =
+          (gqa == 4U) && config.head_dim == 128U && config.sliding_window > 64U &&
+          gpu_cores >= 80U &&
+          nax_apple10_eligible(context, directory,
+                               "omlx_m5_attention_nax_prefill.metallib",
+                               "OMLX_M5_DISABLE_FN_S6_DF2_GQA4_T8") &&
+          std::getenv("OMLX_M5_DRAFT_ATTN_SPLITS") == nullptr &&
+          !dflash_b1_gqa4_t8_nax_disabled();
       if (splits > 0U) {
         draft_attn_splits = splits;
         draft_attn_splits_w8 = splits_w8;
@@ -854,6 +879,9 @@ public:
         draft_attn_gqa8_t8_nax = use_gqa8_t8_nax;
         draft_attn_splits_gqa8_t8_nax =
             use_gqa8_t8_nax ? dflash_b1_gqa8_nax_splits() : 0U;
+        draft_attn_gqa4_t8_nax = use_gqa4_t8_nax;
+        draft_attn_splits_gqa4_t8_nax =
+            use_gqa4_t8_nax ? dflash_b1_gqa4_t8_nax_splits() : 0U;
         const U64 max_t16_rows =
             draft_attn_gqa4_t16_nax
                 ? mul(U64(max_w),
@@ -864,8 +892,13 @@ public:
                 ? mul(8ULL, mul(U64(config.query_heads),
                                 U64(draft_attn_splits_gqa8_t8_nax)))
                 : 0ULL;
+        const U64 max_gqa4_t8_nax_rows =
+            draft_attn_gqa4_t8_nax
+                ? mul(8ULL, mul(U64(config.query_heads),
+                                U64(draft_attn_splits_gqa4_t8_nax)))
+                : 0ULL;
         const U64 total_split_rows = std::max(
-            std::max(max_t16_rows, max_gqa8_nax_rows),
+            std::max(max_t16_rows, std::max(max_gqa8_nax_rows, max_gqa4_t8_nax_rows)),
             std::max(mul(U64(max_w), mul(U64(config.query_heads), U64(draft_attn_splits))),
                      mul(8ULL, mul(U64(config.query_heads), U64(draft_attn_splits_w8)))));
         const U64 pout_bytes = mul(total_split_rows, 128ULL * 4ULL);
@@ -1071,6 +1104,9 @@ public:
            (draft_attn_gqa4_t16_nax ? ".gqa4t16nax" : "") +
            (draft_attn_gqa8_t8_nax
                 ? (".gqa8t8nax_" + std::to_string(draft_attn_splits_gqa8_t8_nax))
+                : "") +
+           (draft_attn_gqa4_t8_nax
+                ? (".gqa4t8nax_" + std::to_string(draft_attn_splits_gqa4_t8_nax))
                 : "") +
            (dflash_q27b_s9_draft16_enabled() ? ".s9d16_1" : ".s9d16_0") +
            (std::getenv("OMLX_M5_ENABLE_MIVFP4_SWIGLU_BM32") ? ".sw32_1" : "") +
@@ -1578,13 +1614,16 @@ public:
     const bool use_t16_nax =
         draft_attn_gqa4_t16_nax && body_w > 8U && body_w <= 16U;
     const bool use_gqa8_t8_nax = draft_attn_gqa8_t8_nax && body_w <= 8U;
+    const bool use_gqa4_t8_nax = draft_attn_gqa4_t8_nax && body_w <= 8U;
     const U32 eff_splits =
         use_t16_nax ? draft_attn_splits_t16_nax
                     : (use_gqa8_t8_nax
                            ? draft_attn_splits_gqa8_t8_nax
-                           : ((body_w <= 8U && draft_attn_splits_w8 > 0U)
-                                  ? draft_attn_splits_w8
-                                  : draft_attn_splits));
+                           : (use_gqa4_t8_nax
+                                  ? draft_attn_splits_gqa4_t8_nax
+                                  : ((body_w <= 8U && draft_attn_splits_w8 > 0U)
+                                         ? draft_attn_splits_w8
+                                         : draft_attn_splits)));
     const Ref ck_ref = get("cache_key." + std::to_string(layer));
     const Ref cv_ref = get("cache_value." + std::to_string(layer));
     const U32 ring_cap = std::min(max_context, config.sliding_window);
@@ -1610,6 +1649,20 @@ public:
             {.width = U64(eff_splits) * 256ULL,
              .height = U64(config.key_value_heads)},
             {.width = 256},
+            {q_ref, nk_ref, nv_ref, ck_ref, cv_ref, draft_attn_partial_out,
+             draft_attn_partial_lse});
+        e.dynamic(sp, 7,
+                  words({body_w, 0, config.query_heads, config.key_value_heads,
+                         config.head_dim, config.sliding_window, ring_cap,
+                         q_stride_arg, nk_stride_arg, config.is_causal ? 1U : 0U,
+                         eff_splits, 1u}),
+                  0, 1);
+      } else if (use_gqa4_t8_nax) {
+        auto &sp = e.emit(
+            "attention_nax_prefill", "omlx_m5_draft_attention_gqa4_t8_nax_split",
+            {.width = U64(eff_splits) * 128ULL,
+             .height = U64(config.key_value_heads)},
+            {.width = 128},
             {q_ref, nk_ref, nv_ref, ck_ref, cv_ref, draft_attn_partial_out,
              draft_attn_partial_lse});
         e.dynamic(sp, 7,
@@ -3334,6 +3387,8 @@ public:
   U32 draft_attn_splits_t16_nax = 0u;
   bool draft_attn_gqa8_t8_nax = false;
   U32 draft_attn_splits_gqa8_t8_nax = 0u;
+  bool draft_attn_gqa4_t8_nax = false;
+  U32 draft_attn_splits_gqa4_t8_nax = 0u;
   Ref draft_attn_partial_out;
   Ref draft_attn_partial_lse;
   std::shared_ptr<DFlashSpinQuantR1Cache> spinquant_r1_cache;

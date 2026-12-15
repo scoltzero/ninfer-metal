@@ -226,6 +226,11 @@ def _median(vals: list[float]) -> float | None:
     return round(statistics.median(clean), 2) if clean else None
 
 
+def _mean(vals: list[float]) -> float | None:
+    clean = [v for v in vals if v is not None and math.isfinite(v)]
+    return round(statistics.mean(clean), 2) if clean else None
+
+
 def _percentile(vals: list[float], pct: float) -> float | None:
     clean = sorted(v for v in vals if v is not None and math.isfinite(v))
     if not clean:
@@ -826,6 +831,7 @@ def run_benchmark(args: argparse.Namespace) -> dict[str, Any]:
         if "w1" in suites:
             ctx_8k = tok.slice_tokens(corpus, 7600)
             decs, ttfts = [], []
+            per_prompt_decs: dict[str, list[float]] = {}
             for pid, q in W1_PROMPTS:
                 for rep in range(2):
                     nonce = f"w1-{pid}-{rep}-{uuid.uuid4().hex[:6]}"
@@ -845,17 +851,27 @@ def run_benchmark(args: argparse.Namespace) -> dict[str, Any]:
                     })
                     if res.get("ok") and res.get("decode_tps"):
                         decs.append(res["decode_tps"])
+                        per_prompt_decs.setdefault(pid, []).append(res["decode_tps"])
                         if res.get("ttft_ms") is not None:
                             ttfts.append(res["ttft_ms"])
+            prompt_medians = {
+                pid: m for pid, vals in per_prompt_decs.items()
+                if (m := _median(vals)) is not None
+            }
+            macro_mean_tps = _mean(list(prompt_medians.values()))
+            raw_median_tps = _median(decs)
             summary["w1_coding_math"] = {
-                "decode_tps": _median(decs),
+                "decode_tps": macro_mean_tps,
+                "median_decode_tps": raw_median_tps,
+                "per_prompt_decode_tps": prompt_medians,
+                "aggregation": "macro_mean_of_prompt_medians",
                 "ttft_ms": _median(ttfts),
                 "al": None,
                 "format_tag": args.format_tag,
                 "samples": len(decs),
             }
             summary_path.write_text(json.dumps(summary, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
-            print(f"  [W1 coding/math] decode_tps={summary['w1_coding_math']['decode_tps']} ttft_ms={summary['w1_coding_math']['ttft_ms']} n={len(decs)}", flush=True)
+            print(f"  [W1 coding/math] decode_tps={macro_mean_tps} (median={raw_median_tps}) ttft_ms={summary['w1_coding_math']['ttft_ms']} n={len(decs)}", flush=True)
 
         # ------------------------------------------------------------------
         # Suite 3: W2 Deep Thinking Chain (Thinking ON, temp=0.6)

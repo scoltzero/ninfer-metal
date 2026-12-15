@@ -366,6 +366,185 @@ kernel void qwen4_ple_hash_lookup_resident(
       bfloat(float(val) * p.weight_scale);
 }
 
+inline float ple_decode_fp8_e4m3fn(uchar b) {
+  const uint exp = (uint(b) >> 3u) & 0xFu;
+  const uint man = uint(b) & 0x7u;
+  if (exp == 0u) {
+    const float mag = float(man) * 0.001953125f;
+    return (b & 0x80u) ? -mag : mag;
+  }
+  const uint f32_bits =
+      (uint(b & 0x80u) << 24u) | ((exp + 120u) << 23u) | (man << 20u);
+  return as_type<float>(f32_bits);
+}
+
+inline bfloat ple_unpack_row_elem(const device uchar *row_ptr, uint col,
+                                  uint width, uint format_code,
+                                  float weight_scale) {
+  const uint g = width >> 5u;
+  const uint grp = col >> 5u;
+  if (format_code == 2u) {
+    const uchar q = row_ptr[col];
+    const uchar e = row_ptr[width + grp];
+    const float sc = as_type<float>(uint(e) << 23u);
+    const bfloat val = bfloat(ple_decode_fp8_e4m3fn(q) * sc);
+    return bfloat(float(val) * weight_scale);
+  }
+  if (format_code == 1u) {
+    const uint lo4 = (uint(row_ptr[col >> 1u]) >> ((col & 1u) * 4u)) & 15u;
+    const uint hi2 =
+        (uint(row_ptr[(width >> 1u) + (col >> 2u)]) >> ((col & 3u) * 2u)) & 3u;
+    const uint c = lo4 | (hi2 << 4u);
+    const device bfloat *scales =
+        reinterpret_cast<const device bfloat *>(row_ptr + ((width * 3u) >> 2u));
+    const device bfloat *biases = scales + g;
+    const bfloat val =
+        bfloat(float(c) * float(scales[grp]) + float(biases[grp]));
+    return bfloat(float(val) * weight_scale);
+  }
+  const uint c = (uint(row_ptr[col >> 1u]) >> ((col & 1u) * 4u)) & 15u;
+  const device bfloat *scales =
+      reinterpret_cast<const device bfloat *>(row_ptr + (width >> 1u));
+  const device bfloat *biases = scales + g;
+  const bfloat val =
+      bfloat(float(c) * float(scales[grp]) + float(biases[grp]));
+  return bfloat(float(val) * weight_scale);
+}
+
+struct PleInterleavedLookupParams {
+  uint rows;
+  uint heads;
+  uint width;
+  uint format_code;
+  uint row_bytes;
+  float weight_scale;
+  uint pad0;
+  uint pad1;
+};
+
+[[max_total_threads_per_threadgroup(128)]]
+kernel void qwen4_ple_lookup_interleaved(
+    device const uchar *data [[buffer(0)]],
+    device bfloat *out [[buffer(1)]],
+    constant PleInterleavedLookupParams &p [[buffer(2)]],
+    uint i [[thread_position_in_grid]]) {
+  const uint r = i / p.width;
+  if (r >= p.rows * p.heads)
+    return;
+  const uint col = i % p.width;
+  const device uchar *row_ptr = data + ulong(r) * ulong(p.row_bytes);
+  out[i] =
+      ple_unpack_row_elem(row_ptr, col, p.width, p.format_code, p.weight_scale);
+}
+
+struct PleInterleavedShardDesc {
+  ulong first_row;
+  ulong end_row;
+  ulong data_offset;
+  uint data_seg;
+  uint pad;
+};
+
+struct PleInterleavedResidentParams {
+  uint rows;
+  uint start;
+  uint n;
+  uint heads_per_ngram;
+  uint eos;
+  uint heads;
+  uint width;
+  uint format_code;
+  uint row_bytes;
+  uint num_shards;
+  uint groups_per_head;
+  uint pad0;
+  ulong batch_first;
+  ulong batch_end;
+  float weight_scale;
+  uint pad1;
+};
+
+[[max_total_threads_per_threadgroup(32)]]
+kernel void qwen4_ple_hash_lookup_resident_interleaved(
+    device const uint *history [[buffer(0)]],
+    device const long *mul [[buffer(1)]],
+    device const long *offsets [[buffer(2)]],
+    device const long *sizes [[buffer(3)]],
+    device const PleInterleavedShardDesc *shards [[buffer(4)]],
+    device bfloat *out [[buffer(5)]],
+    device const uchar *seg0 [[buffer(6)]],
+    device const uchar *seg1 [[buffer(7)]],
+    device const uchar *seg2 [[buffer(8)]],
+    device const uchar *seg3 [[buffer(9)]],
+    device const uchar *seg4 [[buffer(10)]],
+    device const uchar *seg5 [[buffer(11)]],
+    device const uchar *seg6 [[buffer(12)]],
+    device const uchar *seg7 [[buffer(13)]],
+    device const uchar *seg8 [[buffer(14)]],
+    device const uchar *seg9 [[buffer(15)]],
+    device const uchar *seg10 [[buffer(16)]],
+    device const uchar *seg11 [[buffer(17)]],
+    device const uchar *seg12 [[buffer(18)]],
+    device const uchar *seg13 [[buffer(19)]],
+    device const uchar *seg14 [[buffer(20)]],
+    device const uchar *seg15 [[buffer(21)]],
+    device const uchar *seg16 [[buffer(22)]],
+    device const uchar *seg17 [[buffer(23)]],
+    device const uchar *seg18 [[buffer(24)]],
+    device const uchar *seg19 [[buffer(25)]],
+    constant PleInterleavedResidentParams &p [[buffer(26)]],
+    uint lane [[thread_index_in_simdgroup]],
+    uint3 g [[threadgroup_position_in_grid]]) {
+  const uint total_groups = p.rows * p.heads * p.groups_per_head;
+  if (g.y >= total_groups)
+    return;
+  const uint g_in_head = g.y % p.groups_per_head;
+  const uint th = g.y / p.groups_per_head;
+  const uint tok = th / p.heads;
+  const uint head = th % p.heads;
+  const uint col = g_in_head * 32u + lane;
+  if (col >= p.width)
+    return;
+
+  const uint pos = p.start + tok;
+  const uint order = head / p.heads_per_ngram + 2u;
+  ulong hash = ulong(history[pos]) * ulong(mul[0]);
+  bool at_eos = false;
+  for (uint lag = 1u; lag < order; ++lag) {
+    const uint tk = pos >= lag && !at_eos ? history[pos - lag] : p.eos;
+    at_eos |= (tk == p.eos);
+    hash ^= ulong(tk) * ulong(mul[lag]);
+  }
+  const long rem = as_type<long>(hash) % sizes[head];
+  const ulong idx = ulong(offsets[head] + (rem < 0 ? rem + sizes[head] : rem));
+  if (idx < p.batch_first || idx >= p.batch_end)
+    return;
+
+  uint lo = 0u, hi = p.num_shards;
+  while (lo < hi) {
+    const uint mid = (lo + hi) >> 1u;
+    if (shards[mid].end_row <= idx)
+      lo = mid + 1u;
+    else
+      hi = mid;
+  }
+  if (lo >= p.num_shards)
+    return;
+  const PleInterleavedShardDesc desc = shards[lo];
+  if (idx < desc.first_row || idx >= desc.end_row)
+    return;
+
+  const device uchar *data_base =
+      ple_select_seg(desc.data_seg, seg0, seg1, seg2, seg3, seg4, seg5, seg6,
+                     seg7, seg8, seg9, seg10, seg11, seg12, seg13, seg14, seg15,
+                     seg16, seg17, seg18, seg19) +
+      desc.data_offset;
+  const device uchar *row_ptr =
+      data_base + (idx - desc.first_row) * ulong(p.row_bytes);
+  out[(ulong(tok) * p.heads + head) * p.width + col] =
+      ple_unpack_row_elem(row_ptr, col, p.width, p.format_code, p.weight_scale);
+}
+
 [[max_total_threads_per_threadgroup(256)]]
 kernel void qwen4_ple_gate(device const bfloat *keys,
                            device const bfloat *queries,

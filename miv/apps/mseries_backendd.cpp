@@ -503,7 +503,7 @@ omlx::m5::LoadOptions load_options(const Json &value,
 
   // Expose all runtime/backend load tunables cleanly at top-level as well as
   // through path_overrides so sidecar clients can pass structured JSON fields.
-  constexpr std::array<std::pair<std::string_view, std::string_view>, 23>
+  constexpr std::array<std::pair<std::string_view, std::string_view>, 25>
       kTopLevelOverrideAliases{{
           {"prefix_cache_bytes", "prefix_cache_bytes"},
           {"pin_prefix_min_tokens", "pin_prefix_min_tokens"},
@@ -528,6 +528,8 @@ omlx::m5::LoadOptions load_options(const Json &value,
           {"mtp_fixed_depth", "mtp_fixed_depth"},
           {"mtp_artifact", "mtp_artifact"},
           {"mtp_artifact_path", "mtp_artifact_path"},
+          {"engram_artifact", "engram_artifact"},
+          {"engram_artifact_path", "engram_artifact_path"},
       }};
   for (const auto &[json_key, override_key] : kTopLevelOverrideAliases) {
     const std::string key_str(json_key);
@@ -962,6 +964,8 @@ Json stats_json(const omlx::m5::StatsReport &value) {
       {"max_concurrency", value.max_concurrency},
       {"kv_dtype", value.kv_dtype},
       {"ple_residency_effective", value.ple_residency_effective},
+      {"ple_format", value.ple_format},
+      {"ple_artifact_file", value.ple_artifact_file},
       {"ple_table_bytes", value.ple_table_bytes},
       {"ple_resident_bytes", value.ple_resident_bytes},
       {"ple_rows_read", value.ple_rows_read},

@@ -3,6 +3,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <filesystem>
+#include <functional>
 #include <memory>
 #include <optional>
 #include <span>
@@ -267,6 +268,8 @@ public:
                                             std::uint64_t length = 0) const;
   [[nodiscard]] std::span<const std::byte> view(std::uint64_t offset = 0,
                                                 std::uint64_t length = 0) const;
+  [[nodiscard]] std::span<std::byte> mutable_view(std::uint64_t offset = 0,
+                                                  std::uint64_t length = 0);
   void write(std::span<const std::byte> data, std::uint64_t offset = 0);
   void zero();
 
@@ -494,6 +497,12 @@ public:
   wait_submission(MetalPendingSubmission &&pending) const;
   [[nodiscard]] MetalSubmission
   replay_icb_batch(std::span<MetalIcbProfile *const> profiles) const;
+  [[nodiscard]] MetalSubmission replay_icb_batch_with_async_host_stage(
+      std::span<MetalIcbProfile *const> pre_profiles,
+      MetalIcbProfile &split_profile,
+      std::uint32_t split_dispatch_index,
+      std::span<MetalIcbProfile *const> post_profiles,
+      std::function<void()> host_stage_fn) const;
   // B4.0 eligibility canary. The two supplied pipelines must opt into ICBs and
   // implement the fixed source->middle->output contract from icb_canary.metal.
   // A missing capability or dependency barrier fails closed to execute_batch.

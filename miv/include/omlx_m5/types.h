@@ -726,6 +726,8 @@ struct StatsReport {
   std::int32_t max_concurrency = 0;
   std::string kv_dtype;
   std::string ple_residency_effective;
+  std::string ple_format;
+  std::string ple_artifact_file;
   std::uint64_t ple_table_bytes = 0, ple_resident_bytes = 0, ple_rows_read = 0,
                 ple_read_bytes = 0;
   std::string speculative_backend;
@@ -809,6 +811,7 @@ struct StatsReport {
   std::string fallback_reason;
   std::uint64_t spec_search_gated_rounds = 0;
   std::uint64_t spec_search_probe_rounds = 0;
+  std::uint64_t spec_ple_async_chain_rounds = 0;
   std::uint64_t prefix_shared_hits = 0;
   std::uint64_t prefix_pinned_entries = 0;
   std::uint64_t prefix_cache_used_bytes = 0;

@@ -13,6 +13,7 @@ using ExecutionIdentityFields = std::map<std::string, std::string>;
 [[nodiscard]] std::string execution_file_digest(const std::filesystem::path &);
 [[nodiscard]] std::string execution_kernel_bundle_digest(const std::filesystem::path &);
 [[nodiscard]] std::string execution_artifact_digest(const ArtifactModel &);
+[[nodiscard]] std::string execution_artifact_manifest_digest(const ArtifactModel &);
 [[nodiscard]] std::string_view execution_source_id();
 [[nodiscard]] std::string_view prefill_chunk_policy_id(SamplingContract);
 [[nodiscard]] std::size_t prefill_next_chunk(std::size_t position, std::size_t total, SamplingContract);

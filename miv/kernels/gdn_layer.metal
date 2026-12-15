@@ -5533,7 +5533,7 @@ DEFINE_STD_GDN_VERIFY_T8_MEGA_F16(omlx_m5_gdn_verify_t8_s8_mega_f16_f16state,
 // [MODEL:Qwen3.8-27B] 1-Dispatch T=9..16 GDN Verify Mega-Kernel (`Slices=8,
 // kRowsPerTg=16, kRowsPerSg=4`): processes two 8-token chunks in the exact same
 // 8,768 B threadgroup SRAM while holding all 4 state rows 100% resident in GPRs.
-template <bool OutF16, typename StateT>
+template <bool OutF16, bool Qwen4L2, bool SigmoidGate, typename StateT>
 __attribute__((always_inline))
 inline void gdn_verify_t16_mega_impl(
     device const bfloat *qkv,
@@ -5644,70 +5644,127 @@ inline void gdn_verify_t16_mega_impl(
     }
 
     if (sg == 0u) {
-      gdn_verify_conv_silu_vec4_t8_to_tg<false>(
+      gdn_verify_conv_silu_vec4_t8_to_tg<Qwen4L2>(
           qkv, conv_weight, history, replay_qkv, save_qk, params.conv_width,
           chunk_t, q_head_offset, lane, tg_q, 128u, tok0);
       simdgroup_barrier(mem_flags::mem_threadgroup);
       const float inverse_scale = rsqrt(128.0f);
-      for (uint tok = 0u; tok < chunk_t; ++tok) {
-        const uint row_off = tok * 128u;
-        const float q0 = tg_q[row_off + lane];
-        const float q1 = tg_q[row_off + lane + 32u];
-        const float q2 = tg_q[row_off + lane + 64u];
-        const float q3 = tg_q[row_off + lane + 96u];
-        float query_square = fma(q0, q0, 0.0f);
-        query_square = fma(q1, q1, query_square);
-        query_square = fma(q2, q2, query_square);
-        query_square = fma(q3, q3, query_square);
-        const float query_inverse =
-            rsqrt(simd_sum(query_square) / 128.0f + 1.0e-6f);
-        tg_q[row_off + lane] =
-            q0 * query_inverse * inverse_scale * inverse_scale;
-        tg_q[row_off + lane + 32u] =
-            q1 * query_inverse * inverse_scale * inverse_scale;
-        tg_q[row_off + lane + 64u] =
-            q2 * query_inverse * inverse_scale * inverse_scale;
-        tg_q[row_off + lane + 96u] =
-            q3 * query_inverse * inverse_scale * inverse_scale;
+      if constexpr (Qwen4L2) {
+        const float inv_s = gdn_round_bf16(inverse_scale);
+        for (uint tok = 0u; tok < chunk_t; ++tok) {
+          const uint row_off = tok * 128u;
+          const float q0 = tg_q[row_off + lane];
+          const float q1 = tg_q[row_off + lane + 32u];
+          const float q2 = tg_q[row_off + lane + 64u];
+          const float q3 = tg_q[row_off + lane + 96u];
+          float query_square = float(bfloat(q0 * q0));
+          query_square += float(bfloat(q1 * q1));
+          query_square += float(bfloat(q2 * q2));
+          query_square += float(bfloat(q3 * q3));
+          const float query_inverse = gdn_round_bf16(
+              rsqrt(gdn_round_bf16(gdn_round_bf16(simd_sum(query_square)) + 1.e-6f)));
+          tg_q[row_off + lane] =
+              gdn_round_bf16(gdn_round_bf16(q0 * query_inverse) * inv_s);
+          tg_q[row_off + lane + 32u] =
+              gdn_round_bf16(gdn_round_bf16(q1 * query_inverse) * inv_s);
+          tg_q[row_off + lane + 64u] =
+              gdn_round_bf16(gdn_round_bf16(q2 * query_inverse) * inv_s);
+          tg_q[row_off + lane + 96u] =
+              gdn_round_bf16(gdn_round_bf16(q3 * query_inverse) * inv_s);
+        }
+      } else {
+        for (uint tok = 0u; tok < chunk_t; ++tok) {
+          const uint row_off = tok * 128u;
+          const float q0 = tg_q[row_off + lane];
+          const float q1 = tg_q[row_off + lane + 32u];
+          const float q2 = tg_q[row_off + lane + 64u];
+          const float q3 = tg_q[row_off + lane + 96u];
+          float query_square = fma(q0, q0, 0.0f);
+          query_square = fma(q1, q1, query_square);
+          query_square = fma(q2, q2, query_square);
+          query_square = fma(q3, q3, query_square);
+          const float query_inverse =
+              rsqrt(simd_sum(query_square) / 128.0f + 1.0e-6f);
+          tg_q[row_off + lane] =
+              q0 * query_inverse * inverse_scale * inverse_scale;
+          tg_q[row_off + lane + 32u] =
+              q1 * query_inverse * inverse_scale * inverse_scale;
+          tg_q[row_off + lane + 64u] =
+              q2 * query_inverse * inverse_scale * inverse_scale;
+          tg_q[row_off + lane + 96u] =
+              q3 * query_inverse * inverse_scale * inverse_scale;
+        }
       }
     } else if (sg == 1u) {
-      gdn_verify_conv_silu_vec4_t8_to_tg<false>(
+      gdn_verify_conv_silu_vec4_t8_to_tg<Qwen4L2>(
           qkv, conv_weight, history, replay_qkv, save_qk, params.conv_width,
           chunk_t, k_head_offset, lane, tg_k, 128u, tok0);
       simdgroup_barrier(mem_flags::mem_threadgroup);
       const float inverse_scale = rsqrt(128.0f);
-      for (uint tok = 0u; tok < chunk_t; ++tok) {
-        const uint row_off = tok * 128u;
-        const float k0 = tg_k[row_off + lane];
-        const float k1 = tg_k[row_off + lane + 32u];
-        const float k2 = tg_k[row_off + lane + 64u];
-        const float k3 = tg_k[row_off + lane + 96u];
-        float key_square = fma(k0, k0, 0.0f);
-        key_square = fma(k1, k1, key_square);
-        key_square = fma(k2, k2, key_square);
-        key_square = fma(k3, k3, key_square);
-        const float key_inverse =
-            rsqrt(simd_sum(key_square) / 128.0f + 1.0e-6f);
-        const float nk0 = k0 * key_inverse * inverse_scale;
-        const float nk1 = k1 * key_inverse * inverse_scale;
-        const float nk2 = k2 * key_inverse * inverse_scale;
-        const float nk3 = k3 * key_inverse * inverse_scale;
-        tg_k[row_off + lane] = nk0;
-        tg_k[row_off + lane + 32u] = nk1;
-        tg_k[row_off + lane + 64u] = nk2;
-        tg_k[row_off + lane + 96u] = nk3;
-        if (save_qk) {
-          const ulong k_rec_base =
-              ulong(tok0 + tok) * ulong(key_width) + q_head_offset;
-          replay_keys[k_rec_base + lane] = nk0;
-          replay_keys[k_rec_base + lane + 32u] = nk1;
-          replay_keys[k_rec_base + lane + 64u] = nk2;
-          replay_keys[k_rec_base + lane + 96u] = nk3;
+      if constexpr (Qwen4L2) {
+        for (uint tok = 0u; tok < chunk_t; ++tok) {
+          const uint row_off = tok * 128u;
+          const float k0 = tg_k[row_off + lane];
+          const float k1 = tg_k[row_off + lane + 32u];
+          const float k2 = tg_k[row_off + lane + 64u];
+          const float k3 = tg_k[row_off + lane + 96u];
+          float key_square = float(bfloat(k0 * k0));
+          key_square += float(bfloat(k1 * k1));
+          key_square += float(bfloat(k2 * k2));
+          key_square += float(bfloat(k3 * k3));
+          const float key_inverse = gdn_round_bf16(
+              rsqrt(gdn_round_bf16(gdn_round_bf16(simd_sum(key_square)) + 1.e-6f)));
+          const float nk0 = float(bfloat(k0 * key_inverse));
+          const float nk1 = float(bfloat(k1 * key_inverse));
+          const float nk2 = float(bfloat(k2 * key_inverse));
+          const float nk3 = float(bfloat(k3 * key_inverse));
+          tg_k[row_off + lane] = nk0;
+          tg_k[row_off + lane + 32u] = nk1;
+          tg_k[row_off + lane + 64u] = nk2;
+          tg_k[row_off + lane + 96u] = nk3;
+          if (save_qk) {
+            const ulong k_rec_base =
+                ulong(tok0 + tok) * ulong(key_width) + q_head_offset;
+            replay_keys[k_rec_base + lane] = nk0;
+            replay_keys[k_rec_base + lane + 32u] = nk1;
+            replay_keys[k_rec_base + lane + 64u] = nk2;
+            replay_keys[k_rec_base + lane + 96u] = nk3;
+          }
+        }
+      } else {
+        for (uint tok = 0u; tok < chunk_t; ++tok) {
+          const uint row_off = tok * 128u;
+          const float k0 = tg_k[row_off + lane];
+          const float k1 = tg_k[row_off + lane + 32u];
+          const float k2 = tg_k[row_off + lane + 64u];
+          const float k3 = tg_k[row_off + lane + 96u];
+          float key_square = fma(k0, k0, 0.0f);
+          key_square = fma(k1, k1, key_square);
+          key_square = fma(k2, k2, key_square);
+          key_square = fma(k3, k3, key_square);
+          const float key_inverse =
+              rsqrt(simd_sum(key_square) / 128.0f + 1.0e-6f);
+          const float nk0 = k0 * key_inverse * inverse_scale;
+          const float nk1 = k1 * key_inverse * inverse_scale;
+          const float nk2 = k2 * key_inverse * inverse_scale;
+          const float nk3 = k3 * key_inverse * inverse_scale;
+          tg_k[row_off + lane] = nk0;
+          tg_k[row_off + lane + 32u] = nk1;
+          tg_k[row_off + lane + 64u] = nk2;
+          tg_k[row_off + lane + 96u] = nk3;
+          if (save_qk) {
+            const ulong k_rec_base =
+                ulong(tok0 + tok) * ulong(key_width) + q_head_offset;
+            replay_keys[k_rec_base + lane] = nk0;
+            replay_keys[k_rec_base + lane + 32u] = nk1;
+            replay_keys[k_rec_base + lane + 64u] = nk2;
+            replay_keys[k_rec_base + lane + 96u] = nk3;
+          }
         }
       }
     } else if (sg == 2u) {
       if (lane < 4u) {
-        gdn_verify_conv_silu_vec4_t8_to_tg<false>(
+        gdn_verify_conv_silu_vec4_t8_to_tg<Qwen4L2>(
             qkv, conv_weight, history, replay_qkv, true, params.conv_width,
             chunk_t, v_head_offset + ulong(slice_row0), lane, tg_v, kRowsPerTg,
             tok0);
@@ -5715,11 +5772,18 @@ inline void gdn_verify_t16_mega_impl(
     } else if (sg == 3u && lane < chunk_t) {
       const ulong h_idx =
           ulong(tok0 + lane) * ulong(params.value_heads) + ulong(value_head);
-      const float activation = float(a[h_idx]) + dt_bias_val;
+      float activation = float(a[h_idx]) + dt_bias_val;
+      if constexpr (Qwen4L2) {
+        activation = float(bfloat(activation));
+      }
       const float softplus =
           activation > 20.0f ? activation : log(1.0f + exp(activation));
-      const float dec = exp(neg_exp_a * softplus);
-      const float bet = 1.0f / (1.0f + exp(-float(b[h_idx])));
+      const float dec =
+          exp(neg_exp_a * (Qwen4L2 ? float(bfloat(softplus)) : softplus));
+      float bet = 1.0f / (1.0f + exp(-float(b[h_idx])));
+      if constexpr (Qwen4L2) {
+        bet = float(bfloat(bet));
+      }
       tg_decay[lane] = dec;
       tg_beta[lane] = bet;
       if (slice == 0u) {
@@ -5942,7 +6006,9 @@ inline void gdn_verify_t16_mega_impl(
       const float gate_value = float(gate[feature]);
       const float normalized = rv * inverse * nw;
       const float gated_val =
-          normalized * gate_value / (1.0f + exp(-gate_value));
+          SigmoidGate
+              ? (float(bfloat(normalized)) / (1.0f + exp(-gate_value)))
+              : (normalized * gate_value / (1.0f + exp(-gate_value)));
       if constexpr (OutF16) {
         const float gated = float(bfloat(gated_val));
         out_f16[tok_head_off + feature] =
@@ -5988,7 +6054,7 @@ inline void gdn_verify_t16_mega_impl(
     threadgroup float tg_decay[8];                                             \
     threadgroup float tg_beta[8];                                              \
     threadgroup uint tg_is_last_head;                                          \
-    gdn_verify_t16_mega_impl<false, STATE_T>(                                  \
+    gdn_verify_t16_mega_impl<false, false, false, STATE_T>(                    \
         qkv, conv_weight, history, a, b, a_log, dt_bias, state, z,             \
         norm_weight, output, nullptr, replay_qkv, replay_keys, replay_decays,  \
         replay_deltas, rec_scratch_u32, done_buf, params, tg_q, tg_k, tg_v,    \
@@ -6025,12 +6091,50 @@ inline void gdn_verify_t16_mega_impl(
     threadgroup float tg_decay[8];                                             \
     threadgroup float tg_beta[8];                                              \
     threadgroup uint tg_is_last_head;                                          \
-    gdn_verify_t16_mega_impl<true, STATE_T>(                                   \
+    gdn_verify_t16_mega_impl<true, false, false, STATE_T>(                     \
         qkv, conv_weight, history, a, b, a_log, dt_bias, state, z,             \
         norm_weight, nullptr, output_f16, replay_qkv, replay_keys,             \
         replay_decays, replay_deltas, rec_scratch_u32, done_buf, params, tg_q, \
         tg_k, tg_v, tg_decay, tg_beta, tg_is_last_head, lane, sg,              \
         tg_position);                                                          \
+  }
+
+// [MODEL:Qwen3.8-Flash-Next] WI6.8a: Qwen4L2 T=9..16 GDN Verify Mega-Kernel (0-ULP).
+#define DEFINE_QWEN4_GDN_VERIFY_T16_MEGA_BF16(NAME, SIGMOID, STATE_T)          \
+  [[max_total_threads_per_threadgroup(128)]]                                   \
+  kernel void NAME(                                                            \
+      device const bfloat *qkv [[buffer(0)]],                                  \
+      device const bfloat *conv_weight [[buffer(1)]],                          \
+      device const bfloat *history [[buffer(2)]],                              \
+      device const bfloat *a [[buffer(3)]],                                    \
+      device const bfloat *b [[buffer(4)]],                                    \
+      device const bfloat *a_log [[buffer(5)]],                                \
+      device const bfloat *dt_bias [[buffer(6)]],                              \
+      device const STATE_T *state [[buffer(7)]],                               \
+      device const bfloat *z [[buffer(8)]],                                    \
+      device const bfloat *norm_weight [[buffer(9)]],                          \
+      device bfloat *output [[buffer(10)]],                                    \
+      device bfloat *replay_qkv [[buffer(11)]],                                \
+      device float *replay_keys [[buffer(12)]],                                \
+      device float *replay_decays [[buffer(13)]],                              \
+      device float *replay_deltas [[buffer(14)]],                              \
+      device atomic_uint *rec_scratch_u32 [[buffer(15)]],                      \
+      device atomic_uint *done_buf [[buffer(16)]],                             \
+      constant GdnLayerParams &params [[buffer(17)]],                          \
+      uint lane [[thread_index_in_simdgroup]],                                 \
+      uint sg [[simdgroup_index_in_threadgroup]],                              \
+      uint3 tg_position [[threadgroup_position_in_grid]]) {                    \
+    threadgroup float tg_q[8u * 128u];                                         \
+    threadgroup float tg_k[8u * 128u];                                         \
+    threadgroup float tg_v[8u * 16u];                                          \
+    threadgroup float tg_decay[8];                                             \
+    threadgroup float tg_beta[8];                                              \
+    threadgroup uint tg_is_last_head;                                          \
+    gdn_verify_t16_mega_impl<false, true, SIGMOID, STATE_T>(                   \
+        qkv, conv_weight, history, a, b, a_log, dt_bias, state, z,             \
+        norm_weight, output, nullptr, replay_qkv, replay_keys, replay_decays,  \
+        replay_deltas, rec_scratch_u32, done_buf, params, tg_q, tg_k, tg_v,    \
+        tg_decay, tg_beta, tg_is_last_head, lane, sg, tg_position);            \
   }
 
 DEFINE_STD_GDN_VERIFY_T16_MEGA_BF16(omlx_m5_gdn_verify_t16_s8_mega, float)
@@ -6039,9 +6143,18 @@ DEFINE_STD_GDN_VERIFY_T16_MEGA_BF16(omlx_m5_gdn_verify_t16_s8_mega_f16state,
                                     half)
 DEFINE_STD_GDN_VERIFY_T16_MEGA_F16(omlx_m5_gdn_verify_t16_s8_mega_f16_f16state,
                                    half)
+DEFINE_QWEN4_GDN_VERIFY_T16_MEGA_BF16(omlx_m5_qwen4_gdn_verify_t16_s8_mega,
+                                      true, float)
+DEFINE_QWEN4_GDN_VERIFY_T16_MEGA_BF16(
+    omlx_m5_qwen4_gdn_verify_t16_s8_mega_f16state, true, half)
+DEFINE_QWEN4_GDN_VERIFY_T16_MEGA_BF16(
+    omlx_m5_qwen4_gdn_verify_t16_s8_mega_silu, false, float)
+DEFINE_QWEN4_GDN_VERIFY_T16_MEGA_BF16(
+    omlx_m5_qwen4_gdn_verify_t16_s8_mega_silu_f16state, false, half)
 
 #undef DEFINE_STD_GDN_VERIFY_T16_MEGA_BF16
 #undef DEFINE_STD_GDN_VERIFY_T16_MEGA_F16
+#undef DEFINE_QWEN4_GDN_VERIFY_T16_MEGA_BF16
 
 // ============================================================================
 // [MODEL:Qwen3.8-27B] Phase 6B-2 (WI6.6): Read-only 16-row Tree GDN Verify +

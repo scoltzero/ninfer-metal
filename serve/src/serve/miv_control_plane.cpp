@@ -435,6 +435,12 @@ void add_runtime_settings(Json &model, const StatsReport &stats) {
   }
   if (!stats.ple_residency_effective.empty()) {
     model["ple_residency_effective"] = stats.ple_residency_effective;
+    if (!stats.ple_format.empty()) {
+      model["ple_format"] = stats.ple_format;
+    }
+    if (!stats.ple_artifact_file.empty()) {
+      model["ple_artifact_file"] = stats.ple_artifact_file;
+    }
     model["ple_table_bytes"] = stats.ple_table_bytes;
     model["ple_resident_bytes"] = stats.ple_resident_bytes;
     model["ple_rows_read"] = stats.ple_rows_read;

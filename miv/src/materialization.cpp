@@ -644,7 +644,8 @@ MaterializedModel materialize_model(
   std::vector<std::byte> staging;
   const bool has_engram =
       std::ranges::any_of(artifact.objects(), [](const auto &o) {
-        return o.layout == "oq_rowsplit_k32_v1";
+        return o.layout == "oq_rowsplit_k32_v1" ||
+               o.layout == "engram_row_interleaved_v1";
       });
   std::uint64_t uploaded_bytes = 0;
   const std::uint64_t total_upload_bytes = plan.upload_bytes;

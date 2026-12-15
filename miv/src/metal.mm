@@ -399,6 +399,15 @@ public:
     @autoreleasepool {
       queue = [device newCommandQueue];
       shared_event = [device newSharedEvent];
+      host_stage_event = [device newSharedEvent];
+      host_stage_queue = dispatch_queue_create(
+          "io.ninfer.miv.host_stage",
+          dispatch_queue_attr_make_with_qos_class(DISPATCH_QUEUE_SERIAL,
+                                                  QOS_CLASS_USER_INTERACTIVE, 0));
+      if (host_stage_queue != nil) {
+        host_stage_listener =
+            [[MTLSharedEventListener alloc] initWithDispatchQueue:host_stage_queue];
+      }
 
       capabilities.device_name = ns_string([device name]);
       capabilities.max_buffer_length =
@@ -515,6 +524,9 @@ public:
   id<MTLDevice> device;
   id<MTLCommandQueue> queue;
   id<MTLSharedEvent> shared_event;
+  id<MTLSharedEvent> host_stage_event;
+  MTLSharedEventListener *host_stage_listener;
+  dispatch_queue_t host_stage_queue;
   // Keep these untyped so a deployment target older than macOS 26 can carry
   // the adapter while all typed Metal 4 use remains inside @available guards.
   id metal4_queue;
@@ -534,6 +546,7 @@ public:
   std::atomic<bool> gpu_faulted{false};
   std::string gpu_fault_error;
   std::atomic<std::uint64_t> next_event_value{0};
+  std::atomic<std::uint64_t> next_host_stage_event_value{0};
 };
 
 void record_gpu_fault(RegistryState &state, std::string_view message) {
@@ -718,6 +731,26 @@ std::span<const std::byte> MetalBuffer::view(std::uint64_t offset,
   }
   const auto *source = static_cast<const std::byte *>(contents) + offset;
   return std::span<const std::byte>(source, length);
+}
+
+std::span<std::byte> MetalBuffer::mutable_view(std::uint64_t offset,
+                                               std::uint64_t length) {
+  if (impl_ == nullptr) {
+    throw std::logic_error("Metal buffer is empty");
+  }
+  if (length == 0) {
+    length = size() - offset;
+  }
+  validate_range(size(), offset, length);
+  if (impl_->buffer.storageMode == MTLStorageModePrivate) {
+    throw std::logic_error("Metal private buffer is not host-accessible");
+  }
+  void *contents = [impl_->buffer contents];
+  if (contents == nullptr) {
+    throw std::logic_error("Metal private buffer is not host-accessible");
+  }
+  auto *dest = static_cast<std::byte *>(contents) + offset;
+  return std::span<std::byte>(dest, length);
 }
 
 void MetalBuffer::write(std::span<const std::byte> data, std::uint64_t offset) {
@@ -3297,6 +3330,429 @@ MetalContext::replay_icb_batch(std::span<MetalIcbProfile *const> profiles) const
     }
     state.stats.dispatches_submitted += total_dispatches;
     state.stats.icb_profile_replays += profiles.size();
+  }
+  return {.timing = timing,
+          .shared_event_value = event_value,
+          .dispatch_count = total_dispatches};
+}
+
+MetalSubmission MetalContext::replay_icb_batch_with_async_host_stage(
+    std::span<MetalIcbProfile *const> pre_profiles,
+    MetalIcbProfile &split_profile,
+    std::uint32_t split_dispatch_index,
+    std::span<MetalIcbProfile *const> post_profiles,
+    std::function<void()> host_stage_fn) const {
+  if (!host_stage_fn) {
+    throw std::invalid_argument(
+        "async host stage callback must be non-empty");
+  }
+  std::vector<MetalIcbProfile *> all_profiles;
+  all_profiles.reserve(pre_profiles.size() + 1 + post_profiles.size());
+  for (auto *p : pre_profiles) {
+    all_profiles.push_back(p);
+  }
+  all_profiles.push_back(&split_profile);
+  for (auto *p : post_profiles) {
+    all_profiles.push_back(p);
+  }
+
+  std::uint64_t total_dispatches = 0;
+  bool all_metal4 = true;
+  bool any_metal4 = false;
+  for (auto *prof : all_profiles) {
+    if (prof == nullptr || prof->impl_ == nullptr ||
+        prof->impl_->owner.get() != impl_->state.get()) {
+      throw std::invalid_argument(
+          "Metal async-stage ICB batch contains empty or foreign profile");
+    }
+    total_dispatches += prof->impl_->plan->descriptor.dispatches.size();
+    all_metal4 = all_metal4 && prof->impl_->metal4_outer;
+    any_metal4 = any_metal4 || prof->impl_->metal4_outer;
+  }
+  if (any_metal4 != all_metal4) {
+    throw std::invalid_argument(
+        "Metal async-stage ICB batch mixes Metal 4 and classic profiles");
+  }
+  const std::uint32_t split_len = static_cast<std::uint32_t>(
+      split_profile.impl_->plan->descriptor.dispatches.size());
+  if (split_dispatch_index > split_len) {
+    throw std::out_of_range("split_dispatch_index exceeds split ICB length");
+  }
+
+  // Acquire deduplicated, address-ordered parameter & profile mutexes matching
+  // replay_icb_batch() lock hierarchy.
+  std::vector<std::mutex *> param_mutexes;
+  std::vector<std::mutex *> profile_mutexes;
+  param_mutexes.reserve(all_profiles.size());
+  profile_mutexes.reserve(all_profiles.size());
+  for (auto *prof : all_profiles) {
+    if (prof->impl_->parameters != nullptr) {
+      param_mutexes.push_back(&prof->impl_->parameters->mutex);
+    }
+    profile_mutexes.push_back(&prof->impl_->mutex);
+  }
+  std::sort(param_mutexes.begin(), param_mutexes.end());
+  param_mutexes.erase(std::unique(param_mutexes.begin(), param_mutexes.end()),
+                      param_mutexes.end());
+  std::sort(profile_mutexes.begin(), profile_mutexes.end());
+  profile_mutexes.erase(
+      std::unique(profile_mutexes.begin(), profile_mutexes.end()),
+      profile_mutexes.end());
+  std::vector<std::unique_lock<std::mutex>> parameter_locks;
+  std::vector<std::unique_lock<std::mutex>> profile_locks;
+  parameter_locks.reserve(param_mutexes.size());
+  profile_locks.reserve(profile_mutexes.size());
+  for (auto *m : param_mutexes) {
+    parameter_locks.emplace_back(*m);
+  }
+  for (auto *m : profile_mutexes) {
+    profile_locks.emplace_back(*m);
+  }
+
+  auto &state = *impl_->state;
+  if (state.host_stage_event == nil || state.host_stage_listener == nil) {
+    throw std::runtime_error(
+        "Metal host_stage_event or MTLSharedEventListener is unavailable");
+  }
+
+  struct HostStageState {
+    std::function<void()> fn;
+    std::atomic<bool> cancelled{false};
+    std::exception_ptr error;
+    dispatch_semaphore_t done = dispatch_semaphore_create(0);
+  };
+  auto stage_state = std::make_shared<HostStageState>();
+  stage_state->fn = std::move(host_stage_fn);
+
+  GpuTiming timing;
+  std::uint64_t event_value = 0;
+  std::uint64_t cmd_buffers_submitted = 0;
+  const std::uint32_t split_post_len = split_len - split_dispatch_index;
+
+  @autoreleasepool {
+    std::scoped_lock submission_lock(state.submission_mutex);
+    const std::uint64_t e_bridge =
+        state.next_host_stage_event_value.fetch_add(1) + 1;
+    const std::uint64_t e_ready =
+        state.next_host_stage_event_value.fetch_add(1) + 1;
+
+    [state.host_stage_event
+        notifyListener:state.host_stage_listener
+               atValue:e_bridge
+                 block:^(id<MTLSharedEvent> ev, std::uint64_t) {
+                   if (!stage_state->cancelled.load(
+                           std::memory_order_acquire)) {
+                     try {
+                       stage_state->fn();
+                     } catch (...) {
+                       stage_state->error = std::current_exception();
+                     }
+                   }
+                   ev.signaledValue = e_ready;
+                   dispatch_semaphore_signal(stage_state->done);
+                 }];
+
+    const auto batch_start = std::chrono::steady_clock::now();
+
+#if __MAC_OS_X_VERSION_MAX_ALLOWED >= 260000
+    if (all_metal4) {
+      if (@available(macOS 26.0, *)) {
+        std::vector<id<MTLResidencySet>> pre_res;
+        pre_res.reserve(pre_profiles.size());
+        for (auto *prof : pre_profiles) {
+          pre_res.push_back(prof->impl_->residency);
+        }
+        std::vector<id<MTLResidencySet>> mid_res{split_profile.impl_->residency};
+        std::vector<id<MTLResidencySet>> post_res;
+        post_res.reserve(1 + post_profiles.size());
+        post_res.push_back(split_profile.impl_->residency);
+        for (auto *prof : post_profiles) {
+          post_res.push_back(prof->impl_->residency);
+        }
+
+        const auto encode_range = [](id<MTL4CommandBuffer> cb,
+                                     MetalIcbProfile *prof, std::uint32_t loc,
+                                     std::uint32_t len) {
+          if (len == 0)
+            return;
+          const MTLStages queue_stages = MTLStageDispatch | MTLStageBlit;
+          id<MTL4ComputeCommandEncoder> encoder = [cb computeCommandEncoder];
+          if (encoder == nil) {
+            throw std::runtime_error(
+                "Metal 4 async-stage ICB batch encoder failed");
+          }
+          [encoder barrierAfterQueueStages:queue_stages
+                              beforeStages:queue_stages
+                         visibilityOptions:MTL4VisibilityOptionDevice];
+          [encoder executeCommandsInBuffer:prof->impl_->commands
+                                 withRange:NSMakeRange(loc, len)];
+          [encoder barrierAfterStages:queue_stages
+                    beforeQueueStages:queue_stages
+                    visibilityOptions:MTL4VisibilityOptionDevice];
+          [encoder endEncoding];
+        };
+
+        id<MTL4CommandQueue> m4q = (id<MTL4CommandQueue>)state.metal4_queue;
+        auto commit1 = submit_metal4_work_async_raw(
+            state, @"omlx_m5.replay_icb_async_stage.pre", pre_res, false, false,
+            "Metal 4 async-stage Commit 1 command buffer failed",
+            [&](id<MTL4CommandBuffer> cb) {
+              for (auto *prof : pre_profiles) {
+                const auto len = static_cast<std::uint32_t>(
+                    prof->impl_->plan->descriptor.dispatches.size());
+                encode_range(cb, prof, 0, len);
+              }
+            });
+        ++cmd_buffers_submitted;
+        [m4q signalEvent:state.host_stage_event value:e_bridge];
+
+        std::optional<Metal4PendingCommit> commit2;
+        if (split_dispatch_index > 0) {
+          commit2 = submit_metal4_work_async_raw(
+              state, @"omlx_m5.replay_icb_async_stage.l0", mid_res, false,
+              false, "Metal 4 async-stage Commit 2 command buffer failed",
+              [&](id<MTL4CommandBuffer> cb) {
+                encode_range(cb, &split_profile, 0, split_dispatch_index);
+              });
+          ++cmd_buffers_submitted;
+        }
+
+        [m4q waitForEvent:state.host_stage_event value:e_ready];
+
+        auto commit3 = submit_metal4_work_async_raw(
+            state, @"omlx_m5.replay_icb_async_stage.post", post_res, false,
+            false, "Metal 4 async-stage Commit 3 command buffer failed",
+            [&](id<MTL4CommandBuffer> cb) {
+              encode_range(cb, &split_profile, split_dispatch_index,
+                           split_post_len);
+              for (auto *prof : post_profiles) {
+                const auto len = static_cast<std::uint32_t>(
+                    prof->impl_->plan->descriptor.dispatches.size());
+                encode_range(cb, prof, 0, len);
+              }
+            });
+        ++cmd_buffers_submitted;
+
+        const auto cancel_and_drain = [&]() {
+          stage_state->cancelled.store(true, std::memory_order_release);
+          if (state.host_stage_event.signaledValue < e_ready) {
+            state.host_stage_event.signaledValue = e_ready;
+          }
+          if (commit2.has_value()) {
+            try {
+              (void)wait_metal4_commit(state, *commit2, false, false,
+                                       "drain c2 timeout", "drain c2 error: ");
+            } catch (...) {
+            }
+          }
+          try {
+            (void)wait_metal4_commit(state, commit3, false, false,
+                                     "drain c3 timeout", "drain c3 error: ");
+          } catch (...) {
+          }
+          dispatch_semaphore_signal(stage_state->done);
+        };
+
+        SubmittedWorkResult r1{};
+        try {
+          r1 = wait_metal4_commit(
+              state, commit1, false, false,
+              "Metal 4 async-stage Commit 1 timed out",
+              "Metal 4 async-stage Commit 1 failed: ");
+        } catch (...) {
+          cancel_and_drain();
+          throw;
+        }
+        SubmittedWorkResult r2{};
+        if (commit2.has_value()) {
+          try {
+            r2 = wait_metal4_commit(
+                state, *commit2, false, false,
+                "Metal 4 async-stage Commit 2 timed out",
+                "Metal 4 async-stage Commit 2 failed: ");
+          } catch (...) {
+            stage_state->cancelled.store(true, std::memory_order_release);
+            if (state.host_stage_event.signaledValue < e_ready) {
+              state.host_stage_event.signaledValue = e_ready;
+            }
+            try {
+              (void)wait_metal4_commit(state, commit3, false, false,
+                                       "drain c3 timeout", "drain c3 error: ");
+            } catch (...) {
+            }
+            throw;
+          }
+        }
+        const auto r3 = wait_metal4_commit(
+            state, commit3, false, false,
+            "Metal 4 async-stage Commit 3 timed out",
+            "Metal 4 async-stage Commit 3 failed: ");
+        if (dispatch_semaphore_wait(
+                stage_state->done,
+                dispatch_time(DISPATCH_TIME_NOW, 30LL * NSEC_PER_SEC)) != 0) {
+          throw std::runtime_error(
+              "Metal host stage callback timed out after Commit 3");
+        }
+        timing.wall_ms = std::chrono::duration<double, std::milli>(
+                             std::chrono::steady_clock::now() - batch_start)
+                             .count();
+        timing.gpu_ms = r1.timing.gpu_ms + r2.timing.gpu_ms + r3.timing.gpu_ms;
+        timing.host_commit_s = r1.timing.host_commit_s;
+        timing.gpu_start_s = r1.timing.gpu_start_s;
+        timing.gpu_end_s = r3.timing.gpu_end_s;
+        timing.host_wake_s = r3.timing.host_wake_s;
+      } else {
+        throw std::runtime_error(
+            "Metal 4 async-stage ICB batch requires macOS 26+");
+      }
+    } else
+#endif
+    {
+      const auto encode_classic_range = [](id<MTLCommandBuffer> cb,
+                                           MetalIcbProfile *prof,
+                                           std::uint32_t loc,
+                                           std::uint32_t len) {
+        if (len == 0)
+          return;
+        id<MTLComputeCommandEncoder> encoder = [cb computeCommandEncoder];
+        if (encoder == nil) {
+          throw std::runtime_error(
+              "classic async-stage ICB batch encoder failed");
+        }
+        for (const auto &buffer : prof->impl_->retained_buffers) {
+          [encoder useResource:buffer
+                         usage:MTLResourceUsageRead | MTLResourceUsageWrite];
+        }
+        [encoder executeCommandsInBuffer:prof->impl_->commands
+                               withRange:NSMakeRange(loc, len)];
+        [encoder endEncoding];
+      };
+
+      id<MTLCommandBuffer> cb1 = [state.queue commandBuffer];
+      if (cb1 == nil) {
+        throw std::runtime_error("classic async-stage cb1 allocation failed");
+      }
+      cb1.label = @"omlx_m5.classic_async_stage.pre";
+      for (auto *prof : pre_profiles) {
+        const auto len = static_cast<std::uint32_t>(
+            prof->impl_->plan->descriptor.dispatches.size());
+        encode_classic_range(cb1, prof, 0, len);
+      }
+      [cb1 encodeSignalEvent:state.host_stage_event value:e_bridge];
+      dispatch_semaphore_t d1 = attach_classic_completion_semaphore(cb1);
+
+      id<MTLCommandBuffer> cb2 = nil;
+      dispatch_semaphore_t d2 = nil;
+      if (split_dispatch_index > 0) {
+        cb2 = [state.queue commandBuffer];
+        if (cb2 == nil) {
+          throw std::runtime_error("classic async-stage cb2 allocation failed");
+        }
+        cb2.label = @"omlx_m5.classic_async_stage.l0";
+        encode_classic_range(cb2, &split_profile, 0, split_dispatch_index);
+        d2 = attach_classic_completion_semaphore(cb2);
+      }
+
+      id<MTLCommandBuffer> cb3 = [state.queue commandBuffer];
+      if (cb3 == nil) {
+        throw std::runtime_error("classic async-stage cb3 allocation failed");
+      }
+      cb3.label = @"omlx_m5.classic_async_stage.post";
+      [cb3 encodeWaitForEvent:state.host_stage_event value:e_ready];
+      encode_classic_range(cb3, &split_profile, split_dispatch_index,
+                           split_post_len);
+      for (auto *prof : post_profiles) {
+        const auto len = static_cast<std::uint32_t>(
+            prof->impl_->plan->descriptor.dispatches.size());
+        encode_classic_range(cb3, prof, 0, len);
+      }
+      event_value = state.next_event_value.fetch_add(1) + 1;
+      [cb3 encodeSignalEvent:state.shared_event value:event_value];
+      dispatch_semaphore_t d3 = attach_classic_completion_semaphore(cb3);
+
+      const double commit_s = host_clock_s();
+      [cb1 commit];
+      ++cmd_buffers_submitted;
+      if (cb2 != nil) {
+        [cb2 commit];
+        ++cmd_buffers_submitted;
+      }
+      [cb3 commit];
+      ++cmd_buffers_submitted;
+
+      if (dispatch_semaphore_wait(
+              d1, dispatch_time(DISPATCH_TIME_NOW, 30LL * NSEC_PER_SEC)) != 0 ||
+          cb1.status == MTLCommandBufferStatusError) {
+        stage_state->cancelled.store(true, std::memory_order_release);
+        if (state.host_stage_event.signaledValue < e_ready) {
+          state.host_stage_event.signaledValue = e_ready;
+        }
+        if (d2 != nil)
+          (void)dispatch_semaphore_wait(
+              d2, dispatch_time(DISPATCH_TIME_NOW, 5LL * NSEC_PER_SEC));
+        (void)dispatch_semaphore_wait(
+            d3, dispatch_time(DISPATCH_TIME_NOW, 5LL * NSEC_PER_SEC));
+        throw std::runtime_error("classic async-stage cb1 failed or timed out");
+      }
+      if (d2 != nil &&
+          (dispatch_semaphore_wait(
+               d2, dispatch_time(DISPATCH_TIME_NOW, 30LL * NSEC_PER_SEC)) !=
+               0 ||
+           cb2.status == MTLCommandBufferStatusError)) {
+        stage_state->cancelled.store(true, std::memory_order_release);
+        if (state.host_stage_event.signaledValue < e_ready) {
+          state.host_stage_event.signaledValue = e_ready;
+        }
+        (void)dispatch_semaphore_wait(
+            d3, dispatch_time(DISPATCH_TIME_NOW, 5LL * NSEC_PER_SEC));
+        throw std::runtime_error("classic async-stage cb2 failed or timed out");
+      }
+      if (dispatch_semaphore_wait(
+              d3, dispatch_time(DISPATCH_TIME_NOW, 30LL * NSEC_PER_SEC)) != 0 ||
+          cb3.status == MTLCommandBufferStatusError) {
+        throw std::runtime_error("classic async-stage cb3 failed or timed out");
+      }
+      if (dispatch_semaphore_wait(
+              stage_state->done,
+              dispatch_time(DISPATCH_TIME_NOW, 30LL * NSEC_PER_SEC)) != 0) {
+        throw std::runtime_error(
+            "classic host stage callback timed out after cb3");
+      }
+      const double wake_s = host_clock_s();
+      timing.wall_ms = std::chrono::duration<double, std::milli>(
+                           std::chrono::steady_clock::now() - batch_start)
+                           .count();
+      const auto dur_ms = [](id<MTLCommandBuffer> cb) {
+        return (cb != nil && cb.GPUEndTime > cb.GPUStartTime)
+                   ? (cb.GPUEndTime - cb.GPUStartTime) * 1000.0
+                   : 0.0;
+      };
+      timing.gpu_ms = dur_ms(cb1) + dur_ms(cb2) + dur_ms(cb3);
+      timing.host_commit_s = commit_s;
+      timing.gpu_start_s = cb1.GPUStartTime;
+      timing.gpu_end_s = cb3.GPUEndTime;
+      timing.host_wake_s = wake_s;
+    }
+  }
+
+  for (auto *prof : all_profiles) {
+    ++prof->impl_->stats.replay_count;
+  }
+  {
+    std::scoped_lock lock(state.mutex);
+    state.stats.command_buffers_submitted += cmd_buffers_submitted;
+    if (all_metal4) {
+      state.stats.metal4_command_buffers_submitted += cmd_buffers_submitted;
+    } else {
+      state.stats.classic_command_buffers_submitted += cmd_buffers_submitted;
+      state.stats.last_shared_event_value =
+          std::max(state.stats.last_shared_event_value, event_value);
+    }
+    state.stats.dispatches_submitted += total_dispatches;
+    state.stats.icb_profile_replays += all_profiles.size();
+  }
+  if (stage_state->error) {
+    std::rethrow_exception(stage_state->error);
   }
   return {.timing = timing,
           .shared_event_value = event_value,

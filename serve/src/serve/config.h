@@ -89,6 +89,7 @@ struct ModelServeConfig {
   std::string draft_dir;
   std::string draft_artifact;
   std::string mtp_artifact;
+  std::string engram_artifact;
   std::string kernel_dir;
   std::string chat_template;
   std::string lora_adapter;
@@ -186,6 +187,7 @@ struct SidecarModelOverride {
   std::optional<std::string> draft_dir;
   std::optional<std::string> draft_artifact;
   std::optional<std::string> mtp_artifact;
+  std::optional<std::string> engram_artifact;
   std::optional<std::string> kernel_dir;
   std::optional<std::string> lora_adapter;
   std::optional<std::string> lora_mode;
@@ -284,6 +286,7 @@ struct ServeConfig {
   std::string draft_dir;
   std::string draft_artifact;
   std::string mtp_artifact;
+  std::string engram_artifact;
   std::string kernel_dir;
   std::string chat_template;
   std::string model_id;
@@ -308,6 +311,7 @@ struct ServeConfig {
   bool cli_draft_dir_override = false;
   bool cli_draft_artifact_override = false;
   bool cli_mtp_artifact_override = false;
+  bool cli_engram_artifact_override = false;
   bool cli_kernel_dir_override = false;
   bool cli_prefill_linear_mode_override = false;
   bool cli_prefill_attention_mode_override = false;

@@ -168,11 +168,20 @@ inline U64 emit_qwen4_index(Encoder &e, const QwenModelConfig &config,
         return off;
       }
 
-      if (!disable_idx_bt_fused && t >= 2U && t <= 8U && nh == 4U && d == 128U) {
+      const bool is_fn_idx_model =
+          config.is_qwen4_exp && config.hidden_size == 2560 &&
+          config.num_experts == 512;
+      const bool allow_fn_bt16_idx =
+          is_fn_idx_model && allow_q4_shared_bt8 && !route_b_allowed &&
+          !fn_s6_m16_qsa_disabled() &&
+          !qwen4_index_env_enabled("OMLX_M5_DISABLE_QSA_BT8_SHARED");
+      if (!disable_idx_bt_fused &&
+          ((t >= 2U && t <= 8U) || (allow_fn_bt16_idx && t >= 9U && t <= 16U)) &&
+          nh == 4U && d == 128U) {
         // [MODEL:Qwen4-35B-A3B] Stage 5 1A: 8-query shared pooled-key QSA indexer
         // reads pooled[] once across t=2..8 (-70% @ 16K) with 0-ULP score parity.
-        // [MODEL:Qwen3.8-Flash-Next] Unlock 0-ULP 8-query shared pooled-key QSA indexer
-        // for M=2..8 alongside Qwen4-35B-A3B (identical nh=4, d=128, ratio=4, topk=512).
+        // [MODEL:Qwen3.8-Flash-Next] Unlock 0-ULP 8-query (M=2..8) & 16-query (M=9..16, WI6.8a)
+        // shared pooled-key QSA indexer alongside Qwen4-35B-A3B.
         const bool is_shared_bt8_model =
             config.is_qwen4_exp &&
             ((config.hidden_size == 2048 && config.num_experts == 256) ||
@@ -183,6 +192,9 @@ inline U64 emit_qwen4_index(Encoder &e, const QwenModelConfig &config,
         const auto kv_cfg = words({eff_page_tokens, track_flag});
         U64 off = 0ULL;
         if (use_shared_bt8) {
+          const char *bt_pfx = (t > 8U)
+                                   ? "qwen4_index_bt16_shared_scores_kv_accel"
+                                   : "qwen4_index_bt8_shared_scores_kv_accel";
           const U32 shared_tgs =
               (active_blocks <= 2048U)
                   ? std::clamp<U32>(1U + (active_blocks + 7U) / 8U, 16U, 80U)
@@ -190,8 +202,7 @@ inline U64 emit_qwen4_index(Encoder &e, const QwenModelConfig &config,
           if (yarn_table.buffer != nullptr) {
             auto &sc = e.emit(
                 "qwen_forward",
-                std::string("qwen4_index_bt8_shared_scores_kv_accel") +
-                    delta_sfx + "_yarn",
+                std::string(bt_pfx) + delta_sfx + "_yarn",
                 {.width = U64(shared_tgs) * 256U, .height = 1U}, {.width = 256},
                 {index_qk, q_norm, k_norm, raw, pooled, index_scores, qsa_pages,
                  page_scores_ref, yarn_table});
@@ -200,8 +211,7 @@ inline U64 emit_qwen4_index(Encoder &e, const QwenModelConfig &config,
           } else {
             auto &sc = e.emit(
                 "qwen_forward",
-                std::string("qwen4_index_bt8_shared_scores_kv_accel") +
-                    delta_sfx,
+                std::string(bt_pfx) + delta_sfx,
                 {.width = U64(shared_tgs) * 256U, .height = 1U}, {.width = 256},
                 {index_qk, q_norm, k_norm, raw, pooled, index_scores, qsa_pages,
                  page_scores_ref});
@@ -488,10 +498,19 @@ inline U64 emit_qwen4_index(Encoder &e, const QwenModelConfig &config,
       return e.dynamic(sel, 2, params, tw, pw);
     }
 
-    if (!disable_idx_bt_fused && t >= 2U && t <= 8U && nh == 4U && d == 128U) {
+    const bool is_fn_idx_model =
+        config.is_qwen4_exp && config.hidden_size == 2560 &&
+        config.num_experts == 512;
+    const bool allow_fn_bt16_idx =
+        is_fn_idx_model && allow_q4_shared_bt8 && !route_b_allowed &&
+        !fn_s6_m16_qsa_disabled() &&
+        !qwen4_index_env_enabled("OMLX_M5_DISABLE_QSA_BT8_SHARED");
+    if (!disable_idx_bt_fused &&
+        ((t >= 2U && t <= 8U) || (allow_fn_bt16_idx && t >= 9U && t <= 16U)) &&
+        nh == 4U && d == 128U) {
       // [MODEL:Qwen4-35B-A3B] Stage 5 1A: 8-query shared pooled-key QSA indexer
       // (non-kv_accel path) reads pooled[] once across t=2..8 with 0-ULP parity.
-      // [MODEL:Qwen3.8-Flash-Next] Unlock 0-ULP 8-query shared pooled-key QSA indexer (M=2..8).
+      // [MODEL:Qwen3.8-Flash-Next] Unlock 0-ULP 8-query (M=2..8) & 16-query (M=9..16, WI6.8a).
       const bool is_shared_bt8_model =
           config.is_qwen4_exp &&
           ((config.hidden_size == 2048 && config.num_experts == 256) ||
@@ -500,6 +519,8 @@ inline U64 emit_qwen4_index(Encoder &e, const QwenModelConfig &config,
           allow_q4_shared_bt8 && is_shared_bt8_model &&
           !qwen4_index_env_enabled("OMLX_M5_DISABLE_QSA_BT8_SHARED");
       if (use_shared_bt8) {
+        const char *bt_pfx = (t > 8U) ? "qwen4_index_bt16_shared_scores"
+                                      : "qwen4_index_bt8_shared_scores";
         const U32 shared_tgs =
             (active_blocks <= 2048U)
                 ? std::clamp<U32>(1U + (active_blocks + 7U) / 8U, 16U, 80U)
@@ -507,14 +528,14 @@ inline U64 emit_qwen4_index(Encoder &e, const QwenModelConfig &config,
         if (yarn_table.buffer != nullptr) {
           auto &sc = e.emit(
               "qwen_forward",
-              std::string("qwen4_index_bt8_shared_scores") + delta_sfx + "_yarn",
+              std::string(bt_pfx) + delta_sfx + "_yarn",
               {.width = U64(shared_tgs) * 256U, .height = 1U}, {.width = 256},
               {index_qk, q_norm, k_norm, raw, pooled, index_scores, yarn_table});
           rope_dyn(sc, 7);
         } else {
           auto &sc = e.emit(
               "qwen_forward",
-              std::string("qwen4_index_bt8_shared_scores") + delta_sfx,
+              std::string(bt_pfx) + delta_sfx,
               {.width = U64(shared_tgs) * 256U, .height = 1U}, {.width = 256},
               {index_qk, q_norm, k_norm, raw, pooled, index_scores});
           rope_dyn(sc, 6);
@@ -664,23 +685,34 @@ inline std::vector<U64> emit_qwen4_sparse_attention_hd256(
   const bool is_qwen4_35b_att =
       (c.is_qwen4_exp || c.indexer_budget > 0) && c.hidden_size == 2048 &&
       c.num_experts == 256;
-  // [MODEL:Qwen3.8-Flash-Next] Stage 3 WI3.1 + Stage 5C WI5C.1: Exact Qwen3.8-Flash-Next predicate
-  // for 512-thr 16-SG GQA-12 MMA Split-KV (M=2..8 and T=1; Candidate B 4-SG high-TGs A/B toggle).
+  // [MODEL:Qwen3.8-Flash-Next] Stage 3 WI3.1 + Stage 5C WI5C.1 + Stage 6 WI6.6a:
+  // M<=4 & T=1 keep 16-SG (512-thr); M=5..8 switch to 4-SG (128-thr, 320 TGs) with
+  // GridOrder=2 (token-first) for Affine4 planar (`kv_mode==2`) and GridOrder=0 for BF16 (`kv_mode==0`).
   const bool allow_t1_mma16sg =
       !qwen4_index_env_enabled("OMLX_M5_DISABLE_QSA_GQA12_MMA16SG_T1");
-  const bool use_q4_flash_gqa12_mma16sg =
+  const U32 flash_qsa_max_t = fn_s6_m16_qsa_disabled() ? 8U : 16U;
+  const bool fn_s6_qsa_4sg_m58 =
       allow_q4_flash_gqa12_mma16sg && c.is_qwen4_exp &&
       c.hidden_size == 2560 && c.num_experts == 512 && gqa == 12U &&
       c.head_dim == 256 && (kv_mode == 2U || kv_mode == 0U) &&
+      t >= 5U && t <= flash_qsa_max_t && gqa12_use_2pass &&
+      !qwen4_index_env_enabled("OMLX_M5_DISABLE_QSA_GQA12_MMA16SG") &&
+      !qwen4_index_env_enabled("OMLX_M5_DISABLE_FN_S6_QSA_V8");
+  const bool use_q4_flash_gqa12_mma16sg =
+      allow_q4_flash_gqa12_mma16sg && !fn_s6_qsa_4sg_m58 &&
+      c.is_qwen4_exp && c.hidden_size == 2560 && c.num_experts == 512 &&
+      gqa == 12U && c.head_dim == 256 && (kv_mode == 2U || kv_mode == 0U) &&
       ((t >= 2U && t <= 8U) || (t == 1U && allow_t1_mma16sg)) &&
       gqa12_use_2pass &&
       !qwen4_index_env_enabled("OMLX_M5_DISABLE_QSA_GQA12_MMA16SG");
   const bool use_q4_flash_gqa12_mma4sg_hi =
-      allow_q4_flash_gqa12_mma16sg && !use_q4_flash_gqa12_mma16sg &&
-      c.is_qwen4_exp && c.hidden_size == 2560 && c.num_experts == 512 &&
-      gqa == 12U && c.head_dim == 256 && (kv_mode == 2U || kv_mode == 0U) &&
-      t >= 2U && t <= 8U && gqa12_use_2pass &&
-      qwen4_index_env_enabled("OMLX_M5_QSA_GQA12_MMA4SG_HIGH_TGS");
+      fn_s6_qsa_4sg_m58 ||
+      (allow_q4_flash_gqa12_mma16sg && !use_q4_flash_gqa12_mma16sg &&
+       c.is_qwen4_exp && c.hidden_size == 2560 && c.num_experts == 512 &&
+       gqa == 12U && c.head_dim == 256 && (kv_mode == 2U || kv_mode == 0U) &&
+       t >= 2U && t <= 8U && gqa12_use_2pass &&
+       qwen4_index_env_enabled("OMLX_M5_QSA_GQA12_MMA4SG_HIGH_TGS"));
+  const bool use_q4_flash_gqa12_go2 = fn_s6_qsa_4sg_m58 && (kv_mode == 2U);
   const bool allow_self_merge =
       (is_qwen4_35b_att || use_q4_flash_gqa12_mma16sg ||
        use_q4_flash_gqa12_mma4sg_hi)
@@ -697,7 +729,7 @@ inline std::vector<U64> emit_qwen4_sparse_attention_hd256(
        (!tok_word.has_value() || is_qwen4_35b_att ||
         use_q4_flash_gqa12_mma16sg || use_q4_flash_gqa12_mma4sg_hi ||
         allow_dynamic_gqa12_bt) &&
-       t <= 8U);
+       t <= (fn_s6_qsa_4sg_m58 ? 16U : 8U));
 
   // 0a. Short-Context T=1 Fast Path (`0 < env <= 512`, i.e. pos <= 511):
   //     Route directly to 0-atomic, 0-scratch `t1_single_pass_*_hd256`
@@ -783,7 +815,9 @@ inline std::vector<U64> emit_qwen4_sparse_attention_hd256(
                            ? "qwen4_sparse_attention_gqa8_mma_split_partial_bf16_f32_hd256"
                            : "qwen4_sparse_attention_gqa8_mma_split_partial_affine4_planar_hd256")
                     : (kv_mode == 2U)
-                          ? "qwen4_sparse_attention_gqa12_mma_split_partial_affine4_planar_hd256"
+                          ? (use_q4_flash_gqa12_go2
+                                 ? "qwen4_sparse_attention_gqa12_mma_split_partial_affine4_planar_go2_hd256"
+                                 : "qwen4_sparse_attention_gqa12_mma_split_partial_affine4_planar_hd256")
                           : (kv_mode == 1U)
                                 ? "qwen4_sparse_attention_gqa12_mma_split_partial_affine4_legacy_hd256"
                                 : "qwen4_sparse_attention_gqa12_mma_split_partial_bf16_f32_hd256";
@@ -792,9 +826,15 @@ inline std::vector<U64> emit_qwen4_sparse_attention_hd256(
       const char *merge_fn =
           (kv_mode == 0U) ? "qwen4_sparse_attention_split_merge_f32_hd256"
                           : "qwen4_sparse_attention_split_merge_hd256";
+      const U64 partial_w =
+          use_q4_flash_gqa12_go2 ? (U64(t) * U64(partial_thr))
+                                 : (U64(mma_splits) * U64(partial_thr));
+      const U64 partial_h =
+          use_q4_flash_gqa12_go2 ? (U64(mma_splits) * U64(tgs_per_tok))
+                                 : mma_base_tgs;
       auto &partial = e.emit(
           "qwen_forward", partial_fn,
-          {.width = U64(mma_splits) * U64(partial_thr), .height = mma_base_tgs},
+          {.width = partial_w, .height = partial_h},
           {.width = partial_thr},
           {q_ref, state_k, state_v, split_max, split_sum, split_output,
            table_ref, selected_ref});

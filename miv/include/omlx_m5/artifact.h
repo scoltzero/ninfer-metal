@@ -28,8 +28,9 @@ inline constexpr std::uint64_t kPayloadAlignment = 16384;
 inline constexpr std::uint64_t kLegacyPayloadAlignment = 4096;
 inline constexpr std::uint32_t kArtifactFlagFwht64 = 0x00000001U;
 inline constexpr std::uint32_t kArtifactFlagNaxLaneV2 = 0x00000002U;
+inline constexpr std::uint32_t kArtifactFlagEngramRowInterleaved = 0x00000008U;
 inline constexpr std::uint32_t kArtifactValidFlagsMask =
-    kArtifactFlagFwht64 | kArtifactFlagNaxLaneV2;
+    kArtifactFlagFwht64 | kArtifactFlagNaxLaneV2 | kArtifactFlagEngramRowInterleaved;
 
 [[nodiscard]] constexpr bool is_mivfp4_format(std::string_view format) noexcept {
   return format == "mivfp4_e2m1_g64_s16_v1" ||

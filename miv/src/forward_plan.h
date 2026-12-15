@@ -32,6 +32,33 @@ inline bool env_flag_enabled(const char *name) {
   const std::string_view sv(val);
   return sv == "1" || sv == "true" || sv == "TRUE" || sv == "on" || sv == "ON";
 }
+
+// [MODEL:Qwen3.8-Flash-Next] WI6.8a: Master & per-sublayer rollback/ablation switches for M=9..16 fast paths.
+[[nodiscard]] inline bool fn_s6_m16_cliff_disabled() noexcept {
+  return env_flag_enabled("OMLX_M5_DISABLE_FN_S6_M16_CLIFF");
+}
+[[nodiscard]] inline bool fn_s6_m16_hc_disabled() noexcept {
+  return fn_s6_m16_cliff_disabled() ||
+         env_flag_enabled("OMLX_M5_DISABLE_FN_S6_M16_HC");
+}
+[[nodiscard]] inline bool fn_s6_m16_gdn_disabled() noexcept {
+  return fn_s6_m16_cliff_disabled() ||
+         env_flag_enabled("OMLX_M5_DISABLE_FN_S6_M16_GDN");
+}
+[[nodiscard]] inline bool fn_s6_m16_qsa_disabled() noexcept {
+  return fn_s6_m16_cliff_disabled() ||
+         env_flag_enabled("OMLX_M5_DISABLE_FN_S6_M16_QSA");
+}
+[[nodiscard]] inline bool fn_s6_m16_moe_v4_disabled() noexcept {
+  return fn_s6_m16_cliff_disabled() ||
+         env_flag_enabled("OMLX_M5_DISABLE_FN_S6_M16_MOE_V4");
+}
+[[nodiscard]] inline U32 fn_s6_m16_disabled_mask() noexcept {
+  return (fn_s6_m16_hc_disabled() ? 1U : 0U) |
+         (fn_s6_m16_gdn_disabled() ? 2U : 0U) |
+         (fn_s6_m16_qsa_disabled() ? 4U : 0U) |
+         (fn_s6_m16_moe_v4_disabled() ? 8U : 0U);
+}
 struct Ref {
   const MetalBuffer *buffer = nullptr;
   U64 offset = 0;
@@ -244,6 +271,7 @@ struct Profile {
   bool used_sage2 = false;
   bool used_minference = false;
   U32 minf_context_envelope = 0;
+  std::optional<U32> ple_first_dispatch_index;
 };
 
 inline void ensure_profile_icb(const MetalContext &context, Profile &profile) {
@@ -401,6 +429,10 @@ public:
     record.numeric_contract_id = std::move(numeric_contract);
     record.row_exact_group = std::move(exact_group);
     record.row_exact_eligible = exact_eligible;
+  }
+
+  [[nodiscard]] U32 dispatch_count() const noexcept {
+    return static_cast<U32>(descriptor.dispatches.size());
   }
 
   MetalDispatchDescriptor &emit(std::string lib, std::string function,

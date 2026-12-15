@@ -159,6 +159,7 @@ int main(int argc, char **argv) {
             {"artifact", m.artifact},
             {"draft_artifact", m.draft_artifact},
             {"mtp_artifact", m.mtp_artifact},
+            {"engram_artifact", m.engram_artifact},
             {"draft_dir", m.draft_dir},
             {"metallib_dir", m.kernel_dir},
             {"chat_template", m.chat_template},

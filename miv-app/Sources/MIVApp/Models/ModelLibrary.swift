@@ -14,6 +14,32 @@ struct MIVRepackProgress: Equatable, Sendable {
     var error: String?
 }
 
+struct MIVEngramArtifactCandidate: Equatable, Sendable, Identifiable {
+    var path: String
+    var fileName: String
+    var sizeBytes: Int64
+    var isDefault: Bool
+    var precisionTag: String? = nil
+    var isRowInterleaved: Bool = false
+    var id: String { path }
+
+    var shortLabel: String {
+        precisionTag ?? fileName
+    }
+
+    var buttonLabel: String {
+        let sizeText = MIVModelTransitionFormat.formatBytes(sizeBytes)
+        let base = precisionTag ?? fileName
+        return isDefault ? "\(base) · 默认 (\(sizeText))" : "\(base) (\(sizeText))"
+    }
+
+    var menuLabel: String {
+        let sizeText = MIVModelTransitionFormat.formatBytes(sizeBytes)
+        let prefix = precisionTag.map { "\($0) · \(fileName)" } ?? fileName
+        return isDefault ? "\(prefix) (默认 · \(sizeText))" : "\(prefix) (\(sizeText))"
+    }
+}
+
 struct MIVModelMetadata: Equatable, Sendable {
     var sizeBytes: Int64 = 0
     var modelType: String = "llm" // llm, vlm, embedding, audio, draft
@@ -23,6 +49,8 @@ struct MIVModelMetadata: Equatable, Sendable {
     var isInHFCache: Bool = false
     var nativeContextLength: Int? = nil
     var hasEmbeddedMTP: Bool = false
+    var hasEngramPLE: Bool = false
+    var engramArtifacts: [MIVEngramArtifactCandidate] = []
     var capability: MIVModelCapabilityStatus = .unsupported
     var isDraft: Bool = false
     var canQuantize: Bool = false
@@ -756,6 +784,7 @@ extension CoreService {
         var hasGGUF = false
         var emptyWeightFiles: [String] = []
         var indexFiles: [URL] = []
+        var engramCandidates: [MIVEngramArtifactCandidate] = []
         for file in entries {
             let resolved = file.resolvingSymlinksInPath()
             let name = file.lastPathComponent.lowercased()
@@ -764,6 +793,21 @@ extension CoreService {
                vals.isRegularFile == true {
                 fileSize = Int64(vals.fileSize ?? 0)
                 totalBytes += fileSize
+            }
+            if fileSize > 0,
+               (name == "engram.miv" || name == "engram.omlxm5" ||
+                ((name.hasPrefix("engram_") || name.hasPrefix("engram-")) &&
+                 (name.hasSuffix(".miv") || name.hasSuffix(".omlxm5")))) {
+                let isDef = (name == "engram.miv" || name == "engram.omlxm5")
+                let probed = Self.inspectEngramArtifactFormat(at: resolved)
+                engramCandidates.append(MIVEngramArtifactCandidate(
+                    path: file.path,
+                    fileName: file.lastPathComponent,
+                    sizeBytes: fileSize,
+                    isDefault: isDef,
+                    precisionTag: probed.precisionTag,
+                    isRowInterleaved: probed.isRowInterleaved
+                ))
             }
             if name == "model.miv" || name == "model.omlxm5" || name.hasSuffix(".miv") {
                 meta.hasNativeMIV = true
@@ -808,6 +852,20 @@ extension CoreService {
         meta.canConvertMIV = hasSafetensors && !meta.hasNativeMIV
         meta.hasEmbeddedMTP = fm.fileExists(atPath: url.appendingPathComponent("mtp.miv").path)
             || fm.fileExists(atPath: url.appendingPathComponent("mtp.omlxm5").path)
+        let sortedCandidates = engramCandidates.sorted { a, b in
+            let ra = Self.engramPriorityRank(fileName: a.fileName, precisionTag: a.precisionTag)
+            let rb = Self.engramPriorityRank(fileName: b.fileName, precisionTag: b.precisionTag)
+            if ra != rb { return ra < rb }
+            return a.fileName.localizedStandardCompare(b.fileName) == .orderedAscending
+        }
+        meta.engramArtifacts = sortedCandidates.enumerated().map { idx, item in
+            var copy = item
+            copy.isDefault = (idx == 0)
+            return copy
+        }
+        if !meta.engramArtifacts.isEmpty {
+            meta.hasEngramPLE = true
+        }
 
         let folderLower = url.lastPathComponent.lowercased()
         var isMoE = false
@@ -825,6 +883,15 @@ extension CoreService {
                 ?? textCfg["num_nextn_predict_layers"] as? Int
                 ?? 0) > 0 {
                 meta.hasEmbeddedMTP = true
+            }
+            let pleLayers = (textCfg["ple_layer_ids"] as? [Any])
+                ?? (cfg["ple_layer_ids"] as? [Any])
+                ?? (textCfg["engram_layer_ids"] as? [Any])
+                ?? (cfg["engram_layer_ids"] as? [Any])
+            let pleDim = (textCfg["ple_embed_dim"] as? Int) ?? (cfg["ple_embed_dim"] as? Int) ?? 0
+            let ngramSz = (textCfg["ngram_size"] as? Int) ?? (cfg["ngram_size"] as? Int) ?? 0
+            if (pleLayers?.isEmpty == false) || pleDim > 0 || ngramSz > 1 {
+                meta.hasEngramPLE = true
             }
             let archs = (cfg["architectures"] as? [String]) ?? []
             if cfg["dflash_config"] != nil || archs.contains("DFlash2DraftModel") {
@@ -943,6 +1010,76 @@ extension CoreService {
             meta.capabilityReason = "缺少权重文件"
         }
         return meta
+    }
+
+    nonisolated static func engramPriorityRank(fileName: String, precisionTag: String?) -> Int {
+        let lower = fileName.lowercased()
+        if lower == "engram.miv" || lower == "engram.omlxm5" {
+            return 0
+        }
+        if lower.hasPrefix("engram_q6") || lower.hasPrefix("engram-q6") || precisionTag == "Q6" {
+            return 1
+        }
+        if lower.hasPrefix("engram_fp8") || lower.hasPrefix("engram-fp8") || precisionTag == "FP8" {
+            return 2
+        }
+        if lower.hasPrefix("engram_q4") || lower.hasPrefix("engram-q4") || precisionTag == "Q4" {
+            return 3
+        }
+        return 4
+    }
+
+    nonisolated static func inspectEngramArtifactFormat(at url: URL) -> (precisionTag: String?, isRowInterleaved: Bool) {
+        if let fh = try? FileHandle(forReadingFrom: url) {
+            defer { try? fh.close() }
+            if let header = try? fh.read(upToCount: 64), header.count == 64 {
+                let magic = Data(header.prefix(8))
+                let isMiv2 = (magic == Data("MIV2\0\0\0\0".utf8))
+                let isLegacy = (magic == Data("OMLXM5\0\0".utf8))
+                if isMiv2 || isLegacy {
+                    func readLE64(_ offset: Int) -> UInt64 {
+                        var value: UInt64 = 0
+                        for i in 0..<8 {
+                            value |= UInt64(header[offset + i]) << UInt64(i * 8)
+                        }
+                        return value
+                    }
+                    let manifestOffset = readLE64(16)
+                    let manifestBytes = readLE64(24)
+                    if manifestOffset == 64 && manifestBytes > 0 && manifestBytes <= 4 * 1024 * 1024 {
+                        if (try? fh.seek(toOffset: manifestOffset)) != nil,
+                           let manifestData = try? fh.read(upToCount: Int(manifestBytes)),
+                           manifestData.count == Int(manifestBytes),
+                           let json = try? JSONSerialization.jsonObject(with: manifestData) as? [String: Any],
+                           let objects = json["objects"] as? [[String: Any]] {
+                            for obj in objects {
+                                guard let fmt = obj["format"] as? String else { continue }
+                                switch fmt {
+                                case "oq_affine_q6_g32_bf16_row_v1":
+                                    return ("Q6", true)
+                                case "oq_affine_q4_g32_bf16_row_v1":
+                                    return ("Q4", true)
+                                case "fp8_e4m3_ue8m0_g32_row_v1":
+                                    return ("FP8", true)
+                                case "oq_affine_q4_g32_bf16_v1":
+                                    return ("Q4", false)
+                                case "oq_affine_q8_g32_bf16_v1":
+                                    return ("Q8", false)
+                                default:
+                                    continue
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        let lower = url.lastPathComponent.lowercased()
+        if lower.contains("_q6") || lower.contains("-q6") { return ("Q6", false) }
+        if lower.contains("_q4") || lower.contains("-q4") { return ("Q4", false) }
+        if lower.contains("_fp8") || lower.contains("-fp8") { return ("FP8", false) }
+        if lower.contains("_q8") || lower.contains("-q8") { return ("Q8", false) }
+        return (nil, false)
     }
 
     var discoveredDraftModels: [MIVLibraryModel] {

@@ -5652,11 +5652,11 @@ Json test_stage2_flash_next_moe11_v4(const MetalContext &ctx,
   std::vector<std::unique_ptr<MetalBuffer>> ws_bufs;
   MoeNaxWorkspace ws{};
   ws.allocate(ctx, M_CAP, H, F, ws_bufs, E, K);
-  require(ws.fused_sync.buffer != nullptr && ws.fused_sync.bytes >= 65536ULL,
-          "MoeNaxWorkspace fused_sync must be >= 64 KiB for Flash-Next");
+  require(ws.fused_sync.buffer != nullptr && ws.fused_sync.bytes >= 131072ULL,
+          "MoeNaxWorkspace fused_sync must be >= 128 KiB for Flash-Next BM<=16");
   require(ws.mid_f32.buffer != nullptr &&
-              ws.mid_f32.bytes >= U64(TMAX) * 11ULL * F * 4ULL,
-          "MoeNaxWorkspace mid_f32 too small for Flash-Next");
+              ws.mid_f32.bytes >= 16ULL * 12ULL * F * 4ULL,
+          "MoeNaxWorkspace mid_f32 too small for Flash-Next BM<=16");
 
   std::vector<std::uint16_t> norm_bf16(U64(M_CAP) * H);
   for (U64 i = 0; i < norm_bf16.size(); ++i) {
@@ -6125,7 +6125,153 @@ Json test_stage2_flash_next_moe11_v4(const MetalContext &ctx,
     }
   }
 
-  // 4. WI2.3: Validate M=16 and M=32 fused_router (cap=64) + bucket_512 + moe_nax_ffn on E=512, K=10, F=640, H=2560
+  // 7. WI6.8a: Validate M=9,12 Flash-Next MoE v4 (0-ULP vs T=1 routed-only & M<=8 prefix,
+  //    M=13,16 rejection to bucketed moe_nax, dynamic cap=12 patching, 20x ICB replay,
+  //    and OMLX_M5_DISABLE_FN_S6_M16_MOE_V4=1 rollback).
+  {
+    const bool m16_moe_off = detail::forward::fn_s6_m16_moe_v4_disabled();
+    if (m16_moe_off) {
+      Encoder enc_dis(ctx, libs, 12U, "wi68a.v4.dis");
+      enc_dis.begin_stage("moe11_v4_dis");
+      require(!emit_moe11_q4_flash_v4_bt(
+                  enc_dis, ws, rw, sgw, gw, uw_al, dw, sh_gw, sh_uw, sh_dw_miv,
+                  aff_cache.get(), Ref{&b_norm, 0, 12ULL * H * 2ULL},
+                  Ref{&b_rlogits, 0, 12ULL * E * 2ULL},
+                  Ref{&b_rids, 0, 12ULL * K * 4ULL},
+                  Ref{&b_rsc, 0, 12ULL * K * 2ULL},
+                  Ref{&b_sg, 0, 12ULL * 2ULL},
+                  Ref{&b_out, 0, 12ULL * H * 2ULL}, 12U, H, F, K, E, true, 12U),
+              "OMLX_M5_DISABLE_FN_S6_M16_MOE_V4/CLIFF=1 must reject M=12");
+    } else {
+      for (bool q8_sd : {false, true}) {
+        const auto ob8_ref = run_flash_v4(8U, 0U, q8_sd, false, sh_gw);
+        for (U32 rows : {9U, 12U}) {
+          const auto ob_m = run_flash_v4(rows, 0U, q8_sd, false, sh_gw);
+          require(max_bf16_ulp(ob8_ref, std::vector<std::byte>(
+                                            ob_m.begin(),
+                                            ob_m.begin() + ob8_ref.size())) == 0U,
+                  "WI6.8a M=" + std::to_string(rows) + " vs M=8[0..7] non-zero ULP");
+          ++parity_checks;
+        }
+      }
+      // Routed-only T=1 vs M={9,12} (<= 1 ULP for r4_1pass_u4)
+      std::vector<std::byte> t1_rz12;
+      t1_rz12.reserve(12ULL * H * 2ULL);
+      for (U32 r = 0; r < 12U; ++r) {
+        const auto o1 = run_flash_v4(1U, r, false, false, sh_gw_zero);
+        t1_rz12.insert(t1_rz12.end(), o1.begin(), o1.end());
+      }
+      for (U32 rows : {9U, 12U}) {
+        const auto ob = run_flash_v4(rows, 0U, false, false, sh_gw_zero);
+        std::vector<std::byte> ref_slice(t1_rz12.begin(),
+                                         t1_rz12.begin() + U64(rows) * H * 2ULL);
+        const U32 ulp = max_bf16_ulp(ref_slice, ob);
+        worst_ulp = std::max(worst_ulp, ulp);
+        require(ulp <= 1U,
+                "WI6.8a routed-only T=1 vs M=" + std::to_string(rows) +
+                    " ULP exceeded (" + std::to_string(ulp) + " > 1)");
+        ++parity_checks;
+      }
+      // Verify M=13 and M=16 route out of v4_bt to bucketed moe_nax
+      for (U32 rej_rows : {13U, 16U}) {
+        Encoder enc_rej(ctx, libs, rej_rows,
+                        "wi68a.v4.rej" + std::to_string(rej_rows));
+        enc_rej.begin_stage("moe11_v4_rej");
+        require(!emit_moe11_q4_flash_v4_bt(
+                    enc_rej, ws, rw, sgw, gw, uw_al, dw, sh_gw, sh_uw, sh_dw_miv,
+                    aff_cache.get(), Ref{&b_norm, 0, U64(rej_rows) * H * 2ULL},
+                    Ref{&b_rlogits, 0, U64(rej_rows) * E * 2ULL},
+                    Ref{&b_rids, 0, U64(rej_rows) * K * 4ULL},
+                    Ref{&b_rsc, 0, U64(rej_rows) * K * 2ULL},
+                    Ref{&b_sg, 0, U64(rej_rows) * 2ULL},
+                    Ref{&b_out, 0, U64(rej_rows) * H * 2ULL}, rej_rows, H, F, K,
+                    E, true, rej_rows),
+                "WI6.8a v4_bt must reject M=" + std::to_string(rej_rows) +
+                    " in favor of bucketed moe_nax");
+        ++parity_checks;
+      }
+      // Dynamic cap=12 patching + 20x ICB replay
+      Encoder enc12(ctx, libs, 12U, "wi68a.v4.dyn12");
+      enc12.begin_stage("dyn12");
+      require(emit_moe11_q4_flash_v4_bt(
+                  enc12, ws, rw, sgw, gw, uw_al, dw, sh_gw, sh_uw, sh_dw_miv,
+                  aff_cache.get(), Ref{&b_norm, 0, 12ULL * H * 2ULL},
+                  Ref{&b_rlogits, 0, 12ULL * E * 2ULL},
+                  Ref{&b_rids, 0, 12ULL * K * 4ULL},
+                  Ref{&b_rsc, 0, 12ULL * K * 2ULL},
+                  Ref{&b_sg, 0, 12ULL * 2ULL},
+                  Ref{&b_out, 0, 12ULL * H * 2ULL}, 12U, H, F, K, E, true,
+                  std::nullopt),
+              "WI6.8a dyn cap=12 emit failed");
+      auto prof12 = enc12.finish();
+      ensure_profile_icb(ctx, prof12);
+      for (U32 rt_rows : {9U, 12U}) {
+        b_out.zero();
+        auto pdata = prof12.parameter_data;
+        for (const auto &pt : prof12.patches) {
+          const U32 val = resolve_patch_value(pt, rt_rows, 0U, 0U);
+          std::memcpy(pdata.data() + pt.offset + U64(pt.word) * 4ULL, &val, 4U);
+        }
+        prof12.parameters.write("step", pdata);
+        if (prof12.icb.has_value()) {
+          (void)ctx.replay_icb(*prof12.icb);
+        } else {
+          const std::array inv{MetalCommandInvocation{
+              .plan = &prof12.plan, .bindings = prof12.bindings, .parameters = &prof12.parameters}};
+          (void)ctx.execute_batch(inv);
+        }
+        auto ob = b_out.read();
+        ob.resize(U64(rt_rows) * H * 2ULL);
+        const auto ref = run_flash_v4(rt_rows, 0U, false, false, sh_gw);
+        require(max_bf16_ulp(ref, ob) == 0U,
+                "WI6.8a dyn12 rt_rows=" + std::to_string(rt_rows) + " mismatch");
+        ++parity_checks;
+      }
+      const auto ref12 = run_flash_v4(12U, 0U, false, false, sh_gw);
+      auto pdata = prof12.parameter_data;
+      for (const auto &pt : prof12.patches) {
+        const U32 val = resolve_patch_value(pt, 12U, 0U, 0U);
+        std::memcpy(pdata.data() + pt.offset + U64(pt.word) * 4ULL, &val, 4U);
+      }
+      prof12.parameters.write("step", pdata);
+      for (U32 rep = 0U; rep < 20U; ++rep) {
+        b_out.zero();
+        if (prof12.icb.has_value()) {
+          (void)ctx.replay_icb(*prof12.icb);
+        } else {
+          const std::array inv{MetalCommandInvocation{
+              .plan = &prof12.plan, .bindings = prof12.bindings, .parameters = &prof12.parameters}};
+          (void)ctx.execute_batch(inv);
+        }
+        ++icb_replays;
+      }
+      auto ob12 = b_out.read();
+      ob12.resize(12ULL * H * 2ULL);
+      require(max_bf16_ulp(ref12, ob12) == 0U, "WI6.8a 20-replay ICB drifted");
+      auto fs_bytes = ws.fused_sync.buffer->read();
+      for (U64 i = 0; i < fs_bytes.size(); i += 4ULL) {
+        U32 v = 0;
+        std::memcpy(&v, fs_bytes.data() + i, 4ULL);
+        require(v == 0U, "WI6.8a 20-replay ICB stale fused_sync");
+      }
+      {
+        ScopedEnv dis_m16("OMLX_M5_DISABLE_FN_S6_M16_MOE_V4", "1");
+        Encoder enc_d(ctx, libs, 12U, "wi68a.v4.dis2");
+        enc_d.begin_stage("dis");
+        require(!emit_moe11_q4_flash_v4_bt(
+                    enc_d, ws, rw, sgw, gw, uw_al, dw, sh_gw, sh_uw, sh_dw_miv,
+                    aff_cache.get(), Ref{&b_norm, 0, 12ULL * H * 2ULL},
+                    Ref{&b_rlogits, 0, 12ULL * E * 2ULL},
+                    Ref{&b_rids, 0, 12ULL * K * 4ULL},
+                    Ref{&b_rsc, 0, 12ULL * K * 2ULL},
+                    Ref{&b_sg, 0, 12ULL * 2ULL},
+                    Ref{&b_out, 0, 12ULL * H * 2ULL}, 12U, H, F, K, E, true, 12U),
+                "OMLX_M5_DISABLE_FN_S6_M16_MOE_V4=1 must reject M=12");
+      }
+    }
+  }
+
+  // 8. WI2.3: Validate M=16 and M=32 fused_router (cap=64) + bucket_512 + moe_nax_ffn on E=512, K=10, F=640, H=2560
   {
     auto b_exp_out = ctx.make_buffer(U64(M_CAP) * K * H * 2ULL);
     auto b_red_out = ctx.make_buffer(U64(M_CAP) * H * 2ULL);
@@ -6213,6 +6359,8 @@ int main(int argc, char **argv) {
                {"omlx_m5_moe11_mivfp4_gauss_q4_shared_swiglu_fwht_from_gu_bt", 0, 32},
                {"omlx_m5_moe11_mivfp4_gauss_q4_shared_down_bm8_f32_miv_f640", 1024, 128},
                {"omlx_m5_moe11_mivfp4_gauss_q4_shared_down_bm8_f32_q8_f640", 0, 128},
+               {"omlx_m5_moe11_mivfp4_gauss_q4_shared_down_bm16_f32_miv_f640", 2048, 128},
+               {"omlx_m5_moe11_mivfp4_gauss_q4_shared_down_bm16_f32_q8_f640", 1024, 128},
                {"omlx_m5_moe11_mivfp4_gauss_q4_routed_notopk_swiglu_fwht_t128_a4_k10_bt", 1024, 128},
                {"omlx_m5_moe11_mivfp4_gauss_q4_routed_swiglu_fwht64_t256_mlp2_k10_bt", 1280, 256},
                {"omlx_m5_moe11_mivfp4_gauss_q4_routed_down_v4_add_r4_mlp4_s4_k10_bt", 1280, 128},

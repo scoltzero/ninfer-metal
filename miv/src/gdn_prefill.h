@@ -472,6 +472,24 @@ gdn_verify_t8_mega_kernel_name(U32 slices, bool qwen4_l2, bool sigmoid_gate,
 }
 
 [[nodiscard]] inline std::string
+gdn_verify_t16_mega_kernel_name(bool qwen4_l2, bool sigmoid_gate, bool out_f16,
+                                bool state_fp16) {
+  std::string fn =
+      qwen4_l2 ? "omlx_m5_qwen4_gdn_verify_t16_s8_mega"
+               : "omlx_m5_gdn_verify_t16_s8_mega";
+  if (qwen4_l2 && !sigmoid_gate) {
+    fn += "_silu";
+  }
+  if (out_f16) {
+    fn += "_f16";
+  }
+  if (state_fp16) {
+    fn += "_f16state";
+  }
+  return fn;
+}
+
+[[nodiscard]] inline std::string
 gdn_verify_t8_mega_kernel_name(U32 slices, bool sigmoid_gate, bool out_f16,
                                bool state_fp16) {
   return gdn_verify_t8_mega_kernel_name(slices, true, sigmoid_gate, out_f16,

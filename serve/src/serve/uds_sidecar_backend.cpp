@@ -802,6 +802,10 @@ struct UdsSidecarBackend::Impl {
         it != lo.path_overrides.end() && !it->second.empty()) {
       params["mtp_artifact"] = it->second;
     }
+    if (const auto it = lo.path_overrides.find("engram_artifact");
+        it != lo.path_overrides.end() && !it->second.empty()) {
+      params["engram_artifact"] = it->second;
+    }
     if (const auto it = lo.path_overrides.find("kernel_directory");
         it != lo.path_overrides.end() && !it->second.empty()) {
       params["kernel_directory"] = it->second;
@@ -1283,6 +1287,8 @@ StatsReport UdsSidecarBackend::stats() const {
   }
   st.ple_residency_effective =
       res.value("ple_residency_effective", std::string{});
+  st.ple_format = res.value("ple_format", std::string{});
+  st.ple_artifact_file = res.value("ple_artifact_file", std::string{});
   st.ple_table_bytes = res.value("ple_table_bytes", uint64_t{});
   st.ple_resident_bytes = res.value("ple_resident_bytes", uint64_t{});
   st.ple_rows_read = res.value("ple_rows_read", uint64_t{});

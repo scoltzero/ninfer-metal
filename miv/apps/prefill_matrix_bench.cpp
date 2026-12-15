@@ -652,6 +652,7 @@ struct LoadedModel {
   std::string artifact_digest;
   SamplingContract contract = SamplingContract::PositionCoupledV1;
   std::optional<MaterializedModel> weights;
+  std::optional<MaterializedModel> engram_weights;
   std::optional<QwenLayerCatalog> layers;
   // Declared LAST so it is destroyed FIRST while context/weights/layers live.
   std::unique_ptr<QwenForward> forward;
@@ -679,8 +680,46 @@ std::unique_ptr<LoadedModel> load_forward_model(const CliOptions &o,
                                   .ple_residency = o.ple_residency});
   loaded->weights.emplace(
       materialize_model(artifact, std::move(mat_plan), *loaded->context));
-  loaded->layers.emplace(
-      build_qwen_layer_catalog(artifact, loaded->config, max_context, 64));
+  std::optional<ArtifactModel> engram_art;
+  if (loaded->config.is_qwen4_exp && !loaded->config.ple_layer_ids.empty()) {
+    const bool has_embedded_ple = std::any_of(
+        artifact.objects().begin(), artifact.objects().end(),
+        [](const ArtifactObject &obj) {
+          return classify_model_component(obj.name) == ModelComponent::ple_ngram;
+        });
+    if (!has_embedded_ple) {
+      std::error_code ec;
+      const std::array<std::filesystem::path, 2> dirs{
+          loaded->artifact_path.parent_path(), o.model_dir};
+      for (const auto &dir : dirs) {
+        if (dir.empty()) {
+          continue;
+        }
+        for (const char *ename : {"engram.miv", "engram.omlxm5"}) {
+          const auto cand = dir / ename;
+          if (std::filesystem::is_regular_file(cand, ec)) {
+            engram_art.emplace(ArtifactModel::open(cand, false));
+            break;
+          }
+        }
+        if (engram_art.has_value()) {
+          break;
+        }
+      }
+      if (engram_art.has_value() && o.ple_residency != "mmap") {
+        engram_art->verify_payload();
+        auto eplan = plan_model_materialization(
+            *engram_art, *loaded->context,
+            {.components = {ModelComponent::ple_ngram},
+             .require_verified_payload = true});
+        loaded->engram_weights.emplace(
+            materialize_model(*engram_art, std::move(eplan), *loaded->context));
+      }
+    }
+  }
+  loaded->layers.emplace(build_qwen_layer_catalog(
+      artifact, loaded->config, max_context, 64,
+      engram_art.has_value() ? &*engram_art : nullptr));
 
   loaded->contract = parse_sampling_contract(o.sampling_contract);
   const bool coupled = loaded->contract == SamplingContract::PositionCoupledV1;
@@ -729,7 +768,7 @@ std::unique_ptr<LoadedModel> load_forward_model(const CliOptions &o,
       cap.device_name == "Apple M4", std::nullopt, apple9_or_newer, false,
       std::nullopt, lin_policy, loaded->contract, attn_policy, false,
       o.kv_dtype, nullptr, enable_flash_nax_prefill, 0U, nullptr, nullptr,
-      pf_opts);
+      pf_opts, loaded->engram_weights ? &*loaded->engram_weights : nullptr);
 
   loaded->load_wall_s =
       std::chrono::duration<double>(std::chrono::steady_clock::now() - t0)

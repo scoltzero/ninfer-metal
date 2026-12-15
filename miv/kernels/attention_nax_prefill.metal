@@ -3107,31 +3107,35 @@ kernel void omlx_m5_draft_attention_gqa4_t16_nax_split(
 // [MODEL:Qwen4-35B-A3B] Stage 9 (WI9.2b): NAX 8-tok x 8-GQA-head Split-KV
 // Attention for 5L DFlash2 w<=8 (`16Q/2KV`, `GQA=8`): 4 pairs of SGs own the
 // 8 Q heads per KV head across all <=8 tokens (top half = head0, bottom half =
-// head1) -> 4x KV bandwidth reduction vs 2-tok gqa_split, full NAX QK^T & P@V.
 // ============================================================================
-[[max_total_threads_per_threadgroup(256)]]
-kernel void omlx_m5_draft_attention_gqa8_t8_nax_split(
-    device const bfloat *q [[buffer(0)]],
-    device const bfloat *nk [[buffer(1)]],
-    device const bfloat *nv [[buffer(2)]],
-    device const bfloat *ck [[buffer(3)]],
-    device const bfloat *cv [[buffer(4)]],
-    device float4 *partial_out [[buffer(5)]],
-    device float2 *partial_lse [[buffer(6)]],
-    constant DraftAttnNaxSplitParams &p [[buffer(7)]],
-    ushort lane [[thread_index_in_simdgroup]],
-    ushort sg [[simdgroup_index_in_threadgroup]],
-    uint3 tg [[threadgroup_position_in_grid]]) {
-  threadgroup float xchg[4u * 2u * 8u * 32u]; // 8,192 B (4 pairs x 2 D-parts x 8 floats x 32 lanes)
+// WI9.2b + WI6.4a: B=1 DFlash2 GQA={8,4} T<=8 Apple10 NAX Split-KV
+// Processes GQA query heads (8 for Qwen4-35B-A3B @ 8 SGs / 8,192 B TG, or
+// 4 for Flash-Next @ 4 SGs / 4,096 B TG) x T<=8 tokens per KV head in Frag16x16,
+// reading K/V once per KV head (4x/2x KV BW reduction vs 2-tok gqa_split).
+// ============================================================================
+template <uint kGqa>
+inline void draft_attention_gqa_t8_nax_split_core(
+    device const bfloat *q,
+    device const bfloat *nk,
+    device const bfloat *nv,
+    device const bfloat *ck,
+    device const bfloat *cv,
+    device float4 *partial_out,
+    device float2 *partial_lse,
+    constant DraftAttnNaxSplitParams &p,
+    threadgroup float *xchg,
+    ushort lane,
+    ushort sg,
+    uint3 tg) {
   const uint split_id = tg.x;
   const uint kv = tg.y;
   if (split_id >= p.num_splits || kv >= p.kv_heads || p.tokens == 0u ||
-      p.tokens > 8u || p.query_heads != p.kv_heads * 8u) {
+      p.tokens > 8u || p.query_heads != p.kv_heads * kGqa) {
     return;
   }
   const uint pair_idx = uint(sg >> 1u);
   const uint d_part = uint(sg & 1u);
-  const uint head0 = kv * 8u + pair_idx * 2u;
+  const uint head0 = kv * kGqa + pair_idx * 2u;
   const uint head1 = head0 + 1u;
   const uint d_offset = d_part * 64u;
 
@@ -3434,4 +3438,40 @@ kernel void omlx_m5_draft_attention_gqa8_t8_nax_split(
       partial_lse[s1_slot] = float2(m1_nat, sum_s1);
     }
   }
+}
+
+[[max_total_threads_per_threadgroup(256)]]
+kernel void omlx_m5_draft_attention_gqa8_t8_nax_split(
+    device const bfloat *q [[buffer(0)]],
+    device const bfloat *nk [[buffer(1)]],
+    device const bfloat *nv [[buffer(2)]],
+    device const bfloat *ck [[buffer(3)]],
+    device const bfloat *cv [[buffer(4)]],
+    device float4 *partial_out [[buffer(5)]],
+    device float2 *partial_lse [[buffer(6)]],
+    constant DraftAttnNaxSplitParams &p [[buffer(7)]],
+    ushort lane [[thread_index_in_simdgroup]],
+    ushort sg [[simdgroup_index_in_threadgroup]],
+    uint3 tg [[threadgroup_position_in_grid]]) {
+  threadgroup float xchg[4u * 2u * 8u * 32u]; // 8,192 B (4 pairs x 2 D-parts x 8 floats x 32 lanes)
+  draft_attention_gqa_t8_nax_split_core<8u>(
+      q, nk, nv, ck, cv, partial_out, partial_lse, p, xchg, lane, sg, tg);
+}
+
+[[max_total_threads_per_threadgroup(128)]]
+kernel void omlx_m5_draft_attention_gqa4_t8_nax_split(
+    device const bfloat *q [[buffer(0)]],
+    device const bfloat *nk [[buffer(1)]],
+    device const bfloat *nv [[buffer(2)]],
+    device const bfloat *ck [[buffer(3)]],
+    device const bfloat *cv [[buffer(4)]],
+    device float4 *partial_out [[buffer(5)]],
+    device float2 *partial_lse [[buffer(6)]],
+    constant DraftAttnNaxSplitParams &p [[buffer(7)]],
+    ushort lane [[thread_index_in_simdgroup]],
+    ushort sg [[simdgroup_index_in_threadgroup]],
+    uint3 tg [[threadgroup_position_in_grid]]) {
+  threadgroup float xchg[2u * 2u * 8u * 32u]; // 4,096 B (2 pairs x 2 D-parts x 8 floats x 32 lanes)
+  draft_attention_gqa_t8_nax_split_core<4u>(
+      q, nk, nv, ck, cv, partial_out, partial_lse, p, xchg, lane, sg, tg);
 }
