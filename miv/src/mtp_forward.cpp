@@ -4425,7 +4425,7 @@ public:
     if (qwen4_index_env_enabled("OMLX_M5_DISABLE_INDEX_BT_FUSED")) {
       s4_flags += ".idxbt0";
     }
-    if (qwen4_index_env_bool("OMLX_M5_QSA_GQA12_ENABLE_BT", gpu_cores >= 64U)) {
+    if (qwen4_qsa_gqa12_bt_enabled(gpu_cores, qwen4_qsa_is_apple10(context))) {
       s4_flags += ".gqa12bt1";
     } else {
       s4_flags += ".gqa12bt0";
@@ -5132,7 +5132,7 @@ public:
     const bool bf16_allow_gqa12_mma =
         qwen4_index_env_enabled("OMLX_M5_QSA_BF16_GQA12_MMA");
     const bool gqa12_enable_bt =
-        qwen4_index_env_bool("OMLX_M5_QSA_GQA12_ENABLE_BT", gpu_cores >= 64U);
+        qwen4_qsa_gqa12_bt_enabled(gpu_cores, qwen4_qsa_is_apple10(context));
 
     struct PendingMtpMerge {
       U32 b = 0U;
@@ -5170,7 +5170,8 @@ public:
               meta_unit;
           const U64 max_out = sp.get("mtp_split_out").bytes / out_unit;
           const U32 max_fit = U32(std::min<U64>({max_meta, max_out, 64ULL}));
-          const U32 total_target_tgs = (gpu_cores >= 64U) ? 80U : 32U;
+          const U32 total_target_tgs =
+              qwen4_qsa_mma_target_tgs(gpu_cores, rows, false);
           const U32 slot_target_tgs =
               std::max<U32>(16U, total_target_tgs / std::max<U32>(1U, B));
           const U32 target_splits = std::max<U32>(

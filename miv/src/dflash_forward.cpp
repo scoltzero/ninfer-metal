@@ -100,14 +100,19 @@ constexpr U32 kDFlashConcatLayerQkvBaseId = 0xF0000200u;
   const char *v = std::getenv("OMLX_M5_DISABLE_Q4_S9_DFLASH_B1");
   return v != nullptr && std::string_view(v) == "1";
 }
-[[nodiscard]] U32 dflash_b1_gqa8_nax_splits() noexcept {
+[[nodiscard]] U32 dflash_b1_gqa8_nax_splits(U32 gpu_cores,
+                                           U32 kv_heads) noexcept {
   if (const char *v = std::getenv("OMLX_M5_Q4_S9_DFLASH_B1_NAX_SPLITS")) {
     const unsigned long parsed = std::strtoul(v, nullptr, 10);
-    if (parsed >= 8UL && parsed <= 64UL) {
+    if (parsed >= 2UL && parsed <= 64UL) {
       return U32(parsed);
     }
   }
-  return 32U;
+  if (gpu_cores >= 80U) {
+    return 32U;
+  }
+  const U32 kvh = std::max<U32>(1U, kv_heads);
+  return std::clamp<U32>((gpu_cores * 2U + kvh - 1U) / kvh, 2U, 32U);
 }
 // [MODEL:Qwen3.8-Flash-Next] Stage 6 (WI6.4a): B=1 GQA=4 T<=8 Apple10 NAX split-KV.
 // Rollback: OMLX_M5_DISABLE_FN_S6_DF2_GQA4_T8=1.
@@ -115,14 +120,27 @@ constexpr U32 kDFlashConcatLayerQkvBaseId = 0xF0000200u;
   const char *v = std::getenv("OMLX_M5_DISABLE_FN_S6_DF2_GQA4_T8");
   return v != nullptr && std::string_view(v) == "1";
 }
-[[nodiscard]] U32 dflash_b1_gqa4_t8_nax_splits() noexcept {
+[[nodiscard]] U32 dflash_b1_gqa4_t8_nax_splits(U32 gpu_cores,
+                                              U32 kv_heads) noexcept {
   if (const char *v = std::getenv("OMLX_M5_FN_S6_DF2_GQA4_T8_SPLITS")) {
     const unsigned long parsed = std::strtoul(v, nullptr, 10);
-    if (parsed >= 8UL && parsed <= 64UL) {
+    if (parsed >= 2UL && parsed <= 64UL) {
       return U32(parsed);
     }
   }
-  return 15U;
+  if (gpu_cores >= 80U) {
+    return 15U;
+  }
+  const U32 kvh = std::max<U32>(1U, kv_heads);
+  return std::clamp<U32>((gpu_cores * 2U + kvh - 1U) / kvh, 2U, 32U);
+}
+[[nodiscard]] U32 dflash_b1_gqa4_t16_nax_splits(U32 gpu_cores,
+                                               U32 kv_heads) noexcept {
+  if (gpu_cores >= 80U) {
+    return 20U;
+  }
+  const U32 kvh = std::max<U32>(1U, kv_heads);
+  return std::clamp<U32>((gpu_cores * 2U + kvh - 1U) / kvh, 2U, 20U);
 }
 
 bool is_supported_dflash_linear_format(std::string_view fmt) noexcept {
@@ -846,7 +864,10 @@ public:
       }();
       const bool use_gqa4_t16_nax =
           use_gqa4_t4 && !config.is_causal && config.head_dim == 128U &&
-          max_w > 8U && max_w <= 16U && gpu_cores >= 80U &&
+          max_w > 8U && max_w <= 16U &&
+          nax_apple10_eligible(context, directory,
+                               "omlx_m5_attention_nax_prefill.metallib",
+                               nullptr) &&
           dflash_q27b_s9_draft16_enabled() &&
           std::getenv("OMLX_M5_DRAFT_ATTN_SPLITS") == nullptr &&
           !disable_gqa4_t16_nax;
@@ -854,7 +875,6 @@ public:
       // reads K/V once per KV head across all 8 Q heads (4x KV BW reduction).
       const bool use_gqa8_t8_nax =
           (gqa == 8U) && config.head_dim == 128U && config.sliding_window > 64U &&
-          gpu_cores >= 80U &&
           nax_apple10_eligible(context, directory,
                                "omlx_m5_attention_nax_prefill.metallib",
                                "OMLX_M5_DISABLE_Q4_S9_DFLASH_B1") &&
@@ -864,7 +884,6 @@ public:
       // split-KV reads K/V once per KV head across all 4 Q heads (2x KV BW reduction).
       const bool use_gqa4_t8_nax =
           (gqa == 4U) && config.head_dim == 128U && config.sliding_window > 64U &&
-          gpu_cores >= 80U &&
           nax_apple10_eligible(context, directory,
                                "omlx_m5_attention_nax_prefill.metallib",
                                "OMLX_M5_DISABLE_FN_S6_DF2_GQA4_T8") &&
@@ -875,13 +894,20 @@ public:
         draft_attn_splits_w8 = splits_w8;
         draft_attn_gqa4_t4 = use_gqa4_t4;
         draft_attn_gqa4_t16_nax = use_gqa4_t16_nax;
-        draft_attn_splits_t16_nax = use_gqa4_t16_nax ? 20U : 0U;
+        draft_attn_splits_t16_nax =
+            use_gqa4_t16_nax
+                ? dflash_b1_gqa4_t16_nax_splits(gpu_cores, config.key_value_heads)
+                : 0U;
         draft_attn_gqa8_t8_nax = use_gqa8_t8_nax;
         draft_attn_splits_gqa8_t8_nax =
-            use_gqa8_t8_nax ? dflash_b1_gqa8_nax_splits() : 0U;
+            use_gqa8_t8_nax
+                ? dflash_b1_gqa8_nax_splits(gpu_cores, config.key_value_heads)
+                : 0U;
         draft_attn_gqa4_t8_nax = use_gqa4_t8_nax;
         draft_attn_splits_gqa4_t8_nax =
-            use_gqa4_t8_nax ? dflash_b1_gqa4_t8_nax_splits() : 0U;
+            use_gqa4_t8_nax
+                ? dflash_b1_gqa4_t8_nax_splits(gpu_cores, config.key_value_heads)
+                : 0U;
         const U64 max_t16_rows =
             draft_attn_gqa4_t16_nax
                 ? mul(U64(max_w),
@@ -1101,7 +1127,12 @@ public:
            std::to_string(draft_attn_splits_w8) +
            (dflash_dual_width_disabled(config) ? ".dw0" : ".dw1") +
            (draft_attn_gqa4_t4 ? ".gqa4t4" : "") +
-           (draft_attn_gqa4_t16_nax ? ".gqa4t16nax" : "") +
+           (draft_attn_gqa4_t16_nax
+                ? (draft_attn_splits_t16_nax == 20U
+                       ? std::string(".gqa4t16nax")
+                       : (".gqa4t16nax_" +
+                          std::to_string(draft_attn_splits_t16_nax)))
+                : std::string{}) +
            (draft_attn_gqa8_t8_nax
                 ? (".gqa8t8nax_" + std::to_string(draft_attn_splits_gqa8_t8_nax))
                 : "") +

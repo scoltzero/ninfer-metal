@@ -6750,11 +6750,94 @@ void test_stage3_flash_next_gqa12_mma16sg(MetalEnv &m) {
             << " < 1e-3, HDR worst_rel=" << worst_rel_hdr << ")\n";
 }
 
+void test_qsa_adaptive_m5_sku_gates() {
+  using namespace omlx::m5::detail::forward;
+  struct ScopedEnvGuard {
+    const char *name;
+    bool had_prev = false;
+    std::string prev;
+    explicit ScopedEnvGuard(const char *env_name) : name(env_name) {
+      if (const char *old = std::getenv(name)) {
+        had_prev = true;
+        prev = old;
+      }
+    }
+    ~ScopedEnvGuard() {
+      if (had_prev) {
+        ::setenv(name, prev.c_str(), 1);
+      } else {
+        ::unsetenv(name);
+      }
+    }
+  };
+
+  ScopedEnvGuard env_guard("OMLX_M5_QSA_GQA12_ENABLE_BT");
+  ::unsetenv("OMLX_M5_QSA_GQA12_ENABLE_BT");
+
+  constexpr std::array<uint32_t, 8> kM5Skus{8u, 10u, 16u, 20u, 32u, 40u, 64u, 80u};
+  for (const uint32_t cores : kM5Skus) {
+    require(qwen4_qsa_gqa12_bt_enabled(cores, /*is_apple10=*/true),
+            "Apple10 M5 SKU must enable QSA GQA12 BT by default");
+  }
+  require(!qwen4_qsa_gqa12_bt_enabled(10u, /*is_apple10=*/false),
+          "Non-Apple10 10c must keep QSA GQA12 BT disabled by default");
+  require(qwen4_qsa_gqa12_bt_enabled(64u, /*is_apple10=*/false) &&
+              qwen4_qsa_gqa12_bt_enabled(80u, /*is_apple10=*/false),
+          "Non-Apple10 >=64c must keep legacy QSA GQA12 BT default");
+
+  ::setenv("OMLX_M5_QSA_GQA12_ENABLE_BT", "0", 1);
+  require(!qwen4_qsa_gqa12_bt_enabled(80u, /*is_apple10=*/true),
+          "Explicit OMLX_M5_QSA_GQA12_ENABLE_BT=0 must disable BT");
+  ::setenv("OMLX_M5_QSA_GQA12_ENABLE_BT", "1", 1);
+  require(qwen4_qsa_gqa12_bt_enabled(10u, /*is_apple10=*/false),
+          "Explicit OMLX_M5_QSA_GQA12_ENABLE_BT=1 must enable BT");
+  ::unsetenv("OMLX_M5_QSA_GQA12_ENABLE_BT");
+
+  for (const uint32_t ultra_cores : {64u, 80u}) {
+    require(qwen4_qsa_mma_target_tgs(ultra_cores, 4u, true, false) == 240u,
+            "Ultra t<=4 high_occ target_tgs must stay 240");
+    require(qwen4_qsa_mma_target_tgs(ultra_cores, 8u, true, false) == 320u,
+            "Ultra t>4 high_occ target_tgs must stay 320");
+    require(qwen4_qsa_mma_target_tgs(ultra_cores, 1u, true, true) == 80u,
+            "Ultra flash_t1_16sg target_tgs must stay 80");
+    require(qwen4_qsa_mma_target_tgs(ultra_cores, 4u, false, false) == 80u,
+            "Ultra baseline target_tgs must stay 80");
+  }
+
+  struct ExpectedSkuTgs {
+    uint32_t cores;
+    uint32_t hi_t4;
+    uint32_t hi_t8;
+    uint32_t base;
+  };
+  constexpr std::array<ExpectedSkuTgs, 6> kScaledExpectations{{
+      {8u, 24u, 32u, 16u},
+      {10u, 30u, 40u, 16u},
+      {16u, 48u, 64u, 16u},
+      {20u, 60u, 80u, 20u},
+      {32u, 96u, 128u, 32u},
+      {40u, 120u, 160u, 40u},
+  }};
+  for (const auto &exp : kScaledExpectations) {
+    require(qwen4_qsa_mma_target_tgs(exp.cores, 4u, true, false) == exp.hi_t4,
+            "Scaled t<=4 high_occ target_tgs mismatch");
+    require(qwen4_qsa_mma_target_tgs(exp.cores, 8u, true, false) == exp.hi_t8,
+            "Scaled t>4 high_occ target_tgs mismatch");
+    require(qwen4_qsa_mma_target_tgs(exp.cores, 4u, false, false) == exp.base,
+            "Scaled baseline target_tgs mismatch");
+    require(qwen4_qsa_mma_target_tgs(exp.cores, 1u, true, true) == exp.base,
+            "Scaled flash_t1_16sg target_tgs mismatch");
+  }
+
+  std::cout << "[PASS] Adaptive M5 SKU QSA GQA12 BT gates and target_tgs scaling\n";
+}
+
 } // namespace
 
 int main(int argc, char **argv) {
   try {
     require(argc >= 2, "Usage: omlx_m5_qwen4_qsa_opt_tests <metallib_dir>");
+    test_qsa_adaptive_m5_sku_gates();
     MetalEnv m(argv[1]);
     test_fused_indexer_prep_and_pool(m);
     test_parallel_indexer_scores_and_select(m);

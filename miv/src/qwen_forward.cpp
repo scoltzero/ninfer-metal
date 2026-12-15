@@ -11605,8 +11605,9 @@ public:
     if (detail::forward::env_flag_enabled("OMLX_M5_DISABLE_INDEX_BT_FUSED")) {
       key += ".idxbt0";
     }
-    if (detail::forward::qwen4_index_env_bool(
-            "OMLX_M5_QSA_GQA12_ENABLE_BT", silicon_tuning.gpu_cores >= 64U)) {
+    if (detail::forward::qwen4_qsa_gqa12_bt_enabled(
+            silicon_tuning.gpu_cores,
+            detail::forward::qwen4_qsa_is_apple10(context))) {
       key += ".gqa12bt1";
     } else {
       key += ".gqa12bt0";
@@ -13190,9 +13191,9 @@ public:
               detail::forward::qwen4_index_env_enabled(
                   "OMLX_M5_QSA_BF16_GQA12_MMA");
           const bool gqa12_enable_bt =
-              detail::forward::qwen4_index_env_bool(
-                  "OMLX_M5_QSA_GQA12_ENABLE_BT",
-                  silicon_tuning.gpu_cores >= 64U);
+              detail::forward::qwen4_qsa_gqa12_bt_enabled(
+                  silicon_tuning.gpu_cores,
+                  detail::forward::qwen4_qsa_is_apple10(context));
 
           struct PendingMerge {
             U32 b_idx = 0U;
@@ -13297,12 +13298,11 @@ public:
               const U64 max_out = sp.split_output.bytes / out_unit;
               const U32 max_fit = U32(std::min<U64>({max_meta, max_out, 64ULL}));
               const U32 total_target_tgs =
-                  (use_q4_35b_gqa8_mma || use_q4_flash_gqa12_mma16sg ||
-                   use_q4_flash_gqa12_mma4sg_hi)
-                      ? ((silicon_tuning.gpu_cores >= 64U)
-                             ? ((w_b <= 4U) ? 240U : 320U)
-                             : 128U)
-                      : ((silicon_tuning.gpu_cores >= 64U) ? 80U : 32U);
+                  detail::forward::qwen4_qsa_mma_target_tgs(
+                      silicon_tuning.gpu_cores, w_b,
+                      use_q4_35b_gqa8_mma || use_q4_flash_gqa12_mma16sg ||
+                          use_q4_flash_gqa12_mma4sg_hi,
+                      false);
               const U32 slot_target_tgs = std::max<U32>(
                   16U, total_target_tgs / std::max<U32>(1U, U32(B)));
               const U32 target_splits = std::max<U32>(

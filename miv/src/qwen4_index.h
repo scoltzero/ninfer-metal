@@ -21,6 +21,35 @@ inline bool qwen4_index_env_bool(const char *name, bool default_value) {
   return std::strcmp(v, "0") != 0;
 }
 
+inline bool qwen4_qsa_is_apple10(const MetalContext &context) noexcept {
+  const auto &caps = context.capabilities();
+  return caps.profile.probe.apple_gpu_family >= 10U ||
+         caps.device_name.starts_with("Apple M5") ||
+         qwen4_index_env_enabled("OMLX_M5_FORCE_NAX_APPLE10");
+}
+
+inline bool qwen4_qsa_gqa12_bt_enabled(U32 gpu_cores,
+                                       bool is_apple10 = false) noexcept {
+  return qwen4_index_env_bool("OMLX_M5_QSA_GQA12_ENABLE_BT",
+                              is_apple10 || gpu_cores >= 64U);
+}
+
+inline U32 qwen4_qsa_mma_target_tgs(U32 gpu_cores, U32 t, bool high_occ,
+                                    bool flash_t1_16sg = false) noexcept {
+  if (gpu_cores >= 64U) {
+    if (high_occ && !(flash_t1_16sg && t == 1U)) {
+      return (t <= 4U) ? 240U : 320U;
+    }
+    return 80U;
+  }
+  const U32 cores = std::max<U32>(8U, gpu_cores);
+  if (high_occ && !(flash_t1_16sg && t == 1U)) {
+    const U32 waves = (t <= 4U) ? 3U : 4U;
+    return std::clamp<U32>(cores * waves, 24U, 160U);
+  }
+  return std::max<U32>(16U, cores);
+}
+
 inline U64 emit_qwen4_index(Encoder &e, const QwenModelConfig &config,
                             U32 max_context, U32 t, Ref index_qk, Ref raw,
                             Ref pooled, Ref q_norm, Ref k_norm, Ref index_query,
@@ -722,7 +751,7 @@ inline std::vector<U64> emit_qwen4_sparse_attention_hd256(
       qwen4_index_env_enabled("OMLX_M5_QSA_BF16_GQA12_MMA");
   const bool gqa12_kv_eligible = (kv_mode != 0U) || bf16_allow_gqa12_mma;
   const bool gqa12_enable_bt =
-      qwen4_index_env_bool("OMLX_M5_QSA_GQA12_ENABLE_BT", gpu_cores >= 64U);
+      qwen4_qsa_gqa12_bt_enabled(gpu_cores, qwen4_qsa_is_apple10(e.metal_context()));
   const bool gqa12_token_eligible =
       (t == 1U) ||
       (gqa12_enable_bt &&
@@ -788,13 +817,11 @@ inline std::vector<U64> emit_qwen4_sparse_attention_hd256(
         std::min(split_max.bytes, split_sum.bytes) / meta_unit;
     const U64 max_out = split_output.bytes / out_unit;
     const U32 max_fit = U32(std::min<U64>({max_meta, max_out, 64ULL}));
-    const U32 target_tgs =
-        (use_q4_35b_gqa8_mma || use_q4_flash_gqa12_mma16sg ||
-         use_q4_flash_gqa12_mma4sg_hi)
-            ? ((use_q4_flash_gqa12_mma16sg && t == 1U)
-                   ? ((gpu_cores >= 64U) ? 80U : 32U)
-                   : ((gpu_cores >= 64U) ? ((t <= 4U) ? 240U : 320U) : 128U))
-            : ((gpu_cores >= 64U) ? 80U : 32U);
+    const bool high_occ_mma = use_q4_35b_gqa8_mma ||
+                              use_q4_flash_gqa12_mma16sg ||
+                              use_q4_flash_gqa12_mma4sg_hi;
+    const U32 target_tgs = qwen4_qsa_mma_target_tgs(
+        gpu_cores, t, high_occ_mma, use_q4_flash_gqa12_mma16sg);
     const U32 target_splits = std::max<U32>(
         1U, (target_tgs + mma_base_tgs - 1U) / mma_base_tgs);
     const U32 max_ctx_blocks =
