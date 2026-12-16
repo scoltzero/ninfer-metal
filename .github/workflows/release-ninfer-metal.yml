@@ -3,23 +3,24 @@ name: Release ninfer-metal Core
 on:
   push:
     tags:
+      - "v*"
       - "miv-v*"
       - "*-v*"
       - "!omlx-extend-*"
   workflow_dispatch:
     inputs:
       release_tag:
-        description: "Display version tag (e.g. v0.1.0)"
+        description: "Display version tag (e.g. v0.2.0)"
         required: true
-        default: "v0.1.0"
+        default: "v0.2.0"
       codename:
         description: "Core codename (e.g. miv)"
         required: true
         default: "miv"
       semver:
-        description: "SemVer string (e.g. 0.1.0)"
+        description: "SemVer string (e.g. 0.2.0)"
         required: true
-        default: "0.1.0"
+        default: "0.2.0"
       draft_release:
         description: "Publish as draft GitHub Release"
         type: boolean
@@ -55,8 +56,13 @@ jobs:
             SEMVER="${{ inputs.semver }}"
           else
             TAG="${GITHUB_REF_NAME}"
-            CODENAME="${TAG%%-v*}"
-            RAW_VER="${TAG#*-v}"
+            if [[ "${TAG}" =~ ^v[0-9] ]]; then
+              CODENAME="miv"
+              RAW_VER="${TAG#v}"
+            else
+              CODENAME="${TAG%%-v*}"
+              RAW_VER="${TAG#*-v}"
+            fi
             # Normalize e.g. 0.01 -> 0.0.1 while keeping X.Y.Z intact
             SEMVER="$(python3 - "${RAW_VER}" <<'PY'
           import re, sys
@@ -165,7 +171,7 @@ jobs:
           TARBALL_SHA256="$(awk '{print $1}' "${SHA256_FILE}")"
           TARBALL_BYTES="$(stat -f%z "${TARBALL}")"
 
-          # Emit/normalize provider.json and latest.json alongside the tarball
+          # Enrich/normalize provider.json and latest.json produced by build_m5_release.py
           python3 - "${TARBALL_NAME}" "${TARBALL_SHA256}" "${TARBALL_BYTES}" <<'PY'
           import json
           import os
@@ -181,43 +187,40 @@ jobs:
           codename = os.environ["RELEASE_CODENAME"]
           semver = os.environ["RELEASE_SEMVER"]
           built_at = os.environ["BUILT_AT"]
-          git_commit = os.environ["GIT_COMMIT"]
           base_url = f"https://github.com/{repo}/releases/download/{tag}"
 
           out_dir = Path("dist/release-assets")
           provider_path = out_dir / "provider.json"
-          if not provider_path.is_file():
-              tpl = Path("omlx-extend/provider/provider.json.template").read_text(encoding="utf-8")
-              rendered = (
-                  tpl.replace("${DISPLAY_VERSION}", tag)
-                  .replace("${CODENAME}", codename)
-                  .replace("${SEMVER}", semver)
-                  .replace("${BUILT_AT_UTC}", built_at)
-                  .replace("${GIT_COMMIT}", git_commit)
-              )
-              data = json.loads(rendered)
-              data["codename"] = codename
-              data["tarball"] = tarball_name
-              data["tarball_sha256"] = tarball_sha256
-              data["tarball_bytes"] = tarball_bytes
-              provider_path.write_text(json.dumps(data, indent=2, sort_keys=True) + "\n", encoding="utf-8")
-
           latest_path = out_dir / "latest.json"
-          tpl_latest = Path("omlx-extend/provider/latest.json.template").read_text(encoding="utf-8")
-          rendered_latest = (
-              tpl_latest.replace("${DISPLAY_VERSION}", tag)
-              .replace("${SEMVER}", semver)
-              .replace("${RELEASE_TAG}", tag)
-              .replace("${PUBLISHED_AT_UTC}", built_at)
-              .replace("${TARBALL_FILENAME}", tarball_name)
-              .replace("${TARBALL_URL}", f"{base_url}/{tarball_name}")
-              .replace("${TARBALL_SHA256}", tarball_sha256)
-              .replace("${PROVIDER_JSON_URL}", f"{base_url}/provider.json")
-              .replace("${RELEASE_NOTES_URL}", f"https://github.com/{repo}/releases/tag/{tag}")
-          )
-          latest_data = json.loads(rendered_latest)
+          if not provider_path.is_file():
+              raise SystemExit(f"Missing expected provider.json in {out_dir}")
+          if not latest_path.is_file():
+              raise SystemExit(f"Missing expected latest.json in {out_dir}")
+
+          data = json.loads(provider_path.read_text(encoding="utf-8"))
+          data["codename"] = codename
+          data["tarball"] = tarball_name
+          data["tarball_sha256"] = tarball_sha256
+          data["tarball_bytes"] = tarball_bytes
+          provider_path.write_text(json.dumps(data, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+
+          latest_data = json.loads(latest_path.read_text(encoding="utf-8"))
           latest_data["codename"] = codename
-          latest_data["assets"]["macos-arm64"]["size_bytes"] = tarball_bytes
+          latest_data["display_version"] = tag
+          latest_data["semver"] = semver
+          latest_data["release_tag"] = tag
+          latest_data["published_at_utc"] = built_at
+          latest_data["tarball_url"] = f"{base_url}/{tarball_name}"
+          latest_data["provider_json_url"] = f"{base_url}/provider.json"
+          latest_data["release_notes_url"] = f"https://github.com/{repo}/releases/tag/{tag}"
+          latest_data["assets"] = {
+              "macos-arm64": {
+                  "filename": tarball_name,
+                  "url": f"{base_url}/{tarball_name}",
+                  "sha256": tarball_sha256,
+                  "size_bytes": tarball_bytes,
+              }
+          }
           latest_path.write_text(json.dumps(latest_data, indent=2) + "\n", encoding="utf-8")
           PY
 

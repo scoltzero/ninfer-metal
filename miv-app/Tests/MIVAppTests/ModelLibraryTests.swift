@@ -1100,6 +1100,49 @@ final class ModelLibraryTests: XCTestCase {
         XCTAssertEqual(picked?.tagName, "v0.1.2")
     }
 
+    func testUpdaterV020PreventsSelfLoopAndPicksNewerV021() {
+        let releaseV010 = MIVReleasesChecker.GitHubRelease(
+            tag_name: "v0.1.0",
+            name: "MIV v0.1.0",
+            body: "",
+            html_url: "https://github.com/scoltzero/ninfer-metal/releases/tag/v0.1.0",
+            prerelease: false,
+            draft: false,
+            published_at: nil,
+            assets: [.init(name: "MIV-v0.1.0-macos-arm64.dmg", browser_download_url: "https://example.com/MIV-v0.1.0-macos-arm64.dmg", size: 600)]
+        )
+        let releaseV020 = MIVReleasesChecker.GitHubRelease(
+            tag_name: "v0.2.0",
+            name: "MIV v0.2.0",
+            body: "",
+            html_url: "https://github.com/scoltzero/ninfer-metal/releases/tag/v0.2.0",
+            prerelease: false,
+            draft: false,
+            published_at: nil,
+            assets: [.init(name: "MIV-v0.2.0-macos-arm64.dmg", browser_download_url: "https://example.com/MIV-v0.2.0-macos-arm64.dmg", size: 700)]
+        )
+        let releaseV021 = MIVReleasesChecker.GitHubRelease(
+            tag_name: "v0.2.1",
+            name: "MIV v0.2.1",
+            body: "",
+            html_url: "https://github.com/scoltzero/ninfer-metal/releases/tag/v0.2.1",
+            prerelease: false,
+            draft: false,
+            published_at: nil,
+            assets: [.init(name: "MIV-v0.2.1-macos-arm64.dmg", browser_download_url: "https://example.com/MIV-v0.2.1-macos-arm64.dmg", size: 710)]
+        )
+
+        let fromV010 = MIVReleasesChecker.selectLatestUpdate(from: [releaseV010, releaseV020], currentVersion: "0.1.0", channel: .stable)
+        XCTAssertEqual(fromV010?.version, "0.2.0")
+        XCTAssertEqual(fromV010?.tagName, "v0.2.0")
+
+        XCTAssertNil(MIVReleasesChecker.selectLatestUpdate(from: [releaseV010, releaseV020], currentVersion: "0.2.0", channel: .stable))
+
+        let fromV020 = MIVReleasesChecker.selectLatestUpdate(from: [releaseV010, releaseV020, releaseV021], currentVersion: "0.2.0", channel: .stable)
+        XCTAssertEqual(fromV020?.version, "0.2.1")
+        XCTAssertEqual(fromV020?.tagName, "v0.2.1")
+    }
+
     func testEngramSearchAliasesAndNativeMivTextClassification() throws {
         for query in ["ple_residency", "Engram", "Engram 存储位置", "SSD Offload"] {
             let matches = SettingsSearch.results(for: query).filter {

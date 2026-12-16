@@ -1,8 +1,8 @@
 # Documentation Index
 
-Current release badge: **`v0.1.0`** *(mainline `v0.2.0` features — Qwen4 `Arch-3a/3b` geometry-isolated microkernels & embedded Rust SMG gateway — live on `main` ahead of v0.2.0 benchmark & release tag)*.
+Current release badge: **`v0.2.0`** *(Qwen4 `Arch-3a/3b` geometry-isolated microkernels, 3-engine M5 Ultra benchmarks, and embedded Rust SMG gateway)*.
 
-Primary user-facing guides ship in **8 languages** (English canonical paths + `docs/i18n/<lang>/`; English and Simplified Chinese are updated first for `v0.2.0`, with the remaining 6 locales synced after the 3-way benchmark pass):
+Primary user-facing guides ship in **8 languages** (English canonical paths + `docs/i18n/<lang>/`; all 8 README locales are synchronized for `v0.2.0`):
 
 [English](../README.md) | [简体中文](i18n/zh-CN/README.md) | [繁體中文](i18n/zh-TW/README.md) | [日本語](i18n/ja/README.md) | [한국어](i18n/ko/README.md) | [Español](i18n/es/README.md) | [Français](i18n/fr/README.md) | [Deutsch](i18n/de/README.md)
 

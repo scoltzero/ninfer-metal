@@ -3,15 +3,15 @@
 <h1 align="center">ninfer-metal</h1>
 
 <p align="center">
-  <strong>Apple M5+ 向けネイティブ Metal 4 NAX・Compute ICB &amp; Dual-ANE LLM 推論スイート（コアコードネーム <code>miv</code>）</strong>
+  <strong>Apple M5 シリーズ向け純 Metal 4 / NAX 推論エンジン — モデルアーキテクチャごとに最適化。</strong>
 </p>
 
 <p align="center">
   <a href="https://github.com/scoltzero/ninfer-metal/stargazers"><img src="https://img.shields.io/github/stars/scoltzero/ninfer-metal?style=flat-square&logo=github" alt="GitHub Stars" /></a>
   <a href="https://github.com/scoltzero/ninfer-metal/releases"><img src="https://img.shields.io/github/downloads/scoltzero/ninfer-metal/total?style=flat-square" alt="GitHub Downloads" /></a>
-  <a href="miv-v0.05-changelog.md"><img src="https://img.shields.io/badge/release-miv--v0.05-264742?style=flat-square" alt="Latest Release miv-v0.05" /></a>
-  <img src="https://img.shields.io/badge/platform-Apple%20M5%2B%20%C2%B7%20macOS%2027%2B-18181b?style=flat-square" alt="Platform Apple M5+ macOS 27+" />
-  <img src="https://img.shields.io/badge/backend-Metal%204%20NAX%20%2B%20Dual--ANE-4b6268?style=flat-square" alt="Backend Metal 4 NAX + Dual-ANE" />
+  <a href="https://github.com/scoltzero/ninfer-metal/releases/tag/v0.2.0"><img src="https://img.shields.io/badge/release-v0.2.0-264742?style=flat-square" alt="Latest Release v0.2.0" /></a>
+  <img src="https://img.shields.io/badge/platform-Apple%20M5%20Series%20%C2%B7%20macOS%2027%2B-18181b?style=flat-square" alt="Platform Apple M5 Series macOS 27+" />
+  <img src="https://img.shields.io/badge/backend-Pure%20Metal%204%20%2F%20NAX%20%2B%20Dual--ANE-4b6268?style=flat-square" alt="Backend Pure Metal 4 / NAX + Dual-ANE" />
   <a href="../../../LICENSE"><img src="https://img.shields.io/badge/License-GPLv3-52525b.svg?style=flat-square" alt="License GPL-3.0" /></a>
 </p>
 
@@ -23,160 +23,192 @@
 
 ---
 
-**`ninfer-metal`** は、ハードウェア **Neural Accelerators (NAX)**、**Compute ICB**、および **Dual-ANE** を備えた Apple Silicon（`M5 / M5 Pro / M5 Max / M5 Ultra`、`MTLGPUFamilyApple10+`、`macOS 27+`）向けの純 C++20 / Objective-C++ / Metal 4 LLM 推論スイートである。
+**`ninfer-metal`**（コアコードネーム **`miv`**）は、**Apple M5 シリーズ**（`M5 / M5 Pro / M5 Max / M5 Ultra`、`MTLGPUFamilyApple10+`、`macOS 27+`）向けの Python 非依存・MLX 非依存なローカル LLM 推論エンジンであり、純粋な C++20、Objective-C++、および **Metal 4 / NAX** で記述されています。異なるモデルを単一の汎用カーネルパスに押し込むのではなく、`miv` は独自開発の **`MIVFP4e`** 重みエンコーディングと計算アーキテクチャおよびジオメトリに特化した Metal 4 マイクロカーネルを組み合わせ、Apple Silicon のメモリ帯域幅および演算性能の物理的限界へと迫ります。
 
-- **Python 非依存・MLX ランタイム非依存（`miv/` + `serve/`）**: Apple システムフレームワークのみにリンクされたクリーン Mac 向け Mach-O バイナリ（`ninfer-metal-serve`、`mseries_backendd`、`m5rt_runner`、および各種ハードウェアプローブ）と事前コンパイル済み Metal 4 `.metallib` シェーダを同梱する。実行時に Xcode・Python・Homebrew への依存は一切ない。
-- **単体 macOS デスクトップアプリ（`miv-app/`、同梱済み）**: `ninfer-metal-serve`、`/` のオフライン Web コンソール、モデルダウンローダ、oQ および `MIVFP4`/`MIVFP4e` 量子化スタジオ、サンドボックス化された精度・コンテキストベンチマーク、ワンクリックのクライアント接続プロファイルを内蔵するネイティブ SwiftUI 製 **`MIV.app`**。oMLX や Python をインストールすることなく独立してビルド・起動できる。
-- **単体 OpenAI サーバー（`serve/`）**: 単一の C++20 バイナリ（`ninfer-metal-serve`）でインプロセス `miv` と並列ルート B SPI v2 マイクロカーネルを 1 つの HTTP/SSE ポート（`/v1/chat/completions`、`/v1/completions`、`/v1/models`、`/health`、`/metrics`）にホストし、C++ BPE トークナイザ、Jinja チャットテンプレート、`<think>` の `reasoning_content` 分離、Qwen XML/JSON `<tool_call>` パーサを内蔵する。
-- **単一常駐トライステート NAX エンジン & `256K` Prefill スタック**: オフライン `.miv` v2/v2.1 プリタイリングにより、単一の常駐ウェイトコピー（`1.0×`）から `M=1..2` コアレス `SIMD QMV`、`M=4..16` `0-ULP` `W4A16` 投機検証（`Native MTP` / `DFlash2`）、および `M>=32` `INT8×INT8` `W4A8` NAX Prefill（`150–167 TF`、`0 B` スピル）+ `Sage2` + `MInference` + `CacheBlend` + Dual-ANE 2.0 を駆動する。さらに `affine4_g128` KV キャッシュ、`<think>` 対応ローリング UMA プレフィックス再利用、デュアルモード LoRA（`merge`/`bypass`）を備える。
-- **ドロップイン `oMLX-extend` 共存（`omlx-extend/` + `omlx/`）**: アップストリーム `jundot/omlx`（`v0.8.4`）を `AF_UNIX` Provider SPI v2 サイドカー経由の **`miv Core Backend`** で拡張する。変換済み `.miv` モデルは O(1) で自動ルーティングされ、未変換モデルは Stock MLX 上でそのまま動作し、サイドカーモデルと MLX モデルは単一のメモリ上限のもとで UMA を共有する。
-
-### リポジトリ構成（6 つの独立プロダクト）
+- **依存関係ゼロのベアメタル（`miv/`）**：Apple システムフレームワークのみにリンクされたネイティブ Mach-O バイナリおよび事前コンパイル済み Metal 4 `.metallib` シェーダ。実行時の Python、MLX、Xcode、Homebrew 依存は一切ありません。
+- **アーキテクチャ＆ジオメトリ特化型マイクロカーネル**：アーキテクチャおよびジオメトリ単位で物理的に分離された Metal 4 NAX、Compute ICB、Dual-ANE カーネル（`SIMD QMV`、`0-ULP` Verify、`INT8×INT8 W4A8`、`GDN`、`QSA`、`4-Stream HC`、`PLE`）により、全 `.metallib` で `0 B` の AGX レジスタスピルを保証します。
+- **独自 `MIVFP4e` フォーマット（`encoder/` + `packer/`）**：ハードウェア協調設計の 5 段階オフライン量子化（SpinQuant + AWQ + FWHT-64 + GPTQ + Simulated-A8 MACaQ）により、単一の `1.0×` 重みコピーからデコード、投機検証、Prefill のすべてを駆動します。
+- **組み込み Rust SMG ゲートウェイ（`serve/`）**：Shepherd Model Gateway（`smg`）を搭載した本番用 OpenAI & Anthropic HTTP/SSE サーバー。9 種類の Harness（Claude Code、Codex など）との互換性と、統合 L3 正規化ツールターン `PostDecode` キャッシュを備えます。
+- **超長文コンテキスト＆階層化 UMA メモリ**：`affine4_g128` KV、ローリングプレフィックスキャッシュ、オンデマンド SSD `mmap` PLE オフロード、および最大 `1M` トークンまで対応する `ActKV-Lite + KVMem + Dynamic YaRN` 2 層 UMA/NVMe コンテキスト拡張をサポートします。
+- **単体 macOS デスクトップアプリ（`miv-app/`）**：`ninfer-metal-serve`、オフライン Web UI、ワンクリック `MIVFP4e` 量子化スタジオ、`256K/512K/1M` KV プリセット、およびクライアント Harness 設定ジェネレータを同梱したネイティブ SwiftUI 製 **`MIV.app`**。
 
 | ディレクトリ | 成果物 | 役割 |
 |---|---|---|
-| [`miv/`](../../../miv/) | **MIV コア** | 純 C++20 / ObjC++ / Metal 4 NAX & Dual-ANE ランタイム（`libomlx_m5_core_runtime.a`）、`.metallib` カーネル、`mseries_backendd` SPI v2 デーモン、`m5rt_runner` |
-| [`serve/`](../../../serve/) | **単体サーバー** | ネイティブ C++20 OpenAI HTTP/SSE サーバー（`ninfer-metal-serve`）、内蔵 Web UI（`/`）、共有 `ninfer-metal.toml`、ワンクリック `start_ninfer_serve.sh` |
-| [`packer/`](../../../packer/) | **成果物パッカー & 判定器** | `.miv` v2/v2.1 コンテナパッカー、オフライン NAX レーン／タイルリパッカー、および `< 5 ms` 二層ソース互換性判定器（`m5_artifact.py`） |
-| [`encoder/`](../../../encoder/) | **MIVFP4 / MIVFP4e エンコーダ** | ハードウェア協調設計の 5 段階オフライン量子化器（SpinQuant + AWQ + FWHT-64 + GPTQ/LDLQ + Simulated-A8 MACaQ）& ロスレス `MXFP4`/`NVFP4` トランスコーダ（`m5_mivfp4_quantize.py`） |
-| [`miv-app/`](../../../miv-app/) | **MIV デスクトップアプリ** | `ninfer-metal-serve`、モデルツール、量子化スタジオ、評価ベンチマークを同梱する単体 SwiftUI macOS アプリ（`MIV.app`） |
-| [`omlx-extend/`](../../../omlx-extend/) | **oMLX-extend アプリ層** | 軽量 Provider SPI v2 オーバーレイ、アップストリーム `jundot/omlx`（`omlx/`）3-way 同期スクリプト、DMG パッケージャ、マイクロカーネルレジストリ |
-
----
-
-## パフォーマンス概要
-
-![シングルストリームデコードおよび 0-ULP 投機デコードの高速化](../../assets/charts/decode-speedup.svg)
-
-![1K から 256K コールド Prefill スループットおよび 256K TTFT 高速化](../../assets/charts/prefill-scaling.svg)
-
-![マルチユーザー並列スケーリングにおける合計スループット](../../assets/charts/concurrency-scaling.svg)
-
-物理 Apple M5 Ultra（`80-GPU / 256 GiB` および `64-GPU / 96 GiB`）上の独立クリーンサブプロセスでの実測値：
-- **デコード & `0-ULP` 投機実行**: `Qwen3.8-27B` は **`186.74 tok/s`**（`DFlash2`、AR 比 `2.89×`）および **`140.48 tok/s`**（`Native MTP`、標準 oMLX 比 `+36.0%`）を達成。`Qwen3.6-35B-A3B` は純粋 AR で **`216.44 tok/s`**（`+23.7%`）、`B=8` で **`846.29 tok/s`**（`+52.6%`）に到達。`27B` `B=4` `DFlash2` は **`500.57 tok/s`**（oMLX 比 `3.37×–3.83×`）を記録。
-- **`1K–256K` コールド Prefill（Phase 3.1）**: `W4A8 + Sage2 + MInference` により `32K` で **`2,832 tok/s`**（`oQ4e`）／**`2,715 tok/s`**（`MXFP4`）を維持し、**`256K` コールド Prefill を `106.7 s`（`2,457 tok/s`）／`110.5 s`（`2,371 tok/s`）** で完了 — `v0.03 BF16` 比 **`3.20×–3.26×`** 高速で、**`192/192`（`100%`）Multi-Needle NIAH** を達成し、監査対象 `2,656` PSO すべてでレジスタスピル `0 B` を維持。
-- 全 5 枚のチャート（`64K` 安定性およびマルチターン・ローリング UMA メモリ平坦性を含む）と詳細なハードウェア計測表は **[`miv-v0.05` リリースノート](miv-v0.05-changelog.md)** および **[Phase 3.1 `1K–256K` 受入マトリクス](../../benchmarks/m5ultra_phase3_1_256k_acceptance.md)** を参照。
-
----
-
-## 対応モデル、パッカー、エンコーダ & マイクロカーネル
-
-### 1. パッカー & 互換性判定器（[`packer/m5_artifact.py`](../../../packer/README.md)）
-
-任意のチェックポイントをパックまたはロードする前に、内蔵の **O(1) 二層互換性判定器**（`inspect-source`、`< 5 ms`、ウェイト読み込みなしのヘッダ検査のみ）が対応可否とその理由を即座に報告する：
-- **Layer 1（グラフ機能ゲート）**: トポロジ、`head_dim`、GDN / GQA パラメータ、MoE ジオメトリ、任意の `q_norm`/`k_norm`、任意のアテンション出力ゲート、および共有 `lm_head` を検証する。
-- **Layer 2（テンソル単位リパック計画器）**: 各ウェイトテンソルの量子化形式を検査し、非テキスト VLM タワー（`visual.*`、`vision_tower.*`、`audio_tower.*` 等）を自動除去した上で、未対応方式（AWQ/GPTQ `.qweight` や MLA 等）には正確な `blocker_code` 診断を出力する。
-
-| ソースウェイト系統 | 対応フォーマット | パック後 `.miv` v2/v2.1 NAX レイアウト | 備考 |
-|---|---|---|---|
-| **`oQ` Affine 系列** | `q3`, `q4`, `q5`, `q6`, `q8`（`g64` / `g128`、混合 `oQ4e` & `affine8` を含む） | `oq_nax_lane_g64_v2` / `oq_nax_lane_g128_v2`（`oq_nax_tiled_g64_v1` 互換） | ゼロコピー NAX レーンレイアウト；ネイティブ `161–167 TF` `W4A8` Prefill + 厳密 `W4A16` デコード |
-| **`MXFP4` 系列** | MLX `MXFP4` & `compressed-tensors` `mxfp4-pack-quantized`（`E2M1 × UE8M0`, `g32`） | `mx_nax_tiled_bk128_v1`（または `mivfp4_e2m1` へのロスレストランスコード） | ネイティブ `150–155 TF` `W4A8` Prefill + `0-ULP` デコード；レイヤー単位 `MXFP4 + affine8` 混合モデルに対応 |
-| **フル精度** | `BF16`, `FP16`（およびテンソル単位 `BF16`/`FP16` + 量子化混合） | `direct_bf16_v1` / `direct_f16_v1` | 非量子化チェックポイントや `DFlash2` ドラフトウェイトの直接ロスレスパッキング |
-| **ネイティブ `MIVFP4` / `MIVFP4e`** | `mivfp4_e2m1_g64_s16_v1`, `mivfp4_gauss_g64_s16_v1`（`+ q8_lane_v2`） | `mivfp4_nax_lane_g64_v2` / `mivfp4_expert_nax_lane_g64_v2` | 単一常駐 `4.50 bpw` / `~4.7 bpw`、Canonical Pad-on-Pack（`K % 64 == 0`）、ゼロ点 `ra` オーバーヘッド `0` |
-| **投機実行コンパニオン** | `DFlash2DraftModel`（`BF16`）、内蔵 `MTP` ヘッド | ネイティブ `.miv`（`extract-mtp` / `bundle-mtp`） | ターゲットチェックポイントと同時リパック可能 |
-
-### 2. エンコーダ & ソースフォーマットルーティング（[`encoder/m5_mivfp4_quantize.py`](../../../encoder/README.md)）
-
-オフラインエンコーダにはヘッダのみで判定するソース分類器（`classify_mivfp4_source`）が組み込まれており、主要ウェイトフォーマットに対する最適ルートを強制する：
-
-| ソースフォーマット | エンコーダ方針 | 出力成果物 | 理由 |
-|---|---|---|---|
-| **`MXFP4` / `NVFP4`** | **ロスレス／高精度トランスコード**（`transcode-mivfp4`） | `mivfp4_e2m1_g64_s16_v1`（`4.50 bpw`） | 整数空間で `G=16` サブスケールを直接畳み込み（`MXFP4` で `>99.8%` `0-ULP` ブロック、`NVFP4` で高精度 `g16 E4M3` 変換）を数秒で完了 |
-| **`oQ` 系列（`oQ3–oQ8` / `oQ4e`）** | **二次変換禁止**（`[oq_requant_forbidden]`） | **推奨：`packer/` ネイティブ `miv` リパック**（`oq_nax_lane_g64_v2`） | `oQ` ウェイトは `miv/` 上で既にネイティブ `161–167 TF` INT8×INT8 で動作するため、劣化を伴う 4-bit 再量子化は UI とデフォルト CLI で禁止（メモリ 4× 削減の補助感度モデル用途のみ許可） |
-| **`BF16` / `FP16` / `FP8`** | **フル 5 段階量子化 & リパック**（または `packer/` によるロスレス `BF16`/`FP16` リパック） | `mivfp4`（`4.50 bpw`, `MIV_GAUSS_I8`）または `mivfp4e`（`~4.7 bpw`, 混合 `+ q8_lane_v2`） | オフライン SpinQuant $R_1/R_2$（`DFlash2.fc` / `MTP.fc` への同期吸収を含む）→ AWQ/DuQuant スムージング → Pad-on-Pack + `FWHT-64` → GPTQ/LDLQ → Simulated-A8 `MACaQ` を実行 |
-
-### 3. `miv` コア対応モデルファミリー & マイクロカーネル一覧
-
-`miv/` はもはや固定的な `model_type` ホワイトリストに依存しない。`packer/m5_artifact.py inspect-source` および `QwenForward::supports_config` を通過するあらゆるチェックポイントが Metal 4 NAX 上でネイティブ動作する：
-
-| モデルファミリー / トポロジ | 対応バリアント & ジオメトリ | フォーマット | 形態 | クレジット / 出典 |
-|---|---|---|---|---|
-| **Qwen3.5 / 3.6 / 3.8 Hybrid Dense**（`gdn_hybrid_gqa`） | `0.8B – 27B`、3:1 GDN + GQA、任意 `Native MTP` & `DFlash2`、VLM テキスト抽出 | `MIVFP4/e`, `MXFP4`, `oQ3–q8`, `BF16/FP16` | ルート A（メインライン） | `ninfer-metal` コア |
-| **Qwen3.5 / 3.6 / 3.8 Hybrid MoE**（`gdn_hybrid_gqa` + MoE） | `35B-A3B`, `122B-A10B`（`256×8` + 共有エキスパート）、`DFlash2` / `MTP` | `MIVFP4/e`, `MXFP4`, `oQ3–q8`, `BF16/FP16` | ルート A（メインライン） | `ninfer-metal` コア |
-| **汎用 Pure-Attention GQA + SwiGLU**（`pure_gqa_swiglu`） | Dense & MoE（`2..256` エキスパート、`top-1..8`、任意共有エキスパート）；例：**Qwen2.5 / Qwen3, Llama 3/3.1/3.2/3.3, Mistral / Mixtral**（`head_dim` `64/128/256`、任意 `q_norm`/`k_norm`、任意 `attn_output_gate`、共有 `lm_head`） | `MIVFP4/e`, `MXFP4`, `oQ3–q8`, `BF16/FP16` | ルート A（メインライン） | `ninfer-metal` コア |
-| **投機ドラフトモデル**（`dflash2_draft`, `MTP`） | `DFlash2DraftModel`（0.8B–122B Qwen3.5–3.8 エコシステム）& 内蔵 `MTP` | `BF16`, `oQ`, `MXFP4`, `MIVFP4` | ルート A（メインライン） | `ninfer-metal` コア |
-| *DeepSeek MLA, Gemma (GeGLU/Softcap), GLM, MiniMax, カスタムルーター* | *アーキテクチャ固有オペレータ* | *募集中* | ルート A / ルート B | **[Microkernel Foundry へ参加 →](microkernel-foundry.md)** |
-
-コントリビュータやコーディングエージェントは **[Microkernel Foundry](microkernel-foundry.md)** を通じてこの一覧を拡張できる（コントリビュータクレジット付きルート A メインライン PR、または [`omlx-extend/registry/microkernels.json`](../../../omlx-extend/registry/microkernels.json) へ登録するルート B 並列 SPI v2 サイドカー）。
+| [`miv/`](../../../miv/) | **MIV コア** | 純 C++20 / ObjC++ / Metal 4 NAX & Dual-ANE ランタイム（`libomlx_m5_core_runtime.a`）、`.metallib` マイクロカーネル、`mseries_backendd`、`m5rt_runner` |
+| [`serve/`](../../../serve/) | **単体サーバー** | 組み込み Rust `smg` ゲートウェイ搭載の `ninfer-metal-serve`、9-Harness 互換性、L3 ツールターンキャッシュ、`/metrics`、`start_ninfer_serve.sh` *（旧 `cpp-httplib` は未リンクのまま `serve/legacy/` にアーカイブ）* |
+| [`encoder/`](../../../encoder/) | **MIVFP4 / MIVFP4e エンコーダ** | 5 段階オフライン量子化器 & `MXFP4`/`NVFP4` トランスコーダ（`m5_mivfp4_quantize.py`） |
+| [`packer/`](../../../packer/) | **パッカー & 判定器** | `< 5 ms` 二層互換性判定器（`inspect-source`）& 単一コピー `.miv` v2/v2.1 NAX プリタイラ（`m5_artifact.py`） |
+| [`miv-app/`](../../../miv-app/) | **MIV デスクトップアプリ** | macOS 向け単体 SwiftUI 製 **`MIV.app`** |
 
 ---
 
 ## クイックスタート
 
-### 1. `miv/` コア & `serve/` 単体サーバーのビルド（MLX 非依存 / Python 非依存）
+### 1. `MIV.app` の起動（最速）
+
+```bash
+./miv-app/build-app.sh
+open dist/MIV.app
+```
+
+### 2. ソースからコアとサーバーをビルド（Python 非依存 / MLX 非依存）
 
 ```bash
 export DEVELOPER_DIR=/Applications/Xcode.app/Contents/Developer
-cmake -S . -B build/release -G Ninja \
-  -DCMAKE_BUILD_TYPE=Release \
-  -DOMLX_M5_BUILD_NAX_METALLIB=ON \
-  -DOMLX_M5_BUILD_MLX_LEGACY_SMOKE=OFF \
-  -DOMLX_M5_BUILD_PYTHON=OFF
+cmake -S . -B build/release -G Ninja -DCMAKE_BUILD_TYPE=Release -DOMLX_M5_BUILD_NAX_METALLIB=ON -DOMLX_M5_BUILD_PYTHON=OFF
 cmake --build build/release
 ```
 
-### 2. モデルの検査、パッキング、またはエンコード
+### 3. `MIVFP4e` へ量子化してサービングを開始
 
 ```bash
-# < 5 ms で互換性を検査
-python3 packer/m5_artifact.py inspect-source --source /path/to/model --json
+# BF16 / FP16 / FP8 を MIVFP4e に量子化（ドラフトとペアリングする場合は --dflash2-dir /path/to/raw-dflash2 --dflash2-quant mivfp4 を追加）
+python3 encoder/m5_mivfp4_quantize.py --source /path/to/bf16-or-fp8 --output-dir /path/to/model-mivfp4e --tier mivfp4e
 
-# oQ / MXFP4 / BF16 / FP16 を .miv v2 へリパック
-python3 packer/m5_artifact.py convert --source /path/to/model --output /path/to/model/model.miv --source-repo org/model --nax-pretile
-
-# または BF16 / FP16 / FP8 を mivfp4e へ量子化（MXFP4 / NVFP4 はトランスコード）
-python3 encoder/m5_mivfp4_quantize.py --source /path/to/bf16-or-fp8 --output-dir /path/to/out-mivfp4e --tier mivfp4e
+# 単体 OpenAI / Anthropic サーバーを起動（デフォルトポート 8080、serve/config/ninfer-metal.toml を自動読み込み）
+./serve/scripts/start_ninfer_serve.sh /path/to/model-mivfp4e
 ```
 
-### 3. `serve/`、`MIV.app`、または `oMLX-extend` の起動
-
-```bash
-# ワンクリック単体 OpenAI サーバー（serve/config/ninfer-metal.toml を自動読み込み、デフォルトポート 8080）
-./serve/scripts/start_ninfer_serve.sh /path/to/Qwen3.8-27B
-
-# macOS 向け単体 SwiftUI MIV.app
-./miv-app/build-app.sh
-open dist/MIV.app
-
-# oMLX-extend SPI v2 共存層の検証
-./omlx-extend/scripts/apply_spi_patch.sh --omlx-dir ./omlx --check-only
-```
+> **詳細なセットアップと高度な設定**：
+> - **[クイックスタートと設定ガイド](../../getting-started.md)** — 全ビルドフラグ、`packer/` 互換性チェックとフォーマットルーティング、**`512K / 1M` `Dynamic YaRN + ActKV-Lite + KVMem` スイッチ**、`ninfer-metal.toml` リファレンス、Path B `--providers-dir`、クリーン Mac 向けリリースパッケージング。
+> - **[DFlash2 コンパニオンと SpinQuant $R_1$ ペアリング規則](../../getting-started.md#24-dflash2-companion-quantization--spinquant-r_1-pairing-rule)** — BF16/Q8/MIVFP4 ドラフトの厳密な $R_1$ ペアリング手順、SHA-256 検証、Heretic 互換性、Qwen4 DFlash2 に関する注記。
 
 ---
 
-## ドキュメント一覧
+## 対応モデル
 
-| ガイド | 内容 |
+`ninfer-metal` は、独自の **`MIVFP4e`** フォーマット（単一コピー `4.5–4.7 bpw` 混合 Gauss-FP4 + 選択的 Q8 保護 + `FWHT-64` + NAX レーンプリタイリング）において、以下 3 つのフラッグシップモデルに対する徹底したシリコン最適化に注力しています。
+
+| モデル | アーキテクチャ & ジオメトリ | 推奨フォーマット | モデル入手方法 | 備考 & 推奨並列数 |
+|---|---|---|---|---|
+| **Qwen3.8-27B** | 3:1 GDN + GQA Dense（`27B`, 64L = 48 GDN + 16 GQA, `H=5120`） | **`MIVFP4e`**<br>*（任意で `DFlash2-MIVFP4` または内蔵 `MTP`）* | • **公式 HF ミラー**：[`scoltzero/Qwen3.8-27B-MIVFP4e`](https://huggingface.co/scoltzero/Qwen3.8-27B-MIVFP4e) *（+ [`DFlash2-MIVFP4`](https://huggingface.co/scoltzero/Qwen3.8-27B-MIVFP4e-DFlash2-MIVFP4)）*<br>• **ローカルエンコード**：[`Qwen/Qwen3.8-27B`](https://huggingface.co/Qwen/Qwen3.8-27B) から `encoder/` でワンクリック量子化（+ ドラフトは [`z-lab/Qwen3.8-27B-DFlash2`](https://huggingface.co/z-lab/Qwen3.8-27B-DFlash2)） | **推奨並列数：`B = 1–4`** *（256 GiB M5 Ultra；96 GiB では `B = 1–2`）*。ロスレス VLM ビジョンタワーを含む `15.24 GiB` アーティファクト（テキストモード時のオーバーヘッド `0 B`）；`512K / 1M` `Dynamic YaRN` + `ActKV-Lite` / `KVMem` 検証済み。エンコード元：ベース [`Qwen/Qwen3.8-27B`](https://huggingface.co/Qwen/Qwen3.8-27B) & DFlash2 BF16 [`z-lab/Qwen3.8-27B-DFlash2`](https://huggingface.co/z-lab/Qwen3.8-27B-DFlash2)。 |
+| **Qwen3.8-Flash-Next** | GDN + QSA + 4-Stream HC + N-gram PLE MoE（`180B-A6.04B`, 48L = 36 GDN + 12 QSA, `512×10`, `H=2560, R=320`） | **`MIVFP4e`（`P3v2` 3 ファイル構成）**<br>*（推奨 `incoai` `DFlash2-Q8` / `MIVFP4`、またはコンパニオン `mtp.miv`）* | • **公式 HF ミラー**：*未公開（近日公開予定）*<br>• **ローカルエンコード（`P3v2`）**：BF16 → 3 ファイル分離構成 **`P3v2`**（`model.miv` `66.85 GiB` + `mtp.miv` `1.38 GiB` + `engram.miv` `q6` `41.72 GiB`）を `encoder/m5_mivfp4_quantize.py` でコンパイル（`--tier mivfp4e --closed-loop --expert-closed-loop --target-bpw 4.5066 --hc-snr-fallback-db 18.5 --mtp-output-mode separate --ple-output-mode separate --ple-layout row_interleaved --ple-format q6 --resume`）<br>• **単体 `q6`/`q4` Engram エクスポート**：180B トランクを再エンコードせずに `--engram-only --ple-layout row_interleaved --ple-format {q6\|q4} --engram-output <path>` で BF16 から直接 `q6`（`41.72 GiB`）またはコンパクト `q4`（`29.80 GiB`）行インターリーブ `engram*.miv` をエクスポート | **推奨並列数：`B = 1–2`** *（256 GiB M5 Ultra；`B = 2` は専用の `MAX_ROWS=8` Verify と 2 スロット packed PLE ステージングを備える）*。分離された `q6`（`41.72 GiB`）または `q4`（`29.80 GiB`）行インターリーブ PLE（`--engram-artifact` / `MIV.app` セレクタ）は、速度低下ゼロの SSD `mmap` オフロードに対応（`--ple-residency mmap` または `MIV.app` **SSD Offload** により GPU PLE `0 B` で `41.8 / 29.9 GiB` UMA を節約）；`DFlash2` 使用時はコンパニオン `mtp.miv` を自動スキップ（`-15.72 GiB` ディスク/UMA 分離）。 |
+| **Qwen4-35B-A3B** | GDN + QSA + 4-Stream HC + N-gram PLE MoE（`35B-A3B`, 40L = 30 GDN + 10 QSA, `256×8`, `H=2048, R=256`） | **`MIVFP4e`（3 ファイル構成）**<br>*（推奨 `DFlash2-Q8`；またはコンパニオン `mtp.miv`）* | • **公式 HF ミラー**：[`scoltzero/Qwen4-35B-A3B-MIVFP4e`](https://huggingface.co/scoltzero/Qwen4-35B-A3B-MIVFP4e) *（+ [`DFlash2-Q8`](https://huggingface.co/scoltzero/Qwen4-35B-A3B-MIVFP4e-DFlash2-Q8)）*<br>• **ローカルエンコード & `q6`/`q4` Engram**：[`Qwen/Qwen4-35B-A3B`](https://huggingface.co/Qwen/Qwen4-35B-A3B) から `encoder/` で量子化（+ ドラフトは [`RadixArk/Qwen4-35B-A3B-Dflash2`](https://huggingface.co/RadixArk/Qwen4-35B-A3B-Dflash2)）；`encoder/m5_mivfp4_quantize.py --engram-only --ple-layout row_interleaved --ple-format {q6\|q4} --engram-output <path>` により BF16 から直接 `q6`（`16.69 GiB`）/ `q4`（`11.92 GiB`）行インターリーブ Engram を再生成・切り替え可能 | **推奨並列数：`B = 1–4`（バッチ最大 `B = 8`）** *（256 GiB M5 Ultra；96 GiB では `B = 1–2`）*。3 ファイル分離レイアウト（`model.miv` `19.36 GiB` + `mtp.miv` `0.46 GiB` + デフォルト `engram.miv` `q6` `16.69 GiB` / 任意 `engram_q4.miv` `11.92 GiB`）；`--ple-residency mmap` / `MIV.app` **SSD Offload** はウォームデコード速度低下なしで `16.8 / 12.0 GiB` UMA を解放（GPU PLE `0 B`）し、`DFlash2-Q8` によりバケット化 `M=9..64` `moe_nax` が有効化されます。エンコード元：ベース [`Qwen/Qwen4-35B-A3B`](https://huggingface.co/Qwen/Qwen4-35B-A3B) & DFlash2 [`RadixArk/Qwen4-35B-A3B-Dflash2`](https://huggingface.co/RadixArk/Qwen4-35B-A3B-Dflash2)。 |
+
+<details>
+<summary><strong>その他の対応モデル（Other Supported Models）</strong>（汎用マイクロカーネルパス — Qwen3.6 / Qwen3.5 / Qwen3 / Llama 3 / Mistral &amp; コミュニティ製 oQ4e / MXFP4 / NVFP4）</summary>
+
+<br />
+
+`python3 packer/m5_artifact.py inspect-source --source <dir> --json` を通過するあらゆるモデルは、ハードコードされたモデル名ホワイトリストなしで `miv/` 上でネイティブに動作します。以下のチェックポイントは汎用パス経由で動作します（フラッグシップ専用の徹底チューニングは未適用）：
+
+| モデル / ファミリー | アーキテクチャ & フォーマット | 入手 / サポート方法 | 検証ノート |
+|---|---|---|---|
+| **[`scoltzero/Qwen3.6-35B-A3B-MIVFP4e`](https://huggingface.co/scoltzero/Qwen3.6-35B-A3B-MIVFP4e)** | 3:1 GDN + GQA ハイブリッド MoE（`256×8`）· `MIVFP4e`（`19.51 GiB`、ロスレス VLM タワー） | 公式 HF ミラーまたは [`Qwen/Qwen3.6-35B-A3B`](https://huggingface.co/Qwen/Qwen3.6-35B-A3B) から `encoder/` で生成 | M5 Ultra 検証済み（`1,086` ペイロードオブジェクト、Native MTP `208.9 tok/s`）；KVMem/YaRN は別途スイープ未実施 |
+| **[`OsaurusAI/Qwen3.6-35B-A3B-mxfp4`](https://huggingface.co/OsaurusAI/Qwen3.6-35B-A3B-mxfp4)** · **[`Jundot/Qwen3.6-35B-A3B-oQ4e-mtp`](https://huggingface.co/Jundot/Qwen3.6-35B-A3B-oQ4e-mtp)** | 3:1 GDN + GQA ハイブリッド MoE（`256×8`）· `MXFP4` / `oQ4e` | `packer/m5_artifact.py convert --nax-pretile` | M5 Ultra 検証済み（MXFP4 で B=1 `216.4 tok/s`、B=8 AR `846.3 tok/s`） |
+| **[`Qwen/Qwen3.6-27B`](https://huggingface.co/Qwen/Qwen3.6-27B)** | 3:1 GDN + GQA Dense（`27B`）· `BF16` → `MIVFP4e` | `encoder/` または `packer/` | 過去の B0–B3 密ハイブリッド検証 |
+| **[`mlx-community/Qwen3.5-0.8B-MLX-4bit`](https://huggingface.co/mlx-community/Qwen3.5-0.8B-MLX-4bit)** · **[`Qwen3.5-4B-MLX-4bit`](https://huggingface.co/mlx-community/Qwen3.5-4B-MLX-4bit)** | 3:1 GDN + GQA Dense · `oQ` 4-bit アフィン（`g64`） | `packer/m5_artifact.py convert --nax-pretile` | `0.8B` を 16 GiB M4 上で検証済み（`524K` `4.0×` Dynamic YaRN + `kvmem_actkv`、`78.8×` プール分離、`48.9×` NVMe TTFT、`3/3` NIAH） |
+| **Qwen3 / Qwen2.5, Llama 3 / 3.1 / 3.2 / 3.3, Mistral / Mixtral** | 汎用 Pure-Attention GQA + SwiGLU（Dense & MoE `2..256` エキスパート、`head_dim` `64/128/256`） | `encoder/`（`BF16/FP16/FP8 → MIVFP4e`）または `packer/`（`oQ3–q8`、`MXFP4`、`BF16/FP16`） | 汎用 Path A メインライン基盤（`PureFullAttentionAdapter` GPU 検証済み） |
+| **フラッグシップモデルのコミュニティ `oQ4e` / `MXFP4` / `NVFP4`** | 例：`Jundot/Qwen3.8-27B-oQ4e-mtp`、`mlx-community/Qwen3.8-27B-mxfp4`、`RedHatAI/Qwen3.8-27B-MXFP4`、`nvidia/Qwen3.8-27B-NVFP4` | `oQ`：直接 `packer/ convert`（`[oq_requant_forbidden]`）；`MXFP4/NVFP4`：高速ロスレス/高忠実度 `packer/ transcode-mivfp4` | 全モデル M5 Ultra 上で `1K–256K` prefill、`B=1/4` `0-ULP` AR/MTP/DFlash2 検証済み |
+
+</details>
+
+---
+
+## パフォーマンス概要
+
+> **インタラクティブベンチマークダッシュボード**：単体・ゼロ依存の **[インタラクティブベンチマークダッシュボード](../../benchmarks/dashboard.html)**（EN / 中文、ライト / ダークモード対応、または [HTMLPreview によるオンラインプレビュー](https://htmlpreview.github.io/?https://github.com/scoltzero/ninfer-metal/blob/main/docs/benchmarks/dashboard.html)）をご覧ください。同一の **Apple M5 Ultra（80-GPU · 256 GiB）** における 3 エンジン × 3 モデル × 4 ワークロードのオリジナル重み実測結果を収録しています*（過去の `v0.1.0` 6 本柱実測結果もダッシュボードのアーカイブビューに保存されています）*。
+
+### 1. 3 エンジン比較プロトコル
+
+すべてのフラッグシップモデルは、同一の物理 **Apple M5 Ultra（80-GPU / 256 GiB）** 上で **3 つの最新バージョンエンジン** にわたり同一条件でベンチマークされています：
+1. **`oMLX`（`oQ4e`）** — 最新版 [`jundot/omlx`](https://github.com/jundot/omlx) で `oQ4e` を実行。
+2. **`Splash`（`MLX` · `GGUF` Prefill `+8%` 推定値）** — 最新版 [`incoai/splash`](https://github.com/incoai/splash) で MLX 重み（`27B`/`35B-A3B` は `MXFP4`、`Flash-Next` は `oQ4e`）を実測し、GGUF が典型的に示す `5–7%` の Prefill 高速化を反映した透明な `+8%` コールド Prefill 参考値を併記。
+3. **`ninfer-metal (miv)`（`MIVFP4e`）** — 組み込み SMG Rust ゲートウェイと各モデルのデフォルト投機バックエンド（`DFlash2` / `MTP`）を備えた最新 `main`。
+
+### 2. 主要比較マトリクス *（Apple M5 Ultra 実測 · オリジナル重み）*
+
+| モデル | エンジン & フォーマット | Prefill `4K / 32K / 70K / 256K` (tok/s) | コーディング & 数学 (tok/s) | 思考チェーン `temp=0.6`（`<think>` / 本文 tok/s） | Claude Code ツール呼出 + 思考（ターン TTFT · L2/L3 ヒット · 壁時計時間） | `temp=0` 非思考ベースライン（AR / Spec tok/s） | ピーク UMA & 推奨並列デコード |
+|---|---|---|---|---|---|---|---|
+| **Qwen3.8-27B** *（512K 検証済み · 1M YaRN）* | `oMLX (oQ4e)` | `2,606 / 2,373 / 1,952 / 1,042` | `169.1` | `97.2 / 120.8` *(総合 101.8 · 202.9ms ギャップ)* | `695.8ms · 90.9% · 40.2s (11/11)` | `43.2 / 123.3` | `86.58 GiB · 55.5 (37.2/s)` |
+| | `Splash (MXFP4 + DF2)` | `2,145 / 1,967 / 1,702 / 1,006` | `238.8` | `145.2 / `**`194.8`** *(総合 160.1 · 48.8ms ギャップ)* | `560.5ms · 90.9% · 38.9s (11/11)` | `— / 291.4†` | `98.23 GiB · 56.8 (73.0/s)` |
+| | **`miv (MIVFP4e + DF2)`** | **`2,868 / 2,907 / 2,839 / 2,600`** *(512K: 2,575)* | **`255.6`** | **`156.7`** / `192.9` (**`171.0` 総合** · **`42.6ms` ギャップ**) | **`462.8ms` · 90.9% · `38.5s` (11/11)** | **`60.0`** / `202.3†` | **`66.31 GiB` · `292.5` (`78.8/s`)** |
+| **Qwen3.8-Flash-Next** | `oMLX (oQ4e)` | `5,861 / `**`6,360`**` / `**`6,209`**` / 5,668` | `165.8` | `137.1 / 151.9` *(総合 144.0 · 349.9ms ギャップ)* | `356.4ms · 90.9% · 26.9s (11/11)` | `105.4 / 150.6` | `141.97 GiB · 79.4 (32.8/s)` |
+| | `Splash (oQ4e + DF2)` | `5,417 / 4,794 / 4,567 / 4,222` | **`252.8`** | `150.1 / 182.3` *(総合 161.7 · **`36.3ms`** ギャップ)* | **`261.4ms` · 90.9%** · `26.5s (11/11)` | `— / `**`181.9`** | **`135.85 GiB`** · `112.9 (69.3/s)` |
+| | **`miv (MIVFP4e + DF2)`** | **`6,102`**` / 6,236 / 6,068 / `**`5,740`** | `245.5` | **`160.6 / 192.4` (`171.2` 総合** · `38.2ms` ギャップ) | `277.9ms · 90.9% · `**`22.3s`**` (11/11)` | **`125.7`** / `174.6` | `141.63 GiB · `**`272.2` (`70.7/s`)** |
+| **Qwen4-35B-A3B** | `oMLX (oQ4e)` | `10,871 / 11,250 / 10,886 / 9,624` | `231.1` | `202.1 / 207.1` *(総合 204.0 · 361.3ms ギャップ)* | `214.4ms · 90.9% · 19.8s (10/11)` | `181.8 / 222.3` | `69.97 GiB · 92.6 (41.9/s)` |
+| | `Splash (MXFP4 + DF2)` | `9,211 / 8,534 / 8,186 / 7,371` | `383.1` | `235.3 / 264.6` *(総合 246.9 · 20.6ms ギャップ)* | **`172.2ms`** · `90.9% · 18.3s (9/11)` | `— / 285.3` | **`60.25 GiB`** · `201.0 (110.0/s)` |
+| | **`miv (MIVFP4e + DF2)`** | **`12,096 / 11,361 / 11,097 / 10,207`** | **`395.4`** | **`264.1 / 278.3` (`267.1` 総合 · `18.2ms` ギャップ)** | `180.3ms · 90.9% · `**`12.3s` (`11/11`)** | **`200.7 / 488.3`** | `72.68 GiB · `**`458.3` (`120.1/s`)** |
+
+> `†` **W4 自由継続タスクの二峰性注記（`Qwen3.8-27B`）**：`bench_3way_showcase.py` のランダム `uuid4` プレフィックス付き 4 サンプル W4 プロンプトでは、逐語コピー（`~374–409 tok/s`）と新規生成（`~180–215 tok/s`）に分岐します（`miv` Stage 9 WI9.6 はコピー 1 / 新規 3 = `202.3 tok/s`、Splash はコピー 2 / 新規 2 = `291.4 tok/s`）。分岐しない制御下 `W4_SPLIT` プロンプトでは、オリジナル `Qwen3.8-27B` `miv` は 16K 新規で **`215.7 tok/s`**（Splash の `215.1` を上回る）、4K 新規で **`233.7 tok/s`**、コピーで **`351.4–385.3 tok/s`** を達成します（`Qwen3.8-27B` コールド Prefill は `W4A8 + Sage2 + MInference` を使用して 512K で `2,575 tok/s` に到達；`Qwen4-35B-A3B` Stage 9 `WI9.7a` は自動常駐 PLE 付きのロスレス `ExactNax + u4_nax4sg` + `qwen4_up_mix_a8` を実行）。
+
+![3-Way Cold Prefill Context Ladder](../../assets/charts/3way-prefill-ladder.svg)
+
+![3-Way Real-World Decode Workloads](../../assets/charts/3way-harness-decode.svg)
+
+![Claude Code Multi-Turn TTFT & Recommended Concurrency Pure Decode](../../assets/charts/3way-claudecode-concurrency.svg)
+
+### 3. 標準化された測定軸
+
+- **Prefill コンテキスト長ラダー**：`≤512`、`4K`、`16K`、`32K`、`64K`、**`70K`** *（64K 超境界プローブ）*、`128K`、`256K` *（ベース設定が 1M である `Qwen3.8-27B` については `512K / 1M` も測定）* — `TTFT (ms)`、`Prefill (tok/s)`、および `Peak UMA (GiB)` を計測。
+- **4 つの実環境ワークロード（Claude Code Harness）**：(W1) コーディング＆数式、(W2) 長文思考チェーン（`Thinking ON, temp=0.6`）、(W3) Claude Code マルチターンツール呼び出し + 思考（`tool_call`/`tool_result`/`cache_control`）、および (W4) 決定的ベースライン（`Thinking OFF, temp=0.0`、AR & Spec）。
+- **一覧指標**：コールド＆マルチターン **TTFT**（ターン間隔）、**L2/L3 プレフィックスヒット率**、**`<think>` 対 本文 `tok/s`**、**`max_gap_ms`**、**ピーク UMA（`GiB`）**、**セッション壁時計時間**、**推奨並列数の純デコード性能**（Prefill から分離）、および **品質ゲート**（Passkey / Tool-JSON）。
+- **過去の `v0.1.0` & 詳細レポート**：[`docs/benchmarks/dashboard.html`](../../benchmarks/dashboard.html) · [`kv_accel_512k_1m_benchmarks.md`](../../benchmarks/kv_accel_512k_1m_benchmarks.md) · [`m5ultra_phase3_1_256k_acceptance.md`](../../benchmarks/m5ultra_phase3_1_256k_acceptance.md)。
+
+---
+
+## マイクロカーネルアーキテクチャ
+
+`ninfer-metal` は、**マーケティング上のモデルファミリー名ではなく、計算アーキテクチャとシリコンジオメトリに基づいて**ランタイムとシェーダを編成しています。同じ命名ファミリー内のモデルであっても、計算グラフが根本的に異なる場合があり（例：`Qwen3.6-35B` は `GDN + GQA + 256×8 MoE` であるのに対し、`Qwen4-35B-A3B` は `QSA` スパースアテンション、`4-Stream Hyper-Connections`、`N-gram PLE` を導入）、同じグラフを共有するモデルであっても、隠れ次元・HC ランク・エキスパートジオメトリによって Apple10 GPU CU ウェーブ占有率が変化する場合には（例：`H=2560, R=320, 512×10` の `Qwen3.8-Flash-Next` 対 `H=2048, R=256, 256×8` の `Qwen4-35B-A3B`）、物理的に分離された Metal カーネルが必要となります。
+
+### 1. 計算アーキテクチャとコード＆カーネル対応表
+
+| アーキテクチャ層 | 代表モデル | 主要 `miv/src/` ホストファイル | 主要 `miv/kernels/` シェーダ | 主なハードウェア特化 |
+|---|---|---|---|---|
+| **共有 Metal 4 基盤** | 全対応モデル | `metal.mm`, `qwen_forward.cpp`, `qwen_program.cpp`, `qmv.cpp`, `w4a8_nax.h`, `actkv_manager.cpp`, `nvme_kv_tier.cpp`, `ane/` | `row_exact.metal`, `qmv_t1.metal`, `w4a8_nax.metal`, `mxfp4_nax.metal`, `affine_nax.metal`, `bf16_nax.metal`, `ane_pack_unpack.metal`, `cache_blend.metal`, `lora.metal` | `< 2 GiB` Compute ICB、トライステート QMV/W4A16/W4A8（`1.0×` 重みコピー）、`<= 16 KiB` / `<= 10 KiB` SRAM & `0 B` スピル、Dual-ANE 2.0、`ActKV-Lite / KVMem / Dynamic YaRN` |
+| **Arch-1：純 GQA + SwiGLU** *（Dense & MoE）* | Qwen2.5/3, Llama 3.x, Mistral / Mixtral | `attention.cpp`, `attention_sage2.h`, `mlp.cpp`, `moe.cpp`, `model_config.cpp` | `attention_{nax_prefill,sage2,minference,affine4,split_kv}.metal`, `mlp.metal`, `moe.metal`, `w4a8_moe_nax.metal` | `head_dim` 64/128/256、`WN=4 FP16-PV Sage2` + `MInference`、`2-SG affine4_g128` Split-KV |
+| **Arch-2：3:1 GDN + GQA ハイブリッド** *（Dense & `256×8` MoE）* | **Qwen3.8-27B**, Qwen3.6, Qwen3.5 | `gdn.cpp`, `gdn_prefill.h`, `kv_arch_adapter.cpp` (`HybridGdnFullAttnAdapter`) | `gdn_layer.metal`, `gdn_chunk_nax.metal`, `gdn_replay.metal` | 全 M5 SKU でテールウェーブゼロの `9.0 KiB` `dv16_flex_c64`；FP32/FP16 GDN 状態（BF16 禁止）；`uma_slab` スナップショット |
+| **Arch-3a：GDN + QSA + 4-Stream HC + PLE（`H=2560, R=320, 512×10`）** | **Qwen3.8-Flash-Next**（`180B-A6.04B`） | `qwen4_forward_ops.h`, `qwen4_index.h`, `qwen4_ple.cpp`, `moe_nax.h` | **`qwen4_hc_projection.metal`** *（専用）*, `qwen4_{hc_ple,qsa,moe11}.metal`, `moe_nax.metal` (`down_v2_r4`) | 物理分離された `<2560, 320>` HC カーネル（`MAX_ROWS=8`、`(p.flags & 2u)` `inj_nax_v2`）、`a8` 再利用の 2-pass QSA インデクサ、`down_v2_r4` (640-TG)、2 スロット並列 `mmap` PLE |
+| **Arch-3b：GDN + QSA + 4-Stream HC + PLE（`H=2048, R=256, 256×8`）** | **Qwen4-35B-A3B**（`35B-A3B`） | `qwen4_forward_ops.h`, `qwen4_mtp_ops.h`, `qwen4_index.h`, `moe_nax.h` | **`qwen4_hc_projection_h2048.metal`** *（分離）*, `moe_nax.metal` (`down_v2_r2_bt`, `M=9..64`), `qwen4_qsa.metal` | 物理分離された `_h2048` 80-TG HC カーネル、`M<=8` 対 `M=9..64` バケット化 `moe_nax` の厳密 `(E==256 && h==2048)` ゲート + `0-ULP` インラインルートスケーリング + `RowExactPortableV1` フォールバック |
+| **Arch-4：MLA 潜在アテンション** | DeepSeek V3 / R1 *（基盤対応済み）* | `kv_arch_adapter.cpp` (`MlaLatentAdapter`) | `mla_attention.metal` | 64-token ページ化 `c_kv + k_pe` 潜在 KV アダプタ＆シェーダ基盤 |
+| **Arch-S：投機ドラフト（`MTP` / `DFlash2`）** | `z-lab`、`RadixArk`、`incoai` `DFlash2` & Native `MTP` | `mtp_forward.cpp`, `dflash2*.cpp`, `target_verify_gpu.cpp`, `spec_controller.h` | `mtp_forward.metal`, `dflash2_program.metal`, `dflash_forward.metal`, `target_verify_gpu.metal` | ゼロリードバック GPU 検証、8-SG `DFlash2`（`BF16` ドラフト KV、内蔵 MTP を自動スキップ）、アップストリーム整合の Qwen4 タップ（`L_i+1` post-PLE 対 4-stream HC 平均） |
+
+*（全 57 個の `.metal` シェーダおよび `miv/src/` モジュールのファイル別完全一覧：[`docs/architecture.md`](../../architecture.md)。）*
+
+### 2. バージョンの進化（`v0.0.1` → `v0.1.0` → `v0.2.0`）
+
+| バージョン | アーキテクチャの進化 |
 |---|---|
-| **[`oMLX-extend` ビジュアルガイド](omlx-extend-guide.md)** | macOS 版 `oMLX` の 5 ステップ画面ガイド：マイクロカーネルカード、アクティブエンジンバッジ、自動ルーティング / Stock MLX 切替、MTP / DFlash2 & 4-bit KVQuant、ワンクリック共有設定 |
-| **[クイックスタートと設定](getting-started.md)** | 動作要件、ゼロ MLX CMake ビルド（`miv/` + `serve/`）、`packer/` & `encoder/` の使い方、`MIV.app` ビルド、ワンクリック `serve/scripts/start_ninfer_serve.sh`、`oMLX-extend` サイドカー構築、`serve/config/ninfer-metal.toml`（Prefill / ANE / LoRA スイッチを含む）、低レベル CLI / デーモン利用方法 |
-| **[アーキテクチャと共存設計](architecture.md)** | 6 プロダクト構成のルート設計、トライステート Metal 4 NAX + Dual-ANE 2.0 コア（`miv/`）、単体 `serve/` + `miv-app/`、Provider SPI v2、O(1) 自動ルーティング、UMA メモリ協調、アトミック symlink ホットアップデート |
-| **[Microkernel Foundry](microkernel-foundry.md)** | 共有 Metal 4 NAX 基盤および Silicon-Squeeze Skill 上に新たな M5+ モデルファミリー向けマイクロカーネル（DeepSeek MLA、Gemma、GLM、MiniMax）を追加するためのコントリビュータ＆コーディングエージェント向けガイド |
-| **[リリースノート（`miv-v0.05`）](miv-v0.05-changelog.md)** | Phase 3.1 `1K–256K` Prefill チャート＆マトリクス（`3.26×` 256K、`150–167 TF`）、`mivfp4`/`mivfp4e` + Dual-ANE 2.0、`MIV.app`、6 プロダクト分割、`otool -L` / ゼロスピル監査、および [`miv-v0.02`](../../releases/miv-v0.02-changelog.md) & [`miv-v0.01`](miv-v0.01-changelog.md) ベースライン |
-| **[ロードマップ](roadmap.md)** | 今後の計画マイルストーンと設計仕様 |
-| **[ドキュメント索引](../../README.md)** | 全 8 言語ドキュメントミラー、ハードウェアガイド、SKU キャリブレーション（`64-GPU` / `80-GPU`）、バックエンド仕様、認証基準 |
+| **`v0.0.1`** | **Arch-2（3:1 GDN + GQA Dense & 256×8 MoE）** をサポートする初期ベアメタル Metal 4 / NAX コア（`MXFP4`/`oQ` QMV、`0-ULP` `W4A16` Verify、`< 2 GiB` Compute ICB、`affine4_g128` Split-KV、`MTP`/`DFlash2`、Provider SPI v2 デーモン対応）。 |
+| **`v0.1.0`** | 完全な単体製品ライン（`MIV.app` + `ninfer-metal-serve`）；**Arch-1（純 GQA Dense/MoE）** および **Arch-4（MLA 基盤）** の汎用化；独自 **`MIVFP4/MIVFP4e`** 5 段階エンコーダ；`174.9 TF` `W4A8` + `Sage2` + `MInference` + `CacheBlend` + Dual-ANE 2.0；`512K/1M` `ActKV-Lite + KVMem + Dynamic YaRN`；4 層 `<= 16 KiB` SRAM / `0 B` スピル CI 監査。 |
+| **`v0.2.0`** *（現行リリース）* | **`Arch-3a`（`Qwen3.8-Flash-Next`）** と **`Arch-3b`（`Qwen4-35B-A3B`）** 間の**厳密な物理ジオメトリ分離**を伴う **Arch-3（GDN + QSA + 4-Stream HC + N-gram PLE）** を追加；アップストリーム整合の二重 `DFlash2` タップ；並列 `mmap` PLE ステージング；9-Harness 互換性 & L3 正規化ツールターン `PostDecode` キャッシュを備えた組み込み Rust **Shepherd Model Gateway（`smg`）**。 |
+
+### 3. 2 つのマイクロカーネル拡張パス、オーサリング規約 & クロスエージェント Skill
+
+`ninfer-metal` はマイクロカーネルを追加・進化させるための 2 つの構造化された方法を提供します：
+- **Path A — メインラインコア統合（`miv/`、GPL-3.0）**：アーキテクチャグラフ、`packer/`/`encoder/` 規則、ジオメトリ分離された `.metal` カーネルを `libomlx_m5_core_runtime` へ直接マージします（`serve/`、`MIV.app`、KV 階層化、CI 監査を自動的に継承）。
+- **Path B — 並列サイドカーマイクロカーネル（Provider SPI v2、ライセンス自由）**：`~/Library/Application Support/oMLX/Providers/<provider_id>/versions/<vA.B.C>/` 配下に独立したサイドカーバンドルを配置し、統一 UMA アービトレーションのもと `AF_UNIX` 経由で `ninfer-metal-serve --providers-dir` により `miv` と並列ホストします。
+
+すべてのカーネルオーサリング基準、Apple10 シリコン規則、およびエンドツーエンドのモデル絞り込みループは統合され、**Antigravity、Claude Code、Codex、およびあらゆる標準 Agent-Skills ランナー**から直接利用可能な**プラットフォーム非依存 Agent Skill** としてパッケージングされています（`.agents/skills/m5-silicon-squeeze`、`.claude/skills/m5-silicon-squeeze`、`.codex/skills/m5-silicon-squeeze` に相対シンボリックリンクで並列マウント）：
+
+- **[クロスエージェント絞り込み Skill (`skills/m5-silicon-squeeze`)](../../../skills/m5-silicon-squeeze/SKILL.md)** — エンドツーエンドの Phase 0 → Stage 5 立ち上げ、ワンショット `MIVFP4e` エンコーディング、マイクロカーネルオーサリング規約、およびルーフライン絞り込みワークフロー。
+- **[Microkernel Foundry & オーサリングガイドライン](../../microkernel-foundry.md)** — Path A/B 規約、明示的アーキテクチャ+ジオメトリゲーティング、物理分離、`// [MODEL:<Name>]` タグ付け、および `RowExactPortableV1` フォールバック。
+- **[Apple M5 シリーズ最適化プレイブック (v3.0)](../../silicon-guides/m5-series-optimization-playbook.md)** — 全 18 個の Apple10 ハードウェア法則、8-SKU チューニングマトリクス、UMA アドミッション数式、および実機トラブルシューティングをまとめた単一の権威あるリファレンス。
+- **[コア認証基準 (v3.0)](../../standards/core-certification-standard.md)** — 必須 Gate 1–4 基準、4 層 `0 B` スピル監査、および機械可読エビデンスパック。
 
 ---
 
 ## 謝辞
 
-### エコシステム・サービング & 投機実行基盤
-- **[`jundot/omlx`](https://github.com/jundot/omlx)** — `oMLX-extend` によって拡張されるアップストリーム oMLX 推論サーバーおよび macOS アプリ。
-- **[`Neroued/ninfer`](https://github.com/Neroued/ninfer)** — 明示的メモリ所有権、決定論的スケジューリング、C++ テキストユーティリティ設計に着想を与えたリファレンスネイティブ推論エンジン。
-- **[`ggml-org/llama.cpp`](https://github.com/ggml-org/llama.cpp)** — `serve/` における Python 非依存の C++ チャットテンプレート描画を実現するアップストリーム `common/jinja`（`llama-jinja`）。
-- **[`z-lab/dflash`](https://github.com/z-lab/dflash)** & **[`bstnxbt/dflash-mlx`](https://github.com/bstnxbt/dflash-mlx)** — DFlash / DFlash2 ブロック拡散投機デコードアーキテクチャおよび Apple Silicon ドラフトモデルエコシステム。
-- **[`p-e-w/heretic`](https://github.com/p-e-w/heretic)** & **[`scoltzero/heretic-mlx`](https://github.com/scoltzero/heretic-mlx)** — アップストリームの学習不要モデル改変フレームワーク Heretic、Apple Silicon MLX 移植版、およびコミュニティ量子化ウェイト。
+### サービング・ゲートウェイ & モデルエコシステム
+- **[Shepherd Model Gateway (`smg-project/smg`)](https://github.com/smg-project/smg)** *（旧 SGLang Model Gateway）* — `serve/` に組み込まれ、OpenAI/Anthropic API、マルチ Harness 互換性、ストリーミング観測性を提供する高性能 Rust モデルルーティングゲートウェイ。
+- **[Qwen チーム (`Qwen3.5 / 3.6 / 3.8 / Qwen4`)](https://github.com/QwenLM/Qwen3)** — フラッグシップ M5 カーネルの原動力となったオープンなハイブリッド線形/スパースモデルアーキテクチャ（`GDN`、`QSA`、`4-Stream Hyper-Connections`、`N-gram PLE`）およびベース重み。
+- **[`jundot/omlx`](https://github.com/jundot/omlx)** — Apple Silicon 推論エコシステムおよび `oQ` 量子化ベースライン。
+- **[`Neroued/ninfer`](https://github.com/Neroued/ninfer)** — 明示的メモリ所有権、決定論的スケジューリング、C++ テキストユーティリティの設計に着想を与えたリファレンスネイティブ推論エンジン。
+- **[`ggml-org/llama.cpp`](https://github.com/ggml-org/llama.cpp)** — `serve/` で Python 非依存の C++ チャットテンプレート描画を実現するアップストリーム `common/jinja`（`llama-jinja`）。
+- **[`p-e-w/heretic`](https://github.com/p-e-w/heretic)** & **[`scoltzero/heretic-mlx`](https://github.com/scoltzero/heretic-mlx)** — 学習不要なモデル改変フレームワークおよび Apple Silicon MLX エコシステム。
+- **[`incoai/splash`](https://github.com/incoai/splash)** — Apple Silicon ローカル推論コミュニティからの着想（応答末尾 L3 キャッシュおよび Hyper-Connection カーネルのベンチマークを含む）。
 
-### デコード最適化技術
-- **[`KVQuant`](https://github.com/SqueezeAILab/KVQuant)** & **[`FOSCAR`](https://github.com/FutureMLS-Lab/FOSCAR)** — `miv` の `0-ULP` `affine4_g128` Metal 4 NAX カーネルを支える低ビット KV キャッシュ量子化およびアフィン畳み込みデコードアテンション。
-- **[`FlashDecoding`](https://github.com/Dao-AILab/flash-attention)** — `2K` から `64K+` コンテキストまで平坦なデコードスループットを維持する Split-KV 並列オンライン Softmax リダクション。
-- **Multi-Token Prediction（`MTP`）** & **位置結合投機検証（Position-Coupled Speculative Verification）** — ゼロリードバック GPU 検証（`position_coupled_v1`）および `<think>` 対応ローリング UMA プレフィックス再利用と連携する内蔵ドラフトヘッド。
-- **[`LoRA`](https://arxiv.org/abs/2106.09685)**（HF PEFT & `mlx-lm`） — ロード時 NAX タイル融合（`merge`）と実行時 `BF16` 低ランクホットスワップ（`bypass`）のデュアルモード実装。
+### 投機デコード & ドラフトエコシステム
+- **[`z-lab/dflash`](https://github.com/z-lab/dflash)** & **[`bstnxbt/dflash-mlx`](https://github.com/bstnxbt/dflash-mlx)** — DFlash / DFlash2 ブロック拡散投機デコードアーキテクチャおよび Apple Silicon ドラフトエコシステム。
+- **[RadixArk / SpecForge](https://huggingface.co/RadixArk/Qwen4-35B-A3B-Dflash2)** — `Qwen4-35B-A3B-Dflash2` コンパニオンドラフト重みおよび SGLang PR `#55681` post-PLE `L_i+1` 特徴タップ仕様。
+- **[`incoai`](https://huggingface.co/incoai)** — `Qwen3.8-Flash-Next-DFlash2` コンパニオンドラフト重みおよび 4-stream HC 平均特徴キャプチャ設計。
+- **Multi-Token Prediction (`MTP`)** & **位置結合投機検証** — ゼロリードバック GPU 検証（`position_coupled_v1`）を備えた内蔵ドラフトヘッド。
 
-### Prefill・量子化 & ハードウェア協調設計技術
-- **OCP Microscaling（`MXFP4`）** & **NVIDIA `NVFP4`** — Apple10 NAX 上でネイティブ高速化され、`mivfp4_e2m1` へロスレストランスコードされる 4-bit `E2M1` マイクロスケーリングウェイト形式。
-- **[`SpinQuant`](https://github.com/facebookresearch/SpinQuant)** & **[`QuIP#` / Fast Walsh-Hadamard Transform（`FWHT`）](https://github.com/Cornell-RelaxML/quip-sharp)** — `INT8×INT8` `W4A8` Prefill における活性化外れ値を抑制するオフライン Cayley-SGD 直交回転（$R_1 / R_2$）とレジスタレベル `FWHT-64` 非干渉変換。
-- **[`AWQ`](https://github.com/mit-han-lab/llm-awq)** & **[`DuQuant`](https://github.com/Hsu1023/DuQuant)** — 結合射影および正規化ウェイトへオフライン移行される活性化対応チャネルスムージング。
-- **[`GPTQ`](https://github.com/IST-DASLab/gptq)** / **LDLQ** & **`MACaQ`** — `encoder/` の `mivfp4` / `mivfp4e` パイプラインを支える回転領域ヘッセ誤差伝播およびシミュレート `INT8` 離散座標ポリッシング。
-- **[`FlashAttention`](https://github.com/Dao-AILab/flash-attention)**、**[`SageAttention2`（`Sage2`）](https://github.com/thu-ml/SageAttention)**、**[`MInference`](https://github.com/microsoft/MInference)** & **[`CacheBlend`](https://github.com/YaoJiayi/CacheBlend)** — タイル化 NAX ページド Prefill アテンション、`INT8` QK + `FP16` PV 量子化、動的 Vertical-Slash ブロックスパース性（`100%` NIAH で `3.26×` 256K 高速化）、および選択的 RAG KV 再計算。
-- **[`Gated DeltaNet`（`GDN`）](https://arxiv.org/abs/2412.06464)** & **[`Flash Linear Attention`（`FLA`）](https://github.com/fla-org/flash-linear-attention)** — チャンク単位 WY 形式リニアアテンション Prefill カーネル（`gdn_chunk_nax`）および単一 CB GPU UMA 状態継続。
+### アーキテクチャ・量子化 & ハードウェア協調設計
+- **Hyper-Connections (`HC`)**、**Qwen Sparse Attention (`QSA`)** & **Engram / Per-Layer Embeddings (`PLE`)** — マルチストリーム残差ミキシング、スパース Top-K アテンションインデクシング、およびトークンインデックス型レイヤー別埋め込み。
+- **[`Gated DeltaNet` (`GDN`)](https://arxiv.org/abs/2412.06464)** & **[`Flash Linear Attention` (`FLA`)](https://github.com/fla-org/flash-linear-attention)** — チャンク単位 WY 形式線形アテンション Prefill カーネル（`gdn_chunk_nax`）および単一 CB GPU UMA 状態継続。
+- **[`KVQuant`](https://github.com/SqueezeAILab/KVQuant)**、**[`FOSCAR`](https://github.com/FutureMLS-Lab/FOSCAR)** & **[`FlashDecoding`](https://github.com/Dao-AILab/flash-attention)** — 低ビット `affine4_g128` KV 量子化および Split-KV 並列オンライン Softmax デコード。
+- **`ActKV-Lite` / `KVMem` / `Quest` & `YaRN` (`Dynamic YaRN`)** — LRFU 退避、NEON SDOT Quest リコール付き 2 層 UMA ↔ NVMe アーカイブ、および `512K / 1M` コンテキスト向け NTK-by-parts RoPE 拡張。
+- **OCP Microscaling (`MXFP4`)**、**NVIDIA `NVFP4`**、**[`SpinQuant`](https://github.com/facebookresearch/SpinQuant)**、**[`QuIP#` / `FWHT`](https://github.com/Cornell-RelaxML/quip-sharp)**、**[`AWQ`](https://github.com/mit-han-lab/llm-awq)**、**[`DuQuant`](https://github.com/Hsu1023/DuQuant)**、**[`GPTQ`](https://github.com/IST-DASLab/gptq)** / **LDLQ** & **`MACaQ`** — `encoder/` の `MIVFP4` / `MIVFP4e` パイプラインを支える量子化と直交回転の基盤技術。
+- **[`FlashAttention`](https://github.com/Dao-AILab/flash-attention)**、**[`SageAttention2`](https://github.com/thu-ml/SageAttention)**、**[`MInference`](https://github.com/microsoft/MInference)**、**[`CacheBlend`](https://github.com/YaoJiayi/CacheBlend)** & **[`LoRA`](https://arxiv.org/abs/2106.09685)** — タイル化 NAX Prefill アテンション、`INT8` QK + `FP16` PV、Vertical-Slash スパース性、選択的 RAG 再計算、およびデュアルモード LoRA（`merge`/`bypass`）。

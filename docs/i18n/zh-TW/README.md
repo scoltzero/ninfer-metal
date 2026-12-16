@@ -3,15 +3,15 @@
 <h1 align="center">ninfer-metal</h1>
 
 <p align="center">
-  <strong>鎖定 Apple M5+ 的原生 Metal 4 NAX、Compute ICB 與 Dual-ANE 大型語言模型推論套件（核心代號 <code>miv</code>）</strong>
+  <strong>專為 Apple M5 系列打造的純 Metal 4 / NAX 推論引擎，依模型架構量身訂製。</strong>
 </p>
 
 <p align="center">
   <a href="https://github.com/scoltzero/ninfer-metal/stargazers"><img src="https://img.shields.io/github/stars/scoltzero/ninfer-metal?style=flat-square&logo=github" alt="GitHub Stars" /></a>
   <a href="https://github.com/scoltzero/ninfer-metal/releases"><img src="https://img.shields.io/github/downloads/scoltzero/ninfer-metal/total?style=flat-square" alt="GitHub Downloads" /></a>
-  <a href="miv-v0.05-changelog.md"><img src="https://img.shields.io/badge/release-miv--v0.05-264742?style=flat-square" alt="Latest Release miv-v0.05" /></a>
-  <img src="https://img.shields.io/badge/platform-Apple%20M5%2B%20%C2%B7%20macOS%2027%2B-18181b?style=flat-square" alt="Platform Apple M5+ macOS 27+" />
-  <img src="https://img.shields.io/badge/backend-Metal%204%20NAX%20%2B%20Dual--ANE-4b6268?style=flat-square" alt="Backend Metal 4 NAX + Dual-ANE" />
+  <a href="https://github.com/scoltzero/ninfer-metal/releases/tag/v0.2.0"><img src="https://img.shields.io/badge/release-v0.2.0-264742?style=flat-square" alt="Latest Release v0.2.0" /></a>
+  <img src="https://img.shields.io/badge/platform-Apple%20M5%20Series%20%C2%B7%20macOS%2027%2B-18181b?style=flat-square" alt="Platform Apple M5 Series macOS 27+" />
+  <img src="https://img.shields.io/badge/backend-Pure%20Metal%204%20%2F%20NAX%20%2B%20Dual--ANE-4b6268?style=flat-square" alt="Backend Pure Metal 4 / NAX + Dual-ANE" />
   <a href="../../../LICENSE"><img src="https://img.shields.io/badge/License-GPLv3-52525b.svg?style=flat-square" alt="License GPL-3.0" /></a>
 </p>
 
@@ -23,160 +23,192 @@
 
 ---
 
-**`ninfer-metal`** 是純 C++20 / Objective-C++ / Metal 4 大型語言模型推論套件，鎖定配備硬體 **Neural Accelerators (NAX)**、**Compute ICB** 與 **Dual-ANE** 的 Apple Silicon 晶片（`M5 / M5 Pro / M5 Max / M5 Ultra`，`MTLGPUFamilyApple10+`，`macOS 27+`）。
+**`ninfer-metal`**（核心代號 **`miv`**）是一款針對 **Apple M5 系列**（`M5 / M5 Pro / M5 Max / M5 Ultra`，`MTLGPUFamilyApple10+`，`macOS 27+`）打造的零 Python、零 MLX 本地端大型語言模型推論引擎，以純 C++20、Objective-C++ 與 **Metal 4 / NAX** 撰寫。不同於把所有模型強行塞進單一通用算子路徑的做法，`miv` 將自研 **`MIVFP4e`** 權重編碼與按計算架構及幾何規格專屬設計的 Metal 4 微核心深度整合，將 Apple Silicon 推向其物理頻寬與算力天花板。
 
-- **零 Python，零 MLX 執行期（`miv/` + `serve/`）**：輸出潔淨的 Mach-O 二進位檔（`ninfer-metal-serve`、`mseries_backendd`、`m5rt_runner` 與硬體校準探針）及預先編譯 Metal 4 `.metallib` 著色器，僅連結 Apple 系統框架——在未安裝 Xcode、Python 或 Homebrew 動態函式庫的潔淨 Mac 上即可直接執行。
-- **獨立 macOS 桌面應用程式（`miv-app/`，已實作）**：原生 SwiftUI **`MIV.app`** 現已完整落地，內建隨附的 `ninfer-metal-serve` 引擎與根路徑 `/` 網頁主控台，整合模型下載、`oQ` 與 `MIVFP4`/`MIVFP4e` 量化工作台、16 項沙盒準確率／上下文基準評測及一鍵用戶端介接，無需安裝 oMLX 或系統 Python 即可獨立建置與執行。
-- **獨立 OpenAI 伺服器（`serve/`）**：單一二進位檔 C++20 伺服器（`ninfer-metal-serve`），在同一 HTTP/SSE 連接埠平行託管程序內 `miv` 與路徑 B SPI v2 微核心（`/v1/chat/completions`、`/v1/completions`、`/v1/models`、`/health`、`/metrics`），內建 C++ BPE 分詞器、Jinja 聊天範本、`<think>` `reasoning_content` 拆分與 Qwen XML/JSON `<tool_call>` 解析。
-- **單副本三態 NAX 引擎與 `256K` 預填堆疊**：離線 `.miv` v2/v2.1 權重一次常駐（檔案體積 `1.0×`），自適應直通 `M=1..2` 合併 `SIMD QMV` 解碼、`M=4..16` `0-ULP` `W4A16` 推測驗證（`Native MTP` / `DFlash2`）與 `M>=32` `INT8×INT8` `W4A8` NAX 預填（`150–167 TF`，`0 B` 暫存器溢位）+ `Sage2` + `MInference` + `CacheBlend` + Dual-ANE 2.0，配套 `affine4_g128` KV 快取、`<think>` 跨輪滾動 UMA 前綴重用及雙模 LoRA（`merge`/`bypass`）。
-- **`oMLX-extend` 即插即用共存（`omlx-extend/` + `omlx/`）**：基於上游 `jundot/omlx`（`v0.8.4`）透過 AF_UNIX Provider SPI v2 Sidecar 接入 **`miv 核心後端`**——已適配 `.miv` 模型以 O(1) 自動路由，未適配模型維持原版 MLX 執行不變，Sidecar 與 MLX 在同一記憶體上限下共享 UMA。
+- **零依賴裸金屬核心（`miv/`）**：原生 Mach-O 執行檔與預編譯 Metal 4 `.metallib` 著色器僅連結 Apple 系統框架——執行期零 Python、零 MLX、零 Xcode、零 Homebrew 依賴。
+- **依架構與幾何量身打造的微核心**：按計算架構與幾何物理隔離的 Metal 4 NAX、Compute ICB 與 Dual-ANE 微核心（`SIMD QMV`、`0-ULP` Verify、`INT8×INT8 W4A8`、`GDN`、`QSA`、`4-Stream HC`、`PLE`），全面維持所有 `.metallib` `0 B` AGX 暫存器溢出（register spill）。
+- **自研 `MIVFP4e` 格式（`encoder/` + `packer/`）**：軟硬協同 5 階段離線量化（SpinQuant + AWQ + FWHT-64 + GPTQ + Simulated-A8 MACaQ），以單一 `1.0×` 常駐權重副本同時供應解碼、推測驗證與預填（prefill）。
+- **內嵌 Rust SMG 閘道器（`serve/`）**：由 Shepherd Model Gateway（`smg`）驅動的生產級 OpenAI 與 Anthropic HTTP/SSE 伺服器，支援 9 大 Agent Harness 相容性（Claude Code、Codex 等）以及統一 L3 標準工具輪次 `PostDecode` 快取。
+- **超長上下文與分層統一記憶體**：支援 `affine4_g128` KV、滾動式前綴快取、按需 SSD `mmap` PLE 卸載，以及最高延伸至 `1M` tokens 的 `ActKV-Lite + KVMem + Dynamic YaRN` 兩層 UMA/NVMe 上下文擴展。
+- **獨立 macOS 桌面應用程式（`miv-app/`）**：原生 SwiftUI **`MIV.app`**，整合 `ninfer-metal-serve`、離線網頁控制台、一鍵 `MIVFP4e` 量化工作室、`256K/512K/1M` KV 預設檔與用戶端 Harness 設定產生器。
 
-### 儲存庫產物目錄劃分（根目錄 6 大獨立產物）
-
-| 目錄 | 產物 | 職責 |
+| 目錄 | 交付物 | 職責 |
 |---|---|---|
-| [`miv/`](../../../miv/) | **MIV 核心** | 純 C++20 / ObjC++ / Metal 4 NAX 與 Dual-ANE 推論核心函式庫（`libomlx_m5_core_runtime.a`）、`.metallib` 著色器、`mseries_backendd` SPI v2 常駐程式與 `m5rt_runner` |
-| [`serve/`](../../../serve/) | **獨立伺服器** | 原生 C++20 OpenAI HTTP/SSE 伺服器（`ninfer-metal-serve`）、內嵌網頁主控台（`/`）、共用組態 `ninfer-metal.toml` 與一鍵腳本 `start_ninfer_serve.sh` |
-| [`packer/`](../../../packer/) | **打包器與檢測器** | `.miv` v2/v2.1 容器打包、離線 NAX 預先重排與 `< 5 ms` 雙層模型相容性檢測器（`m5_artifact.py`） |
-| [`encoder/`](../../../encoder/) | **編碼器（`MIVFP4/e`）** | 軟硬協同五級離線量化校準器（SpinQuant + AWQ + FWHT-64 + GPTQ/LDLQ + Simulated-A8 MACaQ）與 `MXFP4`/`NVFP4` 無損轉碼器（`m5_mivfp4_quantize.py`） |
-| [`miv-app/`](../../../miv-app/) | **MIV 獨立 App** | 原生 SwiftUI macOS 桌面應用程式（`MIV.app`），內嵌引擎、模型工具、量化工作台與評測套件 |
-| [`omlx-extend/`](../../../omlx-extend/) | **`oMLX-extend` 擴充層** | 輕量 Provider SPI v2 擴充層、上游 `jundot/omlx`（`omlx/`）三方同步腳本、DMG 打包與微核心註冊表 |
-
----
-
-## 效能一覽
-
-![單流解碼與 0-ULP 推測加速](../../assets/charts/decode-speedup.svg)
-
-![1K 至 256K 冷預填吞吐量與 256K 首字延遲加速](../../assets/charts/prefill-scaling.svg)
-
-![多使用者並發擴展聚合吞吐量](../../assets/charts/concurrency-scaling.svg)
-
-以上數據全數實測於實體 Apple M5 Ultra（`80-GPU / 256 GiB` 與 `64-GPU / 96 GiB`）隔離潔淨子程序：
-- **解碼與 `0-ULP` 推測加速**：`Qwen3.8-27B` 達 **`186.74 tok/s`**（`DFlash2`，`2.89×` AR）與 **`140.48 tok/s`**（`Native MTP`，較原版 oMLX 提升 `+36.0%`）；`Qwen3.6-35B-A3B` 純 AR 達 **`216.44 tok/s`**（`+23.7%`）、`B=8` 達 **`846.29 tok/s`**（`+52.6%`）；`27B` `B=4` `DFlash2` 達 **`500.57 tok/s`**（`3.37×–3.83×` oMLX）。
-- **`1K–256K` 冷預填加速（Phase 3.1 實機驗收）**：`W4A8 + Sage2 + MInference` 在 `32K` 下持續輸出 **`2,832 tok/s`**（`oQ4e`）/ **`2,715 tok/s`**（`MXFP4`），`256K` 全量冷預填僅需 **`106.7 秒`（`2,457 tok/s`）/ `110.5 秒`（`2,371 tok/s`）**——較 `v0.03 BF16` 提速 **`3.20×–3.26×`**，全矩陣 **`192/192`（`100%`）多針 NIAH** 通過，2,656 個稽核 PSO 維持 **`0 B` 暫存器溢位**。
-- 全部五張圖表（含 `64K` 穩定性與多輪滾動 UMA 記憶體曲線）及完整實測表見 **[`miv-v0.05` 發行說明](miv-v0.05-changelog.md)** 與 **[Phase 3.1 `1K–256K` 驗收矩陣](../../benchmarks/m5ultra_phase3_1_256k_acceptance.md)**。
-
----
-
-## 支援的模型、打包器、編碼器與微核心
-
-### 1. 打包器與自動檢測器（[`packer/m5_artifact.py`](../../../packer/README.md)）
-
-對任意模型目錄，內建 **O(1) 雙層相容性檢測器**（`inspect-source`，`< 5 ms` 僅讀取 `config.json` 與 `.safetensors` 標頭中繼資料，不載入權重本體）可直接判定**能不能用**並輸出精準原因：
-- **Layer 1（計算圖拓撲閘控）**：自動校驗模型架構、`head_dim`、GDN / GQA 幾何、MoE 專家數與 top-k、是否存在 `q_norm`/`k_norm` 與注意力輸出閘控、是否共享詞表（tied `lm_head`）。
-- **Layer 2（逐張量量化重排規劃）**：核驗每個權重張量的量化格式，自動剝離 VLM 非文字分支（`visual.*`、`vision_tower.*`、`audio_tower.*` 等），對暫不支援的方案（如 MLA 或 AWQ/GPTQ `.qweight`）回傳精確 `blocker_code`。
-
-| 來源權重家族 | 支援打包與重排的格式 | 輸出 `.miv` v2/v2.1 NAX 排布 | 說明 |
-|---|---|---|---|
-| **`oQ` Affine 系列** | `q3`、`q4`、`q5`、`q6`、`q8`（`g64` / `g128`，含混合精度 `oQ4e` 與 `affine8`） | `oq_nax_lane_g64_v2` / `oq_nax_lane_g128_v2`（相容 `oq_nax_tiled_g64_v1`） | 零執行期重排；原生支援 `161–167 TF` `W4A8` 預填與精確 `W4A16` 解碼 |
-| **`MXFP4` 系列** | MLX `MXFP4` 與 `compressed-tensors` `mxfp4-pack-quantized`（`E2M1 × UE8M0`，`g32`） | `mx_nax_tiled_bk128_v1`（亦支援秒級無損轉碼為 `mivfp4_e2m1`） | 原生 `150–155 TF` `W4A8` 預填與 `0-ULP` 解碼；支援逐層 `MXFP4 + affine8` 混排 |
-| **原生全精度系列** | `BF16`、`FP16`（及逐層混排的 `BF16`/`FP16` + 量化權重） | `direct_bf16_v1` / `direct_f16_v1` | 原樣無損打包，適用於全精度模型與 `DFlash2` 草稿模型 |
-| **原生 `MIVFP4` / `MIVFP4e`** | `mivfp4_e2m1_g64_s16_v1`、`mivfp4_gauss_g64_s16_v1`（`+ q8_lane_v2`） | `mivfp4_nax_lane_g64_v2` / `mivfp4_expert_nax_lane_g64_v2` | 單副本 `4.50 bpw` / `~4.7 bpw`，64 對齊 Pad-on-Pack，零活化總和 `ra` 開銷 |
-| **配套推測模型** | `DFlash2DraftModel`（`BF16`）、嵌入式 `MTP` 頭 | 原生 `.miv`（`extract-mtp` / `bundle-mtp`） | 與主模型聯動打包重排 |
-
-### 2. 編碼器與來源權重轉換策略（[`encoder/m5_mivfp4_quantize.py`](../../../encoder/README.md)）
-
-編碼器內建來源格式防呆分類器（`classify_mivfp4_source`），對市面上常見權重執行分流轉換與保護：
-
-| 來源權重格式 | 編碼器策略 | 目標產物 | 說明 |
-|---|---|---|---|
-| **`MXFP4` / `NVFP4`** | **秒級無損／高保真轉換**（`transcode-mivfp4`） | `mivfp4_e2m1_g64_s16_v1`（`4.50 bpw`） | `G=16` 子縮放整數折疊：`MXFP4` `>99.8%` 區塊 `0-ULP` 無損直轉，`NVFP4`（`g16 E4M3`）高保真直轉 |
-| **`oQ` 系列（`oQ3–oQ8` / `oQ4e`）** | **嚴禁二次轉換**（`[oq_requant_forbidden]`） | **建議直接走 `packer/` 原生 `miv` 重排**（`oq_nax_lane_g64_v2`） | 現成 `oQ` 權重已在 `miv/` 原生跑出 `161–167 TF` `INT8×INT8`；UI 與預設 CLI 強制攔截二次有損轉 4-bit（僅允許作為量化全精度模型時省 4 倍記憶體的輔助敏感度參考） |
-| **`BF16` / `FP16` / `FP8`** | **五級硬體協同量化重排**（`BF16`/`FP16` 亦可經 `packer/` 無損重排） | `mivfp4`（`4.50 bpw` 高斯格點）或 `mivfp4e`（`~4.7 bpw`，敏感層同構 `q8_lane_v2`） | 離線 SpinQuant $R_1/R_2$（同步正交吸收 `DFlash2.fc` / `MTP.fc`）→ AWQ/DuQuant 通道平滑 → Pad-on-Pack 64 對齊 + `FWHT-64` → 旋轉域 GPTQ/LDLQ → Simulated-A8 `MACaQ` 閉迴路微調 |
-
-### 3. `miv` 核心目前支援的模型種類與家族
-
-`miv/` 核心已取消固定 `model_type` 白名單，凡通過 `packer/m5_artifact.py inspect-source` 與 `QwenForward::supports_config` 校驗的模型皆可原生執行：
-
-| 模型家族 / 拓撲 | 支援規格與幾何特性 | 支援權重格式 | 接入模式 | 署名 / 來源 |
-|---|---|---|---|---|
-| **Qwen3.5 / 3.6 / 3.8 混合架構 Dense**（`gdn_hybrid_gqa`） | `0.8B – 27B`，3:1 GDN + GQA，支援 `Native MTP` / `DFlash2` 與 VLM 文字自動剝離 | `MIVFP4/e`、`MXFP4`、`oQ3–q8`、`BF16/FP16` | 路徑 A（主線） | `ninfer-metal` 核心 |
-| **Qwen3.5 / 3.6 / 3.8 混合架構 MoE**（`gdn_hybrid_gqa` + MoE） | `35B-A3B`、`122B-A10B`（`256×8` + 共享專家），支援 `DFlash2` / `MTP` | `MIVFP4/e`、`MXFP4`、`oQ3–q8`、`BF16/FP16` | 路徑 A（主線） | `ninfer-metal` 核心 |
-| **通用純注意力 GQA + SwiGLU 家族**（`pure_gqa_swiglu`） | Dense 與 MoE（`2..256` 專家、`top-1..8`、選用共享專家），涵蓋 **Qwen2.5 / Qwen3、Llama 3/3.1/3.2/3.3、Mistral / Mixtral** 等標準結構（`head_dim` `64/128/256`，自動相容選用 `q_norm`/`k_norm`、選用輸出閘控 `attn_output_gate`、共享 `lm_head`） | `MIVFP4/e`、`MXFP4`、`oQ3–q8`、`BF16/FP16` | 路徑 A（主線） | `ninfer-metal` 核心 |
-| **推測解碼草稿家族**（`dflash2_draft`、`MTP`） | `DFlash2DraftModel`（涵蓋 Qwen3.5–3.8 全尺寸）與嵌入式 `MTP` | `BF16`、`oQ`、`MXFP4`、`MIVFP4` | 路徑 A（主線） | `ninfer-metal` 核心 |
-| *DeepSeek MLA、Gemma（GeGLU/Softcap）、GLM、MiniMax 等* | *含專屬非標準算子架構* | *開放* | 路徑 A / 路徑 B | **[加入微核心工坊 →](microkernel-foundry.md)** |
-
-開發者與程式開發 Agent 可透過 **[微核心工坊](microkernel-foundry.md)** 擴充更多模型家族（路徑 A 主線 PR 署名，或路徑 B 平行 SPI v2 Sidecar 登錄至 [`omlx-extend/registry/microkernels.json`](../../../omlx-extend/registry/microkernels.json)）。
+| [`miv/`](../../../miv/) | **MIV 核心** | 純 C++20 / ObjC++ / Metal 4 NAX & Dual-ANE 執行期（`libomlx_m5_core_runtime.a`）、`.metallib` 微核心、`mseries_backendd`、`m5rt_runner` |
+| [`serve/`](../../../serve/) | **獨立伺服器** | 內嵌 Rust `smg` 閘道器的 `ninfer-metal-serve`、9-Harness 相容、L3 工具輪次快取、`/metrics` 與 `start_ninfer_serve.sh` *（舊版 `cpp-httplib` 封存於 `serve/legacy/` 未連結）* |
+| [`encoder/`](../../../encoder/) | **MIVFP4 / MIVFP4e 編碼器** | 5 階段離線量化器與 `MXFP4`/`NVFP4` 轉碼器（`m5_mivfp4_quantize.py`） |
+| [`packer/`](../../../packer/) | **打包器與相容性檢測器** | `< 5 ms` 雙層相容性檢測器（`inspect-source`）與單副本 `.miv` v2/v2.1 NAX 預先切塊器（`m5_artifact.py`） |
+| [`miv-app/`](../../../miv-app/) | **MIV 桌面應用** | 專為 macOS 打造的獨立 SwiftUI **`MIV.app`** |
 
 ---
 
 ## 快速開始
 
-### 1. 編譯 `miv/` 核心與 `serve/` 獨立伺服器（零 MLX / 零 Python）
+### 1. 啟動 `MIV.app`（最快上手）
+
+```bash
+./miv-app/build-app.sh
+open dist/MIV.app
+```
+
+### 2. 從原始碼建置核心與伺服器（零 Python / 零 MLX）
 
 ```bash
 export DEVELOPER_DIR=/Applications/Xcode.app/Contents/Developer
-cmake -S . -B build/release -G Ninja \
-  -DCMAKE_BUILD_TYPE=Release \
-  -DOMLX_M5_BUILD_NAX_METALLIB=ON \
-  -DOMLX_M5_BUILD_MLX_LEGACY_SMOKE=OFF \
-  -DOMLX_M5_BUILD_PYTHON=OFF
+cmake -S . -B build/release -G Ninja -DCMAKE_BUILD_TYPE=Release -DOMLX_M5_BUILD_NAX_METALLIB=ON -DOMLX_M5_BUILD_PYTHON=OFF
 cmake --build build/release
 ```
 
-### 2. 檢測、打包或編碼權重
+### 3. 量化為 `MIVFP4e` 並啟動服務
 
 ```bash
-# < 5 ms 自動檢測模型是否支援打包與執行
-python3 packer/m5_artifact.py inspect-source --source /path/to/model --json
+# 將 BF16 / FP16 / FP8 量化為 MIVFP4e（加上 --dflash2-dir /path/to/raw-dflash2 --dflash2-quant mivfp4 可配對草稿模型）
+python3 encoder/m5_mivfp4_quantize.py --source /path/to/bf16-or-fp8 --output-dir /path/to/model-mivfp4e --tier mivfp4e
 
-# 重排既有 oQ / MXFP4 / BF16 / FP16 模型為 .miv v2
-python3 packer/m5_artifact.py convert --source /path/to/model --output /path/to/model/model.miv --source-repo org/model --nax-pretile
-
-# 將 BF16 / FP16 / FP8 編碼量化為 mivfp4e（或無損轉碼 MXFP4 / NVFP4）
-python3 encoder/m5_mivfp4_quantize.py --source /path/to/bf16-or-fp8 --output-dir /path/to/out-mivfp4e --tier mivfp4e
+# 啟動獨立 OpenAI / Anthropic 伺服器（預設連接埠 8080，自動載入 serve/config/ninfer-metal.toml）
+./serve/scripts/start_ninfer_serve.sh /path/to/model-mivfp4e
 ```
 
-### 3. 啟動 `serve/`、`MIV.app` 或 `oMLX-extend`
-
-```bash
-# 一鍵啟動獨立 C++ OpenAI 伺服器（預設連接埠 8080，自動載入 serve/config/ninfer-metal.toml）
-./serve/scripts/start_ninfer_serve.sh /path/to/Qwen3.8-27B
-
-# 建置並開啟獨立 SwiftUI MIV.app 桌面應用程式
-./miv-app/build-app.sh
-open dist/MIV.app
-
-# 檢查 oMLX-extend SPI v2 擴充修補狀態
-./omlx-extend/scripts/apply_spi_patch.sh --omlx-dir ./omlx --check-only
-```
+> **完整安裝與進階設定**：
+> - **[快速入門與設定手冊](../../getting-started.md)** — 完整建置旗標、`packer/` 相容性檢查與格式路由、**`512K / 1M` `Dynamic YaRN + ActKV-Lite + KVMem` 開關**、`ninfer-metal.toml` 參考、Path B `--providers-dir` 與淨室 Mac 發行打包。
+> - **[DFlash2 伴生草稿與 SpinQuant $R_1$ 配對規則](../../getting-started.md#24-dflash2-companion-quantization--spinquant-r_1-pairing-rule)** — BF16/Q8/MIVFP4 草稿的精確 $R_1$ 配對流程、SHA-256 驗證、Heretic 相容性與 Qwen4 DFlash2 說明。
 
 ---
 
-## 深入閱讀
+## 支援模型
 
-| 文件 | 內容 |
+`ninfer-metal` 將最深度的晶片壓榨聚焦於三款旗艦模型，採用自研 **`MIVFP4e`** 格式（單副本 `4.5–4.7 bpw` 混合 Gauss-FP4 + 關鍵敏感層 Q8 保護 + `FWHT-64` + NAX 通道預先切塊）。
+
+| 模型 | 架構與幾何規格 | 推薦格式 | 模型取得方式 | 備註與推薦並行數 |
+|---|---|---|---|---|
+| **Qwen3.8-27B** | 3:1 GDN + GQA Dense（`27B`, 64L = 48 GDN + 16 GQA, `H=5120`） | **`MIVFP4e`**<br>*（可選 `DFlash2-MIVFP4` 或內建 `MTP`）* | • **官方 HF 鏡像**：[`scoltzero/Qwen3.8-27B-MIVFP4e`](https://huggingface.co/scoltzero/Qwen3.8-27B-MIVFP4e) *（+ [`DFlash2-MIVFP4`](https://huggingface.co/scoltzero/Qwen3.8-27B-MIVFP4e-DFlash2-MIVFP4)）*<br>• **本地端編碼**：透過 `encoder/` 自 [`Qwen/Qwen3.8-27B`](https://huggingface.co/Qwen/Qwen3.8-27B) 一鍵量化（+ 草稿來自 [`z-lab/Qwen3.8-27B-DFlash2`](https://huggingface.co/z-lab/Qwen3.8-27B-DFlash2)） | **推薦並行：`B = 1–4`** *（256 GiB M5 Ultra；96 GiB 機型建議 `B = 1–2`）*。`15.24 GiB` 產物含無損 VLM 視覺塔（純文字模式 `0 B` 額外開銷）；通過 `512K / 1M` `Dynamic YaRN` + `ActKV-Lite` / `KVMem` 驗證。編碼前來源：基礎權重 [`Qwen/Qwen3.8-27B`](https://huggingface.co/Qwen/Qwen3.8-27B) 與 DFlash2 BF16 [`z-lab/Qwen3.8-27B-DFlash2`](https://huggingface.co/z-lab/Qwen3.8-27B-DFlash2)。 |
+| **Qwen3.8-Flash-Next** | GDN + QSA + 4-Stream HC + N-gram PLE MoE（`180B-A6.04B`, 48L = 36 GDN + 12 QSA, `512×10`, `H=2560, R=320`） | **`MIVFP4e`（`P3v2` 三檔解耦）**<br>*（推薦 `incoai` `DFlash2-Q8` / `MIVFP4`，或伴生 `mtp.miv`）* | • **官方 HF 鏡像**：*尚未發布（即將推出）*<br>• **本地端編碼（`P3v2`）**：透過 `encoder/m5_mivfp4_quantize.py` 將 BF16 編譯為三檔解耦 **`P3v2`**（`model.miv` `66.85 GiB` + `mtp.miv` `1.38 GiB` + `engram.miv` `q6` `41.72 GiB`，參數：`--tier mivfp4e --closed-loop --expert-closed-loop --target-bpw 4.5066 --hc-snr-fallback-db 18.5 --mtp-output-mode separate --ple-output-mode separate --ple-layout row_interleaved --ple-format q6 --resume`）<br>• **獨立匯出 `q6`/`q4` Engram**：無須重編 180B 主幹，直接從 BF16 透過 `--engram-only --ple-layout row_interleaved --ple-format {q6\|q4} --engram-output <path>` 匯出 `q6`（`41.72 GiB`）或緊湊 `q4`（`29.80 GiB`）列交錯 `engram*.miv` | **推薦並行：`B = 1–2`** *（256 GiB M5 Ultra；`B = 2` 具備專屬 `MAX_ROWS=8` Verify 與雙槽 packed PLE 暫存）*。解耦的 `q6`（`41.72 GiB`）或 `q4`（`29.80 GiB`）列交錯 PLE（`--engram-artifact` / `MIV.app` 選擇器）支援零降速 SSD `mmap` 卸載（`--ple-residency mmap` 或 `MIV.app` **SSD Offload**，節省 `41.8 / 29.9 GiB` UMA 且 `0 B` GPU PLE）；`DFlash2` 自動略過伴生 `mtp.miv`（減少 `15.72 GiB` 磁碟/UMA 解耦開銷）。 |
+| **Qwen4-35B-A3B** | GDN + QSA + 4-Stream HC + N-gram PLE MoE（`35B-A3B`, 40L = 30 GDN + 10 QSA, `256×8`, `H=2048, R=256`） | **`MIVFP4e`（三檔解耦）**<br>*（推薦 `DFlash2-Q8`；或伴生 `mtp.miv`）* | • **官方 HF 鏡像**：[`scoltzero/Qwen4-35B-A3B-MIVFP4e`](https://huggingface.co/scoltzero/Qwen4-35B-A3B-MIVFP4e) *（+ [`DFlash2-Q8`](https://huggingface.co/scoltzero/Qwen4-35B-A3B-MIVFP4e-DFlash2-Q8)）*<br>• **本地端編碼與 `q6`/`q4` Engram**：透過 `encoder/` 自 [`Qwen/Qwen4-35B-A3B`](https://huggingface.co/Qwen/Qwen4-35B-A3B) 量化（+ 草稿來自 [`RadixArk/Qwen4-35B-A3B-Dflash2`](https://huggingface.co/RadixArk/Qwen4-35B-A3B-Dflash2)）；可直接從 BF16 透過 `encoder/m5_mivfp4_quantize.py --engram-only --ple-layout row_interleaved --ple-format {q6\|q4} --engram-output <path>` 重新產生或切換 `q6`（`16.69 GiB`）/ `q4`（`11.92 GiB`）列交錯 Engram | **推薦並行：`B = 1–4`（批次處理最高可達 `B = 8`）** *（256 GiB M5 Ultra；96 GiB 機型建議 `B = 1–2`）*。三檔解耦配置（`model.miv` `19.36 GiB` + `mtp.miv` `0.46 GiB` + 預設 `engram.miv` `q6` `16.69 GiB` / 可選 `engram_q4.miv` `11.92 GiB`）；`--ple-residency mmap` / `MIV.app` **SSD Offload** 在熱解碼零降速下釋放 `16.8 / 12.0 GiB` UMA（`0 B` GPU PLE），且 `DFlash2-Q8` 啟用分桶 `M=9..64` `moe_nax`。編碼前來源：基礎權重 [`Qwen/Qwen4-35B-A3B`](https://huggingface.co/Qwen/Qwen4-35B-A3B) 與 DFlash2 [`RadixArk/Qwen4-35B-A3B-Dflash2`](https://huggingface.co/RadixArk/Qwen4-35B-A3B-Dflash2)。 |
+
+<details>
+<summary><strong>其他支援模型（Other Supported Models）</strong>（通用微核心路徑 — Qwen3.6 / Qwen3.5 / Qwen3 / Llama 3 / Mistral 與社群 oQ4e / MXFP4 / NVFP4）</summary>
+
+<br />
+
+任何通過 `python3 packer/m5_artifact.py inspect-source --source <dir> --json` 檢查的模型皆可在 `miv/` 上原生執行，無需硬編碼模型名稱白名單。以下檢查點透過通用路徑運作（未套用專屬旗艦模型壓榨）：
+
+| 模型 / 家族 | 架構與格式 | 取得 / 支援方式 | 驗證說明 |
+|---|---|---|---|
+| **[`scoltzero/Qwen3.6-35B-A3B-MIVFP4e`](https://huggingface.co/scoltzero/Qwen3.6-35B-A3B-MIVFP4e)** | 3:1 GDN + GQA 混合 MoE（`256×8`）· `MIVFP4e`（`19.51 GiB`，無損 VLM 塔） | 官方 HF 鏡像或透過 `encoder/` 自 [`Qwen/Qwen3.6-35B-A3B`](https://huggingface.co/Qwen/Qwen3.6-35B-A3B) 編碼 | M5 Ultra 實測驗證（`1,086` 載荷物件、Native MTP `208.9 tok/s`）；KVMem/YaRN 未單獨掃描 |
+| **[`OsaurusAI/Qwen3.6-35B-A3B-mxfp4`](https://huggingface.co/OsaurusAI/Qwen3.6-35B-A3B-mxfp4)** · **[`Jundot/Qwen3.6-35B-A3B-oQ4e-mtp`](https://huggingface.co/Jundot/Qwen3.6-35B-A3B-oQ4e-mtp)** | 3:1 GDN + GQA 混合 MoE（`256×8`）· `MXFP4` / `oQ4e` | `packer/m5_artifact.py convert --nax-pretile` | M5 Ultra 實測驗證（MXFP4 下 B=1 `216.4 tok/s`、B=8 AR `846.3 tok/s`） |
+| **[`Qwen/Qwen3.6-27B`](https://huggingface.co/Qwen/Qwen3.6-27B)** | 3:1 GDN + GQA Dense（`27B`）· `BF16` → `MIVFP4e` | `encoder/` 或 `packer/` | 歷史 B0–B3 稠密混合架構驗證 |
+| **[`mlx-community/Qwen3.5-0.8B-MLX-4bit`](https://huggingface.co/mlx-community/Qwen3.5-0.8B-MLX-4bit)** · **[`Qwen3.5-4B-MLX-4bit`](https://huggingface.co/mlx-community/Qwen3.5-4B-MLX-4bit)** | 3:1 GDN + GQA Dense · `oQ` 4-bit 仿射（`g64`） | `packer/m5_artifact.py convert --nax-pretile` | `0.8B` 於 16 GiB M4 上驗證通過（`524K` `4.0×` Dynamic YaRN + `kvmem_actkv`、`78.8×` 頁池解耦、`48.9×` NVMe TTFT、`3/3` NIAH） |
+| **Qwen3 / Qwen2.5, Llama 3 / 3.1 / 3.2 / 3.3, Mistral / Mixtral** | 通用純注意力 GQA + SwiGLU（Dense 與 MoE `2..256` 專家，`head_dim` `64/128/256`） | `encoder/`（`BF16/FP16/FP8 → MIVFP4e`）或 `packer/`（`oQ3–q8`、`MXFP4`、`BF16/FP16`） | 通用 Path A 主線基底（`PureFullAttentionAdapter` 已通過 GPU 測試） |
+| **旗艦模型的社群 `oQ4e` / `MXFP4` / `NVFP4` 版本** | 例如 `Jundot/Qwen3.8-27B-oQ4e-mtp`、`mlx-community/Qwen3.8-27B-mxfp4`、`RedHatAI/Qwen3.8-27B-MXFP4`、`nvidia/Qwen3.8-27B-NVFP4` | `oQ`：直接執行 `packer/ convert`（`[oq_requant_forbidden]`）；`MXFP4/NVFP4`：透過 `packer/ transcode-mivfp4` 快速無損/高保真轉碼 | 皆於 M5 Ultra 完成 `1K–256K` 預填與 `B=1/4` `0-ULP` AR/MTP/DFlash2 驗證 |
+
+</details>
+
+---
+
+## 效能一覽
+
+> **互動式效能總覽看板**：開啟獨立零依賴的 **[互動式效能看板](../../benchmarks/dashboard.html)**（支援 EN / 中文與淺色 / 深色模式，或透過 [HTMLPreview 線上預覽](https://htmlpreview.github.io/?https://github.com/scoltzero/ninfer-metal/blob/main/docs/benchmarks/dashboard.html)）——已填入同一台 **Apple M5 Ultra（80-GPU · 256 GiB）** 上 **3 引擎 × 3 模型 × 4 工作負載** 的原始權重實測結果*（歷史 `v0.1.0` 六大支柱實測結果完整保留於看板的歷史歸檔檢視中）*。
+
+### 1. 三引擎對照測試規範
+
+每款旗艦模型皆在同一台實體 **Apple M5 Ultra（80-GPU / 256 GiB）** 上跨 **三個最新版引擎** 乾淨基準測試：
+1. **`oMLX`（`oQ4e`）** — 最新版 [`jundot/omlx`](https://github.com/jundot/omlx) 執行 `oQ4e`。
+2. **`Splash`（`MLX` · `GGUF` Prefill `+8%` 估算）** — 最新版 [`incoai/splash`](https://github.com/incoai/splash) 實測 MLX 權重（`27B`/`35B-A3B` 為 `MXFP4`，`Flash-Next` 為 `oQ4e`），並在冷預填欄位附上透明的 `+8%` 參考註記，反映 Splash GGUF 相較於 MLX 常見的 `5–7%` 預填提升。
+3. **`ninfer-metal (miv)`（`MIVFP4e`）** — 最新 `main` 主線搭配內嵌 SMG Rust 閘道器與各模型預設推測解碼後端（`DFlash2` / `MTP`）。
+
+### 2. 核心對比矩陣 *（Apple M5 Ultra 實測 · 原始權重）*
+
+| 模型 | 引擎與格式 | Prefill `4K / 32K / 70K / 256K` (tok/s) | 程式與數學（tok/s） | 思考鏈 `temp=0.6`（`<think>` / 正文 tok/s） | Claude Code 工具呼叫 + 思考（輪次 TTFT · L2/L3 命中 · 總耗時） | `temp=0` 無思考基線（AR / Spec tok/s） | 峰值 UMA 與推薦並行解碼 |
+|---|---|---|---|---|---|---|---|
+| **Qwen3.8-27B** *（512K 實測 · 1M YaRN）* | `oMLX (oQ4e)` | `2,606 / 2,373 / 1,952 / 1,042` | `169.1` | `97.2 / 120.8` *(綜合 101.8 · 202.9ms 停頓)* | `695.8ms · 90.9% · 40.2s (11/11)` | `43.2 / 123.3` | `86.58 GiB · 55.5 (37.2/s)` |
+| | `Splash (MXFP4 + DF2)` | `2,145 / 1,967 / 1,702 / 1,006` | `238.8` | `145.2 / `**`194.8`** *(綜合 160.1 · 48.8ms 停頓)* | `560.5ms · 90.9% · 38.9s (11/11)` | `— / 291.4†` | `98.23 GiB · 56.8 (73.0/s)` |
+| | **`miv (MIVFP4e + DF2)`** | **`2,868 / 2,907 / 2,839 / 2,600`** *(512K: 2,575)* | **`255.6`** | **`156.7`** / `192.9` (**`171.0` 綜合** · **`42.6ms` 停頓**) | **`462.8ms` · 90.9% · `38.5s` (11/11)** | **`60.0`** / `202.3†` | **`66.31 GiB` · `292.5` (`78.8/s`)** |
+| **Qwen3.8-Flash-Next** | `oMLX (oQ4e)` | `5,861 / `**`6,360`**` / `**`6,209`**` / 5,668` | `165.8` | `137.1 / 151.9` *(綜合 144.0 · 349.9ms 停頓)* | `356.4ms · 90.9% · 26.9s (11/11)` | `105.4 / 150.6` | `141.97 GiB · 79.4 (32.8/s)` |
+| | `Splash (oQ4e + DF2)` | `5,417 / 4,794 / 4,567 / 4,222` | **`252.8`** | `150.1 / 182.3` *(綜合 161.7 · **`36.3ms`** 停頓)* | **`261.4ms` · 90.9%** · `26.5s (11/11)` | `— / `**`181.9`** | **`135.85 GiB`** · `112.9 (69.3/s)` |
+| | **`miv (MIVFP4e + DF2)`** | **`6,102`**` / 6,236 / 6,068 / `**`5,740`** | `245.5` | **`160.6 / 192.4` (`171.2` 綜合** · `38.2ms` 停頓) | `277.9ms · 90.9% · `**`22.3s`**` (11/11)` | **`125.7`** / `174.6` | `141.63 GiB · `**`272.2` (`70.7/s`)** |
+| **Qwen4-35B-A3B** | `oMLX (oQ4e)` | `10,871 / 11,250 / 10,886 / 9,624` | `231.1` | `202.1 / 207.1` *(綜合 204.0 · 361.3ms 停頓)* | `214.4ms · 90.9% · 19.8s (10/11)` | `181.8 / 222.3` | `69.97 GiB · 92.6 (41.9/s)` |
+| | `Splash (MXFP4 + DF2)` | `9,211 / 8,534 / 8,186 / 7,371` | `383.1` | `235.3 / 264.6` *(綜合 246.9 · 20.6ms 停頓)* | **`172.2ms`** · `90.9% · 18.3s (9/11)` | `— / 285.3` | **`60.25 GiB`** · `201.0 (110.0/s)` |
+| | **`miv (MIVFP4e + DF2)`** | **`12,096 / 11,361 / 11,097 / 10,207`** | **`395.4`** | **`264.1 / 278.3` (`267.1` 綜合 · `18.2ms` 停頓)** | `180.3ms · 90.9% · `**`12.3s` (`11/11`)** | **`200.7 / 488.3`** | `72.68 GiB · `**`458.3` (`120.1/s`)** |
+
+> `†` **W4 開放式續寫雙峰說明（`Qwen3.8-27B`）**：在 `bench_3way_showcase.py` 帶隨機 `uuid4` 前綴的 4 筆 W4 提示詞中，不同量化會分岔為逐字抄寫（`~374–409 tok/s`）或全新生成（`~180–215 tok/s`）（`miv` Stage 9 WI9.6 落於 1 抄 / 3 新 = `202.3 tok/s`，相較 Splash 2 抄 / 2 新 = `291.4 tok/s`）。在受控不分岔的 `W4_SPLIT` 提示詞下，原版 `Qwen3.8-27B` `miv` 於 16K 全新生成可達 **`215.7 tok/s`**（超越 Splash 的 `215.1`）、4K 全新生成達 **`233.7 tok/s`**，抄寫達 **`351.4–385.3 tok/s`**（`Qwen3.8-27B` 冷預填採用 `W4A8 + Sage2 + MInference`，512K 達 `2,575 tok/s`；`Qwen4-35B-A3B` Stage 9 `WI9.7a` 執行無損 `ExactNax + u4_nax4sg` + `qwen4_up_mix_a8` 並搭配自動常駐 PLE）。
+
+![3-Way Cold Prefill Context Ladder](../../assets/charts/3way-prefill-ladder.svg)
+
+![3-Way Real-World Decode Workloads](../../assets/charts/3way-harness-decode.svg)
+
+![Claude Code Multi-Turn TTFT & Recommended Concurrency Pure Decode](../../assets/charts/3way-claudecode-concurrency.svg)
+
+### 3. 標準化量測維度
+
+- **Prefill 上下文階梯**：`≤512`、`4K`、`16K`、`32K`、`64K`、**`70K`** *（超過 64K 邊界探測點）*、`128K`、`256K` *（外加 `Qwen3.8-27B` 的 `512K / 1M`，其基礎組態即為 1M）*——量測 `TTFT (ms)`、`Prefill (tok/s)` 與 `Peak UMA (GiB)`。
+- **4 項實戰工作負載（Claude Code Harness）**：(W1) 程式與數學公式、(W2) 長思考鏈（`Thinking ON, temp=0.6`）、(W3) Claude Code 多輪工具呼叫 + 思考（`tool_call`/`tool_result`/`cache_control`）、以及 (W4) 確定性基線（`Thinking OFF, temp=0.0`，AR 與 Spec）。
+- **核心對照指標**：冷啟動與多輪 **TTFT**（輪次間隔）、**L2/L3 前綴命中率**、**`<think>` 與正文 `tok/s`**、**`max_gap_ms`**、**峰值 UMA（`GiB`）**、**總牆鐘耗時**、**推薦並行純解碼吞吐**（與預填解耦）以及 **品質閘門**（Passkey / Tool-JSON）。
+- **歷史 `v0.1.0` 與深度報告**：[`docs/benchmarks/dashboard.html`](../../benchmarks/dashboard.html) · [`kv_accel_512k_1m_benchmarks.md`](../../benchmarks/kv_accel_512k_1m_benchmarks.md) · [`m5ultra_phase3_1_256k_acceptance.md`](../../benchmarks/m5ultra_phase3_1_256k_acceptance.md)。
+
+---
+
+## 微核心架構
+
+`ninfer-metal` **依計算架構與晶片幾何組織其執行期與著色器——而非依行銷上的模型家族名稱**。同名家族內的模型在計算圖上可能截然不同（例如 `Qwen3.6-35B` 是 `GDN + GQA + 256×8 MoE`，而 `Qwen4-35B-A3B` 引入了 `QSA` 稀疏注意力、`4-Stream Hyper-Connections` 與 `N-gram PLE`）；即便共享計算圖，當隱藏維度、HC 秩或專家幾何改變了 Apple10 GPU CU 波次佔用率時（例如 `Qwen3.8-Flash-Next` 的 `H=2560, R=320, 512×10` 對比 `Qwen4-35B-A3B` 的 `H=2048, R=256, 256×8`），仍需物理隔離的 Metal 核心。
+
+### 1. 計算架構對應程式碼與核心地圖
+
+| 架構層 | 代表模型 | 核心 `miv/src/` 宿主檔 | 核心 `miv/kernels/` 著色器 | 關鍵硬體特化 |
+|---|---|---|---|---|
+| **共享 Metal 4 基底** | 所有支援模型 | `metal.mm`, `qwen_forward.cpp`, `qwen_program.cpp`, `qmv.cpp`, `w4a8_nax.h`, `actkv_manager.cpp`, `nvme_kv_tier.cpp`, `ane/` | `row_exact.metal`, `qmv_t1.metal`, `w4a8_nax.metal`, `mxfp4_nax.metal`, `affine_nax.metal`, `bf16_nax.metal`, `ane_pack_unpack.metal`, `cache_blend.metal`, `lora.metal` | `< 2 GiB` Compute ICB、三態 QMV/W4A16/W4A8（`1.0×` 權重副本）、`<= 16 KiB` / `<= 10 KiB` SRAM 與 `0 B` 溢出、Dual-ANE 2.0、`ActKV-Lite / KVMem / Dynamic YaRN` |
+| **Arch-1：純 GQA + SwiGLU** *（Dense & MoE）* | Qwen2.5/3, Llama 3.x, Mistral / Mixtral | `attention.cpp`, `attention_sage2.h`, `mlp.cpp`, `moe.cpp`, `model_config.cpp` | `attention_{nax_prefill,sage2,minference,affine4,split_kv}.metal`, `mlp.metal`, `moe.metal`, `w4a8_moe_nax.metal` | `head_dim` 64/128/256、`WN=4 FP16-PV Sage2` + `MInference`、`2-SG affine4_g128` Split-KV |
+| **Arch-2：3:1 GDN + GQA 混合** *（Dense & `256×8` MoE）* | **Qwen3.8-27B**, Qwen3.6, Qwen3.5 | `gdn.cpp`, `gdn_prefill.h`, `kv_arch_adapter.cpp` (`HybridGdnFullAttnAdapter`) | `gdn_layer.metal`, `gdn_chunk_nax.metal`, `gdn_replay.metal` | 全 M5 SKU 零尾波 `9.0 KiB` `dv16_flex_c64`；FP32/FP16 GDN 狀態（禁用 BF16）；`uma_slab` 快照 |
+| **Arch-3a：GDN + QSA + 4-Stream HC + PLE（`H=2560, R=320, 512×10`）** | **Qwen3.8-Flash-Next**（`180B-A6.04B`） | `qwen4_forward_ops.h`, `qwen4_index.h`, `qwen4_ple.cpp`, `moe_nax.h` | **`qwen4_hc_projection.metal`** *（專用）*, `qwen4_{hc_ple,qsa,moe11}.metal`, `moe_nax.metal` (`down_v2_r4`) | 物理隔離 `<2560, 320>` HC 核心（`MAX_ROWS=8`、`(p.flags & 2u)` `inj_nax_v2`）、重用 `a8` 的 2-pass QSA 索引器、`down_v2_r4` (640-TG)、雙槽並行 `mmap` PLE |
+| **Arch-3b：GDN + QSA + 4-Stream HC + PLE（`H=2048, R=256, 256×8`）** | **Qwen4-35B-A3B**（`35B-A3B`） | `qwen4_forward_ops.h`, `qwen4_mtp_ops.h`, `qwen4_index.h`, `moe_nax.h` | **`qwen4_hc_projection_h2048.metal`** *（隔離）*, `moe_nax.metal` (`down_v2_r2_bt`, `M=9..64`), `qwen4_qsa.metal` | 物理隔離 `_h2048` 80-TG HC 核心、精確 `(E==256 && h==2048)` 閘門區分 `M<=8` 與 `M=9..64` 分桶 `moe_nax` + `0-ULP` 內嵌路由縮放 + `RowExactPortableV1` 回退 |
+| **Arch-4：MLA 潛在注意力** | DeepSeek V3 / R1 *（基底就緒）* | `kv_arch_adapter.cpp` (`MlaLatentAdapter`) | `mla_attention.metal` | 64-token 分頁 `c_kv + k_pe` 潛在 KV 適配器與著色器基底 |
+| **Arch-S：推測草稿（`MTP` / `DFlash2`）** | `z-lab`、`RadixArk`、`incoai` `DFlash2` 與原生 `MTP` | `mtp_forward.cpp`, `dflash2*.cpp`, `target_verify_gpu.cpp`, `spec_controller.h` | `mtp_forward.metal`, `dflash2_program.metal`, `dflash_forward.metal`, `target_verify_gpu.metal` | 零回讀 GPU 驗證、8-SG `DFlash2`（`BF16` 草稿 KV，自動略過內嵌 MTP）、對齊上游的 Qwen4 特徵抽頭（`L_i+1` post-PLE 對比 4-stream HC 均值） |
+
+*（全部 57 個 `.metal` 著色器與 `miv/src/` 模組的逐檔清單：[`docs/architecture.md`](../../architecture.md)。）*
+
+### 2. 版本演進（`v0.0.1` → `v0.1.0` → `v0.2.0`）
+
+| 版本 | 架構演進 |
 |---|---|
-| **[`oMLX-extend` 視覺化上手指南](omlx-extend-guide.md)** | 5 步看懂 `oMLX` macOS 介面：微核心卡片、模型引擎徽章、自動路由與切回原版 MLX、MTP / DFlash2 與 4-bit KV 量化，以及零手寫共用組態 |
-| **[快速上手與組態](getting-started.md)** | 環境需求、零 MLX CMake 編譯（`miv/` + `serve/`）、`packer/` 打包檢測與 `encoder/` 量化、`MIV.app` 建置、一鍵 `serve/scripts/start_ninfer_serve.sh`、`oMLX-extend` Sidecar 組態、`serve/config/ninfer-metal.toml`（含預填／ANE／LoRA 開關）以及底層 CLI／常駐程式用法 |
-| **[架構與多模型共存](architecture.md)** | 根目錄 6 大產物架構、三態 Metal 4 NAX + Dual-ANE 2.0 核心（`miv/`）、獨立 `serve/` 與 `MIV.app`、Provider SPI v2、O(1) 自動路由、UMA 記憶體協調與原子符號連結熱更新 |
-| **[微核心工坊](microkernel-foundry.md)** | 面向開發者與程式開發 Agent 的 M5+ 新模型家族微核心徵集指南（DeepSeek MLA、Gemma、GLM、MiniMax）及 Silicon-Squeeze Skill |
-| **[發行說明（`miv-v0.05`）](miv-v0.05-changelog.md)** | Phase 3.1 `1K–256K` 預填圖表與驗收矩陣（256K 提速 `3.26×`、`150–167 TF`）、`mivfp4`/`mivfp4e` 與 Dual-ANE 2.0、`MIV.app`、6 產物拆倉、零溢位與 `otool -L` 稽核，附 [`miv-v0.02`](../../releases/miv-v0.02-changelog.md) 與 [`miv-v0.01`](miv-v0.01-changelog.md) 基線 |
-| **[路線圖](roadmap.md)** | `miv-v0.01` 之後的計畫里程碑 |
-| **[文件索引](../../README.md)** | 8 語種文件鏡像、硬體指南、SKU 校準檔案（`64-GPU` / `80-GPU`）、後端規範與認證標準 |
+| **`v0.0.1`** | 初始裸金屬 Metal 4 / NAX 核心，支援 **Arch-2（3:1 GDN + GQA Dense 與 256×8 MoE）**，具備 `MXFP4`/`oQ` QMV、`0-ULP` `W4A16` Verify、`< 2 GiB` Compute ICB、`affine4_g128` Split-KV、`MTP`/`DFlash2` 與 Provider SPI v2 背景服務支援。 |
+| **`v0.1.0`** | 完整獨立產品線（`MIV.app` + `ninfer-metal-serve`）；泛化 **Arch-1（純 GQA Dense/MoE）** 與 **Arch-4（MLA 基底）**；自研 **`MIVFP4/MIVFP4e`** 5 階段編碼器；`174.9 TF` `W4A8` + `Sage2` + `MInference` + `CacheBlend` + Dual-ANE 2.0；`512K/1M` `ActKV-Lite + KVMem + Dynamic YaRN`；四層 `<= 16 KiB` SRAM / `0 B` 溢出 CI 審計。 |
+| **`v0.2.0`** *（目前版本）* | 新增 **Arch-3（GDN + QSA + 4-Stream HC + N-gram PLE）** 並對 **`Arch-3a`（`Qwen3.8-Flash-Next`）** 與 **`Arch-3b`（`Qwen4-35B-A3B`）** 實施**嚴格物理幾何隔離**；雙重對齊上游的 `DFlash2` 抽頭；並行 `mmap` PLE 暫存；內嵌 Rust **Shepherd Model Gateway（`smg`）**，支援 9-Harness 相容性與 L3 標準工具輪次 `PostDecode` 快取。 |
+
+### 3. 雙微核心擴展路徑、撰寫規範與跨 Agent 通用 Skill
+
+`ninfer-metal` 支援兩種結構化的微核心新增與演進途徑：
+- **Path A — 主線核心整合（`miv/`，GPL-3.0）**：直接將架構圖、`packer/`/`encoder/` 規則與幾何隔離的 `.metal` 核心合併至 `libomlx_m5_core_runtime`（自動繼承 `serve/`、`MIV.app`、KV 分層與 CI 審計）。
+- **Path B — 平行 Sidecar 微核心（Provider SPI v2，任意授權）**：將獨立 sidecar 套件置於 `~/Library/Application Support/oMLX/Providers/<provider_id>/versions/<vA.B.C>/`，透過 `ninfer-metal-serve --providers-dir` 經由 `AF_UNIX` 在統一 UMA 仲裁下與 `miv` 並行託管。
+
+所有核心撰寫標準、Apple10 晶片規則與端到端模型壓榨迴圈均已統一封裝為**跨平台 Agent Skill**，可直接在 **Antigravity、Claude Code、Codex 及任意標準 Agent-Skills 執行器**中使用（透過相對符號連結平行掛載於 `.agents/skills/m5-silicon-squeeze`、`.claude/skills/m5-silicon-squeeze` 與 `.codex/skills/m5-silicon-squeeze`）：
+
+- **[跨 Agent 壓榨 Skill (`skills/m5-silicon-squeeze`)](../../../skills/m5-silicon-squeeze/SKILL.md)** — 端到端 Phase 0 → Stage 5 導入、一次性 `MIVFP4e` 編碼、微核心撰寫規範與算力/頻寬天花板壓榨工作流程。
+- **[Microkernel Foundry 與撰寫指南](../../microkernel-foundry.md)** — Path A/B 規範、顯式架構 + 幾何門控、物理隔離、`// [MODEL:<Name>]` 標註與 `RowExactPortableV1` 回退機制。
+- **[Apple M5 系列最佳化手冊 (v3.0)](../../silicon-guides/m5-series-optimization-playbook.md)** — 統整全部 18 條 Apple10 硬體法則、8-SKU 調校矩陣、UMA 准入公式與真機疑難排解的單一權威參考。
+- **[核心認證標準 (v3.0)](../../standards/core-certification-standard.md)** — 強制 Gate 1–4 標準、四層 `0 B` 溢出審計與機讀實證封包。
 
 ---
 
 ## 致謝
 
-### 生態系、服務框架與推測解碼基石
-- **[`jundot/omlx`](https://github.com/jundot/omlx)** — 上游 oMLX 推論伺服器與 macOS 應用程式，`oMLX-extend` 在此基礎上擴充。
-- **[`Neroued/ninfer`](https://github.com/Neroued/ninfer)** — 參考原生推論引擎，為顯式記憶體所有權、決定性排程與 C++ 文字／分詞基礎設施提供重要啟發。
-- **[`ggml-org/llama.cpp`](https://github.com/ggml-org/llama.cpp)** — 上游 `common/jinja`（`llama-jinja`），支撐 `serve/` 零 Python C++ 聊天範本渲染。
-- **[`z-lab/dflash`](https://github.com/z-lab/dflash)** 與 **[`bstnxbt/dflash-mlx`](https://github.com/bstnxbt/dflash-mlx)** — DFlash / DFlash2 區塊擴散推測解碼框架與 Apple Silicon 草稿模型生態系。
-- **[`p-e-w/heretic`](https://github.com/p-e-w/heretic)** 與 **[`scoltzero/heretic-mlx`](https://github.com/scoltzero/heretic-mlx)** — 上游 Heretic 免訓練模型編輯框架，及其 Apple Silicon 原生 MLX 移植與社群量化衍生權重。
+### 服務、閘道器與模型生態系
+- **[Shepherd Model Gateway (`smg-project/smg`)](https://github.com/smg-project/smg)** *（前身為 SGLang Model Gateway）* — 驅動 `serve/` 內嵌高效能 Rust 模型路由閘道器，提供 OpenAI/Anthropic API、多 Harness 相容性與串流觀測能力。
+- **[Qwen 團隊 (`Qwen3.5 / 3.6 / 3.8 / Qwen4`)](https://github.com/QwenLM/Qwen3)** — 推動我們旗艦 M5 核心的開源混合線性/稀疏模型架構（`GDN`、`QSA`、`4-Stream Hyper-Connections`、`N-gram PLE`）與基礎權重。
+- **[`jundot/omlx`](https://github.com/jundot/omlx)** — Apple Silicon 推論生態系與 `oQ` 量化基準。
+- **[`Neroued/ninfer`](https://github.com/Neroued/ninfer)** — 啟發顯式記憶體所有權、確定性排程與 C++ 文字工具的參考原生推論引擎。
+- **[`ggml-org/llama.cpp`](https://github.com/ggml-org/llama.cpp)** — 驅動 `serve/` 零 Python C++ 對話範本渲染的上游 `common/jinja`（`llama-jinja`）。
+- **[`p-e-w/heretic`](https://github.com/p-e-w/heretic)** 與 **[`scoltzero/heretic-mlx`](https://github.com/scoltzero/heretic-mlx)** — 免訓練模型修改框架與 Apple Silicon MLX 生態系。
+- **[`incoai/splash`](https://github.com/incoai/splash)** — Apple Silicon 本地推論社群靈感來源（包含回覆末尾 L3 快取與 Hyper-Connection 核心效能測試）。
 
-### Decode 解碼階段最佳化技術
-- **[`KVQuant`](https://github.com/SqueezeAILab/KVQuant)** 與 **[`FOSCAR`](https://github.com/FutureMLS-Lab/FOSCAR)** — 低位元 KV Cache 量化與仿射折疊（Affine Folding）解碼注意力思想，支撐 `miv` 的 `0-ULP` `affine4_g128` Metal 4 NAX 核心。
-- **[`FlashDecoding`](https://github.com/Dao-AILab/flash-attention)** — Split-KV 平行線上 Softmax 歸約思想，保障 `2K–64K+` 長上下文解碼速度平直不掉速。
-- **Multi-Token Prediction (`MTP`)** 與 **位置耦合推測驗證（`position_coupled_v1`）** — 嵌入式多步草稿頭結合零 CPU 回讀 GPU 驗證，以及 `<think>` 感知的跨輪滾動 UMA 前綴重用。
-- **[`LoRA`](https://arxiv.org/abs/2106.09685)**（HF PEFT 與 `mlx-lm`）— 雙模推論適配：載入期 UMA NAX 磚塊融合（`merge`）與執行期低秩 `BF16` 熱切換（`bypass`）。
+### 推測解碼與草稿生態系
+- **[`z-lab/dflash`](https://github.com/z-lab/dflash)** 與 **[`bstnxbt/dflash-mlx`](https://github.com/bstnxbt/dflash-mlx)** — DFlash / DFlash2 區塊擴散推測解碼架構與 Apple Silicon 草稿生態系。
+- **[RadixArk / SpecForge](https://huggingface.co/RadixArk/Qwen4-35B-A3B-Dflash2)** — `Qwen4-35B-A3B-Dflash2` 伴生草稿權重與 SGLang PR `#55681` post-PLE `L_i+1` 特徵抽頭規格。
+- **[`incoai`](https://huggingface.co/incoai)** — `Qwen3.8-Flash-Next-DFlash2` 伴生草稿權重與 4-stream HC 均值特徵擷取設計。
+- **Multi-Token Prediction (`MTP`)** 與 **位置耦合推測驗證** — 具備零回讀 GPU 驗證（`position_coupled_v1`）的內建草稿頭。
 
-### Prefill 預填與軟硬協同量化技術
-- **OCP Microscaling (`MXFP4`)** 與 **NVIDIA `NVFP4`** — 4-bit `E2M1` 微縮放權重標準，在 Apple10 NAX 上原生加速並支援無損轉碼至 `mivfp4_e2m1`。
-- **[`SpinQuant`](https://github.com/facebookresearch/SpinQuant)** 與 **[`QuIP#` / 快速沃爾什-阿達瑪變換（`FWHT`）](https://github.com/Cornell-RelaxML/quip-sharp)** — 離線 Cayley-SGD 正交旋轉（$R_1 / R_2$）與暫存器級 `FWHT-64` 去相關變換，徹底抑制活化離群值以支撐 `INT8×INT8` `W4A8` 高保真預填。
-- **[`AWQ`](https://github.com/mit-han-lab/llm-awq)** 與 **[`DuQuant`](https://github.com/Hsu1023/DuQuant)** — 活化感知通道平滑思想，離線遷移至耦合投影與正規化權重（零執行期開銷）。
-- **[`GPTQ`](https://github.com/IST-DASLab/gptq)** / **LDLQ** 與 **`MACaQ`** — 旋轉域 Hessian 誤差補償與模擬 `INT8` 活化的離散座標閉迴路微調，構成 `encoder/` `mivfp4`/`mivfp4e` 核心管線。
-- **[`FlashAttention`](https://github.com/Dao-AILab/flash-attention)**、**[`SageAttention2`（`Sage2`）](https://github.com/thu-ml/SageAttention)**、**[`MInference`](https://github.com/microsoft/MInference)** 與 **[`CacheBlend`](https://github.com/YaoJiayi/CacheBlend)** — 分塊 NAX 分頁預填注意力、`INT8` QK + `FP16` PV 量化、垂直斜線動態區塊稀疏（256K 預填提速 `3.26×` 且保持 `100%` NIAH）以及非前綴 RAG 選區重算。
-- **[`Gated DeltaNet`（`GDN`）](https://arxiv.org/abs/2412.06464)** 與 **[`Flash Linear Attention`（`FLA`）](https://github.com/fla-org/flash-linear-attention)** — 分塊 WY 形式線性注意力 NAX 預填核心（`gdn_chunk_nax`）與單命令緩衝區 GPU UMA 狀態續算。
+### 架構、量化與軟硬體協同設計
+- **Hyper-Connections (`HC`)**、**Qwen Sparse Attention (`QSA`)** 與 **Engram / Per-Layer Embeddings (`PLE`)** — 多流殘差混合、稀疏 Top-K 注意力索引與 Token 索引逐層嵌入。
+- **[`Gated DeltaNet` (`GDN`)](https://arxiv.org/abs/2412.06464)** 與 **[`Flash Linear Attention` (`FLA`)](https://github.com/fla-org/flash-linear-attention)** — 分塊 WY 形式線性注意力預填核心（`gdn_chunk_nax`）與單 CB GPU UMA 狀態延續。
+- **[`KVQuant`](https://github.com/SqueezeAILab/KVQuant)**、**[`FOSCAR`](https://github.com/FutureMLS-Lab/FOSCAR)** 與 **[`FlashDecoding`](https://github.com/Dao-AILab/flash-attention)** — 低位元 `affine4_g128` KV 量化與 Split-KV 平行線上 Softmax 解碼。
+- **`ActKV-Lite` / `KVMem` / `Quest` 與 `YaRN` (`Dynamic YaRN`)** — LRFU 淘汰、搭配 NEON SDOT Quest 召回的雙層 UMA ↔ NVMe 歸檔，以及支援 `512K / 1M` 上下文的 NTK-by-parts RoPE 擴展。
+- **OCP Microscaling (`MXFP4`)**、**NVIDIA `NVFP4`**、**[`SpinQuant`](https://github.com/facebookresearch/SpinQuant)**、**[`QuIP#` / `FWHT`](https://github.com/Cornell-RelaxML/quip-sharp)**、**[`AWQ`](https://github.com/mit-han-lab/llm-awq)**、**[`DuQuant`](https://github.com/Hsu1023/DuQuant)**、**[`GPTQ`](https://github.com/IST-DASLab/gptq)** / **LDLQ** 與 **`MACaQ`** — 支撐 `encoder/` 的 `MIVFP4` / `MIVFP4e` 管線背後的量化與正交旋轉基礎。
+- **[`FlashAttention`](https://github.com/Dao-AILab/flash-attention)**、**[`SageAttention2`](https://github.com/thu-ml/SageAttention)**、**[`MInference`](https://github.com/microsoft/MInference)**、**[`CacheBlend`](https://github.com/YaoJiayi/CacheBlend)** 與 **[`LoRA`](https://arxiv.org/abs/2106.09685)** — 分塊 NAX 預填注意力、`INT8` QK + `FP16` PV、Vertical-Slash 稀疏性、選擇性 RAG 重算與雙模式 LoRA（`merge`/`bypass`）。

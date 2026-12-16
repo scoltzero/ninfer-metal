@@ -62,7 +62,7 @@ enum MIVReleasesChecker {
         if let v = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String, !v.isEmpty {
             return v
         }
-        return "0.1.0"
+        return "0.2.0"
     }
 
     static let minimumAppBaselineVersion = "0.1.0"
@@ -211,6 +211,83 @@ enum MIVReleasesChecker {
     }
 }
 
+private final class MIVDMGDownloadDelegate: NSObject, URLSessionDownloadDelegate, @unchecked Sendable {
+    private let destinationURL: URL
+    private let expectedSizeHint: Int64
+    private let onProgress: @Sendable (Int) -> Void
+    private let lock = NSLock()
+    private var lastReported = -1
+    private var continuation: CheckedContinuation<URL, Error>?
+
+    init(destinationURL: URL, expectedSizeHint: Int64, onProgress: @escaping @Sendable (Int) -> Void) {
+        self.destinationURL = destinationURL
+        self.expectedSizeHint = expectedSizeHint
+        self.onProgress = onProgress
+    }
+
+    func download(from url: URL) async throws -> URL {
+        let session = URLSession(configuration: .default, delegate: self, delegateQueue: nil)
+        defer { session.finishTasksAndInvalidate() }
+        return try await withCheckedThrowingContinuation { cont in
+            lock.lock()
+            continuation = cont
+            lock.unlock()
+            session.downloadTask(with: url).resume()
+        }
+    }
+
+    private func resumeOnce(with result: Result<URL, Error>) {
+        lock.lock()
+        let cont = continuation
+        continuation = nil
+        lock.unlock()
+        cont?.resume(with: result)
+    }
+
+    func urlSession(
+        _ session: URLSession,
+        downloadTask: URLSessionDownloadTask,
+        didWriteData bytesWritten: Int64,
+        totalBytesWritten: Int64,
+        totalBytesExpectedToWrite: Int64
+    ) {
+        let total = totalBytesExpectedToWrite > 0 ? totalBytesExpectedToWrite : expectedSizeHint
+        guard total > 0 else { return }
+        let pct = min(99, Int((Double(totalBytesWritten) / Double(total)) * 100.0))
+        lock.lock()
+        let shouldReport = pct != lastReported
+        if shouldReport { lastReported = pct }
+        lock.unlock()
+        if shouldReport { onProgress(pct) }
+    }
+
+    func urlSession(_ session: URLSession, downloadTask: URLSessionDownloadTask, didFinishDownloadingTo location: URL) {
+        guard let http = downloadTask.response as? HTTPURLResponse, (200...299).contains(http.statusCode) else {
+            resumeOnce(with: .failure(CoreFailure("下载更新包失败。")))
+            return
+        }
+        do {
+            let fm = FileManager.default
+            if fm.fileExists(atPath: destinationURL.path) {
+                try fm.removeItem(at: destinationURL)
+            }
+            try fm.moveItem(at: location, to: destinationURL)
+            onProgress(100)
+            resumeOnce(with: .success(destinationURL))
+        } catch {
+            resumeOnce(with: .failure(error))
+        }
+    }
+
+    func urlSession(_ session: URLSession, task: URLSessionTask, didCompleteWithError error: Error?) {
+        if let error {
+            resumeOnce(with: .failure(error))
+        } else {
+            resumeOnce(with: .failure(CoreFailure("下载更新包失败。")))
+        }
+    }
+}
+
 enum MIVAppUpdater {
     static var liveBundleURL: URL { Bundle.main.bundleURL }
 
@@ -234,32 +311,12 @@ enum MIVAppUpdater {
         defer { try? fm.removeItem(at: tmpDir) }
         let dmgFile = tmpDir.appendingPathComponent("MIV-\(update.version).dmg")
 
-        let (bytes, resp) = try await URLSession.shared.bytes(from: dmgURL)
-        guard let http = resp as? HTTPURLResponse, (200...299).contains(http.statusCode) else {
-            throw CoreFailure("下载更新包失败。")
-        }
-        let total = max(http.expectedContentLength, update.dmgSize ?? 0)
-        fm.createFile(atPath: dmgFile.path, contents: nil)
-        let handle = try FileHandle(forWritingTo: dmgFile)
-        var received: Int64 = 0
-        var lastReported = -1
-        var buffer = Data()
-        buffer.reserveCapacity(256 * 1024)
-        for try await byte in bytes {
-            buffer.append(byte)
-            if buffer.count >= 131_072 {
-                handle.write(buffer)
-                received += Int64(buffer.count)
-                buffer.removeAll(keepingCapacity: true)
-                if total > 0 {
-                    let pct = min(99, Int((Double(received) / Double(total)) * 100.0))
-                    if pct != lastReported { lastReported = pct; onProgress(pct) }
-                }
-            }
-        }
-        if !buffer.isEmpty { handle.write(buffer) }
-        try handle.close()
-        onProgress(100)
+        let delegate = MIVDMGDownloadDelegate(
+            destinationURL: dmgFile,
+            expectedSizeHint: update.dmgSize ?? 0,
+            onProgress: onProgress
+        )
+        _ = try await delegate.download(from: dmgURL)
 
         return try await Task.detached(priority: .utility) {
             let mountDir = tmpDir.appendingPathComponent("mnt", isDirectory: true)
@@ -338,9 +395,18 @@ enum MIVUpdateInstaller {
         let data = try PropertyListSerialization.data(fromPropertyList: plist, format: .xml, options: 0)
         try data.write(to: agentPlistURL, options: .atomic)
 
+        let uid = getuid()
+        let bootout = Process()
+        bootout.executableURL = URL(fileURLWithPath: "/bin/launchctl")
+        bootout.arguments = ["bootout", "gui/\(uid)/\(agentLabel)"]
+        bootout.standardOutput = FileHandle.nullDevice
+        bootout.standardError = FileHandle.nullDevice
+        try? bootout.run()
+        bootout.waitUntilExit()
+
         let launch = Process()
         launch.executableURL = URL(fileURLWithPath: "/bin/launchctl")
-        launch.arguments = ["bootstrap", "gui/\(getuid())", agentPlistURL.path]
+        launch.arguments = ["bootstrap", "gui/\(uid)", agentPlistURL.path]
         try launch.run()
         launch.waitUntilExit()
         if launch.terminationStatus != 0 {
@@ -349,6 +415,9 @@ enum MIVUpdateInstaller {
             legacy.arguments = ["load", "-w", agentPlistURL.path]
             try legacy.run()
             legacy.waitUntilExit()
+            guard legacy.terminationStatus == 0 else {
+                throw CoreFailure("无法启动后台更新程序（launchctl 状态 \(legacy.terminationStatus)）。")
+            }
         }
     }
 

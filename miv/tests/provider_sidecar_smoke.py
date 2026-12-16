@@ -398,9 +398,9 @@ def run_session(
         try:
             hello = client.call("hello")
             assert hello["provider_id"] == "io.ninfer.metal"
-            assert hello["provider_version"] == "v0.1.0"
+            assert hello["provider_version"] == "v0.2.0"
             assert hello["codename"] == "miv"
-            assert hello["semver"] == "0.1.0"
+            assert hello["semver"] == "0.2.0"
             assert hello["core_abi"] == 1
             assert hello["protocol_version"] == 2
             for cap in (
@@ -428,7 +428,7 @@ def run_session(
             assert schema_by_key["sampling_contract"]["default"] == "position_coupled_v1"
             described = json.loads(subprocess.check_output([str(daemon), "--describe"], text=True))
             assert hello["load_defaults"] == described["load_defaults"]
-            assert hello["speculative_limits"] == described["speculative_limits"] == {"mtp": 5, "dflash2": 7}
+            assert hello["speculative_limits"] == described["speculative_limits"] == {"mtp": 5, "dflash2": 15}
             assert schema_by_key["lora_mode"]["type"] == "enum"
             assert schema_by_key["lora_mode"]["options"] == ["merge", "bypass"]
             assert schema_by_key["lora_mode"]["default"] == "merge"
@@ -750,7 +750,7 @@ def main() -> int:
         Path(value).resolve() for value in sys.argv[1:]
     )
     version = subprocess.check_output([str(daemon), "--version"], text=True)
-    assert "protocol=2" in version and "v0.1.0" in version, version
+    assert "protocol=2" in version and "v0.2.0" in version, version
 
     test_pipelined_jsonl_and_reconnect(daemon)
     test_dual_connection_subscribe_and_cancel(daemon)
