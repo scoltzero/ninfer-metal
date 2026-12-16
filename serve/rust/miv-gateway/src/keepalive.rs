@@ -504,6 +504,241 @@ fn rewrite_sse_chunk_prequoted(
     Some(Bytes::from(out))
 }
 
+#[derive(Clone, Debug)]
+struct CompactionSseRewriter {
+    injected: crate::compaction::InjectedCompaction,
+    emitted: bool,
+}
+
+impl CompactionSseRewriter {
+    fn new(injected: crate::compaction::InjectedCompaction) -> Self {
+        Self {
+            injected,
+            emitted: false,
+        }
+    }
+
+    fn rewrite_chunk(&mut self, chunk: &[u8], responses_seq_offset: &mut u64) -> Bytes {
+        let Ok(text) = std::str::from_utf8(chunk) else {
+            return Bytes::copy_from_slice(chunk);
+        };
+        let normalized: Cow<'_, str> = if text.as_bytes().contains(&b'\r') {
+            Cow::Owned(text.replace("\r\n", "\n"))
+        } else {
+            Cow::Borrowed(text)
+        };
+        let mut out = String::with_capacity(text.len() + 256);
+        let mut chunk_extra_seq: u64 = 0;
+
+        for block in normalized.split("\n\n") {
+            let trimmed = block.trim_matches('\n');
+            if trimmed.is_empty() {
+                continue;
+            }
+            let mut event_line: Option<&str> = None;
+            let mut data_payload: Option<&str> = None;
+            for line in trimmed.lines() {
+                if line.starts_with("event:") {
+                    event_line = Some(line);
+                } else if let Some(d) = line.strip_prefix("data:") {
+                    data_payload = Some(d.trim());
+                }
+            }
+            let Some(payload_str) = data_payload.filter(|p| p.starts_with('{')) else {
+                out.push_str(trimmed);
+                out.push_str("\n\n");
+                continue;
+            };
+            let Ok(mut val) = serde_json::from_str::<Value>(payload_str) else {
+                out.push_str(trimmed);
+                out.push_str("\n\n");
+                continue;
+            };
+
+            match &self.injected {
+                crate::compaction::InjectedCompaction::Anthropic { summary } => {
+                    let ev_type = val.get("type").and_then(Value::as_str).unwrap_or("").to_string();
+                    let push_synthetic_blocks = |buf: &mut String| {
+                        buf.push_str("event: content_block_start\ndata: ");
+                        buf.push_str(
+                            &json!({
+                                "type": "content_block_start",
+                                "index": 0,
+                                "content_block": {"type": "compaction", "content": ""}
+                            })
+                            .to_string(),
+                        );
+                        buf.push_str("\n\nevent: content_block_delta\ndata: ");
+                        buf.push_str(
+                            &json!({
+                                "type": "content_block_delta",
+                                "index": 0,
+                                "delta": {"type": "compaction_delta", "content": summary}
+                            })
+                            .to_string(),
+                        );
+                        buf.push_str("\n\nevent: content_block_stop\ndata: ");
+                        buf.push_str(&json!({"type": "content_block_stop", "index": 0}).to_string());
+                        buf.push_str("\n\n");
+                    };
+
+                    if ev_type == "message_start" {
+                        out.push_str(trimmed);
+                        out.push_str("\n\n");
+                        if !self.emitted {
+                            push_synthetic_blocks(&mut out);
+                            self.emitted = true;
+                        }
+                    } else if matches!(
+                        ev_type.as_str(),
+                        "content_block_start" | "content_block_delta" | "content_block_stop"
+                    ) {
+                        if !self.emitted {
+                            push_synthetic_blocks(&mut out);
+                            self.emitted = true;
+                        }
+                        if let Some(idx) = val.get("index").and_then(Value::as_u64) {
+                            val["index"] = json!(idx + 1);
+                        }
+                        if let Some(ev) = event_line {
+                            out.push_str(ev);
+                            out.push('\n');
+                        }
+                        out.push_str("data: ");
+                        if let Ok(s) = serde_json::to_string(&val) {
+                            out.push_str(&s);
+                        }
+                        out.push_str("\n\n");
+                    } else {
+                        out.push_str(trimmed);
+                        out.push_str("\n\n");
+                    }
+                }
+                crate::compaction::InjectedCompaction::Responses {
+                    id,
+                    encrypted_content,
+                } => {
+                    let cmp_item = json!({
+                        "id": id,
+                        "type": "compaction",
+                        "encrypted_content": encrypted_content,
+                    });
+                    if chunk_extra_seq > 0 {
+                        if let Some(seq) = val.get("sequence_number").and_then(Value::as_u64) {
+                            val["sequence_number"] = json!(seq + chunk_extra_seq);
+                        }
+                    }
+                    let ev_type = val.get("type").and_then(Value::as_str).unwrap_or("").to_string();
+                    if !self.emitted && ev_type == "response.in_progress" {
+                        let base_seq = val.get("sequence_number").and_then(Value::as_u64).unwrap_or(1);
+                        if let Some(ev) = event_line {
+                            out.push_str(ev);
+                            out.push('\n');
+                        }
+                        out.push_str("data: ");
+                        if let Ok(s) = serde_json::to_string(&val) {
+                            out.push_str(&s);
+                        }
+                        out.push_str("\n\n");
+
+                        out.push_str("event: response.output_item.added\ndata: ");
+                        out.push_str(
+                            &json!({
+                                "type": "response.output_item.added",
+                                "output_index": 0,
+                                "sequence_number": base_seq + 1,
+                                "item": cmp_item,
+                            })
+                            .to_string(),
+                        );
+                        out.push_str("\n\nevent: response.output_item.done\ndata: ");
+                        out.push_str(
+                            &json!({
+                                "type": "response.output_item.done",
+                                "output_index": 0,
+                                "sequence_number": base_seq + 2,
+                                "item": cmp_item,
+                            })
+                            .to_string(),
+                        );
+                        out.push_str("\n\n");
+
+                        self.emitted = true;
+                        chunk_extra_seq += 2;
+                        *responses_seq_offset += 2;
+                    } else if !self.emitted && ev_type == "response.output_item.added" {
+                        let base_seq = val.get("sequence_number").and_then(Value::as_u64).unwrap_or(1);
+                        out.push_str("event: response.output_item.added\ndata: ");
+                        out.push_str(
+                            &json!({
+                                "type": "response.output_item.added",
+                                "output_index": 0,
+                                "sequence_number": base_seq,
+                                "item": cmp_item,
+                            })
+                            .to_string(),
+                        );
+                        out.push_str("\n\nevent: response.output_item.done\ndata: ");
+                        out.push_str(
+                            &json!({
+                                "type": "response.output_item.done",
+                                "output_index": 0,
+                                "sequence_number": base_seq + 1,
+                                "item": cmp_item,
+                            })
+                            .to_string(),
+                        );
+                        out.push_str("\n\n");
+
+                        self.emitted = true;
+                        chunk_extra_seq += 2;
+                        *responses_seq_offset += 2;
+
+                        val["sequence_number"] = json!(base_seq + 2);
+                        if let Some(oi) = val.get("output_index").and_then(Value::as_u64) {
+                            val["output_index"] = json!(oi + 1);
+                        }
+                        if let Some(ev) = event_line {
+                            out.push_str(ev);
+                            out.push('\n');
+                        }
+                        out.push_str("data: ");
+                        if let Ok(s) = serde_json::to_string(&val) {
+                            out.push_str(&s);
+                        }
+                        out.push_str("\n\n");
+                    } else if self.emitted {
+                        if let Some(oi) = val.get("output_index").and_then(Value::as_u64) {
+                            val["output_index"] = json!(oi + 1);
+                        }
+                        if matches!(ev_type.as_str(), "response.completed" | "response.incomplete") {
+                            if let Some(arr) = val
+                                .pointer_mut("/response/output")
+                                .and_then(Value::as_array_mut)
+                            {
+                                arr.insert(0, cmp_item);
+                            }
+                        }
+                        if let Some(ev) = event_line {
+                            out.push_str(ev);
+                            out.push('\n');
+                        }
+                        out.push_str("data: ");
+                        if let Ok(s) = serde_json::to_string(&val) {
+                            out.push_str(&s);
+                        }
+                        out.push_str("\n\n");
+                    } else {
+                        out.push_str(trimmed);
+                        out.push_str("\n\n");
+                    }
+                }
+            }
+        }
+        Bytes::from(out)
+    }
+}
+
 #[derive(Default)]
 struct ResponsesKeepaliveTracker {
     response_snapshot: Option<Value>,
@@ -1081,11 +1316,18 @@ pub async fn build_adapted_sse_stream(
         last_activity: tokio::time::Instant,
         keepalive_sleep: Pin<Box<tokio::time::Sleep>>,
         responses: ResponsesKeepaliveTracker,
+        compaction_sse: Option<CompactionSseRewriter>,
         l3_acc: SseL3Accumulator,
         guard: SseLifecycleGuard,
         ended: bool,
     }
 
+    let compaction_sse = ctx
+        .injected_compaction
+        .lock()
+        .ok()
+        .and_then(|mut g| g.take())
+        .map(CompactionSseRewriter::new);
     let echo_model_json = echo_model
         .as_deref()
         .and_then(|s| serde_json::to_string(s).ok());
@@ -1110,6 +1352,7 @@ pub async fn build_adapted_sse_stream(
         last_activity: now,
         keepalive_sleep: Box::pin(tokio::time::sleep_until(now + SSE_KEEPALIVE_INTERVAL)),
         responses: ResponsesKeepaliveTracker::default(),
+        compaction_sse,
         l3_acc: SseL3Accumulator::default(),
         guard,
         ended: false,
@@ -1370,7 +1613,7 @@ pub async fn build_adapted_sse_stream(
             }
 
             let strip_dup_role = st.path == CHAT_PATH && st.pre_minted_id.is_some();
-            if let Some(rewritten) = rewrite_sse_chunk_prequoted(
+            let mut out_chunk = rewrite_sse_chunk_prequoted(
                 &chunk,
                 st.pre_minted_id.as_deref(),
                 st.pre_minted_id_json.as_deref(),
@@ -1378,14 +1621,18 @@ pub async fn build_adapted_sse_stream(
                 st.echo_model.as_deref(),
                 st.echo_model_json.as_deref(),
                 st.responses.seq_offset,
-            ) {
-                if rewritten.is_empty() {
+            )
+            .unwrap_or(chunk);
+            if out_chunk.is_empty() {
+                continue;
+            }
+            if let Some(ref mut comp_rewriter) = st.compaction_sse {
+                out_chunk = comp_rewriter.rewrite_chunk(&out_chunk, &mut st.responses.seq_offset);
+                if out_chunk.is_empty() {
                     continue;
                 }
-                return Some((Ok(rewritten), st));
             }
-
-            return Some((Ok(chunk), st));
+            return Some((Ok(out_chunk), st));
         }
     });
 
@@ -1717,5 +1964,90 @@ data: {"type":"response.completed","sequence_number":3,"response":{"id":"resp_1"
             msg_acc.tool_calls[0].1.arguments,
             r#"{"path": "x.rs", "content": "fn f() {}"}"#
         );
+    }
+
+    #[test]
+    fn compaction_sse_rewriter_injects_anthropic_block_and_shifts_indices() {
+        let mut rw = CompactionSseRewriter::new(crate::compaction::InjectedCompaction::Anthropic {
+            summary: "Compacted summary 42".into(),
+        });
+        let chunk = concat!(
+            "event: message_start\ndata: {\"type\":\"message_start\",\"message\":{\"id\":\"m1\"}}\n\n",
+            "event: content_block_start\ndata: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"text\",\"text\":\"\"}}\n\n",
+            "event: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\"hello\"}}\n\n",
+            "event: content_block_stop\ndata: {\"type\":\"content_block_stop\",\"index\":0}\n\n",
+            "event: message_stop\ndata: {\"type\":\"message_stop\"}\n\n"
+        );
+        let mut seq_off = 0;
+        let out = rw.rewrite_chunk(chunk.as_bytes(), &mut seq_off);
+        let out_str = std::str::from_utf8(&out).unwrap();
+        let blocks: Vec<Value> = out_str
+            .lines()
+            .filter_map(|l| l.strip_prefix("data: "))
+            .filter_map(|d| serde_json::from_str::<Value>(d).ok())
+            .collect();
+        assert_eq!(blocks[0]["type"], "message_start");
+        assert_eq!(blocks[1]["type"], "content_block_start");
+        assert_eq!(blocks[1]["index"], 0);
+        assert_eq!(blocks[1]["content_block"]["type"], "compaction");
+        assert_eq!(blocks[2]["type"], "content_block_delta");
+        assert_eq!(blocks[2]["index"], 0);
+        assert_eq!(blocks[2]["delta"]["type"], "compaction_delta");
+        assert_eq!(blocks[2]["delta"]["content"], "Compacted summary 42");
+        assert_eq!(blocks[3]["type"], "content_block_stop");
+        assert_eq!(blocks[3]["index"], 0);
+        assert_eq!(blocks[4]["type"], "content_block_start");
+        assert_eq!(blocks[4]["index"], 1);
+        assert_eq!(blocks[5]["index"], 1);
+        assert_eq!(blocks[6]["index"], 1);
+        assert_eq!(blocks[7]["type"], "message_stop");
+    }
+
+    #[test]
+    fn compaction_sse_rewriter_injects_responses_item_and_preserves_monotonic_seq() {
+        let mut rw = CompactionSseRewriter::new(crate::compaction::InjectedCompaction::Responses {
+            id: "cmp_1".into(),
+            encrypted_content: "miv-compact-v1.abc".into(),
+        });
+        let chunk1 = concat!(
+            "event: response.created\ndata: {\"type\":\"response.created\",\"sequence_number\":0,\"response\":{\"id\":\"r1\"}}\n\n",
+            "event: response.in_progress\ndata: {\"type\":\"response.in_progress\",\"sequence_number\":1}\n\n",
+            "event: response.output_item.added\ndata: {\"type\":\"response.output_item.added\",\"output_index\":0,\"sequence_number\":2,\"item\":{\"id\":\"msg_1\",\"type\":\"message\"}}\n\n"
+        );
+        let mut seq_off = 0;
+        let out1 = rw.rewrite_chunk(chunk1.as_bytes(), &mut seq_off);
+        assert_eq!(seq_off, 2);
+
+        let chunk2_raw = concat!(
+            "event: response.output_item.done\ndata: {\"type\":\"response.output_item.done\",\"output_index\":0,\"sequence_number\":3,\"item\":{\"id\":\"msg_1\",\"type\":\"message\"}}\n\n",
+            "event: response.completed\ndata: {\"type\":\"response.completed\",\"sequence_number\":4,\"response\":{\"id\":\"r1\",\"output\":[{\"id\":\"msg_1\",\"type\":\"message\"}]}}\n\n"
+        );
+        let chunk2_pre = rewrite_sse_chunk(chunk2_raw.as_bytes(), None, false, None, seq_off).unwrap();
+        let out2 = rw.rewrite_chunk(&chunk2_pre, &mut seq_off);
+
+        let combined = format!(
+            "{}{}",
+            std::str::from_utf8(&out1).unwrap(),
+            std::str::from_utf8(&out2).unwrap()
+        );
+        let events: Vec<Value> = combined
+            .lines()
+            .filter_map(|l| l.strip_prefix("data: "))
+            .filter_map(|d| serde_json::from_str::<Value>(d).ok())
+            .collect();
+        let seqs: Vec<u64> = events
+            .iter()
+            .map(|e| e["sequence_number"].as_u64().unwrap())
+            .collect();
+        assert_eq!(seqs, vec![0, 1, 2, 3, 4, 5, 6]);
+        assert_eq!(events[2]["output_index"], 0);
+        assert_eq!(events[2]["item"]["type"], "compaction");
+        assert_eq!(events[4]["output_index"], 1);
+        assert_eq!(events[5]["output_index"], 1);
+        let completed_out = events[6]["response"]["output"].as_array().unwrap();
+        assert_eq!(completed_out.len(), 2);
+        assert_eq!(completed_out[0]["type"], "compaction");
+        assert_eq!(completed_out[0]["id"], "cmp_1");
+        assert_eq!(completed_out[1]["id"], "msg_1");
     }
 }

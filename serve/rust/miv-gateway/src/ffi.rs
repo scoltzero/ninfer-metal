@@ -655,6 +655,8 @@ pub struct LoadedModelMetadata {
     pub reasoning_parser: Option<String>,
     #[serde(default)]
     pub tool_parser: Option<String>,
+    #[serde(default)]
+    pub max_context: usize,
 }
 
 #[derive(Clone, Debug, Deserialize)]

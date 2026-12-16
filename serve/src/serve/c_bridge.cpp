@@ -2838,7 +2838,8 @@ struct PreparedChatInternal {
 
 PreparedChatInternal prepare_chat_internal(MivGatewayContext &ctx,
                                            const MivChatRequestParams &params,
-                                           bool header_only_vision = false) {
+                                           bool header_only_vision = false,
+                                           bool count_only = false) {
   const std::string_view req_model =
       sv_from_c(params.model_id, params.model_id_len);
   const std::string_view req_path =
@@ -3273,9 +3274,24 @@ PreparedChatInternal prepare_chat_internal(MivGatewayContext &ctx,
       params.default_max_tokens > 0
           ? params.default_max_tokens
           : resolve_model_default_max_tokens(*target);
-  const auto max_tok_res = resolve_max_new_tokens(
-      body, out.prompt_plan.prompt_tokens->size(), target->max_context,
-      fallback_max_tokens, ctx.config.clamp_max_tokens, params.is_anthropic);
+  const std::size_t prompt_len = out.prompt_plan.prompt_tokens->size();
+  MaxNewTokensResolution max_tok_res;
+  if (count_only) {
+    const std::int32_t remaining =
+        prompt_len < static_cast<std::size_t>(target->max_context)
+            ? (target->max_context - static_cast<std::int32_t>(prompt_len))
+            : 1;
+    max_tok_res = MaxNewTokensResolution{
+        .max_new_tokens = std::min(std::max<std::int32_t>(1, fallback_max_tokens),
+                                   std::max<std::int32_t>(1, remaining)),
+        .clamped = false,
+        .remaining_context = remaining,
+    };
+  } else {
+    max_tok_res = resolve_max_new_tokens(
+        body, prompt_len, target->max_context, fallback_max_tokens,
+        ctx.config.clamp_max_tokens, params.is_anthropic);
+  }
   out.max_new_tokens = max_tok_res.max_new_tokens;
   if (max_tok_res.clamped) {
     out.clamped_max_tokens = out.max_new_tokens;
@@ -4327,7 +4343,8 @@ int32_t miv_bridge_prepare_chat_only(
   *out_prepared = MivPreparedSubmitOut{};
   try {
     const auto prep = prepare_chat_internal(*ctx, *params,
-                                            /*header_only_vision=*/true);
+                                            /*header_only_vision=*/true,
+                                            /*count_only=*/true);
     fill_prepared_out_from_chat(prep, 0ULL, out_prepared);
     return MIV_BRIDGE_OK;
   } catch (const RequestCancelledException &) {

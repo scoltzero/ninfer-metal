@@ -1890,6 +1890,7 @@ MivControlPlane::detect_harness(const HeaderValueLookupFn &get_header) {
       {"roo", "Roo Code"},        {"cline", "Cline"},
       {"cursor", "Cursor"},       {"continue", "Continue"},
       {"zed", "Zed"},             {"aider", "Aider"},
+      {"dsh", "DSH"},             {"pi-ai", "DSH / pi-ai"},
       {"open-webui", "Open WebUI"}, {"openwebui", "Open WebUI"},
       {"lobe", "LobeChat"},       {"cherry", "Cherry Studio"},
       {"chatbox", "Chatbox"},     {"librechat", "LibreChat"},
@@ -2558,6 +2559,8 @@ nlohmann::json MivControlPlane::build_model_object(const ModelInstance &m) const
   result["enable_thinking"] = thinking_caps.supported;
   result["supported_endpoints"] = Json::array({
       "/v1/responses",
+      "/v1/responses/compact",
+      "/v1/responses/input_tokens",
       "/v1/messages",
       "/v1/messages/count_tokens",
       "/v1/chat/completions",
@@ -2568,6 +2571,8 @@ nlohmann::json MivControlPlane::build_model_object(const ModelInstance &m) const
       {"structured_output", true},
       {"json_object_best_effort", true},
       {"stateful_responses", true},
+      {"responses_compact", true},
+      {"context_management", true},
       {"prompt_caching", true},
       {"zstd_compression", true},
       {"thinking",
@@ -3377,6 +3382,8 @@ MivControlResponse MivControlPlane::handle_integrations_snippet(
     if (max_ctx >= 100000) {
       env["CLAUDE_CODE_AUTO_COMPACT_WINDOW"] = std::to_string(
           static_cast<std::int32_t>(static_cast<double>(max_ctx) * 0.90));
+    } else {
+      env["CLAUDE_AUTOCOMPACT_PCT_OVERRIDE"] = "85";
     }
     if (!fast_id.empty()) {
       env["ANTHROPIC_DEFAULT_HAIKU_MODEL"] = fast_id;
@@ -3389,6 +3396,9 @@ MivControlResponse MivControlPlane::handle_integrations_snippet(
   } else if (client == "dsh") {
     target_path = "~/.dsh/profiles/desktop/cordis.patch.yml";
     format = "yaml";
+    const std::int32_t dsh_max_out =
+        std::min(max_out, std::max<std::int32_t>(1, max_ctx / 4));
+    max_out = dsh_max_out;
     std::ostringstream oss;
     oss << "- id: llm-pi-ai\n"
         << "  name: \"@deepseek-ai/dsh-llm-pi-ai\"\n"
@@ -3404,7 +3414,7 @@ MivControlResponse MivControlPlane::handle_integrations_snippet(
         << "          - id: \"" << model_id << "\"\n"
         << "            name: \"" << model_id << "\"\n"
         << "            contextWindow: " << max_ctx << "\n"
-        << "            maxTokens: " << max_out << "\n";
+        << "            maxTokens: " << dsh_max_out << "\n";
     if (!caps.reasoning_effort.levels.empty()) {
       oss << "            reasoningEfforts: {";
       for (std::size_t i = 0; i < caps.reasoning_effort.levels.size(); ++i) {

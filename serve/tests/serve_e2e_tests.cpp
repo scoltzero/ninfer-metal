@@ -2994,7 +2994,9 @@ public:
   std::uint64_t submit(SubmitRequest request) override {
     std::lock_guard lock(mutex_);
     const std::uint64_t id = next_id_++;
-    std::vector<std::int32_t> out_tokens = {301};
+    std::vector<std::int32_t> out_tokens =
+        override_out_tokens_.empty() ? std::vector<std::int32_t>{301}
+                                     : override_out_tokens_;
     if (request.grammar_constraint != nullptr &&
         request.grammar_constraint->is_active()) {
       auto &gc = *request.grammar_constraint;
@@ -3102,6 +3104,11 @@ public:
   std::string provider_id() const override { return "io.ninfer.metal"; }
   std::string backend_mode() const override { return "inproc"; }
 
+  void set_out_tokens(std::vector<std::int32_t> tokens) {
+    std::lock_guard lock(mutex_);
+    override_out_tokens_ = std::move(tokens);
+  }
+
   std::vector<SubmitRequest> recorded() const {
     std::lock_guard lock(mutex_);
     return recorded_;
@@ -3112,6 +3119,7 @@ private:
   std::condition_variable cv_;
   std::deque<TokenEvent> events_;
   std::vector<SubmitRequest> recorded_;
+  std::vector<std::int32_t> override_out_tokens_;
   std::uint64_t next_id_ = 1;
   bool stopped_ = false;
 };
@@ -10852,6 +10860,1080 @@ void test_codex_claude_high_compat_e2e() {
   cleanup();
 }
 
+void test_compaction_p0_e2e() {
+  auto assets = build_synthetic_assets();
+  auto small_backend = std::make_shared<RecordingServeBackend>();
+  auto large_backend = std::make_shared<RecordingServeBackend>();
+
+  auto host = std::make_shared<MultiModelHost>(8ULL << 30);
+  host->add_model(ModelInstance{
+      .id = "compact-small-ctx",
+      .provider_id = "io.test.recording",
+      .backend_mode = "inproc",
+      .router = std::make_shared<EngineRouter>(small_backend, assets.eos_ids),
+      .tokenizer = assets.tokenizer,
+      .chat_template = assets.chat_template,
+      .max_context = 64,
+      .max_concurrency = 4,
+  });
+  host->add_model(ModelInstance{
+      .id = "compact-large-ctx",
+      .provider_id = "io.test.recording",
+      .backend_mode = "inproc",
+      .router = std::make_shared<EngineRouter>(large_backend, assets.eos_ids),
+      .tokenizer = assets.tokenizer,
+      .chat_template = assets.chat_template,
+      .max_context = 131072,
+      .max_concurrency = 4,
+  });
+
+  ServeConfig config;
+  config.host = "127.0.0.1";
+  config.port = 0;
+  config.model_id = "compact-small-ctx";
+  config.max_concurrency = 4;
+  config.max_context = 64;
+
+  ServeHttpServer server(config, host);
+  const int port = server.bind();
+  check(port > 0, "compaction P0 E2E server bind failed");
+  std::thread server_thread([&] { server.listen_after_bind(); });
+  const auto cleanup = [&] {
+    server.stop();
+    if (server_thread.joinable()) server_thread.join();
+    host->stop_all();
+  };
+
+  auto encode_b64 = [](std::string_view in) -> std::string {
+    static constexpr char kTbl[] =
+        "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    std::string out;
+    int val = 0;
+    int valb = -6;
+    for (unsigned char c : in) {
+      val = (val << 8) + c;
+      valb += 8;
+      while (valb >= 0) {
+        out.push_back(kTbl[(val >> valb) & 0x3F]);
+        valb -= 6;
+      }
+    }
+    if (valb > -6) out.push_back(kTbl[((val << 8) >> (valb + 8)) & 0x3F]);
+    while (out.size() % 4 != 0) out.push_back('=');
+    return out;
+  };
+
+  try {
+    httplib::Client client("127.0.0.1", port);
+    client.set_read_timeout(15, 0);
+
+    // 1) Over-context count_tokens & input_tokens must return 200 with exact count,
+    //    while actual generation on /v1/messages & /v1/responses still returns 400.
+    {
+      std::string long_text;
+      for (int i = 0; i < 90; ++i) {
+        long_text += "word ";
+      }
+      const Json anth_over = {
+          {"model", "compact-small-ctx"},
+          {"max_tokens", 16},
+          {"messages", {{{"role", "user"}, {"content", long_text}}}},
+      };
+      auto cnt_anth = client.Post("/v1/messages/count_tokens", anth_over.dump(),
+                                  "application/json");
+      check(cnt_anth && cnt_anth->status == 200,
+            "over-context /v1/messages/count_tokens must return 200: " +
+                (cnt_anth ? std::to_string(cnt_anth->status) + " " + cnt_anth->body
+                          : "null"));
+      const auto anth_tokens =
+          Json::parse(cnt_anth->body).at("input_tokens").get<std::size_t>();
+      check(anth_tokens > 64U,
+            "expected over-context count > 64, got " + std::to_string(anth_tokens));
+
+      auto gen_anth =
+          client.Post("/v1/messages", anth_over.dump(), "application/json");
+      check(gen_anth && gen_anth->status == 400 &&
+                gen_anth->body.find("prompt is too long") != std::string::npos,
+            "over-context /v1/messages generation must still return 400: " +
+                (gen_anth ? std::to_string(gen_anth->status) + " " + gen_anth->body
+                          : "null"));
+
+      const Json resp_over = {
+          {"model", "compact-small-ctx"},
+          {"input", long_text},
+          {"max_output_tokens", 16},
+          {"store", false},
+      };
+      auto cnt_resp = client.Post("/v1/responses/input_tokens", resp_over.dump(),
+                                  "application/json");
+      check(cnt_resp && cnt_resp->status == 200,
+            "over-context /v1/responses/input_tokens must return 200: " +
+                (cnt_resp ? std::to_string(cnt_resp->status) + " " + cnt_resp->body
+                          : "null"));
+      const auto resp_tokens =
+          Json::parse(cnt_resp->body).at("input_tokens").get<std::size_t>();
+      check(resp_tokens > 64U,
+            "expected over-context responses count > 64, got " +
+                std::to_string(resp_tokens));
+
+      auto gen_resp =
+          client.Post("/v1/responses", resp_over.dump(), "application/json");
+      check(gen_resp && gen_resp->status == 400 &&
+                gen_resp->body.find("context_length_exceeded") !=
+                    std::string::npos,
+            "over-context /v1/responses generation must still return 400: " +
+                (gen_resp ? std::to_string(gen_resp->status) + " " + gen_resp->body
+                          : "null"));
+    }
+
+    // 2) Responses compaction replay: miv-compact-v1.<b64> & opaque external blob.
+    {
+      const std::string blob =
+          std::string("miv-compact-v1.") + encode_b64("CODEX_SUMMARY_TOKEN_77");
+      const Json req_local = {
+          {"model", "compact-large-ctx"},
+          {"store", false},
+          {"max_output_tokens", 8},
+          {"input",
+           Json::array({
+               {{"type", "compaction"},
+                {"id", "cmp_1"},
+                {"encrypted_content", blob}},
+               {{"role", "user"}, {"content", "continue task"}},
+           })},
+      };
+      auto r_local =
+          client.Post("/v1/responses", req_local.dump(), "application/json");
+      check(r_local && r_local->status == 200,
+            "Responses miv-compact-v1 replay failed: " +
+                (r_local ? std::to_string(r_local->status) + " " + r_local->body
+                         : "null"));
+      const std::string prompt_local =
+          assets.tokenizer->decode(large_backend->recorded().back().prompt_tokens);
+      check(prompt_local.find("CODEX_SUMMARY_TOKEN_77") != std::string::npos,
+            "decoded miv-compact-v1 summary missing from prompt: " + prompt_local);
+
+      const Json req_foreign = {
+          {"model", "compact-large-ctx"},
+          {"store", false},
+          {"max_output_tokens", 8},
+          {"input",
+           Json::array({
+               {{"type", "compaction"},
+                {"id", "cmp_ext"},
+                {"encrypted_content", "gAAAAABforeign_cloud_blob"}},
+               {{"role", "user"}, {"content", "resume"}},
+           })},
+      };
+      auto r_foreign =
+          client.Post("/v1/responses", req_foreign.dump(), "application/json");
+      check(r_foreign && r_foreign->status == 200,
+            "Responses external compaction blob failed: " +
+                (r_foreign ? std::to_string(r_foreign->status) + " " + r_foreign->body
+                           : "null"));
+      const std::string prompt_foreign =
+          assets.tokenizer->decode(large_backend->recorded().back().prompt_tokens);
+      check(prompt_foreign.find("external provider") != std::string::npos,
+            "foreign compaction fallback notice missing from prompt: " +
+                prompt_foreign);
+    }
+
+    // 3) Anthropic /v1/messages compaction block replay, truncation & null cleanup.
+    {
+      const Json anth_compact = {
+          {"model", "compact-large-ctx"},
+          {"max_tokens", 16},
+          {"messages",
+           Json::array({
+               {{"role", "user"}, {"content", "OLD_SECRET_BEFORE_COMPACT"}},
+               {{"role", "assistant"},
+                {"content",
+                 Json::array({
+                     {{"type", "text"}, {"text", "OLD_ASSISTANT_LINE"}},
+                     {{"type", "compaction"},
+                      {"content", "ANTH_SUMMARY_99"},
+                      {"cache_control", {{"type", "ephemeral"}}}},
+                     {{"type", "text"}, {"text", "POST_COMPACT_REPLY"}},
+                 })}},
+               {{"role", "user"}, {"content", "FOLLOWUP_Q"}},
+           })},
+      };
+      auto ra =
+          client.Post("/v1/messages", anth_compact.dump(), "application/json");
+      check(ra && ra->status == 200,
+            "Anthropic compaction replay failed: " +
+                (ra ? std::to_string(ra->status) + " " + ra->body : "null"));
+      const std::string prompt_anth =
+          assets.tokenizer->decode(large_backend->recorded().back().prompt_tokens);
+      check(prompt_anth.find("OLD_SECRET_BEFORE_COMPACT") == std::string::npos &&
+                prompt_anth.find("OLD_ASSISTANT_LINE") == std::string::npos &&
+                prompt_anth.find("ANTH_SUMMARY_99") != std::string::npos &&
+                prompt_anth.find("POST_COMPACT_REPLY") != std::string::npos &&
+                prompt_anth.find("FOLLOWUP_Q") != std::string::npos,
+            "Anthropic compaction must drop pre-compaction history and keep summary+tail: " +
+                prompt_anth);
+
+      const Json anth_null = {
+          {"model", "compact-large-ctx"},
+          {"max_tokens", 16},
+          {"messages",
+           Json::array({
+               {{"role", "user"}, {"content", "start"}},
+               {{"role", "assistant"},
+                {"content",
+                 Json::array({
+                     {{"type", "compaction"}, {"content", nullptr}},
+                     {{"type", "text"}, {"text", "OK_AFTER_NULL"}},
+                 })}},
+               {{"role", "user"}, {"content", "next"}},
+           })},
+      };
+      auto rn = client.Post("/v1/messages", anth_null.dump(), "application/json");
+      check(rn && rn->status == 200,
+            "Anthropic null compaction block must be stripped cleanly: " +
+                (rn ? std::to_string(rn->status) + " " + rn->body : "null"));
+    }
+
+    // 4) Snippets & detect_harness calibration (Claude <100K vs >=100K, dsh maxTokens).
+    {
+      auto sc_small = client.Get(
+          "/v1/integrations/snippet?client=claude&model=compact-small-ctx");
+      check(sc_small && sc_small->status == 200,
+            "GET Claude small snippet failed");
+      const auto sj_small = Json::parse(sc_small->body);
+      const auto env_small =
+          Json::parse(sj_small.at("content").get<std::string>()).at("env");
+      check(env_small.value("CLAUDE_AUTOCOMPACT_PCT_OVERRIDE", "") == "85" &&
+                !env_small.contains("CLAUDE_CODE_AUTO_COMPACT_WINDOW"),
+            "small-context Claude snippet must emit CLAUDE_AUTOCOMPACT_PCT_OVERRIDE=85: " +
+                env_small.dump());
+
+      auto sc_large = client.Get(
+          "/v1/integrations/snippet?client=claude&model=compact-large-ctx");
+      check(sc_large && sc_large->status == 200,
+            "GET Claude large snippet failed");
+      const auto sj_large = Json::parse(sc_large->body);
+      const auto env_large =
+          Json::parse(sj_large.at("content").get<std::string>()).at("env");
+      check(env_large.contains("CLAUDE_CODE_AUTO_COMPACT_WINDOW"),
+            "large-context Claude snippet must emit CLAUDE_CODE_AUTO_COMPACT_WINDOW: " +
+                env_large.dump());
+
+      auto sd = client.Get(
+          "/v1/integrations/snippet?client=dsh&model=compact-small-ctx");
+      check(sd && sd->status == 200, "GET dsh snippet failed");
+      const auto sd_json = Json::parse(sd->body);
+      check(sd_json.at("max_output_tokens").get<int>() <= 16 &&
+                sd_json.at("content")
+                        .get<std::string>()
+                        .find("maxTokens: 16") != std::string::npos,
+            "dsh snippet must cap maxTokens <= max_context/4: " +
+                sd_json.dump());
+
+      check(MivControlPlane::detect_harness([](std::string_view k) -> std::string {
+              return k == "User-Agent" ? "dsh/1.0.0" : "";
+            }) == "DSH",
+            "detect_harness must recognize dsh");
+      check(MivControlPlane::detect_harness([](std::string_view k) -> std::string {
+              return k == "User-Agent" ? "pi-ai/0.5.0" : "";
+            }) == "DSH / pi-ai",
+            "detect_harness must recognize pi-ai");
+    }
+  } catch (...) {
+    cleanup();
+    throw;
+  }
+  cleanup();
+}
+
+void test_compaction_p1_responses_compact_e2e() {
+  auto assets = build_synthetic_assets();
+  auto small_backend = std::make_shared<RecordingServeBackend>();
+  auto large_backend = std::make_shared<RecordingServeBackend>();
+
+  LoadOptions slow_load_opts;
+  slow_load_opts.max_concurrency = 2;
+  slow_load_opts.max_context = 4096;
+  FakeBackendOptions slow_fake_opts;
+  slow_fake_opts.event_batch_size = 1;
+  slow_fake_opts.step_delay_us = 15'000;
+  slow_fake_opts.vocab_size = assets.vocab_size;
+  std::shared_ptr<Engine> slow_engine(
+      Engine::create_fake(slow_load_opts, slow_fake_opts));
+
+  auto host = std::make_shared<MultiModelHost>(8ULL << 30);
+  host->add_model(ModelInstance{
+      .id = "compact-p1-small",
+      .provider_id = "io.test.recording",
+      .backend_mode = "inproc",
+      .router = std::make_shared<EngineRouter>(small_backend, assets.eos_ids),
+      .tokenizer = assets.tokenizer,
+      .chat_template = assets.chat_template,
+      .max_context = 64,
+      .max_concurrency = 4,
+  });
+  host->add_model(ModelInstance{
+      .id = "compact-p1-large",
+      .provider_id = "io.test.recording",
+      .backend_mode = "inproc",
+      .router = std::make_shared<EngineRouter>(large_backend, assets.eos_ids),
+      .tokenizer = assets.tokenizer,
+      .chat_template = assets.chat_template,
+      .max_context = 32768,
+      .max_concurrency = 4,
+  });
+  host->add_model(ModelInstance{
+      .id = "compact-p1-slow",
+      .provider_id = "io.test.fake",
+      .backend_mode = "inproc",
+      .router = std::make_shared<EngineRouter>(
+          slow_engine, std::vector<std::int32_t>{291, 359}),
+      .tokenizer = assets.tokenizer,
+      .chat_template = assets.chat_template,
+      .max_context = 4096,
+      .max_concurrency = 2,
+  });
+
+  ServeConfig config;
+  config.host = "127.0.0.1";
+  config.port = 0;
+  config.model_id = "compact-p1-large";
+  config.max_concurrency = 4;
+  config.max_context = 32768;
+
+  ServeHttpServer server(config, host);
+  const int port = server.bind();
+  check(port > 0, "compaction P1 E2E server bind failed");
+  std::thread server_thread([&] { server.listen_after_bind(); });
+  const auto cleanup = [&] {
+    server.stop();
+    if (server_thread.joinable()) server_thread.join();
+    host->stop_all();
+  };
+
+  auto decode_b64 = [](std::string_view in) -> std::string {
+    auto val_of = [](unsigned char c) -> int {
+      if (c >= 'A' && c <= 'Z') return c - 'A';
+      if (c >= 'a' && c <= 'z') return c - 'a' + 26;
+      if (c >= '0' && c <= '9') return c - '0' + 52;
+      if (c == '+') return 62;
+      if (c == '/') return 63;
+      return -1;
+    };
+    std::string out;
+    int val = 0;
+    int valb = -8;
+    for (unsigned char c : in) {
+      if (c == '=') break;
+      const int d = val_of(c);
+      if (d < 0) continue;
+      val = (val << 6) + d;
+      valb += 6;
+      if (valb >= 0) {
+        out.push_back(static_cast<char>((val >> valb) & 0xFF));
+        valb -= 8;
+      }
+    }
+    return out;
+  };
+
+  try {
+    httplib::Client client("127.0.0.1", port);
+    client.set_read_timeout(15, 0);
+
+    // 1) Capability discovery on /v1/models
+    {
+      auto rm = client.Get("/v1/models");
+      check(rm && rm->status == 200, "GET /v1/models failed in P1 E2E");
+      const Json mj = Json::parse(rm->body);
+      bool found = false;
+      for (const auto &entry : mj.at("data")) {
+        if (entry.value("id", "") == "compact-p1-large") {
+          found = true;
+          const auto &eps = entry.at("supported_endpoints");
+          const bool has_compact_ep =
+              std::find(eps.begin(), eps.end(), "/v1/responses/compact") !=
+              eps.end();
+          check(has_compact_ep &&
+                    entry.at("capabilities").value("responses_compact", false),
+                "/v1/models must advertise /v1/responses/compact and capabilities.responses_compact: " +
+                    entry.dump());
+        }
+      }
+      check(found, "compact-p1-large missing from /v1/models");
+    }
+
+    // 2) Validation error on empty POST /v1/responses/compact
+    {
+      auto r400 = client.Post("/v1/responses/compact",
+                              Json{{"model", "compact-p1-large"}}.dump(),
+                              "application/json");
+      check(r400 && r400->status == 400,
+            "POST /v1/responses/compact without input/prev must return 400");
+    }
+
+    // 3) Direct POST /v1/responses/compact + <think> stripping + round-trip replay + 2nd-gen compaction
+    {
+      large_backend->set_out_tokens(assets.tokenizer->encode(
+          "<think>PRIVATE_COT_99</think>\nCOMPACTED_SUMMARY_OK_42"));
+      const Json compact_req = {
+          {"model", "compact-p1-large"},
+          {"instructions", "PRESERVE_FILE_PATHS_RULE"},
+          {"input",
+           Json::array({
+               {{"role", "user"}, {"content", "Fix compaction bug in compat.rs"}},
+               {{"type", "function_call"},
+                {"call_id", "call_read_1"},
+                {"name", "read_file"},
+                {"arguments", R"({"path":"compat.rs"})"}},
+               {{"type", "function_call_output"},
+                {"call_id", "call_read_1"},
+                {"output", "file contents ok"}},
+           })},
+      };
+      auto rc = client.Post("/v1/responses/compact", compact_req.dump(),
+                            "application/json");
+      check(rc && rc->status == 200,
+            "POST /v1/responses/compact failed: " +
+                (rc ? std::to_string(rc->status) + " " + rc->body : "null"));
+      const Json rj = Json::parse(rc->body);
+      check(rj.value("object", "") == "response.compaction" &&
+                rj.value("id", "").starts_with("resp_cmp_") &&
+                rj.at("output").is_array() && rj.at("output").size() == 1U,
+            "unexpected /v1/responses/compact envelope: " + rc->body);
+      const auto &cmp_item = rj.at("output")[0];
+      check(cmp_item.value("type", "") == "compaction" &&
+                cmp_item.value("id", "").starts_with("cmp_"),
+            "unexpected compaction output item: " + cmp_item.dump());
+      const std::string enc = cmp_item.value("encrypted_content", "");
+      check(enc.starts_with("miv-compact-v1."),
+            "encrypted_content must carry miv-compact-v1. prefix: " + enc);
+      const std::string decoded_summary =
+          decode_b64(std::string_view(enc).substr(15));
+      check(decoded_summary.find("COMPACTED_SUMMARY_OK_42") !=
+                    std::string::npos &&
+                decoded_summary.find("PRIVATE_COT_99") == std::string::npos &&
+                decoded_summary.find("<think>") == std::string::npos,
+            "compaction summary must strip <think> CoT: " + decoded_summary);
+      const auto &usage = rj.at("usage");
+      check(usage.at("input_tokens").get<std::uint64_t>() > 0 &&
+                usage.at("output_tokens").get<std::uint64_t>() > 0 &&
+                usage.at("output_tokens_details")
+                        .at("reasoning_tokens")
+                        .get<std::uint64_t>() > 0 &&
+                usage.at("total_tokens").get<std::uint64_t>() ==
+                    usage.at("input_tokens").get<std::uint64_t>() +
+                        usage.at("output_tokens").get<std::uint64_t>(),
+            "compaction usage mismatch: " + usage.dump());
+      const std::string compact_prompt =
+          assets.tokenizer->decode(large_backend->recorded().back().prompt_tokens);
+      check(compact_prompt.find("PRESERVE_FILE_PATHS_RULE") != std::string::npos,
+            "compaction instructions missing from prompt: " + compact_prompt);
+
+      // Round-trip replay into /v1/responses
+      large_backend->set_out_tokens({301});
+      const Json replay_req = {
+          {"model", "compact-p1-large"},
+          {"store", false},
+          {"max_output_tokens", 16},
+          {"input",
+           Json::array({
+               cmp_item,
+               {{"role", "user"}, {"content", "NEXT_STEP_AFTER_COMPACT"}},
+           })},
+      };
+      auto rr =
+          client.Post("/v1/responses", replay_req.dump(), "application/json");
+      check(rr && rr->status == 200,
+            "replay after /v1/responses/compact failed: " +
+                (rr ? std::to_string(rr->status) + " " + rr->body : "null"));
+      const std::string replay_prompt =
+          assets.tokenizer->decode(large_backend->recorded().back().prompt_tokens);
+      check(replay_prompt.find("COMPACTED_SUMMARY_OK_42") !=
+                    std::string::npos &&
+                replay_prompt.find("NEXT_STEP_AFTER_COMPACT") !=
+                    std::string::npos,
+            "replayed /v1/responses prompt missing compacted summary or follow-up: " +
+                replay_prompt);
+
+      // Second-generation compaction via legacy alias /responses/compact
+      const Json gen2_req = {
+          {"model", "compact-p1-large"},
+          {"input",
+           Json::array({
+               cmp_item,
+               {{"role", "user"}, {"content", "SECOND_GEN_TURN"}},
+           })},
+      };
+      auto rg2 =
+          client.Post("/responses/compact", gen2_req.dump(), "application/json");
+      check(rg2 && rg2->status == 200,
+            "2nd-gen /responses/compact failed: " +
+                (rg2 ? std::to_string(rg2->status) + " " + rg2->body : "null"));
+      const std::string gen2_prompt =
+          assets.tokenizer->decode(large_backend->recorded().back().prompt_tokens);
+      check(gen2_prompt.find("COMPACTED_SUMMARY_OK_42") != std::string::npos &&
+                gen2_prompt.find("miv-compact-v1.") == std::string::npos &&
+                gen2_prompt.find("SECOND_GEN_TURN") != std::string::npos,
+            "2nd-gen compaction must unpack 1st-gen blob rather than raw base64: " +
+                gen2_prompt);
+    }
+
+    // 4) previous_response_id compaction
+    {
+      auto r_turn1 = client.Post(
+          "/v1/responses",
+          Json{{"model", "compact-p1-large"},
+               {"store", true},
+               {"max_output_tokens", 8},
+               {"input", "STORED_TURN1_FACT_88"}}
+              .dump(),
+          "application/json");
+      check(r_turn1 && r_turn1->status == 200,
+            "stored Turn 1 for previous_response_id compact failed");
+      const std::string resp1_id = Json::parse(r_turn1->body).at("id");
+
+      auto rc_prev = client.Post(
+          "/v1/responses/compact",
+          Json{{"model", "compact-p1-large"},
+               {"previous_response_id", resp1_id}}
+              .dump(),
+          "application/json");
+      check(rc_prev && rc_prev->status == 200,
+            "previous_response_id /v1/responses/compact failed: " +
+                (rc_prev ? std::to_string(rc_prev->status) + " " + rc_prev->body
+                         : "null"));
+      const std::string prev_prompt =
+          assets.tokenizer->decode(large_backend->recorded().back().prompt_tokens);
+      check(prev_prompt.find("STORED_TURN1_FACT_88") != std::string::npos,
+            "previous_response_id compaction missing Turn 1 history: " +
+                prev_prompt);
+    }
+
+    // 5) Over-context anti-deadlock compaction on max_context=64 model
+    {
+      std::string bulky_output;
+      for (int i = 0; i < 180; ++i) {
+        bulky_output += "logline ";
+      }
+      const Json over_req = {
+          {"model", "compact-p1-small"},
+          {"input",
+           Json::array({
+               {{"role", "user"}, {"content", "Debug server crash"}},
+               {{"type", "function_call"},
+                {"call_id", "c_over"},
+                {"name", "cat"},
+                {"arguments", "{}"}},
+               {{"type", "function_call_output"},
+                {"call_id", "c_over"},
+                {"output", bulky_output}},
+               {{"role", "user"}, {"content", "Summarize root cause"}},
+           })},
+      };
+      auto r_over =
+          client.Post("/v1/responses/compact", over_req.dump(), "application/json");
+      check(r_over && r_over->status == 200,
+            "over-context /v1/responses/compact must not 400: " +
+                (r_over ? std::to_string(r_over->status) + " " + r_over->body
+                        : "null"));
+      const std::size_t used_tokens =
+          small_backend->recorded().back().prompt_tokens.size();
+      check(used_tokens < 64U,
+            "over-context compaction prompt must fit inside max_context=64, got " +
+                std::to_string(used_tokens));
+    }
+
+    // 6) Background concurrency safety: /v1/responses/compact on same session_id
+    //    must NOT preempt an active interactive turn.
+    {
+      std::atomic<bool> main_started{false};
+      int main_status = 0;
+      std::string main_sse;
+      std::thread t_main([&] {
+        httplib::Client cm("127.0.0.1", port);
+        cm.set_read_timeout(15, 0);
+        httplib::Request req;
+        req.method = "POST";
+        req.path = "/v1/responses";
+        req.headers = {
+            {"Content-Type", "application/json"},
+            {"session_id", "compact-concurrent-session"},
+        };
+        req.body = Json{
+            {"model", "compact-p1-slow"},
+            {"input", "Interactive work"},
+            {"max_output_tokens", 35},
+            {"stream", true},
+        }
+                       .dump();
+        req.content_receiver = [&](const char *data, std::size_t len,
+                                   std::uint64_t, std::uint64_t) {
+          main_sse.append(data, len);
+          if (main_sse.find("response.created") != std::string::npos) {
+            main_started.store(true, std::memory_order_release);
+          }
+          return true;
+        };
+        httplib::Response res;
+        httplib::Error err = httplib::Error::Success;
+        if (cm.send(req, res, err)) {
+          main_status = res.status;
+        }
+      });
+      struct JoinGuard {
+        ServeHttpServer *srv = nullptr;
+        std::thread *t = nullptr;
+        ~JoinGuard() {
+          if (t != nullptr && t->joinable()) {
+            if (srv != nullptr && std::uncaught_exceptions() > 0) {
+              srv->stop();
+            }
+            t->join();
+          }
+        }
+      } jg{&server, &t_main};
+
+      for (int i = 0; i < 100 && !main_started.load(std::memory_order_acquire);
+           ++i) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(10));
+      }
+      auto r_bg = client.Post(
+          "/v1/responses/compact",
+          httplib::Headers{{"session_id", "compact-concurrent-session"}},
+          Json{{"model", "compact-p1-slow"}, {"input", "Compact concurrent"}}
+              .dump(),
+          "application/json");
+      t_main.join();
+      check(r_bg && r_bg->status == 200,
+            "concurrent /v1/responses/compact must succeed");
+      check(main_status == 200 &&
+                main_sse.find("response.completed") != std::string::npos,
+            "concurrent /v1/responses/compact must not preempt active turn");
+    }
+  } catch (...) {
+    cleanup();
+    throw;
+  }
+  cleanup();
+}
+
+void test_compaction_p2_context_management_e2e() {
+  auto assets = build_synthetic_assets();
+  const std::string p2_tmpl_src =
+      "{%- for m in messages -%}"
+      "<|im_start|>{{ m.role }}\n"
+      "{%- if m.reasoning_content is defined and m.reasoning_content -%}"
+      "<think>{{ m.reasoning_content }}</think>"
+      "{%- endif -%}"
+      "{{ m.content }}"
+      "{%- if m.tool_calls is defined -%}"
+      "{%- for tc in m.tool_calls -%}<tc>{{ tc.function.arguments }}</tc>{%- endfor -%}"
+      "{%- endif -%}"
+      "<|im_end|>\n"
+      "{%- endfor -%}"
+      "{%- if add_generation_prompt -%}<|im_start|>assistant\n<|trig_plain|>{%- endif -%}";
+  ChatTemplateMetadata p2_meta;
+  p2_meta.source_name = "compact_p2_template";
+  p2_meta.eos_token = "<|im_end|>";
+  p2_meta.eos_token_ids = assets.eos_ids;
+  p2_meta.max_position_embeddings = 32768;
+  auto p2_tmpl = std::make_shared<ChatTemplate>(
+      ChatTemplate::from_source(p2_tmpl_src, p2_meta.source_name, p2_meta));
+
+  auto backend = std::make_shared<RecordingServeBackend>();
+  auto host = std::make_shared<MultiModelHost>(8ULL << 30);
+  host->add_model(ModelInstance{
+      .id = "compact-p2-model",
+      .provider_id = "io.test.recording",
+      .backend_mode = "inproc",
+      .router = std::make_shared<EngineRouter>(backend, assets.eos_ids),
+      .tokenizer = assets.tokenizer,
+      .chat_template = p2_tmpl,
+      .max_context = 32768,
+      .max_concurrency = 4,
+  });
+
+  ServeConfig config;
+  config.host = "127.0.0.1";
+  config.port = 0;
+  config.model_id = "compact-p2-model";
+  config.max_concurrency = 4;
+  config.max_context = 32768;
+
+  ServeHttpServer server(config, host);
+  const int port = server.bind();
+  check(port > 0, "compaction P2 E2E server bind failed");
+  std::thread server_thread([&] { server.listen_after_bind(); });
+  const auto cleanup = [&] {
+    server.stop();
+    if (server_thread.joinable()) server_thread.join();
+    host->stop_all();
+  };
+
+  auto parse_sse_json_events = [](const std::string &sse) {
+    std::vector<Json> out;
+    std::istringstream iss(sse);
+    std::string line;
+    while (std::getline(iss, line)) {
+      if (!line.starts_with("data: ")) continue;
+      const std::string payload = line.substr(6);
+      if (payload == "[DONE]" || payload == "[DONE]\r" ||
+          !payload.starts_with("{")) {
+        continue;
+      }
+      out.push_back(Json::parse(payload));
+    }
+    return out;
+  };
+
+  try {
+    httplib::Client client("127.0.0.1", port);
+    client.set_read_timeout(15, 0);
+
+    // 1) Capability discovery reports context_management: true
+    {
+      auto rm = client.Get("/v1/models");
+      check(rm && rm->status == 200, "GET /v1/models failed in P2 E2E");
+      const Json mj = Json::parse(rm->body);
+      bool ok = false;
+      for (const auto &entry : mj.at("data")) {
+        if (entry.value("id", "") == "compact-p2-model") {
+          ok = entry.at("capabilities").value("context_management", false);
+        }
+      }
+      check(ok, "capabilities.context_management must be true on /v1/models");
+    }
+
+    // 2) Anthropic deterministic clear_tool_uses_20250919 + clear_thinking_20251015
+    {
+      const Json req = {
+          {"model", "compact-p2-model"},
+          {"max_tokens", 16},
+          {"context_management",
+           {{"edits",
+             Json::array({
+                 {{"type", "clear_tool_uses_20250919"},
+                  {"trigger", {{"type", "tool_uses"}, {"value", 2}}},
+                  {"keep", {{"type", "tool_uses"}, {"value", 1}}},
+                  {"exclude_tools", Json::array({"tool_keep"})},
+                  {"clear_tool_inputs", true}},
+                 {{"type", "clear_thinking_20251015"},
+                  {"keep", {{"type", "thinking_turns"}, {"value", 1}}}},
+             })}}},
+          {"tools",
+           Json::array({
+               {{"name", "tool_a"}, {"input_schema", {{"type", "object"}}}},
+               {{"name", "tool_keep"}, {"input_schema", {{"type", "object"}}}},
+               {{"name", "tool_b"}, {"input_schema", {{"type", "object"}}}},
+           })},
+          {"messages",
+           Json::array({
+               {{"role", "user"}, {"content", "run tools"}},
+               {{"role", "assistant"},
+                {"content",
+                 Json::array({
+                     {{"type", "thinking"},
+                      {"thinking", "OLD_THINK_TO_CLEAR_1"},
+                      {"signature", "s1"}},
+                     {{"type", "tool_use"},
+                      {"id", "tu_1"},
+                      {"name", "tool_a"},
+                      {"input", {{"secret", "OLD_TOOL_A_INPUT"}}}},
+                     {{"type", "tool_use"},
+                      {"id", "tu_2"},
+                      {"name", "tool_keep"},
+                      {"input", {{"k", "KEEP_ARG"}}}},
+                 })}},
+               {{"role", "user"},
+                {"content",
+                 Json::array({
+                     {{"type", "tool_result"},
+                      {"tool_use_id", "tu_1"},
+                      {"content", "OLD_TOOL_A_RESULT"}},
+                     {{"type", "tool_result"},
+                      {"tool_use_id", "tu_2"},
+                      {"content", "EXCLUDED_TOOL_KEEP_RESULT"}},
+                 })}},
+               {{"role", "assistant"},
+                {"content",
+                 Json::array({
+                     {{"type", "thinking"},
+                      {"thinking", "LATEST_THINK_KEPT"},
+                      {"signature", "s2"}},
+                     {{"type", "tool_use"},
+                      {"id", "tu_3"},
+                      {"name", "tool_b"},
+                      {"input", {{"b", "LAST_ARG"}}}},
+                 })}},
+               {{"role", "user"},
+                {"content",
+                 Json::array({
+                     {{"type", "tool_result"},
+                      {"tool_use_id", "tu_3"},
+                      {"content", "LATEST_TOOL_B_RESULT"}},
+                 })}},
+           })},
+      };
+      auto r = client.Post("/v1/messages", req.dump(), "application/json");
+      check(r && r->status == 200,
+            "Anthropic clear_tool_uses + clear_thinking failed: " +
+                (r ? std::to_string(r->status) + " " + r->body : "null"));
+      const std::string prompt =
+          assets.tokenizer->decode(backend->recorded().back().prompt_tokens);
+      check(prompt.find("OLD_TOOL_A_RESULT") == std::string::npos &&
+                prompt.find("OLD_TOOL_A_INPUT") == std::string::npos &&
+                prompt.find("[Tool result cleared by context_management]") !=
+                    std::string::npos &&
+                prompt.find("EXCLUDED_TOOL_KEEP_RESULT") != std::string::npos &&
+                prompt.find("LATEST_TOOL_B_RESULT") != std::string::npos &&
+                prompt.find("OLD_THINK_TO_CLEAR_1") == std::string::npos &&
+                prompt.find("LATEST_THINK_KEPT") != std::string::npos,
+            "deterministic context_management edits mismatch in prompt: " +
+                prompt);
+    }
+
+    // 3) Anthropic compact_20260112 with pause_after_compaction: true (sync + SSE)
+    {
+      backend->set_out_tokens(assets.tokenizer->encode(
+          "<think>COT_P2</think>\nSUMMARY_P2_PAUSED"));
+      const Json req_sync = {
+          {"model", "compact-p2-model"},
+          {"max_tokens", 32},
+          {"context_management",
+           {{"edits",
+             Json::array({{{"type", "compact_20260112"},
+                           {"trigger", {{"type", "input_tokens"}, {"value", 10}}},
+                           {"pause_after_compaction", true}}})}}},
+          {"messages",
+           Json::array({
+               {{"role", "user"}, {"content", "Build module A"}},
+               {{"role", "assistant"}, {"content", "Done module A"}},
+               {{"role", "user"}, {"content", "Now build module B"}},
+           })},
+      };
+      auto r_sync =
+          client.Post("/v1/messages", req_sync.dump(), "application/json");
+      check(r_sync && r_sync->status == 200,
+            "Anthropic paused compaction sync failed: " +
+                (r_sync ? std::to_string(r_sync->status) + " " + r_sync->body
+                        : "null"));
+      const Json js = Json::parse(r_sync->body);
+      check(js.value("stop_reason", "") == "compaction" &&
+                js.at("content").size() == 1U &&
+                js.at("content")[0].value("type", "") == "compaction" &&
+                js.at("content")[0].value("content", "") == "SUMMARY_P2_PAUSED",
+            "unexpected Anthropic paused compaction JSON: " + r_sync->body);
+
+      Json req_sse = req_sync;
+      req_sse["stream"] = true;
+      std::string sse_buf;
+      httplib::Request sreq;
+      sreq.method = "POST";
+      sreq.path = "/v1/messages";
+      sreq.set_header("Content-Type", "application/json");
+      sreq.body = req_sse.dump();
+      sreq.content_receiver = [&](const char *data, std::size_t len,
+                                  std::uint64_t, std::uint64_t) {
+        sse_buf.append(data, len);
+        return true;
+      };
+      httplib::Response sres;
+      httplib::Error serr = httplib::Error::Success;
+      check(client.send(sreq, sres, serr) && sres.status == 200,
+            "Anthropic paused compaction SSE failed");
+      const auto evs = parse_sse_json_events(sse_buf);
+      check(evs.size() == 6U &&
+                evs[0].value("type", "") == "message_start" &&
+                evs[1].at("content_block").value("type", "") == "compaction" &&
+                evs[2].at("delta").value("type", "") == "compaction_delta" &&
+                evs[2].at("delta").value("content", "") == "SUMMARY_P2_PAUSED" &&
+                evs[4].at("delta").value("stop_reason", "") == "compaction" &&
+                evs[5].value("type", "") == "message_stop",
+            "unexpected Anthropic paused compaction SSE events: " + sse_buf);
+    }
+
+    // 4) Anthropic compact_20260112 with pause_after_compaction: false (sync + SSE)
+    {
+      backend->set_out_tokens(assets.tokenizer->encode(
+          "<think>COT_P2_CONT</think>\nSUMMARY_AND_REPLY_P2"));
+      const Json req_cont = {
+          {"model", "compact-p2-model"},
+          {"max_tokens", 32},
+          {"context_management",
+           {{"edits",
+             Json::array({{{"type", "compact_20260112"},
+                           {"trigger", {{"type", "input_tokens"}, {"value", 10}}},
+                           {"pause_after_compaction", false}}})}}},
+          {"messages",
+           Json::array({
+               {{"role", "user"}, {"content", "Earlier turn 1"}},
+               {{"role", "assistant"}, {"content", "Earlier reply 1"}},
+               {{"role", "user"}, {"content", "LATEST_ANTH_USER_ASK"}},
+           })},
+      };
+      auto r_sync =
+          client.Post("/v1/messages", req_cont.dump(), "application/json");
+      check(r_sync && r_sync->status == 200,
+            "Anthropic auto-continue compaction sync failed: " +
+                (r_sync ? std::to_string(r_sync->status) + " " + r_sync->body
+                        : "null"));
+      const Json jc = Json::parse(r_sync->body);
+      check(jc.at("content").size() >= 2U &&
+                jc.at("content")[0].value("type", "") == "compaction" &&
+                jc.at("content")[0].value("content", "") ==
+                    "SUMMARY_AND_REPLY_P2" &&
+                jc.at("content").back().value("type", "") == "text",
+            "Anthropic auto-continue JSON must prepend compaction block before text: " +
+                r_sync->body);
+      const std::string main_prompt =
+          assets.tokenizer->decode(backend->recorded().back().prompt_tokens);
+      check(main_prompt.find("[Compacted context]") != std::string::npos &&
+                main_prompt.find("SUMMARY_AND_REPLY_P2") != std::string::npos &&
+                main_prompt.find("LATEST_ANTH_USER_ASK") != std::string::npos,
+            "Anthropic auto-continue main turn prompt missing compacted context: " +
+                main_prompt);
+
+      Json req_sse = req_cont;
+      req_sse["stream"] = true;
+      std::string sse_buf;
+      httplib::Request sreq;
+      sreq.method = "POST";
+      sreq.path = "/v1/messages";
+      sreq.set_header("Content-Type", "application/json");
+      sreq.body = req_sse.dump();
+      sreq.content_receiver = [&](const char *data, std::size_t len,
+                                  std::uint64_t, std::uint64_t) {
+        sse_buf.append(data, len);
+        return true;
+      };
+      httplib::Response sres;
+      httplib::Error serr = httplib::Error::Success;
+      check(client.send(sreq, sres, serr) && sres.status == 200,
+            "Anthropic auto-continue compaction SSE failed");
+      const auto evs = parse_sse_json_events(sse_buf);
+      bool saw_cmp_idx0 = false;
+      bool saw_downstream_idx1 = false;
+      bool saw_stop = false;
+      for (const auto &ev : evs) {
+        const std::string t = ev.value("type", "");
+        if (t == "content_block_start" && ev.value("index", -1) == 0 &&
+            ev.at("content_block").value("type", "") == "compaction") {
+          saw_cmp_idx0 = true;
+        } else if (t == "content_block_start" && ev.value("index", -1) >= 1) {
+          saw_downstream_idx1 = true;
+        } else if (t == "message_stop") {
+          saw_stop = true;
+        }
+      }
+      check(saw_cmp_idx0 && saw_downstream_idx1 && saw_stop,
+            "Anthropic auto-continue SSE must emit compaction@0 and shift downstream blocks to index>=1: " +
+                sse_buf);
+    }
+
+    // 5) OpenAI /v1/responses in-band context_management (below threshold no-op, sync, SSE)
+    {
+      backend->set_out_tokens(assets.tokenizer->encode("RESP_INBAND_SUMMARY_77"));
+      const Json req_noop = {
+          {"model", "compact-p2-model"},
+          {"store", false},
+          {"max_output_tokens", 16},
+          {"context_management",
+           Json::array({{{"type", "compaction"}, {"compact_threshold", 999999}}})},
+          {"input", "hello"},
+      };
+      auto r_noop =
+          client.Post("/v1/responses", req_noop.dump(), "application/json");
+      check(r_noop && r_noop->status == 200,
+            "Responses below-threshold context_management failed");
+      const Json j_noop = Json::parse(r_noop->body);
+      for (const auto &item : j_noop.at("output")) {
+        check(item.value("type", "") != "compaction",
+              "below-threshold context_management must not emit compaction item");
+      }
+
+      const Json req_trig = {
+          {"model", "compact-p2-model"},
+          {"store", false},
+          {"max_output_tokens", 16},
+          {"context_management",
+           Json::array({{{"type", "compaction"}, {"compact_threshold", 10}}})},
+          {"input",
+           Json::array({
+               {{"role", "user"}, {"content", "Prior task step 1"}},
+               {{"role", "assistant"}, {"content", "Done step 1"}},
+               {{"role", "user"}, {"content", "LATEST_RESP_USER_ASK"}},
+           })},
+      };
+      auto r_sync =
+          client.Post("/v1/responses", req_trig.dump(), "application/json");
+      check(r_sync && r_sync->status == 200,
+            "Responses in-band compaction sync failed: " +
+                (r_sync ? std::to_string(r_sync->status) + " " + r_sync->body
+                        : "null"));
+      const Json js = Json::parse(r_sync->body);
+      check(js.at("output").size() >= 2U &&
+                js.at("output")[0].value("type", "") == "compaction" &&
+                js.at("output")[0]
+                    .value("encrypted_content", "")
+                    .starts_with("miv-compact-v1.") &&
+                js.at("output")[1].value("type", "") == "message",
+            "Responses in-band sync must prepend compaction item before message: " +
+                r_sync->body);
+
+      Json req_sse = req_trig;
+      req_sse["stream"] = true;
+      std::string sse_buf;
+      httplib::Request sreq;
+      sreq.method = "POST";
+      sreq.path = "/v1/responses";
+      sreq.set_header("Content-Type", "application/json");
+      sreq.body = req_sse.dump();
+      sreq.content_receiver = [&](const char *data, std::size_t len,
+                                  std::uint64_t, std::uint64_t) {
+        sse_buf.append(data, len);
+        return true;
+      };
+      httplib::Response sres;
+      httplib::Error serr = httplib::Error::Success;
+      check(client.send(sreq, sres, serr) && sres.status == 200,
+            "Responses in-band compaction SSE failed");
+      const auto evs = parse_sse_json_events(sse_buf);
+      bool saw_cmp_out0 = false;
+      bool saw_msg_out1 = false;
+      bool saw_completed_cmp0 = false;
+      std::int64_t prev_seq = -1;
+      for (const auto &ev : evs) {
+        const auto seq = ev.at("sequence_number").get<std::int64_t>();
+        check(seq > prev_seq,
+              "Responses in-band SSE sequence_number must be strictly increasing: " +
+                  sse_buf);
+        prev_seq = seq;
+        const std::string t = ev.value("type", "");
+        if (t == "response.output_item.added" &&
+            ev.value("output_index", -1) == 0 &&
+            ev.at("item").value("type", "") == "compaction") {
+          saw_cmp_out0 = true;
+        } else if (t == "response.output_item.added" &&
+                   ev.value("output_index", -1) >= 1) {
+          saw_msg_out1 = true;
+        } else if (t == "response.completed") {
+          const auto &out = ev.at("response").at("output");
+          saw_completed_cmp0 = !out.empty() &&
+                               out[0].value("type", "") == "compaction";
+        }
+      }
+      check(saw_cmp_out0 && saw_msg_out1 && saw_completed_cmp0,
+            "Responses in-band SSE must emit compaction@0, shift msg to >=1, and include compaction@0 in completed: " +
+                sse_buf);
+    }
+  } catch (...) {
+    cleanup();
+    throw;
+  }
+  cleanup();
+}
+
 void test_rolling_prefix_cache_default_budget_resolution() {
   auto parse_args = [](std::vector<std::string> args) {
     std::vector<char *> argv;
@@ -13547,6 +14629,21 @@ int main(int argc, char **argv) {
     std::cout << "[serve_e2e] PASS: Codex App & Claude Code high-compatibility "
                  "(32768 default max_output_tokens, instructions injection, "
                  "lenient tool_choice/history & best_effort JSON schema fallback)\n";
+
+    test_compaction_p0_e2e();
+    std::cout << "[serve_e2e] PASS: Context compaction P0 (over-context "
+                 "count_tokens/input_tokens, miv-compact-v1 & Anthropic "
+                 "compaction replay/truncation, Claude/dsh snippets & detect)\n";
+
+    test_compaction_p1_responses_compact_e2e();
+    std::cout << "[serve_e2e] PASS: Context compaction P1 (/v1/responses/compact "
+                 "<think> strip, replay, 2nd-gen, previous_response_id, "
+                 "over-context anti-deadlock & non-preemptive concurrency)\n";
+
+    test_compaction_p2_context_management_e2e();
+    std::cout << "[serve_e2e] PASS: Context compaction P2 (Anthropic "
+                 "clear_tool_uses/clear_thinking/compact_20260112 pause+cont "
+                 "sync+SSE & Responses in-band context_management)\n";
 
     const std::filesystem::path opt_mock_bin =
         (argc > 2 && std::string_view(argv[2]).size() > 0)

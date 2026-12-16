@@ -46,6 +46,30 @@ fn append_tool(tools: &mut Vec<Value>, tool: Value) {
     tools.push(tool);
 }
 
+pub const MIV_COMPACTION_BLOB_PREFIX: &str = "miv-compact-v1.";
+
+pub fn encode_miv_compaction_blob(summary: &str) -> String {
+    use base64::Engine as _;
+    format!(
+        "{MIV_COMPACTION_BLOB_PREFIX}{}",
+        base64::engine::general_purpose::STANDARD.encode(summary.as_bytes())
+    )
+}
+
+pub fn decode_miv_compaction_blob(blob: &str) -> Option<String> {
+    let payload = blob.strip_prefix(MIV_COMPACTION_BLOB_PREFIX)?.trim();
+    if payload.is_empty() {
+        return None;
+    }
+    use base64::Engine as _;
+    let bytes = base64::engine::general_purpose::STANDARD
+        .decode(payload)
+        .or_else(|_| base64::engine::general_purpose::STANDARD_NO_PAD.decode(payload))
+        .ok()?;
+    let text = String::from_utf8(bytes).ok()?;
+    (!text.trim().is_empty()).then_some(text)
+}
+
 fn reference_name(value: &Value) -> Option<&str> {
     value
         .get("tool_name")
@@ -302,6 +326,51 @@ fn normalize_responses_tool_choice(body: &mut Value) -> bool {
     changed
 }
 
+pub(crate) fn lower_responses_compaction_item(item: &Value) -> Option<Value> {
+    let summary_text = item
+        .get("summary")
+        .or_else(|| item.get("content"))
+        .and_then(|v| match v {
+            Value::String(s) => Some(s.clone()),
+            Value::Array(parts) => {
+                let joined: String = parts
+                    .iter()
+                    .filter_map(|p| p.get("text").and_then(Value::as_str))
+                    .collect::<Vec<_>>()
+                    .join("\n");
+                (!joined.is_empty()).then_some(joined)
+            }
+            _ => None,
+        })
+        .filter(|s| !s.trim().is_empty());
+    let content = if let Some(text) = summary_text {
+        Some(format!("[Compacted context]\n{text}"))
+    } else if let Some(enc) = item
+        .get("encrypted_content")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        if let Some(decoded) = decode_miv_compaction_blob(enc) {
+            Some(format!("[Compacted context]\n{decoded}"))
+        } else {
+            Some(
+                "[Prior conversation was compacted by an external provider; encrypted state is unavailable locally.]"
+                    .to_string(),
+            )
+        }
+    } else {
+        None
+    };
+    content.map(|text| {
+        json!({
+            "type": "message",
+            "role": "user",
+            "content": text
+        })
+    })
+}
+
 fn normalize_tool_call_arguments_field(obj: &mut serde_json::Map<String, Value>) -> bool {
     match obj.get("arguments") {
         None | Some(Value::Null) => {
@@ -378,29 +447,9 @@ fn normalize_responses(body: &mut Value) -> Result<bool, StructuredError> {
                     continue;
                 }
                 "compaction" | "compaction_summary" => {
-                    let summary_text = item
-                        .get("summary")
-                        .or_else(|| item.get("content"))
-                        .and_then(|v| match v {
-                            Value::String(s) => Some(s.clone()),
-                            Value::Array(parts) => {
-                                let joined: String = parts
-                                    .iter()
-                                    .filter_map(|p| p.get("text").and_then(Value::as_str))
-                                    .collect::<Vec<_>>()
-                                    .join("\n");
-                                (!joined.is_empty()).then_some(joined)
-                            }
-                            _ => None,
-                        })
-                        .filter(|s| !s.trim().is_empty());
                     changed = true;
-                    if let Some(text) = summary_text {
-                        item = json!({
-                            "type": "message",
-                            "role": "user",
-                            "content": format!("[Compacted context]\n{text}")
-                        });
+                    if let Some(lowered) = lower_responses_compaction_item(&item) {
+                        item = lowered;
                     } else {
                         continue;
                     }
@@ -791,11 +840,102 @@ fn is_server_only_anthropic_tool_type(t: &str) -> bool {
         || t.starts_with("text_editor_")
 }
 
+fn extract_anthropic_compaction_text(part: &Value) -> Option<String> {
+    part.get("content")
+        .or_else(|| part.get("summary"))
+        .and_then(Value::as_str)
+        .filter(|s| !s.trim().is_empty())
+        .map(str::to_string)
+}
+
+fn strip_anthropic_compaction_blocks(msg: &mut Value) {
+    if let Some(parts) = msg.get_mut("content").and_then(Value::as_array_mut) {
+        let before = parts.len();
+        parts.retain(|p| kind(p) != "compaction");
+        if parts.len() != before && parts.is_empty() {
+            parts.push(json!({"type": "text", "text": ""}));
+        }
+    }
+}
+
+fn normalize_anthropic_compaction_blocks(messages: &mut Vec<Value>) -> bool {
+    let mut saw_any = false;
+    let mut last_valid: Option<(usize, usize)> = None;
+    for (i, message) in messages.iter().enumerate() {
+        if let Some(parts) = message.get("content").and_then(Value::as_array) {
+            for (j, part) in parts.iter().enumerate() {
+                if kind(part) == "compaction" {
+                    saw_any = true;
+                    if extract_anthropic_compaction_text(part).is_some() {
+                        last_valid = Some((i, j));
+                    }
+                }
+            }
+        }
+    }
+    if !saw_any {
+        return false;
+    }
+
+    let Some((last_msg_idx, last_part_idx)) = last_valid else {
+        for msg in messages.iter_mut() {
+            strip_anthropic_compaction_blocks(msg);
+        }
+        return true;
+    };
+
+    let mut iter = std::mem::take(messages).into_iter().enumerate();
+    let mut rebuilt = Vec::new();
+    for (i, mut msg) in &mut iter {
+        if i < last_msg_idx {
+            continue;
+        }
+        if i == last_msg_idx {
+            let mut parts = msg
+                .get_mut("content")
+                .and_then(Value::as_array_mut)
+                .map(std::mem::take)
+                .unwrap_or_default();
+            let comp_part = &parts[last_part_idx];
+            let summary = extract_anthropic_compaction_text(comp_part).unwrap_or_default();
+            let cache_control = comp_part.get("cache_control").cloned();
+            let mut leading_block = json!({
+                "type": "text",
+                "text": format!("[Compacted context]\n{summary}")
+            });
+            if let Some(cache) = cache_control {
+                leading_block["cache_control"] = cache;
+            }
+            rebuilt.push(json!({
+                "role": "user",
+                "content": [leading_block]
+            }));
+
+            let trailing: Vec<Value> = parts
+                .drain((last_part_idx + 1)..)
+                .filter(|p| kind(p) != "compaction")
+                .collect();
+            if !trailing.is_empty() {
+                msg["content"] = Value::Array(trailing);
+                rebuilt.push(msg);
+            }
+        } else {
+            strip_anthropic_compaction_blocks(&mut msg);
+            rebuilt.push(msg);
+        }
+    }
+    *messages = rebuilt;
+    true
+}
+
 fn normalize_messages(body: &mut Value) -> Result<bool, StructuredError> {
     let mut changed = false;
     let mut activated = Vec::new();
     let mut definitions = Vec::new();
     if let Some(messages) = body.get_mut("messages").and_then(Value::as_array_mut) {
+        if normalize_anthropic_compaction_blocks(messages) {
+            changed = true;
+        }
         for (i, message) in messages.iter_mut().enumerate() {
             if let Some(parts) = message.get_mut("content").and_then(Value::as_array_mut) {
                 for (j, part) in parts.iter_mut().enumerate() {
@@ -1839,5 +1979,92 @@ mod tests {
             chat["messages"][0]["tool_calls"][1]["function"]["arguments"],
             valid_args
         );
+    }
+
+    #[test]
+    fn decodes_miv_compaction_encrypted_content_and_degrades_foreign_blob() {
+        use base64::Engine as _;
+        let encoded = format!(
+            "{MIV_COMPACTION_BLOB_PREFIX}{}",
+            base64::engine::general_purpose::STANDARD.encode("Step 1: edited config.rs")
+        );
+        let mut body = json!({
+            "input": [
+                {"type": "compaction", "id": "cmp_local", "encrypted_content": encoded},
+                {"type": "compaction", "id": "cmp_cloud", "encrypted_content": "gAAAAABforeignCloudFernetPayload"},
+                {"type": "compaction", "id": "cmp_empty"}
+            ]
+        });
+        assert!(normalize(RESPONSES_PATH, &mut body).unwrap());
+        let items = body["input"].as_array().unwrap();
+        assert_eq!(items.len(), 2);
+        assert_eq!(items[0]["type"], "message");
+        assert_eq!(items[0]["role"], "user");
+        assert_eq!(
+            items[0]["content"],
+            "[Compacted context]\nStep 1: edited config.rs"
+        );
+        assert_eq!(items[1]["type"], "message");
+        assert_eq!(items[1]["role"], "user");
+        assert!(items[1]["content"]
+            .as_str()
+            .unwrap()
+            .contains("external provider"));
+    }
+
+    #[test]
+    fn normalizes_anthropic_compaction_truncating_prior_history() {
+        let mut body = json!({
+            "messages": [
+                {"role": "user", "content": "OLD_TURN_SECRET"},
+                {"role": "assistant", "content": [{"type": "text", "text": "OLD_REPLY"}]},
+                {
+                    "role": "assistant",
+                    "content": [
+                        {"type": "text", "text": "DISCARDED_BEFORE_COMPACTION"},
+                        {
+                            "type": "compaction",
+                            "content": "Concise summary of prior work",
+                            "cache_control": {"type": "ephemeral"}
+                        },
+                        {"type": "text", "text": "Continuing from summary"}
+                    ]
+                },
+                {
+                    "role": "user",
+                    "content": [
+                        {"type": "compaction", "content": null},
+                        {"type": "text", "text": "Next user turn"}
+                    ]
+                }
+            ]
+        });
+        assert!(normalize(MESSAGES_PATH, &mut body).unwrap());
+        let msgs = body["messages"].as_array().unwrap();
+        assert_eq!(msgs.len(), 3);
+        assert_eq!(msgs[0]["role"], "user");
+        assert_eq!(
+            msgs[0]["content"][0]["text"],
+            "[Compacted context]\nConcise summary of prior work"
+        );
+        assert_eq!(msgs[0]["content"][0]["cache_control"], json!({"type": "ephemeral"}));
+        assert_eq!(msgs[1]["role"], "assistant");
+        assert_eq!(msgs[1]["content"].as_array().unwrap().len(), 1);
+        assert_eq!(msgs[1]["content"][0]["text"], "Continuing from summary");
+        assert_eq!(msgs[2]["role"], "user");
+        assert_eq!(msgs[2]["content"].as_array().unwrap().len(), 1);
+        assert_eq!(msgs[2]["content"][0]["text"], "Next user turn");
+
+        let mut null_only = json!({
+            "messages": [
+                {
+                    "role": "assistant",
+                    "content": [{"type": "compaction", "content": null}]
+                },
+                {"role": "user", "content": "hi"}
+            ]
+        });
+        assert!(normalize(MESSAGES_PATH, &mut null_only).unwrap());
+        assert_eq!(null_only["messages"][0]["content"], json!([{"type": "text", "text": ""}]));
     }
 }

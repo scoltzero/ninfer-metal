@@ -1126,7 +1126,19 @@ struct Registered {
     instance_id: u64,
     url: String,
     tokenizer_id: String,
+    tokenizer: Arc<BridgeTokenizer>,
     server: JoinHandle<()>,
+}
+
+/// Strips `<think>...</think>` (or alternate model reasoning tags) from a completed
+/// generation, returning `(normal_text, reasoning_text)`.
+pub(crate) fn strip_reasoning_output(text: &str, prompt_opens_think: bool) -> (String, String) {
+    use smg::reasoning_parser::ReasoningParser as _;
+    let mut parser = MivQwen3ReasoningParser::new_with_initial_state(prompt_opens_think);
+    match parser.detect_and_parse_reasoning(text) {
+        Ok(res) => (res.normal_text, res.reasoning_text),
+        Err(_) => (text.to_string(), String::new()),
+    }
 }
 
 /// smg app context + per-model in-process workers.
@@ -1275,6 +1287,11 @@ impl SmgPlane {
         self.ctx.worker_registry.contains_model(model_id)
     }
 
+    pub async fn tokenizer_for(&self, model_id: &str) -> Option<Arc<BridgeTokenizer>> {
+        let models = self.models.lock().await;
+        models.get(model_id).map(|r| r.tokenizer.clone())
+    }
+
     /// Registers newly loaded models and removes unloaded ones.
     /// Returns `true` iff every loaded model is registered without error.
     pub async fn sync(&self, state: &Arc<GatewayAppState>, loaded: &[LoadedModelMetadata]) -> bool {
@@ -1327,6 +1344,7 @@ impl SmgPlane {
             .map_err(|e| e.to_string())?
             .map_err(|e| e.to_string())?;
         let tok = Arc::new(tok);
+        let reg_tok = tok.clone();
         let sched_tok = tok.clone();
         let tokenizer_id = TokenizerRegistry::generate_id();
         let dyn_tok: Arc<dyn smg::llm_tokenizer::traits::Tokenizer> = tok;
@@ -1373,7 +1391,7 @@ impl SmgPlane {
         self.ctx.worker_registry.register_or_replace(worker.clone());
         self.ctx.policy_registry.on_worker_added(&meta.id, None);
         worker.set_completion_sink(Some(self.ctx.policy_registry.completion_sink()));
-        Ok(Registered { instance_id: meta.instance_id, url, tokenizer_id, server })
+        Ok(Registered { instance_id: meta.instance_id, url, tokenizer_id, tokenizer: reg_tok, server })
     }
 }
 

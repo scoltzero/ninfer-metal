@@ -148,6 +148,19 @@ impl GatewayAppState {
             .unwrap_or(false)
     }
 
+    pub fn model_max_context(&self, resolved_id: &str) -> usize {
+        self.loaded_models
+            .lock()
+            .ok()
+            .and_then(|models| {
+                models
+                    .iter()
+                    .find(|m| m.id == resolved_id)
+                    .map(|m| m.max_context)
+            })
+            .unwrap_or(0)
+    }
+
     /// Returns true when `requested` is a recognized alias, case-variant, Claude
     /// tier slot, or `<provider>/<model>` prefix of `resolved_id` (echo `requested`),
     /// vs an unknown missing model redirected by `model_fallback_file` (echo `resolved_id`).
@@ -440,9 +453,10 @@ fn build_router(state: Arc<GatewayAppState>, smg_app: Router) -> Router {
         .route("/v1/integrations/snippet", any(handle_control))
         .route("/internal/aux/register", any(handle_control))
         .route("/internal/mcp/reload", any(handle_control))
-        // Token counting & in-flight /v1/responses lifecycle.
+        // Token counting, compaction & in-flight /v1/responses lifecycle.
         .route("/v1/messages/count_tokens", post(handle_count_tokens))
         .route("/v1/responses/input_tokens", post(handle_count_tokens))
+        .route("/v1/responses/compact", post(crate::compaction::handle_compact_response))
         .route("/v1/responses/{id}", get(handle_get_response).delete(handle_delete_response))
         .route("/v1/responses/{id}/cancel", post(handle_cancel_response))
         // Streaming auxiliary sidecar proxy.
