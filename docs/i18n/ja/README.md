@@ -132,6 +132,10 @@ python3 encoder/m5_mivfp4_quantize.py --source /path/to/bf16-or-fp8 --output-dir
 
 > `†` **W4 自由継続タスクの二峰性注記（`Qwen3.8-27B`）**：`bench_3way_showcase.py` のランダム `uuid4` プレフィックス付き 4 サンプル W4 プロンプトでは、逐語コピー（`~374–409 tok/s`）と新規生成（`~180–215 tok/s`）に分岐します（`miv` Stage 9 WI9.6 はコピー 1 / 新規 3 = `202.3 tok/s`、Splash はコピー 2 / 新規 2 = `291.4 tok/s`）。分岐しない制御下 `W4_SPLIT` プロンプトでは、オリジナル `Qwen3.8-27B` `miv` は 16K 新規で **`215.7 tok/s`**（Splash の `215.1` を上回る）、4K 新規で **`233.7 tok/s`**、コピーで **`351.4–385.3 tok/s`** を達成します（`Qwen3.8-27B` コールド Prefill は `W4A8 + Sage2 + MInference` を使用して 512K で `2,575 tok/s` に到達；`Qwen4-35B-A3B` Stage 9 `WI9.7a` は自動常駐 PLE 付きのロスレス `ExactNax + u4_nax4sg` + `qwen4_up_mix_a8` を実行）。
 
+> **ピーク UMA & PLE 常駐モードに関する注記（`Qwen3.8-Flash-Next` & `Qwen4-35B-A3B`）**：3 つのエンジン（`miv`、`oMLX`、`Splash`）はすべて **PLE / Engram 全表メモリ常駐（`resident`）モード**（SSD オフロード無効）にて、同一の XNU `proc_pid_rusage`（`ri_phys_footprint`）プロセスツリー計測により測定されています：
+> - **起動時の事前確保 vs 動的増加**：`miv` は起動時に固定 KV ページプール、ローリングプレフィックスキャッシュ（`16 GiB`）、およびマルチ並列スロット用ワークスペースを事前確保するため（`Qwen4-35B-A3B` は `--max-concurrency 8` を有効化）、短文コンテキスト（`≤512`）の開始値は他 2 エンジンより約 `~20 GiB` 高くなります（`35B-A3B`：`55.40` vs `31.35 / 34.78 GiB`、`Flash-Next`：`122.43` vs `101.87 / 102.87 GiB`）。一方で、`≤512` から `256K` までの増加幅は極めて小さく抑えられています（`+9.8 / +12.6 GiB`、対する `oMLX` は `+35.2 / +39.1 GiB`）。
+> - **オンデマンド SSD オフロードと `P3v2` `q6` について**：表中の `Qwen3.8-Flash-Next` の `miv` `141.63 GiB` は Stage 5c `MIVFP4e-P3`（`29.80 GiB` の `q4` 常駐 PLE）での実測値です。最新の 3 ファイル構成 `P3v2` のデフォルト `q6` Engram（`41.72 GiB`）を常駐させた場合はピークが約 `+12 GiB` 高くなりますが、実運用で `--ple-residency mmap`（**SSD Offload**）を有効化すると GPU PLE 常駐は `0 B` となり、ウォームデコード速度をほぼ落とさずに `Flash-Next` で約 `~29.9 / 41.8 GiB`（`mmap` スポット計測ピーク約 `~91.8 GiB`）、`Qwen4-35B-A3B` で約 `~12.0 / 16.8 GiB` の UMA を削減できます。
+
 ![3-Way Cold Prefill Context Ladder](../../assets/charts/3way-prefill-ladder.svg)
 
 ![3-Way Real-World Decode Workloads](../../assets/charts/3way-harness-decode.svg)

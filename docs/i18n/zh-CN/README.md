@@ -133,6 +133,10 @@ python3 encoder/m5_mivfp4_quantize.py --source /path/to/bf16-or-fp8 --output-dir
 
 > `†` **W4 开放式续写双峰说明（`Qwen3.8-27B`）**：`bench_3way_showcase.py` 的 4 样本开放指令带随机 `uuid4` 前缀，在不同量化权重上会在“复述抄写上文（`~374–409 tok/s`）”与“新写内容（`~180–215 tok/s`）”间分叉（原版 `miv` Stage 9 WI9.6 恰落 1 抄 3 新 = `202.3 tok/s`，Splash 2 抄 2 新 = `291.4 tok/s`）。在不可分叉的受控 `W4_SPLIT` 下，原版 `Qwen3.8-27B` `miv` 达 `16K 新写 215.7 tok/s`（反超 Splash `215.1`）、`4K 新写 233.7 tok/s`、`4K 复述 351.4–385.3 tok/s`（另注：`Qwen3.8-27B` 预填充采用 `W4A8 + Sage2 + MInference`，512K 达 `2,575 tok/s`；`Qwen4-35B-A3B` Stage 9 `WI9.7a` 采用零损 `ExactNax + u4_nax4sg` + `qwen4_up_mix_a8` 且自动全常驻 PLE）。
 
+> **Peak UMA 与 PLE 常驻口径说明（`Qwen3.8-Flash-Next` & `Qwen4-35B-A3B`）**：三家引擎（`miv`、`oMLX`、`Splash`）均在 **PLE / Engram 全表常驻（`resident`）模式**下（未启用 SSD Offload）、以同一套 XNU `proc_pid_rusage`（`ri_phys_footprint`）进程树采样测得：
+> - **启动预分配 vs 动态增长**：`miv` 在启动时预分配固定 KV 页池、滚动前缀缓存（`16 GiB`）及高并发槽位工作区（`Qwen4-35B-A3B` 开启 `--max-concurrency 8`），因此短上下文（`≤512`）起步值较另两家高约 `~20 GiB`（`35B-A3B`：`55.40` vs `31.35 / 34.78 GiB`；`Flash-Next`：`122.43` vs `101.87 / 102.87 GiB`），但从 `≤512` 拉升至 `256K` 时增幅极小（仅 `+9.8 / +12.6 GiB`，而 `oMLX` 动态增长达 `+35.2 / +39.1 GiB`）。
+> - **按需 SSD 卸载与 `P3v2` `q6` 说明**：表内 `Qwen3.8-Flash-Next` 的 `miv` `141.63 GiB` 为 Stage 5c `MIVFP4e-P3`（含 `29.80 GiB` `q4` PLE）全常驻实测；最新三文件解耦 `P3v2` 默认 `q6` Engram（`41.72 GiB`）全常驻时峰值高约 `+12 GiB`，但在实际部署中一键开启 `--ple-residency mmap`（**SSD Offload**）可将 GPU PLE 常驻降至 `0 B`，在热解码近零掉速下直接省去 `~29.9 / 41.8 GiB`（`Flash-Next`，`mmap` 抽测峰值约 `~91.8 GiB`）或 `~12.0 / 16.8 GiB`（`Qwen4-35B-A3B`）UMA。
+
 ![3-Way Cold Prefill Context Ladder](../../assets/charts/3way-prefill-ladder.svg)
 
 ![3-Way Real-World Decode Workloads](../../assets/charts/3way-harness-decode.svg)

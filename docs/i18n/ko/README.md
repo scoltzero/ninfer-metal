@@ -132,6 +132,10 @@ python3 encoder/m5_mivfp4_quantize.py --source /path/to/bf16-or-fp8 --output-dir
 
 > `†` **W4 자유 연속 생성 이봉 분포 주석 (`Qwen3.8-27B`)**: `bench_3way_showcase.py`의 무작위 `uuid4` 프리픽스가 포함된 4개 샘플 W4 프롬프트는 원문 복사(`~374–409 tok/s`)와 신규 생성(`~180–215 tok/s`) 사이로 분기됩니다(`miv` Stage 9 WI9.6은 1 복사/3 신규 = `202.3 tok/s`, Splash는 2 복사/2 신규 = `291.4 tok/s`). 분기가 없는 통제된 `W4_SPLIT` 프롬프트에서는 원본 `Qwen3.8-27B` `miv`가 16K 신규에서 **`215.7 tok/s`**(Splash의 `215.1` 상회), 4K 신규에서 **`233.7 tok/s`**, 복사에서 **`351.4–385.3 tok/s`**를 달성합니다(`Qwen3.8-27B` 콜드 프리필은 `W4A8 + Sage2 + MInference`를 사용해 512K에서 `2,575 tok/s`에 도달하며, `Qwen4-35B-A3B` Stage 9 `WI9.7a`는 자동 상주 PLE와 함께 무손실 `ExactNax + u4_nax4sg` + `qwen4_up_mix_a8`를 실행합니다).
 
+> **피크 UMA 및 PLE 상주 기준 안내 (`Qwen3.8-Flash-Next` & `Qwen4-35B-A3B`)**: 세 엔진(`miv`, `oMLX`, `Splash`) 모두 SSD 오프로드 없이 **PLE / Engram 전체 상주(`resident`) 모드**에서 동일한 XNU `proc_pid_rusage` (`ri_phys_footprint`) 프로세스 트리 샘플링으로 측정되었습니다:
+> - **시작 시 사전 할당 vs 동적 증가**: `miv`는 시작 시 고정 KV 페이지 풀, 롤링 프리픽스 캐시(`16 GiB`), 다중 동시성 슬롯 워크스페이스를 미리 할당하므로(`Qwen4-35B-A3B`는 `--max-concurrency 8` 활성화), 짧은 컨텍스트(`≤512`) 시작 기준값이 다른 두 엔진보다 약 `~20 GiB` 높지만(`35B-A3B`: `55.40` vs `31.35 / 34.78 GiB`; `Flash-Next`: `122.43` vs `101.87 / 102.87 GiB`), `≤512`에서 `256K`까지 증가폭은 매우 완만합니다(`+9.8 / +12.6 GiB`, 반면 `oMLX`는 `+35.2 / +39.1 GiB` 증가).
+> - **선택적 SSD PLE 오프로드 및 `P3v2` `q6` 참고**: 표에 기재된 `Qwen3.8-Flash-Next`의 `miv` `141.63 GiB`는 Stage 5c `MIVFP4e-P3`(`29.80 GiB` `q4` 상주 PLE) 실측치이며, 최신 3-파일 `P3v2` 기본 `q6` Engram(`41.72 GiB`)을 상주 상태로 둘 경우 피크가 약 `+12 GiB` 높아집니다. 반면 `--ple-residency mmap`(**SSD Offload**)을 켜면 GPU PLE 상주가 `0 B`로 줄어들어 웜 디코드 속도 저하 거의 없이 `Flash-Next`에서 `~29.9 / 41.8 GiB`(`mmap` 스팟 측정 피크 약 `~91.8 GiB`) 또는 `Qwen4-35B-A3B`에서 `~12.0 / 16.8 GiB`의 UMA를 절약할 수 있습니다.
+
 ![3-Way Cold Prefill Context Ladder](../../assets/charts/3way-prefill-ladder.svg)
 
 ![3-Way Real-World Decode Workloads](../../assets/charts/3way-harness-decode.svg)
