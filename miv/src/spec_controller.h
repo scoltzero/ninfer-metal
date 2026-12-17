@@ -140,6 +140,7 @@ struct SpecControllerConfig {
   bool draft_is_mivfp4 = false;
   // [MODEL:Qwen3.8-Flash-Next] Distinguishes DFlash2 from embedded 1L MTP.
   bool draft_is_dflash2 = false;
+  bool draft_narrow_vocab = false;
 };
 
 struct SpecSlotQuery {
@@ -453,7 +454,10 @@ public:
         // (1.47 ms @ K=1 .. 1.65 ms @ K=7), select+commit ~0.08 ms.
         ema_ar_base_ms_ = is_qwen4_35b_a3b() ? 5.15 : 5.85;
         ema_draft_base_ms_ =
-            is_qwen4_35b_a3b() ? (cfg_.draft_is_q8 ? 1.44 : 1.74) : 1.65;
+            is_qwen4_35b_a3b()
+                ? ((cfg_.draft_is_q8 ? 1.44 : 1.74) -
+                   (cfg_.draft_narrow_vocab ? 0.18 : 0.0))
+                : 1.65;
         ema_draft_tok_ms_ = is_qwen4_35b_a3b() ? 0.030 : 0.02;
         ema_commit_ms_ = is_qwen4_35b_a3b() ? 0.08 : 0.20;
       } else if (is_qwen38_flash_next_dflash2()) {

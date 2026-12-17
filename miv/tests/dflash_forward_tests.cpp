@@ -1,6 +1,8 @@
 #include "omlx_m5/artifact.h"
 #include "omlx_m5/dflash_forward.h"
+#include "omlx_m5/quantization.h"
 #include "omlx_m5/target_verify_gpu.h"
+#include "../src/affine_nax_cache.h"
 #include <algorithm>
 #include <bit>
 #include <cmath>
@@ -65,8 +67,332 @@ Json compare(const std::vector<float> &a, const std::vector<float> &b) {
           {"passed", std::isfinite(maximum) && std::isfinite(relative) &&
                          maximum <= 0.08 && relative <= 0.02}};
 }
+
+namespace {
+struct SelectorTestParams {
+  std::uint32_t vocab, hidden, rank, top_k, blocks, groups, width, anchor, position;
+  float temperature;
+  float uniforms[15];
+};
+struct SelectorTwoSpanTestParams {
+  std::uint32_t active_vocab, prefix_n, tail_start, pad;
+};
+static_assert(sizeof(SelectorTestParams) == 100);
+static_assert(sizeof(SelectorTwoSpanTestParams) == 16);
+
+bool run_stage2_narrow_vocab_tests(const MetalContext &context,
+                                   const std::filesystem::path &libraries,
+                                   Json &report) {
+  using namespace omlx::m5::detail::forward;
+  constexpr U32 kFullVocab = 248320u;
+  constexpr U32 kTailStart = 248000u;
+  constexpr U32 kTailN = 320u;
+  constexpr U32 kHidden = 256u;
+  constexpr U32 kGroups = kHidden / 64u;
+  constexpr U32 kBn = 32u;
+  constexpr U32 kTiles = kFullVocab / kBn;
+
+  // 1. 2-Span NAX Q4 BN=32 lm_head 0-ULP parity across T=8,16,32 & Tier1/Tier2.
+  const bool nax_ok = affine_nax_runtime_eligible(context, libraries);
+  if (nax_ok) {
+    const U64 code_bytes = U64(kTiles) * kGroups * 1024ULL;
+    const U64 sb_words = U64(kFullVocab) * kGroups;
+    std::vector<std::uint8_t> codes_host(code_bytes);
+    for (U64 i = 0; i < code_bytes; ++i) {
+      const U64 x = i * 6364136223846793005ULL + 1442695040888963407ULL;
+      codes_host[i] = std::uint8_t((x >> 24) & 0xffu);
+    }
+    std::vector<U32> sb_untiled_host(sb_words);
+    std::vector<U32> sb_tiled_host(sb_words);
+    for (U32 g = 0; g < kGroups; ++g) {
+      for (U32 col = 0; col < kFullVocab; ++col) {
+        const float sc = 0.02f + 0.005f * float((col + g * 7u) % 13u);
+        const float bi = -0.15f + 0.02f * float((col * 3u + g) % 17u);
+        const U32 packed = U32(float_to_bf16(sc)) |
+                           (U32(float_to_bf16(bi)) << 16u);
+        sb_untiled_host[U64(g) * kFullVocab + col] = packed;
+        const U32 tile = col / kBn;
+        const U32 inner = col % kBn;
+        sb_tiled_host[U64(tile) * kGroups * kBn + U64(g) * kBn + inner] =
+            packed;
+      }
+    }
+    auto codes_buf = context.upload(std::as_bytes(std::span(codes_host)));
+    auto sb_untiled_buf =
+        context.upload(std::as_bytes(std::span(sb_untiled_host)));
+    auto sb_tiled_buf = context.upload(std::as_bytes(std::span(sb_tiled_host)));
+
+    constexpr U32 kMaxRows = 32u;
+    std::vector<std::uint16_t> x_host(U64(kMaxRows) * kHidden);
+    for (U32 r = 0; r < kMaxRows; ++r) {
+      for (U32 k = 0; k < kHidden; ++k) {
+        const float val =
+            std::sin(0.07f * float(r + 1u) * float(k + 1u)) * 0.5f;
+        x_host[U64(r) * kHidden + k] = float_to_bf16(val);
+      }
+    }
+    auto x_buf = context.upload(std::as_bytes(std::span(x_host)));
+    auto xs_buf = context.make_buffer(U64(kMaxRows) * kGroups * 4ULL);
+    auto y_full_buf = context.make_buffer(U64(kMaxRows) * kFullVocab * 2ULL);
+    auto y_narrow_buf = context.make_buffer(U64(kMaxRows) * kFullVocab * 2ULL);
+    const Ref x_ref{&x_buf, 0, x_buf.size()};
+    const Ref xs_ref{&xs_buf, 0, xs_buf.size()};
+    const Ref y_full_ref{&y_full_buf, 0, y_full_buf.size()};
+    const Ref y_narrow_ref{&y_narrow_buf, 0, y_narrow_buf.size()};
+
+    struct HeadCase {
+      U32 t;
+      U32 prefix_n;
+      bool use_sb_tiled;
+    };
+    const std::array<HeadCase, 6> cases{{
+        {8u, 95744u, true},
+        {8u, 148288u, false},
+        {16u, 95744u, true},
+        {16u, 148288u, false},
+        {32u, 95744u, true},
+        {32u, 148288u, false},
+    }};
+    U32 max_ulp_mismatch = 0u;
+    for (std::size_t ci = 0; ci < cases.size(); ++ci) {
+      const auto &hc = cases[ci];
+      TiledAffineWeight tw{};
+      tw.codes = Ref{&codes_buf, 0, codes_buf.size()};
+      tw.sb = Ref{&sb_untiled_buf, 0, sb_untiled_buf.size()};
+      if (hc.use_sb_tiled)
+        tw.sb_tiled = Ref{&sb_tiled_buf, 0, sb_tiled_buf.size()};
+      tw.n = kFullVocab;
+      tw.k = kHidden;
+      tw.bn = kBn;
+      tw.padded_n = kFullVocab;
+      tw.split_k = 2u;
+      tw.bits = 4u;
+      tw.group_size = 64u;
+
+      Encoder e_full(context, libraries, hc.t,
+                     "s2.head.full." + std::to_string(ci));
+      linear_affine_nax(e_full, tw, x_ref, xs_ref, y_full_ref, hc.t, 80u);
+      auto p_full = e_full.finish();
+
+      Encoder e_nar(context, libraries, hc.t,
+                    "s2.head.nar." + std::to_string(ci));
+      const bool ok_nar = linear_affine_nax_twospan(
+          e_nar, tw, x_ref, xs_ref, y_narrow_ref, hc.prefix_n, kTailStart,
+          kTailN, hc.t, 80u);
+      if (!ok_nar) {
+        std::cerr << "linear_affine_nax_twospan returned false\n";
+        return false;
+      }
+      auto p_nar = e_nar.finish();
+
+      const std::array c1 = {MetalCommandInvocation{
+          .plan = &p_full.plan, .bindings = p_full.bindings, .parameters = &p_full.parameters}};
+      const std::array c2 = {MetalCommandInvocation{
+          .plan = &p_nar.plan, .bindings = p_nar.bindings, .parameters = &p_nar.parameters}};
+      static_cast<void>(context.execute_batch(c1));
+      static_cast<void>(context.execute_batch(c2));
+
+      const U32 active_n = hc.prefix_n + kTailN;
+      const auto f_bytes = y_full_buf.read(0, U64(hc.t) * kFullVocab * 2ULL);
+      const auto n_bytes = y_narrow_buf.read(0, U64(hc.t) * active_n * 2ULL);
+      for (U32 r = 0; r < hc.t; ++r) {
+        for (U32 c = 0; c < active_n; ++c) {
+          const U32 full_c = (c < hc.prefix_n) ? c : (kTailStart + (c - hc.prefix_n));
+          std::uint16_t u_f = 0, u_n = 0;
+          std::memcpy(&u_f, f_bytes.data() + (U64(r) * kFullVocab + full_c) * 2ULL, 2);
+          std::memcpy(&u_n, n_bytes.data() + (U64(r) * active_n + c) * 2ULL, 2);
+          if (u_f != u_n) {
+            ++max_ulp_mismatch;
+            if (max_ulp_mismatch <= 4u) {
+              std::cerr << "Stage2 lm_head 0-ULP mismatch ci=" << ci << " r=" << r
+                        << " c=" << c << " full_c=" << full_c << " u_f=" << u_f
+                        << " u_n=" << u_n << '\n';
+            }
+          }
+        }
+      }
+    }
+    report["stage2_lm_head_twospan_mismatches"] = max_ulp_mismatch;
+    if (max_ulp_mismatch != 0u)
+      return false;
+  }
+
+  // 2. 2-Span Selector Top-16 parity (single-slot + batched B=4).
+  auto run_sel_check = [&](U32 batch_size, U32 prefix_n, const char *tag) -> bool {
+    constexpr U32 kWidth = 8u;
+    constexpr U32 kTopK = 16u;
+    constexpr U32 kChunks = 64u;
+    const U32 active_n = prefix_n + kTailN;
+    const U32 rows = batch_size * kWidth;
+    std::vector<std::uint16_t> full_logits(U64(rows) * kFullVocab, float_to_bf16(-8.0F));
+    std::vector<std::uint16_t> nar_logits(U64(rows) * active_n, float_to_bf16(-8.0F));
+    auto set_logit = [&](U32 r, U32 real_id, float val) {
+      const std::uint16_t bf = float_to_bf16(val);
+      full_logits[U64(r) * kFullVocab + real_id] = bf;
+      if (real_id < prefix_n) {
+        nar_logits[U64(r) * active_n + real_id] = bf;
+      } else if (real_id >= kTailStart && real_id < kFullVocab) {
+        nar_logits[U64(r) * active_n + prefix_n + (real_id - kTailStart)] = bf;
+      }
+    };
+    for (U32 b = 0; b < batch_size; ++b) {
+      for (U32 lr = 1u; lr < kWidth; ++lr) {
+        const U32 r = b * kWidth + lr;
+        for (U32 t = 0; t < 200u; ++t) {
+          const U32 id = ((t * 487u + r * 37u) % (prefix_n - 8u)) + 1u;
+          set_logit(r, id, -2.0F + 0.125F * float((t + r) % 15u));
+        }
+        if ((r % 3u) == 1u) {
+          // Tier 1 + special tokens (<|im_end|>, <tool_call>, </think>) + tie across spans
+          set_logit(r, 95740u, 5.5F);
+          set_logit(r, 248010u, 5.5F);
+          set_logit(r, 248046u, 6.25F);
+          set_logit(r, 248058u, 7.5F);
+          set_logit(r, 248069u, 4.75F);
+          set_logit(r, 1234u + r * 11u, 6.75F);
+        } else if ((r % 3u) == 2u) {
+          // Tier 2 CJK tokens + specials (if prefix_n > 95744)
+          set_logit(r, 42u + r * 5u, 5.0F);
+          set_logit(r, 248046u, 8.0F);
+          if (prefix_n > 95744u) {
+            set_logit(r, 95772u, 7.25F);
+            set_logit(r, 108705u, 6.5F);
+            set_logit(r, 148270u, 6.25F);
+          }
+        }
+      }
+    }
+    auto full_buf = context.upload(std::as_bytes(std::span(full_logits)));
+    auto nar_buf = context.upload(std::as_bytes(std::span(nar_logits)));
+    auto pids = context.make_buffer(U64(rows) * kChunks * kTopK * 4ULL);
+    auto psc = context.make_buffer(pids.size());
+    auto f_ids = context.make_buffer(U64(rows) * kTopK * 4ULL);
+    auto f_sc = context.make_buffer(f_ids.size());
+    auto n_ids = context.make_buffer(f_ids.size());
+    auto n_sc = context.make_buffer(f_ids.size());
+
+    std::vector<SelectorTestParams> sp_vec(
+        batch_size, SelectorTestParams{.vocab = kFullVocab,
+                                       .hidden = kHidden,
+                                       .rank = 64u,
+                                       .top_k = kTopK,
+                                       .blocks = (kFullVocab + 255u) / 256u,
+                                       .groups = ((kFullVocab + 255u) / 256u + 31u) / 32u,
+                                       .width = kWidth});
+    const SelectorTwoSpanTestParams tsp{.active_vocab = active_n,
+                                        .prefix_n = prefix_n,
+                                        .tail_start = kTailStart,
+                                        .pad = 0u};
+    const auto sp_b = std::as_bytes(std::span(sp_vec));
+    const auto tsp_b = std::as_bytes(std::span(&tsp, 1));
+    std::vector<std::byte> sp_bytes(sp_b.begin(), sp_b.end());
+    std::vector<std::byte> tsp_bytes(tsp_b.begin(), tsp_b.end());
+
+    const bool batched = batch_size > 1u;
+    const MetalDispatchSize g1{.width = kChunks * 256u,
+                               .height = batched ? U64(batch_size) * 7u : 7u};
+    const MetalDispatchSize g2{.width = kChunks,
+                               .height = batched ? U64(batch_size) * 7u : 7u};
+
+    Encoder ef(context, libraries, rows, std::string("s2.sel.full.") + tag);
+    auto &f1 = ef.emit("dflash_forward",
+                       batched ? "omlx_m5_selector_topk16_stage1_batched"
+                               : "omlx_m5_selector_topk16_stage1",
+                       g1, {.width = 256u},
+                       {Ref{&full_buf, 0, full_buf.size()},
+                        Ref{&pids, 0, pids.size()},
+                        Ref{&psc, 0, psc.size()}});
+    ef.dynamic(f1, 3, sp_bytes);
+    auto &f2 = ef.emit("dflash_forward",
+                       batched ? "omlx_m5_selector_topk16_stage2_batched"
+                               : "omlx_m5_selector_topk16_stage2",
+                       g2, {.width = kChunks},
+                       {Ref{&pids, 0, pids.size()},
+                        Ref{&psc, 0, psc.size()},
+                        Ref{&f_ids, 0, f_ids.size()},
+                        Ref{&f_sc, 0, f_sc.size()}});
+    ef.dynamic(f2, 4, sp_bytes);
+    auto pf = ef.finish();
+
+    Encoder en(context, libraries, rows, std::string("s2.sel.nar.") + tag);
+    auto &n1 = en.emit("dflash_forward",
+                       batched ? "omlx_m5_selector_topk16_stage1_batched_twospan"
+                               : "omlx_m5_selector_topk16_stage1_twospan",
+                       g1, {.width = 256u},
+                       {Ref{&nar_buf, 0, nar_buf.size()},
+                        Ref{&pids, 0, pids.size()},
+                        Ref{&psc, 0, psc.size()}});
+    en.dynamic(n1, 3, sp_bytes);
+    en.dynamic(n1, 4, tsp_bytes);
+    auto &n2 = en.emit("dflash_forward",
+                       batched ? "omlx_m5_selector_topk16_stage2_batched_twospan"
+                               : "omlx_m5_selector_topk16_stage2_twospan",
+                       g2, {.width = kChunks},
+                       {Ref{&pids, 0, pids.size()},
+                        Ref{&psc, 0, psc.size()},
+                        Ref{&n_ids, 0, n_ids.size()},
+                        Ref{&n_sc, 0, n_sc.size()}});
+    en.dynamic(n2, 4, sp_bytes);
+    en.dynamic(n2, 5, tsp_bytes);
+    auto pn = en.finish();
+
+    const std::array cf = {MetalCommandInvocation{
+        .plan = &pf.plan, .bindings = pf.bindings, .parameters = &pf.parameters}};
+    const std::array cn = {MetalCommandInvocation{
+        .plan = &pn.plan, .bindings = pn.bindings, .parameters = &pn.parameters}};
+    static_cast<void>(context.execute_batch(cf));
+    static_cast<void>(context.execute_batch(cn));
+
+    const auto fb_i = f_ids.read(0, f_ids.size());
+    const auto fb_s = f_sc.read(0, f_sc.size());
+    const auto nb_i = n_ids.read(0, n_ids.size());
+    const auto nb_s = n_sc.read(0, n_sc.size());
+    for (U32 b = 0; b < batch_size; ++b) {
+      for (U32 lr = 1u; lr < kWidth; ++lr) {
+        const U32 r = b * kWidth + lr;
+        for (U32 k = 0; k < kTopK; ++k) {
+          const U64 idx = U64(r) * kTopK + k;
+          U32 id_f = 0, id_n = 0;
+          float sc_f = 0.0f, sc_n = 0.0f;
+          std::memcpy(&id_f, fb_i.data() + idx * 4ULL, 4);
+          std::memcpy(&id_n, nb_i.data() + idx * 4ULL, 4);
+          std::memcpy(&sc_f, fb_s.data() + idx * 4ULL, 4);
+          std::memcpy(&sc_n, nb_s.data() + idx * 4ULL, 4);
+          if (id_f != id_n || sc_f != sc_n) {
+            std::cerr << "Stage2 selector mismatch " << tag << " r=" << r
+                      << " k=" << k << " full=(" << id_f << "," << sc_f
+                      << ") nar=(" << id_n << "," << sc_n << ")\n";
+            return false;
+          }
+        }
+      }
+    }
+    return true;
+  };
+
+  if (!run_sel_check(1u, 95744u, "b1_t1"))
+    return false;
+  if (!run_sel_check(1u, 148288u, "b1_t2"))
+    return false;
+  if (!run_sel_check(4u, 95744u, "b4_t1"))
+    return false;
+  if (!run_sel_check(4u, 148288u, "b4_t2"))
+    return false;
+  report["stage2_selector_twospan_passed"] = true;
+  return true;
+}
+} // namespace
 int main(int argc, char **argv) {
   try {
+    if (argc == 3 && std::string_view(argv[1]) == "--narrow-vocab-only") {
+      auto context = MetalContext::create();
+      Json report = {{"suite", "stage2_narrow_vocab"}};
+      const bool ok =
+          run_stage2_narrow_vocab_tests(context, std::filesystem::path(argv[2]), report);
+      report["passed"] = ok;
+      std::cout << report.dump(2) << '\n';
+      return ok ? 0 : 1;
+    }
     if (argc < 4 || argc > 6)
       throw std::invalid_argument(
           "dflash_forward_tests TARGET_FIXTURES DRAFT_FIXTURE LIBRARIES [--row-exact]");
@@ -2049,6 +2375,10 @@ int main(int argc, char **argv) {
     }
     std::ofstream(std::filesystem::path(argv[2]) / "native-traces.json")
         << traces.dump();
+    if (!run_stage2_narrow_vocab_tests(context, std::filesystem::path(argv[3]),
+                                       report)) {
+      passed = false;
+    }
     report["passed"] = passed;
     std::cout << report.dump(2) << '\n';
     return passed ? 0 : 1;

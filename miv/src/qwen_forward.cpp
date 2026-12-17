@@ -3435,8 +3435,45 @@ public:
     Ref out{};
     U32 n = 0U;
     U32 k = 0U;
+    bool k_only = false;
+    U32 k_row_offset = 0U;
   };
   std::optional<PendingQsaIdxProj> pending_qsa_idx_proj_{};
+
+  bool qsa_dense_k_only_eligible(const Encoder &e, const Impl &so,
+                                 const MaterializedWeightView &w) const {
+    if (detail::forward::qwen4_index_env_enabled(
+            "OMLX_M5_DISABLE_Q4_S10_QSA_DENSE_K_ONLY") ||
+        inspect_tensors_workspace || find_bypass_lora(w) != nullptr) {
+      return false;
+    }
+    if (!config.is_qwen4_exp || config.indexer_n_heads <= 0 ||
+        config.indexer_head_dim <= 0 || config.indexer_budget <= 0) {
+      return false;
+    }
+    const U32 nh = U32(config.indexer_n_heads);
+    const U32 d = U32(config.indexer_head_dim);
+    const U32 row_off = nh * d;
+    const U32 n_full = (nh + 1U) * d;
+    if ((row_off % 64U) != 0U || (d % 16U) != 0U || w.row_count != n_full ||
+        w.in_features != h || index_qk.buffer == nullptr) {
+      return false;
+    }
+    const U32 env = e.profile.context_envelope;
+    const U32 budget = U32(config.indexer_budget);
+    const bool dense_ok =
+        (env > 0U && env <= budget) || (so.max_context <= budget);
+    if (!dense_ok) {
+      return false;
+    }
+    const bool use_logical_qsa_pages =
+        kv_accel_decoupled_ && so.page_pool != nullptr &&
+        so.page_pool->has_logical_table();
+    if (use_logical_qsa_pages && kv_page_scores_.buffer != nullptr) {
+      return false;
+    }
+    return true;
+  }
 
   void flush_pending_qsa_idx_proj(Encoder *enc = nullptr) {
     if (!pending_qsa_idx_proj_.has_value()) {
@@ -3447,6 +3484,36 @@ public:
       return;
     }
     if (p->enc != nullptr) {
+      if (p->k_only) {
+        const U32 n_full = p->k_row_offset + p->n;
+        const U32 sel_t = nax_effective_select_t(*p->enc, std::nullopt);
+        if (use_affine_nax_for_weight(p->w, sel_t)) {
+          if (const auto *tw = affine_nax_cache->find(p->w.object_id);
+              tw && tw->n == n_full && tw->k == p->k &&
+              !detail::forward::affine_nax_has_high_plane(tw->bits)) {
+            if (p->w.has_fwht64()) {
+              linear_affine_nax_fwht64(*p->enc, *tw, p->in, fwht_scratch,
+                                       affine_nax_xs, p->out, std::nullopt,
+                                       silicon_tuning.gpu_cores,
+                                       p->k_row_offset, n_full, p->n);
+            } else {
+              linear_affine_nax(*p->enc, *tw, p->in, affine_nax_xs, p->out,
+                                std::nullopt, silicon_tuning.gpu_cores,
+                                p->k_row_offset, n_full, p->n);
+            }
+            p->enc->record_weight(
+                p->w, n_full, p->k, "affine_nax_m5_v1", "affine_nax_m5_v1", {},
+                "linear_row_exact_portable_v1",
+                affine_nax_group(*p->enc, *tw, std::nullopt,
+                                 silicon_tuning.gpu_cores),
+                true, std::nullopt);
+            return;
+          }
+        }
+        linear_base(*p->enc, p->w, p->in, p->out, n_full, p->k);
+        emit_bypass_for_weight(*p->enc, p->w, p->in, p->out, n_full);
+        return;
+      }
       linear_base(*p->enc, p->w, p->in, p->out, p->n, p->k);
       emit_bypass_for_weight(*p->enc, p->w, p->in, p->out, p->n);
     }
@@ -3680,7 +3747,7 @@ public:
         (config.is_qwen4_exp &&
          ((h == 2048U && config.num_experts == 256) ||
           (h == 2560U && config.num_experts == 512)))
-            ? 24U
+            ? (detail::forward::q4_s10_wide_verify_enabled() ? 32U : 24U)
             : 8U;
     const bool defer_idx_bm8 =
         (e.profile.capacity >= 2U && e.profile.capacity <= defer_idx_bm8_cap &&
@@ -4652,7 +4719,8 @@ public:
   bool try_hybrid_concat4_bm8_nax(
       Encoder &e, std::span<const MaterializedWeightView> parts,
       std::span<const U32> part_ns, U32 k, bool input_is_f16, Ref x_bf16,
-      std::span<const Ref> outs, std::optional<U32> explicit_t = {}) {
+      std::span<const Ref> outs, std::optional<U32> explicit_t = {},
+      const detail::forward::TiledAffineWeight *override_last_tw = nullptr) {
     if (input_is_f16 || parts.size() < 2u || parts.size() > 4u ||
         parts.size() != part_ns.size() || parts.size() != outs.size() ||
         !affine_nax_active()) {
@@ -4682,7 +4750,10 @@ public:
           !use_affine_nax_for_weight(parts[i], sel_t)) {
         return false;
       }
-      const auto *tw = affine_nax_cache->find(parts[i].object_id);
+      const auto *tw =
+          (override_last_tw != nullptr && i + 1u == parts.size())
+              ? override_last_tw
+              : affine_nax_cache->find(parts[i].object_id);
       if (!tw || tw->n != part_ns[i] || tw->k != k) {
         return false;
       }
@@ -6204,6 +6275,41 @@ public:
   Ref qsa_split_done_buf_{};
   Ref qsa_union_packed_buf_{};
   Ref qsa_union_count_buf_{};
+  detail::forward::QsaShardSelectScratch qsa_shard_select_scratch_{};
+
+  void ensure_qsa_shard_select_scratch(U32 rows) {
+    constexpr U32 kMaxShards = 8U;
+    constexpr U32 kHistBins = 2048U;
+    constexpr U32 kCandCap = 8192U;
+    const U32 eff_rows = std::max<U32>(1U, std::min<U32>(32U, rows));
+    if (qsa_shard_select_scratch_.hist.buffer != nullptr &&
+        qsa_shard_select_scratch_.max_rows >= eff_rows) {
+      return;
+    }
+    const auto align256 = [](U64 b) -> U64 { return (b + 255ULL) & ~255ULL; };
+    const U64 hist_bytes =
+        align256(U64(eff_rows) * kMaxShards * kHistBins * 4ULL);
+    const U64 meta_bytes = align256(U64(eff_rows) * 4ULL * 4ULL);
+    const U64 cnt_bytes = align256(U64(eff_rows) * 4ULL);
+    const U64 cand_bytes = align256(U64(eff_rows) * kCandCap * 4ULL);
+    const U64 total_bytes =
+        hist_bytes + meta_bytes + cnt_bytes + cand_bytes * 2ULL;
+    auto sbuf = std::make_unique<MetalBuffer>(context.make_buffer(total_bytes));
+    U64 off = 0ULL;
+    qsa_shard_select_scratch_.hist = Ref{sbuf.get(), off, hist_bytes};
+    off += hist_bytes;
+    qsa_shard_select_scratch_.meta = Ref{sbuf.get(), off, meta_bytes};
+    off += meta_bytes;
+    qsa_shard_select_scratch_.cand_cnt = Ref{sbuf.get(), off, cnt_bytes};
+    off += cnt_bytes;
+    qsa_shard_select_scratch_.cand_scores = Ref{sbuf.get(), off, cand_bytes};
+    off += cand_bytes;
+    qsa_shard_select_scratch_.cand_ids = Ref{sbuf.get(), off, cand_bytes};
+    qsa_shard_select_scratch_.max_rows = eff_rows;
+    qsa_shard_select_scratch_.max_shards = kMaxShards;
+    qsa_shard_select_scratch_.cand_cap = kCandCap;
+    buffers.push_back(std::move(sbuf));
+  }
 
   void ensure_qsa_union_scratch(U32 num_groups) {
     constexpr U64 kStrideU32 = 2052ULL; // 4 * 512 + 4 (16B aligned)
@@ -6235,7 +6341,7 @@ public:
       Ref custom_active_kv_pos = {},
       std::vector<std::pair<U64, U32>> *active_kv_patches = nullptr,
       Ref custom_rope_yarn_table = {}, const Impl *state_owner = nullptr,
-      bool interleave_qsa_index = false) {
+      bool interleave_qsa_index = false, bool dense_k_tight = false) {
     const auto &c = config;
     const bool exact_attention =
         attention_policy == omlx::m5::AttentionNumericPolicy::RowExactV1;
@@ -6330,7 +6436,7 @@ public:
       // across 12 QSA layers with zero math change).
       if (interleave_qsa_index) {
         qsa_index_body_p5(e, block, state_block,
-                          state_owner ? *state_owner : *this);
+                          state_owner ? *state_owner : *this, dense_k_tight);
       }
       U64 off_post = 0;
       if (compiling_multimodal_) {
@@ -7440,6 +7546,36 @@ public:
     auto flush_pending_idx = [&]() {
       if (pending_idx.has_value()) {
         auto p = std::exchange(pending_idx, std::nullopt);
+        if (p->k_only) {
+          const U32 n_full = p->k_row_offset + p->n;
+          const U32 sel_t = nax_effective_select_t(*p->enc, std::nullopt);
+          if (use_affine_nax_for_weight(p->w, sel_t)) {
+            if (const auto *tw = affine_nax_cache->find(p->w.object_id);
+                tw && tw->n == n_full && tw->k == p->k &&
+                !detail::forward::affine_nax_has_high_plane(tw->bits)) {
+              if (p->w.has_fwht64()) {
+                linear_affine_nax_fwht64(*p->enc, *tw, p->in, fwht_scratch,
+                                         affine_nax_xs, p->out, std::nullopt,
+                                         silicon_tuning.gpu_cores,
+                                         p->k_row_offset, n_full, p->n);
+              } else {
+                linear_affine_nax(*p->enc, *tw, p->in, affine_nax_xs, p->out,
+                                  std::nullopt, silicon_tuning.gpu_cores,
+                                  p->k_row_offset, n_full, p->n);
+              }
+              p->enc->record_weight(
+                  p->w, n_full, p->k, "affine_nax_m5_v1", "affine_nax_m5_v1",
+                  {}, "linear_row_exact_portable_v1",
+                  affine_nax_group(*p->enc, *tw, std::nullopt,
+                                   silicon_tuning.gpu_cores),
+                  true, std::nullopt);
+              return;
+            }
+          }
+          linear_base(*p->enc, p->w, p->in, p->out, n_full, p->k);
+          emit_bypass_for_weight(*p->enc, p->w, p->in, p->out, n_full);
+          return;
+        }
         linear_base(*p->enc, p->w, p->in, p->out, p->n, p->k);
         emit_bypass_for_weight(*p->enc, p->w, p->in, p->out, p->n);
       }
@@ -7553,23 +7689,48 @@ public:
       }
     }
     bool fused_qkv_idx = false;
+    bool idx_k_tight = false;
     if (pending_idx.has_value() && !fused_qkv_norm && t == 1U &&
         !input_is_f16 && qkv_bypass == nullptr && q_out < 65536U &&
         kv < 65536U && pending_idx->n < 65536U &&
         parts[0].row_count == q_out && parts[1].row_count == kv &&
         parts[2].row_count == kv &&
-        pending_idx->w.row_count == pending_idx->n &&
+        pending_idx->w.row_count ==
+            (pending_idx->k_only ? (pending_idx->k_row_offset + pending_idx->n)
+                                 : pending_idx->n) &&
         parts[0].in_features == h && parts[1].in_features == h &&
         parts[2].in_features == h && pending_idx->w.in_features == h &&
         !parts[0].has_fwht64() && !parts[1].has_fwht64() &&
         !parts[2].has_fwht64() && !pending_idx->w.has_fwht64()) {
       Ref d3{}, h3{}, s3{};
       bool lv0 = false, lv1 = false, lv2 = false, lv3 = false;
+      bool resolved_idx = false;
+      if (pending_idx->k_only) {
+        const U32 n_full = pending_idx->k_row_offset + pending_idx->n;
+        const U32 b3_chk = affine_nax_bits(pending_idx->w.format);
+        detail::forward::TiledAffineWeight k_tw{};
+        if (b3_chk == 8U && affine_nax_cache != nullptr) {
+          if (const auto *tw3 = affine_nax_cache->find(pending_idx->w.object_id);
+              tw3 && tw3->n == n_full && tw3->k == h && tw3->bn == 16U &&
+              detail::forward::make_tiled_affine_row_slice(
+                  *tw3, pending_idx->k_row_offset, pending_idx->n, &k_tw) &&
+              resolve_pretiled_affine_t1(pending_idx->w, 1U, nullptr, nullptr,
+                                         nullptr, &lv3) &&
+              lv3) {
+            d3 = k_tw.codes;
+            h3 = zero;
+            s3 = k_tw.sb_tiled;
+            resolved_idx = true;
+          }
+        }
+      } else {
+        resolved_idx = resolve_pretiled_affine_t1(pending_idx->w, 1U, &d3, &h3,
+                                                  &s3, &lv3);
+      }
       if (resolve_pretiled_affine_t1(parts[0], 1U, &d0, &h0, &s0, &lv0) &&
           resolve_pretiled_affine_t1(parts[1], 1U, &d1, &h1, &s1, &lv1) &&
           resolve_pretiled_affine_t1(parts[2], 1U, &d2, &h2, &s2, &lv2) &&
-          resolve_pretiled_affine_t1(pending_idx->w, 1U, &d3, &h3, &s3, &lv3) &&
-          lv0 == lv1 && lv1 == lv2 && lv2 == lv3) {
+          resolved_idx && lv0 == lv1 && lv1 == lv2 && lv2 == lv3) {
         const U32 b0 = affine_nax_bits(parts[0].format);
         const U32 b1 = affine_nax_bits(parts[1].format);
         const U32 b2 = affine_nax_bits(parts[2].format);
@@ -7618,10 +7779,17 @@ public:
                             : "omlx_m5_pretiled_qmv_affine_concat4_q456_r2_t1")
                   : (use_r4 ? "omlx_m5_pretiled_qmv_affine_concat4_r4_t1"
                             : "omlx_m5_pretiled_qmv_affine_concat4_r2_t1");
+          const Ref idx_out_ref =
+              pending_idx->k_only
+                  ? Ref{pending_idx->out.buffer,
+                        pending_idx->out.offset +
+                            U64(pending_idx->k_row_offset) * 2ULL,
+                        U64(pending_idx->n) * 2ULL}
+                  : pending_idx->out;
           auto &d = e.emit("row_exact", fn, {.width = U64(tgs) * U64(tptg)},
                            {.width = tptg},
                            {norm, d0, h0, s0, d1, h1, s1, d2, h2, s2, d3, h3,
-                            s3, query, key, value, pending_idx->out});
+                            s3, query, key, value, idx_out_ref});
           e.dynamic(d, 17,
                     words({q_out, kv, kv, pending_idx->n,
                            pretiled_k_flags(h, lv0, false), packed_bits}));
@@ -7630,11 +7798,16 @@ public:
                             "pretiled_affine_qmv_concat4_t1_v3", {},
                             "legacy_route_v1", {}, false);
           }
-          e.record_weight(pending_idx->w, pending_idx->n, h, "pretiled_qmv_t1",
-                          "pretiled_affine_qmv_concat4_t1_v3", {},
-                          "legacy_route_v1", {}, false);
-          emit_bypass_for_weight(e, pending_idx->w, pending_idx->in,
-                                 pending_idx->out, pending_idx->n);
+          e.record_weight(
+              pending_idx->w,
+              pending_idx->k_only ? (pending_idx->k_row_offset + pending_idx->n)
+                                  : pending_idx->n,
+              h, "pretiled_qmv_t1", "pretiled_affine_qmv_concat4_t1_v3", {},
+              "legacy_route_v1", {}, false);
+          if (!pending_idx->k_only) {
+            emit_bypass_for_weight(e, pending_idx->w, pending_idx->in,
+                                   pending_idx->out, pending_idx->n);
+          }
           pending_idx.reset();
           fused_qkv_idx = true;
         }
@@ -7649,10 +7822,29 @@ public:
       const std::array<U32, 4> qkv_idx_ns{q_out, kv, kv, pending_idx->n};
       const std::array<Ref, 4> qkv_idx_outs{query, key, value,
                                             pending_idx->out};
-      if (try_hybrid_concat4_bm8_nax(e, qkv_idx_parts, qkv_idx_ns, h,
-                                     input_is_f16, norm, qkv_idx_outs)) {
-        emit_bypass_for_weight(e, pending_idx->w, pending_idx->in,
-                               pending_idx->out, pending_idx->n);
+      detail::forward::TiledAffineWeight k_tw{};
+      const detail::forward::TiledAffineWeight *k_tw_ptr = nullptr;
+      bool k_slice_ready = !pending_idx->k_only;
+      if (pending_idx->k_only && affine_nax_cache != nullptr) {
+        const U32 n_full = pending_idx->k_row_offset + pending_idx->n;
+        if (const auto *tw3 = affine_nax_cache->find(pending_idx->w.object_id);
+            tw3 && tw3->n == n_full && tw3->k == h &&
+            detail::forward::make_tiled_affine_row_slice(
+                *tw3, pending_idx->k_row_offset, pending_idx->n, &k_tw)) {
+          k_tw_ptr = &k_tw;
+          k_slice_ready = true;
+        }
+      }
+      if (k_slice_ready &&
+          try_hybrid_concat4_bm8_nax(e, qkv_idx_parts, qkv_idx_ns, h,
+                                     input_is_f16, norm, qkv_idx_outs,
+                                     std::nullopt, k_tw_ptr)) {
+        if (!pending_idx->k_only) {
+          emit_bypass_for_weight(e, pending_idx->w, pending_idx->in,
+                                 pending_idx->out, pending_idx->n);
+        } else {
+          idx_k_tight = true;
+        }
         pending_idx.reset();
         fused_qkv_idx = true;
       }
@@ -7835,7 +8027,7 @@ public:
         attn_route_override,
         custom_active_kv_pos.buffer ? custom_active_kv_pos
                                     : active_kv_positions,
-        nullptr, slot_yarn_ref, state_owner, config.is_qwen4_exp);
+        nullptr, slot_yarn_ref, state_owner, config.is_qwen4_exp, idx_k_tight);
     e.mark_sublayer("linear_attn_o", U16(block.layer_index));
     if (input_is_a4 &&
         try_linear_w4a4_base(e, block.get("attention_o"), mixer, delta, h, q)) {
@@ -7958,10 +8150,25 @@ public:
   }
 
   void qsa_index_body_p5(Encoder &e, const Block &b, const Block &sb,
-                         const Impl &so) {
+                         const Impl &so, bool dense_k_tight = false) {
     if (!sb.index_raw.buffer)
       return;
     const U32 t = e.profile.capacity, d = config.indexer_head_dim;
+    const U32 ratio = U32(std::max(1, config.indexer_compress_ratio));
+    const U32 env = e.profile.context_envelope;
+    const U32 active_blocks =
+        (env > 0U && env < so.max_context)
+            ? std::max<U32>(1U, env / ratio)
+            : std::max<U32>(1U, so.max_context / ratio);
+    const detail::forward::QsaShardSelectScratch *shard_ptr = nullptr;
+    if (!dense_k_tight && active_blocks > 32768U && t <= 32U &&
+        !detail::forward::qwen4_index_env_enabled(
+            "OMLX_M5_DISABLE_Q4_S10_QSA_SHARD_SELECT") &&
+        !detail::forward::qwen4_index_env_enabled(
+            "OMLX_M5_DISABLE_Q4_INDEX_FAST_SELECT")) {
+      const_cast<Impl &>(so).ensure_qsa_shard_select_scratch(t);
+      shard_ptr = &so.qsa_shard_select_scratch_;
+    }
     const bool use_logical_qsa_pages =
         config.is_qwen4_exp && kv_accel_decoupled_ && so.page_pool != nullptr &&
         so.page_pool->has_logical_table();
@@ -8009,7 +8216,8 @@ public:
         compiling_multimodal_ ? mm_mrope_cfg_buf_ : Ref{},
         !compiling_multimodal_ && config.has_vision(), nullptr,
         (sage2_enabled_ ||
-         prefill_options_.attention_mode == PrefillAttentionMode::Sage2));
+         prefill_options_.attention_mode == PrefillAttentionMode::Sage2),
+        dense_k_tight, shard_ptr);
   }
 
   bool has_optional_kernel(const std::string &lib, const std::string &fn) {
@@ -11339,6 +11547,9 @@ public:
                                    "OMLX_M5_DISABLE_Q4_S9_VERIFY_M16PLUS")
                                    ? ".q4s9m16_1"
                                    : ".q4s9m16_0") +
+                              (detail::forward::q4_s10_wide_verify_enabled()
+                                   ? ".q4s10wv_1"
+                                   : ".q4s10wv_0") +
                               (config.hidden_size == 2560 &&
                                        config.num_experts == 512
                                    ? ".fn_m9_8"
@@ -12822,34 +13033,118 @@ public:
         const U32 idx_nh = U32(config.indexer_n_heads);
         const U32 idx_d = U32(config.indexer_head_dim);
         const U32 idx_qk_cols = (idx_nh + 1U) * idx_d;
+        const U32 idx_k_off = idx_nh * idx_d;
+        const U32 idx_budget = U32(std::max(0, config.indexer_budget));
+        const bool packed_dense_k_only = [&]() -> bool {
+          if (detail::forward::qwen4_index_env_enabled(
+                  "OMLX_M5_DISABLE_Q4_S10_QSA_DENSE_K_ONLY") ||
+              inspect_tensors_workspace || !has_idx_proj || idx_budget == 0U ||
+              (idx_k_off % 64U) != 0U || (idx_d % 16U) != 0U) {
+            return false;
+          }
+          const auto &idx_w = b.get("index_index_qk_proj");
+          if (find_bypass_lora(idx_w) != nullptr ||
+              idx_w.row_count != idx_qk_cols || idx_w.in_features != h) {
+            return false;
+          }
+          for (std::size_t s_idx = 0; s_idx < B; ++s_idx) {
+            const Impl &sp = *skey.slots[s_idx];
+            const Block &sb = sp.blocks.at(b.layer_index);
+            if (!sb.index_raw.buffer)
+              continue;
+            const U32 s_env =
+                (skey.qsa_context_env > 0U)
+                    ? std::min(skey.qsa_context_env, sp.max_context)
+                    : 0U;
+            const bool s_dense =
+                (s_env > 0U && s_env <= idx_budget) ||
+                (sp.max_context <= idx_budget);
+            const bool s_kv_accel =
+                ((skey.slot_kv_accel_mask >> s_idx) & 1U) != 0U &&
+                sp.page_pool != nullptr && sp.page_pool->has_logical_table();
+            const bool s_track = s_kv_accel && sp.kv_page_scores_.buffer != nullptr;
+            if (!s_dense || s_track) {
+              return false;
+            }
+          }
+          return true;
+        }();
         const std::array<MaterializedWeightView, 3> parts{
             b.get("attention_q"), b.get("attention_k"), b.get("attention_v")};
         const std::array<U32, 3> part_ns{q_out, kv, kv};
         const auto *qkv_bypass =
             find_bypass_group(b.layer_index, QwenBypassGroupKind::attn_qkv);
         bool qkv_idx_done = false;
+        bool packed_idx_k_tight = false;
         if (has_idx_proj && qkv_bypass == nullptr && total_m >= 2U &&
-            total_m <= 24U) {
+            total_m <=
+                (detail::forward::q4_s10_wide_verify_enabled() ? 32U : 24U)) {
           const auto &idx_w = b.get("index_index_qk_proj");
           const std::array<MaterializedWeightView, 4> qkv_idx_parts{
               parts[0], parts[1], parts[2], idx_w};
-          const std::array<U32, 4> qkv_idx_ns{q_out, kv, kv, idx_qk_cols};
           const std::array<Ref, 4> qkv_idx_outs{query, key, value, index_qk};
-          if (try_hybrid_concat4_bm8_nax(e, qkv_idx_parts, qkv_idx_ns, h,
-                                         /*input_is_f16=*/false, norm,
-                                         qkv_idx_outs, total_m)) {
-            emit_bypass_for_weight(e, idx_w, norm, index_qk, idx_qk_cols,
-                                   total_m);
-            qkv_idx_done = true;
+          if (packed_dense_k_only && affine_nax_cache != nullptr) {
+            detail::forward::TiledAffineWeight k_tw{};
+            if (const auto *tw_idx = affine_nax_cache->find(idx_w.object_id);
+                tw_idx && tw_idx->n == idx_qk_cols && tw_idx->k == h &&
+                detail::forward::make_tiled_affine_row_slice(
+                    *tw_idx, idx_k_off, idx_d, &k_tw)) {
+              const std::array<U32, 4> qkv_k_ns{q_out, kv, kv, idx_d};
+              if (try_hybrid_concat4_bm8_nax(e, qkv_idx_parts, qkv_k_ns, h,
+                                             /*input_is_f16=*/false, norm,
+                                             qkv_idx_outs, total_m, &k_tw)) {
+                qkv_idx_done = true;
+                packed_idx_k_tight = true;
+              }
+            }
+          }
+          if (!qkv_idx_done) {
+            const std::array<U32, 4> qkv_idx_ns{q_out, kv, kv, idx_qk_cols};
+            if (try_hybrid_concat4_bm8_nax(e, qkv_idx_parts, qkv_idx_ns, h,
+                                           /*input_is_f16=*/false, norm,
+                                           qkv_idx_outs, total_m)) {
+              emit_bypass_for_weight(e, idx_w, norm, index_qk, idx_qk_cols,
+                                     total_m);
+              qkv_idx_done = true;
+            }
           }
         }
         if (!qkv_idx_done) {
           if (has_idx_proj) {
-            linear(e, b.get("index_index_qk_proj"), norm, index_qk, idx_qk_cols,
-                   h, total_m);
+            const auto &idx_w = b.get("index_index_qk_proj");
+            bool idx_k_slice_done = false;
+            if (packed_dense_k_only &&
+                use_affine_nax_for_weight(idx_w, total_m)) {
+              if (const auto *tw_idx = affine_nax_cache->find(idx_w.object_id);
+                  tw_idx && tw_idx->n == idx_qk_cols && tw_idx->k == h &&
+                  !detail::forward::affine_nax_has_high_plane(tw_idx->bits)) {
+                if (idx_w.has_fwht64()) {
+                  linear_affine_nax_fwht64(e, *tw_idx, norm, fwht_scratch,
+                                           affine_nax_xs, index_qk, total_m,
+                                           silicon_tuning.gpu_cores, idx_k_off,
+                                           idx_qk_cols, idx_d);
+                } else {
+                  linear_affine_nax(e, *tw_idx, norm, affine_nax_xs, index_qk,
+                                    total_m, silicon_tuning.gpu_cores,
+                                    idx_k_off, idx_qk_cols, idx_d);
+                }
+                e.record_weight(
+                    idx_w, idx_qk_cols, h, "affine_nax_m5_v1",
+                    "affine_nax_m5_v1", {}, "linear_row_exact_portable_v1",
+                    affine_nax_group(e, *tw_idx, total_m,
+                                     silicon_tuning.gpu_cores),
+                    true, total_m);
+                idx_k_slice_done = true;
+              }
+            }
+            if (!idx_k_slice_done) {
+              linear(e, idx_w, norm, index_qk, idx_qk_cols, h, total_m);
+            }
           }
           bool qkv_only_done = false;
-          if (total_m >= 2U && total_m <= 24U &&
+          if (total_m >= 2U &&
+              total_m <=
+                  (detail::forward::q4_s10_wide_verify_enabled() ? 32U : 24U) &&
               try_hybrid_concat4_bm8_nax(
                   e, parts, part_ns, h, false, norm,
                   std::array<Ref, 3>{query, key, value}, total_m)) {
@@ -13122,6 +13417,24 @@ public:
                     ? std::min(skey.qsa_context_env, sp.max_context)
                     : 0U;
             e.clear_dynamic_parameter_cache();
+            const U32 slot_ratio =
+                U32(std::max(1, config.indexer_compress_ratio));
+            const U32 slot_env_val = e.profile.context_envelope;
+            const U32 slot_active_blocks =
+                (slot_env_val > 0U && slot_env_val < sp.max_context)
+                    ? std::max<U32>(1U, slot_env_val / slot_ratio)
+                    : std::max<U32>(1U, sp.max_context / slot_ratio);
+            const detail::forward::QsaShardSelectScratch *slot_shard_ptr =
+                nullptr;
+            if (!packed_idx_k_tight && slot_active_blocks > 32768U &&
+                w_b <= 32U &&
+                !detail::forward::qwen4_index_env_enabled(
+                    "OMLX_M5_DISABLE_Q4_S10_QSA_SHARD_SELECT") &&
+                !detail::forward::qwen4_index_env_enabled(
+                    "OMLX_M5_DISABLE_Q4_INDEX_FAST_SELECT")) {
+              sp.ensure_qsa_shard_select_scratch(w_b);
+              slot_shard_ptr = &sp.qsa_shard_select_scratch_;
+            }
             // [MODEL:Qwen4-35B-A3B] Stage 5 Work Item 1A: 0-ULP bit-exact 8-query shared
             // pooled-key QSA indexer for M=2..8 on packed_batch slots.
             // [MODEL:Qwen3.8-Flash-Next] Unlock 0-ULP 8-query shared pooled-key QSA indexer (M=2..8).
@@ -13132,14 +13445,15 @@ public:
             std::vector<U64> idx_delta_offs;
             const U64 idx_off = detail::forward::emit_qwen4_index(
                 e, config, sp.max_context, w_b,
-                row_slice_ref(index_qk, r_off, w_b, idx_qk_cols), sb.index_raw,
-                sb.index_pooled, idx_qn, idx_kn, sp.index_query,
+                row_slice_ref(index_qk, r_off, w_b,
+                              packed_idx_k_tight ? idx_d : idx_qk_cols),
+                sb.index_raw, sb.index_pooled, idx_qn, idx_kn, sp.index_query,
                 sp.index_scores, sp.index_selected, std::nullopt, std::nullopt,
                 slot_use_yarn ? sp.rope_yarn_table_ref_ : Ref{}, Ref{},
                 use_logical_qsa_pages ? qsa_setups[b_idx].qsa_table_ref : Ref{},
                 use_logical_qsa_pages ? sp.kv_page_scores_ : Ref{}, 64U, false,
                 allow_q4_shared_bt8, Ref{}, Ref{}, config.has_vision(),
-                &idx_delta_offs);
+                &idx_delta_offs, true, packed_idx_k_tight, slot_shard_ptr);
             push_pos_patch(U32(b_idx), idx_off, 1U,
                            qsa_setups[b_idx].qsa_pos_kind);
             for (const U64 doff : idx_delta_offs) {
@@ -13243,14 +13557,19 @@ public:
             }
 
             const U32 mma_base_tgs = w_b * kvh * tgs_per_kv;
-            // [MODEL:Qwen4-35B-A3B] Stage 5 Work Item 1B: 256-thr (8-SG, <=54 GPR)
-            // exact [8, 256] GQA-8 MMA Split-KV for packed_batch Wave B (M=2..8,
-            // both Affine4 planar and HDR-safe BF16 FP32).
+            // [MODEL:Qwen4-35B-A3B] Stage 5 Work Item 1B (+ Stage 4A T=1 unlock):
+            // 256-thr (8-SG, <=54 GPR) exact [8, 256] GQA-8 MMA Split-KV for
+            // packed_batch Wave B (M=1, M=2..8, Affine4 planar and BF16 FP32).
+            const bool allow_t1_q4_35b_gqa8 =
+                !detail::forward::qwen4_index_env_enabled(
+                    "OMLX_M5_DISABLE_Q4_S10_QSA_T1_GQA8");
             const bool use_q4_35b_gqa8_mma =
                 config.is_qwen4_exp && config.hidden_size == 2048 &&
                 config.num_experts == 256 && gqa == 8U &&
                 config.head_dim == 256 && (kv_mode == 2U || kv_mode == 0U) &&
-                w_b >= 2U && w_b <= 8U && gqa12_use_2pass &&
+                ((w_b >= 2U && w_b <= 8U) ||
+                 (w_b == 1U && allow_t1_q4_35b_gqa8)) &&
+                gqa12_use_2pass &&
                 !detail::forward::qwen4_index_env_enabled(
                     "OMLX_M5_DISABLE_QSA_GQA8_MMA");
             // [MODEL:Qwen3.8-Flash-Next] Stage 3 WI3.1 + Stage 6 WI6.6a:
@@ -13597,7 +13916,9 @@ public:
         const std::array<U32, 4> qkvzab_ns{conv, gv, hv, hv};
         const std::array<Ref, 4> qkvzab_outs{qkv, z, a, this->b};
         bool qkvzab_done = false;
-        if (total_m >= 2U && total_m <= 24U &&
+        if (total_m >= 2U &&
+            total_m <=
+                (detail::forward::q4_s10_wide_verify_enabled() ? 32U : 24U) &&
             try_hybrid_concat4_bm8_nax(e, qkvzab_parts, qkvzab_ns, h,
                                        /*input_is_f16=*/false, norm,
                                        qkvzab_outs, total_m)) {
@@ -16587,25 +16908,75 @@ public:
                                              use_icb, /*trunk_only=*/false);
   }
 
-  PackedBatchResult
-  run_packed_batch_impl(std::span<const PackedSlotSlice> slices, bool use_icb,
-                        bool sample_in_icb = false,
-                        bool scatter_slot_logits = true) {
-    if (shared_primary_ != nullptr) {
-      return shared_primary_->impl_->run_packed_batch_impl(
-          slices, use_icb, sample_in_icb, scatter_slot_logits);
+  struct PackedSlotPrepareInput {
+    QwenForward *slot_program = nullptr;
+    U32 slot_index = 0;
+    U32 width = 0;
+    GpuSamplingOptions sampling{};
+    bool verify = false;
+    std::span<const U32> tokens{};
+  };
+
+  struct ActivePoolGuard {
+    std::vector<KvPagePool *> pools;
+    bool active = true;
+    ActivePoolGuard() = default;
+    ActivePoolGuard(ActivePoolGuard &&other) noexcept
+        : pools(std::move(other.pools)),
+          active(std::exchange(other.active, false)) {}
+    ActivePoolGuard &operator=(ActivePoolGuard &&other) noexcept {
+      if (this != &other) {
+        abort_now();
+        pools = std::move(other.pools);
+        active = std::exchange(other.active, false);
+      }
+      return *this;
     }
-    if (slices.empty() || slices.size() > 8U) {
+    ActivePoolGuard(const ActivePoolGuard &) = delete;
+    ActivePoolGuard &operator=(const ActivePoolGuard &) = delete;
+    void abort_now() noexcept {
+      if (!active)
+        return;
+      for (auto *pool : pools) {
+        if (pool) {
+          try {
+            pool->abort();
+          } catch (...) {
+          }
+        }
+      }
+      active = false;
+    }
+    ~ActivePoolGuard() { abort_now(); }
+  };
+
+  struct PreparedPackedSetup {
+    CachedPackedProfile *entry = nullptr;
+    ActivePoolGuard pool_guard;
+    U32 total_m = 0;
+    U32 max_w_run = 0;
+    std::vector<U32> row_offsets;
+    bool any_verify = false;
+    bool all_verify = true;
+    bool primary_in_slices = false;
+    bool use_packed_verify_logits = false;
+  };
+
+  PreparedPackedSetup prepare_packed_setup_common(
+      std::span<const PackedSlotPrepareInput> inputs,
+      std::span<const PackedSlotSlice> ple_token_slices,
+      bool gpu_tokens_mode, bool sample_in_icb, bool scatter_slot_logits) {
+    if (inputs.empty() || inputs.size() > 8U) {
       throw std::invalid_argument("Qwen packed batch requires 1..8 slot slices");
     }
     require_no_async_in_flight("run_packed_batch");
     execution_started = true;
     const bool any_verify = std::any_of(
-        slices.begin(), slices.end(),
-        [](const PackedSlotSlice &s) { return s.verify; });
+        inputs.begin(), inputs.end(),
+        [](const PackedSlotPrepareInput &s) { return s.verify; });
     const bool all_verify = std::all_of(
-        slices.begin(), slices.end(),
-        [](const PackedSlotSlice &s) { return s.verify; });
+        inputs.begin(), inputs.end(),
+        [](const PackedSlotPrepareInput &s) { return s.verify; });
     if (!config.is_qwen4_exp && any_verify != all_verify) {
       throw std::invalid_argument("Qwen packed batch slice contract invalid");
     }
@@ -16613,12 +16984,16 @@ public:
       throw std::invalid_argument(
           "Qwen run_packed_batch_and_sample does not support verify slices");
     }
+    if (gpu_tokens_mode && (!all_verify || qwen4_needs_cpu_ple_staging())) {
+      throw std::invalid_argument(
+          "Qwen GPU-token packed verify requires verify slices and resident PLE");
+    }
     PackedShapeKey shape_key{.verify = any_verify,
                              .sample_in_icb = sample_in_icb,
                              .scatter_slot_logits =
                                  sample_in_icb ? false : scatter_slot_logits};
-    shape_key.slots.reserve(slices.size());
-    shape_key.widths.reserve(slices.size());
+    shape_key.slots.reserve(inputs.size());
+    shape_key.widths.reserve(inputs.size());
 
     U32 total_m = 0;
     U32 max_w_run = 0;
@@ -16628,35 +17003,41 @@ public:
     U32 max_qsa_ctx = 0;
     bool all_affine4 =
         !config.is_qwen4_exp &&
-        (slices.size() >= 2U && slices.size() <= 8U && config.head_dim == 256 &&
+        (inputs.size() >= 2U && inputs.size() <= 8U && config.head_dim == 256 &&
          attention_policy == omlx::m5::AttentionNumericPolicy::RowExactV1 &&
          !inspect_tensors_workspace && attention_positions.buffer != nullptr &&
          split_max.buffer != nullptr && split_sum.buffer != nullptr &&
          split_output.buffer != nullptr);
     bool all_bf16 =
         !config.is_qwen4_exp &&
-        (slices.size() >= 2U && slices.size() <= 8U &&
+        (inputs.size() >= 2U && inputs.size() <= 8U &&
          split_attention_enabled && !inspect_tensors_workspace &&
          attention_positions.buffer != nullptr && split_max.buffer != nullptr &&
          (strict_two_pass_attn_ ||
           (split_sum.buffer != nullptr && split_output.buffer != nullptr)));
-    for (std::size_t b_idx = 0; b_idx < slices.size(); ++b_idx) {
-      const auto &s = slices[b_idx];
+    std::vector<U32> row_offsets;
+    row_offsets.reserve(inputs.size());
+    for (std::size_t b_idx = 0; b_idx < inputs.size(); ++b_idx) {
+      const auto &s = inputs[b_idx];
       if (!s.slot_program)
         throw std::invalid_argument("Qwen packed batch slice missing slot_program");
       auto &sp = *s.slot_program->impl_;
+      sp.ensure_kv_awake();
       sp.require_no_async_in_flight("run_packed_batch");
       sp.execution_started = true;
       sp.state_dirty_ = true;
-      if (sp.pending_verify || s.tokens.empty() ||
+      const U32 w_b = s.width;
+      const bool invalid_tokens =
+          !gpu_tokens_mode &&
+          (s.tokens.size() != w_b ||
+           std::any_of(s.tokens.begin(), s.tokens.end(),
+                       [&](U32 id) { return id >= sp.v; }));
+      if (sp.pending_verify || w_b == 0U ||
           (config.is_qwen4_exp && !s.verify &&
-           ((any_verify && s.tokens.size() != 1U) ||
-            s.tokens.size() > sp.workspace_rows_)) ||
-          (s.verify && (!sp.speculative_enabled || s.tokens.size() > 8U)) ||
-          s.tokens.size() > sp.max_context - sp.next_position ||
-          !sp.valid_sampling_options(s.sampling, s.verify) ||
-          std::any_of(s.tokens.begin(), s.tokens.end(),
-                      [&](U32 id) { return id >= sp.v; })) {
+           ((any_verify && w_b != 1U) || w_b > sp.workspace_rows_)) ||
+          (s.verify && (!sp.speculative_enabled || w_b > 8U)) ||
+          w_b > sp.max_context - sp.next_position ||
+          !sp.valid_sampling_options(s.sampling, s.verify) || invalid_tokens) {
         throw std::invalid_argument("Qwen packed batch slice contract invalid");
       }
       if (sp.shared_contract_identity != shared_contract_identity) {
@@ -16667,7 +17048,7 @@ public:
         shape_key.verify_mask = static_cast<std::uint8_t>(
             shape_key.verify_mask | (1U << b_idx));
       }
-      const U32 w_b = U32(s.tokens.size());
+      row_offsets.push_back(total_m);
       total_m += w_b;
       max_w_run = std::max(max_w_run, w_b);
       max_end_pos = std::max(max_end_pos, sp.current_active_kv_tokens() + w_b);
@@ -16740,18 +17121,20 @@ public:
     auto &entry = acquire_packed_profile(shape_key);
     auto &prof = entry.profile;
 
-    stage_ple_packed(slices);
+    if (!gpu_tokens_mode) {
+      stage_ple_packed(ple_token_slices);
 
-    // Stage packed token_ids into primary workspace.
-    std::fill_n(token_staging.begin(), prof.capacity, 0U);
-    U32 cursor = 0;
-    for (const auto &s : slices) {
-      std::copy(s.tokens.begin(), s.tokens.end(),
-                token_staging.begin() + cursor);
-      cursor += U32(s.tokens.size());
+      // Stage packed token_ids into primary workspace.
+      std::fill_n(token_staging.begin(), prof.capacity, 0U);
+      U32 cursor = 0;
+      for (const auto &s : inputs) {
+        std::copy(s.tokens.begin(), s.tokens.end(),
+                  token_staging.begin() + cursor);
+        cursor += s.width;
+      }
+      const_cast<MetalBuffer *>(token_ids.buffer)
+          ->write(std::as_bytes(std::span(token_staging).first(prof.capacity)));
     }
-    const_cast<MetalBuffer *>(token_ids.buffer)
-        ->write(std::as_bytes(std::span(token_staging).first(prof.capacity)));
 
     // Patch global packed M words, per-slot position words, and optional in-ICB sampling rows.
     for (const auto &patch : prof.patches) {
@@ -16782,30 +17165,30 @@ public:
     if (sample_in_icb) {
       if (sampling_contract == SamplingContract::PositionCoupledV1) {
         std::array<PositionSamplingRow, 8> srows{};
-        for (std::size_t b_idx = 0; b_idx < slices.size(); ++b_idx) {
-          const auto &sp = *slices[b_idx].slot_program->impl_;
-          const U32 w_b = U32(slices[b_idx].tokens.size());
+        for (std::size_t b_idx = 0; b_idx < inputs.size(); ++b_idx) {
+          const auto &sp = *inputs[b_idx].slot_program->impl_;
+          const U32 w_b = inputs[b_idx].width;
           srows[b_idx] = make_position_sampling_row(
-              make_target_coupling_key(slices[b_idx].sampling,
+              make_target_coupling_key(inputs[b_idx].sampling,
                                        sampling_contract),
               sp.next_position + w_b);
         }
         for (const U64 opt_off : entry.sample_opt_offsets) {
           std::memcpy(prof.parameter_data.data() + opt_off, srows.data(),
-                      slices.size() * sizeof(PositionSamplingRow));
+                      inputs.size() * sizeof(PositionSamplingRow));
         }
       } else {
-        for (std::size_t b_idx = 0; b_idx < slices.size(); ++b_idx) {
-          const auto &sp = *slices[b_idx].slot_program->impl_;
-          const U32 w_b = U32(slices[b_idx].tokens.size());
+        for (std::size_t b_idx = 0; b_idx < inputs.size(); ++b_idx) {
+          const auto &sp = *inputs[b_idx].slot_program->impl_;
+          const U32 w_b = inputs[b_idx].width;
           const SampleParams sparams{v,
-                                     slices[b_idx].sampling.top_k,
-                                     slices[b_idx].sampling.temperature,
-                                     slices[b_idx].sampling.top_p,
-                                     slices[b_idx].sampling.seed,
-                                     slices[b_idx].sampling.stream,
+                                     inputs[b_idx].sampling.top_k,
+                                     inputs[b_idx].sampling.temperature,
+                                     inputs[b_idx].sampling.top_p,
+                                     inputs[b_idx].sampling.seed,
+                                     inputs[b_idx].sampling.stream,
                                      sp.next_position + w_b - 1U,
-                                     slices[b_idx].sampling.min_p,
+                                     inputs[b_idx].sampling.min_p,
                                      0U};
           std::memcpy(prof.parameter_data.data() +
                           entry.sample_opt_offsets[b_idx],
@@ -16817,8 +17200,8 @@ public:
 
     if (!config.is_qwen4_exp && rope_yarn_enabled_ &&
         batched_rope_yarn_table_ref_.buffer != nullptr) {
-      for (std::size_t b_idx = 0; b_idx < slices.size(); ++b_idx) {
-        const auto &sp = *slices[b_idx].slot_program->impl_;
+      for (std::size_t b_idx = 0; b_idx < inputs.size(); ++b_idx) {
+        const auto &sp = *inputs[b_idx].slot_program->impl_;
         const auto slot_bytes = pack_rope_yarn_slot_bytes(
             sp.config, sp.rope_scaling_config_, sp.active_rope_scaling_, true);
         const_cast<MetalBuffer *>(batched_rope_yarn_table_ref_.buffer)
@@ -16828,23 +17211,13 @@ public:
       }
     }
 
-    // Stage per-slot attention_positions & begin KV page appends with RAII rollback.
-    struct ActivePoolGuard {
-      std::vector<KvPagePool *> pools;
-      bool active = true;
-      ~ActivePoolGuard() {
-        if (!active)
-          return;
-        for (auto *pool : pools) {
-          if (pool) {
-            try {
-              pool->abort();
-            } catch (...) {
-            }
-          }
-        }
-      }
-    } guard;
+    PreparedPackedSetup setup;
+    setup.entry = &entry;
+    setup.total_m = total_m;
+    setup.max_w_run = max_w_run;
+    setup.row_offsets = std::move(row_offsets);
+    setup.any_verify = any_verify;
+    setup.all_verify = all_verify;
 
     std::vector<U32> packed_positions;
     std::vector<U32> packed_active_positions;
@@ -16854,9 +17227,9 @@ public:
     if (active_kv_positions.buffer) {
       packed_active_positions.reserve(total_m);
     }
-    for (std::size_t b_idx = 0; b_idx < slices.size(); ++b_idx) {
-      auto &sp = *slices[b_idx].slot_program->impl_;
-      const U32 w_b = U32(slices[b_idx].tokens.size());
+    for (std::size_t b_idx = 0; b_idx < inputs.size(); ++b_idx) {
+      auto &sp = *inputs[b_idx].slot_program->impl_;
+      const U32 w_b = inputs[b_idx].width;
       const U32 active_base = sp.current_active_kv_tokens();
       sp.last_trace_tokens = 0;
       if (attention_positions.buffer) {
@@ -16876,7 +17249,7 @@ public:
         if (sp.page_pool->tokens() != sp.next_position)
           throw std::logic_error("Qwen packed batch KV frontier mismatch");
         const auto copies = sp.page_pool->begin_append(w_b);
-        guard.pools.push_back(sp.page_pool.get());
+        setup.pool_guard.pools.push_back(sp.page_pool.get());
         sp.execute_cow_copies(copies);
       }
     }
@@ -16891,21 +17264,145 @@ public:
 
     bool primary_in_slices = false;
     bool primary_nonzero_offset = false;
-    {
-      U32 off = 0U;
-      for (const auto &s : slices) {
-        if (s.slot_program->impl_.get() == this) {
-          primary_in_slices = true;
-          if (off != 0U)
-            primary_nonzero_offset = true;
-        }
-        off += U32(s.tokens.size());
+    for (std::size_t b_idx = 0; b_idx < inputs.size(); ++b_idx) {
+      if (inputs[b_idx].slot_program->impl_.get() == this) {
+        primary_in_slices = true;
+        if (setup.row_offsets[b_idx] != 0U)
+          primary_nonzero_offset = true;
       }
     }
-    const bool use_packed_verify_logits =
-        any_verify && ((mul(total_m, mul(v, 2U)) > logits.bytes) ||
-                       (shape_key.scatter_slot_logits && primary_nonzero_offset));
-    if (!primary_in_slices && (!any_verify || !use_packed_verify_logits)) {
+    setup.primary_in_slices = primary_in_slices;
+    setup.use_packed_verify_logits =
+        any_verify &&
+        ((mul(total_m, mul(v, 2U)) > logits.bytes) ||
+         (shape_key.scatter_slot_logits && primary_nonzero_offset));
+    return setup;
+  }
+
+  [[nodiscard]] bool can_prepare_packed_verify_gpu_tokens_impl() const noexcept {
+    if (shared_primary_ != nullptr) {
+      return shared_primary_->impl_->can_prepare_packed_verify_gpu_tokens_impl();
+    }
+    const_cast<Impl *>(this)->ensure_kv_awake();
+    return speculative_enabled && !qwen4_needs_cpu_ple_staging() &&
+           context.capabilities().profile.compute_icb_eligible &&
+           ar_in_flight_count_ == 0U && prefill_in_flight_count_ == 0U;
+  }
+
+  QwenPreparedPackedVerify prepare_packed_verify_gpu_tokens_impl(
+      std::span<const PackedVerifyGpuSlice> slices) {
+    if (shared_primary_ != nullptr) {
+      return shared_primary_->impl_->prepare_packed_verify_gpu_tokens_impl(
+          slices);
+    }
+    ensure_kv_awake();
+    if (slices.size() < 2U || slices.size() > 8U) {
+      throw std::invalid_argument(
+          "Qwen GPU-token packed verify requires 2..8 slices");
+    }
+    std::vector<PackedSlotPrepareInput> inputs;
+    inputs.reserve(slices.size());
+    for (const auto &s : slices) {
+      inputs.push_back(PackedSlotPrepareInput{
+          .slot_program = s.slot_program,
+          .slot_index = s.slot_index,
+          .width = s.width,
+          .sampling = s.sampling,
+          .verify = true,
+          .tokens = {},
+      });
+    }
+    auto setup = prepare_packed_setup_common(
+        inputs, {}, /*gpu_tokens_mode=*/true, /*sample_in_icb=*/false,
+        /*scatter_slot_logits=*/true);
+    auto &prof = setup.entry->profile;
+    if (!prof.icb.has_value()) {
+      throw std::out_of_range("Qwen packed verify ICB profile unavailable");
+    }
+    if (!setup.primary_in_slices && !setup.use_packed_verify_logits) {
+      has_last_logits = false;
+    }
+
+    QwenPreparedPackedVerify out;
+    out.icb = &(*prof.icb);
+    out.capacity = prof.capacity;
+    out.total_m = setup.total_m;
+    out.short_matrix_calls = prof.short_matrix_calls;
+    out.short_lane_calls = prof.short_lane_calls;
+    out.use_packed_verify_logits = setup.use_packed_verify_logits;
+    out.row_offsets = std::move(setup.row_offsets);
+    out.slot_programs.reserve(slices.size());
+    out.widths.reserve(slices.size());
+    for (const auto &s : slices) {
+      auto &sp = *s.slot_program->impl_;
+      sp.pending_verify = s.width;
+      sp.has_last_logits = false;
+      out.slot_programs.push_back(s.slot_program);
+      out.widths.push_back(s.width);
+    }
+    setup.pool_guard.active = false;
+    return out;
+  }
+
+  PackedBatchResult finish_prepared_packed_verify_impl(
+      QwenPreparedPackedVerify &&prep, MetalSubmission sub) {
+    if (shared_primary_ != nullptr) {
+      return shared_primary_->impl_->finish_prepared_packed_verify_impl(
+          std::move(prep), std::move(sub));
+    }
+    last_packed_logits_buf_ =
+        prep.use_packed_verify_logits ? packed_verify_logits.buffer
+                                      : logits.buffer;
+    PackedBatchResult out;
+    out.submission = std::move(sub);
+    out.slot_results.reserve(prep.slot_programs.size());
+    for (std::size_t b_idx = 0; b_idx < prep.slot_programs.size(); ++b_idx) {
+      auto &sp = *prep.slot_programs[b_idx]->impl_;
+      const U32 w_b = prep.widths[b_idx];
+      if (sp.pending_verify != w_b) {
+        throw std::invalid_argument(
+            "Qwen finish_prepared_packed_verify width mismatch");
+      }
+      out.slot_results.push_back(QwenForwardResult{
+          .token = 0U,
+          .tokens = w_b,
+          .executed_layers = U32(blocks.size()),
+          .host_read_bytes = 0U,
+          .short_matrix_calls = prep.short_matrix_calls,
+          .short_lane_calls = prep.short_lane_calls,
+      });
+    }
+    return out;
+  }
+
+  PackedBatchResult
+  run_packed_batch_impl(std::span<const PackedSlotSlice> slices, bool use_icb,
+                        bool sample_in_icb = false,
+                        bool scatter_slot_logits = true) {
+    if (shared_primary_ != nullptr) {
+      return shared_primary_->impl_->run_packed_batch_impl(
+          slices, use_icb, sample_in_icb, scatter_slot_logits);
+    }
+    std::vector<PackedSlotPrepareInput> inputs;
+    inputs.reserve(slices.size());
+    for (const auto &s : slices) {
+      inputs.push_back(PackedSlotPrepareInput{
+          .slot_program = s.slot_program,
+          .slot_index = s.slot_index,
+          .width = U32(s.tokens.size()),
+          .sampling = s.sampling,
+          .verify = s.verify,
+          .tokens = s.tokens,
+      });
+    }
+    auto setup = prepare_packed_setup_common(
+        inputs, slices, /*gpu_tokens_mode=*/false, sample_in_icb,
+        scatter_slot_logits);
+    auto &prof = setup.entry->profile;
+    auto &guard = setup.pool_guard;
+    const bool any_verify = setup.any_verify;
+    const bool use_packed_verify_logits = setup.use_packed_verify_logits;
+    if (!setup.primary_in_slices && (!any_verify || !use_packed_verify_logits)) {
       has_last_logits = false;
     }
 
@@ -24121,6 +24618,34 @@ PackedBatchResult
 QwenForward::run_packed_batch_and_sample(
     std::span<const PackedSlotSlice> slices, bool use_icb) {
   return impl_->run_packed_batch_impl(slices, use_icb, true, false);
+}
+
+bool QwenForward::can_prepare_packed_verify_gpu_tokens() const noexcept {
+  return impl_->can_prepare_packed_verify_gpu_tokens_impl();
+}
+
+QwenPreparedPackedVerify QwenForward::prepare_packed_verify_gpu_tokens(
+    std::span<const PackedVerifyGpuSlice> slices) {
+  return impl_->prepare_packed_verify_gpu_tokens_impl(slices);
+}
+
+PackedBatchResult QwenForward::finish_prepared_packed_verify(
+    QwenPreparedPackedVerify &&prepared, MetalSubmission submission) {
+  return impl_->finish_prepared_packed_verify_impl(std::move(prepared),
+                                                    std::move(submission));
+}
+
+void QwenForward::abort_packed_verify(
+    QwenPreparedPackedVerify &&prepared) noexcept {
+  for (auto *prog : prepared.slot_programs) {
+    if (prog != nullptr) {
+      try {
+        prog->abort_verify();
+      } catch (...) {
+      }
+    }
+  }
+  prepared.slot_programs.clear();
 }
 
 const MetalBuffer &QwenForward::packed_logits_buffer() const {

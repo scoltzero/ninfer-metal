@@ -29,6 +29,40 @@ struct TiledAffineWeight {
   Ref high1 = {};
 };
 
+inline bool affine_nax_has_high_plane(U32 bits);
+
+// Returns a zero-copy row-tile-major slice [row_offset, row_offset + slice_n)
+// from a TiledAffineWeight when codes and sb_tiled are both tile_n-outermost.
+inline bool make_tiled_affine_row_slice(const TiledAffineWeight &tw,
+                                        U32 row_offset, U32 slice_n,
+                                        TiledAffineWeight *out) {
+  if (out == nullptr || tw.bn == 0u || (row_offset % tw.bn) != 0u ||
+      (slice_n % tw.bn) != 0u || slice_n == 0u ||
+      row_offset + slice_n > tw.n || affine_nax_has_high_plane(tw.bits) ||
+      tw.bits == 3u || tw.sb_tiled.buffer == nullptr || (tw.k % 64u) != 0u) {
+    return false;
+  }
+  const U64 code_bytes_per_row =
+      (tw.bits == 8u) ? U64(tw.k) : U64(tw.k / 2u);
+  const U64 codes_off = U64(row_offset) * code_bytes_per_row;
+  const U64 codes_len = U64(slice_n) * code_bytes_per_row;
+  const U64 groups = U64(tw.k / 64u);
+  const U64 sb_off = U64(row_offset / tw.bn) * groups * U64(tw.bn) * 4ULL;
+  const U64 sb_len = U64(slice_n / tw.bn) * groups * U64(tw.bn) * 4ULL;
+  if (codes_off + codes_len > tw.codes.bytes ||
+      sb_off + sb_len > tw.sb_tiled.bytes) {
+    return false;
+  }
+  *out = tw;
+  out->n = slice_n;
+  out->padded_n = slice_n;
+  out->codes = Ref{tw.codes.buffer, tw.codes.offset + codes_off, codes_len};
+  out->sb_tiled =
+      Ref{tw.sb_tiled.buffer, tw.sb_tiled.offset + sb_off, sb_len};
+  out->sb = Ref{};
+  return true;
+}
+
 inline bool affine_nax_runtime_eligible(const MetalContext &ctx,
                                         const std::filesystem::path &libs) {
   return nax_apple10_eligible(ctx, libs, "omlx_m5_affine_nax.metallib",
@@ -219,6 +253,14 @@ inline U32 affine_nax_mp(U32 t) { return ((t + 7u) / 8u) * 8u; }
 [[nodiscard]] inline bool affine_nax_q8_zram_bm16_enabled() noexcept {
   if (const char *env = std::getenv("OMLX_M5_DISABLE_Q8_ZRAM_BM16");
       env != nullptr && std::string_view(env) == "1") {
+    return false;
+  }
+  return true;
+}
+
+[[nodiscard]] inline bool q4_s10_wide_verify_enabled() noexcept {
+  if (const char *dis = std::getenv("OMLX_M5_DISABLE_Q4_S10_WIDE_VERIFY");
+      dis != nullptr && std::string_view(dis) == "1") {
     return false;
   }
   return true;
@@ -1208,9 +1250,10 @@ inline bool affine_nax_q8_zram_bm8_eligible(const Encoder &e,
       !affine_nax_apple10_or_forced(e)) {
     return false;
   }
+  const U32 max_t = q4_s10_wide_verify_enabled() ? 32u : 24u;
   return tw.bits == 8u && (tw.bn == 16u || tw.bn == 32u) &&
          (tw.sb_tiled.buffer != nullptr || tw.sb.buffer != nullptr) &&
-         tw.k >= 64u && (tw.k % 64u) == 0u && sel_t <= 24u && t <= 24u;
+         tw.k >= 64u && (tw.k % 64u) == 0u && sel_t <= max_t && t <= max_t;
 }
 
 inline U32 affine_nax_q8_zram_bm8_sk(const TiledAffineWeight &tw) {
@@ -1339,8 +1382,9 @@ inline std::string affine_nax_group(const Encoder &e,
   if (affine_nax_q8_zram_bm8_eligible(e, tw, sel_t, t)) {
     if (peer_group_size == 0u) {
       const U32 sk = affine_nax_q8_zram_bm8_sk(tw);
+      const U32 bm16_max_t = q4_s10_wide_verify_enabled() ? 32u : 16u;
       const U32 bm = (affine_nax_q8_zram_bm16_enabled() && sel_t >= 9u &&
-                      sel_t <= 16u && t <= 16u && sk >= 2u)
+                      sel_t <= bm16_max_t && t <= bm16_max_t && sk >= 2u)
                          ? 16u
                          : 8u;
       return "oq.nax.q8_g" + std::to_string(tw.group_size) + ".zram_bm" +
@@ -1539,8 +1583,9 @@ inline void linear_affine_nax(Encoder &e, const TiledAffineWeight &tw, Ref x,
 
   if (affine_nax_q8_zram_bm8_eligible(e, tw, sel_t, t)) {
     const U32 sk = affine_nax_q8_zram_bm8_sk(tw);
+    const U32 bm16_max_t = q4_s10_wide_verify_enabled() ? 32u : 16u;
     const U32 bm = (affine_nax_q8_zram_bm16_enabled() && sel_t >= 9u &&
-                    sel_t <= 16u && t <= 16u && sk >= 2u)
+                    sel_t <= bm16_max_t && t <= bm16_max_t && sk >= 2u)
                        ? 16u
                        : 8u;
     const U32 x_tiles = (tw.padded_n + 15u) / 16u;
@@ -1647,6 +1692,72 @@ inline void linear_affine_nax(Encoder &e, const TiledAffineWeight &tw, Ref x,
     e.dynamic(d, 6, words({tw.n, tw.k, mp, t, sb_stride_n, tw.split_k}),
               tokens_patch);
   }
+}
+
+inline bool linear_affine_nax_twospan(Encoder &e, const TiledAffineWeight &tw,
+                                      Ref x, Ref xs, Ref y, U32 prefix_n,
+                                      U32 tail_start, U32 tail_n,
+                                      std::optional<U32> explicit_t = {},
+                                      U32 gpu_cores = 64u) {
+  (void)gpu_cores;
+  if (tw.bits != 4u || tw.bn != 32u || tw.group_size != 64u ||
+      (tw.sb_tiled.buffer == nullptr && tw.sb.buffer == nullptr) ||
+      tw.k < 64u || (tw.k % 64u) != 0u || (prefix_n % 32u) != 0u ||
+      (tail_start % 32u) != 0u || (tail_n % 32u) != 0u ||
+      prefix_n > tail_start || U64(tail_start) + U64(tail_n) > tw.n) {
+    return false;
+  }
+  const U32 active_n = prefix_n + tail_n;
+  if (active_n == 0u) {
+    return false;
+  }
+  const U32 t = explicit_t.value_or(e.profile.capacity);
+  const U32 mp = affine_nax_mp(t);
+  const U32 sel_t = nax_effective_select_t(e, explicit_t);
+  const std::optional<U32> tokens_patch =
+      explicit_t.has_value() ? std::nullopt : std::optional<U32>(3u);
+  const bool use_sb_tiled = (tw.sb_tiled.buffer != nullptr);
+  const Ref sb_ref = use_sb_tiled ? tw.sb_tiled : tw.sb;
+  const U32 sb_stride_n = use_sb_tiled ? 0u : tw.padded_n;
+  const U32 prefix_tiles = prefix_n / 32u;
+  const U32 tail_start_tile = tail_start / 32u;
+  const U32 x_tiles = active_n / 32u;
+
+  if (affine_nax_q4_zram_n32_eligible(e, tw, sel_t, t)) {
+    const U32 bm = (sel_t <= 8u) ? 8u : 16u;
+    const U32 sk = affine_nax_q4_zram_n32_sk(tw, bm);
+    const std::string fn = "omlx_m5_affine_nax_q4_zram_bm" +
+                           std::to_string(bm) + "_n32_sk" + std::to_string(sk) +
+                           "_twospan";
+    const MetalDispatchSize grid{.width = U64(x_tiles) * 32u * sk,
+                                 .height = (t + bm - 1u) / bm};
+    const MetalDispatchSize threads{.width = 32u * sk};
+    e.profile.numeric_contract_id = "linear_row_exact_portable_v1";
+    auto &d = e.emit("affine_nax", fn, grid, threads,
+                     {x, tw.codes, sb_ref, y});
+    e.dynamic(d, 4,
+              words({active_n, tw.k, mp, t, sb_stride_n, sk, prefix_tiles,
+                     tail_start_tile, tw.n}),
+              tokens_patch);
+    return true;
+  }
+
+  if (affine_nax_apple10_or_forced(e) && sel_t >= 17u && sel_t <= 64u &&
+      t <= 64u && tw.split_k == 2u && (tw.padded_n % 32u) == 0u) {
+    ensure_affine_nax_xsum(e, x, xs, tw.k, explicit_t);
+    const MetalDispatchSize grid{.width = U64(x_tiles) * 64u,
+                                 .height = (mp + 31u) / 32u};
+    const MetalDispatchSize threads{.width = 64u};
+    e.profile.numeric_contract_id = "linear_row_exact_portable_v1";
+    auto &d = e.emit("affine_nax", "omlx_m5_affine_nax_q4_bm32_n32_sk2_twospan",
+                     grid, threads, {x, tw.codes, sb_ref, xs, y});
+    e.dynamic(d, 5,
+              words({active_n, tw.k, mp, t, sb_stride_n, 2u, prefix_tiles,
+                     tail_start_tile, tw.n}),
+              tokens_patch);
+    return true;
+  }
+  return false;
 }
 
 inline void linear_affine_nax_swiglu(Encoder &e, const TiledAffineWeight &gw,
@@ -2373,7 +2484,8 @@ inline bool affine_nax_inline_fwht_bm8_eligible(
   const bool is_slice = (row_offset > 0u) ||
                         (out_stride > 0u && out_stride != tw.n) ||
                         (slice_n > 0u && slice_n != tw.n);
-  if (is_slice || sel_t > 24u || t > 24u ||
+  const U32 fwht_max_t = q4_s10_wide_verify_enabled() ? 32u : 24u;
+  if (is_slice || sel_t > fwht_max_t || t > fwht_max_t ||
       affine_nax_select_wide(tw, sel_t, sel_exp, gpu_cores) !=
           NaxWidePrefillTile::none) {
     return false;
@@ -2451,8 +2563,10 @@ inline void linear_affine_nax_fwht64(Encoder &e, const TiledAffineWeight &tw,
     const U32 sel_t = nax_effective_select_t(e, explicit_t);
     const U32 sk = is_mivfp4_bits(tw.bits) ? affine_nax_mivfp4_zram_sk(tw, 8u)
                                            : affine_nax_q8_zram_bm8_sk(tw);
+    const U32 bm16_max_t = q4_s10_wide_verify_enabled() ? 32u : 16u;
     const U32 bm = (!is_mivfp4_bits(tw.bits) && affine_nax_q8_zram_bm16_enabled() &&
-                    sel_t >= 9u && sel_t <= 16u && t <= 16u && sk >= 2u)
+                    sel_t >= 9u && sel_t <= bm16_max_t && t <= bm16_max_t &&
+                    sk >= 2u)
                        ? 16u
                        : 8u;
     const U32 x_tiles = (tw.padded_n + 15u) / 16u;

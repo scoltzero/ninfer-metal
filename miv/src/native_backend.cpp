@@ -107,6 +107,11 @@ enum Phase : std::size_t {
   sp_publish,
   sp_post_outer,     // advance_dflash() return -> advance() exit
   sp_verify_to_draft,  // verify end (round N) -> draft begin (round N+1)
+  sp_packed_draft_wall,
+  sp_packed_draft_gpu,
+  sp_packed_host_gap,
+  sp_packed_verify_gpu,
+  sp_packed_select_gpu,
   br_wait,           // push thread blocked in next_event_for
   br_handoff,        // decode-thread emit -> push thread wake
   br_detok,          // token bytes decode
@@ -123,7 +128,9 @@ constexpr std::array<const char *, kCount> kNames{
     "sp_draft_wake", "sp_flush_commit", "sp_verify_host", "sp_verify_gpu",
     "sp_verify_queue", "sp_verify_wake", "sp_select", "sp_select_gpu",
     "sp_commit", "sp_commit_gpu", "sp_bookkeep", "sp_publish",
-    "sp_post_outer", "sp_verify_to_draft", "br_wait", "br_handoff",
+    "sp_post_outer", "sp_verify_to_draft", "sp_packed_draft_wall",
+    "sp_packed_draft_gpu", "sp_packed_host_gap", "sp_packed_verify_gpu",
+    "sp_packed_select_gpu", "br_wait", "br_handoff",
     "br_detok", "br_callback"};
 
 constexpr std::array<double, 13> kBucketsUs{5,    10,   20,   50,    100,
@@ -158,6 +165,12 @@ double now_us() noexcept {
     return double(tb.numer) / double(tb.denom) * 1e-3;
   }();
   return double(mach_absolute_time()) * scale;
+}
+
+inline double gpu_timing_us(const GpuTiming &t) noexcept {
+  return (t.gpu_start_s > 0.0 && t.gpu_end_s >= t.gpu_start_s)
+             ? (t.gpu_end_s - t.gpu_start_s) * 1e6
+             : t.gpu_ms * 1000.0;
 }
 
 void record(Phase phase, double us) noexcept {
@@ -475,12 +488,22 @@ template <class Drafter>
 inline DFlash2DraftResult invoke_draft_propose(
     Drafter &draft, std::uint32_t anchor, std::uint32_t context_tokens,
     std::uint32_t draft_tokens, const SamplingCouplingKey &sampling,
-    bool use_icb, bool inspect_tensors, bool cpu_selector, bool tokens_only) {
+    bool use_icb, bool inspect_tensors, bool cpu_selector, bool tokens_only,
+    DFlashVocabTier vocab_tier = DFlashVocabTier::Full) {
   if constexpr (requires {
                   draft.propose(anchor, context_tokens, draft_tokens, sampling,
                                 use_icb, inspect_tensors, cpu_selector,
-                                tokens_only);
+                                tokens_only, vocab_tier);
                 }) {
+    return draft.propose(anchor, context_tokens, draft_tokens, sampling,
+                         use_icb, inspect_tensors, cpu_selector, tokens_only,
+                         vocab_tier);
+  } else if constexpr (requires {
+                         draft.propose(anchor, context_tokens, draft_tokens,
+                                       sampling, use_icb, inspect_tensors,
+                                       cpu_selector, tokens_only);
+                       }) {
+    (void)vocab_tier;
     return draft.propose(anchor, context_tokens, draft_tokens, sampling,
                          use_icb, inspect_tensors, cpu_selector, tokens_only);
   } else if constexpr (requires {
@@ -489,11 +512,13 @@ inline DFlash2DraftResult invoke_draft_propose(
                                        use_icb, inspect_tensors, cpu_selector,
                                        tokens_only);
                        }) {
+    (void)vocab_tier;
     return draft.propose(anchor, context_tokens, draft_tokens,
                          sampling.temperature, sampling.seed, use_icb,
                          inspect_tensors, cpu_selector, tokens_only);
   } else {
     (void)tokens_only;
+    (void)vocab_tier;
     return draft.propose(anchor, context_tokens, draft_tokens,
                          sampling.temperature, sampling.seed, use_icb,
                          inspect_tensors, cpu_selector);
@@ -504,12 +529,23 @@ template <class Drafter>
 inline DFlashPreparedProposal invoke_draft_prepare_propose(
     Drafter &draft, std::uint32_t anchor, std::uint32_t context_tokens,
     std::uint32_t draft_tokens, const SamplingCouplingKey &sampling,
-    bool use_icb, bool inspect_tensors, bool cpu_selector, bool tokens_only) {
+    bool use_icb, bool inspect_tensors, bool cpu_selector, bool tokens_only,
+    DFlashVocabTier vocab_tier = DFlashVocabTier::Full) {
   if constexpr (requires {
                   draft.prepare_propose(anchor, context_tokens, draft_tokens,
                                         sampling, use_icb, inspect_tensors,
-                                        cpu_selector, tokens_only);
+                                        cpu_selector, tokens_only, vocab_tier);
                 }) {
+    return draft.prepare_propose(anchor, context_tokens, draft_tokens, sampling,
+                                 use_icb, inspect_tensors, cpu_selector,
+                                 tokens_only, vocab_tier);
+  } else if constexpr (requires {
+                         draft.prepare_propose(anchor, context_tokens,
+                                               draft_tokens, sampling, use_icb,
+                                               inspect_tensors, cpu_selector,
+                                               tokens_only);
+                       }) {
+    (void)vocab_tier;
     return draft.prepare_propose(anchor, context_tokens, draft_tokens, sampling,
                                  use_icb, inspect_tensors, cpu_selector,
                                  tokens_only);
@@ -519,11 +555,13 @@ inline DFlashPreparedProposal invoke_draft_prepare_propose(
                              sampling.temperature, sampling.seed, use_icb,
                              inspect_tensors, cpu_selector, tokens_only);
                        }) {
+    (void)vocab_tier;
     return draft.prepare_propose(anchor, context_tokens, draft_tokens,
                                  sampling.temperature, sampling.seed, use_icb,
                                  inspect_tensors, cpu_selector, tokens_only);
   } else {
     (void)tokens_only;
+    (void)vocab_tier;
     return draft.prepare_propose(anchor, context_tokens, draft_tokens,
                                  sampling.temperature, sampling.seed, use_icb,
                                  inspect_tensors, cpu_selector);
@@ -3420,11 +3458,17 @@ public:
       return v != nullptr &&
              (std::string_view(v) == "1" || std::string_view(v) == "true");
     }();
+    disable_packed_spec_chain = []() noexcept {
+      const char *v = std::getenv("OMLX_M5_DISABLE_Q4_S10_PACKED_SPEC_CHAIN");
+      return v != nullptr && v[0] != '\0' && std::string_view(v) != "0" &&
+             std::string_view(v) != "false";
+    }();
     disable_ple_async_chain = []() noexcept {
       const char *v = std::getenv("OMLX_M5_DISABLE_PLE_ASYNC_CHAIN");
       return v != nullptr &&
              (std::string_view(v) == "1" || std::string_view(v) == "true");
     }();
+    draft_libraries_dir = slot_draft_libraries;
     if (speculative && context.capabilities().profile.compute_icb_eligible &&
         std::filesystem::is_regular_file(
             slot_draft_libraries / "omlx_m5_dflash_forward.metallib")) {
@@ -3837,6 +3881,7 @@ public:
         .draft_is_mivfp4 = draft_is_mivfp4,
         // [MODEL:Qwen3.8-Flash-Next] Distinguish DFlash2 vs legacy 1L MTP in SpecController.
         .draft_is_dflash2 = speculative,
+        .draft_narrow_vocab = (draft != nullptr && draft->supports_narrow_vocab()),
     });
     auto priority_mode = ContendedPrefillScheduler::PriorityMode::Balanced;
     if (const auto pit = options.path_overrides.find("concurrent_priority");
@@ -4018,11 +4063,38 @@ public:
     std::uint32_t pad = 0;
   };
   static_assert(sizeof(DraftToVerifyHandoffParamsHost) == 32);
+  struct PackedDraftToVerifyHandoffParamsHost {
+    std::uint32_t slot_idx = 0;
+    std::uint32_t row_offset = 0;
+    std::uint32_t anchor = 0;
+    std::uint32_t width = 0;
+    std::uint32_t pad_begin = 0;
+    std::uint32_t qwen_capacity = 0;
+    std::uint32_t vocab = 0;
+    std::uint32_t selector_top_k = 0;
+    std::uint32_t max_proposal_k = 0;
+    std::uint32_t rejection = 0;
+    std::uint32_t pad0 = 0;
+    std::uint32_t pad1 = 0;
+  };
+  static_assert(sizeof(PackedDraftToVerifyHandoffParamsHost) == 48);
   struct SpecBridgeProfile {
     detail::forward::Profile profile;
     std::uint64_t params_offset = 0;
     std::uint32_t selector_top_k = 0;
     std::uint32_t max_proposal_k = 0;
+  };
+  struct PackedSpecBridgeKey {
+    std::vector<std::size_t> slots;
+    std::uint64_t draft_workspace_gen = 0;
+    bool operator==(const PackedSpecBridgeKey &) const = default;
+  };
+  struct PackedSpecBridgeProfile {
+    PackedSpecBridgeKey key;
+    detail::forward::Profile profile;
+    std::vector<std::uint64_t> slot_param_offsets;
+    std::uint32_t selector_top_k = 0;
+    std::vector<std::uint32_t> max_proposal_k;
   };
   SpecBridgeProfile *spec_bridge_at(std::size_t index) noexcept {
     if (index >= slot_spec_bridges.size() ||
@@ -4030,6 +4102,109 @@ public:
       return nullptr;
     }
     return &(*slot_spec_bridges[index]);
+  }
+  PackedSpecBridgeProfile *
+  acquire_packed_spec_bridge(std::span<const std::size_t> slot_indices) {
+    if (slot_indices.size() < 2U || slot_indices.size() > 8U ||
+        draft == nullptr || program == nullptr ||
+        !context.capabilities().profile.compute_icb_eligible ||
+        !std::filesystem::is_regular_file(draft_libraries_dir /
+                                          "omlx_m5_dflash_forward.metallib")) {
+      return nullptr;
+    }
+    const auto df_hb = draft->packed_handoff_buffers();
+    if (!df_hb.sel_tokens || !df_hb.sel_ids || !df_hb.sel_probs ||
+        !df_hb.sel_fallback || df_hb.max_batch < slot_indices.size()) {
+      return nullptr;
+    }
+    // Evict any cached bridges referencing prior pb_* MetalBuffer allocations.
+    packed_spec_bridges.remove_if([&](const PackedSpecBridgeProfile &entry) {
+      return entry.key.draft_workspace_gen != df_hb.workspace_generation;
+    });
+
+    PackedSpecBridgeKey key;
+    key.slots.assign(slot_indices.begin(), slot_indices.end());
+    key.draft_workspace_gen = df_hb.workspace_generation;
+    for (auto it = packed_spec_bridges.begin();
+         it != packed_spec_bridges.end(); ++it) {
+      if (it->key == key) {
+        if (it != packed_spec_bridges.begin()) {
+          packed_spec_bridges.splice(packed_spec_bridges.begin(),
+                                     packed_spec_bridges, it);
+        }
+        return &packed_spec_bridges.front();
+      }
+    }
+
+    const auto &q_toks = program->token_ids_buffer();
+    std::string key_name = "dflash.packed.handoff.g" +
+                           std::to_string(df_hb.workspace_generation);
+    for (const std::size_t s : slot_indices) {
+      key_name += ".s" + std::to_string(s);
+    }
+    key_name += ".v" + std::to_string(config.vocab_size);
+    detail::forward::Encoder e(context, draft_libraries_dir, 1U, key_name);
+    e.begin_stage("packed_draft_to_verify_handoff");
+
+    PackedSpecBridgeProfile psb;
+    psb.key = std::move(key);
+    psb.selector_top_k = df_hb.selector_top_k;
+    psb.slot_param_offsets.reserve(slot_indices.size());
+    psb.max_proposal_k.reserve(slot_indices.size());
+
+    for (std::size_t b = 0; b < slot_indices.size(); ++b) {
+      auto *vf = verifier_at(slot_indices[b]);
+      if (vf == nullptr || !vf->can_enqueue_select(true)) {
+        return nullptr;
+      }
+      const auto vf_hb = vf->handoff_buffers();
+      if (!vf_hb.proposal_tokens || !vf_hb.proposal_ids || !vf_hb.proposal_q) {
+        return nullptr;
+      }
+      psb.max_proposal_k.push_back(vf_hb.max_proposal_k);
+      const PackedDraftToVerifyHandoffParamsHost init_p{
+          .slot_idx = std::uint32_t(b),
+          .row_offset = 0U,
+          .anchor = 0U,
+          .width = 1U,
+          .pad_begin = 1U,
+          .qwen_capacity = 1U,
+          .vocab = std::uint32_t(config.vocab_size),
+          .selector_top_k = psb.selector_top_k,
+          .max_proposal_k = vf_hb.max_proposal_k,
+          .rejection = 0U,
+          .pad0 = 0U,
+          .pad1 = 0U};
+      const auto init_raw = std::as_bytes(std::span(&init_p, 1));
+      auto &d = e.emit(
+          "dflash_forward", "omlx_m5_packed_draft_to_verify_handoff_slot",
+          {.width = 32U}, {.width = 32U},
+          {detail::forward::Ref{df_hb.sel_tokens, 0ULL,
+                                df_hb.sel_tokens->size()},
+           detail::forward::Ref{df_hb.sel_ids, 0ULL, df_hb.sel_ids->size()},
+           detail::forward::Ref{df_hb.sel_probs, 0ULL, df_hb.sel_probs->size()},
+           detail::forward::Ref{df_hb.sel_fallback, 0ULL,
+                                df_hb.sel_fallback->size()},
+           detail::forward::Ref{&q_toks, 0ULL, q_toks.size()},
+           detail::forward::Ref{vf_hb.proposal_tokens, 0ULL,
+                                vf_hb.proposal_tokens->size()},
+           detail::forward::Ref{vf_hb.proposal_ids, 0ULL,
+                                vf_hb.proposal_ids->size()},
+           detail::forward::Ref{vf_hb.proposal_q, 0ULL,
+                                vf_hb.proposal_q->size()}},
+          (b > 0U ? std::optional<bool>{false} : std::nullopt));
+      psb.slot_param_offsets.push_back(e.dynamic(
+          d, 8U, std::vector<std::byte>(init_raw.begin(), init_raw.end())));
+    }
+    psb.profile = e.finish(true);
+    if (!psb.profile.icb.has_value()) {
+      return nullptr;
+    }
+    if (packed_spec_bridges.size() >= 16U) {
+      packed_spec_bridges.pop_back();
+    }
+    packed_spec_bridges.push_front(std::move(psb));
+    return &packed_spec_bridges.front();
   }
   struct SelectorTreeEdgesParamsHost {
     std::uint32_t anchor = 0;
@@ -5103,9 +5278,12 @@ private:
   std::optional<MetalBuffer> slot0_mtp_trunk_backup;
   std::optional<detail::forward::Profile> slot0_trunk_save_profile;
   std::optional<detail::forward::Profile> slot0_trunk_restore_profile;
+  std::filesystem::path draft_libraries_dir;
   std::vector<std::optional<SpecBridgeProfile>> slot_spec_bridges;
+  std::list<PackedSpecBridgeProfile> packed_spec_bridges;
   std::vector<std::optional<SlotTreeBridge>> slot_tree_bridges;
   bool disable_spec_chain = false;
+  bool disable_packed_spec_chain = false;
   bool disable_ple_async_chain = false;
   std::shared_ptr<GpuExecutionArbiter> gpu_arbiter;
   std::uint32_t gpu_arbiter_client_id = 0;
@@ -6547,6 +6725,32 @@ public:
   [[nodiscard]] bool dflash_tokens_only() const noexcept {
     return owner_.sampling_contract == SamplingContract::PositionCoupledV1 &&
            verifier() != nullptr && !use_dflash_rejection_verify();
+  }
+
+  [[nodiscard]] DFlashVocabTier dflash_vocab_tier() const noexcept {
+    if (!draft() || !draft()->supports_narrow_vocab())
+      return DFlashVocabTier::Full;
+    constexpr std::uint32_t kTier1Upper = 95744U;
+    constexpr std::uint32_t kTier2Upper = 148288U;
+    constexpr std::uint32_t kSpecialStart = 248000U;
+    constexpr std::size_t kWindow = 32U;
+    std::uint32_t max_tok = (anchor_ < kSpecialStart) ? anchor_ : 0U;
+    const std::span<const std::uint32_t> src =
+        !committed_tokens_.empty()
+            ? std::span<const std::uint32_t>(committed_tokens_)
+            : prompt_;
+    const std::size_t start = src.size() > kWindow ? (src.size() - kWindow) : 0U;
+    for (std::size_t i = start; i < src.size(); ++i) {
+      const std::uint32_t tok = src[i];
+      if (tok < kSpecialStart && tok > max_tok) {
+        max_tok = tok;
+      }
+    }
+    if (max_tok < kTier1Upper)
+      return DFlashVocabTier::Tier1;
+    if (max_tok < kTier2Upper)
+      return DFlashVocabTier::Tier2;
+    return DFlashVocabTier::Full;
   }
 
   [[nodiscard]] SamplingCouplingKey draft_coupling_key() const noexcept {
@@ -8684,7 +8888,8 @@ public:
             pending_cost_->measure(RoundCostRecorder::draft, [&] {
               return invoke_draft_propose(
                   *draft(), anchor_, program().position(), pending_k_,
-                  draft_coupling_key(), true, false, cpu_sel, tokens_only);
+                  draft_coupling_key(), true, false, cpu_sel, tokens_only,
+                  dflash_vocab_tier());
             });
       }
       inject_forced_draft_tokens(pending_proposal_);
@@ -8855,7 +9060,8 @@ public:
             sel_prep.has_value()
                 ? verifier()->finish_prepared_select(
                       std::move(*sel_prep), sel_batched,
-                      std::move(sel_batched_sub))
+                      std::move(sel_batched_sub),
+                      pending_proposal_.selection.steps, &sampling_)
                 : verifier()->select(pending_proposal_.selection.steps,
                                      sampling_, program().position());
         verified = std::move(selected.verification);
@@ -11582,7 +11788,8 @@ private:
       auto draft_prep = cost.measure(RoundCostRecorder::draft, [&] {
         return draft()->prepare_propose(anchor_, verify_pos, k,
                                         draft_coupling_key(), true, false,
-                                        false, tokens_only);
+                                        false, tokens_only,
+                                        dflash_vocab_tier());
       });
       std::uint32_t qwen_cap = width;
       MetalIcbProfile *verify_icb = cost.measure(RoundCostRecorder::verify, [&] {
@@ -11799,7 +12006,8 @@ private:
       proposal = cost.measure(RoundCostRecorder::draft, [&] {
         return invoke_draft_propose(
             *draft(), anchor_, program().position(), k,
-            draft_coupling_key(), true, false, cpu_sel, tokens_only);
+            draft_coupling_key(), true, false, cpu_sel, tokens_only,
+            dflash_vocab_tier());
       });
       const double pt_flush0 = pt_on ? phase_timing::now_us() : 0.0;
       flush_in_flight_commit();
@@ -14228,8 +14436,52 @@ NativeBackend::advance_batch(std::span<BackendTask *const> tasks,
               return a.task->slot_ < b.task->slot_;
             });
 
+  const auto with_packed_page_pressure = [&](auto &&fn) -> decltype(fn()) {
+    for (;;) {
+      try {
+        return fn();
+      } catch (const std::overflow_error &error) {
+        bool evicted_any = false;
+        std::uint64_t pinned_after = 0;
+        if (std::string_view(error.what()) ==
+            "KV physical page pool exhausted") {
+          std::scoped_lock cache_lock(owner.prefix_cache_mutex);
+          evicted_any = owner.prefix_cache.evict_for_page_pressure(
+              std::nullopt, [&](std::size_t s) -> QwenForward & {
+                return owner.program_at(s);
+              });
+          pinned_after = owner.prefix_cache.pinned_count();
+          if (evicted_any) {
+            owner.refresh_prefix_uma_accounting_locked();
+          }
+        }
+        if (!evicted_any) {
+          throw;
+        }
+        owner.refresh_slot_kv_uma_accounting();
+        std::scoped_lock lock(stats_mutex_);
+        ++backend_stats_.prefix_evictions;
+        backend_stats_.prefix_pinned_entries = pinned_after;
+      }
+    }
+  };
+
   // 1. Batched DFlash2 draft proposal: packed [8*B, H] single-CB drafter +
   // shared target lm_head when >= 2 DFlash slots draft together!
+  const bool pt_on = phase_timing::enabled();
+  bool pt_had_packed_df = false;
+  double pt_pk_draft_wall_us = 0.0, pt_pk_draft_gpu_us = 0.0;
+  double pt_pk_draft_end_s = 0.0, pt_pk_draft_done_us = 0.0;
+  bool chained_packed_done = false;
+  double chained_wall_ms_total = 0.0;
+  double chained_verify_gpu_share_ms = 0.0;
+  GpuExecutionArbiter::Lease batch_arb_lease;
+  RoundCostRecorder::Clock::time_point batch_round_begin{};
+  MetalSubmission chained_forward_sub{};
+  MetalSubmission chained_select_sub{};
+  std::vector<QwenForwardResult> chained_packed_results;
+  std::vector<std::optional<TargetGpuPreparedSelect>> chained_sel_preps;
+  std::size_t chained_select_count = 0U;
   {
     std::vector<std::size_t> df_idxs;
     for (std::size_t s = 0; s < staged.size(); ++s) {
@@ -14239,11 +14491,353 @@ NativeBackend::advance_batch(std::span<BackendTask *const> tasks,
     const bool cpu_sel =
         owner.context.capabilities().profile.probe.apple_gpu_family < 9;
     const U32 df_ctx_cap = std::min<U32>(U32(options_.max_context), 1024U);
+    const std::uint32_t qwen4_packed_max_tokens =
+        (owner.config.hidden_size <= 2048 ||
+         (owner.config.is_qwen4_exp && owner.config.hidden_size == 2560 &&
+          owner.config.num_experts == 512))
+            ? 64U
+            : 24U;
+    std::uint32_t packed_chain_total_m = 0U;
+    bool can_chain_packed_spec =
+        !owner.disable_spec_chain && !owner.disable_packed_spec_chain &&
+        owner.slot_batch_enabled && !owner.shared_head &&
+        owner.draft != nullptr && owner.program != nullptr &&
+        owner.program->can_prepare_packed_verify_gpu_tokens() &&
+        (!owner.config.is_qwen4_exp || !qwen4_packed_batch_disabled()) &&
+        !cpu_sel && df_idxs.size() >= 2U && df_idxs.size() == staged.size() &&
+        8U * df_idxs.size() <= df_ctx_cap;
+    if (can_chain_packed_spec) {
+      for (std::size_t s : df_idxs) {
+        auto *task = staged[s].task;
+        const bool has_controls =
+            task->controls_ &&
+            (task->request_.sampling.has_penalties() ||
+             task->request_.grammar_constraint != nullptr ||
+             task->controls_->needs_intervention_within(task->pending_k_ + 1U));
+        if (outcomes[staged[s].index] || task->use_verify_parity_t1() ||
+            task->pending_prefill_ || !task->pending_verify_ ||
+            task->pending_mtp_verify_ || task->pending_k_ == 0U ||
+            task->pending_k_ > 7U ||
+            task->cancelled_->load(std::memory_order_acquire) ||
+            has_controls || task->verifier() == nullptr ||
+            !task->verifier()->can_enqueue_select(true) ||
+            (task->sampling_.temperature > 0.0F &&
+             task->sampling_.top_k > 64U)) {
+          can_chain_packed_spec = false;
+          break;
+        }
+        packed_chain_total_m += (task->pending_k_ + 1U);
+      }
+      if (packed_chain_total_m == 0U ||
+          packed_chain_total_m > qwen4_packed_max_tokens) {
+        can_chain_packed_spec = false;
+      }
+    }
+
+    if (can_chain_packed_spec) {
+      try {
+        const std::size_t B = df_idxs.size();
+        for (std::size_t s : df_idxs) {
+          auto *task = staged[s].task;
+          if ((task->program().feature_epoch() == 0U &&
+               task->has_pending_commit()) ||
+              (task->deferred_commit_icb_ != nullptr &&
+               (task->pending_draft_common_end_ != 0U ||
+                !task->draft()->can_fuse_context_update(
+                    task->program().position(), false)))) {
+            task->flush_in_flight_commit();
+          }
+        }
+        std::vector<MetalIcbProfile *> deferred_commits;
+        std::vector<NativeTask *> deferred_commit_tasks;
+        std::vector<bool> deferred_commit_other_timed;
+        for (std::size_t s : df_idxs) {
+          auto *task = staged[s].task;
+          if (task->deferred_commit_icb_ != nullptr) {
+            deferred_commits.push_back(
+                std::exchange(task->deferred_commit_icb_, nullptr));
+            deferred_commit_tasks.push_back(task);
+            deferred_commit_other_timed.push_back(
+                std::exchange(task->deferred_commit_other_timed_, false));
+          }
+        }
+
+        std::vector<DFlashPackedSlotSlice> df_slices;
+        df_slices.reserve(B);
+        std::vector<PackedVerifyGpuSlice> pv_slices;
+        pv_slices.reserve(B);
+        std::vector<std::size_t> slot_ids;
+        slot_ids.reserve(B);
+        for (std::size_t s : df_idxs) {
+          auto *task = staged[s].task;
+          const bool tokens_only = task->dflash_tokens_only();
+          df_slices.push_back(DFlashPackedSlotSlice{
+              .slot_draft = task->draft(),
+              .anchor = task->anchor_,
+              .context_tokens = task->program().position(),
+              .draft_tokens = task->pending_k_,
+              .sampling = task->draft_coupling_key(),
+              .tokens_only = tokens_only,
+              .vocab_tier = task->dflash_vocab_tier(),
+          });
+          pv_slices.push_back(PackedVerifyGpuSlice{
+              .slot_program = &task->program(),
+              .slot_index = U32(task->slot_),
+              .width = task->pending_k_ + 1U,
+              .sampling = task->sampling_,
+          });
+          slot_ids.push_back(task->slot_);
+        }
+
+        const double pt_d0 = pt_on ? phase_timing::now_us() : 0.0;
+        const auto chain_begin = RoundCostRecorder::Clock::now();
+        auto df_prep = owner.draft->prepare_propose_packed_batch(
+            df_slices, true, false);
+        std::optional<QwenPreparedPackedVerify> pv_prep;
+        struct PackedVerifyAbortGuard {
+          QwenForward *prog = nullptr;
+          std::optional<QwenPreparedPackedVerify> *prep = nullptr;
+          bool active = false;
+          ~PackedVerifyAbortGuard() {
+            if (active && prog && prep && prep->has_value()) {
+              prog->abort_packed_verify(std::move(**prep));
+              prep->reset();
+            }
+          }
+        } pv_guard{owner.program.get(), &pv_prep, false};
+
+        pv_prep = with_packed_page_pressure([&] {
+          return owner.program->prepare_packed_verify_gpu_tokens(pv_slices);
+        });
+        pv_guard.active = true;
+
+        auto *pbridge = owner.acquire_packed_spec_bridge(slot_ids);
+        bool all_icb_ready = (df_prep.icb != nullptr) &&
+                             (pv_prep->icb != nullptr) && (pbridge != nullptr) &&
+                             pbridge->profile.icb.has_value();
+        std::vector<std::optional<TargetGpuPreparedSelect>> sel_preps(B);
+        if (all_icb_ready) {
+          for (std::size_t k = 0; k < B; ++k) {
+            auto *task = staged[df_idxs[k]].task;
+            const bool rejection = !df_slices[k].tokens_only;
+            const NativeQwenState::PackedDraftToVerifyHandoffParamsHost hp{
+                .slot_idx = std::uint32_t(k),
+                .row_offset = pv_prep->row_offsets[k],
+                .anchor = task->anchor_,
+                .width = pv_prep->widths[k],
+                .pad_begin =
+                    (k + 1U == B) ? pv_prep->total_m : pv_prep->capacity,
+                .qwen_capacity = pv_prep->capacity,
+                .vocab = std::uint32_t(owner.config.vocab_size),
+                .selector_top_k = pbridge->selector_top_k,
+                .max_proposal_k = pbridge->max_proposal_k[k],
+                .rejection = rejection ? 1U : 0U,
+                .pad0 = 0U,
+                .pad1 = 0U,
+            };
+            std::memcpy(pbridge->profile.parameter_data.data() +
+                            pbridge->slot_param_offsets[k],
+                        &hp, sizeof(hp));
+            sel_preps[k] = task->verifier()->prepare_select_gpu_proposals(
+                pv_prep->widths[k], task->sampling_, task->program().position(),
+                rejection, true);
+            if (!sel_preps[k]->icb) {
+              all_icb_ready = false;
+              break;
+            }
+          }
+        }
+
+        if (!all_icb_ready) {
+          pv_guard.active = false;
+          owner.program->abort_packed_verify(std::move(*pv_prep));
+          pv_prep.reset();
+          if (!deferred_commits.empty()) {
+            static_cast<void>(owner.context.replay_icb_batch(deferred_commits));
+          }
+          const auto draft_begin = RoundCostRecorder::Clock::now();
+          auto packed_df = owner.draft->finish_propose_packed_batch(
+              std::move(df_prep), false);
+          if (pt_on) {
+            pt_pk_draft_done_us = phase_timing::now_us();
+            pt_pk_draft_wall_us = pt_pk_draft_done_us - pt_d0;
+            pt_pk_draft_gpu_us =
+                phase_timing::gpu_timing_us(packed_df.submission.timing);
+            pt_pk_draft_end_s = packed_df.submission.timing.gpu_end_s;
+            pt_had_packed_df = true;
+          }
+          const double draft_wall =
+              RoundCostRecorder::milliseconds(draft_begin) / double(B);
+          for (std::size_t k = 0; k < B; ++k) {
+            auto *task = staged[df_idxs[k]].task;
+            if (task->pending_cost_)
+              task->pending_cost_->add_draft(draft_wall);
+            task->apply_draft_result(std::move(packed_df.slot_results[k]));
+          }
+        } else {
+          pbridge->profile.parameters.write("step",
+                                            pbridge->profile.parameter_data);
+          std::vector<MetalIcbProfile *> chain_icbs;
+          chain_icbs.reserve(deferred_commits.size() + 3U + B);
+          for (auto *dc : deferred_commits) {
+            chain_icbs.push_back(dc);
+          }
+          chain_icbs.push_back(df_prep.icb);
+          chain_icbs.push_back(&(*pbridge->profile.icb));
+          chain_icbs.push_back(pv_prep->icb);
+          for (std::size_t k = 0; k < B; ++k) {
+            chain_icbs.push_back(sel_preps[k]->icb);
+          }
+
+          if (owner.gpu_arbiter != nullptr &&
+              owner.gpu_arbiter_client_id != 0U) {
+            batch_arb_lease = owner.gpu_arbiter->acquire(
+                owner.gpu_arbiter_client_id, GpuWorkTier::Decode,
+                owner.scheduler.ema_decode_round_ms);
+          }
+          batch_round_begin = chain_begin;
+          const double pt_sub0 = pt_on ? phase_timing::now_us() : 0.0;
+          MetalSubmission chain_sub = owner.context.replay_icb_batch(chain_icbs);
+          const double pt_sub1 = pt_on ? phase_timing::now_us() : 0.0;
+          flush_all_in_flight_commits();
+
+          const double total_gpu_ms = chain_sub.timing.gpu_ms;
+          const double commit_gpu_share =
+              (!deferred_commits.empty() && total_gpu_ms > 0.0)
+                  ? std::min(0.20, total_gpu_ms * 0.03)
+                  : 0.0;
+          if (!deferred_commits.empty()) {
+            const double per_dc =
+                commit_gpu_share / double(deferred_commits.size());
+            for (std::size_t dc_i = 0; dc_i < deferred_commit_tasks.size();
+                 ++dc_i) {
+              auto *dc_task = deferred_commit_tasks[dc_i];
+              if (pt_on) {
+                dc_task->pt_.add(phase_timing::sp_commit_gpu, per_dc * 1000.0);
+              }
+              std::scoped_lock lock(stats_mutex_);
+              backend_stats_.spec_commit_gpu_ms += per_dc;
+              if (deferred_commit_other_timed[dc_i] && total_gpu_ms > 0.0) {
+                ++backend_stats_.spec_gpu_timed_rounds;
+              }
+            }
+          }
+          const double avail_gpu_ms =
+              std::max(0.0, total_gpu_ms - commit_gpu_share);
+          const double est_draft_gpu_ms =
+              owner.spec_controller.ema_draft_base_ms() + 0.05 * double(B) +
+              0.02 * double(packed_chain_total_m);
+          const double draft_gpu_share =
+              avail_gpu_ms > 0.0
+                  ? std::min(est_draft_gpu_ms, avail_gpu_ms * 0.45)
+                  : 0.0;
+          const double select_gpu_share =
+              avail_gpu_ms > 0.0
+                  ? std::min(0.06 * double(B),
+                             (avail_gpu_ms - draft_gpu_share) * 0.08)
+                  : 0.0;
+          const double verify_gpu_share = std::max(
+              0.0, avail_gpu_ms - draft_gpu_share - select_gpu_share);
+
+          MetalSubmission draft_sub = chain_sub;
+          draft_sub.timing.gpu_ms = draft_gpu_share;
+          auto packed_df = owner.draft->finish_propose_packed_batch(
+              std::move(df_prep), /*already_executed=*/true, draft_sub);
+          if (packed_df.slot_results.size() != B)
+            throw std::logic_error("packed DFlash draft result count mismatch");
+
+          const double total_chain_wall_ms =
+              RoundCostRecorder::milliseconds(chain_begin);
+          const double sub_wall_ms =
+              pt_on ? ((pt_sub1 - pt_sub0) * 1e-3) : total_chain_wall_ms;
+          const double wall_share = sub_wall_ms / double(B);
+          const double draft_frac =
+              (avail_gpu_ms > 0.0) ? (draft_gpu_share / avail_gpu_ms) : 0.15;
+          const double select_frac =
+              (avail_gpu_ms > 0.0) ? (select_gpu_share / avail_gpu_ms) : 0.05;
+          const double verify_frac =
+              std::max(0.0, 1.0 - draft_frac - select_frac);
+
+          const bool any_df_fallback = std::any_of(
+              packed_df.slot_results.begin(), packed_df.slot_results.end(),
+              [](const DFlash2DraftResult &r) {
+                return r.compact_cpu_fallback;
+              });
+          if (any_df_fallback) {
+            pv_guard.active = false;
+            owner.program->abort_packed_verify(std::move(*pv_prep));
+            pv_prep.reset();
+            if (pt_on) {
+              pt_pk_draft_done_us = pt_sub1;
+              pt_pk_draft_wall_us = (pt_sub1 - pt_d0) * draft_frac;
+              pt_pk_draft_gpu_us = draft_gpu_share * 1000.0;
+              pt_pk_draft_end_s = chain_sub.timing.gpu_end_s;
+              pt_had_packed_df = true;
+            }
+            for (std::size_t k = 0; k < B; ++k) {
+              auto *task = staged[df_idxs[k]].task;
+              if (task->pending_cost_)
+                task->pending_cost_->add_draft(wall_share * draft_frac);
+              task->apply_draft_result(std::move(packed_df.slot_results[k]));
+            }
+          } else {
+            pv_guard.active = false;
+            MetalSubmission ver_sub = chain_sub;
+            ver_sub.timing.gpu_ms = verify_gpu_share;
+            auto packed_verify_out =
+                owner.program->finish_prepared_packed_verify(
+                    std::move(*pv_prep), ver_sub);
+            pv_prep.reset();
+
+            for (std::size_t k = 0; k < B; ++k) {
+              auto *task = staged[df_idxs[k]].task;
+              if (task->pending_cost_) {
+                task->pending_cost_->add_draft(wall_share * draft_frac);
+                task->pending_cost_->add_verify(wall_share * verify_frac);
+                task->pending_cost_->add_select(wall_share * select_frac);
+              }
+              task->apply_draft_result(std::move(packed_df.slot_results[k]));
+              if (pt_on) {
+                task->pt_.add(phase_timing::sp_packed_draft_wall,
+                              (pt_sub1 - pt_sub0) * draft_frac);
+                task->pt_.add(phase_timing::sp_packed_draft_gpu,
+                              draft_gpu_share * 1000.0);
+                task->pt_.add(phase_timing::sp_packed_host_gap, 0.0);
+                task->pt_.add(phase_timing::sp_packed_verify_gpu,
+                              verify_gpu_share * 1000.0);
+                task->pt_.add(phase_timing::sp_packed_select_gpu,
+                              select_gpu_share * 1000.0);
+              }
+            }
+
+            chained_forward_sub = ver_sub;
+            chained_select_sub = chain_sub;
+            chained_select_sub.timing.gpu_ms = select_gpu_share;
+            chained_select_sub.timing.wall_ms = sub_wall_ms * select_frac;
+            chained_packed_results = std::move(packed_verify_out.slot_results);
+            chained_sel_preps = std::move(sel_preps);
+            chained_select_count = B;
+            chained_wall_ms_total = total_chain_wall_ms;
+            chained_verify_gpu_share_ms = verify_gpu_share / double(B);
+            chained_packed_done = true;
+          }
+        }
+      } catch (const std::exception &error) {
+        for (std::size_t s : df_idxs) {
+          outcomes[staged[s].index] =
+              ExecutionResult{.kind = EventKind::failed,
+                              .finish_reason = "error",
+                              .error = error.what()};
+        }
+      }
+    }
+
     const bool any_df_verify_parity = std::any_of(
         df_idxs.begin(), df_idxs.end(),
         [&](std::size_t s) { return staged[s].task->use_verify_parity_t1(); });
-    if (df_idxs.size() >= 2U && owner.draft != nullptr &&
-        !any_df_verify_parity && 8U * df_idxs.size() <= df_ctx_cap) {
+    if (!can_chain_packed_spec && df_idxs.size() >= 2U &&
+        owner.draft != nullptr && !any_df_verify_parity &&
+        8U * df_idxs.size() <= df_ctx_cap) {
       try {
         std::vector<DFlashPackedSlotSlice> df_slices;
         df_slices.reserve(df_idxs.size());
@@ -14257,11 +14851,20 @@ NativeBackend::advance_batch(std::span<BackendTask *const> tasks,
               .draft_tokens = task->pending_k_,
               .sampling = task->draft_coupling_key(),
               .tokens_only = tokens_only,
+              .vocab_tier = task->dflash_vocab_tier(),
           });
         }
         const auto draft_begin = RoundCostRecorder::Clock::now();
+        const double pt_d0 = pt_on ? phase_timing::now_us() : 0.0;
         auto packed_df =
             owner.draft->propose_packed_batch(df_slices, true, cpu_sel);
+        if (pt_on) {
+          pt_pk_draft_done_us = phase_timing::now_us();
+          pt_pk_draft_wall_us = pt_pk_draft_done_us - pt_d0;
+          pt_pk_draft_gpu_us = phase_timing::gpu_timing_us(packed_df.submission.timing);
+          pt_pk_draft_end_s = packed_df.submission.timing.gpu_end_s;
+          pt_had_packed_df = true;
+        }
         const double draft_wall = RoundCostRecorder::milliseconds(draft_begin) /
                                   double(df_idxs.size());
         if (packed_df.slot_results.size() != df_idxs.size())
@@ -14280,7 +14883,7 @@ NativeBackend::advance_batch(std::span<BackendTask *const> tasks,
                               .error = error.what()};
         }
       }
-    } else if (df_idxs.size() >= 2U) {
+    } else if (!can_chain_packed_spec && df_idxs.size() >= 2U) {
       std::vector<std::optional<DFlashPreparedProposal>> preps(df_idxs.size());
       std::vector<MetalIcbProfile *> draft_icbs;
       std::vector<std::size_t> draft_icb_pos;
@@ -14292,7 +14895,7 @@ NativeBackend::advance_batch(std::span<BackendTask *const> tasks,
             return invoke_draft_prepare_propose(
                 *task->draft(), task->anchor_, task->program().position(),
                 task->pending_k_, task->draft_coupling_key(), true, false,
-                cpu_sel, tokens_only);
+                cpu_sel, tokens_only, task->dflash_vocab_tier());
           });
           if (preps[k]->icb) {
             draft_icbs.push_back(preps[k]->icb);
@@ -14346,7 +14949,7 @@ NativeBackend::advance_batch(std::span<BackendTask *const> tasks,
           return invoke_draft_propose(
               *task->draft(), task->anchor_, task->program().position(),
               task->pending_k_, task->draft_coupling_key(), true, false,
-              cpu_sel, tokens_only);
+              cpu_sel, tokens_only, task->dflash_vocab_tier());
         });
         task->apply_draft_result(std::move(res));
       } catch (const std::exception &error) {
@@ -14491,7 +15094,9 @@ NativeBackend::advance_batch(std::span<BackendTask *const> tasks,
     }
   }
 
-  flush_all_in_flight_commits();
+  if (!chained_packed_done) {
+    flush_all_in_flight_commits();
+  }
 
   struct PendingItem {
     std::size_t index = 0;
@@ -14524,13 +15129,14 @@ NativeBackend::advance_batch(std::span<BackendTask *const> tasks,
     prefill_step_done |= std::ranges::any_of(pending, [](const auto &item) {
       return item.task->pending_prefill_;
     });
-    GpuExecutionArbiter::Lease batch_arb_lease;
-    if (owner.gpu_arbiter != nullptr && owner.gpu_arbiter_client_id != 0U) {
-      batch_arb_lease = owner.gpu_arbiter->acquire(
-          owner.gpu_arbiter_client_id, GpuWorkTier::Decode,
-          owner.scheduler.ema_decode_round_ms);
+    if (!chained_packed_done) {
+      if (owner.gpu_arbiter != nullptr && owner.gpu_arbiter_client_id != 0U) {
+        batch_arb_lease = owner.gpu_arbiter->acquire(
+            owner.gpu_arbiter_client_id, GpuWorkTier::Decode,
+            owner.scheduler.ema_decode_round_ms);
+      }
+      batch_round_begin = RoundCostRecorder::Clock::now();
     }
-    const auto batch_round_begin = RoundCostRecorder::Clock::now();
     try {
       const bool any_verify_parity = std::any_of(
           pending.begin(), pending.end(), [](const PendingItem &item) {
@@ -14553,11 +15159,12 @@ NativeBackend::advance_batch(std::span<BackendTask *const> tasks,
                                                           : (n == 1U);
                       });
       const bool use_packed_batch =
-          !any_verify_parity && owner.slot_batch_enabled &&
-          pending.size() >= 2 && !owner.shared_head &&
-          (owner.config.is_qwen4_exp
-               ? (!qwen4_packed_batch_disabled() && qwen4_slices_eligible)
-               : (all_verify || none_verify));
+          chained_packed_done ||
+          (!any_verify_parity && owner.slot_batch_enabled &&
+           pending.size() >= 2 && !owner.shared_head &&
+           (owner.config.is_qwen4_exp
+                ? (!qwen4_packed_batch_disabled() && qwen4_slices_eligible)
+                : (all_verify || none_verify)));
       MetalSubmission forward;
       MetalSubmission projection;
       bool fused_sampled = false;
@@ -14566,68 +15173,70 @@ NativeBackend::advance_batch(std::span<BackendTask *const> tasks,
       const auto shared_verify_begin = RoundCostRecorder::Clock::now();
 
       if (use_packed_batch) {
-        std::vector<PackedSlotSlice> slices;
-        slices.reserve(pending.size());
-        for (auto &item : pending) {
-          slices.push_back(PackedSlotSlice{
-              .slot_program = &item.task->program(),
-              .slot_index = U32(item.task->slot_),
-              .tokens = item.task->pending_input_,
-              .sampling = item.task->sampling_,
-              .verify = item.task->pending_verify_,
-          });
-        }
-        const bool any_prefill_wants_save = std::any_of(
-            pending.begin(), pending.end(), [](const PendingItem &item) {
-              return item.task->pending_prefill_ &&
-                     item.task->should_save_prefix();
+        if (chained_packed_done) {
+          forward = std::move(chained_forward_sub);
+          if (chained_packed_results.size() != pending.size())
+            throw std::logic_error("chained packed batch result count mismatch");
+          for (std::size_t p_i = 0; p_i < pending.size(); ++p_i)
+            pending[p_i].packed_result = std::move(chained_packed_results[p_i]);
+        } else {
+          std::vector<PackedSlotSlice> slices;
+          slices.reserve(pending.size());
+          for (auto &item : pending) {
+            slices.push_back(PackedSlotSlice{
+                .slot_program = &item.task->program(),
+                .slot_index = U32(item.task->slot_),
+                .tokens = item.task->pending_input_,
+                .sampling = item.task->sampling_,
+                .verify = item.task->pending_verify_,
             });
-        const bool can_fuse_sample =
-            none_verify && !any_cancelled && !any_prefill_wants_save;
-        const bool scatter_slot_logits =
-            !none_verify || any_prefill_wants_save ||
-            !(owner.coupled_batch_sampler &&
-              owner.coupled_batch_sampler->can_sample_contiguous());
-        auto packed_out = [&] {
-          for (;;) {
-            try {
-              return invoke_packed_batch_maybe_sample(
-                  *owner.program, slices, true, can_fuse_sample,
-                  scatter_slot_logits, fused_sampled);
-            } catch (const std::overflow_error &error) {
-              bool evicted_any = false;
-              std::uint64_t pinned_after = 0;
-              if (std::string_view(error.what()) ==
-                  "KV physical page pool exhausted") {
-                std::scoped_lock cache_lock(owner.prefix_cache_mutex);
-                evicted_any = owner.prefix_cache.evict_for_page_pressure(
-                    std::nullopt, [&](std::size_t s) -> QwenForward & {
-                      return owner.program_at(s);
-                    });
-                pinned_after = owner.prefix_cache.pinned_count();
-                if (evicted_any) {
-                  owner.refresh_prefix_uma_accounting_locked();
-                }
+          }
+          const bool any_prefill_wants_save = std::any_of(
+              pending.begin(), pending.end(), [](const PendingItem &item) {
+                return item.task->pending_prefill_ &&
+                       item.task->should_save_prefix();
+              });
+          const bool can_fuse_sample =
+              none_verify && !any_cancelled && !any_prefill_wants_save;
+          const bool scatter_slot_logits =
+              !none_verify || any_prefill_wants_save ||
+              !(owner.coupled_batch_sampler &&
+                owner.coupled_batch_sampler->can_sample_contiguous());
+          const double pt_v0 = pt_on ? phase_timing::now_us() : 0.0;
+          auto packed_out = with_packed_page_pressure([&] {
+            return invoke_packed_batch_maybe_sample(
+                *owner.program, slices, true, can_fuse_sample,
+                scatter_slot_logits, fused_sampled);
+          });
+          forward = std::move(packed_out.submission);
+          if (pt_on && !none_verify) {
+            const auto &vt = forward.timing;
+            const double verify_gpu_us = phase_timing::gpu_timing_us(vt);
+            const double gap_us =
+                (pt_had_packed_df && vt.gpu_start_s > 0.0 &&
+                 pt_pk_draft_end_s > 0.0 && vt.gpu_start_s >= pt_pk_draft_end_s)
+                    ? (vt.gpu_start_s - pt_pk_draft_end_s) * 1e6
+                    : (pt_v0 - pt_pk_draft_done_us);
+            for (auto &item : pending) {
+              if (!item.task->pending_verify_)
+                continue;
+              if (pt_had_packed_df) {
+                item.task->pt_.add(phase_timing::sp_packed_draft_wall, pt_pk_draft_wall_us);
+                item.task->pt_.add(phase_timing::sp_packed_draft_gpu, pt_pk_draft_gpu_us);
+                item.task->pt_.add(phase_timing::sp_packed_host_gap, gap_us);
               }
-              if (!evicted_any) {
-                throw;
-              }
-              owner.refresh_slot_kv_uma_accounting();
-              std::scoped_lock lock(stats_mutex_);
-              ++backend_stats_.prefix_evictions;
-              backend_stats_.prefix_pinned_entries = pinned_after;
+              item.task->pt_.add(phase_timing::sp_packed_verify_gpu, verify_gpu_us);
             }
           }
-        }();
-        forward = std::move(packed_out.submission);
-        if (packed_out.slot_results.size() != pending.size())
-          throw std::logic_error("packed batch result count mismatch");
-        if (fused_sampled) {
-          fused_sample_read_bytes = packed_sampling_host_read_bytes(packed_out);
-          fused_compact_fallback_rows = packed_compact_fallback_rows(packed_out);
+          if (packed_out.slot_results.size() != pending.size())
+            throw std::logic_error("packed batch result count mismatch");
+          if (fused_sampled) {
+            fused_sample_read_bytes = packed_sampling_host_read_bytes(packed_out);
+            fused_compact_fallback_rows = packed_compact_fallback_rows(packed_out);
+          }
+          for (std::size_t p_i = 0; p_i < pending.size(); ++p_i)
+            pending[p_i].packed_result = std::move(packed_out.slot_results[p_i]);
         }
-        for (std::size_t p_i = 0; p_i < pending.size(); ++p_i)
-          pending[p_i].packed_result = std::move(packed_out.slot_results[p_i]);
         const bool is_mixed_packed =
             (!all_verify && !none_verify) ||
             std::adjacent_find(
@@ -14701,12 +15310,16 @@ NativeBackend::advance_batch(std::span<BackendTask *const> tasks,
       if (!pending.empty()) {
         // Divide shared verify wall & GPU ms across active batch rows.
         const double shared_batch_wall_total =
-            RoundCostRecorder::milliseconds(shared_verify_begin);
+            chained_packed_done
+                ? chained_wall_ms_total
+                : RoundCostRecorder::milliseconds(shared_verify_begin);
         const double shared_verify_wall =
             shared_batch_wall_total / double(pending.size());
         const double verify_gpu_share_ms =
-            (forward.timing.gpu_ms + projection.timing.gpu_ms) /
-            double(pending.size());
+            chained_packed_done
+                ? chained_verify_gpu_share_ms
+                : ((forward.timing.gpu_ms + projection.timing.gpu_ms) /
+                   double(pending.size()));
         if (trace_native_requests() && all_verify) {
           const auto rounds = pending.front().task->request_stats_.spec_rounds;
           if (rounds == 0 || rounds == 16) {
@@ -14720,9 +15333,11 @@ NativeBackend::advance_batch(std::span<BackendTask *const> tasks,
                          forward.timing.gpu_ms + projection.timing.gpu_ms);
           }
         }
-        for (auto &item : pending) {
-          if (item.task->pending_cost_)
-            item.task->pending_cost_->add_verify(shared_verify_wall);
+        if (!chained_packed_done) {
+          for (auto &item : pending) {
+            if (item.task->pending_cost_)
+              item.task->pending_cost_->add_verify(shared_verify_wall);
+          }
         }
 
         BatchSampleParams params{};
@@ -14860,7 +15475,9 @@ NativeBackend::advance_batch(std::span<BackendTask *const> tasks,
             if (outcomes[item.index])
               continue;
             std::optional<TargetGpuPreparedSelect> sp;
-            if (auto *ver = item.task->verifier()) {
+            if (chained_packed_done) {
+              sp = std::move(chained_sel_preps[p_idx]);
+            } else if (auto *ver = item.task->verifier()) {
               sp = ver->prepare_select(
                   item.task->pending_proposal_.selection.steps,
                   item.task->sampling_, item.task->program().position(), true);
@@ -14881,18 +15498,31 @@ NativeBackend::advance_batch(std::span<BackendTask *const> tasks,
           }
         }
 
-        MetalSubmission batched_select_sub;
-        const bool did_batch_select = select_icbs.size() >= 2U;
-        if (did_batch_select) {
+        MetalSubmission batched_select_sub =
+            chained_packed_done ? std::move(chained_select_sub)
+                                : MetalSubmission{};
+        const bool did_batch_select =
+            chained_packed_done || (select_icbs.size() >= 2U);
+        const std::size_t select_batch_count =
+            chained_packed_done ? chained_select_count : select_icbs.size();
+        if (!chained_packed_done && did_batch_select) {
           try {
             const auto sel_begin = RoundCostRecorder::Clock::now();
             batched_select_sub = owner.context.replay_icb_batch(select_icbs);
             const double sel_wall = RoundCostRecorder::milliseconds(sel_begin) /
                                     double(select_icbs.size());
+            const double sel_gpu_us =
+                pt_on ? phase_timing::gpu_timing_us(batched_select_sub.timing)
+                      : 0.0;
             for (auto &ss : staged_selects) {
               auto &item = pending[ss.pending_idx];
-              if (ss.sel_prep && ss.sel_prep->icb && item.task->pending_cost_)
-                item.task->pending_cost_->add_select(sel_wall);
+              if (ss.sel_prep && ss.sel_prep->icb) {
+                if (item.task->pending_cost_)
+                  item.task->pending_cost_->add_select(sel_wall);
+                if (pt_on)
+                  item.task->pt_.add(phase_timing::sp_packed_select_gpu,
+                                     sel_gpu_us);
+              }
             }
           } catch (const std::exception &error) {
             for (auto &ss : staged_selects) {
@@ -14922,10 +15552,10 @@ NativeBackend::advance_batch(std::span<BackendTask *const> tasks,
             const bool sel_batched =
                 did_batch_select && ss.sel_prep && (ss.sel_prep->icb != nullptr);
             MetalSubmission per_sel_sub = batched_select_sub;
-            if (sel_batched) {
-              per_sel_sub.timing.gpu_ms /= double(select_icbs.size());
-              per_sel_sub.timing.wall_ms /= double(select_icbs.size());
-              per_sel_sub.dispatch_count /= select_icbs.size();
+            if (sel_batched && select_batch_count > 0U) {
+              per_sel_sub.timing.gpu_ms /= double(select_batch_count);
+              per_sel_sub.timing.wall_ms /= double(select_batch_count);
+              per_sel_sub.dispatch_count /= select_batch_count;
             }
             NativeTask::PreparedCommit pc;
             outcomes[item.index] =

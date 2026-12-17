@@ -3184,6 +3184,382 @@ kernel void qwen4_index_select_u32(
       lane, sg);
 }
 
+// Stage 4C: 128K-1M (active_blocks > 32768) 4-Pass Sharded Histogram Top-K Selector.
+// Preserves 100% bit-exact ordering & descending block-ID tie-breaking with
+// `qwen4_index_select_u32` (<= 8.1 KiB TG SRAM, 0 B register spill).
+struct QsaShardSelectCfg {
+  uint num_shards;
+  uint cand_cap;
+  uint pad0;
+  uint pad1;
+};
+
+constant constexpr uint kQsaShardHistBins = 2048u;
+
+// Pass 1: Parallel sharded 2048-bin (top 11 bits) histogram with vectorized 0-skip.
+[[max_total_threads_per_threadgroup(256)]]
+kernel void qwen4_index_select_shard_hist(
+    device atomic_uint *scores_u32, device uint *shard_hist,
+    constant QsaParams &p, constant QsaShardSelectCfg &sc,
+    uint tid [[thread_index_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]],
+    uint3 g [[threadgroup_position_in_grid]]) {
+  const uint t = g.y;
+  const uint s = g.x;
+  const uint S = max(1u, sc.num_shards);
+  const uint count = (p.start + t + 1u) / p.ratio;
+  if (t >= p.rows || s >= S || count <= p.topk)
+    return;
+
+  const uint max_blocks_clean = p.max_blocks & 0x7FFFFFFFu;
+  device atomic_uint *row_u32 = scores_u32 + ulong(t) * max_blocks_clean;
+
+  threadgroup atomic_uint tg_hist[kQsaShardHistBins];
+  for (uint i = tid; i < kQsaShardHistBins; i += 256u) {
+    atomic_store_explicit(&tg_hist[i], 0u, memory_order_relaxed);
+  }
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+
+  const uint count4 = count >> 2u;
+  const uint s_begin = ((count4 * s) / S) << 2u;
+  const uint s_end =
+      (s + 1u == S) ? count : (((count4 * (s + 1u)) / S) << 2u);
+
+  uint local_zero = 0u;
+  for (uint b = s_begin + tid * 4u; b < s_end; b += 1024u) {
+    const uint4 kv = qsa_index_load_u4_atomic(row_u32, b, s_end);
+    if (b + 4u <= s_end) {
+      if (kv.x == 0u) ++local_zero; else atomic_fetch_add_explicit(&tg_hist[kv.x >> 21u], 1u, memory_order_relaxed);
+      if (kv.y == 0u) ++local_zero; else atomic_fetch_add_explicit(&tg_hist[kv.y >> 21u], 1u, memory_order_relaxed);
+      if (kv.z == 0u) ++local_zero; else atomic_fetch_add_explicit(&tg_hist[kv.z >> 21u], 1u, memory_order_relaxed);
+      if (kv.w == 0u) ++local_zero; else atomic_fetch_add_explicit(&tg_hist[kv.w >> 21u], 1u, memory_order_relaxed);
+    } else {
+      if (b + 0u < s_end) { if (kv.x == 0u) ++local_zero; else atomic_fetch_add_explicit(&tg_hist[kv.x >> 21u], 1u, memory_order_relaxed); }
+      if (b + 1u < s_end) { if (kv.y == 0u) ++local_zero; else atomic_fetch_add_explicit(&tg_hist[kv.y >> 21u], 1u, memory_order_relaxed); }
+      if (b + 2u < s_end) { if (kv.z == 0u) ++local_zero; else atomic_fetch_add_explicit(&tg_hist[kv.z >> 21u], 1u, memory_order_relaxed); }
+      if (b + 3u < s_end) { if (kv.w == 0u) ++local_zero; else atomic_fetch_add_explicit(&tg_hist[kv.w >> 21u], 1u, memory_order_relaxed); }
+    }
+  }
+  const uint sg_z = simd_sum(local_zero);
+  if (lane == 0u && sg_z != 0u) {
+    atomic_fetch_add_explicit(&tg_hist[0], sg_z, memory_order_relaxed);
+  }
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+
+  const ulong out_base = (ulong(t) * ulong(S) + ulong(s)) * kQsaShardHistBins;
+  for (uint i = tid; i < kQsaShardHistBins; i += 256u) {
+    shard_hist[out_base + i] =
+        atomic_load_explicit(&tg_hist[i], memory_order_relaxed);
+  }
+}
+
+// Pass 2: Single-TG descending scan across 2048 bins to find thr_bin & overflow flag.
+[[max_total_threads_per_threadgroup(256)]]
+kernel void qwen4_index_select_shard_thresh(
+    device const uint *shard_hist, device uint *shard_meta,
+    device atomic_uint *shard_cand_cnt, constant QsaParams &p,
+    constant QsaShardSelectCfg &sc, uint tid [[thread_index_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]],
+    uint sg [[simdgroup_index_in_threadgroup]],
+    uint3 g [[threadgroup_position_in_grid]]) {
+  const uint t = g.y;
+  const uint count = (p.start + t + 1u) / p.ratio;
+  if (t >= p.rows || count <= p.topk)
+    return;
+
+  const uint S = max(1u, sc.num_shards);
+  const ulong row_hist_base = ulong(t) * ulong(S) * kQsaShardHistBins;
+
+  threadgroup uint sg_totals[8];
+  threadgroup uint sg_offsets[8];
+  threadgroup uint tg_res[4];
+  if (tid < 4u)
+    tg_res[tid] = 0u;
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+
+  uint cum_above = 0u;
+  for (uint chunk = 0u; chunk < 8u; ++chunk) {
+    const uint bin = (kQsaShardHistBins - 1u) - (chunk * 256u + tid);
+    uint c = 0u;
+    for (uint s = 0u; s < S; ++s) {
+      c += shard_hist[row_hist_base + ulong(s) * kQsaShardHistBins + bin];
+    }
+    const uint sg_incl = simd_prefix_inclusive_sum(c);
+    if (lane == 31u)
+      sg_totals[sg] = sg_incl;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    if (sg == 0u) {
+      const uint sv = (lane < 8u) ? sg_totals[lane] : 0u;
+      const uint so = simd_prefix_exclusive_sum(sv);
+      if (lane < 8u)
+        sg_offsets[lane] = so;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    const uint chunk_tot = sg_offsets[7] + sg_totals[7];
+    if (cum_above + chunk_tot >= p.topk) {
+      const uint rem_target = p.topk - cum_above;
+      const uint incl = sg_offsets[sg] + sg_incl;
+      const uint excl = incl - c;
+      if (excl < rem_target && rem_target <= incl) {
+        const uint gt_cnt = cum_above + excl;
+        const uint tot_cand = gt_cnt + c;
+        tg_res[0] = bin;
+        tg_res[1] = gt_cnt;
+        tg_res[2] = c;
+        tg_res[3] = (tot_cand > sc.cand_cap) ? 1u : 0u;
+      }
+      threadgroup_barrier(mem_flags::mem_threadgroup);
+      break;
+    }
+    cum_above += chunk_tot;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+  }
+
+  if (tid < 4u) {
+    shard_meta[ulong(t) * 4u + tid] = tg_res[tid];
+  }
+  if (tid == 0u) {
+    atomic_store_explicit(&shard_cand_cnt[t], 0u, memory_order_relaxed);
+  }
+}
+
+// Pass 3: Parallel sharded SG-compacted candidate collection (`bin >= thr_bin`).
+[[max_total_threads_per_threadgroup(256)]]
+kernel void qwen4_index_select_shard_collect(
+    device atomic_uint *scores_u32, device const uint *shard_meta,
+    device atomic_uint *shard_cand_cnt, device uint *cand_scores,
+    device uint *cand_ids, constant QsaParams &p,
+    constant QsaShardSelectCfg &sc, uint tid [[thread_index_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]],
+    uint3 g [[threadgroup_position_in_grid]]) {
+  const uint t = g.y;
+  const uint s = g.x;
+  const uint S = max(1u, sc.num_shards);
+  const uint count = (p.start + t + 1u) / p.ratio;
+  if (t >= p.rows || s >= S || count <= p.topk)
+    return;
+
+  const uint thr_bin = shard_meta[ulong(t) * 4u + 0u];
+  const uint overflow = shard_meta[ulong(t) * 4u + 3u];
+  if (overflow != 0u)
+    return;
+
+  const uint max_blocks_clean = p.max_blocks & 0x7FFFFFFFu;
+  device atomic_uint *row_u32 = scores_u32 + ulong(t) * max_blocks_clean;
+  const uint cand_cap = sc.cand_cap;
+  const ulong row_cand_base = ulong(t) * ulong(cand_cap);
+
+  const uint count4 = count >> 2u;
+  const uint s_begin = ((count4 * s) / S) << 2u;
+  const uint s_end =
+      (s + 1u == S) ? count : (((count4 * (s + 1u)) / S) << 2u);
+
+  for (uint b = s_begin + tid * 4u; b < s_end; b += 1024u) {
+    const uint4 kv = qsa_index_load_u4_atomic(row_u32, b, s_end);
+    const bool m0 = (b + 0u < s_end) && ((kv.x >> 21u) >= thr_bin);
+    const bool m1 = (b + 1u < s_end) && ((kv.y >> 21u) >= thr_bin);
+    const bool m2 = (b + 2u < s_end) && ((kv.z >> 21u) >= thr_bin);
+    const bool m3 = (b + 3u < s_end) && ((kv.w >> 21u) >= thr_bin);
+    const uint n_hit = uint(m0) + uint(m1) + uint(m2) + uint(m3);
+    const uint sg_tot = simd_sum(n_hit);
+    if (sg_tot > 0u) {
+      const uint sg_off = simd_prefix_exclusive_sum(n_hit);
+      uint sg_base = 0u;
+      if (lane == 0u) {
+        sg_base = atomic_fetch_add_explicit(&shard_cand_cnt[t], sg_tot,
+                                            memory_order_relaxed);
+      }
+      sg_base = simd_broadcast_first(sg_base);
+      uint cursor = sg_base + sg_off;
+      if (m0) {
+        if (cursor < cand_cap) {
+          cand_scores[row_cand_base + cursor] = kv.x;
+          cand_ids[row_cand_base + cursor] = b + 0u;
+        }
+        ++cursor;
+      }
+      if (m1) {
+        if (cursor < cand_cap) {
+          cand_scores[row_cand_base + cursor] = kv.y;
+          cand_ids[row_cand_base + cursor] = b + 1u;
+        }
+        ++cursor;
+      }
+      if (m2) {
+        if (cursor < cand_cap) {
+          cand_scores[row_cand_base + cursor] = kv.z;
+          cand_ids[row_cand_base + cursor] = b + 2u;
+        }
+        ++cursor;
+      }
+      if (m3) {
+        if (cursor < cand_cap) {
+          cand_scores[row_cand_base + cursor] = kv.w;
+          cand_ids[row_cand_base + cursor] = b + 3u;
+        }
+      }
+    }
+  }
+}
+
+// Pass 4: Exact candidate radix select + descending-ID tie-break + 256-thr bitonic sort
+// (with exact overflow fallback to `qsa_index_select_from_atomic_u32`).
+[[max_total_threads_per_threadgroup(256)]]
+kernel void qwen4_index_select_shard_finalize(
+    device atomic_uint *scores_u32, device uint *selected,
+    device const uint *shard_meta, device atomic_uint *shard_cand_cnt,
+    device const uint *cand_scores, device const uint *cand_ids,
+    constant QsaParams &p, constant QsaShardSelectCfg &sc,
+    uint tid [[thread_index_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]],
+    uint sg [[simdgroup_index_in_threadgroup]],
+    uint3 g [[threadgroup_position_in_grid]]) {
+  const uint t = g.y;
+  const uint count = (p.start + t + 1u) / p.ratio;
+  if (t >= p.rows || count <= p.topk)
+    return;
+
+  const uint max_blocks_clean = p.max_blocks & 0x7FFFFFFFu;
+  device atomic_uint *row_u32 = scores_u32 + ulong(t) * max_blocks_clean;
+  device uint *sel_out = selected + ulong(t) * p.topk;
+
+  threadgroup atomic_uint hist_banks[4][256];
+  threadgroup uint tg_cand_val[512];
+  threadgroup atomic_uint tg_cand_cnt;
+  threadgroup uint sg_totals[2][8];
+  threadgroup uint sg_offsets[2][8];
+  threadgroup uint tg_meta[6];
+
+  const uint overflow = shard_meta[ulong(t) * 4u + 3u];
+  const uint cand_n =
+      atomic_load_explicit(&shard_cand_cnt[t], memory_order_relaxed);
+  if (overflow != 0u || cand_n > sc.cand_cap || cand_n < p.topk) {
+    const bool use_fast_select = ((p.max_blocks & 0x80000000u) == 0u);
+    qsa_index_select_from_atomic_u32(
+        row_u32, sel_out, count, p.topk, use_fast_select, hist_banks,
+        tg_cand_val, tg_cand_cnt, sg_totals, sg_offsets, tg_meta, tid, lane,
+        sg);
+    return;
+  }
+
+  const ulong row_cand_base = ulong(t) * ulong(sc.cand_cap);
+  device const uint *c_scores = cand_scores + row_cand_base;
+  device const uint *c_ids = cand_ids + row_cand_base;
+
+  tg_cand_val[tid] = 0xFFFFFFFFu;
+  tg_cand_val[tid + 256u] = 0xFFFFFFFFu;
+
+  uint thr_key = 0u;
+  uint id_thr = 0u;
+  if (cand_n > p.topk) {
+    if (tid == 0u) {
+      tg_meta[1] = 0u;
+      tg_meta[2] = p.topk;
+      tg_meta[3] = 0u;
+      tg_meta[4] = 0u;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    // Exact 4-pass descending 8-bit radix on candidate scores.
+    for (uint pass = 0u; pass < 4u; ++pass) {
+      const uint shift = 24u - pass * 8u;
+      const uint prev_shift = shift + 8u;
+      const uint prev = tg_meta[1];
+      atomic_store_explicit(&hist_banks[0][tid], 0u, memory_order_relaxed);
+      threadgroup_barrier(mem_flags::mem_threadgroup);
+      for (uint idx = tid; idx < cand_n; idx += 256u) {
+        const uint key = c_scores[idx];
+        if (pass == 0u || (key >> prev_shift) == prev) {
+          atomic_fetch_add_explicit(&hist_banks[0][(key >> shift) & 255u], 1u,
+                                    memory_order_relaxed);
+        }
+      }
+      threadgroup_barrier(mem_flags::mem_threadgroup);
+      qsa_index_radix_scan_step(hist_banks, sg_totals, sg_offsets, tg_meta,
+                                false, prev, tid, lane, sg);
+    }
+
+    thr_key = tg_meta[1];
+    const uint rem_eq = tg_meta[2];
+    const uint cnt_eq = tg_meta[3];
+    if (cnt_eq > rem_eq) {
+      if (tid == 0u) {
+        tg_meta[1] = 0u;
+        tg_meta[2] = rem_eq;
+        tg_meta[3] = 0u;
+        tg_meta[4] = 0u;
+      }
+      threadgroup_barrier(mem_flags::mem_threadgroup);
+      for (uint pass = 0u; pass < 4u; ++pass) {
+        const uint shift = 24u - pass * 8u;
+        const uint prev_shift = shift + 8u;
+        const uint prev = tg_meta[1];
+        atomic_store_explicit(&hist_banks[0][tid], 0u, memory_order_relaxed);
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        for (uint idx = tid; idx < cand_n; idx += 256u) {
+          if (c_scores[idx] == thr_key) {
+            const uint bid = c_ids[idx];
+            if (pass == 0u || (bid >> prev_shift) == prev) {
+              atomic_fetch_add_explicit(&hist_banks[0][(bid >> shift) & 255u],
+                                        1u, memory_order_relaxed);
+            }
+          }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        qsa_index_radix_scan_step(hist_banks, sg_totals, sg_offsets, tg_meta,
+                                  false, prev, tid, lane, sg);
+      }
+      id_thr = tg_meta[1];
+    }
+  }
+
+  if (tid == 0u) {
+    atomic_store_explicit(&tg_cand_cnt, 0u, memory_order_relaxed);
+  }
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+
+  for (uint idx = tid; idx < cand_n; idx += 256u) {
+    const uint sc_val = c_scores[idx];
+    const uint bid = c_ids[idx];
+    const bool keep =
+        (cand_n == p.topk) || (sc_val > thr_key) ||
+        (sc_val == thr_key && bid >= id_thr);
+    if (keep) {
+      const uint pos =
+          atomic_fetch_add_explicit(&tg_cand_cnt, 1u, memory_order_relaxed);
+      if (pos < 512u) {
+        tg_cand_val[pos] = bid;
+      }
+    }
+  }
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+
+  // 256-thread in-place 512-element ascending Bitonic Sort.
+  for (uint k = 2u; k <= 512u; k <<= 1u) {
+    for (uint j = k >> 1u; j > 0u; j >>= 1u) {
+      const uint lo = (tid & ~(j - 1u)) * 2u + (tid & (j - 1u));
+      const uint hi = lo + j;
+      const bool asc = ((lo & k) == 0u);
+      const uint a = tg_cand_val[lo];
+      const uint b = tg_cand_val[hi];
+      if (asc ? (a > b) : (a < b)) {
+        tg_cand_val[lo] = b;
+        tg_cand_val[hi] = a;
+      }
+      threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+  }
+
+  if (tid < p.topk) {
+    sel_out[tid] = tg_cand_val[tid];
+  }
+  if (tid + 256u < p.topk) {
+    sel_out[tid + 256u] = tg_cand_val[tid + 256u];
+  }
+}
+
 // 1-Dispatch Multi-TG Fused T=1 Indexer (ALL context lengths 2K..128K+):
 // - Every TG computes `tg_q[4*128]` locally in 1 KiB TG SRAM (0 DRAM round-trip).
 // - TG 0 appends `raw[pos]` & `pooled[last_blk]` and scores `last_blk` (0 race!).

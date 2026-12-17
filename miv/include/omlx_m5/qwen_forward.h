@@ -343,6 +343,25 @@ struct PackedBatchResult {
 };
 using QwenPackedBatchResult = PackedBatchResult;
 
+struct PackedVerifyGpuSlice {
+  QwenForward *slot_program = nullptr;
+  std::uint32_t slot_index = 0;
+  std::uint32_t width = 0;
+  GpuSamplingOptions sampling{};
+};
+
+struct QwenPreparedPackedVerify {
+  MetalIcbProfile *icb = nullptr;
+  std::uint32_t capacity = 0;
+  std::uint32_t total_m = 0;
+  std::uint32_t short_matrix_calls = 0;
+  std::uint32_t short_lane_calls = 0;
+  bool use_packed_verify_logits = false;
+  std::vector<QwenForward *> slot_programs;
+  std::vector<std::uint32_t> widths;
+  std::vector<std::uint32_t> row_offsets;
+};
+
 // One prepared row in a P10 multi-invocation command buffer. Destruction
 // rolls back a reserved KV append if the batch was not completed.
 class QwenPreparedStep final {
@@ -503,6 +522,13 @@ public:
   [[nodiscard]] PackedBatchResult
   run_packed_batch_and_sample(std::span<const PackedSlotSlice> slices,
                               bool use_icb = true);
+  [[nodiscard]] bool can_prepare_packed_verify_gpu_tokens() const noexcept;
+  [[nodiscard]] QwenPreparedPackedVerify
+  prepare_packed_verify_gpu_tokens(std::span<const PackedVerifyGpuSlice> slices);
+  [[nodiscard]] PackedBatchResult
+  finish_prepared_packed_verify(QwenPreparedPackedVerify &&prepared,
+                                MetalSubmission submission);
+  void abort_packed_verify(QwenPreparedPackedVerify &&prepared) noexcept;
   [[nodiscard]] const MetalBuffer &packed_logits_buffer() const;
   // P10 multi-row submit: call prepare for every row, submit all invocations
   // once on the shared context, then finish each row. W>8 uses the old path.

@@ -1576,6 +1576,12 @@ struct SelectorParams {
   float temperature;
   float uniforms[15];
 };
+struct SelectorTwoSpanParams {
+  uint active_vocab;
+  uint prefix_n;
+  uint tail_start;
+  uint pad;
+};
 __attribute__((always_inline)) inline bool selector_better(float score, uint id,
                                                            float other,
                                                            uint other_id) {
@@ -1849,6 +1855,199 @@ kernel void omlx_m5_selector_topk16_stage2(
       }
     }
   }
+}
+
+__attribute__((always_inline)) inline void selector_topk16_stage1_twospan_impl(
+    device const bfloat *row_logits, uint active_vocab, uint top_k_cfg,
+    ulong row_base, device uint *partial_ids, device float *partial_scores,
+    uint chunk, uint tid, uint lane, uint sg,
+    threadgroup float (&sg_v)[2][8], threadgroup uint (&sg_i)[2][8]) {
+  const uint top_k = min(top_k_cfg, 32u);
+  float v0, v1, v2, v3;
+  uint i0, i1, i2, i3;
+  selector_stage1_scan_thread(row_logits, active_vocab, chunk, tid, false, 0.0f,
+                              0u, v0, i0, v1, i1, v2, i2, v3, i3);
+  uint popped = 0u;
+  for (uint step = 0u; step < top_k; ++step) {
+    const uint buf = step & 1u;
+    float rv = v0;
+    uint ri = i0;
+#pragma clang loop unroll(full)
+    for (ushort offset = 16u; offset > 0u; offset >>= 1u) {
+      const float ov = simd_shuffle_down(rv, offset);
+      const uint oi = simd_shuffle_down(ri, offset);
+      if (selector_better(ov, oi, rv, ri)) {
+        rv = ov;
+        ri = oi;
+      }
+    }
+    if (lane == 0u) {
+      sg_v[buf][sg] = rv;
+      sg_i[buf][sg] = ri;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    float red_v = (lane < 8u) ? sg_v[buf][lane] : -INFINITY;
+    uint red_i = (lane < 8u) ? sg_i[buf][lane] : 0xffffffffu;
+#pragma clang loop unroll(full)
+    for (ushort offset = 4u; offset > 0u; offset >>= 1u) {
+      const float ov = simd_shuffle_down(red_v, offset);
+      const uint oi = simd_shuffle_down(red_i, offset);
+      if (selector_better(ov, oi, red_v, red_i)) {
+        red_v = ov;
+        red_i = oi;
+      }
+    }
+    const float win_v = simd_broadcast(red_v, 0u);
+    const uint win_i = simd_broadcast(red_i, 0u);
+
+    if (tid == 0u) {
+      const ulong out_idx = (row_base + step) * 64ul + chunk;
+      partial_ids[out_idx] = win_i;
+      partial_scores[out_idx] = win_v;
+    }
+    if (win_i == 0xffffffffu) {
+      if (tid == 0u) {
+        for (uint s = step + 1u; s < top_k; ++s) {
+          const ulong out_idx = (row_base + s) * 64ul + chunk;
+          partial_ids[out_idx] = 0xffffffffu;
+          partial_scores[out_idx] = -INFINITY;
+        }
+      }
+      break;
+    }
+    if (((win_i >> 2u) & 255u) == tid) {
+      ++popped;
+      if (popped < 4u) {
+        v0 = v1;
+        i0 = i1;
+        v1 = v2;
+        i1 = i2;
+        v2 = v3;
+        i2 = i3;
+        v3 = -INFINITY;
+        i3 = 0xffffffffu;
+      } else if (step + 1u < top_k) {
+        selector_stage1_scan_thread(row_logits, active_vocab, chunk, tid, true,
+                                    win_v, win_i, v0, i0, v1, i1, v2, i2, v3,
+                                    i3);
+        popped = 0u;
+      }
+    }
+  }
+}
+
+__attribute__((always_inline)) inline void selector_topk16_stage2_twospan_impl(
+    device const uint *partial_ids, device const float *partial_scores,
+    device uint *ids_out, device float *scores_out,
+    constant SelectorTwoSpanParams &sp, uint top_k_cfg, ulong row_base, uint tid,
+    uint lane, uint sg, threadgroup float (&sg_v)[2][2],
+    threadgroup uint (&sg_i)[2][2]) {
+  const uint top_k = min(top_k_cfg, 32u);
+  uint cursor = 0u;
+  uint cur_i = partial_ids[row_base * 64ul + tid];
+  float cur_v = partial_scores[row_base * 64ul + tid];
+
+  for (uint step = 0u; step < top_k; ++step) {
+    const uint buf = step & 1u;
+    float rv = cur_v;
+    uint ri = cur_i;
+#pragma clang loop unroll(full)
+    for (ushort offset = 16u; offset > 0u; offset >>= 1u) {
+      const float ov = simd_shuffle_down(rv, offset);
+      const uint oi = simd_shuffle_down(ri, offset);
+      if (selector_better(ov, oi, rv, ri)) {
+        rv = ov;
+        ri = oi;
+      }
+    }
+    if (lane == 0u) {
+      sg_v[buf][sg] = rv;
+      sg_i[buf][sg] = ri;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    float win_v = sg_v[buf][0];
+    uint win_i = sg_i[buf][0];
+    if (selector_better(sg_v[buf][1], sg_i[buf][1], win_v, win_i)) {
+      win_v = sg_v[buf][1];
+      win_i = sg_i[buf][1];
+    }
+
+    if (tid == 0u) {
+      const uint real_i =
+          (win_i != 0xffffffffu && win_i >= sp.prefix_n)
+              ? (sp.tail_start + (win_i - sp.prefix_n))
+              : win_i;
+      ids_out[row_base + step] = real_i;
+      scores_out[row_base + step] = win_v;
+    }
+    if (win_i == 0xffffffffu) {
+      if (tid == 0u) {
+        for (uint s = step + 1u; s < top_k; ++s) {
+          ids_out[row_base + s] = 0xffffffffu;
+          scores_out[row_base + s] = -INFINITY;
+        }
+      }
+      break;
+    }
+    if (cur_i == win_i) {
+      ++cursor;
+      if (cursor < top_k) {
+        const ulong idx = (row_base + cursor) * 64ul + tid;
+        cur_i = partial_ids[idx];
+        cur_v = partial_scores[idx];
+      } else {
+        cur_i = 0xffffffffu;
+        cur_v = -INFINITY;
+      }
+    }
+  }
+}
+
+[[max_total_threads_per_threadgroup(256)]]
+kernel void omlx_m5_selector_topk16_stage1_twospan(
+    device const bfloat *logits [[buffer(0)]],
+    device uint *partial_ids [[buffer(1)]],
+    device float *partial_scores [[buffer(2)]],
+    constant SelectorParams &p [[buffer(3)]],
+    constant SelectorTwoSpanParams &sp [[buffer(4)]],
+    uint tid [[thread_index_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]],
+    uint sg [[simdgroup_index_in_threadgroup]],
+    uint3 tg [[threadgroup_position_in_grid]]) {
+  const uint chunk = tg.x;
+  const uint row = tg.y + 1u;
+  if (chunk >= 64u || row >= p.width || p.top_k == 0u)
+    return;
+  threadgroup float sg_v[2][8];
+  threadgroup uint sg_i[2][8];
+  selector_topk16_stage1_twospan_impl(
+      logits + ulong(row) * sp.active_vocab, sp.active_vocab, p.top_k,
+      ulong(row) * p.top_k, partial_ids, partial_scores, chunk, tid, lane, sg,
+      sg_v, sg_i);
+}
+
+[[max_total_threads_per_threadgroup(64)]]
+kernel void omlx_m5_selector_topk16_stage2_twospan(
+    device const uint *partial_ids [[buffer(0)]],
+    device const float *partial_scores [[buffer(1)]],
+    device uint *ids_out [[buffer(2)]],
+    device float *scores_out [[buffer(3)]],
+    constant SelectorParams &p [[buffer(4)]],
+    constant SelectorTwoSpanParams &sp [[buffer(5)]],
+    uint tid [[thread_index_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]],
+    uint sg [[simdgroup_index_in_threadgroup]],
+    uint3 tg [[threadgroup_position_in_grid]]) {
+  const uint row = tg.y + 1u;
+  if (row >= p.width || p.top_k == 0u)
+    return;
+  threadgroup float sg_v[2][2];
+  threadgroup uint sg_i[2][2];
+  selector_topk16_stage2_twospan_impl(
+      partial_ids, partial_scores, ids_out, scores_out, sp, p.top_k,
+      ulong(row) * p.top_k, tid, lane, sg, sg_v, sg_i);
 }
 
 kernel void
@@ -3455,6 +3654,57 @@ kernel void omlx_m5_selector_topk16_stage2_batched(
   }
 }
 
+[[max_total_threads_per_threadgroup(256)]]
+kernel void omlx_m5_selector_topk16_stage1_batched_twospan(
+    device const bfloat *logits [[buffer(0)]],
+    device uint *partial_ids [[buffer(1)]],
+    device float *partial_scores [[buffer(2)]],
+    constant SelectorParams *ps [[buffer(3)]],
+    constant SelectorTwoSpanParams &sp [[buffer(4)]],
+    uint tid [[thread_index_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]],
+    uint sg [[simdgroup_index_in_threadgroup]],
+    uint3 tg [[threadgroup_position_in_grid]]) {
+  const uint chunk = tg.x;
+  const uint slot = tg.y / 7u;
+  const uint local_row = (tg.y - slot * 7u) + 1u;
+  const SelectorParams p = ps[slot];
+  if (chunk >= 64u || local_row >= p.width || p.top_k == 0u)
+    return;
+  const uint global_row = slot * 8u + local_row;
+  threadgroup float sg_v[2][8];
+  threadgroup uint sg_i[2][8];
+  selector_topk16_stage1_twospan_impl(
+      logits + ulong(global_row) * sp.active_vocab, sp.active_vocab, p.top_k,
+      ulong(global_row) * p.top_k, partial_ids, partial_scores, chunk, tid,
+      lane, sg, sg_v, sg_i);
+}
+
+[[max_total_threads_per_threadgroup(64)]]
+kernel void omlx_m5_selector_topk16_stage2_batched_twospan(
+    device const uint *partial_ids [[buffer(0)]],
+    device const float *partial_scores [[buffer(1)]],
+    device uint *ids_out [[buffer(2)]],
+    device float *scores_out [[buffer(3)]],
+    constant SelectorParams *ps [[buffer(4)]],
+    constant SelectorTwoSpanParams &sp [[buffer(5)]],
+    uint tid [[thread_index_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]],
+    uint sg [[simdgroup_index_in_threadgroup]],
+    uint3 tg [[threadgroup_position_in_grid]]) {
+  const uint slot = tg.y / 7u;
+  const uint local_row = (tg.y - slot * 7u) + 1u;
+  const SelectorParams p = ps[slot];
+  if (local_row >= p.width || p.top_k == 0u)
+    return;
+  const uint global_row = slot * 8u + local_row;
+  threadgroup float sg_v[2][2];
+  threadgroup uint sg_i[2][2];
+  selector_topk16_stage2_twospan_impl(
+      partial_ids, partial_scores, ids_out, scores_out, sp, p.top_k,
+      ulong(global_row) * p.top_k, tid, lane, sg, sg_v, sg_i);
+}
+
 kernel void omlx_m5_selector_finish_batched(
     device const uint *ids [[buffer(0)]],
     device const float *unary [[buffer(1)]],
@@ -4803,6 +5053,73 @@ kernel void omlx_m5_draft_to_verify_handoff(
     const uint rows = p.width - 1u;
     for (uint r = 0u; r < rows; ++r) {
       const ulong src_base = ulong(r + 1u) * ulong(p.selector_top_k);
+      const ulong dst_base = ulong(r) * ulong(p.max_proposal_k);
+      for (uint j = lane; j < p.max_proposal_k; j += 32u) {
+        uint out_id = 0xffffffffu;
+        float out_prob = 0.0f;
+        if (fb == 0u && j < p.selector_top_k) {
+          const uint cid = sel_ids[src_base + j];
+          const float cp = sel_probs[src_base + j];
+          if (cid < p.vocab && isfinite(cp) && cp >= 0.0f) {
+            out_id = cid;
+            out_prob = cp;
+          }
+        }
+        proposal_ids[dst_base + j] = out_id;
+        proposal_q[dst_base + j] = out_prob;
+      }
+    }
+  }
+}
+
+struct PackedDraftToVerifyHandoffParams {
+  uint slot_idx;        // b in [0, B): indexes sel_fallback[b] and row base 8*b
+  uint row_offset;      // compact row offset in primary qwen_tokens
+  uint anchor;          // anchor token for slot b
+  uint width;           // draft_tokens + 1 (1..8)
+  uint pad_begin;       // total_m on last slot; qwen_capacity on other slots
+  uint qwen_capacity;   // packed verify profile capacity
+  uint vocab;
+  uint selector_top_k;
+  uint max_proposal_k;
+  uint rejection;       // 1 if rejection verify, 0 if tokens_only
+  uint pad0;
+  uint pad1;
+};
+
+[[max_total_threads_per_threadgroup(32)]]
+kernel void omlx_m5_packed_draft_to_verify_handoff_slot(
+    device const uint *sel_tokens [[buffer(0)]],
+    device const uint *sel_ids [[buffer(1)]],
+    device const float *sel_probs [[buffer(2)]],
+    device const uint *sel_fallback [[buffer(3)]],
+    device uint *qwen_tokens [[buffer(4)]],
+    device uint *proposal_tokens [[buffer(5)]],
+    device uint *proposal_ids [[buffer(6)]],
+    device float *proposal_q [[buffer(7)]],
+    constant PackedDraftToVerifyHandoffParams &p [[buffer(8)]],
+    uint lane [[thread_index_in_simdgroup]]) {
+  const uint fb = sel_fallback[p.slot_idx];
+  const uint safe_anchor = (p.anchor < p.vocab) ? p.anchor : 0u;
+  const uint draft_row_base = p.slot_idx * 8u;
+  for (uint r = lane; r < p.width; r += 32u) {
+    if (r == 0u) {
+      qwen_tokens[p.row_offset] = safe_anchor;
+    } else {
+      const uint raw = sel_tokens[draft_row_base + r];
+      const uint tok = (fb == 0u && raw < p.vocab) ? raw : safe_anchor;
+      qwen_tokens[p.row_offset + r] = tok;
+      proposal_tokens[r - 1u] = tok;
+    }
+  }
+  for (uint r = p.pad_begin + lane; r < p.qwen_capacity; r += 32u) {
+    qwen_tokens[r] = 0u;
+  }
+  if (p.rejection != 0u && p.width > 1u) {
+    const uint rows = p.width - 1u;
+    for (uint r = 0u; r < rows; ++r) {
+      const ulong src_base =
+          ulong(draft_row_base + r + 1u) * ulong(p.selector_top_k);
       const ulong dst_base = ulong(r) * ulong(p.max_proposal_k);
       for (uint j = lane; j < p.max_proposal_k; j += 32u) {
         uint out_id = 0xffffffffu;

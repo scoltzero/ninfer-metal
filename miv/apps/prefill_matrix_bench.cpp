@@ -830,7 +830,9 @@ int run_ppl(const CliOptions &o) {
   auto loaded = load_forward_model(o, effective_ctx);
   const std::uint32_t ws_rows = loaded->forward->memory_plan().workspace_rows;
   const std::uint32_t chunk_cap =
-      std::clamp<std::uint32_t>(o.chunk_size, 16U, ws_rows);
+      (o.chunk_size == 1U)
+          ? 1U
+          : std::clamp<std::uint32_t>(o.chunk_size, 16U, ws_rows);
   const std::size_t vocab_size = loaded->forward->vocabulary_size();
 
   std::uint64_t peak_phys = current_phys_footprint_bytes();

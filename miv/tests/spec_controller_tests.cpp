@@ -1327,6 +1327,31 @@ void test_qwen38_27b_stage6_dynamic_k_7_11_15() {
           "OMLX_M5_DISABLE_Q27B_DYN_K=1 must pin K=limit without dynamic trim");
 }
 
+void test_qwen4_35b_stage2_narrow_vocab_prior() {
+  SpecControllerConfig base_cfg{
+      .mode = SpecSearchMode::Auto,
+      .max_draft_tokens = 7U,
+      .max_slots = 4U,
+      .hidden_size = 2048U,
+      .num_layers = 40U,
+      .full_attn_layers = 10U,
+      .num_experts = 256U,
+      .experts_per_token = 8U,
+      .gpu_cores = 80U,
+      .is_qwen4_exp = true,
+      .qsa_kv_budget = 512U,
+      .draft_is_q8 = true,
+      .draft_narrow_vocab = false,
+  };
+  AdaptiveSpecController ctrl_full(base_cfg);
+  require(std::abs(ctrl_full.ema_draft_base_ms() - 1.44) < 1e-9,
+          "Stage 2 off must preserve Q8 ema_draft_base_ms=1.44");
+  base_cfg.draft_narrow_vocab = true;
+  AdaptiveSpecController ctrl_narrow(base_cfg);
+  require(std::abs(ctrl_narrow.ema_draft_base_ms() - 1.26) < 1e-9,
+          "Stage 2 narrow vocab must lower Q8 ema_draft_base_ms to 1.26");
+}
+
 } // namespace
 
 int main(int argc, char **argv) {
@@ -1338,6 +1363,7 @@ int main(int argc, char **argv) {
     test_legacy_non_qwen4_invariants();
     test_qwen4_35b_dflash2_backoff_and_phase_reset();
     test_qwen4_35b_stage5_b1_dynamic_k();
+    test_qwen4_35b_stage2_narrow_vocab_prior();
     test_qwen38_flash_next_stage4_dflash2_controller();
     test_qwen38_27b_dense_dflash2_priors_and_curve();
     test_qwen38_27b_stage6_dynamic_k_7_11_15();

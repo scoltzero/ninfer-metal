@@ -5,6 +5,7 @@
 #include <cmath>
 #include <cstdlib>
 #include <cstring>
+#include <stdexcept>
 #include <vector>
 
 namespace omlx::m5::detail::forward {
@@ -50,6 +51,17 @@ inline U32 qwen4_qsa_mma_target_tgs(U32 gpu_cores, U32 t, bool high_occ,
   return std::max<U32>(16U, cores);
 }
 
+struct QsaShardSelectScratch {
+  Ref hist{};
+  Ref meta{};
+  Ref cand_scores{};
+  Ref cand_ids{};
+  Ref cand_cnt{};
+  U32 max_rows = 0U;
+  U32 max_shards = 0U;
+  U32 cand_cap = 0U;
+};
+
 inline U64 emit_qwen4_index(Encoder &e, const QwenModelConfig &config,
                             U32 max_context, U32 t, Ref index_qk, Ref raw,
                             Ref pooled, Ref q_norm, Ref k_norm, Ref index_query,
@@ -63,7 +75,9 @@ inline U64 emit_qwen4_index(Encoder &e, const QwenModelConfig &config,
                             Ref mrope_pos_ref = {}, Ref mrope_cfg_ref = {},
                             bool enable_rope_delta = false,
                             std::vector<U64> *rope_delta_offs_out = nullptr,
-                            bool mark_used_sage2 = true) {
+                            bool mark_used_sage2 = true,
+                            bool dense_k_tight = false,
+                            const QsaShardSelectScratch *shard_scratch = nullptr) {
   const U32 nh = config.indexer_n_heads, d = config.indexer_head_dim,
             ratio = config.indexer_compress_ratio;
   const U32 budget = U32(config.indexer_budget);
@@ -78,6 +92,10 @@ inline U64 emit_qwen4_index(Encoder &e, const QwenModelConfig &config,
   const auto params =
       words({t, 0, nh, d, ratio, topk, max_blocks_word, rot_dim,
              word(float(config.rms_norm_eps)), word(float(config.rope_theta))});
+  const U32 append_nh = dense_k_tight ? 0U : nh;
+  const auto append_params =
+      words({t, 0, append_nh, d, ratio, topk, max_blocks_word, rot_dim,
+             word(float(config.rms_norm_eps)), word(float(config.rope_theta))});
   const bool use_mrope =
       (mrope_pos_ref.buffer != nullptr && mrope_cfg_ref.buffer != nullptr);
   const bool use_delta = !use_mrope && enable_rope_delta;
@@ -85,16 +103,26 @@ inline U64 emit_qwen4_index(Encoder &e, const QwenModelConfig &config,
       words({t, 0, nh, d, ratio, topk, max_blocks_word, rot_dim,
              word(float(config.rms_norm_eps)), word(float(config.rope_theta)),
              0U});
+  const auto append_delta_params =
+      words({t, 0, append_nh, d, ratio, topk, max_blocks_word, rot_dim,
+             word(float(config.rms_norm_eps)), word(float(config.rope_theta)),
+             0U});
   const auto &rope_params = use_delta ? delta_params : params;
+  const auto &append_rope_params =
+      use_delta ? append_delta_params : append_params;
   const std::optional<U32> dw =
       (use_delta && pw.has_value()) ? std::optional<U32>{10U} : std::nullopt;
-  const auto rope_dyn = [&](MetalDispatchDescriptor &cmd, U32 arg) -> U64 {
+  const auto rope_dyn_with = [&](MetalDispatchDescriptor &cmd, U32 arg,
+                                 const std::vector<std::byte> &rp) -> U64 {
     const U64 off =
-        e.dynamic(cmd, arg, rope_params, tw, pw, 1U, {}, {}, {}, dw);
+        e.dynamic(cmd, arg, rp, tw, pw, 1U, {}, {}, {}, dw);
     if (use_delta && rope_delta_offs_out != nullptr) {
       rope_delta_offs_out->push_back(off);
     }
     return off;
+  };
+  const auto rope_dyn = [&](MetalDispatchDescriptor &cmd, U32 arg) -> U64 {
+    return rope_dyn_with(cmd, arg, rope_params);
   };
   const char *delta_sfx = use_delta ? "_delta" : "";
 
@@ -116,6 +144,60 @@ inline U64 emit_qwen4_index(Encoder &e, const QwenModelConfig &config,
   const bool disable_idx_bt_fused =
       qwen4_index_env_enabled("OMLX_M5_DISABLE_INDEX_BT_FUSED") ||
       disable_idx_fused;
+  const auto emit_select_u32 = [&](U32 active_blocks_hint) -> U64 {
+    const bool use_shard_select =
+        !qwen4_index_env_enabled("OMLX_M5_DISABLE_Q4_S10_QSA_SHARD_SELECT") &&
+        !disable_fast_select && active_blocks_hint > 32768U && topk <= 512U &&
+        t <= 32U && shard_scratch != nullptr &&
+        shard_scratch->hist.buffer != nullptr &&
+        shard_scratch->meta.buffer != nullptr &&
+        shard_scratch->cand_scores.buffer != nullptr &&
+        shard_scratch->cand_ids.buffer != nullptr &&
+        shard_scratch->cand_cnt.buffer != nullptr &&
+        shard_scratch->max_rows >= t && shard_scratch->cand_cap >= 8192U;
+    if (use_shard_select) {
+      const U32 num_shards = std::clamp<U32>(
+          (active_blocks_hint + 8191U) / 8192U, 2U,
+          std::min<U32>(8U, shard_scratch->max_shards));
+      const auto scfg =
+          words({num_shards, shard_scratch->cand_cap, 0U, 0U});
+      auto &sh_hist = e.emit(
+          "qwen_forward", "qwen4_index_select_shard_hist",
+          {.width = U64(num_shards) * 256U, .height = t}, {.width = 256U},
+          {index_scores, shard_scratch->hist});
+      e.dynamic(sh_hist, 2, params, tw, pw);
+      e.constant(sh_hist, 3, scfg);
+
+      auto &sh_thr = e.emit(
+          "qwen_forward", "qwen4_index_select_shard_thresh",
+          {.width = 256U, .height = t}, {.width = 256U},
+          {shard_scratch->hist, shard_scratch->meta, shard_scratch->cand_cnt});
+      e.dynamic(sh_thr, 3, params, tw, pw);
+      e.constant(sh_thr, 4, scfg);
+
+      auto &sh_col = e.emit(
+          "qwen_forward", "qwen4_index_select_shard_collect",
+          {.width = U64(num_shards) * 256U, .height = t}, {.width = 256U},
+          {index_scores, shard_scratch->meta, shard_scratch->cand_cnt,
+           shard_scratch->cand_scores, shard_scratch->cand_ids});
+      e.dynamic(sh_col, 5, params, tw, pw);
+      e.constant(sh_col, 6, scfg);
+
+      auto &sh_fin = e.emit(
+          "qwen_forward", "qwen4_index_select_shard_finalize",
+          {.width = 256U, .height = t}, {.width = 256U},
+          {index_scores, index_selected, shard_scratch->meta,
+           shard_scratch->cand_cnt, shard_scratch->cand_scores,
+           shard_scratch->cand_ids});
+      const U64 off = e.dynamic(sh_fin, 6, params, tw, pw);
+      e.constant(sh_fin, 7, scfg);
+      return off;
+    }
+    auto &sel = e.emit("qwen_forward", "qwen4_index_select_u32",
+                       {.width = 256U, .height = t}, {.width = 256U},
+                       {index_scores, index_selected});
+    return e.dynamic(sel, 2, params, tw, pw);
+  };
 
   if (has_kv_accel) {
     const Ref page_scores_ref =
@@ -136,13 +218,13 @@ inline U64 emit_qwen4_index(Encoder &e, const QwenModelConfig &config,
               {.width = 32, .height = t}, {.width = 32},
               {index_qk, k_norm, raw, pooled, mrope_pos_ref, yarn_table,
                mrope_cfg_ref});
-          return e.dynamic(app_pool, 7, params, tw, pw);
+          return e.dynamic(app_pool, 7, append_params, tw, pw);
         }
         auto &app_pool = e.emit(
             "qwen_forward", "qwen4_index_append_pool_mrope",
             {.width = 32, .height = t}, {.width = 32},
             {index_qk, k_norm, raw, pooled, mrope_pos_ref, mrope_cfg_ref});
-        return e.dynamic(app_pool, 6, params, tw, pw);
+        return e.dynamic(app_pool, 6, append_params, tw, pw);
       }
       if (yarn_table.buffer != nullptr) {
         auto &app_pool = e.emit(
@@ -151,7 +233,7 @@ inline U64 emit_qwen4_index(Encoder &e, const QwenModelConfig &config,
                       : "qwen4_index_append_pool_yarn",
             {.width = 32, .height = t}, {.width = 32},
             {index_qk, k_norm, raw, pooled, yarn_table});
-        return rope_dyn(app_pool, 5);
+        return rope_dyn_with(app_pool, 5, append_rope_params);
       }
       auto &app_pool =
           e.emit("qwen_forward",
@@ -159,7 +241,11 @@ inline U64 emit_qwen4_index(Encoder &e, const QwenModelConfig &config,
                            : "qwen4_index_append_pool",
                  {.width = 32, .height = t}, {.width = 32},
                  {index_qk, k_norm, raw, pooled});
-      return rope_dyn(app_pool, 4);
+      return rope_dyn_with(app_pool, 4, append_rope_params);
+    }
+    if (dense_k_tight) {
+      throw std::logic_error(
+          "emit_qwen4_index: dense_k_tight requires append_pool path");
     }
 
     (void)index_done;
@@ -189,10 +275,7 @@ inline U64 emit_qwen4_index(Encoder &e, const QwenModelConfig &config,
           e.constant(sc, 9, kv_cfg);
         }
         if (!skip_select) {
-          auto &sel = e.emit("qwen_forward", "qwen4_index_select_u32",
-                             {.width = 256U, .height = 1U}, {.width = 256U},
-                             {index_scores, index_selected});
-          return e.dynamic(sel, 2, params, tw, pw);
+          return emit_select_u32(active_blocks);
         }
         return off;
       }
@@ -273,10 +356,7 @@ inline U64 emit_qwen4_index(Encoder &e, const QwenModelConfig &config,
           }
         }
         if (!skip_select) {
-          auto &sel = e.emit("qwen_forward", "qwen4_index_select_u32",
-                             {.width = 256U, .height = t}, {.width = 256U},
-                             {index_scores, index_selected});
-          return e.dynamic(sel, 2, params, tw, pw);
+          return emit_select_u32(active_blocks);
         }
         return off;
       }
@@ -393,10 +473,7 @@ inline U64 emit_qwen4_index(Encoder &e, const QwenModelConfig &config,
       const U64 off = e.dynamic(sc, 5, params, tw, pw);
       e.constant(sc, 6, kv_cfg);
       if (!skip_select) {
-        auto &sel = e.emit("qwen_forward", "qwen4_index_select_u32",
-                           {.width = 256U, .height = t}, {.width = 256U},
-                           {index_scores, index_selected});
-        return e.dynamic(sel, 2, params, tw, pw);
+        return emit_select_u32(active_blocks);
       }
       return off;
     }
@@ -472,13 +549,13 @@ inline U64 emit_qwen4_index(Encoder &e, const QwenModelConfig &config,
             {.width = 32, .height = t}, {.width = 32},
             {index_qk, k_norm, raw, pooled, mrope_pos_ref, yarn_table,
              mrope_cfg_ref});
-        return e.dynamic(app_pool, 7, params, tw, pw);
+        return e.dynamic(app_pool, 7, append_params, tw, pw);
       }
       auto &app_pool = e.emit(
           "qwen_forward", "qwen4_index_append_pool_mrope",
           {.width = 32, .height = t}, {.width = 32},
           {index_qk, k_norm, raw, pooled, mrope_pos_ref, mrope_cfg_ref});
-      return e.dynamic(app_pool, 6, params, tw, pw);
+      return e.dynamic(app_pool, 6, append_params, tw, pw);
     }
     if (yarn_table.buffer != nullptr) {
       auto &app_pool = e.emit(
@@ -487,7 +564,7 @@ inline U64 emit_qwen4_index(Encoder &e, const QwenModelConfig &config,
                     : "qwen4_index_append_pool_yarn",
           {.width = 32, .height = t}, {.width = 32},
           {index_qk, k_norm, raw, pooled, yarn_table});
-      return rope_dyn(app_pool, 5);
+      return rope_dyn_with(app_pool, 5, append_rope_params);
     }
     auto &app_pool =
         e.emit("qwen_forward",
@@ -495,7 +572,11 @@ inline U64 emit_qwen4_index(Encoder &e, const QwenModelConfig &config,
                          : "qwen4_index_append_pool",
                {.width = 32, .height = t}, {.width = 32},
                {index_qk, k_norm, raw, pooled});
-    return rope_dyn(app_pool, 4);
+    return rope_dyn_with(app_pool, 4, append_rope_params);
+  }
+  if (dense_k_tight) {
+    throw std::logic_error(
+        "emit_qwen4_index: dense_k_tight requires skip_select path");
   }
 
   const U32 active_blocks =
@@ -521,10 +602,7 @@ inline U64 emit_qwen4_index(Encoder &e, const QwenModelConfig &config,
             {index_qk, q_norm, k_norm, raw, pooled, index_scores});
         rope_dyn(sc, 6);
       }
-      auto &sel = e.emit("qwen_forward", "qwen4_index_select_u32",
-                         {.width = 256U, .height = 1U}, {.width = 256U},
-                         {index_scores, index_selected});
-      return e.dynamic(sel, 2, params, tw, pw);
+      return emit_select_u32(active_blocks);
     }
 
     const bool is_fn_idx_model =
@@ -589,10 +667,7 @@ inline U64 emit_qwen4_index(Encoder &e, const QwenModelConfig &config,
           rope_dyn(sc, 6);
         }
       }
-      auto &sel = e.emit("qwen_forward", "qwen4_index_select_u32",
-                         {.width = 256U, .height = t}, {.width = 256U},
-                         {index_scores, index_selected});
-      return e.dynamic(sel, 2, params, tw, pw);
+      return emit_select_u32(active_blocks);
     }
   }
   const U32 score_useful_tgs = std::max<U32>(1U, (active_blocks + 7U) / 8U);
@@ -795,13 +870,17 @@ inline std::vector<U64> emit_qwen4_sparse_attention_hd256(
   //     - Self-merge (`OMLX_M5_QSA_GQA12_2PASS=0`): 1-pass
   //       `gqa12_mma_split_fused_*_hd256`.
   const U32 mma_base_tgs = t * kvh * tgs_per_kv;
-  // [MODEL:Qwen4-35B-A3B] Stage 5 Work Item 1B: 256-thr (8-SG, <=54 GPR, 0 B spill)
-  // exact [8, 256] GQA-8 MMA Split-KV eliminating gqa12_mma's 50% dead rows & 108-GPR
-  // cliff (Affine4 planar) and SIMT 32x redundant KV reads (BF16 FP32 HDR-safe).
+  // [MODEL:Qwen4-35B-A3B] Stage 5 Work Item 1B (+ Stage 4A T=1 unlock):
+  // 256-thr (8-SG, <=54 GPR, 0 B spill) exact [8, 256] GQA-8 MMA Split-KV
+  // eliminating gqa12_mma's 50% dead rows & 108-GPR cliff (Affine4 planar) and
+  // SIMT 32x redundant KV reads (BF16 FP32 HDR-safe).
+  const bool allow_t1_q4_35b_gqa8 =
+      !qwen4_index_env_enabled("OMLX_M5_DISABLE_Q4_S10_QSA_T1_GQA8");
   const bool use_q4_35b_gqa8_mma =
       allow_q4_35b_gqa8_mma && c.is_qwen4_exp && c.hidden_size == 2048 &&
       c.num_experts == 256 && gqa == 8U && c.head_dim == 256 &&
-      (kv_mode == 2U || kv_mode == 0U) && t >= 2U && t <= 8U &&
+      (kv_mode == 2U || kv_mode == 0U) &&
+      ((t >= 2U && t <= 8U) || (t == 1U && allow_t1_q4_35b_gqa8)) &&
       gqa12_use_2pass && !qwen4_index_env_enabled("OMLX_M5_DISABLE_QSA_GQA8_MMA");
   if ((gqa12_kv_eligible || use_q4_35b_gqa8_mma ||
        use_q4_flash_gqa12_mma16sg || use_q4_flash_gqa12_mma4sg_hi) &&

@@ -1044,6 +1044,70 @@ void hc_read(Encoder &e, const MaterializedWeightView &nw,
         return;
       }
     }
+    // [MODEL:Qwen4-35B-A3B] Stage 5A (P1-2): Extend Apple10 NAX 1-dispatch HC mega-kernel to T=9..32
+    // via 4x BM=8 chunks over shared L1/L2-hot down_w & up_w tiles (-162 dispatches/barriers).
+    const bool use_q4_35b_hc_nax_bm32 =
+        is_qwen4_35b_a3b && rank == 256U &&
+        (pure_miv_fwht || mixed_miv_fwht_down_q8_nax_up) && t >= 9u &&
+        t <= 32u && (!deferred || hc_src.buffer != hc_dst.buffer) &&
+        hc_all_bt_enabled() && hc_all_mivfp4_bt_t512_eligible() &&
+        affine_nax_apple10_or_forced(e) &&
+        !detail::forward::env_flag_enabled("OMLX_M5_DISABLE_Q4_S9_HC_NAX_BM8") &&
+        detail::forward::q4_s10_wide_verify_enabled();
+    if (use_q4_35b_hc_nax_bm32) {
+      const char *q4_nax_hc_bm32_fn =
+          pure_miv_fwht
+              ? (can_fuse_tap_base
+                     ? "omlx_m5_qwen4_hc_all_mivfp4_fwht_tap_h2048_r256_nax_bm32_t256"
+                     : "omlx_m5_qwen4_hc_all_mivfp4_fwht_h2048_r256_nax_bm32_t256")
+              : (can_fuse_tap_base
+                     ? "omlx_m5_qwen4_hc_all_mivfp4_down_q8_up_tap_h2048_r256_nax_bm32_t256"
+                     : "omlx_m5_qwen4_hc_all_mivfp4_down_q8_up_h2048_r256_nax_bm32_t256");
+      const Ref hc_fwht =
+          down.has_fwht64() ? ensure_hc_normed_fwht_buf(w) : hc_normed;
+      if (hc_fwht.bytes >= 663552ULL &&
+          hc_down.bytes >= U64(t) * U64(rank) * 2ULL &&
+          has_optional_kernel("affine_nax", q4_nax_hc_bm32_fn)) {
+        const U32 nax_q4_tgs =
+            hc_all_select_grid_tgs(silicon_tuning.gpu_cores, 64u);
+        const U32 sync_slot = (hc_sync_slot_cursor_++) & (kHcSyncSlotCount - 1u);
+        const auto nax_q4_words = words(
+            {t, U32(injection != nullptr), U32(deferred),
+             flags | (can_fuse_tap_base ? tap_flags : 0u), U32(eff_k(up_w)),
+             nax_q4_tgs, inj_in_off, inj_out_off,
+             word(float(config.rms_norm_eps)), sync_slot});
+        if (can_fuse_tap_base) {
+          auto &all = e.emit(
+              "affine_nax", q4_nax_hc_bm32_fn,
+              {.width = 32, .height = U64(nax_q4_tgs) * 8ULL, .depth = 1},
+              {.width = 32, .height = 8},
+              {hc_src, delta, direct(nw, w), hc_dst, hc_code(down),
+               hc_scale(down), hc_bias(down), hc_code(inj), hc_scale(inj),
+               hc_bias(inj), hc_code(up_w), hc_scale(up_w), hc_bias(up_w),
+               hc_down, hc_inject, norm, ensure_hc_sync_buf(), hc_normed,
+               hc_fwht, tap_features});
+          e.dynamic(all, 20, nax_q4_words, tok_w0);
+          if (tap_fused_out != nullptr)
+            *tap_fused_out = true;
+        } else {
+          auto &all = e.emit(
+              "affine_nax", q4_nax_hc_bm32_fn,
+              {.width = 32, .height = U64(nax_q4_tgs) * 8ULL, .depth = 1},
+              {.width = 32, .height = 8},
+              {hc_src, delta, direct(nw, w), hc_dst, hc_code(down),
+               hc_scale(down), hc_bias(down), hc_code(inj), hc_scale(inj),
+               hc_bias(inj), hc_code(up_w), hc_scale(up_w), hc_bias(up_w),
+               hc_down, hc_inject, norm, ensure_hc_sync_buf(), hc_normed,
+               hc_fwht});
+          e.dynamic(all, 19, nax_q4_words, tok_w0);
+        }
+        if (deferred && hc_in_up != nullptr)
+          *hc_in_up = !src_is_up;
+        if (injection != nullptr && inj_slot != nullptr)
+          *inj_slot = next_inj;
+        return;
+      }
+    }
     if (any_mivfp4 && t >= 2u && hc_down_mivfp4_bt_eligible()) {
       const bool down_fwht = down.has_fwht64();
       const Ref hc_fwht =
@@ -1510,7 +1574,9 @@ void ple_layer(Encoder &e, const Block &b, const Block &sb, const Impl &so,
   if (!fused_proj && !use_w4a8 && config.is_qwen4_exp &&
       ((h == 2048U && config.num_experts == 256U) ||
        (h == 2560U && config.num_experts == 512U)) &&
-      t >= 2U && t <= 24U && !has_bypass_lora(kp) && !has_bypass_lora(vp)) {
+      t >= 2U &&
+      t <= (detail::forward::q4_s10_wide_verify_enabled() ? 32U : 24U) &&
+      !has_bypass_lora(kp) && !has_bypass_lora(vp)) {
     const std::array<MaterializedWeightView, 2> ple_parts{kp, vp};
     const std::array<U32, 2> ple_ns{w, h};
     const std::array<Ref, 2> ple_outs{ple_key, ple_value};
@@ -1721,7 +1787,9 @@ void emit_qwen4_packed_ple_layer(Encoder &e, const Block &b,
                         "legacy_route_v1", {}, false, total_m);
         packed_ple_fused = true;
       }
-    } else if (total_m >= 2U && total_m <= 24U) {
+    } else if (total_m >= 2U &&
+               total_m <=
+                   (detail::forward::q4_s10_wide_verify_enabled() ? 32U : 24U)) {
       const std::array<MaterializedWeightView, 2> ple_parts{kp, vp};
       const std::array<U32, 2> ple_ns{w, h};
       const std::array<Ref, 2> ple_outs{ple_key, ple_value};
@@ -1801,12 +1869,66 @@ Ref qsa_index_done_buf_{};
 // - Qwen3.8-Flash-Next (h=2560, f=640, shared_f=640, hc_count=4, hc_lowrank=320, 512x10 MoE, 36L GDN + 12L QSA)
 // Reuses (a8_qa, a8_sa, a8_ra) already emitted by attn_hc_read's fused mix_a8_g64.
 void qsa_index_proj(Encoder &e, const Block &b, const Block &sb,
-                    bool use_w4a8 = false) {
+                    const Impl &so, bool use_w4a8 = false) {
   if (!sb.index_raw.buffer)
     return;
   const U32 nh = config.indexer_n_heads, d = config.indexer_head_dim;
   const U32 n = (nh + 1) * d;
   const auto &w = b.get("index_index_qk_proj");
+  if (qsa_dense_k_only_eligible(e, so, w)) {
+    const U32 row_off = nh * d;
+    const U32 t = e.profile.capacity;
+    const U32 sel_t = nax_effective_select_t(e, std::nullopt);
+    const U32 defer_idx_bm8_cap =
+        (config.is_qwen4_exp &&
+         ((h == 2048U && config.num_experts == 256) ||
+          (h == 2560U && config.num_experts == 512)))
+            ? (detail::forward::q4_s10_wide_verify_enabled() ? 32U : 24U)
+            : 8U;
+    const bool can_defer =
+        ((t == 1U) ||
+         (t >= 2U && t <= defer_idx_bm8_cap && affine_nax_active() &&
+          affine_nax_concat4_bm8_enabled())) &&
+        std::getenv("OMLX_M5_DISABLE_QKV_IDX_CONCAT4") == nullptr;
+    if (can_defer) {
+      flush_pending_qsa_idx_proj(&e);
+      pending_qsa_idx_proj_ = PendingQsaIdxProj{
+          .enc = &e,
+          .w = w,
+          .in = norm,
+          .out = index_qk,
+          .n = d,
+          .k = h,
+          .k_only = true,
+          .k_row_offset = row_off};
+      return;
+    }
+    if (use_w4a8 &&
+        try_linear_w4a8_base(e, w, norm, index_qk, n, h, std::nullopt, row_off,
+                             n, d)) {
+      return;
+    }
+    if (use_affine_nax_for_weight(w, sel_t)) {
+      if (const auto *tw = affine_nax_cache->find(w.object_id);
+          tw && tw->n == n && tw->k == h && !affine_nax_has_high_plane(tw->bits)) {
+        flush_pending_qsa_idx_proj(&e);
+        if (w.has_fwht64()) {
+          linear_affine_nax_fwht64(e, *tw, norm, fwht_scratch, affine_nax_xs,
+                                   index_qk, std::nullopt,
+                                   silicon_tuning.gpu_cores, row_off, n, d);
+        } else {
+          linear_affine_nax(e, *tw, norm, affine_nax_xs, index_qk, std::nullopt,
+                            silicon_tuning.gpu_cores, row_off, n, d);
+        }
+        e.record_weight(
+            w, n, h, "affine_nax_m5_v1", "affine_nax_m5_v1", {},
+            "linear_row_exact_portable_v1",
+            affine_nax_group(e, *tw, std::nullopt, silicon_tuning.gpu_cores),
+            true, std::nullopt);
+        return;
+      }
+    }
+  }
   if (use_w4a8 && try_linear_w4a8_base(e, w, norm, index_qk, n, h)) {
     emit_bypass_for_weight(e, w, norm, index_qk, n);
     return;
@@ -2031,7 +2153,7 @@ void qwen4_layers(Encoder &e, bool verify, bool split, U32 envelope,
     }
     if (b.type == LayerType::full_attention) {
       e.mark_sublayer("linear_attn_qkv", U16(b.layer_index));
-      qsa_index_proj(e, b, sb, q4_w4a8);
+      qsa_index_proj(e, b, sb, so, q4_w4a8);
       attention(e, b, split, envelope, false, {}, nullptr, std::nullopt,
                 q4_w4a8, std::nullopt, q4_w4a4, {}, state_owner);
     } else

@@ -21,6 +21,8 @@
 #include "omlx_m5/metal.h"
 #include "omlx_m5/mtp_forward.h"
 #include "omlx_m5/qwen_forward.h"
+#include "omlx_m5/target_verify_gpu.h"
+#include "../src/forward_plan.h"
 #include "../src/native_backend.h"
 #include "../src/spec_controller.h"
 
@@ -2836,10 +2838,426 @@ void test_stage8_wi1_staggered_cold_coalesce_lockstep(
   }
 }
 
+void test_stage3_packed_spec_chain_parity(
+    const std::filesystem::path &fixture_dir,
+    const std::filesystem::path &libraries) {
+  const auto dflash_dir = fixture_dir / "dflash2";
+  if (!std::filesystem::is_directory(dflash_dir))
+    return;
+
+  // 1. Direct low-level check: can_prepare_packed_verify_gpu_tokens +
+  //    abort_packed_verify + 1-CB replay_icb_batch({df, bridge, pv, sel0, sel1})
+  //    produces cb_delta == 1 and 0-bit identical licensed outputs vs 2-stage!
+  {
+    auto ctx = MetalContext::create();
+    if (ctx.capabilities().profile.compute_icb_eligible) {
+      auto art = ArtifactModel::open(fixture_dir / "model.miv", true);
+      auto cfg = load_qwen_model_config(fixture_dir / "source/config.json");
+      reconcile_qwen_config_with_artifact(cfg, art);
+      auto df_art = ArtifactModel::open(dflash_dir / "model.miv", true);
+      auto df_cfg = load_dflash2_model_config(dflash_dir / "config.json");
+      constexpr std::uint32_t kCtx = 1024U;
+      auto catalog = build_qwen_layer_catalog(art, cfg, kCtx);
+      auto plan_res = plan_model_materialization(
+          art, ctx, {.ple_residency = "resident"});
+      auto w_res = materialize_model(art, std::move(plan_res), ctx);
+      auto plan_mmap = plan_model_materialization(
+          art, ctx, {.ple_residency = "mmap"});
+      auto w_mmap = materialize_model(art, std::move(plan_mmap), ctx);
+      auto df_w = materialize_model(
+          df_art,
+          plan_model_materialization(
+              df_art, ctx, {.components = {ModelComponent::speculative}}),
+          ctx);
+
+      QwenForward qw_mmap(
+          ctx, w_mmap, catalog, cfg, kCtx, libraries, df_cfg.target_layer_ids,
+          /*allow_default_sampling=*/false, /*speculative=*/true, false,
+          std::nullopt, false, /*batch_enabled=*/true, std::nullopt,
+          LinearNumericPolicy::RowExactPortableV1,
+          SamplingContract::PositionCoupledV1, AttentionNumericPolicy::RowExactV1);
+      require(!qw_mmap.can_prepare_packed_verify_gpu_tokens(),
+              "mmap PLE must NOT allow GPU-token packed verify");
+
+      QwenForward p0(
+          ctx, w_res, catalog, cfg, kCtx, libraries, df_cfg.target_layer_ids,
+          false, true, false, std::nullopt, false, true, std::nullopt,
+          LinearNumericPolicy::RowExactPortableV1,
+          SamplingContract::PositionCoupledV1, AttentionNumericPolicy::RowExactV1);
+      QwenForward p1(
+          ctx, w_res, catalog, cfg, kCtx, libraries, df_cfg.target_layer_ids,
+          false, true, false, std::nullopt, false, true, std::nullopt,
+          LinearNumericPolicy::RowExactPortableV1,
+          SamplingContract::PositionCoupledV1, AttentionNumericPolicy::RowExactV1,
+          false, "bf16", &p0);
+      QwenForward ref0(
+          ctx, w_res, catalog, cfg, kCtx, libraries, df_cfg.target_layer_ids,
+          false, true, false, std::nullopt, false, true, std::nullopt,
+          LinearNumericPolicy::RowExactPortableV1,
+          SamplingContract::PositionCoupledV1, AttentionNumericPolicy::RowExactV1);
+      QwenForward ref1(
+          ctx, w_res, catalog, cfg, kCtx, libraries, df_cfg.target_layer_ids,
+          false, true, false, std::nullopt, false, true, std::nullopt,
+          LinearNumericPolicy::RowExactPortableV1,
+          SamplingContract::PositionCoupledV1, AttentionNumericPolicy::RowExactV1,
+          false, "bf16", &ref0);
+      require(p0.can_prepare_packed_verify_gpu_tokens(),
+              "resident PLE must allow GPU-token packed verify");
+
+      DFlashForward df0(ctx, df_w, df_cfg, kCtx, p0.embedding_weight(),
+                        p0.head_weight(), p0.feature_history(), libraries,
+                        false, LinearNumericPolicy::RowExactPortableV1,
+                        SamplingContract::PositionCoupledV1);
+      DFlashForward df1(ctx, df_w, df_cfg, kCtx, p1.embedding_weight(),
+                        p1.head_weight(), p1.feature_history(), libraries,
+                        false, LinearNumericPolicy::RowExactPortableV1,
+                        SamplingContract::PositionCoupledV1);
+      DFlashForward dref0(ctx, df_w, df_cfg, kCtx, ref0.embedding_weight(),
+                          ref0.head_weight(), ref0.feature_history(), libraries,
+                          false, LinearNumericPolicy::RowExactPortableV1,
+                          SamplingContract::PositionCoupledV1);
+      DFlashForward dref1(ctx, df_w, df_cfg, kCtx, ref1.embedding_weight(),
+                          ref1.head_weight(), ref1.feature_history(), libraries,
+                          false, LinearNumericPolicy::RowExactPortableV1,
+                          SamplingContract::PositionCoupledV1);
+
+      TargetGpuVerifier v0(ctx, p0.verification_logits_buffer(),
+                           std::uint32_t(cfg.vocab_size), libraries,
+                           SamplingContract::PositionCoupledV1);
+      TargetGpuVerifier v1(ctx, p1.verification_logits_buffer(),
+                           std::uint32_t(cfg.vocab_size), libraries,
+                           SamplingContract::PositionCoupledV1);
+      TargetGpuVerifier vref0(ctx, ref0.verification_logits_buffer(),
+                              std::uint32_t(cfg.vocab_size), libraries,
+                              SamplingContract::PositionCoupledV1);
+      TargetGpuVerifier vref1(ctx, ref1.verification_logits_buffer(),
+                              std::uint32_t(cfg.vocab_size), libraries,
+                              SamplingContract::PositionCoupledV1);
+
+      const GpuSamplingOptions samp{
+          .temperature = 0.6F,
+          .top_k = 64U,
+          .top_p = 0.95F,
+          .seed = 4242ULL,
+          .contract = SamplingContract::PositionCoupledV1,
+      };
+      const SamplingCouplingKey df_key{
+          .seed = 4242ULL,
+          .temperature = 0.6F,
+          .top_k = 64U,
+          .top_p = 0.95F,
+          .contract = SamplingContract::PositionCoupledV1,
+      };
+      const std::array<std::uint32_t, 6> pre0{3U, 11U, 19U, 27U, 35U, 43U};
+      const std::array<std::uint32_t, 5> pre1{5U, 13U, 23U, 31U, 39U};
+      const auto rpre0 = p0.run(pre0, samp);
+      const auto rpre1 = p1.run(pre1, samp);
+      static_cast<void>(ref0.run(pre0, samp));
+      static_cast<void>(ref1.run(pre1, samp));
+
+      const std::array<DFlashPackedSlotSlice, 2> df_slices{{
+          {&df0, rpre0.token, p0.position(), 3U, df_key, false,
+           DFlashVocabTier::Full},
+          {&df1, rpre1.token, p1.position(), 2U, df_key, false,
+           DFlashVocabTier::Full},
+      }};
+      const std::array<DFlashPackedSlotSlice, 2> df_ref_slices{{
+          {&dref0, rpre0.token, ref0.position(), 3U, df_key, false,
+           DFlashVocabTier::Full},
+          {&dref1, rpre1.token, ref1.position(), 2U, df_key, false,
+           DFlashVocabTier::Full},
+      }};
+      // 2-stage oracle:
+      const auto ref_df = dref0.propose_packed_batch(df_ref_slices, true, false);
+      std::vector<std::uint32_t> tin0{rpre0.token};
+      tin0.insert(tin0.end(), ref_df.slot_results[0].selection.tokens.begin(),
+                  ref_df.slot_results[0].selection.tokens.end());
+      std::vector<std::uint32_t> tin1{rpre1.token};
+      tin1.insert(tin1.end(), ref_df.slot_results[1].selection.tokens.begin(),
+                  ref_df.slot_results[1].selection.tokens.end());
+      const std::array<PackedSlotSlice, 2> pv_ref_slices{{
+          {&ref0, 0U, tin0, samp, true},
+          {&ref1, 1U, tin1, samp, true},
+      }};
+      static_cast<void>(ref0.run_packed_batch(pv_ref_slices, true, true));
+      const auto ref_d0 = vref0.select(ref_df.slot_results[0].selection.steps,
+                                       samp, ref0.position(), true);
+      const auto ref_d1 = vref1.select(ref_df.slot_results[1].selection.steps,
+                                       samp, ref1.position(), true);
+
+      // 1-CB chained Stage 3 path (including abort_packed_verify sanity test):
+      const std::array<PackedVerifyGpuSlice, 2> pv_slices{{
+          {&p0, 0U, 4U, samp},
+          {&p1, 1U, 3U, samp},
+      }};
+      auto aborted_pv = p0.prepare_packed_verify_gpu_tokens(pv_slices);
+      p0.abort_packed_verify(std::move(aborted_pv));
+
+      auto df_prep = df0.prepare_propose_packed_batch(df_slices, true, false);
+      auto pv_prep = p0.prepare_packed_verify_gpu_tokens(pv_slices);
+      const auto df_hb = df0.packed_handoff_buffers();
+      const auto v0_hb = v0.handoff_buffers();
+      const auto v1_hb = v1.handoff_buffers();
+      require(df_hb.sel_tokens && df_hb.sel_ids && df_hb.sel_probs &&
+                  df_hb.sel_fallback && v0_hb.proposal_tokens &&
+                  v1_hb.proposal_tokens,
+              "packed handoff buffers missing");
+      struct BridgeParams {
+        std::uint32_t slot_idx, row_offset, anchor, width, pad_begin,
+            qwen_capacity, vocab, selector_top_k, max_proposal_k, rejection,
+            pad0, pad1;
+      };
+      detail::forward::Encoder enc(ctx, libraries, 1U,
+                                   "test.stage3.packed.bridge");
+      enc.begin_stage("packed_bridge");
+      const BridgeParams p_s0{0U,
+                              pv_prep.row_offsets[0],
+                              rpre0.token,
+                              4U,
+                              pv_prep.capacity,
+                              pv_prep.capacity,
+                              std::uint32_t(cfg.vocab_size),
+                              df_hb.selector_top_k,
+                              v0_hb.max_proposal_k,
+                              1U,
+                              0U,
+                              0U};
+      const BridgeParams p_s1{1U,
+                              pv_prep.row_offsets[1],
+                              rpre1.token,
+                              3U,
+                              pv_prep.total_m,
+                              pv_prep.capacity,
+                              std::uint32_t(cfg.vocab_size),
+                              df_hb.selector_top_k,
+                              v1_hb.max_proposal_k,
+                              1U,
+                              0U,
+                              0U};
+      auto emit_b = [&](const BridgeParams &bp, const TargetGpuVerifyHandoffBuffers &vhb,
+                        std::optional<bool> barrier) {
+        auto &d = enc.emit(
+            "dflash_forward", "omlx_m5_packed_draft_to_verify_handoff_slot",
+            {.width = 32U}, {.width = 32U},
+            {detail::forward::Ref{df_hb.sel_tokens, 0ULL, df_hb.sel_tokens->size()},
+             detail::forward::Ref{df_hb.sel_ids, 0ULL, df_hb.sel_ids->size()},
+             detail::forward::Ref{df_hb.sel_probs, 0ULL, df_hb.sel_probs->size()},
+             detail::forward::Ref{df_hb.sel_fallback, 0ULL, df_hb.sel_fallback->size()},
+             detail::forward::Ref{&p0.token_ids_buffer(), 0ULL,
+                                  p0.token_ids_buffer().size()},
+             detail::forward::Ref{vhb.proposal_tokens, 0ULL,
+                                  vhb.proposal_tokens->size()},
+             detail::forward::Ref{vhb.proposal_ids, 0ULL,
+                                  vhb.proposal_ids->size()},
+             detail::forward::Ref{vhb.proposal_q, 0ULL, vhb.proposal_q->size()}},
+            barrier);
+        const auto raw = std::as_bytes(std::span(&bp, 1));
+        static_cast<void>(enc.dynamic(
+            d, 8U, std::vector<std::byte>(raw.begin(), raw.end())));
+      };
+      emit_b(p_s0, v0_hb, std::nullopt);
+      emit_b(p_s1, v1_hb, std::optional<bool>{false});
+      auto bridge_prof = enc.finish(true);
+      require(bridge_prof.icb.has_value(), "Stage 3 test bridge ICB missing");
+
+      auto sel0 =
+          v0.prepare_select_gpu_proposals(4U, samp, p0.position(), true, true);
+      auto sel1 =
+          v1.prepare_select_gpu_proposals(3U, samp, p1.position(), true, true);
+      require(df_prep.icb && pv_prep.icb && sel0.icb && sel1.icb,
+              "Stage 3 low-level ICBs missing");
+
+      const auto cb_before = ctx.registry_stats().command_buffers_submitted;
+      const auto chain_sub = ctx.replay_icb_batch(std::array<MetalIcbProfile *, 5>{
+          df_prep.icb, &(*bridge_prof.icb), pv_prep.icb, sel0.icb, sel1.icb});
+      const auto cb_after = ctx.registry_stats().command_buffers_submitted;
+      require(cb_after - cb_before == 1ULL,
+              "Stage 3 direct chain did not execute in exactly 1 command buffer");
+
+      const auto chained_df =
+          df0.finish_propose_packed_batch(std::move(df_prep), true, chain_sub);
+      const auto chained_pv =
+          p0.finish_prepared_packed_verify(std::move(pv_prep), chain_sub);
+      require(chained_pv.slot_results.size() == 2U,
+              "Stage 3 prepared packed verify slot_results mismatch");
+      const auto chained_d0 = v0.finish_prepared_select(
+          std::move(sel0), true, chain_sub,
+          chained_df.slot_results[0].selection.steps, &samp);
+      const auto chained_d1 = v1.finish_prepared_select(
+          std::move(sel1), true, chain_sub,
+          chained_df.slot_results[1].selection.steps, &samp);
+      require(chained_d0.verification.licensed_outputs ==
+                      ref_d0.verification.licensed_outputs &&
+                  chained_d1.verification.licensed_outputs ==
+                      ref_d1.verification.licensed_outputs,
+              "Stage 3 low-level 1-CB chain diverged from 2-stage oracle");
+      p0.abort_verify();
+      p1.abort_verify();
+      ref0.abort_verify();
+      ref1.abort_verify();
+    }
+  }
+
+  // 2. Deterministic NativeBackend::advance_batch parity matrix: Stage 3 ON vs OFF
+  //    across B={2,4}, T={0.0, 0.2, 0.6} (fixed seeds), B=2->B=5 workspace growth,
+  //    and mmap PLE safe fallback.
+  auto make_df_opts = [&](int max_conc, const std::string &ple_residency) {
+    auto opts = make_options(fixture_dir, libraries, max_conc,
+                             /*use_mtp=*/false, ple_residency);
+    opts.speculative.backend = SpeculativeBackend::dflash2;
+    opts.speculative.draft_tokens = 4;
+    opts.draft_dir = dflash_dir.string();
+    opts.path_overrides["spec_search"] = "off";
+    return opts;
+  };
+  auto run_on_backend = [&](detail::NativeBackend &backend,
+                            const std::vector<SubmitRequest> &reqs)
+      -> std::vector<std::vector<std::int32_t>> {
+    const std::size_t n = reqs.size();
+    std::vector<std::vector<std::int32_t>> outputs(n);
+    std::vector<std::unique_ptr<detail::BackendTask>> tasks(n);
+    std::vector<bool> done(n, false);
+    for (std::size_t i = 0; i < n; ++i) {
+      auto cancel = std::make_shared<std::atomic<bool>>(false);
+      tasks[i] = backend.start(
+          reqs[i], cancel, [&, i](std::vector<std::int32_t> toks) {
+            outputs[i].insert(outputs[i].end(), toks.begin(), toks.end());
+          });
+    }
+    for (int iter = 0; iter < 512; ++iter) {
+      std::vector<detail::BackendTask *> active;
+      std::vector<std::size_t> active_idx;
+      for (std::size_t i = 0; i < n; ++i) {
+        if (!done[i]) {
+          active.push_back(tasks[i].get());
+          active_idx.push_back(i);
+        }
+      }
+      if (active.empty())
+        break;
+      auto outcomes = backend.advance_batch(active);
+      for (std::size_t k = 0; k < outcomes.size(); ++k) {
+        if (outcomes[k].has_value()) {
+          require(outcomes[k]->kind == EventKind::finished,
+                  "Stage 3 task failed: " + outcomes[k]->error);
+          done[active_idx[k]] = true;
+          tasks[active_idx[k]].reset();
+        }
+      }
+    }
+    for (std::size_t i = 0; i < n; ++i) {
+      require(done[i], "Stage 3 task did not finish within 512 iterations");
+    }
+    return outputs;
+  };
+  auto run_engine_batch = [&](int max_conc, const std::vector<SubmitRequest> &reqs,
+                              bool disable_chain,
+                              const std::string &ple_residency)
+      -> std::pair<std::vector<std::vector<std::int32_t>>, StatsReport> {
+    if (disable_chain)
+      setenv("OMLX_M5_DISABLE_Q4_S10_PACKED_SPEC_CHAIN", "1", 1);
+    else
+      unsetenv("OMLX_M5_DISABLE_Q4_S10_PACKED_SPEC_CHAIN");
+    detail::NativeBackend backend(make_df_opts(max_conc, ple_residency));
+    backend.bind_owner(std::this_thread::get_id());
+    auto toks = run_on_backend(backend, reqs);
+    StatsReport st{};
+    backend.populate_stats(st);
+    unsetenv("OMLX_M5_DISABLE_Q4_S10_PACKED_SPEC_CHAIN");
+    return {std::move(toks), st};
+  };
+
+  auto make_batch_reqs = [&](int n, float temp, std::uint32_t top_k,
+                             float top_p) {
+    std::vector<SubmitRequest> reqs;
+    reqs.reserve(std::size_t(n));
+    for (int i = 0; i < n; ++i) {
+      SubmitRequest r = make_request(910U + std::uint32_t(i),
+                                     24U + std::size_t((i % 3) * 4), 20);
+      r.prompt_lookup = PromptLookupMode::Off;
+      r.sampling.temperature = temp;
+      r.sampling.top_k = top_k;
+      r.sampling.top_p = top_p;
+      r.sampling.auto_generated_seed = true;
+      reqs.push_back(std::move(r));
+    }
+    return reqs;
+  };
+
+  for (const int b : {2, 4}) {
+    struct TempCase {
+      float temp;
+      std::uint32_t top_k;
+      float top_p;
+    };
+    const std::array<TempCase, 3> cases{{
+        {0.0F, 1U, 1.0F},
+        {0.2F, 64U, 0.95F},
+        {0.6F, 64U, 0.95F},
+    }};
+    for (const auto &tc : cases) {
+      const auto reqs = make_batch_reqs(b, tc.temp, tc.top_k, tc.top_p);
+      const auto [on_toks, on_st] =
+          run_engine_batch(b, reqs, /*disable_chain=*/false, "resident");
+      const auto [off_toks, off_st] =
+          run_engine_batch(b, reqs, /*disable_chain=*/true, "resident");
+      require(on_toks == off_toks,
+              "Stage 3 ON vs OFF tokens diverged at B=" +
+                  std::to_string(b) + " T=" + std::to_string(tc.temp));
+      require(on_st.packed_batch_calls > 0U && on_st.spec_rounds > 0U &&
+                  off_st.spec_rounds > 0U,
+              "Stage 3 parity test did not exercise packed spec rounds (packed=" +
+                  std::to_string(on_st.packed_batch_calls) + " on_spec=" +
+                  std::to_string(on_st.spec_rounds) + " off_spec=" +
+                  std::to_string(off_st.spec_rounds) + ")");
+    }
+  }
+
+  // Workspace growth test: B=2 (pb_max_b=4) followed by B=5 (reallocates pb_* -> 8)
+  {
+    const auto reqs_b2 = make_batch_reqs(2, 0.6F, 64U, 0.95F);
+    const auto reqs_b5 = make_batch_reqs(5, 0.6F, 64U, 0.95F);
+
+    unsetenv("OMLX_M5_DISABLE_Q4_S10_PACKED_SPEC_CHAIN");
+    detail::NativeBackend backend(make_df_opts(6, "resident"));
+    backend.bind_owner(std::this_thread::get_id());
+    static_cast<void>(run_on_backend(backend, reqs_b2));
+    const auto on_toks5 = run_on_backend(backend, reqs_b5);
+    StatsReport on_st5{};
+    backend.populate_stats(on_st5);
+    require(on_st5.packed_batch_calls > 0U && on_st5.spec_rounds > 0U,
+            "Stage 3 workspace growth did not execute packed spec rounds");
+
+    const auto [off_toks5, off_st5] =
+        run_engine_batch(5, reqs_b5, /*disable_chain=*/true, "resident");
+    static_cast<void>(off_st5);
+    require(on_toks5 == off_toks5,
+            "Stage 3 workspace growth B=2->B=5 diverged from OFF oracle");
+  }
+
+  // mmap PLE safe fallback check at B=2:
+  {
+    const auto reqs = make_batch_reqs(2, 0.0F, 1U, 1.0F);
+    const auto [mmap_toks, mmap_st] =
+        run_engine_batch(2, reqs, /*disable_chain=*/false, "mmap");
+    const auto [off_toks, off_st] =
+        run_engine_batch(2, reqs, /*disable_chain=*/true, "mmap");
+    static_cast<void>(off_st);
+    require(mmap_toks == off_toks && mmap_st.spec_rounds > 0U,
+            "Stage 3 mmap PLE fallback diverged or skipped spec rounds");
+  }
+}
+
 } // namespace
 
 int main(int argc, char **argv) {
   try {
+    if (argc == 4 &&
+        std::string_view(argv[1]) == "--stage3-packed-chain-only") {
+      test_stage3_packed_spec_chain_parity(argv[2], argv[3]);
+      std::cout << "qwen4_concurrency_tests --stage3-packed-chain-only: PASS\n";
+      return 0;
+    }
     require(argc == 3, "expected <qwen4_fixture_dir> <metallib_dir>");
     const std::filesystem::path fixture_dir(argv[1]);
     const std::filesystem::path libraries(argv[2]);
@@ -2865,6 +3283,7 @@ int main(int argc, char **argv) {
     test_qwen4_heterogeneous_mixed_verify_ar_packed_batch(fixture_dir,
                                                           libraries);
     test_dual_inproc_engine_memory_budget(fixture_dir, libraries);
+    test_stage3_packed_spec_chain_parity(fixture_dir, libraries);
 
     std::cout << "qwen4_concurrency_tests: PASS\n";
     return 0;

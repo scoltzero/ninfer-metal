@@ -812,10 +812,37 @@ Json run_model_suite(const Options &o, const std::filesystem::path &kernel_dir) 
   auto mat_plan = plan_model_materialization(
       artifact, context,
       {.components = {ModelComponent::text}, .require_verified_payload = true});
-  const std::uint64_t resident_bytes = mat_plan.resident_bytes;
+  std::uint64_t resident_bytes = mat_plan.resident_bytes;
   const auto weights = materialize_model(artifact, std::move(mat_plan), context);
-  const auto layers =
-      build_qwen_layer_catalog(artifact, config, o.max_context, 64);
+
+  std::optional<ArtifactModel> ext_engram_artifact;
+  std::optional<MaterializedModel> ext_engram_weights;
+  if (config.is_qwen4_exp && !config.ple_layer_ids.empty() &&
+      std::none_of(artifact.objects().begin(), artifact.objects().end(),
+                   [](const ArtifactObject &obj) {
+                     return classify_model_component(obj.name) ==
+                            ModelComponent::ple_ngram;
+                   })) {
+    const auto parent = o.model_artifact.parent_path();
+    for (const char *name : {"engram.miv", "engram_q6.miv", "engram_q4.miv"}) {
+      const auto cand = parent / name;
+      if (std::filesystem::is_regular_file(cand)) {
+        ext_engram_artifact.emplace(ArtifactModel::open(cand, true));
+        auto eplan = plan_model_materialization(
+            *ext_engram_artifact, context,
+            {.components = {ModelComponent::ple_ngram},
+             .require_verified_payload = true});
+        resident_bytes += eplan.resident_bytes;
+        ext_engram_weights.emplace(
+            materialize_model(*ext_engram_artifact, std::move(eplan), context));
+        break;
+      }
+    }
+  }
+
+  const auto layers = build_qwen_layer_catalog(
+      artifact, config, o.max_context, 64,
+      ext_engram_artifact ? &*ext_engram_artifact : nullptr);
 
   const bool split_kv = config.full_attention_layers() > 0 &&
                         context.capabilities().profile.probe.apple_gpu_family >= 9;
@@ -827,7 +854,10 @@ Json run_model_suite(const Options &o, const std::filesystem::path &kernel_dir) 
                       /*enable_batch=*/false, /*moe_override=*/{},
                       LinearNumericPolicy::RowExactPortableV1,
                       SamplingContract::PositionCoupledV1,
-                      AttentionNumericPolicy::RowExactV1);
+                      AttentionNumericPolicy::RowExactV1,
+                      /*inspect_tensors_workspace=*/false, "bf16", nullptr,
+                      false, 0, nullptr, nullptr, QwenPrefillOptions{},
+                      ext_engram_weights ? &*ext_engram_weights : nullptr);
 
   GpuSamplingOptions sampling{};
   sampling.contract = SamplingContract::PositionCoupledV1;

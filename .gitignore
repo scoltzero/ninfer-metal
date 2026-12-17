@@ -54,6 +54,7 @@ omlx/**/*.log
 /tools/*
 !/tools/snapshot_checkpoint_headers.py
 /docs/records/
+/docs/plan/
 /docs/context-compaction-plan.md
 
 # MIV SwiftPM development artifacts.
