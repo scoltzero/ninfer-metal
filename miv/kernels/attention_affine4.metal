@@ -5923,6 +5923,124 @@ kernel void omlx_m5_paged_kv_compact_affine4_g128(
   }
 }
 
+[[max_total_threads_per_threadgroup(32)]]
+kernel void omlx_m5_paged_kv_compact_affine4_g128_slot(
+    device uchar *cache_key [[buffer(0)]],
+    device uchar *cache_value [[buffer(1)]],
+    device const uint *page_table [[buffer(2)]],
+    device const uint *accepted_path_slots [[buffer(3)]],
+    constant PagedKvCompactParams &p [[buffer(4)]],
+    uint lane [[thread_index_in_simdgroup]],
+    uint3 tg [[threadgroup_position_in_grid]]) {
+  const uint kvh = tg.y;
+  if (kvh >= p.kv_heads || p.count <= 1u ||
+      (p.head_dim != 256u && p.head_dim != 128u)) {
+    return;
+  }
+  const ulong page_bytes =
+      affine4_kv::page_byte_stride(p.page_tokens, p.kv_heads, p.head_dim);
+  const ulong head_code_bytes =
+      ulong(p.page_tokens) * ulong(p.head_dim / 2u);
+  const ulong all_codes_bytes = ulong(p.kv_heads) * head_code_bytes;
+  const uint max_s = min(p.count, 16u);
+
+  for (uint s = 1u; s < max_s; ++s) {
+    const uint src_row = accepted_path_slots[p.pad0 + s];
+    if (src_row == s || src_row >= 16u) {
+      continue;
+    }
+    const uint dst_pos = p.base_kv_pos + s;
+    const uint src_pos = p.base_kv_pos + src_row;
+    const uint dst_lp = dst_pos / p.page_tokens;
+    const uint dst_w = dst_pos - dst_lp * p.page_tokens;
+    const uint dst_pp = page_table[dst_lp];
+    const uint src_lp = src_pos / p.page_tokens;
+    const uint src_w = src_pos - src_lp * p.page_tokens;
+    const uint src_pp = page_table[src_lp];
+
+    device uchar *k_dst_page = cache_key + ulong(dst_pp) * page_bytes;
+    device const uchar *k_src_page = cache_key + ulong(src_pp) * page_bytes;
+    device uchar *v_dst_page = cache_value + ulong(dst_pp) * page_bytes;
+    device const uchar *v_src_page = cache_value + ulong(src_pp) * page_bytes;
+
+    device uchar *k_dst_codes = k_dst_page + ulong(kvh) * head_code_bytes;
+    device const uchar *k_src_codes = k_src_page + ulong(kvh) * head_code_bytes;
+    device uchar *v_dst_codes = v_dst_page + ulong(kvh) * head_code_bytes;
+    device const uchar *v_src_codes = v_src_page + ulong(kvh) * head_code_bytes;
+
+    reinterpret_cast<device ushort *>(k_dst_codes + ulong(dst_w) * 64ul)[lane] =
+        reinterpret_cast<device const ushort *>(
+            k_src_codes + ulong(src_w) * 64ul)[lane];
+    reinterpret_cast<device ushort *>(v_dst_codes + ulong(dst_w) * 64ul)[lane] =
+        reinterpret_cast<device const ushort *>(
+            v_src_codes + ulong(src_w) * 64ul)[lane];
+    if (p.head_dim == 256u) {
+      reinterpret_cast<device ushort *>(
+          k_dst_codes + (ulong(p.page_tokens) + ulong(dst_w)) * 64ul)[lane] =
+          reinterpret_cast<device const ushort *>(
+              k_src_codes + (ulong(p.page_tokens) + ulong(src_w)) * 64ul)[lane];
+      reinterpret_cast<device ushort *>(
+          v_dst_codes + (ulong(p.page_tokens) + ulong(dst_w)) * 64ul)[lane] =
+          reinterpret_cast<device const ushort *>(
+              v_src_codes + (ulong(p.page_tokens) + ulong(src_w)) * 64ul)[lane];
+    }
+    if (lane == 0u) {
+      reinterpret_cast<device KvAffine4VecMeta *>(k_dst_page + all_codes_bytes)
+          [ulong(kvh) * p.page_tokens + dst_w] =
+              reinterpret_cast<device const KvAffine4VecMeta *>(
+                  k_src_page + all_codes_bytes)[ulong(kvh) * p.page_tokens +
+                                                src_w];
+      reinterpret_cast<device KvAffine4VecMeta *>(v_dst_page + all_codes_bytes)
+          [ulong(kvh) * p.page_tokens + dst_w] =
+              reinterpret_cast<device const KvAffine4VecMeta *>(
+                  v_src_page + all_codes_bytes)[ulong(kvh) * p.page_tokens +
+                                                src_w];
+    }
+    simdgroup_barrier(mem_flags::mem_device);
+  }
+}
+
+[[max_total_threads_per_threadgroup(32)]]
+kernel void omlx_m5_paged_kv_compact_bf16_slot(
+    device bfloat *cache_key [[buffer(0)]],
+    device bfloat *cache_value [[buffer(1)]],
+    device const uint *page_table [[buffer(2)]],
+    device const uint *accepted_path_slots [[buffer(3)]],
+    constant PagedKvCompactParams &p [[buffer(4)]],
+    uint lane [[thread_index_in_simdgroup]],
+    uint3 tg [[threadgroup_position_in_grid]]) {
+  const uint kvh = tg.y;
+  if (kvh >= p.kv_heads || p.count <= 1u || p.page_tokens == 0u) {
+    return;
+  }
+  const uint max_s = min(p.count, 16u);
+  for (uint s = 1u; s < max_s; ++s) {
+    const uint src_row = accepted_path_slots[p.pad0 + s];
+    if (src_row == s || src_row >= 16u) {
+      continue;
+    }
+    const uint dst_pos = p.base_kv_pos + s;
+    const uint src_pos = p.base_kv_pos + src_row;
+    const uint dst_lp = dst_pos / p.page_tokens;
+    const uint dst_w = dst_pos - dst_lp * p.page_tokens;
+    const uint dst_pp = page_table[dst_lp];
+    const uint src_lp = src_pos / p.page_tokens;
+    const uint src_w = src_pos - src_lp * p.page_tokens;
+    const uint src_pp = page_table[src_lp];
+    const ulong dst_base =
+        ((ulong(dst_pp) * p.page_tokens + dst_w) * p.kv_heads + kvh) *
+        p.head_dim;
+    const ulong src_base =
+        ((ulong(src_pp) * p.page_tokens + src_w) * p.kv_heads + kvh) *
+        p.head_dim;
+    for (uint d = lane; d < p.head_dim; d += 32u) {
+      cache_key[dst_base + d] = cache_key[src_base + d];
+      cache_value[dst_base + d] = cache_value[src_base + d];
+    }
+    simdgroup_barrier(mem_flags::mem_device);
+  }
+}
+
 // ============================================================================
 // 8. [MODEL:Qwen3.8-27B] Stage 9 (WI9.4): GridOrder=2 ((kvh, rblk) innermost)
 //    8-SG NAX Split-KV entrypoints delegating to a5_nax_8sg_core<16u, true>

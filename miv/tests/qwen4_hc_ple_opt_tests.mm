@@ -8062,6 +8062,471 @@ void test_qwen4_35b_hc_nax_bm8(MetalTest &m, const char *qwen_path) {
             << "ms; T=32 fw=" << t32_fw << "ms mix=" << t32_mx << "ms)\n";
 }
 
+void test_qwen4_35b_hc_nax_bm16(MetalTest &m, const char *qwen_path) {
+  if (![m.device supportsFamily:(MTLGPUFamily)1010]) {
+    std::cout << "[SKIP] test_qwen4_35b_hc_nax_bm16 (requires Apple10 NAX)\n";
+    return;
+  }
+  const std::filesystem::path nax_path =
+      std::filesystem::path(qwen_path).parent_path() /
+      "omlx_m5_affine_nax.metallib";
+  if (!std::filesystem::exists(nax_path)) {
+    std::cout << "[SKIP] test_qwen4_35b_hc_nax_bm16 (missing "
+              << nax_path.string() << ")\n";
+    return;
+  }
+  NSError *error = nil;
+  id<MTLLibrary> nax_lib = [m.device
+      newLibraryWithURL:[NSURL fileURLWithPath:[NSString
+                                                   stringWithUTF8String:nax_path.c_str()]]
+                  error:&error];
+  require(nax_lib != nil, "failed to load omlx_m5_affine_nax.metallib");
+
+  auto nax_pipeline = [&](NSString *name, bool support_icb = false) {
+    id<MTLFunction> fn = [nax_lib newFunctionWithName:name];
+    require(fn != nil, std::string("missing Qwen4-35B BM16 HC function: ") +
+                           [name UTF8String]);
+    if (support_icb) {
+      MTLComputePipelineDescriptor *desc =
+          [[MTLComputePipelineDescriptor alloc] init];
+      desc.computeFunction = fn;
+      desc.supportIndirectCommandBuffers = YES;
+      NSError *perr = nil;
+      auto p = [m.device newComputePipelineStateWithDescriptor:desc
+                                                       options:MTLPipelineOptionNone
+                                                    reflection:nil
+                                                         error:&perr];
+      require(p != nil,
+              std::string("BM16 HC ICB PSO failed: ") + [name UTF8String]);
+      return p;
+    }
+    NSError *perr = nil;
+    auto p = [m.device newComputePipelineStateWithFunction:fn error:&perr];
+    require(p != nil, std::string("BM16 HC PSO failed: ") + [name UTF8String]);
+    return p;
+  };
+
+  auto p_bm32_fw = nax_pipeline(
+      @"omlx_m5_qwen4_hc_all_mivfp4_fwht_h2048_r256_nax_bm32_t256", true);
+  auto p_bm32_fw_tap = nax_pipeline(
+      @"omlx_m5_qwen4_hc_all_mivfp4_fwht_tap_h2048_r256_nax_bm32_t256");
+  auto p_bm32_mx = nax_pipeline(
+      @"omlx_m5_qwen4_hc_all_mivfp4_down_q8_up_h2048_r256_nax_bm32_t256", true);
+  auto p_bm32_mx_tap = nax_pipeline(
+      @"omlx_m5_qwen4_hc_all_mivfp4_down_q8_up_tap_h2048_r256_nax_bm32_t256");
+
+  auto p_bm16_fw = nax_pipeline(
+      @"omlx_m5_qwen4_hc_all_mivfp4_fwht_h2048_r256_nax_bm16_t256", true);
+  auto p_bm16_fw_tap = nax_pipeline(
+      @"omlx_m5_qwen4_hc_all_mivfp4_fwht_tap_h2048_r256_nax_bm16_t256");
+  auto p_bm16_mx = nax_pipeline(
+      @"omlx_m5_qwen4_hc_all_mivfp4_down_q8_up_h2048_r256_nax_bm16_t256", true);
+  auto p_bm16_mx_tap = nax_pipeline(
+      @"omlx_m5_qwen4_hc_all_mivfp4_down_q8_up_tap_h2048_r256_nax_bm16_t256");
+
+  const bool shader_val =
+      (std::getenv("MTL_SHADER_VALIDATION") != nullptr &&
+       std::string(std::getenv("MTL_SHADER_VALIDATION")) != "0");
+  auto inspect_agx = [&](id<MTLComputePipelineState> pso)
+      -> std::tuple<bool, uint32_t, uint32_t> {
+    Class cls = object_getClass(pso);
+    while (cls != Nil) {
+      Ivar iv = class_getInstanceVariable(cls, "_impl");
+      if (iv != nullptr) {
+        const char *enc = ivar_getTypeEncoding(iv);
+        if (enc != nullptr && std::strstr(enc, "RuntimeState") != nullptr) {
+          const auto *base =
+              reinterpret_cast<const uint8_t *>((__bridge const void *)pso);
+          const auto *u32 =
+              reinterpret_cast<const uint32_t *>(base + ivar_getOffset(iv));
+          return {true, u32[42], u32[45]};
+        }
+        break;
+      }
+      cls = class_getSuperclass(cls);
+    }
+    return {false, 0u, 0u};
+  };
+  if (!shader_val) {
+    for (const auto &[kname, pso] :
+         std::array<std::pair<const char *, id<MTLComputePipelineState>>, 4>{{
+             {"bm16_fwht", p_bm16_fw},
+             {"bm16_fwht_tap", p_bm16_fw_tap},
+             {"bm16_down_q8_up", p_bm16_mx},
+             {"bm16_down_q8_up_tap", p_bm16_mx_tap},
+         }}) {
+      require(pso.staticThreadgroupMemoryLength <= 16384u,
+              std::string(kname) + " TG SRAM > 16384 B: " +
+                  std::to_string(pso.staticThreadgroupMemoryLength));
+      const auto [avail, gpr, spill] = inspect_agx(pso);
+      (void)gpr;
+      if (avail) {
+        require(spill == 0u,
+                std::string(kname) + " has non-zero register spill: " +
+                    std::to_string(spill));
+      }
+    }
+  }
+
+  constexpr uint32_t H = 2048u, HC = 4u, K = 8192u, R = 256u, GS = 64u;
+  constexpr uint32_t kTaps = 5u, kSyncSlots = 64u, kSyncSlotWords = 16u;
+  constexpr float EPS = 1e-6f;
+
+  auto fill_bf16 = [&](id<MTLBuffer> b, float scale, uint32_t seed) {
+    auto *p = static_cast<uint16_t *>(b.contents);
+    for (size_t i = 0; i < b.length / 2u; ++i) {
+      const int32_t q = int32_t((i * 37u + seed * 13u) % 23u) - 11;
+      p[i] = float_to_bf16(scale * float(q));
+    }
+  };
+  auto make_miv = [&](uint32_t rows, uint32_t cols, uint32_t seed) {
+    const uint32_t groups = cols / GS;
+    const uint32_t padded_n = (rows + 15u) & ~15u;
+    auto cw = m.buffer(size_t(padded_n >> 4u) * groups * 512u);
+    auto ms = m.buffer(size_t(groups) * rows * 4u);
+    auto *cp = static_cast<uint8_t *>(cw.contents);
+    auto *mp = static_cast<uint32_t *>(ms.contents);
+    for (uint32_t r = 0; r < rows; ++r) {
+      for (uint32_t g = 0; g < groups; ++g) {
+        const uint16_t sc =
+            float_to_bf16(0.0005f * float(1 + ((r + g + seed) % 5)));
+        const uint32_t u0 = (r * 3u + g + seed) & 15u;
+        const uint32_t u1 = (r * 5u + g * 2u + seed) & 15u;
+        const uint32_t u2 = (r * 7u + g * 3u + seed) & 15u;
+        const uint32_t u3 = (r * 11u + g * 5u + seed) & 15u;
+        mp[size_t(g) * rows + r] =
+            uint32_t(sc) | (u0 << 16u) | (u1 << 20u) | (u2 << 24u) | (u3 << 28u);
+        for (uint32_t c = 0; c < GS; ++c) {
+          const uint8_t code = uint8_t(
+              ((r * 13u + g * 7u + c * 3u + seed) & 15u) |
+              (((r * 5u + g + c * 7u + seed) & 15u) << 4u));
+          const uint32_t slot =
+              ((c & 12u) << 2u) | ((c >> 2u) & 12u) | (c & 3u);
+          cp[((size_t(r >> 4u) * groups + g) * 512u) + (r & 15u) * 32u +
+             (slot >> 1u)] = code;
+        }
+      }
+    }
+    return std::pair{cw, ms};
+  };
+  auto make_q8_up_v2 = [&](uint32_t rows, uint32_t cols, uint32_t seed) {
+    const uint32_t padded_n = (rows + 15u) & ~15u;
+    const uint32_t groups = cols / GS;
+    auto nax_w = m.buffer(size_t(padded_n) * cols);
+    auto nax_sb = m.buffer(size_t(padded_n) * groups * 4u);
+    auto *nw_p = static_cast<uint8_t *>(nax_w.contents);
+    auto *nsb = static_cast<uint16_t *>(nax_sb.contents);
+    for (uint32_t r = 0; r < rows; ++r) {
+      for (uint32_t g = 0; g < groups; ++g) {
+        const uint16_t sc_bf =
+            float_to_bf16(0.00025f * float(1 + ((r + g + seed) % 7)));
+        const float sc = bf16_to_float(sc_bf);
+        const uint16_t bi_bf = float_to_bf16(-128.0f * sc);
+        nsb[2 * (size_t(g) * padded_n + r) + 0] = sc_bf;
+        nsb[2 * (size_t(g) * padded_n + r) + 1] = bi_bf;
+        for (uint32_t c = 0; c < GS; ++c) {
+          const uint8_t code =
+              uint8_t((r * 17u + g * 11u + c * 5u + seed) & 255u);
+          const uint32_t slot =
+              ((c & 12u) << 2u) | ((c >> 2u) & 12u) | (c & 3u);
+          nw_p[((size_t(r >> 4u) * groups + g) * 1024u) + (r & 15u) * 64u +
+               slot] = code;
+        }
+      }
+    }
+    return std::pair{nax_w, nax_sb};
+  };
+
+  auto [dw_miv, dms_miv] = make_miv(R, K, 11u);
+  auto [uw_miv, ums_miv] = make_miv(K, R, 29u);
+  auto [uw_q8v2, usb_q8v2] = make_q8_up_v2(K, R, 41u);
+  const uint32_t groups_k = K / GS;
+  auto iw_rs = m.buffer(size_t(HC) * K);
+  auto is_rs = m.buffer(size_t(HC) * groups_k * 2u);
+  auto ib_rs = m.buffer(size_t(HC) * groups_k * 2u);
+  auto iw_v2 = m.buffer(size_t(groups_k) * 1024u);
+  auto isb_v2 = m.buffer(size_t(groups_k) * 16u * 4u);
+  {
+    auto *iw = static_cast<uint8_t *>(iw_rs.contents);
+    auto *is = static_cast<uint16_t *>(is_rs.contents);
+    auto *ib = static_cast<uint16_t *>(ib_rs.contents);
+    auto *iw2 = static_cast<uint8_t *>(iw_v2.contents);
+    auto *sb2 = static_cast<uint32_t *>(isb_v2.contents);
+    for (uint32_t r = 0; r < HC; ++r) {
+      for (uint32_t g = 0; g < groups_k; ++g) {
+        const uint16_t sc_bf = float_to_bf16(0.002f * float(1 + ((r + g) % 5)));
+        const uint16_t bi_bf = float_to_bf16(-0.125f);
+        is[size_t(r) * groups_k + g] = sc_bf;
+        ib[size_t(r) * groups_k + g] = bi_bf;
+        sb2[size_t(g) * 16u + r] =
+            uint32_t(sc_bf) | (uint32_t(bi_bf) << 16u);
+        for (uint32_t dr = 0; dr < 4u; ++dr) {
+          for (uint32_t kl = 0; kl < 4u; ++kl) {
+            for (uint32_t q = 0; q < 4u; ++q) {
+              const uint32_t c = dr * 16u + kl * 4u + q;
+              const uint8_t v =
+                  uint8_t((r * 17u + g * 9u + c * 5u + 7u) & 255u);
+              iw[size_t(r) * K + g * GS + c] = v;
+              iw2[size_t(g) * 1024u + r * 64u + kl * 16u + dr * 4u + q] = v;
+            }
+          }
+        }
+      }
+    }
+  }
+  auto nw = m.buffer(size_t(K) * 2u);
+  fill_bf16(nw, 0.05f, 37u);
+  auto sync_buf = m.buffer(size_t(kSyncSlots) * kSyncSlotWords * 4u);
+  const uint32_t phys_cores = probe_real_phys_gpu_cores();
+  const uint32_t nax_tgs =
+      std::min<uint32_t>(64u, std::max<uint32_t>(1u, phys_cores));
+
+  auto cosine_bf16 = [](const uint16_t *a, const uint16_t *b, size_t n) {
+    double dot = 0.0, na = 0.0, nb = 0.0;
+    for (size_t i = 0; i < n; ++i) {
+      const double fa = bf16_to_float(a[i]);
+      const double fb = bf16_to_float(b[i]);
+      dot += fa * fb;
+      na += fa * fa;
+      nb += fb * fb;
+    }
+    return (na > 0.0 && nb > 0.0) ? (dot / std::sqrt(na * nb)) : 1.0;
+  };
+
+  struct HcParamsCpu {
+    uint32_t rows, inject, deferred, flags, up_stride, num_tgs, inj_in_off,
+        inj_out_off;
+    float eps;
+    uint32_t sync_slot;
+  };
+
+  auto check_case = [&](uint32_t grid_t, uint32_t T, uint32_t mix_mode,
+                        uint32_t def_chk, uint32_t inj_chk, uint32_t v2_chk,
+                        uint32_t tap_chk) {
+    const uint32_t base_flags =
+        mix_mode ? ((1u << 2u) | (1u << 3u) | (1u << 5u))
+                 : ((1u << 3u) | (1u << 4u) | (1u << 5u) | (1u << 6u));
+    const uint32_t tap_idx = (T + def_chk) % kTaps;
+    const uint32_t tap_flags =
+        tap_chk ? (0x8000u | (kTaps << 16u) | (tap_idx << 24u)) : 0u;
+    const uint32_t flags = base_flags | (v2_chk ? 2u : 0u) | tap_flags;
+    id<MTLBuffer> uw_use = mix_mode ? uw_q8v2 : uw_miv;
+    id<MTLBuffer> us_use = mix_mode ? usb_q8v2 : ums_miv;
+    id<MTLBuffer> iw_use = v2_chk ? iw_v2 : iw_rs;
+    id<MTLBuffer> is_use = v2_chk ? isb_v2 : is_rs;
+    id<MTLBuffer> ib_use = v2_chk ? isb_v2 : ib_rs;
+
+    auto hc_init = m.buffer(size_t(T) * K * 2u);
+    auto delta = m.buffer(size_t(T) * H * 2u);
+    auto inj_init = m.buffer(size_t(T) * HC * 2u);
+    fill_bf16(hc_init, 0.06f, 701u + T * 7u + def_chk * 3u);
+    fill_bf16(delta, 0.04f, 733u + T * 5u + inj_chk * 11u);
+    fill_bf16(inj_init, 0.11f, 761u + T);
+
+    auto dst_ref = m.buffer(size_t(T) * K * 2u);
+    auto act_ref = m.buffer(size_t(T) * R * 2u);
+    auto inj_ref = m.buffer(size_t(grid_t) * HC * 4u);
+    auto mix_ref = m.buffer(size_t(T) * H * 2u);
+    auto nm_ref = m.buffer(size_t(T) * K * 2u);
+    auto fw_ref = m.buffer(663552u);
+    auto feat_ref = m.buffer(size_t(T) * kTaps * H * 2u);
+    std::memcpy(static_cast<uint16_t *>(inj_ref.contents) + grid_t * HC,
+                inj_init.contents, size_t(T) * HC * 2u);
+
+    HcParamsCpu ap_ref{T, inj_chk, def_chk, flags, R, nax_tgs,
+                       grid_t * HC, 0u, EPS, (T + mix_mode * 9u) & 63u};
+    id<MTLComputePipelineState> p_ref =
+        mix_mode ? (tap_chk ? p_bm32_mx_tap : p_bm32_mx)
+                 : (tap_chk ? p_bm32_fw_tap : p_bm32_fw);
+    NSArray<id<MTLBuffer>> *ref_bufs = tap_chk
+        ? @[
+            hc_init, delta, nw, dst_ref, dw_miv, dms_miv, dms_miv, iw_use,
+            is_use, ib_use, uw_use, us_use, us_use, act_ref, inj_ref,
+            mix_ref, sync_buf, nm_ref, fw_ref, feat_ref
+          ]
+        : @[
+            hc_init, delta, nw, dst_ref, dw_miv, dms_miv, dms_miv, iw_use,
+            is_use, ib_use, uw_use, us_use, us_use, act_ref, inj_ref,
+            mix_ref, sync_buf, nm_ref, fw_ref
+          ];
+    m.dispatch(p_ref, ref_bufs, &ap_ref, sizeof(ap_ref),
+               MTLSizeMake(32, nax_tgs * 8u, 1), MTLSizeMake(32, 8u, 1));
+
+    auto dst_opt = m.buffer(size_t(T) * K * 2u);
+    auto act_opt = m.buffer(size_t(T) * R * 2u);
+    auto inj_opt = m.buffer(size_t(grid_t) * HC * 4u);
+    auto mix_opt = m.buffer(size_t(T) * H * 2u);
+    auto nm_opt = m.buffer(size_t(T) * K * 2u);
+    auto fw_opt = m.buffer(331776u);
+    auto feat_opt = m.buffer(size_t(T) * kTaps * H * 2u);
+    std::memcpy(static_cast<uint16_t *>(inj_opt.contents) + grid_t * HC,
+                inj_init.contents, size_t(T) * HC * 2u);
+
+    HcParamsCpu ap_opt{T, inj_chk, def_chk, flags, R, nax_tgs,
+                       grid_t * HC, 0u, EPS, (T + mix_mode * 19u + 7u) & 63u};
+    id<MTLComputePipelineState> p_opt =
+        mix_mode ? (tap_chk ? p_bm16_mx_tap : p_bm16_mx)
+                 : (tap_chk ? p_bm16_fw_tap : p_bm16_fw);
+    NSArray<id<MTLBuffer>> *opt_bufs = tap_chk
+        ? @[
+            hc_init, delta, nw, dst_opt, dw_miv, dms_miv, dms_miv, iw_use,
+            is_use, ib_use, uw_use, us_use, us_use, act_opt, inj_opt,
+            mix_opt, sync_buf, nm_opt, fw_opt, feat_opt
+          ]
+        : @[
+            hc_init, delta, nw, dst_opt, dw_miv, dms_miv, dms_miv, iw_use,
+            is_use, ib_use, uw_use, us_use, us_use, act_opt, inj_opt,
+            mix_opt, sync_buf, nm_opt, fw_opt
+          ];
+    m.dispatch(p_opt, opt_bufs, &ap_opt, sizeof(ap_opt),
+               MTLSizeMake(32, nax_tgs * 8u, 1), MTLSizeMake(32, 8u, 1));
+
+    if (def_chk) {
+      require(std::memcmp(dst_ref.contents, dst_opt.contents,
+                          size_t(T) * K * 2u) == 0,
+              "Qwen4-35B BM16 HC hc_dst != bm32 at T=" + std::to_string(T));
+    }
+    if (tap_chk) {
+      const auto *mp = static_cast<const uint16_t *>(mix_opt.contents);
+      const auto *fp = static_cast<const uint16_t *>(feat_opt.contents);
+      for (uint32_t row = 0; row < T; ++row) {
+        require(std::memcmp(mp + size_t(row) * H,
+                            fp + (size_t(row) * kTaps + tap_idx) * H,
+                            size_t(H) * 2u) == 0,
+                "Qwen4-35B BM16 HC tap != mixed at T=" + std::to_string(T));
+      }
+    }
+    auto check_ulp = [&](id<MTLBuffer> a_buf, id<MTLBuffer> b_buf, size_t n,
+                         const char *tag) {
+      const auto *a = static_cast<const uint16_t *>(a_buf.contents);
+      const auto *b = static_cast<const uint16_t *>(b_buf.contents);
+      uint16_t max_u = 0;
+      for (size_t i = 0; i < n; ++i) {
+        max_u = std::max(max_u, bf16_ulp_diff(a[i], b[i]));
+      }
+      require(max_u <= 1u,
+              std::string("Qwen4-35B BM16 HC ") + tag + " ULP=" +
+                  std::to_string(max_u) + " T=" + std::to_string(T) +
+                  " mix=" + std::to_string(mix_mode));
+      const double cosv = cosine_bf16(a, b, n);
+      require(cosv >= 0.99999,
+              std::string("Qwen4-35B BM16 HC ") + tag + " cosine=" +
+                  std::to_string(cosv));
+    };
+    if (inj_chk) {
+      check_ulp(inj_ref, inj_opt, size_t(T) * HC, "inj");
+    }
+    check_ulp(act_ref, act_opt, size_t(T) * R, "act");
+    check_ulp(mix_ref, mix_opt, size_t(T) * H, "mix");
+  };
+
+  for (uint32_t mix_mode : {0u, 1u}) {
+    for (uint32_t T : {9u, 12u, 16u}) {
+      for (uint32_t def_chk : {0u, 1u}) {
+        for (uint32_t inj_chk : {0u, 1u}) {
+          const uint32_t v2_max = inj_chk ? 1u : 0u;
+          for (uint32_t v2_chk = 0u; v2_chk <= v2_max; ++v2_chk) {
+            const uint32_t tap_chk = (mix_mode + def_chk + inj_chk + T) & 1u;
+            check_case(T, T, mix_mode, def_chk, inj_chk, v2_chk, tap_chk);
+          }
+        }
+      }
+    }
+    check_case(16u, 10u, mix_mode, 1u, 1u, 1u, 1u);
+  }
+
+  auto time_1disp_97x = [&](id<MTLComputePipelineState> pso, uint32_t T,
+                            uint32_t mix_mode, uint32_t slot) -> double {
+    const uint32_t flags =
+        (mix_mode ? ((1u << 2u) | (1u << 3u) | (1u << 5u))
+                  : ((1u << 3u) | (1u << 4u) | (1u << 5u) | (1u << 6u))) |
+        2u;
+    id<MTLBuffer> uw_use = mix_mode ? uw_q8v2 : uw_miv;
+    id<MTLBuffer> us_use = mix_mode ? usb_q8v2 : ums_miv;
+    auto hc_init = m.buffer(size_t(T) * K * 2u);
+    auto delta = m.buffer(size_t(T) * H * 2u);
+    fill_bf16(hc_init, 0.05f, 911u + T);
+    fill_bf16(delta, 0.03f, 923u + T);
+    auto dst = m.buffer(size_t(T) * K * 2u);
+    auto act = m.buffer(size_t(T) * R * 2u);
+    auto inj = m.buffer(size_t(T) * HC * 4u);
+    auto mix = m.buffer(size_t(T) * H * 2u);
+    auto nm = m.buffer(size_t(T) * K * 2u);
+    auto fw = m.buffer(663552u);
+    auto pbuf = m.buffer(sizeof(HcParamsCpu));
+    HcParamsCpu ap{T, 1u, 1u, flags, R, nax_tgs, T * HC, 0u, EPS, slot};
+    std::memcpy(pbuf.contents, &ap, sizeof(ap));
+    MTLIndirectCommandBufferDescriptor *d =
+        [[MTLIndirectCommandBufferDescriptor alloc] init];
+    d.commandTypes = MTLIndirectCommandTypeConcurrentDispatchThreads;
+    d.inheritBuffers = NO;
+    d.inheritPipelineState = NO;
+    d.maxKernelBufferBindCount = 24;
+    id<MTLIndirectCommandBuffer> icb = [m.device
+        newIndirectCommandBufferWithDescriptor:d
+                               maxCommandCount:1
+                                       options:MTLResourceStorageModeShared];
+    id<MTLIndirectComputeCommand> c = [icb indirectComputeCommandAtIndex:0];
+    [c setComputePipelineState:pso];
+    [c setKernelBuffer:hc_init offset:0 atIndex:0];
+    [c setKernelBuffer:delta offset:0 atIndex:1];
+    [c setKernelBuffer:nw offset:0 atIndex:2];
+    [c setKernelBuffer:dst offset:0 atIndex:3];
+    [c setKernelBuffer:dw_miv offset:0 atIndex:4];
+    [c setKernelBuffer:dms_miv offset:0 atIndex:5];
+    [c setKernelBuffer:dms_miv offset:0 atIndex:6];
+    [c setKernelBuffer:iw_v2 offset:0 atIndex:7];
+    [c setKernelBuffer:isb_v2 offset:0 atIndex:8];
+    [c setKernelBuffer:isb_v2 offset:0 atIndex:9];
+    [c setKernelBuffer:uw_use offset:0 atIndex:10];
+    [c setKernelBuffer:us_use offset:0 atIndex:11];
+    [c setKernelBuffer:us_use offset:0 atIndex:12];
+    [c setKernelBuffer:act offset:0 atIndex:13];
+    [c setKernelBuffer:inj offset:0 atIndex:14];
+    [c setKernelBuffer:mix offset:0 atIndex:15];
+    [c setKernelBuffer:sync_buf offset:0 atIndex:16];
+    [c setKernelBuffer:nm offset:0 atIndex:17];
+    [c setKernelBuffer:fw offset:0 atIndex:18];
+    [c setKernelBuffer:pbuf offset:0 atIndex:19];
+    [c concurrentDispatchThreads:MTLSizeMake(32, nax_tgs * 8u, 1)
+             threadsPerThreadgroup:MTLSizeMake(32, 8u, 1)];
+    double sum_ms = 0.0;
+    for (int it = -5; it < 20; ++it) {
+      auto cb = [m.queue commandBuffer];
+      auto enc = [cb computeCommandEncoder];
+      for (id<MTLBuffer> b in @[
+             hc_init, delta, nw, dst, dw_miv, dms_miv, iw_v2, isb_v2, uw_use,
+             us_use, act, inj, mix, sync_buf, nm, fw, pbuf
+           ]) {
+        [enc useResource:b usage:MTLResourceUsageRead | MTLResourceUsageWrite];
+      }
+      for (int call = 0; call < 97; ++call)
+        [enc executeCommandsInBuffer:icb withRange:NSMakeRange(0, 1)];
+      [enc endEncoding];
+      [cb commit];
+      [cb waitUntilCompleted];
+      require(cb.status == MTLCommandBufferStatusCompleted,
+              "Qwen4-35B BM16 ICB replay failed");
+      if (it >= 0)
+        sum_ms += (cb.GPUEndTime - cb.GPUStartTime) * 1000.0;
+    }
+    return sum_ms / 20.0;
+  };
+
+  std::cout << "[PASS] Qwen4-35B-A3B True BM=16 1-Dispatch NAX HC "
+               "(T=9,12,16 + dyn rows=10/grid=16 x {pure,mixed} x def={0,1} "
+               "x inj={0,1} x v2={0,1} x tap={0,1}; <=1-ULP, cos>=0.99999)\n";
+  for (uint32_t T : {12u, 16u}) {
+    const double r_fw = time_1disp_97x(p_bm32_fw, T, 0u, 53u);
+    const double o_fw = time_1disp_97x(p_bm16_fw, T, 0u, 54u);
+    const double r_mx = time_1disp_97x(p_bm32_mx, T, 1u, 55u);
+    const double o_mx = time_1disp_97x(p_bm16_mx, T, 1u, 56u);
+    std::cout << "  [BENCH T=" << T << "] 97x bm32->bm16 fw: " << r_fw
+              << " -> " << o_fw << " ms | mix: " << r_mx << " -> " << o_mx
+              << " ms\n";
+  }
+}
+
 void test_external_engram_parity(const std::filesystem::path &metallib_dir,
                                  const std::filesystem::path &bundled_dir,
                                  const std::filesystem::path &decoupled_dir) {
@@ -8697,6 +9162,7 @@ int main(int argc, char **argv) {
       test_flash_next_hc_nax_bm8(metal, argv[1]);
       test_flash_next_hc_nax_bm16(metal, argv[1]);
       test_qwen4_35b_hc_nax_bm8(metal, argv[1]);
+      test_qwen4_35b_hc_nax_bm16(metal, argv[1]);
       test_qwen4_35b_a3b_hc_h2048_r256_and_moe_oq_bt(metal);
       test_widened_norms(metal);
       test_ple_single_dispatch_lookup(metal);

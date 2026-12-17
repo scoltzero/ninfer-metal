@@ -272,6 +272,7 @@ struct Profile {
   bool used_minference = false;
   U32 minf_context_envelope = 0;
   std::optional<U32> ple_first_dispatch_index;
+  std::vector<U64> gdn_tree_deferred_offsets;
 };
 
 inline void ensure_profile_icb(const MetalContext &context, Profile &profile) {

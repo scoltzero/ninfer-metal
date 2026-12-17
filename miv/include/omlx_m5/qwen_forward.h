@@ -586,11 +586,15 @@ public:
     MetalBuffer *accepted_path = nullptr;
   };
   [[nodiscard]] bool supports_tree_verify() const noexcept;
+  [[nodiscard]] bool supports_q4_deferred_tree() const noexcept;
+  [[nodiscard]] std::uint32_t current_tree_write_slot() const noexcept;
+  void flush_deferred_gdn_tree_state();
   [[nodiscard]] QwenTreeHandoffBuffers tree_handoff_buffers() const noexcept;
   [[nodiscard]] MetalIcbProfile *
-  prepare_commit_tree_prefix(std::uint32_t count);
+  prepare_commit_tree_prefix(std::uint32_t count, bool defer_gdn_fold = false);
   [[nodiscard]] MetalSubmission
-  finish_commit_tree_prefix(std::uint32_t count, bool already_executed);
+  finish_commit_tree_prefix(std::uint32_t count, bool already_executed,
+                            bool defer_gdn_fold = false);
   [[nodiscard]] MetalSubmission commit_tree_prefix(std::uint32_t count);
   void abort_verify();
   [[nodiscard]] const MetalBuffer &feature_history() const;
@@ -752,7 +756,8 @@ public:
   void stage_ple_from_gpu_tokens(std::uint32_t count, std::uint32_t position);
   [[nodiscard]] MetalIcbProfile *
   prepare_tree_verify_gpu_tokens(const GpuSamplingOptions &sampling = {},
-                                 std::uint32_t *out_capacity = nullptr);
+                                 std::uint32_t *out_capacity = nullptr,
+                                 std::uint32_t target_width = 16U);
   [[nodiscard]] QwenForwardResult
   finish_prepared_verify(std::uint32_t count, MetalSubmission submission);
 

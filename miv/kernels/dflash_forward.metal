@@ -6369,6 +6369,422 @@ struct CoupledVerifyTreeSelectParams {
   uint pad1;
 };
 
+// [MODEL:Qwen4-35B-A3B] Stage 5.5 (P0-Tree): Single-pass DFlash2 (width=8) +
+// TreeSuffixAutomaton 16-row hybrid tree builder with Splash tree_expand
+// capped frontier growth & Plackett-Luce Gumbel without-replacement draws
+// (zero qr/left_u sibling inflation and zero q_T distortion for Option A).
+inline float q4_tree_calib_est(float q_prob, uint pos, float slope,
+                               constant float *intercepts) {
+  const float q = clamp(q_prob, 1e-5f, 1.0f - 1e-5f);
+  const float lq = log(q / (1.0f - q));
+  const uint p_idx = min(pos, 7u);
+  const float z = clamp(fma(slope, lq, intercepts[p_idx]), -16.0f, 16.0f);
+  return 1.0f / (1.0f + exp(-z));
+}
+
+inline void q4_tree_expand_node(
+    uint u, uint top_k, uint dflash_positions, uint active_w, uint vocab,
+    bool is_greedy, float inv_temp, ulong seed, uint step_index, uint suffix_len,
+    float suffix_rate, float slope, constant float *intercepts, uint lane,
+    device const float *selector_scores, device const float *edge_energies,
+    device uint *tree_cand_ids, device float *tree_cand_q,
+    threadgroup const ushort *tg_depth, threadgroup const uint *tg_sel_idx,
+    threadgroup const uchar *tg_on_suffix, threadgroup const float *tg_reach,
+    threadgroup const uint *tg_sel_ids, threadgroup const uint *tg_suf_tok,
+    threadgroup uint *tg_cand_toks, threadgroup uchar *tg_cand_live,
+    threadgroup float *f_score, threadgroup float *f_q,
+    threadgroup float *f_est, threadgroup float *f_cap,
+    threadgroup uint *f_tok, threadgroup uint *f_meta,
+    threadgroup uint &f_count) {
+  const uint d = uint(tg_depth[u]);
+  if (d >= dflash_positions || (d + 1u) >= 8u) {
+    return;
+  }
+
+  const uint sel_idx_u = tg_sel_idx[u];
+  const bool use_edge = (sel_idx_u < 16u);
+  float raw_logit = -INFINITY;
+  uint c_tok = 0xFFFFFFFFu;
+  if (lane < top_k) {
+    c_tok = tg_sel_ids[(d + 1u) * 16u + (lane & 15u)];
+    if (c_tok < vocab) {
+      raw_logit = use_edge
+                      ? edge_energies[(ulong(d) * 16ul + sel_idx_u) * 16ul + lane]
+                      : selector_scores[ulong(d + 1u) * top_k + lane];
+    }
+    if (!metal::isfinite(raw_logit)) {
+      raw_logit = -INFINITY;
+    }
+  }
+  const bool pre_live =
+      (lane < top_k) && (c_tok < vocab) && metal::isfinite(raw_logit);
+  if (lane < 16u) {
+    tg_cand_toks[lane] = c_tok;
+    tg_cand_live[lane] = pre_live ? 1 : 0;
+  }
+  simdgroup_barrier(mem_flags::mem_threadgroup);
+
+  if (pre_live) {
+    for (uint j = 0u; j < lane; ++j) {
+      if (tg_cand_live[j] != 0 && tg_cand_toks[j] == c_tok) {
+        raw_logit = -INFINITY;
+        c_tok = 0xFFFFFFFFu;
+        break;
+      }
+    }
+  }
+
+  float l_val =
+      (lane < top_k && metal::isfinite(raw_logit)) ? (raw_logit * inv_temp)
+                                                   : -INFINITY;
+  if (!metal::isfinite(l_val) && l_val > 0.0f) {
+    l_val = -INFINITY;
+  }
+  const float max_l = simd_max(l_val);
+  const float w_val =
+      (lane < top_k && metal::isfinite(l_val) && metal::isfinite(max_l))
+          ? exp(clamp(l_val - max_l, -40.0f, 0.0f))
+          : 0.0f;
+  const float sum_w = max(simd_sum(w_val), 1e-20f);
+  const float q_draft =
+      (lane < top_k && metal::isfinite(l_val)) ? (w_val / sum_w) : 0.0f;
+  const bool cand_live =
+      (lane < top_k) && (c_tok < vocab) && (q_draft > 1e-9f);
+
+  if (u < active_w && lane < 20u) {
+    tree_cand_ids[ulong(u) * 20ul + lane] = cand_live ? c_tok : 0xFFFFFFFFu;
+    tree_cand_q[ulong(u) * 20ul + lane] = cand_live ? q_draft : 0.0f;
+  }
+
+  float est_lane = 0.0f;
+  float k_val = -INFINITY;
+  if (cand_live) {
+    est_lane = q4_tree_calib_est(q_draft, d + 1u, slope, intercepts);
+    if (!is_greedy) {
+      const float u_rng = position_uniform(
+          seed, ulong(step_index) * 16ul + ulong(u), c_tok, 0x5134474d424cul);
+      k_val = log(q_draft) - log(-log(u_rng));
+    } else {
+      k_val = q_draft;
+    }
+  }
+
+  uint chain_tok = 0xFFFFFFFFu;
+  float chain_rate = 0.0f;
+  const bool look_chain =
+      (suffix_rate > 1e-6f) && (tg_on_suffix[u] != 0) && (d < suffix_len) && (d < 16u);
+  const uint s_tok = look_chain ? tg_suf_tok[d] : 0xFFFFFFFFu;
+  if (s_tok < vocab) {
+    chain_tok = s_tok;
+    chain_rate = suffix_rate;
+  }
+
+  const uint c_tok_lane = cand_live ? c_tok : 0xFFFFFFFFu;
+  const float q_lane = cand_live ? q_draft : 0.0f;
+  uint taken = 0u;
+  float bound = tg_reach[u];
+  float left = max(0.0f, 1.0f - chain_rate);
+  float reserved = chain_rate;
+  bool joined_suffix = false;
+  for (uint ch = 0u; ch < 4u; ++ch) {
+    const float open_k = (cand_live && (taken & (1u << lane)) == 0u) ? k_val : -INFINITY;
+    const float best_k = simd_max(open_k);
+    if (!(best_k > -INFINITY)) {
+      break;
+    }
+    const uint drawn =
+        simd_min((cand_live && open_k == best_k) ? lane : 32u);
+    if (drawn >= top_k) {
+      break;
+    }
+    taken |= (1u << drawn);
+    const uint d_tok = simd_shuffle(c_tok_lane, ushort(drawn));
+    const float q_drawn = simd_shuffle(q_lane, ushort(drawn));
+    const float est_drawn = simd_shuffle(est_lane, ushort(drawn));
+    const bool joins_chain = (chain_rate > 0.0f && d_tok == chain_tok);
+    if (joins_chain) {
+      joined_suffix = true;
+    }
+    const float cap = clamp(joins_chain ? (left + reserved) : left, 0.0f, 1.0f);
+    const float own = joins_chain ? min(max(est_drawn, reserved), cap)
+                                  : min(est_drawn, cap);
+    left = max(0.0f, cap - own);
+    if (joins_chain) {
+      reserved = 0.0f;
+    }
+    bound = min(bound, tg_reach[u] * own);
+    if (lane == 0u && bound > 1e-6f && own > 1e-6f && f_count < 64u) {
+      const uint e = f_count++;
+      f_score[e] = bound;
+      f_q[e] = q_drawn;
+      f_est[e] = own;
+      f_cap[e] = cap;
+      f_tok[e] = d_tok;
+      f_meta[e] = (u & 0x1Fu) | ((drawn & 0x1Fu) << 8u) |
+                  ((ch & 0x7u) << 21u) | (joins_chain ? 0x40000000u : 0u);
+    }
+  }
+  if (lane == 0u && chain_tok < vocab && !joined_suffix && reserved > 1e-6f &&
+      f_count < 64u) {
+    const float extra_bound = tg_reach[u] * reserved;
+    if (extra_bound > 1e-6f) {
+      const uint e = f_count++;
+      f_score[e] = extra_bound;
+      f_q[e] = -1.0f;
+      f_est[e] = reserved;
+      f_cap[e] = reserved;
+      f_tok[e] = chain_tok;
+      f_meta[e] = (u & 0x1Fu) | (31u << 8u) | (7u << 21u) | 0x40000000u | 0x20000000u;
+    }
+  }
+  simdgroup_barrier(mem_flags::mem_threadgroup);
+}
+
+[[max_total_threads_per_threadgroup(32)]]
+kernel void omlx_m5_q4_build_hybrid_tree16(
+    device const uint *selector_ids [[buffer(0)]],
+    device const float *selector_scores [[buffer(1)]],
+    device const float *edge_energies [[buffer(2)]],
+    device const uint *suffix_tokens [[buffer(3)]],
+    device const float *suffix_scores [[buffer(4)]],
+    device uint *tree_tokens [[buffer(5)]],
+    device SpecTreeRow *tree_rows [[buffer(6)]],
+    device uint *tree_meta [[buffer(7)]],
+    device Qwen4TreeNodeObs *tree_obs [[buffer(8)]],
+    device CoupledVerifyRow *verify_rows [[buffer(9)]],
+    device uint *tree_cand_ids [[buffer(10)]],
+    device float *tree_cand_q [[buffer(11)]],
+    constant Qwen4HybridTreeBuildParams &p [[buffer(12)]],
+    uint lane [[thread_index_in_simdgroup]]) {
+  threadgroup uint tg_tok[16];
+  threadgroup uint tg_sel_idx[16];
+  threadgroup ushort tg_parent[16];
+  threadgroup ushort tg_depth[16];
+  threadgroup uint tg_anc[16];
+  threadgroup float tg_reach[16];
+  threadgroup uchar tg_on_suffix[16];
+  threadgroup uint tg_sel_ids[8u * 16u];
+  threadgroup uint tg_suf_tok[16];
+  threadgroup uint tg_cand_toks[16];
+  threadgroup uchar tg_cand_live[16];
+  threadgroup float f_score[64];
+  threadgroup float f_q[64];
+  threadgroup float f_est[64];
+  threadgroup float f_cap[64];
+  threadgroup uint f_tok[64];
+  threadgroup uint f_meta[64];
+  threadgroup uint f_count;
+
+  (void)suffix_scores;
+  const uint anchor = p.anchor;
+  const uint base_pos = p.base_pos;
+  const uint top_k = min(max(p.selector_top_k, 1u), 16u);
+  const uint deepest = clamp(
+      p.max_tree_depth != 0u ? p.max_tree_depth : 15u, 1u, 15u);
+  const uint dflash_positions =
+      min(min(deepest, 7u), clamp(p.max_depth, 2u, 8u) - 1u);
+  const uint max_rows = clamp(p.max_rows, 1u, 16u);
+  const uint active_w = clamp(p.tree_width, 1u, max_rows);
+  const bool is_greedy = (p.greedy != 0u) || (p.temp <= 0.0f);
+  const float inv_temp = is_greedy ? 1.0f : (1.0f / max(p.temp, 1e-4f));
+  const ulong seed = (ulong(p.seed_hi) << 32) | ulong(p.seed_lo);
+  const uint vocab = max(p.draft_vocab_size, 1u);
+  const bool has_suf = (p.suffix_len > 0u) && (p.suffix_prior_weight > 1e-6f);
+  const float suffix_rate =
+      has_suf ? clamp(p.suffix_prior_weight, 0.0f, p.suffix_prior_cap) : 0.0f;
+
+  if (lane < 16u) {
+    tg_tok[lane] = 0u;
+    tg_sel_idx[lane] = 16u;
+    tg_parent[lane] = 0u;
+    tg_depth[lane] = 0u;
+    tg_anc[lane] = 0u;
+    tg_reach[lane] = 0.0f;
+    tg_on_suffix[lane] = 0;
+    tg_suf_tok[lane] = (has_suf && lane < p.suffix_len) ? suffix_tokens[lane] : 0xFFFFFFFFu;
+  }
+  f_score[lane] = -INFINITY;
+  f_score[lane + 32u] = -INFINITY;
+  for (uint d_row = 0u; d_row <= dflash_positions && d_row < 8u; ++d_row) {
+    if (lane < 16u) {
+      tg_sel_ids[d_row * 16u + lane] =
+          (lane < top_k) ? selector_ids[ulong(d_row) * top_k + lane]
+                         : 0xFFFFFFFFu;
+    }
+  }
+  for (uint r = 0u; r < active_w; ++r) {
+    if (lane < 20u) {
+      tree_cand_ids[ulong(r) * 20ul + lane] = 0xFFFFFFFFu;
+      tree_cand_q[ulong(r) * 20ul + lane] = 0.0f;
+    }
+  }
+  if (lane == 0u) {
+    f_count = 0u;
+    tg_tok[0] = anchor;
+    tg_sel_idx[0] = 0u;
+    tg_parent[0] = 0u;
+    tg_depth[0] = 0u;
+    tg_anc[0] = 1u;
+    tg_reach[0] = 1.0f;
+    tg_on_suffix[0] = has_suf ? 1 : 0;
+
+    tree_tokens[0] = anchor;
+    tree_rows[0] = SpecTreeRow{1u, 0, 0};
+    tree_obs[0] = Qwen4TreeNodeObs{1.0f, 1.0f, 1.0f, 0x80000000u};
+  }
+  simdgroup_barrier(mem_flags::mem_threadgroup);
+
+  if (dflash_positions > 0u) {
+    q4_tree_expand_node(
+        0u, top_k, dflash_positions, active_w, vocab, is_greedy, inv_temp, seed,
+        p.step_index, p.suffix_len, suffix_rate, p.calib_slope,
+        p.calib_intercepts, lane, selector_scores, edge_energies, tree_cand_ids,
+        tree_cand_q, tg_depth, tg_sel_idx, tg_on_suffix, tg_reach, tg_sel_ids,
+        tg_suf_tok, tg_cand_toks, tg_cand_live, f_score, f_q, f_est, f_cap,
+        f_tok, f_meta, f_count);
+  }
+
+  uint made = 1u;
+  for (uint iter = 0u; iter < 48u; ++iter) {
+    if (made >= max_rows) {
+      break;
+    }
+    const float s0 = f_score[lane];
+    const float s1 = f_score[lane + 32u];
+    float best_sc = (s1 > s0) ? s1 : s0;
+    uint best_e = (s1 > s0) ? (lane + 32u) : lane;
+    for (ushort mask = 16u; mask >= 1u; mask >>= 1u) {
+      const float o_sc = simd_shuffle_xor(best_sc, mask);
+      const uint o_e = simd_shuffle_xor(best_e, mask);
+      if (o_sc > best_sc || (o_sc == best_sc && o_e < best_e)) {
+        best_sc = o_sc;
+        best_e = o_e;
+      }
+    }
+    if (!(best_sc > 0.0f) || best_e >= 64u) {
+      break;
+    }
+
+    const uint meta = f_meta[best_e];
+    const float fq = f_q[best_e];
+    const float fest = f_est[best_e];
+    const float fcap = f_cap[best_e];
+    const uint tok = f_tok[best_e];
+    const uint chosen_u = meta & 0x1Fu;
+    const uint chosen_c = (meta >> 8u) & 0x1Fu;
+    const uint draw_ord = (meta >> 21u) & 0x7u;
+    const bool suf_only = (meta & 0x20000000u) != 0u;
+
+    const uint same_mask = uint(static_cast<simd_vote::vote_t>(simd_ballot(
+        lane >= 1u && lane < made &&
+        uint(tg_parent[lane & 15u]) == chosen_u &&
+        tg_tok[lane & 15u] == tok)));
+    if (same_mask != 0u) {
+      if (lane == 0u) {
+        f_score[best_e] = -INFINITY;
+      }
+      simdgroup_barrier(mem_flags::mem_threadgroup);
+      continue;
+    }
+
+    const uint r = made++;
+    const uint d1 = uint(tg_depth[chosen_u]) + 1u;
+    const uint anc = tg_anc[chosen_u] | (1u << r);
+    const uint sel_mask = uint(static_cast<simd_vote::vote_t>(simd_ballot(
+        (d1 <= dflash_positions) && (d1 < 8u) && (lane < top_k) &&
+        (tg_sel_ids[d1 * 16u + (lane & 15u)] == tok))));
+    const uint sel_idx = (sel_mask != 0u) ? ctz(sel_mask) : 16u;
+    const bool on_suf = (tg_on_suffix[chosen_u] != 0) &&
+                        ((d1 - 1u) < p.suffix_len) &&
+                        ((d1 - 1u) < 16u) &&
+                        (tok == tg_suf_tok[d1 - 1u]);
+    if (lane == 0u) {
+      f_score[best_e] = -INFINITY;
+      tg_tok[r] = tok;
+      tg_sel_idx[r] = sel_idx;
+      tg_parent[r] = ushort(chosen_u);
+      tg_depth[r] = ushort(d1);
+      tg_anc[r] = anc;
+      tg_reach[r] = best_sc;
+      tg_on_suffix[r] = on_suf ? 1 : 0;
+
+      tree_tokens[r] = tok;
+      tree_rows[r] = SpecTreeRow{anc, ushort(chosen_u), ushort(d1)};
+      tree_obs[r] = Qwen4TreeNodeObs{
+          fq, fest, fcap,
+          (d1 & 0x1Fu) | ((chosen_u & 0x1Fu) << 8u) |
+              ((chosen_c & 0x1Fu) << 16u) | ((draw_ord & 0x7u) << 21u) |
+              (suf_only ? 0x20000000u : 0u) |
+              (on_suf ? 0x40000000u : 0u) | 0x80000000u};
+    }
+    simdgroup_barrier(mem_flags::mem_threadgroup);
+    if (d1 < dflash_positions) {
+      q4_tree_expand_node(
+          r, top_k, dflash_positions, active_w, vocab, is_greedy, inv_temp,
+          seed, p.step_index, p.suffix_len, suffix_rate, p.calib_slope,
+          p.calib_intercepts, lane, selector_scores, edge_energies,
+          tree_cand_ids, tree_cand_q, tg_depth, tg_sel_idx, tg_on_suffix,
+          tg_reach, tg_sel_ids, tg_suf_tok, tg_cand_toks, tg_cand_live,
+          f_score, f_q, f_est, f_cap, f_tok, f_meta, f_count);
+    } else if (on_suf && has_suf && d1 < deepest && d1 < p.suffix_len &&
+               d1 < 16u) {
+      if (lane == 0u && f_count < 64u) {
+        const uint s_tok = tg_suf_tok[d1];
+        if (s_tok < vocab) {
+          const float extra_bound = tg_reach[r] * suffix_rate;
+          if (extra_bound > 1e-6f) {
+            const uint e = f_count++;
+            f_score[e] = extra_bound;
+            f_q[e] = -1.0f;
+            f_est[e] = suffix_rate;
+            f_cap[e] = suffix_rate;
+            f_tok[e] = s_tok;
+            f_meta[e] = (r & 0x1Fu) | (31u << 8u) | (7u << 21u) |
+                        0x40000000u | 0x20000000u;
+          }
+        }
+      }
+      simdgroup_barrier(mem_flags::mem_threadgroup);
+    }
+  }
+
+  if (lane >= made && lane < max_rows) {
+    const uint pad_anc = 1u | (1u << lane);
+    tg_tok[lane] = anchor;
+    tg_sel_idx[lane] = 16u;
+    tg_parent[lane] = 0u;
+    tg_depth[lane] = 1u;
+    tg_anc[lane] = pad_anc;
+    tg_reach[lane] = 0.0f;
+    tg_on_suffix[lane] = 0;
+
+    tree_tokens[lane] = anchor;
+    tree_rows[lane] = SpecTreeRow{pad_anc, 0, 1};
+    tree_obs[lane] = Qwen4TreeNodeObs{0.0f, 0.0f, 0.0f, 1u};
+  }
+  simdgroup_barrier(mem_flags::mem_threadgroup);
+
+  if (lane < 16u) {
+    CoupledVerifyRow vr{};
+    vr.seed = seed;
+    vr.position = ulong(base_pos) + ulong(tg_depth[lane]);
+    vr.purpose = 0x5134545245453136ul;
+    vr.top_k = p.sample_top_k;
+    vr.temperature = is_greedy ? 0.0f : p.temp;
+    vr.top_p = p.top_p;
+    vr.valid = (lane < active_w) ? 1u : 0u;
+    vr.min_p = p.min_p;
+    vr.reserved = is_greedy ? 0u : 1u;
+    verify_rows[lane] = vr;
+  }
+  if (lane == 0u) {
+    tree_meta[0] = active_w;
+    tree_meta[1] = max(dflash_positions + 1u, min(deepest + 1u, 16u));
+    tree_meta[2] = anchor;
+    tree_meta[3] = is_greedy ? 1u : 0u;
+  }
+}
+
 [[max_total_threads_per_threadgroup(32)]]
 kernel void omlx_m5_coupled_verify_select_tree(
     device const uint2 *sampled [[buffer(0)]],
@@ -6430,4 +6846,271 @@ kernel void omlx_m5_coupled_verify_select_tree(
     cur = match_row;
   }
   meta[0] = uint4(path_len, accepted_edges, stopped_early ? 1u : 0u, 0u);
+}
+
+// ============================================================================
+// [MODEL:Qwen4-35B-A3B] Stage 5.5 (P0-Tree): Lossless SpecInfer Tree Option A
+// Sequential Residual Rejection & Bonus Sampling on 16-row Hybrid Tree
+// ============================================================================
+struct Q4TreeSelectParams {
+  uint max_emit;
+  uint slot_offset;
+  uint pad0;
+  uint pad1;
+};
+
+[[max_total_threads_per_threadgroup(32)]]
+kernel void omlx_m5_q4_verify_select_tree_option_a(
+    device const uint2 *sampled [[buffer(0)]],
+    device const uint *compact_ids [[buffer(1)]],
+    device const float *compact_scores [[buffer(2)]],
+    device const uint *tree_tokens [[buffer(3)]],
+    device const SpecTreeRow *tree_rows [[buffer(4)]],
+    device const Qwen4TreeNodeObs *tree_obs [[buffer(5)]],
+    device const uint *tree_cand_ids [[buffer(6)]],
+    device const float *tree_cand_q [[buffer(7)]],
+    device const uint *tree_meta [[buffer(8)]],
+    device const CoupledVerifyRow *verify_rows [[buffer(9)]],
+    device uint *licensed [[buffer(10)]],
+    device uint *accepted_path_slots [[buffer(11)]],
+    device uint4 *meta [[buffer(12)]],
+    constant Q4TreeSelectParams &tp [[buffer(13)]],
+    uint lane [[thread_index_in_simdgroup]]) {
+  threadgroup uint tg_ids[256];
+  threadgroup float tg_p[256];
+  threadgroup float tg_q_cand[20];
+  threadgroup uint tg_id_cand[20];
+  threadgroup uint tg_ctrl[4]; // [0]=next_cur, [1]=accepted_child, [2]=retained, [3]=cand_idx
+
+  const uint tree_size = min(tree_meta[0], 16u);
+  const uint eff_emit = min(tp.max_emit, 16u);
+  if (tree_size == 0u || eff_emit == 0u) {
+    if (lane == 0u)
+      meta[0] = uint4(0u, 0u, 0u, 2u);
+    return;
+  }
+
+  const bool is_greedy = (tree_meta[3] != 0u);
+  if (is_greedy) {
+    if (lane != 0u)
+      return;
+    if (sampled[0].y != 0u) {
+      meta[0] = uint4(0u, 0u, 0u, sampled[0].y);
+      return;
+    }
+    uint cur = 0u;
+    uint path_len = 1u;
+    uint accepted_edges = 0u;
+    accepted_path_slots[tp.slot_offset + 0u] = 0u;
+    licensed[0] = sampled[0].x;
+    bool stopped_early = false;
+    for (uint step = 1u; step < eff_emit; ++step) {
+      const uint want_tok = sampled[cur].x;
+      uint match_row = 0u;
+      bool found = false;
+      bool has_child = false;
+      for (uint c = cur + 1u; c < tree_size; ++c) {
+        if (uint(tree_rows[c].parent) == cur &&
+            (tree_obs[c].pos_and_flags & 0x80000000u) != 0u) {
+          has_child = true;
+          if (tree_tokens[c] == want_tok) {
+            match_row = c;
+            found = true;
+            break;
+          }
+        }
+      }
+      if (!found) {
+        stopped_early = has_child;
+        break;
+      }
+      const uint child_flag = sampled[match_row].y;
+      if (child_flag != 0u) {
+        meta[0] = uint4(0u, 0u, 0u, child_flag);
+        return;
+      }
+      accepted_path_slots[tp.slot_offset + path_len] = match_row;
+      licensed[path_len] = sampled[match_row].x;
+      ++path_len;
+      ++accepted_edges;
+      cur = match_row;
+    }
+    meta[0] = uint4(path_len, accepted_edges, stopped_early ? 1u : 0u, 0u);
+    return;
+  }
+
+  // Sampled SpecInfer Tree Option A across 32 lanes.
+  if (lane == 0u) {
+    accepted_path_slots[tp.slot_offset + 0u] = 0u;
+  }
+  uint cur = 0u;
+  uint path_len = 1u;
+  uint accepted_edges = 0u;
+  while (path_len <= eff_emit) {
+    const uint2 s_cur = sampled[cur];
+    if (s_cur.y != 0u) {
+      if (lane == 0u)
+        meta[0] = uint4(0u, 0u, 0u, s_cur.y);
+      return;
+    }
+    const uint retained = clamp(s_cur.x, 1u, 256u);
+    for (uint i = lane; i < retained; i += 32u) {
+      tg_ids[i] = compact_ids[ulong(cur) * 256ul + i];
+      tg_p[i] = compact_scores[ulong(cur) * 256ul + i];
+    }
+    if (lane < 20u) {
+      tg_id_cand[lane] = tree_cand_ids[ulong(cur) * 20ul + lane];
+      tg_q_cand[lane] = tree_cand_q[ulong(cur) * 20ul + lane];
+    }
+    simdgroup_barrier(mem_flags::mem_threadgroup);
+
+    const CoupledVerifyRow vr = verify_rows[cur];
+    uint used_mask = 0u;
+    bool had_child = false;
+    bool accepted_child = false;
+
+    if (path_len < eff_emit) {
+      for (uint child = cur + 1u; child < tree_size; ++child) {
+        if (uint(tree_rows[child].parent) == cur &&
+            (tree_obs[child].pos_and_flags & 0x80000000u) != 0u) {
+          had_child = true;
+          break;
+        }
+      }
+      for (uint want_ord = 0u; want_ord < 4u && !accepted_child; ++want_ord) {
+        for (uint child = cur + 1u; child < tree_size; ++child) {
+          const uint pflags = tree_obs[child].pos_and_flags;
+          if (uint(tree_rows[child].parent) != cur ||
+              (pflags & 0x80000000u) == 0u)
+            continue;
+          const uint cand_idx = (pflags >> 16u) & 0x1Fu;
+          const uint draw_ord = (pflags >> 21u) & 0x7u;
+          if (cand_idx >= 20u || draw_ord != want_ord)
+            continue;
+          const uint tok = tree_tokens[child];
+
+          float left_k = 0.0f;
+          if (lane < 20u && (used_mask & (1u << lane)) == 0u) {
+            left_k = tg_q_cand[lane];
+          }
+          left_k = simd_sum(left_k);
+
+          float p_match = 0.0f;
+          for (uint i = lane; i < retained; i += 32u) {
+            if (tg_ids[i] == tok)
+              p_match += tg_p[i];
+          }
+          p_match = simd_sum(p_match);
+
+          if (lane == 0u) {
+            const float q_tok =
+                (left_k > 1e-12f) ? (tg_q_cand[cand_idx] / left_k) : 0.0f;
+            const float alpha =
+                (q_tok > 1e-12f) ? min(1.0f, p_match / q_tok) : 0.0f;
+            const float u_k =
+                position_uniform(vr.seed, vr.position, (cur << 8u) | child,
+                                 0x52454a31554e4946ul);
+            if (u_k < alpha) {
+              licensed[path_len - 1u] = tok;
+              accepted_path_slots[tp.slot_offset + path_len] = child;
+              tg_ctrl[0] = child;
+              tg_ctrl[1] = 1u;
+            } else {
+              tg_ctrl[0] = cur;
+              tg_ctrl[1] = 0u;
+            }
+          }
+          simdgroup_barrier(mem_flags::mem_threadgroup);
+
+          if (tg_ctrl[1] != 0u) {
+            cur = tg_ctrl[0];
+            ++path_len;
+            ++accepted_edges;
+            accepted_child = true;
+            break;
+          }
+
+          // Rejected `child`: residual update p_res(x) = max(0, p_res(x) - q^(k)(x)) / Z_rem.
+          if (left_k > 1e-12f) {
+            const float inv_left = 1.0f / left_k;
+            float sum_p = 0.0f;
+            for (uint i = lane; i < retained; i += 32u) {
+              const uint tid_i = tg_ids[i];
+              float q_x = 0.0f;
+              for (uint j = 0u; j < 20u; ++j) {
+                if ((used_mask & (1u << j)) == 0u && tg_id_cand[j] == tid_i) {
+                  q_x += tg_q_cand[j] * inv_left;
+                }
+              }
+              const float pn = max(0.0f, tg_p[i] - q_x);
+              tg_p[i] = pn;
+              sum_p += pn;
+            }
+            sum_p = simd_sum(sum_p);
+            if (sum_p > 1e-12f) {
+              const float inv_z = 1.0f / sum_p;
+              for (uint i = lane; i < retained; i += 32u) {
+                tg_p[i] *= inv_z;
+              }
+            } else {
+              // Degenerate residual safety: reset uniform mass over retained[0].
+              for (uint i = lane; i < retained; i += 32u) {
+                tg_p[i] = (i == 0u) ? 1.0f : 0.0f;
+              }
+            }
+            simdgroup_barrier(mem_flags::mem_threadgroup);
+          }
+          used_mask |= (1u << cand_idx);
+        }
+      }
+    }
+
+    if (!accepted_child) {
+      if (lane == 0u) {
+        const float u_bon =
+            position_uniform(vr.seed, vr.position, 0xB0A05EEDu,
+                             0x52454a31554e4946ul);
+        float cum = 0.0f;
+        uint bonus = tg_ids[retained - 1u];
+        for (uint i = 0u; i < retained; ++i) {
+          cum += tg_p[i];
+          if (u_bon < cum) {
+            bonus = tg_ids[i];
+            break;
+          }
+        }
+        licensed[path_len - 1u] = bonus;
+        uint match_chain = 0xFFFFFFFFu;
+        if (path_len < eff_emit) {
+          for (uint c = cur + 1u; c < tree_size; ++c) {
+            const uint cflags = tree_obs[c].pos_and_flags;
+            if (uint(tree_rows[c].parent) == cur &&
+                (cflags & 0x80000000u) != 0u &&
+                ((cflags >> 16u) & 0x1Fu) >= 20u &&
+                tree_tokens[c] == bonus) {
+              match_chain = c;
+              break;
+            }
+          }
+        }
+        if (match_chain != 0xFFFFFFFFu) {
+          accepted_path_slots[tp.slot_offset + path_len] = match_chain;
+          tg_ctrl[0] = match_chain;
+          tg_ctrl[1] = 1u;
+        } else {
+          tg_ctrl[0] = cur;
+          tg_ctrl[1] = 0u;
+          meta[0] = uint4(path_len, accepted_edges, had_child ? 1u : 0u, 0u);
+        }
+      }
+      simdgroup_barrier(mem_flags::mem_threadgroup);
+      if (tg_ctrl[1] != 0u) {
+        cur = tg_ctrl[0];
+        ++path_len;
+        ++accepted_edges;
+        continue;
+      }
+      return;
+    }
+  }
 }

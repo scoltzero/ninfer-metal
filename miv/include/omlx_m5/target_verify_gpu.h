@@ -45,6 +45,7 @@ struct TargetGpuPreparedSelect {
   bool use_icb = true;
   bool coupled = false;
   MetalIcbProfile *icb = nullptr;
+  std::uint32_t q4_write_slot = 0;
 };
 
 struct TargetGpuVerifyHandoffBuffers {
@@ -88,6 +89,20 @@ public:
   prepare_select_tree16(std::uint32_t max_emit, bool use_icb = true);
   [[nodiscard]] TargetGpuVerifyDecision
   finish_prepared_select_tree16(TargetGpuPreparedSelect &&prepared,
+                                  bool already_executed,
+                                  MetalSubmission batched_submission = {});
+  void bind_q4_tree_inputs(const MetalBuffer *tree_tokens,
+                           const MetalBuffer *tree_rows,
+                           const MetalBuffer *tree_obs,
+                           const MetalBuffer *tree_cand_ids,
+                           const MetalBuffer *tree_cand_q,
+                           MetalBuffer *accepted_path_slots);
+  [[nodiscard]] bool can_enqueue_q4_tree_select(bool use_icb = true) const noexcept;
+  [[nodiscard]] TargetGpuPreparedSelect
+  prepare_select_tree_q4(std::uint32_t width, std::uint32_t max_emit,
+                         std::uint32_t write_slot, bool use_icb = true);
+  [[nodiscard]] TargetGpuVerifyDecision
+  finish_prepared_select_tree_q4(TargetGpuPreparedSelect &&prepared,
                                   bool already_executed,
                                   MetalSubmission batched_submission = {});
 

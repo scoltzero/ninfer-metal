@@ -15,6 +15,7 @@
 #include "omlx_m5/uma_memory_arbiter.h"
 #include "qwen4_index.h"
 #include "silicon_tuning.h"
+#include "../kernels/spec_tree_shared.h"
 #include "w4a4_nax.h"
 #include "w4a8_nax.h"
 
@@ -1710,7 +1711,7 @@ public:
     }
 
     // [MODEL:Qwen3.8-27B] Phase 6B-2 (WI6.6): 16-row hybrid speculative tree verify.
-    tree_verify_enabled_ =
+    const bool q27b_tree_verify =
         is_qwen38_27b_dense() && speculative_enabled &&
         split_attention_enabled &&
         (kv_format_ == KvStorageFormat::Affine4Group128) &&
@@ -1728,6 +1729,47 @@ public:
         has_optional_kernel("qwen_forward",
                             "omlx_m5_forward_copy_tree_rows_ring");
 
+    // [MODEL:Qwen4-35B-A3B] Stage 5.5 (P0-Tree): 16-row zero-copy hybrid
+    // speculative tree + deferred GDN tape ping-pong fold + QSA/PLE tree kernels.
+    const bool q4_tree_kv_ok =
+        (kv_format_ == KvStorageFormat::BFloat16 &&
+         has_optional_kernel("attention_affine4",
+                             "omlx_m5_paged_kv_compact_bf16_slot")) ||
+        (kv_format_ == KvStorageFormat::Affine4Group128 && affine4_planar_ok &&
+         has_optional_kernel("attention_affine4",
+                             "omlx_m5_paged_kv_compact_affine4_g128_slot"));
+    is_qwen4_tree_verify_ =
+        c.is_qwen4_exp &&
+        ((h == 2048U && c.num_experts == 256) ||
+         detail::forward::env_flag_enabled("OMLX_M5_ENABLE_Q4_TREE_FIXTURE_TEST")) &&
+        speculative_enabled && !inspect_tensors_workspace &&
+        !detail::forward::env_flag_enabled("OMLX_M5_DISABLE_Q4_S10_SPEC_TREE") &&
+        !qwen4_needs_cpu_ple_staging() && (workspace_rows_ >= 16U) &&
+        (c.linear_attention_layers() > 0) && (c.full_attention_layers() > 0) &&
+        (c.linear_conv_kernel_dim == 4) && (c.linear_key_head_dim == 128) &&
+        (c.linear_value_head_dim == 128) && (c.linear_num_key_heads > 0) &&
+        (c.linear_num_key_heads <= 16) && (c.linear_num_value_heads > 0) &&
+        (c.linear_num_value_heads <= 48) && q4_tree_kv_ok &&
+        has_optional_kernel("gdn_layer",
+                            "omlx_m5_q4_gdn_verify_tree8_s8_deferred") &&
+        has_optional_kernel("gdn_layer",
+                            "omlx_m5_q4_gdn_tree16_prep_qk_gram_v2_deferred") &&
+        has_optional_kernel(
+            "gdn_layer", "omlx_m5_q4_gdn_verify_tree16_s8_fast_v2_deferred") &&
+        has_optional_kernel("gdn_layer", "omlx_m5_gdn_commit_history_tree_slot") &&
+        has_optional_kernel("gdn_layer", "omlx_m5_gdn_fold_tree_path_slot") &&
+        has_optional_kernel("qwen_forward", "qwen4_ple_conv_tree") &&
+        has_optional_kernel("qwen_forward", "qwen4_commit_tree_tokens_slot") &&
+        has_optional_kernel("qwen_forward", "qwen4_ple_commit_conv_tree_state") &&
+        has_optional_kernel("qwen_forward", "qwen4_qk_rope_kv_append_tree") &&
+        has_optional_kernel("qwen_forward", "qwen4_index_tree_prep") &&
+        has_optional_kernel("qwen_forward", "qwen4_index_commit_tree") &&
+        has_optional_kernel("qwen_forward", "qwen4_sparse_attention_tree") &&
+        has_optional_kernel("qwen_forward",
+                            "omlx_m5_forward_copy_tree_rows_ring_slot");
+
+    tree_verify_enabled_ = q27b_tree_verify || is_qwen4_tree_verify_;
+
     if (tree_verify_enabled_) {
       auto tr_buf = std::make_unique<MetalBuffer>(context.make_buffer(128ULL));
       tr_buf->zero();
@@ -1735,10 +1777,11 @@ public:
       track_extra_workspace("q27b_tree_rows", *tr_buf);
       buffers.push_back(std::move(tr_buf));
 
+      const U64 ap_bytes = is_qwen4_tree_verify_ ? 128ULL : 64ULL;
       auto ap_path_buf =
-          std::make_unique<MetalBuffer>(context.make_buffer(64ULL));
+          std::make_unique<MetalBuffer>(context.make_buffer(ap_bytes));
       ap_path_buf->zero();
-      tree_accepted_path_buf_ = Ref{ap_path_buf.get(), 0, 64ULL};
+      tree_accepted_path_buf_ = Ref{ap_path_buf.get(), 0, ap_bytes};
       track_extra_workspace("q27b_tree_accepted_path", *ap_path_buf);
       buffers.push_back(std::move(ap_path_buf));
 
@@ -1750,6 +1793,58 @@ public:
         gdn_tree16_prep_buf_ = Ref{gprep_buf.get(), 0, kGdnTree16PrepBytes};
         track_extra_workspace("q27b_gdn_tree16_prep", *gprep_buf);
         buffers.push_back(std::move(gprep_buf));
+      }
+
+      if (is_qwen4_tree_verify_) {
+        const U64 ple_rep_bytes = 16ULL * U64(h) * U64(config.hc_count) * 2ULL;
+        const U64 idx_k_bytes = 16ULL * U64(config.indexer_head_dim) * 2ULL;
+        const U64 r_qkv_bytes = 2ULL * 16ULL * U64(conv) * 2ULL;
+        const U64 r_key_bytes =
+            2ULL * 16ULL * U64(c.linear_num_key_heads) * 128ULL * 4ULL;
+        const U64 r_dec_bytes =
+            2ULL * 16ULL * U64(c.linear_num_value_heads) * 8ULL;
+        const U64 r_del_bytes = 2ULL * 16ULL * U64(gv) * 4ULL;
+        for (auto &block : blocks) {
+          if (block.conv_state.buffer != nullptr && ple_rep_bytes > 0ULL) {
+            auto pbuf = std::make_unique<MetalBuffer>(
+                context.make_private_buffer(ple_rep_bytes));
+            block.ple_tree_replay = Ref{pbuf.get(), 0, ple_rep_bytes};
+            track_extra_workspace("q4_tree_ple_replay", *pbuf);
+            buffers.push_back(std::move(pbuf));
+          }
+          if (block.index_raw.buffer != nullptr && idx_k_bytes > 0ULL) {
+            auto ibuf = std::make_unique<MetalBuffer>(
+                context.make_private_buffer(idx_k_bytes));
+            block.index_tree_k = Ref{ibuf.get(), 0, idx_k_bytes};
+            track_extra_workspace("q4_tree_index_k", *ibuf);
+            buffers.push_back(std::move(ibuf));
+          }
+          if (block.type == LayerType::linear_attention) {
+            auto b_qkv = std::make_unique<MetalBuffer>(
+                context.make_private_buffer(r_qkv_bytes));
+            block.q4_tree_replay_qkv = Ref{b_qkv.get(), 0, r_qkv_bytes};
+            track_extra_workspace("q4_tree_replay_qkv", *b_qkv);
+            buffers.push_back(std::move(b_qkv));
+
+            auto b_key = std::make_unique<MetalBuffer>(
+                context.make_private_buffer(r_key_bytes));
+            block.q4_tree_replay_keys = Ref{b_key.get(), 0, r_key_bytes};
+            track_extra_workspace("q4_tree_replay_keys", *b_key);
+            buffers.push_back(std::move(b_key));
+
+            auto b_dec = std::make_unique<MetalBuffer>(
+                context.make_private_buffer(r_dec_bytes));
+            block.q4_tree_replay_decays = Ref{b_dec.get(), 0, r_dec_bytes};
+            track_extra_workspace("q4_tree_replay_decays", *b_dec);
+            buffers.push_back(std::move(b_dec));
+
+            auto b_del = std::make_unique<MetalBuffer>(
+                context.make_private_buffer(r_del_bytes));
+            block.q4_tree_replay_deltas = Ref{b_del.get(), 0, r_del_bytes};
+            track_extra_workspace("q4_tree_replay_deltas", *b_del);
+            buffers.push_back(std::move(b_del));
+          }
+        }
       }
     }
 
@@ -2492,8 +2587,13 @@ public:
     split_batch_profiles.clear();
     split_verify_profiles.clear();
     split_tree_verify_profiles.clear();
+    tree_verify_profiles.clear();
     split_verify_parity_t1_profiles.clear();
     has_tree_commit_profile = false;
+    has_q4_light_tree_commit_profile = false;
+    has_q4_gdn_flush_profile = false;
+    q4_light_commit_slot_patches.clear();
+    q4_gdn_flush_dp_offsets.clear();
     long_ctx_profiles_.clear();
     ane_layer_plans_.clear();
     ane_ultra_plans_.clear();
@@ -2584,7 +2684,24 @@ public:
         ensure_profile_icb(context, commit_profile);
         has_commit_profile = true;
       }
-      if (tree_verify_enabled_) {
+      if (is_qwen4_tree_verify_) {
+        if (!split_attention_enabled) {
+          for (U32 capacity : {4U, 6U, 8U, 12U, 16U}) {
+            if (capacity > workspace_rows_ || capacity > max_context)
+              break;
+            tree_verify_profiles.push_back(compile(
+                capacity, true, false, 0, false, {}, {}, {}, {}, false, {},
+                std::nullopt, {}, nullptr, false, {}, {}, /*tree_verify=*/true));
+            ensure_profile_icb(context, tree_verify_profiles.back());
+          }
+        }
+        q4_light_tree_commit_profile = compile_q4_light_tree_commit();
+        ensure_profile_icb(context, q4_light_tree_commit_profile);
+        has_q4_light_tree_commit_profile = true;
+        q4_gdn_flush_profile = compile_q4_gdn_flush();
+        ensure_profile_icb(context, q4_gdn_flush_profile);
+        has_q4_gdn_flush_profile = true;
+      } else if (tree_verify_enabled_) {
         tree_commit_profile = compile_tree_commit();
         ensure_profile_icb(context, tree_commit_profile);
         has_tree_commit_profile = true;
@@ -2663,9 +2780,14 @@ public:
             split_verify_profiles.push_back(
                 compile(capacity, true, true, envelope));
             ensure_profile_icb(context, split_verify_profiles.back());
-            if (tree_verify_enabled_ && capacity == 16U) {
+            const bool compile_this_tree =
+                is_qwen4_tree_verify_
+                    ? (capacity == 4U || capacity == 6U || capacity == 8U ||
+                       capacity == 12U || capacity == 16U)
+                    : (tree_verify_enabled_ && capacity == 16U);
+            if (compile_this_tree) {
               split_tree_verify_profiles.push_back(compile(
-                  16U, true, true, envelope, false, {}, {}, {}, {}, false, {},
+                  capacity, true, true, envelope, false, {}, {}, {}, {}, false, {},
                   std::nullopt, {}, nullptr, false, {}, {}, /*tree_verify=*/true));
               ensure_profile_icb(context, split_tree_verify_profiles.back());
             }
@@ -6153,9 +6275,12 @@ public:
     std::map<std::string, MaterializedWeightView> operands;
     std::shared_ptr<const PleNgramTable> ple;
     bool ple_resident = false;
-    Ref indices, codes, scales, biases, conv_state, index_raw, index_pooled;
+    Ref indices, codes, scales, biases, conv_state, ple_tree_replay, index_raw,
+        index_pooled, index_tree_k;
     Ref state0, state1, history, replay_qkv, replay_keys, replay_decays,
         replay_deltas, kv_tail_q_ring;
+    Ref q4_tree_replay_qkv, q4_tree_replay_keys, q4_tree_replay_decays,
+        q4_tree_replay_deltas;
     const MaterializedWeightView &get(const char *role) const {
       return operands.at(role);
     }
@@ -6345,7 +6470,9 @@ public:
     const auto &c = config;
     const bool exact_attention =
         attention_policy == omlx::m5::AttentionNumericPolicy::RowExactV1;
-    const bool decoupled = kv_accel_decoupled_ || compiling_tree_verify_;
+    const bool decoupled =
+        kv_accel_decoupled_ ||
+        (compiling_tree_verify_ && !is_qwen4_tree_verify_);
     const bool decoupled_rope_kv =
         decoupled ||
         (c.has_vision() && (custom_active_kv_pos.buffer != nullptr ||
@@ -6470,53 +6597,88 @@ public:
                                pos_word_post);
         }
       } else if (fuse_qwen4_qk_kv) {
-        // Short-ctx and long-ctx QSA both route through QSA's own vectorized
-        // hd==256 kernels (never FOSCAR), so skip unneeded Q->half packing.
-        const bool q4_delta = c.has_vision() && pos_word_post.has_value();
-        const std::optional<U32> dw_q4kv =
-            q4_delta ? std::optional<U32>{17U} : std::nullopt;
-        auto post_kv_words =
-            q4_delta
-                ? words({U32(c.num_attention_heads), U32(c.num_key_value_heads),
-                         U32(c.head_dim),
-                         U32(std::llround(c.head_dim * c.partial_rotary_factor)),
-                         t, q_out, q_head_stride, kv, U32(c.head_dim), pos_init,
-                         eps_word, word(float(c.rope_theta)),
-                         word(normalization_weight_offset), kv, 64U,
-                         qsa_kv_mode, 0U, 0U})
-                : words({U32(c.num_attention_heads), U32(c.num_key_value_heads),
-                         U32(c.head_dim),
-                         U32(std::llround(c.head_dim * c.partial_rotary_factor)),
-                         t, q_out, q_head_stride, kv, U32(c.head_dim), pos_init,
-                         eps_word, word(float(c.rope_theta)),
-                         word(normalization_weight_offset), kv, 64U,
-                         qsa_kv_mode, 0U});
-        if (use_yarn) {
-          auto &post = e.emit(
-              "qwen_forward",
-              q4_delta ? "qwen4_qk_rope_kv_append_delta_yarn"
-                       : "qwen4_qk_rope_kv_append_yarn",
-              {.width = 64,
-               .height =
-                   U64(t) * (c.num_attention_heads + c.num_key_value_heads)},
-              {.width = 64},
-              {q_ref, k_ref, v_ref, q_norm_ref, k_norm_ref, state_block.state0,
-               state_block.state1, qsa_table_ref, yarn_ref});
-          off_post = e.dynamic(post, 9, std::move(post_kv_words), tok_word_post,
-                               pos_word_post, 1U, {}, {}, {}, dw_q4kv);
+        if (is_qwen4_tree_verify_ && compiling_tree_verify_) {
+          auto post_tree_words = words(
+              {U32(c.num_attention_heads), U32(c.num_key_value_heads),
+               U32(c.head_dim),
+               U32(std::llround(c.head_dim * c.partial_rotary_factor)), t,
+               q_out, q_head_stride, kv, U32(c.head_dim), pos_init, eps_word,
+               word(float(c.rope_theta)), word(normalization_weight_offset), kv,
+               64U, qsa_kv_mode, 0U});
+          if (use_yarn) {
+            auto &post = e.emit(
+                "qwen_forward", "qwen4_qk_rope_kv_append_tree_yarn",
+                {.width = 64,
+                 .height =
+                     U64(t) * (c.num_attention_heads + c.num_key_value_heads)},
+                {.width = 64},
+                {q_ref, k_ref, v_ref, q_norm_ref, k_norm_ref,
+                 state_block.state0, state_block.state1, qsa_table_ref,
+                 tree_rows_buf_, yarn_ref});
+            off_post = e.dynamic(post, 10, std::move(post_tree_words),
+                                 tok_word_post, pos_word_post);
+          } else {
+            auto &post = e.emit(
+                "qwen_forward", "qwen4_qk_rope_kv_append_tree",
+                {.width = 64,
+                 .height =
+                     U64(t) * (c.num_attention_heads + c.num_key_value_heads)},
+                {.width = 64},
+                {q_ref, k_ref, v_ref, q_norm_ref, k_norm_ref,
+                 state_block.state0, state_block.state1, qsa_table_ref,
+                 tree_rows_buf_});
+            off_post = e.dynamic(post, 9, std::move(post_tree_words),
+                                 tok_word_post, pos_word_post);
+          }
         } else {
-          auto &post = e.emit(
-              "qwen_forward",
-              q4_delta ? "qwen4_qk_rope_kv_append_delta"
-                       : "qwen4_qk_rope_kv_append",
-              {.width = 64,
-               .height =
-                   U64(t) * (c.num_attention_heads + c.num_key_value_heads)},
-              {.width = 64},
-              {q_ref, k_ref, v_ref, q_norm_ref, k_norm_ref, state_block.state0,
-               state_block.state1, qsa_table_ref});
-          off_post = e.dynamic(post, 8, std::move(post_kv_words), tok_word_post,
-                               pos_word_post, 1U, {}, {}, {}, dw_q4kv);
+          // Short-ctx and long-ctx QSA both route through QSA's own vectorized
+          // hd==256 kernels (never FOSCAR), so skip unneeded Q->half packing.
+          const bool q4_delta = c.has_vision() && pos_word_post.has_value();
+          const std::optional<U32> dw_q4kv =
+              q4_delta ? std::optional<U32>{17U} : std::nullopt;
+          auto post_kv_words =
+              q4_delta
+                  ? words({U32(c.num_attention_heads), U32(c.num_key_value_heads),
+                           U32(c.head_dim),
+                           U32(std::llround(c.head_dim * c.partial_rotary_factor)),
+                           t, q_out, q_head_stride, kv, U32(c.head_dim), pos_init,
+                           eps_word, word(float(c.rope_theta)),
+                           word(normalization_weight_offset), kv, 64U,
+                           qsa_kv_mode, 0U, 0U})
+                  : words({U32(c.num_attention_heads), U32(c.num_key_value_heads),
+                           U32(c.head_dim),
+                           U32(std::llround(c.head_dim * c.partial_rotary_factor)),
+                           t, q_out, q_head_stride, kv, U32(c.head_dim), pos_init,
+                           eps_word, word(float(c.rope_theta)),
+                           word(normalization_weight_offset), kv, 64U,
+                           qsa_kv_mode, 0U});
+          if (use_yarn) {
+            auto &post = e.emit(
+                "qwen_forward",
+                q4_delta ? "qwen4_qk_rope_kv_append_delta_yarn"
+                         : "qwen4_qk_rope_kv_append_yarn",
+                {.width = 64,
+                 .height =
+                     U64(t) * (c.num_attention_heads + c.num_key_value_heads)},
+                {.width = 64},
+                {q_ref, k_ref, v_ref, q_norm_ref, k_norm_ref, state_block.state0,
+                 state_block.state1, qsa_table_ref, yarn_ref});
+            off_post = e.dynamic(post, 9, std::move(post_kv_words), tok_word_post,
+                                 pos_word_post, 1U, {}, {}, {}, dw_q4kv);
+          } else {
+            auto &post = e.emit(
+                "qwen_forward",
+                q4_delta ? "qwen4_qk_rope_kv_append_delta"
+                         : "qwen4_qk_rope_kv_append",
+                {.width = 64,
+                 .height =
+                     U64(t) * (c.num_attention_heads + c.num_key_value_heads)},
+                {.width = 64},
+                {q_ref, k_ref, v_ref, q_norm_ref, k_norm_ref, state_block.state0,
+                 state_block.state1, qsa_table_ref});
+            off_post = e.dynamic(post, 8, std::move(post_kv_words), tok_word_post,
+                                 pos_word_post, 1U, {}, {}, {}, dw_q4kv);
+          }
         }
       } else {
         const bool q4_delta = c.has_vision() && pos_word_post.has_value();
@@ -7048,7 +7210,9 @@ public:
             allow_q4_flash_prefill_g4,
             /*mark_used_sage2=*/
             (sage2_enabled_ ||
-             prefill_options_.attention_mode == PrefillAttentionMode::Sage2));
+             prefill_options_.attention_mode == PrefillAttentionMode::Sage2),
+            (is_qwen4_tree_verify_ && compiling_tree_verify_) ? tree_rows_buf_
+                                                              : Ref{});
         if (qsa_pos_patches) {
           for (const U64 off : offs)
             qsa_pos_patches->emplace_back(off, 4U);
@@ -7061,6 +7225,25 @@ public:
       const U32 qsa_hptg = std::min(8U, std::max(1U, qsa_gqa));
       const U32 qsa_tgs_per_tok =
           U32(c.num_key_value_heads) * ((qsa_gqa + qsa_hptg - 1U) / qsa_hptg);
+      if (is_qwen4_tree_verify_ && compiling_tree_verify_) {
+        auto &att = e.emit(
+            "qwen_forward", "qwen4_sparse_attention_tree",
+            {.width = 32U * qsa_hptg, .height = U64(t) * qsa_tgs_per_tok},
+            {.width = 32U * qsa_hptg},
+            {q_ref, gate_ref, state_block.state0, state_block.state1, mix_ref,
+             qsa_table_ref, index_selected.buffer ? index_selected : zero,
+             tree_rows_buf_});
+        const U64 off_att =
+            e.dynamic(att, 8, params, tok_word_attn, pos_word_attn);
+        if (qsa_pos_patches)
+          qsa_pos_patches->emplace_back(off_att, 4U);
+        e.constant(att, 9,
+                   words({U32(c.indexer_compress_ratio),
+                          U32(c.indexer_budget / c.indexer_compress_ratio),
+                          qsa_kv_mode, 0}));
+        e.profile.attention_kernel = "qwen4_sparse_attention_tree";
+        return;
+      }
       auto &att = e.emit(
           "qwen_forward", "qwen4_sparse_attention",
           {.width = 32U * qsa_hptg, .height = U64(t) * qsa_tgs_per_tok},
@@ -8214,10 +8397,17 @@ public:
         allow_q4_shared_bt8,
         compiling_multimodal_ ? mm_mrope_pos_placeholder_ : Ref{},
         compiling_multimodal_ ? mm_mrope_cfg_buf_ : Ref{},
-        !compiling_multimodal_ && config.has_vision(), nullptr,
+        (is_qwen4_tree_verify_ && compiling_tree_verify_)
+            ? false
+            : (!compiling_multimodal_ && config.has_vision()),
+        nullptr,
         (sage2_enabled_ ||
          prefill_options_.attention_mode == PrefillAttentionMode::Sage2),
-        dense_k_tight, shard_ptr);
+        dense_k_tight, shard_ptr,
+        (is_qwen4_tree_verify_ && compiling_tree_verify_) ? tree_rows_buf_
+                                                          : Ref{},
+        (is_qwen4_tree_verify_ && compiling_tree_verify_) ? sb.index_tree_k
+                                                          : Ref{});
   }
 
   bool has_optional_kernel(const std::string &lib, const std::string &fn) {
@@ -8608,10 +8798,15 @@ public:
         !detail::forward::env_flag_enabled("OMLX_M5_DISABLE_GDN_SPEC_FUSION");
     const bool nonverify_t8_mega =
         q4_nonverify_t8_mega || q27b_nonverify_t8_mega;
-    if (((verify && fused_verify_conv) || nonverify_t8_mega) &&
+    const bool q4_tree_mega =
+        is_qwen4_tree_verify_ && compiling_tree_verify_ && verify &&
+        t >= 2U && t <= 16U && (gdn_tree16_prep_buf_.buffer != nullptr) &&
+        (c.linear_num_key_heads <= 16) && (c.linear_num_value_heads <= 48) &&
+        !detail::forward::env_flag_enabled("OMLX_M5_DISABLE_Q4_S10_SPEC_TREE");
+    if ((q4_tree_mega || (verify && fused_verify_conv) || nonverify_t8_mega) &&
         !inspect_tensors_workspace && (q4 || q27b_verify_mega) &&
         t >= 2U &&
-        (t <= 8U ||
+        (q4_tree_mega || t <= 8U ||
          ((q27b_verify_mega_t16 || q4_fn_verify_mega_t16) && t <= 16U)) &&
         kd == 128U && vd == 128U &&
         c.linear_conv_kernel_dim == 4U && c.linear_num_key_heads > 0 &&
@@ -8621,13 +8816,76 @@ public:
         conv == 2U * U32(c.linear_num_key_heads) * 128U + gv &&
         !detail::forward::env_flag_enabled("OMLX_M5_DISABLE_GDN_VERIFY_MEGA")) {
       U32 slices = (t >= 9U || silicon_tuning.gpu_cores >= 64U) ? 8U : 4U;
-      if (t <= 8U) {
+      if (q4_tree_mega) {
+        slices = 8U;
+      } else if (t <= 8U) {
         if (const char *env_s = std::getenv("OMLX_M5_GDN_VERIFY_SLICES")) {
           const int v = std::atoi(env_s);
           if (v == 4 || v == 8) {
             slices = U32(v);
           }
         }
+      }
+      if (q4_tree_mega) {
+        ensure_gdn_mega_scratch();
+        const auto dp_bytes = detail::forward::words({0U, 0U, 0U, t});
+        if (t <= 8U) {
+          const std::string q4_tree8_fn =
+              std::string("omlx_m5_q4_gdn_verify_tree8_s8_deferred") +
+              (out_f16 ? "_f16" : "") + (st_f16 ? "_f16state" : "");
+          auto &mega = e.emit(
+              "gdn_layer", q4_tree8_fn,
+              {.width = 8ULL * 128ULL, .height = U64(c.linear_num_value_heads)},
+              {.width = 128U},
+              {qkv_ref, conv_w, state_block.state1, a_ref, b_ref, a_log, dt_bias,
+               state_block.state0, z_ref, gdn_norm,
+               out_f16 ? f16_scratch : mix_ref, state_block.q4_tree_replay_qkv,
+               state_block.q4_tree_replay_keys, state_block.q4_tree_replay_decays,
+               state_block.q4_tree_replay_deltas, gdn_t1_rec_scratch_buf_,
+               gdn_t1_done_buf_, tree_rows_buf_, tree_accepted_path_buf_});
+          e.dynamic(mega, 19U, params, tok_w6);
+          e.profile.gdn_tree_deferred_offsets.push_back(
+              e.dynamic(mega, 20U, std::move(dp_bytes)));
+        } else {
+          const std::string q4_tree_v2_fn =
+              std::string("omlx_m5_q4_gdn_verify_tree16_s8_fast_v2_deferred") +
+              (out_f16 ? "_f16" : "") + (st_f16 ? "_f16state" : "");
+          auto &prep = e.emit(
+              "gdn_layer", "omlx_m5_q4_gdn_tree16_prep_qk_gram_v2_deferred",
+              {.width = 5ULL * 256ULL, .height = U64(c.linear_num_key_heads)},
+              {.width = 256U},
+              {qkv_ref, conv_w, state_block.state1, a_ref, b_ref, a_log, dt_bias,
+               state_block.q4_tree_replay_qkv, state_block.q4_tree_replay_keys,
+               state_block.q4_tree_replay_decays, tree_rows_buf_,
+               gdn_tree16_prep_buf_, tree_accepted_path_buf_});
+          e.dynamic(prep, 13U, params, tok_w6);
+          e.profile.gdn_tree_deferred_offsets.push_back(
+              e.dynamic(prep, 14U, dp_bytes));
+
+          auto &mega = e.emit(
+              "gdn_layer", q4_tree_v2_fn,
+              {.width = 8ULL * 128ULL, .height = U64(c.linear_num_value_heads)},
+              {.width = 128U},
+              {qkv_ref, conv_w, state_block.state1, a_ref, b_ref, a_log, dt_bias,
+               state_block.state0, z_ref, gdn_norm,
+               out_f16 ? f16_scratch : mix_ref, state_block.q4_tree_replay_qkv,
+               state_block.q4_tree_replay_keys, state_block.q4_tree_replay_decays,
+               state_block.q4_tree_replay_deltas, gdn_t1_rec_scratch_buf_,
+               gdn_t1_done_buf_, tree_rows_buf_, gdn_tree16_prep_buf_,
+               tree_accepted_path_buf_});
+          e.dynamic(mega, 20U, params, tok_w6);
+          e.profile.gdn_tree_deferred_offsets.push_back(
+              e.dynamic(mega, 21U, std::move(dp_bytes)));
+        }
+
+        if (out_f16) {
+          e.mark_sublayer("linear_gdn_out", U16(block.layer_index));
+          linear_from_f16(e, out_w, f16_scratch, f16_ones_scale, delta, h, gv);
+        } else {
+          emit_gdn_out_bf16();
+        }
+        e.profile.gdn_row_exact_eligible = true;
+        return;
       }
       const bool use_tree_mega =
           compiling_tree_verify_ && verify && (t == 16U) &&
@@ -10591,7 +10849,7 @@ public:
                 affine_nax_active() ? affine_nax_cache.get() : nullptr, norm,
                 router, route_ids, route_scores, shared_gate, delta, 1U, h, f,
                 top_k, num_exp, config.norm_topk_prob, explicit_t,
-                expert_output)) {
+                expert_output, /*allow_chained=*/!compiling_verify_exact_t1_)) {
           if (io_sq_slot != nullptr)
             *io_sq_slot = std::nullopt;
           return;
@@ -10761,6 +11019,42 @@ public:
             : q4_moe9_bt_max_rows();
     const bool q4_moe9_bt_ok =
         config.is_qwen4_exp && !trace_routes && t >= 2U && t <= q4_bt_max;
+    // [MODEL:Qwen4-35B-A3B] Extended emit_moe9_q4_v4_bt covering M=9..16 cleanly.
+    if (!moe_has_bypass && moe9_geom_ok && config.is_qwen4_exp &&
+        h == 2048U && num_exp == 256U && f == 512U && top_k == 8U &&
+        t >= 9U && t <= 16U && !trace_routes && !moe_override &&
+        !moe9_fused_enabled() && !compiling_verify_exact_t1_ &&
+        !detail::forward::env_flag_enabled("OMLX_M5_DISABLE_Q4_MOE_V4_M16")) {
+      const auto &gw = block.get("moe_expert_gate");
+      const auto &uw = block.get("moe_expert_up");
+      const auto &dw = block.get("moe_expert_down");
+      const auto &sgw = block.get("moe_shared_mlp_gate");
+      const auto &suw = block.get("moe_shared_mlp_up");
+      const auto &sdw = block.get("moe_shared_mlp_down");
+      const auto &rw = block.get("moe_router");
+      const auto &sgate_w = block.get("moe_shared_gate");
+      const bool no_m16_override =
+          !is_overridden(gw) && !is_overridden(uw) && !is_overridden(dw) &&
+          !is_overridden(sgw) && !is_overridden(suw) && !is_overridden(sdw) &&
+          !is_overridden(rw) && !is_overridden(sgate_w);
+      if (no_m16_override && !gw.has_fwht64()) {
+        if (io_sq_slot != nullptr && io_sq_slot->has_value()) {
+          normalize(e, block.get("post_attention_norm"), hidden, norm,
+                    explicit_t);
+          *io_sq_slot = std::nullopt;
+        }
+        if (emit_moe9_q4_v4_bt(
+                e, moe_nax_ws, rw, sgate_w, gw, uw, dw, sgw, suw, sdw,
+                affine_nax_active() ? affine_nax_cache.get() : nullptr, norm,
+                router, route_ids, route_scores, shared_gate, delta, t, h, f,
+                top_k, num_exp, config.norm_topk_prob, explicit_t,
+                expert_output, /*allow_chained=*/!compiling_verify_exact_t1_)) {
+          if (io_sq_slot != nullptr)
+            *io_sq_slot = std::nullopt;
+          return;
+        }
+      }
+    }
     // [MODEL:Qwen3.8-Flash-Next] WI6.8a: Wave 1..3 BM<=16 MoE v4 fast path (M=9..12).
     // Runs before bucketed moe_nax fallback; M=13..16 routes to bucketed moe_nax n32_sk4.
     if (!moe_has_bypass && moe9_geom_ok && config.is_qwen4_exp &&
@@ -10871,17 +11165,19 @@ public:
             *io_sq_slot = std::nullopt;
           return;
         }
-        // [MODEL:Qwen4-35B-A3B] Lock-free BM<=8 router_gemv + pre-FWHT64 SwiGLU + <=48-GPR down_v4
-        // (0-ULP row-exact across T=1..8 via identical SIMD binary-tree reduction).
+        // [MODEL:Qwen4-35B-A3B] Lock-free BM<=16 router_gemv + pre-FWHT64 SwiGLU + <=48-GPR down_v4
+        // (0-ULP row-exact across T=1..16 via identical SIMD binary-tree reduction).
         if (config.is_qwen4_exp && h == 2048U && num_exp == 256U && f == 512U &&
-            top_k == 8U && t >= 2U && t <= 8U && is_m9_miv_bt && !trace_routes &&
-            !gw.has_fwht64() && !fuse_sq_bt && !moe9_fused_enabled() &&
+            top_k == 8U && t >= 2U &&
+            (t <= 8U || (t <= 16U && !compiling_verify_exact_t1_)) &&
+            is_m9_miv_bt && !trace_routes && !gw.has_fwht64() && !fuse_sq_bt &&
+            !moe9_fused_enabled() &&
             emit_moe9_q4_v4_bt(
                 e, moe_nax_ws, rw, sgate_w, gw, uw, dw, sgw, suw, sdw,
                 affine_nax_active() ? affine_nax_cache.get() : nullptr, norm,
                 router, route_ids, route_scores, shared_gate, delta, t, h, f,
                 top_k, num_exp, config.norm_topk_prob, explicit_t,
-                expert_output)) {
+                expert_output, /*allow_chained=*/!compiling_verify_exact_t1_)) {
           if (io_sq_slot != nullptr)
             *io_sq_slot = std::nullopt;
           return;
@@ -12822,6 +13118,198 @@ public:
                        next_barrier());
       e.dynamic(d, 3, words({e.profile.capacity, width, 0, feature_ring_rows_}),
                 0, 2);
+    }
+    return e.finish();
+  }
+
+  Profile compile_q4_light_tree_commit() {
+    Encoder e(
+        context, libraries, 16,
+        std::string("qwen.q4_light_tree_commit") +
+            (linear_policy == LinearNumericPolicy::RowExactPortableV1
+                 ? ".linear-row-exact-v1"
+                 : "") +
+            plan_key_suffix());
+    const U32 kvh = U32(config.num_key_value_heads);
+    const U32 hd = U32(config.head_dim);
+    const bool has_page_table = (page_pool != nullptr);
+    const bool qsa_logical_table =
+        has_page_table && page_pool->has_logical_table();
+    Ref qsa_table_ref =
+        has_page_table
+            ? (qsa_logical_table
+                   ? Ref{&page_pool->logical_table_buffer(), 0,
+                         page_pool->logical_table_buffer().size()}
+                   : Ref{&page_pool->table_buffer(), 0,
+                         page_pool->table_buffer().size()})
+            : Ref{};
+    bool first_commit_emit = true;
+    const auto next_barrier = [&]() -> std::optional<bool> {
+      const bool is_first = first_commit_emit;
+      first_commit_emit = false;
+      return std::optional<bool>(is_first);
+    };
+    const U32 idx_d = U32(config.indexer_head_dim);
+    const U32 idx_nh = U32(config.indexer_n_heads);
+    const U32 idx_ratio = U32(std::max(1, config.indexer_compress_ratio));
+    const U32 idx_topk = U32(config.indexer_budget / std::max(1, config.indexer_compress_ratio));
+    const U32 idx_max_blocks = std::max<U32>(1U, max_context / idx_ratio);
+    const U32 rot_dim =
+        U32(std::llround(config.head_dim * config.partial_rotary_factor));
+    const bool use_yarn =
+        rope_yarn_enabled_ && (rope_yarn_table_ref_.buffer != nullptr);
+
+    for (const auto &block : blocks) {
+      if (block.type == LayerType::full_attention && has_page_table) {
+        const char *compact_fn =
+            (kv_format_ == KvStorageFormat::Affine4Group128)
+                ? "omlx_m5_paged_kv_compact_affine4_g128_slot"
+                : "omlx_m5_paged_kv_compact_bf16_slot";
+        auto compact_params =
+            words({kvh, hd, 64U, 0U, 16U, 0U, 0U, 0U});
+        auto &compact = e.emit(
+            "attention_affine4", compact_fn,
+            {.width = 32U, .height = U64(kvh)}, {.width = 32U},
+            {block.state0, block.state1, qsa_table_ref, tree_accepted_path_buf_},
+            next_barrier());
+        const U64 off =
+            e.dynamic(compact, 4U, std::move(compact_params), 4U, 3U);
+        q4_light_commit_slot_patches.emplace_back(off, 5U);
+
+        if (block.index_raw.buffer != nullptr &&
+            block.index_tree_k.buffer != nullptr) {
+          Ref k_norm = block.operands.contains("index_k_layernorm")
+                           ? direct(block.get("index_k_layernorm"), idx_d)
+                           : zero;
+          auto qsa_p = words(
+              {16U, 0U, idx_nh, idx_d, idx_ratio, idx_topk, idx_max_blocks,
+               rot_dim, detail::forward::word(float(config.rms_norm_eps)),
+               detail::forward::word(float(config.rope_theta))});
+          if (use_yarn) {
+            auto &ic = e.emit(
+                "qwen_forward", "qwen4_index_commit_tree_yarn",
+                {.width = 256U, .height = 1U}, {.width = 256U},
+                {block.index_tree_k, k_norm, block.index_raw,
+                 block.index_pooled, tree_accepted_path_buf_,
+                 rope_yarn_table_ref_},
+                next_barrier());
+            e.dynamic(ic, 6U, std::move(qsa_p), 0U, 1U);
+            const U64 soff = e.dynamic(ic, 7U, words({0U}));
+            q4_light_commit_slot_patches.emplace_back(soff, 0U);
+          } else {
+            auto &ic = e.emit(
+                "qwen_forward", "qwen4_index_commit_tree",
+                {.width = 256U, .height = 1U}, {.width = 256U},
+                {block.index_tree_k, k_norm, block.index_raw,
+                 block.index_pooled, tree_accepted_path_buf_},
+                next_barrier());
+            e.dynamic(ic, 5U, std::move(qsa_p), 0U, 1U);
+            const U64 soff = e.dynamic(ic, 6U, words({0U}));
+            q4_light_commit_slot_patches.emplace_back(soff, 0U);
+          }
+        }
+      } else if (block.type == LayerType::linear_attention) {
+        const U32 hist_items = ((conv & 3U) == 0U) ? (conv >> 2U) : conv;
+        const U64 hist_tgs = (U64(hist_items) + 127ULL) >> 7ULL;
+        auto &hc = e.emit(
+            "gdn_layer", "omlx_m5_gdn_commit_history_tree_slot",
+            {.width = hist_tgs * 128ULL}, {.width = 128U},
+            {block.state1, block.q4_tree_replay_qkv, tree_accepted_path_buf_},
+            next_barrier());
+        const U64 soff = e.dynamic(
+            hc, 3U, words({16U, conv, U32(config.linear_conv_kernel_dim), 0U}),
+            0U);
+        q4_light_commit_slot_patches.emplace_back(soff, 3U);
+      }
+      if (block.conv_state.buffer != nullptr &&
+          block.ple_tree_replay.buffer != nullptr) {
+        const U32 ple_w = h * U32(config.hc_count);
+        const U32 taps = U32(config.ple_conv_kernel_size);
+        const U32 dilation = U32(config.ngram_size);
+        const U32 ring = (taps - 1U) * dilation + 32U;
+        auto &pc = e.emit(
+            "qwen_forward", "qwen4_ple_commit_conv_tree_state",
+            {.width = 16ULL * U64(ple_w)}, {.width = 128U},
+            {block.ple_tree_replay, block.conv_state, tree_accepted_path_buf_},
+            next_barrier());
+        const U64 soff = e.dynamic(
+            pc, 3U, words({16U, 0U, ple_w, ring, 0U, 0U}), 0U, 1U);
+        q4_light_commit_slot_patches.emplace_back(soff, 4U);
+      }
+    }
+    if (ple_tokens.buffer != nullptr &&
+        std::ranges::any_of(blocks,
+                            [](const Block &b) { return b.ple_resident; })) {
+      auto &pt = e.emit(
+          "qwen_forward", "qwen4_commit_tree_tokens_slot", {.width = 32U},
+          {.width = 32U}, {token_ids, ple_tokens, tree_accepted_path_buf_},
+          next_barrier());
+      const U64 soff =
+          e.dynamic(pt, 3U, words({16U, 0U, 0U, 0U}), 0U, 1U);
+      q4_light_commit_slot_patches.emplace_back(soff, 2U);
+    }
+    if (feature_history.buffer && !feature_layers.empty()) {
+      const U32 width = h * U32(feature_layers.size());
+      auto &d = e.emit(
+          "qwen_forward", "omlx_m5_forward_copy_tree_rows_ring_slot",
+          {.width = U64(e.profile.capacity) * width}, {.width = 128},
+          {features, feature_history, tree_accepted_path_buf_},
+          next_barrier());
+      const U64 soff = e.dynamic(
+          d, 3U, words({e.profile.capacity, width, 0U, feature_ring_rows_, 0U, 0U}),
+          0U, 2U);
+      q4_light_commit_slot_patches.emplace_back(soff, 4U);
+    }
+    return e.finish();
+  }
+
+  Profile compile_q4_gdn_flush() {
+    Encoder e(
+        context, libraries, 16,
+        std::string("qwen.q4_gdn_flush") +
+            (linear_policy == LinearNumericPolicy::RowExactPortableV1
+                 ? ".linear-row-exact-v1"
+                 : "") +
+            plan_key_suffix());
+    const U32 kd = U32(config.linear_key_head_dim);
+    bool first_emit = true;
+    const auto next_barrier = [&]() -> std::optional<bool> {
+      const bool is_first = first_emit;
+      first_emit = false;
+      return std::optional<bool>(is_first);
+    };
+    const auto dp_init = words({0U, 0U, 0U, 16U});
+    for (const auto &block : blocks) {
+      if (block.type != LayerType::linear_attention)
+        continue;
+      auto params = words(
+          {U32(config.linear_num_key_heads), U32(config.linear_num_value_heads),
+           kd, U32(config.linear_value_head_dim), conv,
+           U32(config.linear_conv_kernel_dim), 16U,
+           detail::forward::word(float(config.rms_norm_eps))});
+      const bool st_f16 = (block.state0.bytes == U64(gv) * U64(kd) * 2ULL);
+      U64 state_tgs = 0;
+      if ((kd & 3U) == 0U) {
+        state_tgs = (U64(gv) * (kd >> 2U) + 127ULL) >> 7ULL;
+      } else {
+        state_tgs = (U64(gv) * kd + 127ULL) >> 7ULL;
+      }
+      auto &fold = e.emit(
+          "gdn_layer",
+          st_f16 ? "omlx_m5_gdn_fold_tree_path_slot_f16state"
+                 : "omlx_m5_gdn_fold_tree_path_slot",
+          {.width = state_tgs * 128ULL}, {.width = 128U},
+          {block.state0, block.q4_tree_replay_keys, block.q4_tree_replay_decays,
+           block.q4_tree_replay_deltas, block.state1, block.q4_tree_replay_qkv,
+           tree_accepted_path_buf_},
+          next_barrier());
+      e.dynamic(fold, 7U, std::move(params), 6U);
+      const U64 dp_off = e.dynamic(fold, 8U, dp_init);
+      if (std::find(q4_gdn_flush_dp_offsets.begin(),
+                    q4_gdn_flush_dp_offsets.end(),
+                    dp_off) == q4_gdn_flush_dp_offsets.end()) {
+        q4_gdn_flush_dp_offsets.push_back(dp_off);
+      }
     }
     return e.finish();
   }
@@ -17024,6 +17512,7 @@ public:
       auto &sp = *s.slot_program->impl_;
       sp.ensure_kv_awake();
       sp.require_no_async_in_flight("run_packed_batch");
+      sp.flush_deferred_gdn_tree_state_impl();
       sp.execution_started = true;
       sp.state_dirty_ = true;
       const U32 w_b = s.width;
@@ -17508,6 +17997,10 @@ public:
       ++async_generation_;
     }
     clear_ar_rollback_snapshot(false);
+    q4_gdn_pending_count_ = 0U;
+    q4_gdn_pending_slot_ = 0U;
+    q4_tree_write_slot_ = 0U;
+    verify_consumed_deferred_gdn_ = false;
   }
 
   void reset() {
@@ -17535,6 +18028,10 @@ public:
     prefill_pipe_cursor_ = 0;
     pending_verify = 0;
     verify_async_profile_ = nullptr;
+    q4_gdn_pending_count_ = 0U;
+    q4_gdn_pending_slot_ = 0U;
+    q4_tree_write_slot_ = 0U;
+    verify_consumed_deferred_gdn_ = false;
     last_trace_tokens = 0;
     last_logits_row = 0;
     has_last_logits = false;
@@ -22917,10 +23414,56 @@ public:
   bool has_last_logits = false;
   Ref feature_history;
   std::vector<Profile> verify_profiles;
+  std::vector<Profile> tree_verify_profiles;
   Profile commit_profile;
   bool has_commit_profile = false;
   Profile tree_commit_profile;
   bool has_tree_commit_profile = false;
+  Profile q4_light_tree_commit_profile;
+  bool has_q4_light_tree_commit_profile = false;
+  Profile q4_gdn_flush_profile;
+  bool has_q4_gdn_flush_profile = false;
+  std::vector<std::pair<U64, U32>> q4_light_commit_slot_patches;
+  std::vector<U64> q4_gdn_flush_dp_offsets;
+  U32 q4_tree_write_slot_ = 0U;
+  U32 q4_gdn_pending_count_ = 0U;
+  U32 q4_gdn_pending_slot_ = 0U;
+  bool verify_consumed_deferred_gdn_ = false;
+  bool is_qwen4_tree_verify_ = false;
+
+  void flush_deferred_gdn_tree_state_impl() {
+    if (!is_qwen4_tree_verify_ || q4_gdn_pending_count_ == 0U) {
+      return;
+    }
+    if (has_q4_gdn_flush_profile) {
+      auto &profile = q4_gdn_flush_profile;
+      const U32 active_pos = current_active_kv_tokens();
+      for (const auto &patch : profile.patches) {
+        const U32 value = resolve_patch_value(patch, q4_gdn_pending_count_,
+                                              next_position, active_pos,
+                                              mrope_position_delta_);
+        std::memcpy(profile.parameter_data.data() + patch.offset + patch.word * 4,
+                    &value, 4);
+      }
+      const GdnTreeDeferredParams dp{q4_gdn_pending_count_, q4_gdn_pending_slot_,
+                                     q4_gdn_pending_slot_,
+                                     q4_gdn_pending_count_};
+      for (const U64 dp_off : q4_gdn_flush_dp_offsets) {
+        std::memcpy(profile.parameter_data.data() + dp_off, &dp, sizeof(dp));
+      }
+      profile.parameters.write("step", profile.parameter_data);
+      if (profile.icb) {
+        static_cast<void>(context.replay_icb(*profile.icb));
+      } else {
+        const std::array calls = {
+            MetalCommandInvocation{.plan = &profile.plan,
+                                   .bindings = profile.bindings,
+                                   .parameters = &profile.parameters}};
+        static_cast<void>(context.execute_batch(calls));
+      }
+    }
+    q4_gdn_pending_count_ = 0U;
+  }
   Profile kv_cow_profile;
   Profile inspect_norm_profile;
   Profile inspect_head_chunk_profile;
@@ -23404,6 +23947,7 @@ public:
     rebind_vec(profiles);
     rebind_vec(batch_profiles);
     rebind_vec(verify_profiles);
+    rebind_vec(tree_verify_profiles);
     rebind_vec(verify_parity_t1_profiles);
     rebind_vec(split_profiles);
     rebind_vec(split_verify_profiles);
@@ -23414,6 +23958,10 @@ public:
       rebind_one(commit_profile);
     if (has_tree_commit_profile)
       rebind_one(tree_commit_profile);
+    if (has_q4_light_tree_commit_profile)
+      rebind_one(q4_light_tree_commit_profile);
+    if (has_q4_gdn_flush_profile)
+      rebind_one(q4_gdn_flush_profile);
     if (page_pool)
       rebind_one(kv_cow_profile);
     rebind_one(inspect_norm_profile);
@@ -23811,6 +24359,7 @@ QwenAsyncArStep QwenForward::enqueue_ar_step(const GpuSamplingOptions &sampling,
                                              bool seed_first,
                                              U32 first_token) {
   auto &p = *impl_;
+  p.flush_deferred_gdn_tree_state_impl();
   p.execution_started = true;
   p.state_dirty_ = true;
   if (!can_pipeline_ar(sampling))
@@ -24054,6 +24603,7 @@ bool QwenForward::can_pipeline_prefill(std::size_t count) const noexcept {
 QwenAsyncPrefillStep
 QwenForward::enqueue_prefill_step(std::span<const U32> tokens) {
   auto &p = *impl_;
+  p.flush_deferred_gdn_tree_state_impl();
   p.execution_started = true;
   p.state_dirty_ = true;
   if (!can_pipeline_prefill(tokens.size()))
@@ -24192,6 +24742,7 @@ QwenForwardResult QwenForward::run_trunk(std::span<const U32> tokens,
   auto &p = *impl_;
   p.ensure_kv_awake();
   p.require_no_async_in_flight("run_trunk");
+  p.flush_deferred_gdn_tree_state_impl();
   if (p.shared_primary_ != nullptr && tokens.size() > p.workspace_rows_) {
     GpuSamplingOptions unused_samp{.contract = p.sampling_contract};
     return p.shared_primary_->impl_->execute_delegated_prefill_unified(
@@ -24501,6 +25052,7 @@ QwenForward::inspect_split_profile(U32 tokens, U32 context, bool verify) const {
 }
 
 std::vector<std::byte> QwenForward::inspect_state(U64 max_bytes) const {
+  const_cast<Impl *>(impl_.get())->flush_deferred_gdn_tree_state_impl();
   U64 total = 0;
   for (const auto *state : impl_->states) {
     if (state->size() > max_bytes - total)
@@ -24522,6 +25074,7 @@ QwenPreparedStep QwenForward::prepare_batch(std::span<const U32> tokens,
   auto &p = *impl_;
   p.ensure_kv_awake();
   p.require_no_async_in_flight("prepare_batch");
+  p.flush_deferred_gdn_tree_state_impl();
   p.execution_started = true;
   p.state_dirty_ = true;
   if (!p.valid_sampling_options(sampling, verify) || !p.batch_enabled ||
@@ -24722,6 +25275,7 @@ QwenForward::enqueue_verify(std::span<const U32> tokens,
   p.state_dirty_ = true;
   if (p.pending_verify)
     throw std::logic_error("Qwen verification must commit or abort first");
+  p.flush_deferred_gdn_tree_state_impl();
   if (!p.speculative_enabled || tokens.empty() || tokens.size() > 32U ||
       !can_enqueue_verify(tokens.size()) ||
       std::any_of(tokens.begin(), tokens.end(),
@@ -24838,6 +25392,7 @@ QwenForwardResult QwenForward::execute(std::span<const U32> tokens,
   p.state_dirty_ = true;
   if (p.pending_verify)
     throw std::logic_error("Qwen verification must commit or abort first");
+  p.flush_deferred_gdn_tree_state_impl();
   const U32 max_forward_rows = p.shared_primary_ != nullptr
                                    ? p.shared_primary_->impl_->workspace_rows_
                                    : p.workspace_rows_;
@@ -25264,9 +25819,29 @@ MetalSubmission QwenForward::commit_prefix(U32 count) {
 
 bool QwenForward::supports_tree_verify() const noexcept {
   const auto &p = *impl_;
-  return p.tree_verify_enabled_ && p.has_tree_commit_profile &&
-         p.tree_commit_profile.icb.has_value() &&
+  if (!p.tree_verify_enabled_)
+    return false;
+  if (p.is_qwen4_tree_verify_) {
+    const auto &vprofs = p.split_attention_enabled ? p.split_tree_verify_profiles
+                                                   : p.tree_verify_profiles;
+    return p.has_q4_light_tree_commit_profile && p.has_q4_gdn_flush_profile &&
+           p.q4_light_tree_commit_profile.icb.has_value() &&
+           p.q4_gdn_flush_profile.icb.has_value() && !vprofs.empty();
+  }
+  return p.has_tree_commit_profile && p.tree_commit_profile.icb.has_value() &&
          !p.split_tree_verify_profiles.empty();
+}
+
+bool QwenForward::supports_q4_deferred_tree() const noexcept {
+  return impl_->is_qwen4_tree_verify_ && supports_tree_verify();
+}
+
+U32 QwenForward::current_tree_write_slot() const noexcept {
+  return impl_->q4_tree_write_slot_ & 1U;
+}
+
+void QwenForward::flush_deferred_gdn_tree_state() {
+  impl_->flush_deferred_gdn_tree_state_impl();
 }
 
 QwenForward::QwenTreeHandoffBuffers
@@ -25282,14 +25857,19 @@ QwenForward::tree_handoff_buffers() const noexcept {
   };
 }
 
-MetalIcbProfile *QwenForward::prepare_commit_tree_prefix(U32 count) {
+MetalIcbProfile *QwenForward::prepare_commit_tree_prefix(U32 count,
+                                                         bool defer_gdn_fold) {
+  (void)defer_gdn_fold;
   auto &p = *impl_;
   if (!p.pending_verify || count > p.pending_verify)
     throw std::invalid_argument("Qwen tree commit outside pending prefix");
-  if (!count || !p.has_tree_commit_profile)
+  const bool has_prof = p.is_qwen4_tree_verify_ ? p.has_q4_light_tree_commit_profile
+                                                : p.has_tree_commit_profile;
+  if (!count || !has_prof)
     return nullptr;
   const U32 active_pos = p.current_active_kv_tokens();
-  auto &profile = p.tree_commit_profile;
+  auto &profile = p.is_qwen4_tree_verify_ ? p.q4_light_tree_commit_profile
+                                          : p.tree_commit_profile;
   for (const auto &patch : profile.patches) {
     const U32 value =
         resolve_patch_value(patch, count, p.next_position, active_pos,
@@ -25297,18 +25877,29 @@ MetalIcbProfile *QwenForward::prepare_commit_tree_prefix(U32 count) {
     std::memcpy(profile.parameter_data.data() + patch.offset + patch.word * 4,
                 &value, 4);
   }
+  if (p.is_qwen4_tree_verify_) {
+    const U32 slot_offset = (p.q4_tree_write_slot_ & 1U) * 16U;
+    for (const auto &[off, word] : p.q4_light_commit_slot_patches) {
+      std::memcpy(profile.parameter_data.data() + off + word * 4ULL,
+                  &slot_offset, 4);
+    }
+  }
   profile.parameters.write("step", profile.parameter_data);
   return profile.icb ? &(*profile.icb) : nullptr;
 }
 
 MetalSubmission QwenForward::finish_commit_tree_prefix(U32 count,
-                                                        bool already_executed) {
+                                                        bool already_executed,
+                                                        bool defer_gdn_fold) {
   auto &p = *impl_;
   if (!p.pending_verify || count > p.pending_verify)
     throw std::invalid_argument("Qwen tree commit outside pending prefix");
+  const bool has_prof = p.is_qwen4_tree_verify_ ? p.has_q4_light_tree_commit_profile
+                                                : p.has_tree_commit_profile;
   MetalSubmission result;
-  if (count && !already_executed && p.has_tree_commit_profile) {
-    auto &profile = p.tree_commit_profile;
+  if (count && !already_executed && has_prof) {
+    auto &profile = p.is_qwen4_tree_verify_ ? p.q4_light_tree_commit_profile
+                                            : p.tree_commit_profile;
     if (profile.icb)
       result = p.context.replay_icb(*profile.icb);
     else {
@@ -25326,19 +25917,28 @@ MetalSubmission QwenForward::finish_commit_tree_prefix(U32 count,
   p.advance_tail_q_valid(count);
   p.pending_verify = 0;
   p.has_last_logits = false;
+  if (p.is_qwen4_tree_verify_ && count > 0U) {
+    p.q4_gdn_pending_count_ = count;
+    p.q4_gdn_pending_slot_ = p.q4_tree_write_slot_ & 1U;
+    p.q4_tree_write_slot_ ^= 1U;
+    if (!defer_gdn_fold) {
+      p.flush_deferred_gdn_tree_state_impl();
+    }
+  }
   return result;
 }
 
 MetalSubmission QwenForward::commit_tree_prefix(U32 count) {
-  auto *icb = prepare_commit_tree_prefix(count);
+  auto *icb = prepare_commit_tree_prefix(count, false);
   (void)icb;
-  return finish_commit_tree_prefix(count, false);
+  return finish_commit_tree_prefix(count, false, false);
 }
 void QwenForward::abort_verify() {
   if (impl_->pending_verify && impl_->page_pool)
     impl_->page_pool->abort();
   impl_->pending_verify = 0;
   impl_->verify_async_profile_ = nullptr;
+  impl_->verify_consumed_deferred_gdn_ = false;
   impl_->has_last_logits = false;
 }
 std::shared_ptr<const Q5High1Cache>
@@ -25486,6 +26086,7 @@ float QwenForward::normalization_weight_offset() const noexcept {
 }
 std::vector<std::byte> QwenForward::inspect_recurrent_state() const {
   impl_->drain_pending_uma_copy();
+  const_cast<Impl *>(impl_.get())->flush_deferred_gdn_tree_state_impl();
   std::vector<std::byte> result;
   for (const auto &block : impl_->blocks) {
     if (block.type == LayerType::full_attention)
@@ -25637,6 +26238,7 @@ QwenContinuation QwenForward::checkpoint() const {
   p.require_no_async_in_flight("checkpoint");
   if (p.pending_verify || !p.next_position)
     throw std::logic_error("Qwen checkpoint requires committed prefill");
+  const_cast<Impl *>(impl_.get())->flush_deferred_gdn_tree_state_impl();
   QwenContinuation snapshot;
   snapshot.execution_identity = p.execution_identity;
   snapshot.owner_id = p.owner_id;
@@ -26250,6 +26852,7 @@ QwenUmaContinuation QwenForward::checkpoint_uma() const {
   p.require_no_async_in_flight("checkpoint_uma");
   if (p.pending_verify || !p.next_position)
     throw std::logic_error("Qwen checkpoint requires committed prefill");
+  const_cast<Impl *>(impl_.get())->flush_deferred_gdn_tree_state_impl();
   const auto layout = compute_uma_slab_layout(p, p.next_position);
   auto pool = p.uma_pool_shared();
   UmaCheckpointPhaseTrace trace(p.owner_id, p.next_position,
@@ -28908,6 +29511,7 @@ QwenForward::prepare_verify_gpu_tokens(U32 count,
   p.state_dirty_ = true;
   if (p.pending_verify)
     throw std::logic_error("Qwen verification must commit or abort first");
+  p.flush_deferred_gdn_tree_state_impl();
   if (!p.speculative_enabled || count == 0U || count > 32U ||
       !can_enqueue_verify(count, allow_ple_staging) ||
       !p.valid_sampling_options(sampling, /*is_verify=*/true)) {
@@ -29013,13 +29617,18 @@ void QwenForward::stage_ple_from_gpu_tokens(U32 count, U32 position) {
 
 MetalIcbProfile *
 QwenForward::prepare_tree_verify_gpu_tokens(const GpuSamplingOptions &sampling,
-                                            U32 *out_capacity) {
+                                            U32 *out_capacity,
+                                            U32 target_width) {
   auto &p = *impl_;
   p.execution_started = true;
   p.state_dirty_ = true;
   if (p.pending_verify)
     throw std::logic_error("Qwen verification must commit or abort first");
-  constexpr U32 count = 16U;
+  const U32 count = p.is_qwen4_tree_verify_ ? target_width : 16U;
+  if (p.is_qwen4_tree_verify_ && count != 4U && count != 6U && count != 8U &&
+      count != 12U && count != 16U) {
+    throw std::invalid_argument("Qwen4 tree verify target_width invalid");
+  }
   if (!p.speculative_enabled || !supports_tree_verify() ||
       !can_enqueue_verify(count) ||
       !p.valid_sampling_options(sampling, /*is_verify=*/true)) {
@@ -29027,12 +29636,15 @@ QwenForward::prepare_tree_verify_gpu_tokens(const GpuSamplingOptions &sampling,
         "Qwen GPU-token tree verify count/context/sampling invalid");
   }
   const U32 active_pos = p.current_active_kv_tokens();
-  auto &profiles = p.split_tree_verify_profiles;
+  auto &profiles = p.split_attention_enabled ? p.split_tree_verify_profiles
+                                             : p.tree_verify_profiles;
   auto found = std::find_if(
       profiles.begin(), profiles.end(), [&](const Profile &profile) {
-        return count <= profile.capacity &&
-               (!profile.split_attention ||
-                active_pos + count <= profile.context_envelope);
+        const bool cap_ok = p.is_qwen4_tree_verify_
+                                ? (profile.capacity == count)
+                                : (count <= profile.capacity);
+        return cap_ok && (!profile.split_attention ||
+                          active_pos + count <= profile.context_envelope);
       });
   if (found == profiles.end() || !found->icb.has_value())
     throw std::out_of_range("Qwen async tree verify ICB profile unavailable");
@@ -29045,6 +29657,14 @@ QwenForward::prepare_tree_verify_gpu_tokens(const GpuSamplingOptions &sampling,
                             p.mrope_position_delta_);
     std::memcpy(profile.parameter_data.data() + patch.offset + patch.word * 4,
                 &value, 4);
+  }
+  if (p.is_qwen4_tree_verify_ && !profile.gdn_tree_deferred_offsets.empty()) {
+    const GdnTreeDeferredParams dp{p.q4_gdn_pending_count_,
+                                   p.q4_gdn_pending_slot_,
+                                   p.q4_tree_write_slot_, count};
+    for (const U64 dp_off : profile.gdn_tree_deferred_offsets) {
+      std::memcpy(profile.parameter_data.data() + dp_off, &dp, sizeof(dp));
+    }
   }
   profile.parameters.write("step", profile.parameter_data);
 
@@ -29068,6 +29688,8 @@ QwenForward::prepare_tree_verify_gpu_tokens(const GpuSamplingOptions &sampling,
 
   p.pending_verify = count;
   p.verify_async_profile_ = &profile;
+  p.verify_consumed_deferred_gdn_ =
+      p.is_qwen4_tree_verify_ && (p.q4_gdn_pending_count_ > 0U);
   p.has_last_logits = false;
   page_guard.active = false;
   if (out_capacity)
@@ -29082,6 +29704,10 @@ QwenForwardResult QwenForward::finish_prepared_verify(U32 count,
     p.pending_verify = count;
   } else if (count != 0U && p.pending_verify != count) {
     throw std::invalid_argument("Qwen finish_prepared_verify width mismatch");
+  }
+  if (p.verify_consumed_deferred_gdn_) {
+    p.q4_gdn_pending_count_ = 0U;
+    p.verify_consumed_deferred_gdn_ = false;
   }
   const Profile *prof = p.verify_async_profile_;
   p.verify_async_profile_ = nullptr;

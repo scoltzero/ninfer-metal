@@ -134,7 +134,8 @@ public:
                              std::uint32_t context_tokens,
                              const SamplingCouplingKey &sampling,
                              bool use_icb = true,
-                             bool in_thinking_phase = true);
+                             bool in_thinking_phase = true,
+                             DFlashVocabTier vocab_tier = DFlashVocabTier::Full);
   [[nodiscard]] DFlash2DraftResult
   finish_propose(DFlashPreparedProposal &&prepared, bool already_executed,
                  MetalSubmission batched_submission = {});

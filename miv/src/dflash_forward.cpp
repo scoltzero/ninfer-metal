@@ -146,7 +146,7 @@ resolve_dflash_vocab_span(DFlashVocabTier tier, U32 full_vocab) noexcept {
     }
   }
   if (gpu_cores >= 80U) {
-    return 32U;
+    return 16U;
   }
   const U32 kvh = std::max<U32>(1U, kv_heads);
   return std::clamp<U32>((gpu_cores * 2U + kvh - 1U) / kvh, 2U, 32U);
@@ -406,6 +406,19 @@ inline bool dflash_k15_enabled(const DFlash2ModelConfig &c) noexcept {
 inline bool is_q27b_dflash_cfg(const DFlash2ModelConfig &c) noexcept {
   return c.hidden_size == 5120u && c.intermediate_size == 17408u &&
          c.layer_count == 5u;
+}
+
+// [MODEL:Qwen4-35B-A3B] Stage 5.5 (P0-Tree): Single-pass DFlash2 (width=8) feeding
+// 16-row hybrid tree expansion + dynamic VerifyBudget + deferred GDN tape.
+// Rollback: OMLX_M5_DISABLE_Q4_S10_SPEC_TREE=1.
+inline bool is_q4_35b_dflash_cfg(const DFlash2ModelConfig &c) noexcept {
+  return c.hidden_size == 2048u && c.vocabulary_size == 248320u &&
+         c.layer_count == 5u && c.block_size == 8u && c.selector_rank > 0u;
+}
+
+inline bool q4_spec_tree_disabled() noexcept {
+  const char *env = std::getenv("OMLX_M5_DISABLE_Q4_S10_SPEC_TREE");
+  return env != nullptr && std::string_view(env) == "1";
 }
 
 inline bool dflash_spec_tree_disabled() noexcept {
@@ -1035,8 +1048,9 @@ public:
       const char *v = std::getenv("OMLX_M5_DISABLE_Q27B_DFLASH_FUSED_CTX16");
       return v != nullptr && std::string_view(v) == "1";
     }();
-    const bool tree_draft_enabled =
-        is_q27b_dflash_cfg(cfg) && !dflash_spec_tree_disabled();
+    tree_draft_enabled =
+        (is_q27b_dflash_cfg(cfg) && !dflash_spec_tree_disabled()) ||
+        (is_q4_35b_dflash_cfg(cfg) && !q4_spec_tree_disabled());
     const bool allow_ctx16 =
         ((max_w > 8U) || tree_draft_enabled) &&
         (max_context >= 16U) && !disable_ctx16;
@@ -2188,9 +2202,10 @@ public:
     }
     bool did_nax_head = false;
     bool did_narrow_head = false;
-    const bool want_narrow = gpu_selector && !skip_selector_finish &&
-                             narrow_vocab_eligible &&
-                             vocab_tier != DFlashVocabTier::Full;
+    const bool want_narrow =
+        gpu_selector &&
+        (!skip_selector_finish || is_q4_35b_dflash_cfg(config)) &&
+        narrow_vocab_eligible && vocab_tier != DFlashVocabTier::Full;
     const auto vspan =
         want_narrow ? resolve_dflash_vocab_span(vocab_tier, config.vocabulary_size)
                     : DFlashVocabSpan{config.vocabulary_size,
@@ -2369,7 +2384,8 @@ public:
                             std::vector<std::byte>(sizeof(SelectorPositionKey)));
     return keyed_off;
   }
-  Profile compile_tree_draft(U32 draft_w) {
+  Profile compile_tree_draft(U32 draft_w,
+                             DFlashVocabTier vocab_tier = DFlashVocabTier::Full) {
     Encoder e(
         context, directory, draft_w,
         std::string("dflash.tree.gpu") +
@@ -2380,12 +2396,15 @@ public:
             (linear_policy == LinearNumericPolicy::RowExactPortableV1
                  ? ".linear-row-exact-v1"
                  : "") +
+            std::string(vocab_tier_plan_suffix(vocab_tier)) +
             plan_key_suffix());
     (void)encode_backbone_body(e, /*gpu_selector=*/true,
-                               /*skip_selector_finish=*/true);
+                               /*skip_selector_finish=*/true, vocab_tier);
     return e.finish();
   }
-  FusedProfile compile_fused_tree_draft(U32 ctx_capacity, U32 draft_w) {
+  FusedProfile compile_fused_tree_draft(
+      U32 ctx_capacity, U32 draft_w,
+      DFlashVocabTier vocab_tier = DFlashVocabTier::Full) {
     Encoder e(
         context, directory, ctx_capacity,
         std::string("dflash.tree.fused.gpu.ctx") +
@@ -2397,13 +2416,14 @@ public:
             (linear_policy == LinearNumericPolicy::RowExactPortableV1
                  ? ".linear-row-exact-v1"
                  : "") +
+            std::string(vocab_tier_plan_suffix(vocab_tier)) +
             plan_key_suffix());
     const U64 gather_ring_off = encode_context_body(e, ctx_capacity);
     const std::size_t ctx_patches = e.profile.patches.size();
     e.clear_dynamic_parameter_cache();
     e.profile.capacity = draft_w;
     (void)encode_backbone_body(e, /*gpu_selector=*/true,
-                               /*skip_selector_finish=*/true);
+                               /*skip_selector_finish=*/true, vocab_tier);
     return {.profile = e.finish(),
             .context_capacity = ctx_capacity,
             .context_patch_count = ctx_patches,
@@ -3514,11 +3534,13 @@ public:
   Profile profile, cpu_profile, tree_profile, tree_w8_profile;
   struct TierProfileSet {
     bool initialized = false;
-    Profile profile;
+    Profile profile, tree_profile;
     U64 keyed_sampling_offset = 0;
     std::vector<FusedProfile> fused_profiles;
+    std::vector<FusedProfile> tree_fused_profiles;
   };
   bool narrow_vocab_eligible = false;
+  bool tree_draft_enabled = false;
   std::array<TierProfileSet, 2> narrow_tier_sets_;
   void install_profile_icb(Profile &installed) {
     if (context.capabilities().profile.compute_icb_eligible)
@@ -3539,6 +3561,16 @@ public:
       ts.fused_profiles.push_back(
           compile_fused(base_fp.context_capacity, true, tier));
       install_profile_icb(ts.fused_profiles.back().profile);
+    }
+    if (tree_draft_enabled) {
+      ts.tree_profile = compile_tree_draft(max_w, tier);
+      install_profile_icb(ts.tree_profile);
+      ts.tree_fused_profiles.reserve(fused_profiles.size());
+      for (const auto &base_fp : fused_profiles) {
+        ts.tree_fused_profiles.push_back(
+            compile_fused_tree_draft(base_fp.context_capacity, max_w, tier));
+        install_profile_icb(ts.tree_fused_profiles.back().profile);
+      }
     }
     ts.initialized = true;
     return ts;
@@ -3736,13 +3768,16 @@ public:
     };
 
     const bool use_narrow_tier =
-        !tree_mode && !cpu_selector && !inspect_tensors &&
-        p.narrow_vocab_eligible && vocab_tier != DFlashVocabTier::Full;
+        (!tree_mode || is_q4_35b_dflash_cfg(p.config)) && !cpu_selector &&
+        !inspect_tensors && p.narrow_vocab_eligible &&
+        vocab_tier != DFlashVocabTier::Full;
     TierProfileSet *narrow_set =
         use_narrow_tier ? &p.ensure_narrow_tier_set(vocab_tier) : nullptr;
     auto &fused_table =
         tree_mode
-            ? (use_tree_w8 ? p.tree_fused_w8_profiles : p.tree_fused_profiles)
+            ? (use_tree_w8 ? p.tree_fused_w8_profiles
+                           : (narrow_set ? narrow_set->tree_fused_profiles
+                                         : p.tree_fused_profiles))
             : (cpu_selector ? p.fused_cpu_profiles
                             : (narrow_set ? narrow_set->fused_profiles
                                           : p.fused_profiles));
@@ -3844,7 +3879,10 @@ public:
     }
 
     auto &profile = tree_mode
-                        ? (use_tree_w8 ? p.tree_w8_profile : p.tree_profile)
+                        ? (use_tree_w8
+                               ? p.tree_w8_profile
+                               : (narrow_set ? narrow_set->tree_profile
+                                             : p.tree_profile))
                         : (cpu_selector ? p.cpu_profile
                                         : (narrow_set ? narrow_set->profile
                                                       : p.profile));
@@ -3956,7 +3994,7 @@ bool DFlashForward::supports_tree_draft() const noexcept {
 
 DFlashPreparedProposal DFlashForward::prepare_propose_tree_draft(
     U32 anchor, U32 context_tokens, const SamplingCouplingKey &sampling,
-    bool use_icb, bool in_thinking_phase) {
+    bool use_icb, bool in_thinking_phase, DFlashVocabTier vocab_tier) {
   auto &p = *impl_;
   const auto &c = p.config;
   // [MODEL:Qwen3.8-27B] Stage 8 (WI8.1): Use w=8 fast track only during active
@@ -3975,7 +4013,7 @@ DFlashPreparedProposal DFlashForward::prepare_propose_tree_draft(
                                     /*inspect_tensors=*/false,
                                     /*cpu_selector=*/false,
                                     /*tokens_only=*/true,
-                                    /*tree_mode=*/true);
+                                    /*tree_mode=*/true, vocab_tier);
 }
 
 DFlashPreparedProposal DFlashForward::prepare_propose(

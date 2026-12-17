@@ -1,5 +1,6 @@
 #include "fp4_codec.h"
 #include "rope_yarn_common.h"
+#include "spec_tree_shared.h"
 #include <metal_simdgroup>
 #include <metal_stdlib>
 using namespace metal;
@@ -415,6 +416,32 @@ kernel void omlx_m5_forward_copy_tree_rows_ring(
   const uint row = i / p.width;
   const uint col = i % p.width;
   const uint src_row = accepted_path[row];
+  const uint dst_row = (p.start_position + row) % p.ring_rows;
+  destination[ulong(dst_row) * p.width + col] =
+      source[ulong(src_row) * p.width + col];
+}
+
+struct CopyRingRowsSlotParams {
+  uint tokens;
+  uint width;
+  uint start_position;
+  uint ring_rows;
+  uint slot_offset;
+  uint pad;
+};
+
+kernel void omlx_m5_forward_copy_tree_rows_ring_slot(
+    device const bfloat *source [[buffer(0)]],
+    device bfloat *destination [[buffer(1)]],
+    device const uint *accepted_path_slots [[buffer(2)]],
+    constant CopyRingRowsSlotParams &p [[buffer(3)]],
+    uint i [[thread_position_in_grid]]) {
+  const ulong total = ulong(p.tokens) * p.width;
+  if (ulong(i) >= total || p.ring_rows == 0u)
+    return;
+  const uint row = i / p.width;
+  const uint col = i % p.width;
+  const uint src_row = accepted_path_slots[p.slot_offset + row];
   const uint dst_row = (p.start_position + row) % p.ring_rows;
   destination[ulong(dst_row) * p.width + col] =
       source[ulong(src_row) * p.width + col];

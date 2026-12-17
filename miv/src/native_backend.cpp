@@ -2,6 +2,7 @@
 #include "chunk_blend_cache.h"
 #include "native_backend.h"
 #include "nvme_kv_tier.h"
+#include "qwen4_verify_budget.h"
 #include "qwen_vision.h"
 #include "round_cost.h"
 #include "shared_prefix_cache.h"
@@ -1542,6 +1543,7 @@ public:
                                  SessionStreamRole::MainInteractive);
     slot_last_used_tick.assign(std::size_t(options.max_concurrency), 0ULL);
     slot_pld_drafters.resize(std::size_t(options.max_concurrency));
+    slot_q4_verify_budgets.resize(std::size_t(options.max_concurrency));
     slot_dflash_prefix.assign(std::size_t(options.max_concurrency), {});
     slot_mtp_think_frontier.assign(std::size_t(options.max_concurrency), {});
     slot_mtp_post_frontier.assign(std::size_t(options.max_concurrency), {});
@@ -3545,13 +3547,9 @@ public:
             !q_hb.kv_positions || !q_hb.accepted_path ||
             df_hb.selector_rank == 0 || df_hb.selector_top_k == 0)
           continue;
-        vf->bind_tree_inputs(q_hb.tokens, q_hb.tree_rows, q_hb.accepted_path);
-        if (!vf->can_enqueue_tree_select(true))
-          continue;
-        const auto vf_hb = vf->tree_handoff_buffers();
-        if (!vf_hb.sample_rows || !vf_hb.tree_meta)
-          continue;
+        const bool is_q4 = qw.supports_q4_deferred_tree();
         SlotTreeBridge tb;
+        tb.is_q4_tree = is_q4;
         tb.selector_rank = df_hb.selector_rank;
         tb.selector_top_k = df_hb.selector_top_k;
         const std::uint32_t max_draft_rows = std::clamp<std::uint32_t>(
@@ -3564,9 +3562,41 @@ public:
             context.make_buffer(15ULL * 16ULL * 16ULL * 4ULL));
         tb.edge_energies->zero();
 
+        if (is_q4) {
+          tb.tree_obs = std::make_unique<MetalBuffer>(
+              context.make_buffer(16ULL * sizeof(Qwen4TreeNodeObs)));
+          tb.tree_obs->zero();
+          tb.tree_cand_ids =
+              std::make_unique<MetalBuffer>(context.make_buffer(320ULL * 4ULL));
+          tb.tree_cand_ids->zero();
+          tb.tree_cand_q =
+              std::make_unique<MetalBuffer>(context.make_buffer(320ULL * 4ULL));
+          tb.tree_cand_q->zero();
+          tb.suffix_tokens =
+              std::make_unique<MetalBuffer>(context.make_buffer(16ULL * 4ULL));
+          tb.suffix_tokens->zero();
+          tb.suffix_scores =
+              std::make_unique<MetalBuffer>(context.make_buffer(64ULL * 4ULL));
+          tb.suffix_scores->zero();
+          vf->bind_q4_tree_inputs(q_hb.tokens, q_hb.tree_rows, tb.tree_obs.get(),
+                                  tb.tree_cand_ids.get(), tb.tree_cand_q.get(),
+                                  q_hb.accepted_path);
+          if (!vf->can_enqueue_q4_tree_select(true))
+            continue;
+        } else {
+          vf->bind_tree_inputs(q_hb.tokens, q_hb.tree_rows, q_hb.accepted_path);
+          if (!vf->can_enqueue_tree_select(true))
+            continue;
+        }
+        const auto vf_hb = vf->tree_handoff_buffers();
+        if (!vf_hb.sample_rows || !vf_hb.tree_meta)
+          continue;
+
         detail::forward::Encoder e(
             context, slot_draft_libraries, 16U,
-            "dflash.hybrid.tree16.s" + std::to_string(s) + ".w" +
+            std::string(is_q4 ? "dflash.q4.hybrid.tree16.s"
+                              : "dflash.hybrid.tree16.s") +
+                std::to_string(s) + ".w" +
                 std::to_string(max_draft_rows) + ".k" +
                 std::to_string(tb.selector_top_k) + ".v" +
                 std::to_string(config.vocab_size));
@@ -3599,27 +3629,61 @@ public:
         tb.edges_params_offset = e.dynamic(
             ed, 6U, std::vector<std::byte>(ep_raw.begin(), ep_raw.end()));
 
-        e.begin_stage("selector_build_hybrid_tree16");
-        const HybridTreeBuildParams init_bp{};
-        const auto bp_raw = std::as_bytes(std::span(&init_bp, 1));
-        auto &bt = e.emit(
-            "dflash_forward", "omlx_m5_selector_build_hybrid_tree16",
-            {.width = 32ULL, .height = 1ULL}, {.width = 32ULL},
-            {detail::forward::Ref{df_hb.sel_ids, 0ULL, df_hb.sel_ids->size()},
-             detail::forward::Ref{tb.edge_energies.get(), 0ULL,
-                                  tb.edge_energies->size()},
-             detail::forward::Ref{q_hb.tokens, 0ULL, q_hb.tokens->size()},
-             detail::forward::Ref{q_hb.tree_rows, 0ULL, q_hb.tree_rows->size()},
-             detail::forward::Ref{q_hb.rope_positions, 0ULL,
-                                  q_hb.rope_positions->size()},
-             detail::forward::Ref{q_hb.kv_positions, 0ULL,
-                                  q_hb.kv_positions->size()},
-             detail::forward::Ref{vf_hb.sample_rows, 0ULL,
-                                  vf_hb.sample_rows->size()},
-             detail::forward::Ref{vf_hb.tree_meta, 0ULL,
-                                  vf_hb.tree_meta->size()}});
-        tb.build_params_offset = e.dynamic(
-            bt, 8U, std::vector<std::byte>(bp_raw.begin(), bp_raw.end()));
+        if (is_q4) {
+          e.begin_stage("q4_build_hybrid_tree16");
+          const Qwen4HybridTreeBuildParams init_bp{};
+          const auto bp_raw = std::as_bytes(std::span(&init_bp, 1));
+          auto &bt = e.emit(
+              "dflash_forward", "omlx_m5_q4_build_hybrid_tree16",
+              {.width = 32ULL, .height = 1ULL}, {.width = 32ULL},
+              {detail::forward::Ref{df_hb.sel_ids, 0ULL, df_hb.sel_ids->size()},
+               detail::forward::Ref{df_hb.sel_scores, 0ULL,
+                                    df_hb.sel_scores->size()},
+               detail::forward::Ref{tb.edge_energies.get(), 0ULL,
+                                    tb.edge_energies->size()},
+               detail::forward::Ref{tb.suffix_tokens.get(), 0ULL,
+                                    tb.suffix_tokens->size()},
+               detail::forward::Ref{tb.suffix_scores.get(), 0ULL,
+                                    tb.suffix_scores->size()},
+               detail::forward::Ref{q_hb.tokens, 0ULL, q_hb.tokens->size()},
+               detail::forward::Ref{q_hb.tree_rows, 0ULL,
+                                    q_hb.tree_rows->size()},
+               detail::forward::Ref{vf_hb.tree_meta, 0ULL,
+                                    vf_hb.tree_meta->size()},
+               detail::forward::Ref{tb.tree_obs.get(), 0ULL,
+                                    tb.tree_obs->size()},
+               detail::forward::Ref{vf_hb.sample_rows, 0ULL,
+                                    vf_hb.sample_rows->size()},
+               detail::forward::Ref{tb.tree_cand_ids.get(), 0ULL,
+                                    tb.tree_cand_ids->size()},
+               detail::forward::Ref{tb.tree_cand_q.get(), 0ULL,
+                                    tb.tree_cand_q->size()}});
+          tb.build_params_offset = e.dynamic(
+              bt, 12U, std::vector<std::byte>(bp_raw.begin(), bp_raw.end()));
+        } else {
+          e.begin_stage("selector_build_hybrid_tree16");
+          const HybridTreeBuildParams init_bp{};
+          const auto bp_raw = std::as_bytes(std::span(&init_bp, 1));
+          auto &bt = e.emit(
+              "dflash_forward", "omlx_m5_selector_build_hybrid_tree16",
+              {.width = 32ULL, .height = 1ULL}, {.width = 32ULL},
+              {detail::forward::Ref{df_hb.sel_ids, 0ULL, df_hb.sel_ids->size()},
+               detail::forward::Ref{tb.edge_energies.get(), 0ULL,
+                                    tb.edge_energies->size()},
+               detail::forward::Ref{q_hb.tokens, 0ULL, q_hb.tokens->size()},
+               detail::forward::Ref{q_hb.tree_rows, 0ULL,
+                                    q_hb.tree_rows->size()},
+               detail::forward::Ref{q_hb.rope_positions, 0ULL,
+                                    q_hb.rope_positions->size()},
+               detail::forward::Ref{q_hb.kv_positions, 0ULL,
+                                    q_hb.kv_positions->size()},
+               detail::forward::Ref{vf_hb.sample_rows, 0ULL,
+                                    vf_hb.sample_rows->size()},
+               detail::forward::Ref{vf_hb.tree_meta, 0ULL,
+                                    vf_hb.tree_meta->size()}});
+          tb.build_params_offset = e.dynamic(
+              bt, 8U, std::vector<std::byte>(bp_raw.begin(), bp_raw.end()));
+        }
         tb.profile = e.finish(true);
         if (tb.profile.icb.has_value()) {
           slot_tree_bridges[s] = std::move(tb);
@@ -4219,7 +4283,13 @@ public:
   static_assert(sizeof(SelectorTreeEdgesParamsHost) == 32);
   struct SlotTreeBridge {
     detail::forward::Profile profile;
+    bool is_q4_tree = false;
     std::unique_ptr<MetalBuffer> edge_energies;
+    std::unique_ptr<MetalBuffer> tree_obs;
+    std::unique_ptr<MetalBuffer> tree_cand_ids;
+    std::unique_ptr<MetalBuffer> tree_cand_q;
+    std::unique_ptr<MetalBuffer> suffix_tokens;
+    std::unique_ptr<MetalBuffer> suffix_scores;
     std::uint64_t edges_params_offset = 0;
     std::uint64_t build_params_offset = 0;
     std::uint32_t selector_rank = 0;
@@ -5275,6 +5345,7 @@ private:
   std::uint64_t slot_lru_clock = 0;
   std::uint64_t next_anon_rolling_session_seq = 0;
   std::vector<PromptLookupDrafter> slot_pld_drafters;
+  std::vector<Qwen4VerifyBudget> slot_q4_verify_budgets;
   std::optional<MetalBuffer> slot0_mtp_trunk_backup;
   std::optional<detail::forward::Profile> slot0_trunk_save_profile;
   std::optional<detail::forward::Profile> slot0_trunk_restore_profile;
@@ -5743,6 +5814,9 @@ public:
     }
     if (slot_ < owner_.slot_pld_drafters.size()) {
       owner_.pld_drafter_at(slot_).reset();
+    }
+    if (slot_ < owner_.slot_q4_verify_budgets.size()) {
+      owner_.slot_q4_verify_budgets[slot_].reset();
     }
     owner_.update_arbiter_active();
     owner_.spec_controller.reset_slot(slot_, sampling_.temperature);
@@ -6375,6 +6449,10 @@ public:
     drain_in_flight_prefill();
     rollback_in_flight_ar(0U);
     drain_in_flight_commit();
+    try {
+      program().flush_deferred_gdn_tree_state();
+    } catch (...) {
+    }
     if (pending_verify_) {
       try {
         program().abort_verify();
@@ -11105,19 +11183,42 @@ private:
             ? program().kv_page_pool()->capacity_tokens()
             : max_context_u32;
     auto *tree_bridge = owner_.tree_bridge_at(slot_);
-    // [MODEL:Qwen3.8-27B] Phase 6B-2 (WI6.6): B=1 16-row hybrid DFlash2+PLD tree.
-    const bool can_tree_spec =
-        owner_.active_occupied_count() == 1U && !use_verify_parity_t1() &&
-        !cpu_sel && !has_tree_controls && !ple_staging_needed &&
-        !owner_.disable_spec_chain && tree_bridge != nullptr &&
-        tree_bridge->profile.icb.has_value() && verifier() != nullptr &&
+    const bool is_q4_tree = (tree_bridge != nullptr && tree_bridge->is_q4_tree);
+    const std::uint32_t max_pos_headroom =
+        (program().position() <= max_context_u32)
+            ? (max_context_u32 - program().position())
+            : 0U;
+    const std::uint32_t max_kv_headroom =
+        (program().active_kv_tokens() <= kv_capacity_u32)
+            ? (kv_capacity_u32 - program().active_kv_tokens())
+            : 0U;
+    const std::uint32_t max_q4_headroom =
+        std::min({std::uint32_t(16U), max_pos_headroom, max_kv_headroom});
+    const bool q4_tree_eligible =
+        is_q4_tree && verifier() != nullptr &&
+        verifier()->can_enqueue_q4_tree_select(true) &&
+        program().mrope_position_delta() == 0 && max_q4_headroom >= 4U;
+    const bool q27b_tree_eligible =
+        (tree_bridge != nullptr && !is_q4_tree) && verifier() != nullptr &&
         verifier()->can_enqueue_tree_select(true) &&
-        program().supports_tree_verify() && draft() != nullptr &&
-        draft()->supports_tree_draft() &&
         (sampling_.temperature <= 0.0F || eff_top_k <= 64U) &&
-        remaining_new_tokens >= 2U &&
         (program().position() + 16U <= max_context_u32) &&
         (program().active_kv_tokens() + 16U <= kv_capacity_u32);
+    // [MODEL:Qwen3.8-27B / Qwen4-35B-A3B] B=1 16-row hybrid DFlash2+PLD tree.
+    const bool allow_explicit_seed_q4_tree =
+        is_q4_tree && q4_tree_eligible && []() noexcept {
+          const char *v = std::getenv("OMLX_M5_Q4_TREE_ALLOW_EXPLICIT_SEED");
+          return v != nullptr && std::string_view(v) == "1";
+        }();
+    const bool can_tree_spec =
+        owner_.active_occupied_count() == 1U &&
+        (!use_verify_parity_t1() || allow_explicit_seed_q4_tree) &&
+        !cpu_sel && !has_tree_controls && !ple_staging_needed &&
+        !owner_.disable_spec_chain && tree_bridge != nullptr &&
+        tree_bridge->profile.icb.has_value() &&
+        program().supports_tree_verify() && draft() != nullptr &&
+        draft()->supports_tree_draft() && remaining_new_tokens >= 2U &&
+        (q4_tree_eligible || q27b_tree_eligible);
 
     if (!can_tree_spec && pt_on && produced_ <= 1U &&
         []() noexcept {
@@ -11125,25 +11226,98 @@ private:
           return v != nullptr && std::string_view(v) == "1";
         }()) {
       std::fprintf(stderr,
-                   "[miv] wi66_tree16 OFF slot=%zu occ=%zu p1=%d cpu=%d htc=%d ple=%d dsc=%d tb=%d vfs=%d qtv=%d dtd=%d tk=%u rem=%u\n",
+                   "[miv] wi66_tree16 OFF slot=%zu occ=%zu p1=%d cpu=%d htc=%d ple=%d dsc=%d tb=%d q4=%d vfs=%d qtv=%d dtd=%d tk=%u rem=%u\n",
                    slot_, owner_.active_occupied_count(),
                    int(use_verify_parity_t1()), int(cpu_sel),
                    int(has_tree_controls), int(ple_staging_needed),
                    int(owner_.disable_spec_chain),
                    int(tree_bridge != nullptr && tree_bridge->profile.icb.has_value()),
-                   int(verifier() != nullptr && verifier()->can_enqueue_tree_select(true)),
+                   int(is_q4_tree),
+                   int(is_q4_tree ? q4_tree_eligible : q27b_tree_eligible),
                    int(program().supports_tree_verify()),
                    int(draft() != nullptr && draft()->supports_tree_draft()),
                    eff_top_k, remaining_new_tokens);
     }
     if (can_tree_spec) {
-      constexpr std::uint32_t kTreeProposals = 15U;
-      constexpr std::uint32_t kTreeRows = 16U;
+      const bool is_greedy_tree =
+          (sampling_.temperature <= 0.0F) || (eff_top_k == 1U);
+      const bool disable_sam_pld = []() noexcept {
+        const char *v = std::getenv("OMLX_M5_DISABLE_Q27B_SAM_PLD");
+        return v != nullptr && std::string_view(v) == "1";
+      }();
+      std::uint32_t pld_count = 0U;
+      std::uint32_t pld_match_order = 0U;
+      std::uint32_t pld_from_generated = 0U;
+      std::uint32_t pld_raw_count = 0U;
+      std::uint32_t pld_emp_packed = 0U;
+      std::uint32_t pld_first_tok = 0U;
+      std::array<std::uint32_t, 16> pld_snap_tokens{};
+      std::uint32_t pld_alt_count = 0U;
+      std::uint32_t pld_alt_fork_depth = 0U;
+      std::uint32_t pld_alt_match_order = 0U;
+      std::uint32_t pld_alt_from_generated = 0U;
+      std::array<std::uint32_t, 16> pld_alt_snap_tokens{};
+      if (effective_prompt_lookup_mode() != PromptLookupMode::Off) {
+        auto &pld = owner_.pld_drafter_at(slot_);
+        const std::uint32_t max_pld_k =
+            std::min<std::uint32_t>(15U, remaining_new_tokens - 1U);
+        // [MODEL:Qwen3.8-27B] Stage 8B (WI8B.2): Tree-aware Suffix Automaton PLD
+        // preserves 3..64-gram matches + secondary fork without 4-gram reject truncation.
+        const bool disable_tree_pld_fork = []() noexcept {
+          const char *v = std::getenv("OMLX_M5_DISABLE_Q27B_TREE_PLD_FORK");
+          return v != nullptr && std::string_view(v) == "1";
+        }();
+        if (is_q4_tree || !disable_tree_pld_fork) {
+          const auto tree_prop = pld.propose_for_tree(
+              committed_tokens_, anchor_, max_pld_k, pld_draft_,
+              !disable_sam_pld);
+          pld_count = std::min<std::uint32_t>(tree_prop.primary.count, 15U);
+          pld_match_order = tree_prop.primary.matched_order;
+          pld_from_generated = tree_prop.primary.from_generated ? 1U : 0U;
+          pld_emp_packed =
+              !disable_sam_pld ? pld.pack_tree_empirical_counts(pld_match_order)
+                               : 0U;
+          pld_raw_count =
+              !disable_sam_pld ? pld_emp_packed : tree_prop.primary.raw_count;
+          for (std::uint32_t i = 0U; i < pld_count; ++i) {
+            pld_snap_tokens[i] = pld_draft_[i];
+          }
+          pld_alt_count = std::min<std::uint32_t>(tree_prop.alt.count, 15U);
+          pld_alt_fork_depth = tree_prop.alt_fork_depth;
+          pld_alt_match_order = tree_prop.alt.matched_order;
+          pld_alt_from_generated = tree_prop.alt.from_generated ? 1U : 0U;
+          for (std::uint32_t i = 0U; i < pld_alt_count; ++i) {
+            pld_alt_snap_tokens[i] = tree_prop.alt_tokens[i];
+          }
+        } else {
+          const auto pld_prop = pld.propose_with_meta(
+              committed_tokens_, anchor_, max_pld_k, pld_draft_);
+          pld_count = std::min<std::uint32_t>(pld_prop.count, 15U);
+          pld_match_order = pld_prop.matched_order;
+          pld_from_generated = pld_prop.from_generated ? 1U : 0U;
+          pld_raw_count = pld_prop.raw_count;
+          for (std::uint32_t i = 0U; i < pld_count; ++i) {
+            pld_snap_tokens[i] = pld_draft_[i];
+          }
+        }
+        if (pld_count > 0U) {
+          pld_first_tok = pld_snap_tokens[0];
+        }
+      }
+      const std::uint32_t max_w_budget = std::min(
+          max_q4_headroom, std::max<std::uint32_t>(4U, remaining_new_tokens));
+      const std::uint32_t eff_tree_rows =
+          is_q4_tree
+              ? owner_.slot_q4_verify_budgets.at(slot_).choose_width(
+                    is_greedy_tree, program().position(), max_w_budget,
+                    pld_match_order, pld_count, sampling_.temperature)
+              : 16U;
+      const std::uint32_t eff_tree_proposals = eff_tree_rows - 1U;
       if (pt_on) {
-        ++pt_.k_hist[kTreeProposals];
+        ++pt_.k_hist[eff_tree_proposals];
       }
       RoundCostRecorder cost(backend_.backend_stats_, backend_.stats_mutex_,
-                             kTreeProposals);
+                             eff_tree_proposals);
       if (deferred_commit_icb_ != nullptr &&
           (pending_draft_common_end_ != 0U ||
            !draft()->can_fuse_context_update(program().position(), false))) {
@@ -11170,16 +11344,22 @@ private:
         return v != nullptr && std::string_view(v) == "1";
       }();
       const bool use_high_temp_w8 =
-          in_thinking_phase_ || (!disable_nonthink_w8 && !saw_thinking_phase_);
+          !is_q4_tree &&
+          (in_thinking_phase_ || (!disable_nonthink_w8 && !saw_thinking_phase_));
       auto draft_prep = cost.measure(RoundCostRecorder::draft, [&] {
-        return draft()->prepare_propose_tree_draft(anchor_, base_rope_pos,
-                                                   draft_coupling_key(), true,
-                                                   use_high_temp_w8);
+        return is_q4_tree
+                   ? draft()->prepare_propose_tree_draft(
+                         anchor_, base_rope_pos, draft_coupling_key(), true,
+                         false, dflash_vocab_tier())
+                   : draft()->prepare_propose_tree_draft(
+                         anchor_, base_rope_pos, draft_coupling_key(), true,
+                         use_high_temp_w8);
       });
-      std::uint32_t qwen_cap = kTreeRows;
+      std::uint32_t qwen_cap = eff_tree_rows;
       MetalIcbProfile *verify_icb = cost.measure(RoundCostRecorder::verify, [&] {
         return with_page_pressure([&] {
-          return program().prepare_tree_verify_gpu_tokens(sampling_, &qwen_cap);
+          return program().prepare_tree_verify_gpu_tokens(sampling_, &qwen_cap,
+                                                          eff_tree_rows);
         });
       });
       struct TreeVerifyAbortGuard {
@@ -11205,120 +11385,135 @@ private:
 
       const auto ckey = make_target_coupling_key(
           sampling_, SamplingContract::PositionCoupledV1);
+
       HybridTreeBuildParams bp{};
       bp.anchor = anchor_;
       bp.base_rope_pos = base_rope_pos;
       bp.base_kv_pos = base_kv_pos;
       bp.vocab = std::uint32_t(owner_.config.vocab_size);
       bp.top_k = tree_bridge->selector_top_k;
-      bp.max_width = kTreeRows;
+      bp.max_width = eff_tree_rows;
       bp.max_depth = std::min<std::uint32_t>(15U, remaining_new_tokens - 1U);
       bp.max_children = 4U;
-      const bool disable_sam_pld = []() noexcept {
-        const char *v = std::getenv("OMLX_M5_DISABLE_Q27B_SAM_PLD");
-        return v != nullptr && std::string_view(v) == "1";
-      }();
-      if (effective_prompt_lookup_mode() != PromptLookupMode::Off) {
-        auto &pld = owner_.pld_drafter_at(slot_);
-        const std::uint32_t max_pld_k =
+      bp.pld_count = pld_count;
+      bp.pld_match_order = pld_match_order;
+      bp.pld_from_generated = pld_from_generated;
+      bp.pld_raw_count = pld_raw_count;
+      for (std::uint32_t i = 0U; i < pld_count; ++i) {
+        bp.pld_tokens[i] = pld_snap_tokens[i];
+      }
+      bp.pld_alt_count = pld_alt_count;
+      bp.pld_alt_fork_depth = pld_alt_fork_depth;
+      bp.pld_alt_match_order = pld_alt_match_order;
+      bp.pld_alt_from_generated = pld_alt_from_generated;
+      for (std::uint32_t i = 0U; i < pld_alt_count; ++i) {
+        bp.pld_alt_tokens[i] = pld_alt_snap_tokens[i];
+      }
+      if (is_q4_tree) {
+        std::array<std::uint32_t, 16> suf_toks{};
+        suf_toks.fill(0xFFFFFFFFU);
+        for (std::uint32_t i = 0U; i < pld_count && i < 16U; ++i) {
+          suf_toks[i] = pld_snap_tokens[i];
+        }
+        std::array<float, 64> suf_rates{};
+        suf_rates.fill(0.0F);
+        tree_bridge->suffix_tokens->write(std::as_bytes(std::span(suf_toks)));
+        tree_bridge->suffix_scores->write(std::as_bytes(std::span(suf_rates)));
+
+        Qwen4HybridTreeBuildParams q4_bp{};
+        q4_bp.temp = sampling_.temperature;
+        q4_bp.top_p = sampling_.top_p;
+        q4_bp.min_p = sampling_.min_p;
+        q4_bp.sample_top_k = sampling_.top_k;
+        q4_bp.selector_top_k = tree_bridge->selector_top_k;
+        q4_bp.greedy = is_greedy_tree ? 1U : 0U;
+        q4_bp.seed_lo = std::uint32_t(ckey.seed & 0xFFFFFFFFULL);
+        q4_bp.seed_hi = std::uint32_t(ckey.seed >> 32ULL);
+        q4_bp.step_index = tree_step_index_++;
+        q4_bp.tree_width = eff_tree_rows;
+        q4_bp.max_depth = std::clamp<std::uint32_t>(
+            std::min<std::uint32_t>(draft_prep.width, remaining_new_tokens),
+            2U, 8U);
+        q4_bp.max_rows = 16U;
+        q4_bp.draft_vocab_size = std::uint32_t(owner_.config.vocab_size);
+        q4_bp.suffix_len = std::min<std::uint32_t>(pld_count, 16U);
+        q4_bp.anchor = anchor_;
+        q4_bp.base_pos = base_rope_pos;
+        q4_bp.base_kv_pos = base_kv_pos;
+        q4_bp.suffix_match_order = pld_match_order;
+        owner_.slot_q4_verify_budgets.at(slot_).fill_build_params(is_greedy_tree,
+                                                                  q4_bp);
+        q4_bp.min_branch_prob = 0.02F;
+        q4_bp.suffix_prior_weight =
+            owner_.slot_q4_verify_budgets.at(slot_).suffix_prior_weight(
+                is_greedy_tree, sampling_.temperature, pld_match_order);
+        q4_bp.suffix_prior_cap = 0.992F;
+        q4_bp.max_tree_depth =
             std::min<std::uint32_t>(15U, remaining_new_tokens - 1U);
-        // [MODEL:Qwen3.8-27B] Stage 8B (WI8B.2): Tree-aware Suffix Automaton PLD
-        // preserves 3..64-gram matches + secondary fork without 4-gram reject truncation.
-        const bool disable_tree_pld_fork = []() noexcept {
-          const char *v = std::getenv("OMLX_M5_DISABLE_Q27B_TREE_PLD_FORK");
+        q4_bp.suffix_emp_packed = pld_emp_packed;
+        std::memcpy(tree_bridge->profile.parameter_data.data() +
+                        tree_bridge->build_params_offset,
+                    &q4_bp, sizeof(q4_bp));
+      } else {
+        bp.temperature = sampling_.temperature;
+        bp.top_p = sampling_.top_p;
+        bp.min_p = sampling_.min_p;
+        bp.gumbel_sigma = []() noexcept {
+          if (const char *v = std::getenv("OMLX_M5_Q27B_TREE_SIGMA")) {
+            const float sv = std::strtof(v, nullptr);
+            if (std::isfinite(sv) && sv >= 0.05F) {
+              return sv;
+            }
+          }
+          return 1.20F;
+        }();
+        bp.sample_top_k = sampling_.top_k;
+        const bool disable_short_4gram = []() noexcept {
+          const char *v = std::getenv("OMLX_M5_DISABLE_Q27B_PLD_4GRAM_SHORT");
           return v != nullptr && std::string_view(v) == "1";
         }();
-        if (!disable_tree_pld_fork) {
-          const auto tree_prop = pld.propose_for_tree(
-              committed_tokens_, anchor_, max_pld_k, pld_draft_,
-              !disable_sam_pld);
-          bp.pld_count = std::min<std::uint32_t>(tree_prop.primary.count, 15U);
-          bp.pld_match_order = tree_prop.primary.matched_order;
-          bp.pld_from_generated = tree_prop.primary.from_generated ? 1U : 0U;
-          bp.pld_raw_count =
-              !disable_sam_pld
-                  ? pld.pack_tree_empirical_counts(bp.pld_match_order)
-                  : tree_prop.primary.raw_count;
-          for (std::uint32_t i = 0U; i < bp.pld_count; ++i) {
-            bp.pld_tokens[i] = pld_draft_[i];
+        const bool enable_stage8_scoring = []() noexcept {
+          const char *off = std::getenv("OMLX_M5_DISABLE_Q27B_STAGE8_TREE");
+          if (off != nullptr && std::string_view(off) == "1") {
+            return false;
           }
-          bp.pld_alt_count = std::min<std::uint32_t>(tree_prop.alt.count, 15U);
-          bp.pld_alt_fork_depth = tree_prop.alt_fork_depth;
-          bp.pld_alt_match_order = tree_prop.alt.matched_order;
-          bp.pld_alt_from_generated = tree_prop.alt.from_generated ? 1U : 0U;
-          for (std::uint32_t i = 0U; i < bp.pld_alt_count; ++i) {
-            bp.pld_alt_tokens[i] = tree_prop.alt_tokens[i];
+          const char *on = std::getenv("OMLX_M5_ENABLE_Q27B_STAGE8_SCORING");
+          return on != nullptr && std::string_view(on) == "1";
+        }();
+        const bool disable_wi83_pld = []() noexcept {
+          const char *off8 = std::getenv("OMLX_M5_DISABLE_Q27B_STAGE8_TREE");
+          if (off8 != nullptr && std::string_view(off8) == "1") {
+            return true;
           }
-        } else {
-          const auto pld_prop = pld.propose_with_meta(
-              committed_tokens_, anchor_, max_pld_k, pld_draft_);
-          bp.pld_count = std::min<std::uint32_t>(pld_prop.count, 15U);
-          bp.pld_match_order = pld_prop.matched_order;
-          bp.pld_from_generated = pld_prop.from_generated ? 1U : 0U;
-          bp.pld_raw_count = pld_prop.raw_count;
-          for (std::uint32_t i = 0U; i < bp.pld_count; ++i) {
-            bp.pld_tokens[i] = pld_draft_[i];
-          }
-        }
+          const char *off = std::getenv("OMLX_M5_DISABLE_Q27B_WI83_PLD");
+          return off != nullptr && std::string_view(off) == "1";
+        }();
+        const bool high_temp_pld_gate =
+            in_thinking_phase_ ||
+            (use_high_temp_w8 && sampling_.temperature >= 0.4F);
+        bp.dflash_max_depth =
+            std::clamp<std::uint32_t>(ep.width - 1U, 1U, 15U) |
+            (disable_short_4gram ? 0x100U : 0U) |
+            (!enable_stage8_scoring ? 0x200U : 0U) |
+            (disable_wi83_pld ? 0x400U : 0U) |
+            (high_temp_pld_gate ? 0x800U : 0U) |
+            (disable_sam_pld ? 0x1000U : 0U);
+        bp.seed = ckey.seed;
+        bp.purpose = ckey.purpose;
+        std::memcpy(tree_bridge->profile.parameter_data.data() +
+                        tree_bridge->build_params_offset,
+                    &bp, sizeof(bp));
       }
-      bp.temperature = sampling_.temperature;
-      bp.top_p = sampling_.top_p;
-      bp.min_p = sampling_.min_p;
-      bp.gumbel_sigma = []() noexcept {
-        if (const char *v = std::getenv("OMLX_M5_Q27B_TREE_SIGMA")) {
-          const float sv = std::strtof(v, nullptr);
-          if (std::isfinite(sv) && sv >= 0.05F) {
-            return sv;
-          }
-        }
-        return 1.20F;
-      }();
-      bp.sample_top_k = sampling_.top_k;
-      // [MODEL:Qwen3.8-27B] Stage 7/8 (WI7.2/WI7.5/WI8): Pass active draft max depth (7 for w=8,
-      // 15 for w=16), short-context prompt 4-gram rollback bit8, opt-in WI8.2 scoring bit9
-      // (DEFAULT OFF), and independent WI8.3 PLD cross-corroboration bit10 (DEFAULT ON).
-      const bool disable_short_4gram = []() noexcept {
-        const char *v = std::getenv("OMLX_M5_DISABLE_Q27B_PLD_4GRAM_SHORT");
-        return v != nullptr && std::string_view(v) == "1";
-      }();
-      const bool enable_stage8_scoring = []() noexcept {
-        const char *off = std::getenv("OMLX_M5_DISABLE_Q27B_STAGE8_TREE");
-        if (off != nullptr && std::string_view(off) == "1") {
-          return false;
-        }
-        const char *on = std::getenv("OMLX_M5_ENABLE_Q27B_STAGE8_SCORING");
-        return on != nullptr && std::string_view(on) == "1";
-      }();
-      const bool disable_wi83_pld = []() noexcept {
-        const char *off8 = std::getenv("OMLX_M5_DISABLE_Q27B_STAGE8_TREE");
-        if (off8 != nullptr && std::string_view(off8) == "1") {
-          return true;
-        }
-        const char *off = std::getenv("OMLX_M5_DISABLE_Q27B_WI83_PLD");
-        return off != nullptr && std::string_view(off) == "1";
-      }();
-      const bool high_temp_pld_gate =
-          in_thinking_phase_ ||
-          (use_high_temp_w8 && sampling_.temperature >= 0.4F);
-      bp.dflash_max_depth =
-          std::clamp<std::uint32_t>(ep.width - 1U, 1U, 15U) |
-          (disable_short_4gram ? 0x100U : 0U) |
-          (!enable_stage8_scoring ? 0x200U : 0U) |
-          (disable_wi83_pld ? 0x400U : 0U) |
-          (high_temp_pld_gate ? 0x800U : 0U) |
-          (disable_sam_pld ? 0x1000U : 0U);
-      bp.seed = ckey.seed;
-      bp.purpose = ckey.purpose;
-      std::memcpy(tree_bridge->profile.parameter_data.data() +
-                      tree_bridge->build_params_offset,
-                  &bp, sizeof(bp));
       tree_bridge->profile.parameters.write("step",
                                             tree_bridge->profile.parameter_data);
 
       const std::uint32_t max_emit =
-          std::min<std::uint32_t>(kTreeRows, remaining_new_tokens);
+          std::min<std::uint32_t>(eff_tree_rows, remaining_new_tokens);
       auto select_prep = cost.measure(RoundCostRecorder::sampling, [&] {
-        return verifier()->prepare_select_tree16(max_emit, true);
+        return is_q4_tree ? verifier()->prepare_select_tree_q4(
+                                eff_tree_rows, max_emit,
+                                program().current_tree_write_slot(), true)
+                          : verifier()->prepare_select_tree16(max_emit, true);
       });
 
       MetalIcbProfile *commit_icb = std::exchange(deferred_commit_icb_, nullptr);
@@ -11341,8 +11536,10 @@ private:
       const double pt_flush1 = pt_on ? phase_timing::now_us() : 0.0;
 
       const double est_draft_ms =
-          std::max(1.8, owner_.spec_controller.ema_draft_base_ms()) +
-          0.030 * double(draft_prep.draft_tokens);
+          is_q4_tree
+              ? (1.15 + 0.030 * double(draft_prep.draft_tokens))
+              : (std::max(1.8, owner_.spec_controller.ema_draft_base_ms()) +
+                 0.030 * double(draft_prep.draft_tokens));
       const double est_draft_gpu_ms = std::max(0.10, est_draft_ms - 0.30);
       const double total_gpu_ms = batch_sub.timing.gpu_ms;
       const double commit_gpu_share =
@@ -11400,7 +11597,7 @@ private:
 
       MetalSubmission ver_sub = batch_sub;
       ver_sub.timing.gpu_ms = verify_gpu_share;
-      step_ = program().finish_prepared_verify(kTreeRows, std::move(ver_sub));
+      step_ = program().finish_prepared_verify(eff_tree_rows, std::move(ver_sub));
       tree_verify_guard.active = false;
       const double pt_sel0 = pt_on ? phase_timing::now_us() : 0.0;
       TargetGpuVerifyDecision preselected{};
@@ -11409,8 +11606,11 @@ private:
         sel_sub.timing.gpu_ms = select_gpu_share;
         try {
           preselected = cost.measure(RoundCostRecorder::sampling, [&] {
-            return verifier()->finish_prepared_select_tree16(
-                std::move(select_prep), true, std::move(sel_sub));
+            return is_q4_tree
+                       ? verifier()->finish_prepared_select_tree_q4(
+                             std::move(select_prep), true, std::move(sel_sub))
+                       : verifier()->finish_prepared_select_tree16(
+                             std::move(select_prep), true, std::move(sel_sub));
           });
         } catch (...) {
           program().abort_verify();
@@ -11449,14 +11649,14 @@ private:
         pt_.add(phase_timing::sp_flush_commit, pt_flush1 - pt_sub1);
         pt_.last_verify_end_us = pt_fin1;
       }
-      record_spec_step(kTreeProposals, kTreeProposals);
+      record_spec_step(eff_tree_proposals, eff_tree_proposals);
 
       {
         std::scoped_lock lock(backend_.stats_mutex_);
         auto &stats = backend_.backend_stats_;
         ++stats.spec_rounds;
         ++stats.spec_target_verify_calls;
-        stats.spec_proposal_tokens += kTreeProposals;
+        stats.spec_proposal_tokens += eff_tree_proposals;
         stats.short_matrix_calls +=
             proposal.short_matrix_calls + step_.short_matrix_calls;
         stats.short_lane_calls +=
@@ -11470,12 +11670,13 @@ private:
         stats.spec_draft_gpu_ms += proposal.submission.timing.gpu_ms;
         stats.spec_verify_gpu_ms += step_.submission.timing.gpu_ms;
         stats.spec_verify_selector_gpu_ms += preselected.submission.timing.gpu_ms;
-        stats.actual_t = stats.actual_m = kTreeRows;
-        stats.actual_k = kTreeProposals;
+        stats.actual_t = stats.actual_m = eff_tree_rows;
+        stats.actual_k = eff_tree_proposals;
       }
 
       if (is_hard_aborted()) {
         program().abort_verify();
+        program().flush_deferred_gdn_tree_state();
         return ExecutionResult{.kind = EventKind::aborted,
                                .finish_reason = "cancelled"};
       }
@@ -11484,16 +11685,32 @@ private:
         return handle_soft_stop();
       }
 
+      if (is_q4_tree) {
+        std::array<SpecTreeRow, 16> rows_arr{};
+        std::array<Qwen4TreeNodeObs, 16> obs_arr{};
+        const auto q_hb = program().tree_handoff_buffers();
+        if (q_hb.tree_rows != nullptr && tree_bridge->tree_obs != nullptr) {
+          auto rv = q_hb.tree_rows->view(0, 16ULL * sizeof(SpecTreeRow));
+          auto ov = tree_bridge->tree_obs->view(
+              0, 16ULL * sizeof(Qwen4TreeNodeObs));
+          std::memcpy(rows_arr.data(), rv.data(), rv.size());
+          std::memcpy(obs_arr.data(), ov.data(), ov.size());
+          owner_.slot_q4_verify_budgets.at(slot_).observe_round(
+              is_greedy_tree, eff_tree_rows, rows_arr, obs_arr,
+              preselected.accepted_path);
+        }
+      }
+
       const auto &verified = preselected.verification;
-      if (bp.pld_count > 0U && !verified.licensed_outputs.empty() &&
+      if (pld_count > 0U && !verified.licensed_outputs.empty() &&
           slot_ < owner_.slot_pld_drafters.size()) {
         if (!disable_sam_pld) {
           owner_.pld_drafter_at(slot_).observe_tree_round(
-              bp.pld_match_order,
-              std::span<const std::uint32_t>(bp.pld_tokens, bp.pld_count),
+              pld_match_order,
+              std::span<const std::uint32_t>(pld_snap_tokens.data(), pld_count),
               verified.licensed_outputs);
         } else if (std::uint32_t(verified.licensed_outputs[0]) !=
-                   bp.pld_tokens[0]) {
+                   pld_first_tok) {
           std::array<std::uint32_t, PromptLookupDrafter::kFallbackN> pld_ctx{};
           const std::size_t take_n = std::min<std::size_t>(
               committed_tokens_.size(), PromptLookupDrafter::kFallbackN - 1U);
@@ -11504,7 +11721,7 @@ private:
           pld_ctx[take_n] = anchor_;
           owner_.pld_drafter_at(slot_).record_rejection(
               std::span<const std::uint32_t>(pld_ctx).first(take_n + 1U),
-              bp.pld_tokens[0]);
+              pld_first_tok);
         }
       }
       const double pt_commit_ms0 = cost.phase_ms(RoundCostRecorder::replay);
@@ -11539,22 +11756,24 @@ private:
       const bool kv_compact_needs_sync =
           (count > 1U) &&
           (((base_kv_pos + std::uint32_t(count) - 1U) >> 6U) <
-           ((base_kv_pos + 15U) >> 6U));
+           ((base_kv_pos + eff_tree_rows - 1U) >> 6U));
       const bool single_model_arb =
           owner_.gpu_arbiter == nullptr ||
           owner_.gpu_arbiter->registered_model_count() <= 1U;
+      const bool defer_gdn_fold = is_q4_tree && !terminal_round;
       MetalIcbProfile *async_commit_icb = nullptr;
       if (!terminal_round && !need_kv_evict_sync && !kv_compact_needs_sync &&
           count > 0 && single_model_arb) {
         async_commit_icb = cost.measure(RoundCostRecorder::replay, [&] {
-          return program().prepare_commit_tree_prefix(std::uint32_t(count));
+          return program().prepare_commit_tree_prefix(std::uint32_t(count),
+                                                      defer_gdn_fold);
         });
       }
       if (async_commit_icb != nullptr) {
         if (q27b_defer_commit_chain_enabled()) {
           (void)cost.measure(RoundCostRecorder::replay, [&] {
             return program().finish_commit_tree_prefix(std::uint32_t(count),
-                                                       true);
+                                                       true, defer_gdn_fold);
           });
           deferred_commit_icb_ = async_commit_icb;
           deferred_commit_other_timed_ = other_timed;
@@ -11564,7 +11783,7 @@ private:
           });
           (void)cost.measure(RoundCostRecorder::replay, [&] {
             return program().finish_commit_tree_prefix(std::uint32_t(count),
-                                                       true);
+                                                       true, defer_gdn_fold);
           });
           in_flight_commit_ = InFlightCommit{
               .pending = std::move(pend_c),
@@ -11581,7 +11800,11 @@ private:
             acc_n, stats.spec_accept_hist.size() - 1U)];
       } else {
         auto commit = cost.measure(RoundCostRecorder::replay, [&] {
-          return program().commit_tree_prefix(std::uint32_t(count));
+          auto *icb = program().prepare_commit_tree_prefix(std::uint32_t(count),
+                                                           defer_gdn_fold);
+          (void)icb;
+          return program().finish_commit_tree_prefix(std::uint32_t(count),
+                                                     false, defer_gdn_fold);
         });
         if (commit.timing.gpu_ms > 0.0) {
           last_commit_gpu_ms_ = commit.timing.gpu_ms;
@@ -11619,25 +11842,25 @@ private:
         if (rstats.draft_proposed == 0U) {
           rstats.draft_first_projected = proposal.context_rows_projected;
           rstats.draft_first_reused = proposal.context_rows_reused;
-          rstats.first_draft_positions.observe(kTreeProposals,
+          rstats.first_draft_positions.observe(eff_tree_proposals,
                                                verified.accepted_proposals,
                                                verified.used_correction,
                                                eligible);
         }
-        rstats.draft_positions.observe(kTreeProposals,
+        rstats.draft_positions.observe(eff_tree_proposals,
                                        verified.accepted_proposals,
                                        verified.used_correction, eligible);
         if (in_thinking_phase_ || (controls_ && controls_->in_thinking())) {
-          rstats.thinking_draft_positions.observe(kTreeProposals,
+          rstats.thinking_draft_positions.observe(eff_tree_proposals,
                                                   verified.accepted_proposals,
                                                   verified.used_correction,
                                                   eligible);
         }
-        rstats.draft_proposed += kTreeProposals;
+        rstats.draft_proposed += eff_tree_proposals;
         rstats.draft_accepted += acc_n;
         rstats.draft_committed += count;
         rstats.max_verify_rows =
-            std::max<std::uint32_t>(rstats.max_verify_rows, kTreeRows);
+            std::max<std::uint32_t>(rstats.max_verify_rows, eff_tree_rows);
         rstats.async_commits += (async_commit_icb != nullptr);
         rstats.speculative_wall_ms += cost.wall_ms();
         rstats.draft_wall_ms += cost.phase_ms(RoundCostRecorder::draft);
@@ -11663,15 +11886,18 @@ private:
       const double obs_draft_ms = est_draft_ms;
       const double obs_verify_ms =
           std::max(0.1, chained_total_batch_ms - obs_draft_ms);
-      owner_.spec_controller.observe_round(
-          slot_, kTreeProposals, verified.accepted_proposals, unclipped,
-          obs_draft_ms, obs_verify_ms,
-          cost.phase_ms(RoundCostRecorder::sampling) +
-              cost.phase_ms(RoundCostRecorder::replay),
-          kTreeRows, proposal.context_rows_projected > 16U);
+      if (!is_q4_tree) {
+        owner_.spec_controller.observe_round(
+            slot_, eff_tree_proposals, verified.accepted_proposals, unclipped,
+            obs_draft_ms, obs_verify_ms,
+            cost.phase_ms(RoundCostRecorder::sampling) +
+                cost.phase_ms(RoundCostRecorder::replay),
+            eff_tree_rows, proposal.context_rows_projected > 16U);
+      }
 
       if (is_hard_aborted()) {
         drain_in_flight_commit();
+        program().flush_deferred_gdn_tree_state();
         return ExecutionResult{.kind = EventKind::aborted,
                                .finish_reason = "cancelled"};
       }
@@ -11694,12 +11920,14 @@ private:
       cost.finish(std::uint32_t(count));
       if (stopped) {
         flush_in_flight_commit();
+        program().flush_deferred_gdn_tree_state();
         return ExecutionResult{.finish_reason = "stop"};
       }
       produced_ += std::uint32_t(count);
       anchor_ = std::uint32_t(verified.licensed_outputs.at(count - 1));
       if (produced_ == std::uint32_t(request_.max_new_tokens)) {
         flush_in_flight_commit();
+        program().flush_deferred_gdn_tree_state();
         publisher_.finish();
         return ExecutionResult{};
       }
@@ -12758,6 +12986,7 @@ private:
       deferred_pld_tokens_;
   std::vector<std::byte> deferred_pld_trunk_bytes_;
   std::uint32_t pld_cooldown_remaining_ = 0U, pld_backoff_level_ = 0U,
+                tree_step_index_ = 0U,
                 pld_streak_bridge_misses_ = 0U;
   std::vector<PrefixCheckpointTarget> planned_checkpoint_targets_;
   std::vector<std::uint64_t> pre_matched_page_hashes_;

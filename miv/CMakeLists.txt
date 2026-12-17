@@ -567,7 +567,8 @@ omlx_m5_compile_metallib(
   "omlx_m5_dflash_forward.metallib"
   "15.0"
   EXTRA_DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/kernels/position_sampling_shared.h"
-                "${CMAKE_CURRENT_SOURCE_DIR}/kernels/rope_yarn_common.h")
+                "${CMAKE_CURRENT_SOURCE_DIR}/kernels/rope_yarn_common.h"
+                "${CMAKE_CURRENT_SOURCE_DIR}/kernels/spec_tree_shared.h")
 
 omlx_m5_compile_metallib(
   omlx_m5_target_verify_gpu_metallib
@@ -601,7 +602,8 @@ omlx_m5_compile_metallib(
                 "${CMAKE_CURRENT_SOURCE_DIR}/kernels/qwen4_hc_projection.metal"
                 "${CMAKE_CURRENT_SOURCE_DIR}/kernels/qwen4_hc_projection_h2048.metal"
                 "${CMAKE_CURRENT_SOURCE_DIR}/kernels/qwen4_qsa.metal"
-                "${CMAKE_CURRENT_SOURCE_DIR}/kernels/qwen4_moe11.metal")
+                "${CMAKE_CURRENT_SOURCE_DIR}/kernels/qwen4_moe11.metal"
+                "${CMAKE_CURRENT_SOURCE_DIR}/kernels/spec_tree_shared.h")
 
 omlx_m5_compile_metallib(
   omlx_m5_classic_metallib
@@ -645,7 +647,8 @@ omlx_m5_compile_metallib(
   "omlx_m5_qmv_t1.metallib"
   "15.0"
   EXTRA_FLAGS
-    -Wno-c++17-extensions)
+    -Wno-c++17-extensions
+  EXTRA_DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/kernels/spec_tree_shared.h")
 
 omlx_m5_compile_metallib(
   omlx_m5_qmm_small_t_metallib
@@ -653,7 +656,8 @@ omlx_m5_compile_metallib(
   "omlx_m5_qmm_small_t.metallib"
   "15.0"
   EXTRA_FLAGS
-    -Wno-c++17-extensions)
+    -Wno-c++17-extensions
+  EXTRA_DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/kernels/spec_tree_shared.h")
 
 omlx_m5_compile_metallib(
   omlx_m5_position_sampling_metallib
@@ -668,7 +672,8 @@ omlx_m5_compile_metallib(
   "omlx_m5_mxfp4_small_t.metallib"
   "15.0"
   EXTRA_FLAGS
-    -Wno-c++17-extensions)
+    -Wno-c++17-extensions
+  EXTRA_DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/kernels/spec_tree_shared.h")
 
 omlx_m5_compile_metallib(
   omlx_m5_qmm_broad_metallib
@@ -676,7 +681,8 @@ omlx_m5_compile_metallib(
   "omlx_m5_qmm_broad.metallib"
   "15.0"
   EXTRA_FLAGS
-    -Wno-c++17-extensions)
+    -Wno-c++17-extensions
+  EXTRA_DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/kernels/spec_tree_shared.h")
 
 omlx_m5_compile_metallib(
   omlx_m5_quantized_matrix_metallib
@@ -684,7 +690,8 @@ omlx_m5_compile_metallib(
   "omlx_m5_quantized_matrix.metallib"
   "15.0"
   EXTRA_FLAGS
-    -Wno-c++17-extensions)
+    -Wno-c++17-extensions
+  EXTRA_DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/kernels/spec_tree_shared.h")
 
 omlx_m5_compile_metallib(
   omlx_m5_moe_metallib
@@ -692,7 +699,8 @@ omlx_m5_compile_metallib(
   "omlx_m5_moe.metallib"
   "15.0"
   EXTRA_FLAGS
-    -Wno-c++17-extensions)
+    -Wno-c++17-extensions
+  EXTRA_DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/kernels/spec_tree_shared.h")
 
 omlx_m5_compile_metallib(
   omlx_m5_rmsnorm_projection_metallib
@@ -700,7 +708,8 @@ omlx_m5_compile_metallib(
   "omlx_m5_rmsnorm_projection.metallib"
   "15.0"
   EXTRA_FLAGS
-    -Wno-c++17-extensions)
+    -Wno-c++17-extensions
+  EXTRA_DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/kernels/spec_tree_shared.h")
 
 omlx_m5_compile_metallib(
   omlx_m5_attention_postprocess_metallib
@@ -718,7 +727,8 @@ omlx_m5_compile_metallib(
   "omlx_m5_qwen_vision.metallib"
   "15.0"
   EXTRA_FLAGS
-    -Wno-c++17-extensions)
+    -Wno-c++17-extensions
+  EXTRA_DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/kernels/spec_tree_shared.h")
 
 omlx_m5_compile_metallib(
   omlx_m5_attention_split_kv_metallib
@@ -726,7 +736,8 @@ omlx_m5_compile_metallib(
   "omlx_m5_attention_split_kv.metallib"
   "15.0"
   EXTRA_FLAGS
-    -Wno-c++17-extensions)
+    -Wno-c++17-extensions
+  EXTRA_DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/kernels/spec_tree_shared.h")
 
 omlx_m5_compile_metallib(
   omlx_m5_mlp_metallib
@@ -734,7 +745,8 @@ omlx_m5_compile_metallib(
   "omlx_m5_mlp.metallib"
   "15.0"
   EXTRA_FLAGS
-    -Wno-c++17-extensions)
+    -Wno-c++17-extensions
+  EXTRA_DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/kernels/spec_tree_shared.h")
 
 omlx_m5_compile_metallib(
   omlx_m5_gdn_candidate_io_metallib
@@ -756,7 +768,8 @@ omlx_m5_compile_metallib(
   "omlx_m5_gdn_layer.metallib"
   "15.0"
   EXTRA_FLAGS
-    -Wno-c++17-extensions)
+    -Wno-c++17-extensions
+  EXTRA_DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/kernels/spec_tree_shared.h")
 
 omlx_m5_compile_metallib(
   omlx_m5_vocab_metallib
@@ -764,7 +777,8 @@ omlx_m5_compile_metallib(
   "omlx_m5_vocab.metallib"
   "15.0"
   EXTRA_FLAGS
-    -Wno-c++17-extensions)
+    -Wno-c++17-extensions
+  EXTRA_DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/kernels/spec_tree_shared.h")
 
 add_executable(
   omlx_m5_b2_qmv_t1_tests
@@ -910,7 +924,8 @@ if(OMLX_M5_BUILD_NAX_METALLIB)
         FAST_MATH
         EXTRA_FLAGS -std=metal4.0
         EXTRA_DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/kernels/common_math.h"
-                      "${CMAKE_CURRENT_SOURCE_DIR}/kernels/rope_yarn_common.h")
+                      "${CMAKE_CURRENT_SOURCE_DIR}/kernels/rope_yarn_common.h"
+                      "${CMAKE_CURRENT_SOURCE_DIR}/kernels/spec_tree_shared.h")
     endif()
     if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/kernels/attention_sage2.metal")
       omlx_m5_compile_metallib(
@@ -3267,6 +3282,19 @@ if(BUILD_TESTING AND Python_EXECUTABLE AND TARGET omlx_m5_qwen_forward_resources
     ENVIRONMENT "MIV_METAL_ENCODER_DIR=${OMLX_M5_ENCODER_OUTPUT_DIR};MIV_TEST_METAL_ENCODER_DIR=${OMLX_M5_ENCODER_OUTPUT_DIR}")
   add_test(NAME omlx_m5_qwen4_rollback COMMAND omlx_m5_qwen4_rollback "${_qwen4_fixture}" "${OMLX_M5_METAL_OUTPUT_DIR}")
   set_tests_properties(omlx_m5_qwen4_rollback PROPERTIES FIXTURES_REQUIRED qwen4_fixture)
+  set(_qwen4_tree_fixture "${CMAKE_CURRENT_BINARY_DIR}/fixtures/qwen4_tree")
+  add_test(NAME omlx_m5_qwen4_tree_fixture
+    COMMAND "${Python_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/tests/make_qwen4_tree_fixture.py" "${_qwen4_tree_fixture}")
+  set_tests_properties(omlx_m5_qwen4_tree_fixture PROPERTIES
+    FIXTURES_SETUP qwen4_tree_fixture
+    ENVIRONMENT "MIV_METAL_ENCODER_DIR=${OMLX_M5_ENCODER_OUTPUT_DIR};MIV_TEST_METAL_ENCODER_DIR=${OMLX_M5_ENCODER_OUTPUT_DIR}")
+  add_executable(omlx_m5_qwen4_tree_tests tests/qwen4_tree_tests.cpp)
+  target_include_directories(omlx_m5_qwen4_tree_tests PRIVATE ${OMLX_M5_THIRD_PARTY_INCLUDE_DIR})
+  target_compile_options(omlx_m5_qwen4_tree_tests PRIVATE -Wall -Wextra -Wpedantic -Werror)
+  target_link_libraries(omlx_m5_qwen4_tree_tests PRIVATE omlx_m5_core_runtime)
+  add_dependencies(omlx_m5_qwen4_tree_tests omlx_m5_qwen_forward_resources omlx_m5_mivfp4_encoder)
+  add_test(NAME omlx_m5_qwen4_tree_tests COMMAND omlx_m5_qwen4_tree_tests "${_qwen4_tree_fixture}" "${OMLX_M5_METAL_OUTPUT_DIR}")
+  set_tests_properties(omlx_m5_qwen4_tree_tests PROPERTIES FIXTURES_REQUIRED qwen4_tree_fixture)
   add_executable(omlx_m5_qwen4_concurrency_tests tests/qwen4_concurrency_tests.cpp)
   target_include_directories(omlx_m5_qwen4_concurrency_tests PRIVATE ${OMLX_M5_THIRD_PARTY_INCLUDE_DIR})
   target_compile_options(omlx_m5_qwen4_concurrency_tests PRIVATE -Wall -Wextra -Wpedantic -Werror)

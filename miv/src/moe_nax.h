@@ -279,8 +279,12 @@ struct MoeNaxWorkspace {
     row_scale = mk(U64(max_rows) * 4u);
     mid_f16 = mk(U64(max_rows) * f * 2u);
     // Dedicated FP32 pre-rotated intermediate buffer for P4d moe9 v3 (T=1..8,
-    // top_k<=11) and Flash-Next BM<=16 v4 (T=1..16): 16 * 12 * 640 * 4 B (480 KiB).
-    const U64 mid_f32_rows = (num_experts == 512u && f == 640u) ? 16ULL : 8ULL;
+    // top_k<=11), Stage 5.5 Q4 v4 (M<=16), and Flash-Next BM<=16 v4 (T=1..16).
+    const U64 mid_f32_rows =
+        ((num_experts == 512u && f == 640u) ||
+         (num_experts == 256u && f == 512u))
+            ? 16ULL
+            : 8ULL;
     mid_f32 = mk(mid_f32_rows * U64(std::max<U32>(top_k + 1u, 12u)) * U64(f) *
                  4ULL);
     xsum = mk(U64(max_rows) * h_groups * 4u);
@@ -3269,9 +3273,10 @@ inline bool emit_moe9_q4_v4_bt(
     Ref norm, Ref router_logits, Ref route_ids, Ref route_scores,
     Ref shared_gate_logit, Ref delta_out, U32 rows, U32 h, U32 f, U32 top_k,
     U32 num_experts, bool norm_topk_prob,
-    std::optional<U32> explicit_t = {}, Ref fallback_mid = {}) {
+    std::optional<U32> explicit_t = {}, Ref fallback_mid = {},
+    bool allow_chained = true) {
   if (h != 2048u || f != 512u || top_k != 8u || num_experts != 256u ||
-      rows == 0u || rows > 8u) {
+      rows == 0u || rows > 16u) {
     return false;
   }
   if (const char *env = std::getenv("OMLX_M5_Q4_MOE_V4");
@@ -3292,7 +3297,7 @@ inline bool emit_moe9_q4_v4_bt(
   }
   if (!can_moe9_mivfp4(ws, gw, uw, dw, shared_gw, shared_uw, shared_dw,
                        affine_cache, rows, h, f, f, top_k, num_experts,
-                       fallback_mid, 8u)) {
+                       fallback_mid, 16u)) {
     return false;
   }
   if (!norm.buffer || norm.bytes < U64(rows) * U64(h) * 2ULL ||
@@ -3394,15 +3399,37 @@ inline bool emit_moe9_q4_v4_bt(
                         "moe9_nax4_shared_router", {},
                         "linear_row_exact_portable_v1", {}, true, explicit_t);
 
-        // Wave 1.5 (co-dispatched, 0 barrier): standalone route_e256 + shared SwiGLU+FWHT64.
-        auto &rt_d = e.emit(
-            "moe_nax", "omlx_m5_moe9_q4_route_e256_only_bt",
-            {.width = 32ULL, .height = rows}, {.width = 32u},
-            {router_logits, route_ids, route_scores});
-        e.dynamic(rt_d, 3,
-                  words({f, h, U32(gw.padded_k), up_spad, up_smode, 256u, 8u,
-                         fwht_flags, rows}),
-                  tok_w8);
+        const bool use_m8_opt =
+            !detail::forward::env_flag_enabled("OMLX_M5_DISABLE_Q4_S9_VERIFY_M8");
+        // [MODEL:Qwen4-35B-A3B] Stage 5B: single-dispatch chained dual-path grouped NAX MoE (M=2..16).
+        const bool use_chained =
+            allow_chained && use_m8_opt && rows >= 2u && rows <= 16u &&
+            fallback_mid.buffer != nullptr &&
+            fallback_mid.bytes >= U64(rows) * 8ULL * U64(h) * 2ULL &&
+            ws.fused_sync.bytes >= 18432ULL &&
+            !detail::forward::env_flag_enabled(
+                "OMLX_M5_DISABLE_Q4_S10_MOE_CHAINED");
+
+        // Wave 1.5 (co-dispatched, 0 barrier): standalone route (+ group if chained) + shared SwiGLU+FWHT64.
+        if (use_chained) {
+          auto &rt_d = e.emit(
+              "moe_nax", "omlx_m5_moe9_q4_route_group_e256_bt",
+              {.width = 256ULL, .height = 1ULL}, {.width = 256u},
+              {router_logits, route_ids, route_scores, ws.fused_sync});
+          e.dynamic(rt_d, 4,
+                    words({f, h, U32(gw.padded_k), up_spad, up_smode, 256u, 8u,
+                           fwht_flags, rows}),
+                    tok_w8);
+        } else {
+          auto &rt_d = e.emit(
+              "moe_nax", "omlx_m5_moe9_q4_route_e256_only_bt",
+              {.width = 32ULL, .height = rows}, {.width = 32u},
+              {router_logits, route_ids, route_scores});
+          e.dynamic(rt_d, 3,
+                    words({f, h, U32(gw.padded_k), up_spad, up_smode, 256u, 8u,
+                           fwht_flags, rows}),
+                    tok_w8);
+        }
         auto &sh_fg = e.emit(
             "moe_nax",
             "omlx_m5_moe9_mivfp4_gauss_q4_shared_swiglu_fwht_from_gu_bt",
@@ -3413,11 +3440,15 @@ inline bool emit_moe9_q4_v4_bt(
                          fwht_flags, rows}),
                   tok_w8);
 
-        // Wave 2 (co-dispatched, 0 barrier): 1x-read shared_down_bm8_f32 + L2-coalesced routed_notopk_swiglu.
+        // Wave 2 (co-dispatched, 0 barrier): 1x-read shared_down_bm{8,16}_f32 + routed SwiGLU(+chained Down).
         const char *sh_dn_fn =
-            (dn_smode == 1u)
-                ? "omlx_m5_moe9_mivfp4_gauss_q4_shared_down_bm8_f32_miv"
-                : "omlx_m5_moe9_mivfp4_gauss_q4_shared_down_bm8_f32_q8";
+            (rows > 8u)
+                ? ((dn_smode == 1u)
+                       ? "omlx_m5_moe9_mivfp4_gauss_q4_shared_down_bm16_f32_miv"
+                       : "omlx_m5_moe9_mivfp4_gauss_q4_shared_down_bm16_f32_q8")
+                : ((dn_smode == 1u)
+                       ? "omlx_m5_moe9_mivfp4_gauss_q4_shared_down_bm8_f32_miv"
+                       : "omlx_m5_moe9_mivfp4_gauss_q4_shared_down_bm8_f32_q8");
         auto &sh_dn = e.emit(
             "moe_nax", sh_dn_fn,
             {.width = U64((h + 3u) / 4u) * 128ULL, .height = 1ULL},
@@ -3431,8 +3462,53 @@ inline bool emit_moe9_q4_v4_bt(
                         "moe9_mivfp4_q4_v4_shared_down_bm8", {},
                         "legacy_route_v1", {}, false, explicit_t);
 
-        const bool use_m8_opt =
-            !detail::forward::env_flag_enabled("OMLX_M5_DISABLE_Q4_S9_VERIFY_M8");
+        if (use_chained) {
+          U32 polls = 512u;
+          if (const char *env_p = std::getenv("OMLX_M5_Q4_MOE_CHAINED_POLLS")) {
+            const int pv = std::atoi(env_p);
+            if (pv >= 0 && pv <= 65535) {
+              polls = U32(pv);
+            }
+          }
+          const U64 max_tiles = U64(std::min<U32>(rows * 8u, 256u));
+          const char *chained_fn =
+              (rows > 8u)
+                  ? "omlx_m5_moe9_mivfp4_gauss_q4_routed_chained_m16_bt"
+                  : "omlx_m5_moe9_mivfp4_gauss_q4_routed_chained_m8_bt";
+          auto &ch_d = e.emit(
+              "moe_nax", chained_fn,
+              {.width = max_tiles * 40ULL * 256ULL, .height = 1ULL},
+              {.width = 256u},
+              {norm, route_scores, gw_c, gw_ms, moe_mivfp4_codes_plane(dw),
+               moe_mivfp4_ms_plane(dw), ws.mid_f32, fallback_mid,
+               ws.fused_sync},
+              std::optional<bool>{false});
+          e.dynamic(ch_d, 9,
+                    words({f, h, U32(gw.padded_k), U32(dw.padded_k), polls,
+                           256u, 8u, fwht_flags, rows}),
+                    tok_w8);
+          e.record_weight(gw, f, h, "moe9_bt_v1",
+                          "moe9_mivfp4_q4_v4_swiglu_fwht", {},
+                          "legacy_route_v1", {}, false, explicit_t);
+          e.record_weight(uw, f, h, "moe9_bt_v1",
+                          "moe9_mivfp4_q4_v4_swiglu_fwht", {},
+                          "legacy_route_v1", {}, false, explicit_t);
+          e.record_weight(dw, h, f, "moe9_bt_v1",
+                          "moe9_mivfp4_q4_v4_routed_down_add", {},
+                          "legacy_route_v1", {}, false, explicit_t);
+
+          // Wave 3: 128-thr/TG combine8 + add into precomputed shared delta_out.
+          auto &cb_d = e.emit(
+              "moe_nax", "omlx_m5_moe9_q4_combine8_add_delta_bt",
+              {.width = U64(h / 2u), .height = rows}, {.width = 128u},
+              {fallback_mid, delta_out});
+          e.dynamic(cb_d, 2,
+                    words({f, h, U32(gw.padded_k), U32(dw.padded_k), polls,
+                           256u, 8u, fwht_flags, rows}),
+                    tok_w8);
+          return true;
+        }
+
         if (use_m8_opt) {
           auto &up_d = e.emit(
               "moe_nax",
@@ -3465,7 +3541,7 @@ inline bool emit_moe9_q4_v4_bt(
         e.record_weight(uw, f, h, "moe9_bt_v1", "moe9_mivfp4_q4_v4_swiglu_fwht",
                         {}, "legacy_route_v1", {}, false, explicit_t);
 
-        // Wave 3: L2-coalesced preloaded MLP routed-only down + add into precomputed shared delta_out.
+        // Wave 3: routed down + add into precomputed shared delta_out.
         // Empirical hw_counter_probe A/B: r2 (256*rows TGs) beats r4 by -0.082 ms at M=5 (7.974 vs 8.056 ms),
         // while r4 holds at M>=6 (M=8: 9.370 vs 9.483 ms).
         bool use_down_r2 = use_m8_opt && rows <= 5u;
