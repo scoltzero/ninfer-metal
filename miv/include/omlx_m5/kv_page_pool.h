@@ -95,11 +95,12 @@ public:
   [[nodiscard]] std::uint32_t physical_pages() const noexcept;
   [[nodiscard]] std::uint32_t free_pages() const;
   [[nodiscard]] std::uint32_t ref_count(std::uint32_t physical_slot) const;
+  void grow_physical_pages(std::uint32_t new_physical_pages);
 
 private:
   friend class KvPagePool;
   mutable std::mutex mutex_;
-  std::uint32_t physical_ = 0;
+  std::atomic<std::uint32_t> physical_{0};
   std::vector<std::uint32_t> refs_;
   std::vector<std::uint32_t> free_;
   std::atomic<std::uint32_t> free_count_{0};

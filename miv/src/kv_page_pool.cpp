@@ -114,12 +114,12 @@ SharedPhysicalPageAllocator::SharedPhysicalPageAllocator(U32 physical_pages)
 }
 
 U32 SharedPhysicalPageAllocator::physical_pages() const noexcept {
-  return physical_;
+  return physical_.load(std::memory_order_acquire);
 }
 
 U32 SharedPhysicalPageAllocator::free_pages() const {
   if (kv_host_tier0_enabled()) {
-    return free_count_.load(std::memory_order_relaxed);
+    return free_count_.load(std::memory_order_acquire);
   }
   std::scoped_lock lock(mutex_);
   return U32(free_.size());
@@ -127,9 +127,25 @@ U32 SharedPhysicalPageAllocator::free_pages() const {
 
 U32 SharedPhysicalPageAllocator::ref_count(U32 physical_slot) const {
   std::scoped_lock lock(mutex_);
-  if (physical_slot >= physical_)
+  if (physical_slot >= physical_.load(std::memory_order_acquire))
     throw std::out_of_range("KV ref_count slot outside pool");
   return refs_[physical_slot];
+}
+
+void SharedPhysicalPageAllocator::grow_physical_pages(U32 new_physical_pages) {
+  if (!new_physical_pages || new_physical_pages == UINT32_MAX)
+    throw std::invalid_argument("KV physical page pool growth size invalid");
+  std::scoped_lock lock(mutex_);
+  const U32 old_pages = physical_.load(std::memory_order_relaxed);
+  if (new_physical_pages <= old_pages)
+    return;
+  refs_.resize(new_physical_pages, 0U);
+  free_.reserve(free_.size() + std::size_t(new_physical_pages - old_pages));
+  for (U32 slot = new_physical_pages; slot > old_pages; --slot) {
+    free_.push_back(slot - 1U);
+  }
+  physical_.store(new_physical_pages, std::memory_order_release);
+  free_count_.store(U32(free_.size()), std::memory_order_release);
 }
 
 class KvPagePool::Impl {
@@ -1647,8 +1663,8 @@ std::size_t KvPagePool::prime_prefix_lease_storage(std::size_t max_nodes) {
     throw std::logic_error("KV lease storage must be primed before requests");
   // Cover dense 256K captures with 64-token pages. Shorter or physically
   // decoupled pools reserve only their actual active-page capacity.
-  const auto pages =
-      std::min<std::size_t>({p.mapping.size(), p.alloc->physical_, 4096U});
+  const auto pages = std::min<std::size_t>(
+      {p.mapping.size(), std::size_t(p.alloc->physical_pages()), 4096U});
   p.spare_lease_limit =
       std::clamp<std::size_t>(max_nodes, 1U, p.spare_leases.size());
   std::size_t reserved_bytes = 0;

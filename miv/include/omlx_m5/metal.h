@@ -289,6 +289,14 @@ struct MetalBufferBinding {
   std::uint64_t offset = 0;
 };
 
+struct MetalBufferCopy {
+  const MetalBuffer *source = nullptr;
+  std::uint64_t source_offset = 0;
+  const MetalBuffer *destination = nullptr;
+  std::uint64_t destination_offset = 0;
+  std::uint64_t bytes = 0;
+};
+
 class MetalParameterTable final {
 public:
   MetalParameterTable();
@@ -519,6 +527,8 @@ public:
   void inject_gpu_fault_for_testing(std::string message) const;
   [[nodiscard]] GpuTiming submit_barrier() const;
   [[nodiscard]] GpuTiming submit_classic_barrier() const;
+  [[nodiscard]] GpuTiming
+  copy_buffers(std::span<const MetalBufferCopy> copies) const;
   [[nodiscard]] void *native_mtl_device() const noexcept;
   [[nodiscard]] void *native_mtl_command_queue() const noexcept;
   // Encodes invocations into a caller-owned classic id<MTLCommandBuffer>

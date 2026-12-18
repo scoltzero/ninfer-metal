@@ -4566,6 +4566,80 @@ GpuTiming MetalContext::submit_classic_barrier() const {
   }
 }
 
+GpuTiming
+MetalContext::copy_buffers(std::span<const MetalBufferCopy> copies) const {
+  auto &state = *impl_->state;
+  std::vector<MetalBufferCopy> valid_copies;
+  valid_copies.reserve(copies.size());
+  for (const auto &c : copies) {
+    if (c.source == nullptr || c.source->impl_ == nullptr ||
+        c.source->impl_->buffer == nil || c.destination == nullptr ||
+        c.destination->impl_ == nullptr ||
+        c.destination->impl_->buffer == nil) {
+      throw std::invalid_argument("Metal copy_buffers buffer is null");
+    }
+    if (c.source->impl_->ledger != state.ledger ||
+        c.destination->impl_->ledger != state.ledger) {
+      throw std::invalid_argument(
+          "Metal copy_buffers buffer belongs to another context");
+    }
+    const std::uint64_t src_sz = c.source->impl_->length;
+    const std::uint64_t dst_sz = c.destination->impl_->length;
+    if (c.source_offset > src_sz || c.bytes > src_sz - c.source_offset ||
+        c.destination_offset > dst_sz || c.bytes > dst_sz - c.destination_offset) {
+      throw std::out_of_range("Metal copy_buffers range exceeds buffer bounds");
+    }
+    if (c.bytes > 0ULL) {
+      valid_copies.push_back(c);
+    }
+  }
+  if (valid_copies.empty()) {
+    return {};
+  }
+  // Ensure prior Metal 4 / Classic writes to source buffers are visible to the
+  // classic blit command buffer.
+  static_cast<void>(submit_barrier());
+  @autoreleasepool {
+    const auto submitted = submit_classic_work(
+        state, @"omlx_m5.copy_buffers", true,
+        "Metal buffer copy allocation failed", "Metal buffer copy failed: ",
+        [&](id<MTLCommandBuffer> command_buffer) {
+          id<MTLBlitCommandEncoder> encoder =
+              [command_buffer blitCommandEncoder];
+          if (encoder == nil) {
+            std::scoped_lock lock(state.mutex);
+            ++state.stats.submission_failures;
+            throw std::runtime_error("Metal buffer copy allocation failed");
+          }
+          for (const auto &c : valid_copies) {
+            [encoder copyFromBuffer:c.source->impl_->buffer
+                       sourceOffset:static_cast<NSUInteger>(c.source_offset)
+                           toBuffer:c.destination->impl_->buffer
+                  destinationOffset:static_cast<NSUInteger>(c.destination_offset)
+                               size:static_cast<NSUInteger>(c.bytes)];
+          }
+          [encoder endEncoding];
+        });
+    std::string async_err;
+    {
+      std::scoped_lock lock(state.mutex);
+      ++state.stats.command_buffers_submitted;
+      ++state.stats.classic_command_buffers_submitted;
+      state.stats.last_shared_event_value =
+          std::max(state.stats.last_shared_event_value, submitted.event_value);
+      if (!state.last_classic_async_error.empty()) {
+        async_err = std::move(state.last_classic_async_error);
+        state.last_classic_async_error.clear();
+      }
+    }
+    if (!async_err.empty()) {
+      throw std::runtime_error("Metal classic async submission failed: " +
+                               async_err);
+    }
+    return submitted.timing;
+  }
+}
+
 void *MetalContext::native_mtl_device() const noexcept {
   return (impl_ == nullptr || impl_->state == nullptr)
              ? nullptr

@@ -18,6 +18,7 @@
 
 #include "omlx_m5/dflash_forward.h"
 #include "omlx_m5/engine.h"
+#include "omlx_m5/kv_page_pool.h"
 #include "omlx_m5/metal.h"
 #include "omlx_m5/mtp_forward.h"
 #include "omlx_m5/qwen_forward.h"
@@ -3648,6 +3649,269 @@ void test_stage6d_c_trim_checkpoint_feature_history(
   }
 }
 
+void test_stage6d_d_dynamic_kv_slab_growth(
+    const std::filesystem::path &fixture_dir,
+    const std::filesystem::path &libraries) {
+  const auto dflash_dir = fixture_dir / "dflash2";
+  if (!std::filesystem::is_directory(dflash_dir))
+    return;
+
+  struct EnvGuard {
+    ~EnvGuard() { unsetenv("OMLX_M5_DISABLE_Q4_S10_6D_DYNAMIC_KV_SLAB"); }
+  } guard;
+
+  // 1. Direct QwenForward primary + shared secondary multi-step growth
+  //    (17 -> 34 -> 68 physical pages) with retained checkpoints, GPU Blit,
+  //    cross-slot CoW restore, and bit-exact parity vs eager oracle (=1).
+  {
+    auto ctx = MetalContext::create();
+    auto art = ArtifactModel::open(fixture_dir / "model.miv", true);
+    auto cfg = load_qwen_model_config(fixture_dir / "source/config.json");
+    reconcile_qwen_config_with_artifact(cfg, art);
+    auto df_cfg = load_dflash2_model_config(dflash_dir / "config.json");
+    constexpr std::uint32_t kCtx = 1024U;
+    constexpr std::uint32_t kInitPages = 17U; // logical_kv_pages(16) + 1
+    constexpr std::uint32_t kMaxPages = 136U;
+    auto catalog = build_qwen_layer_catalog(art, cfg, kCtx);
+    auto weights = materialize_model(
+        art,
+        plan_model_materialization(art, ctx, {.ple_residency = "resident"}),
+        ctx);
+
+    const GpuSamplingOptions samp{
+        .temperature = 0.0F,
+        .top_k = 1U,
+        .top_p = 1.0F,
+        .seed = 47ULL,
+        .contract = SamplingContract::PositionCoupledV1,
+    };
+
+    auto make_tokens = [](std::uint32_t salt, std::size_t n) {
+      std::vector<std::uint32_t> toks(n);
+      for (std::size_t i = 0; i < n; ++i)
+        toks[i] = std::uint32_t((i * 29U + salt * 13U + 7U) % 110U) + 8U;
+      return toks;
+    };
+
+    auto run_slab_test = [&](bool disable_dyn) {
+      if (disable_dyn)
+        setenv("OMLX_M5_DISABLE_Q4_S10_6D_DYNAMIC_KV_SLAB", "1", 1);
+      else
+        unsetenv("OMLX_M5_DISABLE_Q4_S10_6D_DYNAMIC_KV_SLAB");
+
+      QwenPrefillOptions pf_opts{};
+      pf_opts.max_kv_pool_pages = disable_dyn ? 0U : kMaxPages;
+      const std::uint32_t start_pages = disable_dyn ? kMaxPages : kInitPages;
+
+      QwenForward pri(
+          ctx, weights, catalog, cfg, kCtx, libraries, df_cfg.target_layer_ids,
+          false, true, false, std::nullopt, true, true, std::nullopt,
+          LinearNumericPolicy::RowExactPortableV1,
+          SamplingContract::PositionCoupledV1, AttentionNumericPolicy::RowExactV1,
+          false, "bf16", nullptr, false, start_pages, nullptr, nullptr, pf_opts);
+      QwenForward sec(
+          ctx, weights, catalog, cfg, kCtx, libraries, df_cfg.target_layer_ids,
+          false, true, false, std::nullopt, true, true, std::nullopt,
+          LinearNumericPolicy::RowExactPortableV1,
+          SamplingContract::PositionCoupledV1, AttentionNumericPolicy::RowExactV1,
+          false, "bf16", &pri, false, 0U, nullptr, nullptr, pf_opts);
+
+      require(pri.kv_physical_pool_pages() == start_pages &&
+                  sec.kv_physical_pool_pages() == start_pages,
+              "Stage 6D-D initial physical pages mismatch");
+      require(pri.can_grow_kv_pool() == !disable_dyn,
+              "Stage 6D-D can_grow_kv_pool() mismatch");
+
+      // Retain 2 checkpoints of 5 pages each (10 pages pinned -> 7 free < 10).
+      auto run_chunked = [&](QwenForward &prog, std::span<const std::uint32_t> p) {
+        QwenForwardResult res{};
+        for (std::size_t off = 0; off < p.size(); off += 128U) {
+          const std::size_t n = std::min<std::size_t>(128U, p.size() - off);
+          res = prog.run(p.subspan(off, n), samp, false, true);
+        }
+        return res;
+      };
+
+      const auto p1 = make_tokens(1U, 300U); // 5 pages
+      const auto r1 = run_chunked(pri, p1);
+      auto ckpt1 = pri.checkpoint_uma();
+      pri.reset();
+
+      const auto p2 = make_tokens(2U, 300U); // 5 pages (10 used)
+      static_cast<void>(run_chunked(pri, p2));
+      auto ckpt2 = pri.checkpoint_uma();
+      pri.reset();
+
+      // 520 tokens = 9 pages -> triggers first growth 17 -> 34.
+      if (!disable_dyn && pri.kv_page_pool()->free_pages() < 9U) {
+        require(pri.grow_kv_pool_for_free_pages(10U),
+                "Stage 6D-D first growth 17 -> 34 failed");
+        require(pri.kv_physical_pool_pages() == 34U &&
+                    sec.kv_physical_pool_pages() == 34U,
+                "Stage 6D-D expected 34 pages after first growth");
+      }
+      const auto p3 = make_tokens(3U, 520U); // 9 pages (19 used)
+      static_cast<void>(run_chunked(pri, p3));
+      auto ckpt3 = pri.checkpoint_uma();
+      pri.reset();
+
+      // 384 tokens on secondary + 600 tokens on primary -> triggers second growth
+      // 34 -> 68.
+      const auto p4 = make_tokens(4U, 384U); // 6 pages (25 used)
+      if (!disable_dyn && sec.kv_page_pool()->free_pages() < 6U) {
+        require(sec.grow_kv_pool_for_free_pages(8U),
+                "Stage 6D-D pre-sec growth failed");
+      }
+      static_cast<void>(run_chunked(sec, p4));
+      auto ckpt4 = sec.checkpoint_uma();
+      sec.reset();
+
+      if (!disable_dyn && pri.kv_page_pool()->free_pages() < 11U) {
+        require(pri.grow_kv_pool_for_free_pages(12U),
+                "Stage 6D-D second growth 34 -> 68 failed");
+        require(pri.kv_physical_pool_pages() == 68U &&
+                    sec.kv_physical_pool_pages() == 68U,
+                "Stage 6D-D expected 68 pages after second growth");
+      }
+      const auto p5 = make_tokens(5U, 700U); // 11 pages
+      const auto r5 = run_chunked(pri, p5);
+
+      std::vector<std::uint32_t> out{r1.token, r5.token};
+      // Restore ckpt1 across primary & secondary (with partial-page CoW tail)
+      // after two growths and decode 6 tokens on both slots.
+      pri.reset();
+      pri.restore_uma(ckpt1, /*mark_pinned=*/false);
+      std::uint32_t cur = r1.token;
+      for (int s = 0; s < 6; ++s) {
+        const std::array<std::uint32_t, 1> one{cur};
+        cur = pri.run(one, samp, false, true).token;
+        out.push_back(cur);
+      }
+
+      sec.reset();
+      sec.restore_shared_uma(ckpt1, &pri, /*mark_pinned=*/false);
+      cur = r1.token;
+      for (int s = 0; s < 6; ++s) {
+        const std::array<std::uint32_t, 1> one{cur};
+        cur = sec.run(one, samp, false, true).token;
+        out.push_back(cur);
+      }
+      const auto last_logits = sec.read_last_logits_bf16();
+
+      pri.release_uma(ckpt1);
+      pri.release_uma(ckpt2);
+      pri.release_uma(ckpt3);
+      sec.release_uma(ckpt4);
+      return std::pair{std::move(out), last_logits};
+    };
+
+    const auto on_res = run_slab_test(/*disable_dyn=*/false);
+    const auto off_res = run_slab_test(/*disable_dyn=*/true);
+    require(on_res.first == off_res.first,
+            "Stage 6D-D direct QwenForward growth tokens diverged from eager oracle");
+    require(on_res.second == off_res.second,
+            "Stage 6D-D direct QwenForward growth logits diverged from eager oracle");
+  }
+
+  // 2. NativeBackend B=4 concurrent + Prefix Cache pressure test forcing
+  //    scheduler-driven growth (initial=17 -> 34+) vs =1 oracle.
+  {
+    auto run_concurrent_growth = [&](bool disable_dyn) {
+      if (disable_dyn)
+        setenv("OMLX_M5_DISABLE_Q4_S10_6D_DYNAMIC_KV_SLAB", "1", 1);
+      else
+        unsetenv("OMLX_M5_DISABLE_Q4_S10_6D_DYNAMIC_KV_SLAB");
+
+      auto opts = make_options(fixture_dir, libraries, 4, /*use_mtp=*/false,
+                               "resident");
+      opts.max_context = 1024;
+      opts.speculative.backend = SpeculativeBackend::dflash2;
+      opts.speculative.draft_tokens = 4;
+      opts.draft_dir = dflash_dir.string();
+      opts.path_overrides["spec_search"] = "off";
+      opts.path_overrides["prefix_cache_bytes"] = "67108864";
+      detail::NativeBackend backend(opts);
+      backend.bind_owner(std::this_thread::get_id());
+
+      auto run_batch = [&](const std::vector<SubmitRequest> &reqs) {
+        const std::size_t n = reqs.size();
+        std::vector<std::vector<std::int32_t>> outputs(n);
+        std::vector<std::unique_ptr<detail::BackendTask>> tasks(n);
+        std::vector<bool> done(n, false);
+        for (std::size_t i = 0; i < n; ++i) {
+          auto cancel = std::make_shared<std::atomic<bool>>(false);
+          tasks[i] = backend.start(
+              reqs[i], cancel, [&, i](std::vector<std::int32_t> toks) {
+                outputs[i].insert(outputs[i].end(), toks.begin(), toks.end());
+              });
+        }
+        for (int iter = 0; iter < 512; ++iter) {
+          std::vector<detail::BackendTask *> active;
+          std::vector<std::size_t> active_idx;
+          for (std::size_t i = 0; i < n; ++i) {
+            if (!done[i]) {
+              active.push_back(tasks[i].get());
+              active_idx.push_back(i);
+            }
+          }
+          if (active.empty())
+            break;
+          auto outs = backend.advance_batch(active);
+          for (std::size_t k = 0; k < outs.size(); ++k) {
+            if (outs[k].has_value()) {
+              require(outs[k]->kind == EventKind::finished,
+                      "Stage 6D-D NativeBackend task failed: " +
+                          outs[k]->error);
+              done[active_idx[k]] = true;
+              tasks[active_idx[k]].reset();
+            }
+          }
+        }
+        for (std::size_t i = 0; i < n; ++i) {
+          require(done[i], "Stage 6D-D NativeBackend task timed out");
+        }
+        return outputs;
+      };
+
+      // Round 1: B=4 distinct 320-token prompts (6 pages/slot -> 24 pages > 17)
+      // plus Round 2: prefix reuse + new 320-token tails.
+      std::vector<SubmitRequest> round1;
+      for (int i = 0; i < 4; ++i) {
+        SubmitRequest r = make_request(1200U + std::uint32_t(i), 320U, 16);
+        r.prompt_lookup = PromptLookupMode::Off;
+        r.sampling.temperature = 0.0F;
+        r.sampling.top_k = 1U;
+        r.sampling.top_p = 1.0F;
+        r.sampling.auto_generated_seed = true;
+        round1.push_back(std::move(r));
+      }
+      auto o1 = run_batch(round1);
+
+      std::vector<SubmitRequest> round2;
+      for (int i = 0; i < 4; ++i) {
+        SubmitRequest r = make_request(1200U + std::uint32_t(i), 384U, 16);
+        r.prompt_lookup = PromptLookupMode::Off;
+        r.sampling.temperature = 0.0F;
+        r.sampling.top_k = 1U;
+        r.sampling.top_p = 1.0F;
+        r.sampling.auto_generated_seed = true;
+        round2.push_back(std::move(r));
+      }
+      auto o2 = run_batch(round2);
+      StatsReport st{};
+      backend.populate_stats(st);
+      require(st.spec_rounds > 0U,
+              "Stage 6D-D NativeBackend test did not execute DFlash2 spec rounds");
+      return std::pair{std::move(o1), std::move(o2)};
+    };
+
+    const auto on_res = run_concurrent_growth(/*disable_dyn=*/false);
+    const auto off_res = run_concurrent_growth(/*disable_dyn=*/true);
+    require(on_res == off_res,
+            "Stage 6D-D NativeBackend B=4 dynamic KV growth diverged from =1");
+  }
+}
+
 } // namespace
 
 int main(int argc, char **argv) {
@@ -3686,6 +3950,7 @@ int main(int argc, char **argv) {
     test_stage3_packed_spec_chain_parity(fixture_dir, libraries);
     test_stage6d_b_tiered_index_scores(fixture_dir, libraries);
     test_stage6d_c_trim_checkpoint_feature_history(fixture_dir, libraries);
+    test_stage6d_d_dynamic_kv_slab_growth(fixture_dir, libraries);
 
     std::cout << "qwen4_concurrency_tests: PASS\n";
     return 0;

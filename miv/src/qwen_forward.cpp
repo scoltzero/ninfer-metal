@@ -297,6 +297,13 @@ bool q4_s10_6d_trim_ckpt_fh_disabled() noexcept {
   return env != nullptr && std::string_view(env) == "1";
 }
 
+// [MODEL:Qwen4-35B-A3B] Stage 6D-D rollback toggle: disable dynamic power-of-2
+// shared KV slab growth (eagerly allocate max shared KV pages at load).
+bool q4_s10_6d_dynamic_kv_slab_disabled() noexcept {
+  const char *env = std::getenv("OMLX_M5_DISABLE_Q4_S10_6D_DYNAMIC_KV_SLAB");
+  return env != nullptr && std::string_view(env) == "1";
+}
+
 } // namespace
 
 struct Q5High1Cache::Impl {
@@ -1093,6 +1100,27 @@ public:
         }
         page_pool = std::make_unique<KvPagePool>(
             context, max_context, 64, eff_kv_pages, pool_fmt);
+      }
+      if (shared_primary_ != nullptr) {
+        max_kv_pool_pages_ = shared_primary_->impl_->max_kv_pool_pages_;
+        kv_pool_key_pages_ = shared_primary_->impl_->kv_pool_key_pages_;
+      } else if (page_pool) {
+        U32 cap = page_pool->physical_pages();
+        if (!plan_decoupled_kv_pool && !q4_s10_6d_dynamic_kv_slab_disabled() &&
+            prefill_options_.max_kv_pool_pages > cap) {
+          cap = prefill_options_.max_kv_pool_pages;
+          if (kv_page_b > 0ULL) {
+            const U64 max_safe_pages =
+                std::min<U64>(context.capabilities().max_buffer_length,
+                              8ULL << 30) /
+                kv_page_b;
+            if (max_safe_pages >= logical_kv_pages + 1U) {
+              cap = std::min<U32>(cap, U32(max_safe_pages));
+            }
+          }
+        }
+        max_kv_pool_pages_ = cap;
+        kv_pool_key_pages_ = cap;
       }
       if (c.is_qwen4_exp &&
           (decouple_requested || page_pool->is_physical_decoupled())) {
@@ -11822,7 +11850,7 @@ public:
         std::to_string(word(float(config.rope_theta))) + ".no" +
         std::to_string(word(normalization_weight_offset)) + ".ctx" +
         std::to_string(max_context) + ".kvp" +
-        std::to_string(page_pool ? page_pool->physical_pages() : 0U) + ".wsr" +
+        std::to_string(page_pool ? kv_pool_key_pages_ : 0U) + ".wsr" +
         std::to_string(workspace_rows_) + ".sp" +
         (speculative_enabled ? "1" : "0") +
         ".ring" + std::to_string(feature_ring_rows_) + ".kv-" +
@@ -23999,6 +24027,8 @@ public:
   };
   bool kv_hibernated_ = false;
   U32 hibernated_standby_pages_ = 0U;
+  U32 max_kv_pool_pages_ = 0U;
+  U32 kv_pool_key_pages_ = 0U;
   bool state_dirty_ = true;
   bool compiling_verify_ = false;
   bool compiling_verify_exact_t1_ = false;
@@ -24061,6 +24091,8 @@ public:
     rebind_vec(split_tree_verify_profiles);
     rebind_vec(split_verify_parity_t1_profiles);
     rebind_vec(split_batch_profiles);
+    rebind_vec(mm_profiles_);
+    rebind_vec(mm_trunk_profiles_);
     if (has_commit_profile)
       rebind_one(commit_profile);
     if (has_tree_commit_profile)
@@ -24174,12 +24206,21 @@ public:
     }
 
     // Clear only t > 32 prefill profiles (t <= 32 keep max_context stride and
-    // only need buffer rebinding below without recompilation).
+    // only need buffer rebinding below without recompilation). Preserve dense
+    // short-context long_ctx_profiles_ (e.g. QSA qsa_env <= indexer_budget)
+    // that do not bind index_scores.
     std::erase_if(profiles, [](const Profile &pr) { return pr.capacity > 32U; });
     for (auto &pp : prefill_pipe_) {
       pp.profiles.clear();
     }
-    long_ctx_profiles_.clear();
+    std::erase_if(long_ctx_profiles_, [&](const auto &kv) {
+      for (const auto &b : kv.second.bindings) {
+        if (b.buffer == old_ptr) {
+          return true;
+        }
+      }
+      return false;
+    });
     qwen4_delegated_cache_.clear();
     mm_profiles_.clear();
     mm_trunk_profiles_.clear();
@@ -24241,6 +24282,231 @@ public:
     state_dirty_ = true;
     kv_hibernated_ = false;
     kv_arena_bytes_valid_.store(false, std::memory_order_relaxed);
+  }
+
+  [[nodiscard]] U32 max_kv_pool_pages_effective() const noexcept {
+    if (shared_primary_ != nullptr && shared_primary_->impl_) {
+      return shared_primary_->impl_->max_kv_pool_pages_effective();
+    }
+    return max_kv_pool_pages_;
+  }
+
+  [[nodiscard]] bool can_grow_kv_pool_impl() const noexcept {
+    if (shared_primary_ != nullptr && shared_primary_->impl_) {
+      return shared_primary_->impl_->can_grow_kv_pool_impl();
+    }
+    return page_pool != nullptr && !page_pool->is_physical_decoupled() &&
+           !q4_s10_6d_dynamic_kv_slab_disabled() &&
+           max_kv_pool_pages_ > page_pool->physical_pages();
+  }
+
+  bool grow_kv_pool_for_free_pages_impl(U32 min_free_pages) {
+    if (shared_primary_ != nullptr && shared_primary_->impl_) {
+      return shared_primary_->impl_->grow_kv_pool_for_free_pages_impl(
+          min_free_pages);
+    }
+    if (!can_grow_kv_pool_impl()) {
+      return false;
+    }
+    if (kv_hibernated_) {
+      ensure_kv_awake();
+    }
+    if (ar_in_flight_count_ != 0U || prefill_in_flight_count_ != 0U) {
+      return false;
+    }
+    {
+      std::scoped_lock lock(shared_secondaries_mu_);
+      for (const Impl *sec : shared_secondaries_) {
+        if (sec != nullptr &&
+            (sec->ar_in_flight_count_ != 0U ||
+             sec->prefill_in_flight_count_ != 0U)) {
+          return false;
+        }
+      }
+    }
+    const U32 old_pages = page_pool->physical_pages();
+    const U32 free_now = page_pool->free_pages();
+    const U32 deficit =
+        (min_free_pages > free_now) ? (min_free_pages - free_now) : 1U;
+    if (old_pages >= max_kv_pool_pages_) {
+      return false;
+    }
+    const U64 needed_total = U64(old_pages) + U64(deficit);
+    U32 target = old_pages;
+    while (U64(target) < needed_total && target < max_kv_pool_pages_) {
+      const U64 doubled = U64(target) * 2ULL;
+      target = U32(std::min<U64>(doubled, U64(max_kv_pool_pages_)));
+    }
+    if (target <= old_pages) {
+      return false;
+    }
+
+    const U64 full_kv_page_b =
+        kv_page_bytes(kv_format_, 64U, U32(config.num_key_value_heads),
+                      U32(config.head_dim));
+    const U64 mla_page_b = mul(mul(64ULL, U64(mla_latent)), 2ULL);
+
+    auto find_buffer_idx =
+        [&](const MetalBuffer *target_ptr) -> std::optional<std::size_t> {
+      for (std::size_t i = 0; i < buffers.size(); ++i) {
+        if (buffers[i].get() == target_ptr) {
+          return i;
+        }
+      }
+      return std::nullopt;
+    };
+
+    struct PlaneGrow {
+      std::size_t block_index = 0;
+      bool is_state1 = false;
+      std::size_t buf_idx = 0;
+      std::string plan_name;
+      U64 old_bytes = 0;
+      U64 copy_bytes = 0;
+      U64 new_bytes = 0;
+      std::unique_ptr<MetalBuffer> new_buf;
+    };
+    std::vector<PlaneGrow> planes;
+    planes.reserve(blocks.size() * 2U);
+    U64 old_arena_sum = 0ULL;
+    U64 new_arena_sum = 0ULL;
+
+    for (std::size_t l = 0; l < blocks.size(); ++l) {
+      const auto &b = blocks[l];
+      if (!block_uses_kv_page_pool(b)) {
+        continue;
+      }
+      const bool is_mla = (b.type == LayerType::mla_attention);
+      const U64 pb = is_mla ? mla_page_b : full_kv_page_b;
+      if (pb == 0ULL) {
+        continue;
+      }
+      const U64 new_b = mul(U64(target), pb);
+      const U64 copy_b = mul(U64(old_pages), pb);
+      auto add_plane = [&](bool is_s1, const Ref &ref) {
+        if (!ref.buffer) {
+          return;
+        }
+        const auto idx = find_buffer_idx(ref.buffer);
+        if (!idx.has_value()) {
+          return;
+        }
+        const U64 cur_b = buffers[*idx]->size();
+        planes.push_back(PlaneGrow{
+            .block_index = l,
+            .is_state1 = is_s1,
+            .buf_idx = *idx,
+            .plan_name = "state." + std::to_string(b.layer_index) +
+                         (is_s1 ? ".1" : ".0"),
+            .old_bytes = cur_b,
+            .copy_bytes = std::min(cur_b, copy_b),
+            .new_bytes = new_b,
+        });
+        old_arena_sum += cur_b;
+        new_arena_sum += new_b;
+      };
+      add_plane(/*is_s1=*/false, b.state0);
+      if (!is_mla) {
+        add_plane(/*is_s1=*/true, b.state1);
+      }
+    }
+    if (planes.empty()) {
+      return false;
+    }
+
+    // Allocate all replacement slabs first so allocation failure leaves live
+    // slabs untouched.
+    for (auto &pl : planes) {
+      pl.new_buf =
+          std::make_unique<MetalBuffer>(context.make_buffer(pl.new_bytes));
+    }
+
+    std::vector<MetalBufferCopy> copies;
+    copies.reserve(planes.size());
+    for (const auto &pl : planes) {
+      if (pl.copy_bytes > 0ULL) {
+        copies.push_back(MetalBufferCopy{
+            .source = buffers[pl.buf_idx].get(),
+            .source_offset = 0ULL,
+            .destination = pl.new_buf.get(),
+            .destination_offset = 0ULL,
+            .bytes = pl.copy_bytes,
+        });
+      }
+    }
+    const GpuTiming blit_timing = context.copy_buffers(copies);
+
+    std::unordered_map<const MetalBuffer *, const MetalBuffer *> ptr_map;
+    ptr_map.reserve(planes.size());
+    std::vector<std::unique_ptr<MetalBuffer>> old_bufs;
+    old_bufs.reserve(planes.size());
+    for (auto &pl : planes) {
+      const MetalBuffer *old_ptr = buffers[pl.buf_idx].get();
+      const MetalBuffer *new_ptr = pl.new_buf.get();
+      ptr_map.emplace(old_ptr, new_ptr);
+      old_bufs.push_back(std::move(buffers[pl.buf_idx]));
+      buffers[pl.buf_idx] = std::move(pl.new_buf);
+      auto &blk = blocks[pl.block_index];
+      if (pl.is_state1) {
+        blk.state1 = Ref{new_ptr, 0ULL, pl.new_bytes};
+      } else {
+        blk.state0 = Ref{new_ptr, 0ULL, pl.new_bytes};
+      }
+      for (auto &item : allocation_plan.buffers) {
+        if (item.name == pl.plan_name) {
+          if (pl.new_bytes > item.bytes) {
+            allocation_plan.state_bytes += (pl.new_bytes - item.bytes);
+          }
+          item.bytes = pl.new_bytes;
+          allocation_plan.largest_buffer_bytes =
+              std::max(allocation_plan.largest_buffer_bytes, pl.new_bytes);
+          break;
+        }
+      }
+    }
+
+    const auto rebind_start = std::chrono::steady_clock::now();
+    {
+      std::scoped_lock lock(shared_secondaries_mu_);
+      for (Impl *sec : shared_secondaries_) {
+        if (!sec) {
+          continue;
+        }
+        for (const auto &pl : planes) {
+          if (pl.block_index >= sec->blocks.size()) {
+            continue;
+          }
+          auto &sblk = sec->blocks[pl.block_index];
+          const auto &pblk = blocks[pl.block_index];
+          if (pl.is_state1) {
+            sblk.state1 = pblk.state1;
+          } else {
+            sblk.state0 = pblk.state0;
+          }
+        }
+        sec->rebind_all_profiles(ptr_map, /*rebuild_icbs=*/true);
+      }
+    }
+    rebind_all_profiles(ptr_map, /*rebuild_icbs=*/true);
+    old_bufs.clear();
+    const double rebind_ms =
+        std::chrono::duration<double, std::milli>(
+            std::chrono::steady_clock::now() - rebind_start)
+            .count();
+
+    page_pool->shared_allocator()->grow_physical_pages(target);
+    kv_arena_bytes_valid_.store(false, std::memory_order_relaxed);
+    if (const char *dump_env = std::getenv("OMLX_M5_DUMP_UMA_BREAKDOWN");
+        dump_env != nullptr && std::string_view(dump_env) == "1") {
+      std::fprintf(
+          stderr,
+          "[UMA_AUDIT] kv_slab_grow old_pages=%u -> new_pages=%u "
+          "(%.3f -> %.3f GiB) blit_ms=%.2f rebind_ms=%.2f\n",
+          old_pages, target, double(old_arena_sum) / double(1ULL << 30),
+          double(new_arena_sum) / double(1ULL << 30), blit_timing.wall_ms,
+          rebind_ms);
+    }
+    return true;
   }
 };
 
@@ -27521,6 +27787,18 @@ std::uint64_t QwenForward::current_kv_arena_bytes() const noexcept {
   p.cached_kv_arena_bytes_.store(sum, std::memory_order_relaxed);
   p.kv_arena_bytes_valid_.store(true, std::memory_order_relaxed);
   return sum;
+}
+
+std::uint32_t QwenForward::max_kv_pool_pages() const noexcept {
+  return impl_->max_kv_pool_pages_effective();
+}
+
+bool QwenForward::can_grow_kv_pool() const noexcept {
+  return impl_->can_grow_kv_pool_impl();
+}
+
+bool QwenForward::grow_kv_pool_for_free_pages(std::uint32_t min_free_pages) {
+  return impl_->grow_kv_pool_for_free_pages_impl(min_free_pages);
 }
 
 std::uint64_t

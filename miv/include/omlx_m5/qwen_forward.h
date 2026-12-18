@@ -107,6 +107,8 @@ struct QwenPrefillOptions {
   std::uint64_t physical_memory_override_bytes = 0;
   // Optional cap on cyclic feature_history ring rows (0 => default min(max_ctx, 4096)).
   std::uint32_t feature_ring_rows = 0;
+  // Optional dynamic shared KV slab upper bound in physical pages (0 => fixed at initial size).
+  std::uint32_t max_kv_pool_pages = 0;
 };
 
 struct QwenPrefillTelemetry {
@@ -752,6 +754,9 @@ public:
   [[nodiscard]] std::uint64_t uma_checkpoint_pool_total_bytes() const noexcept;
   [[nodiscard]] std::uint64_t uma_checkpoint_pool_free_bytes() const noexcept;
   [[nodiscard]] std::uint64_t current_kv_arena_bytes() const noexcept;
+  [[nodiscard]] std::uint32_t max_kv_pool_pages() const noexcept;
+  [[nodiscard]] bool can_grow_kv_pool() const noexcept;
+  [[nodiscard]] bool grow_kv_pool_for_free_pages(std::uint32_t min_free_pages);
   std::uint64_t shrink_kv_pool_when_idle(std::uint32_t standby_pages = 64);
   void expand_kv_pool_on_wake();
   [[nodiscard]] bool is_kv_hibernated() const noexcept;

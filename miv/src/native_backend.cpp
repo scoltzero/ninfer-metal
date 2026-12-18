@@ -458,6 +458,13 @@ void log_uma_top_buffers(const char *label, const QwenForwardMemoryPlan &plan,
   return env != nullptr && std::string_view(env) == "1";
 }
 
+// [MODEL:Qwen4-35B-A3B] Stage 6D-D rollback toggle: disable dynamic power-of-2
+// shared KV slab growth (eagerly allocate max shared KV pages at load).
+[[nodiscard]] bool q4_s10_6d_dynamic_kv_slab_disabled() noexcept {
+  const char *env = std::getenv("OMLX_M5_DISABLE_Q4_S10_6D_DYNAMIC_KV_SLAB");
+  return env != nullptr && std::string_view(env) == "1";
+}
+
 bool trace_native_requests() noexcept {
   static const bool enabled = [] {
     const char *value = std::getenv("OMLX_M5_TRACE_REQUESTS");
@@ -3009,6 +3016,21 @@ public:
             std::uint64_t(shared_kv_pages) * kv_page_b);
       }
     }
+    const std::uint32_t max_shared_kv_pages = shared_kv_pages;
+    std::uint32_t initial_shared_kv_pages = shared_kv_pages;
+    const bool has_initial_cache_blocks = [&]() {
+      const auto it = options.path_overrides.find("initial_cache_blocks");
+      return it != options.path_overrides.end() &&
+             std::strtoull(it->second.c_str(), nullptr, 10) > 0ULL;
+    }();
+    const bool dynamic_kv_slab_active =
+        !decoupled_kv_pool && override_kv_tok == 0ULL &&
+        !has_initial_cache_blocks &&
+        !detail::q4_s10_6d_dynamic_kv_slab_disabled() &&
+        max_shared_kv_pages > logical_kv_pages + 1U;
+    if (dynamic_kv_slab_active) {
+      initial_shared_kv_pages = logical_kv_pages + 1U;
+    }
     std::uint64_t mtp_shared_extra_bytes = 0ULL;
     if (mtp_enabled && (prefix_cache.enabled() || mtp_decouple)) {
       // Enable CoW shared MTP KV arena for BOTH B=1 (multi-conversation /
@@ -3400,6 +3422,8 @@ public:
              !detail::q4_s10_6d_trim_ckpt_fh_disabled())
                 ? std::uint32_t(draft_config.sliding_window)
                 : 0U,
+        .max_kv_pool_pages =
+            dynamic_kv_slab_active ? max_shared_kv_pages : 0U,
     };
     QwenPrefillOptions secondary_prefill_opts = primary_prefill_opts;
     secondary_prefill_opts.cache_blend = false;
@@ -3411,16 +3435,17 @@ public:
         enable_m4_short_routes, diagnostic_route, enable_attention_split,
         slot_batch_enabled, moe_route, lin_policy, sampling_contract,
         attn_policy, false, slot_kv_dtype, nullptr, enable_flash_nax_prefill,
-        shared_kv_pages, merged_lora, bypass_lora, primary_prefill_opts,
+        initial_shared_kv_pages, merged_lora, bypass_lora, primary_prefill_opts,
         engram_external_weights.valid() ? &engram_external_weights : nullptr);
     detail::log_uma_snap("primary_program", context, audit_prev_ctx,
                          audit_prev_dev, audit_prev_fp);
     if (detail::dump_uma_breakdown_enabled()) {
       detail::log_uma_top_buffers("primary", program->memory_plan(), 20U);
       std::fprintf(stderr,
-                   "[UMA_AUDIT]   shared_kv_pages=%u per_page=%.1f KiB "
-                   "kv_arena=%.3f GiB\n",
-                   shared_kv_pages,
+                   "[UMA_AUDIT]   shared_kv_pages=%u (max=%u dynamic=%d) "
+                   "per_page=%.1f KiB kv_arena=%.3f GiB\n",
+                   initial_shared_kv_pages, max_shared_kv_pages,
+                   dynamic_kv_slab_active ? 1 : 0,
                    double(kv_per_page_all_layers_bytes) / 1024.0,
                    double(program->current_kv_arena_bytes()) /
                        double(1ULL << 30));
@@ -4854,8 +4879,12 @@ public:
       if (!occupied[s] || !slot_initialized(s))
         continue;
       if (const auto *pool = program_at(s).kv_page_pool()) {
-        if (pool->physical_pages() > 0 &&
-            pool->free_pages() * 100u < pool->physical_pages() * 8u) {
+        const std::uint32_t phys_p = pool->physical_pages();
+        const std::uint32_t max_p = std::max<std::uint32_t>(
+            phys_p, program_at(s).max_kv_pool_pages());
+        const std::uint32_t eff_free =
+            pool->free_pages() + (max_p > phys_p ? (max_p - phys_p) : 0U);
+        if (max_p > 0U && eff_free * 100u < max_p * 8u) {
           under_severe_pressure = true;
           break;
         }
@@ -5074,6 +5103,54 @@ public:
         uma_arbiter->above_high_watermark()) {
       uma_arbiter->notify_usage_changed();
     }
+  }
+
+  bool try_grow_kv_pool_for_free_pages(std::uint32_t min_free_pages) {
+    if (!program || !program->can_grow_kv_pool()) {
+      return false;
+    }
+    const auto *pool = program->kv_page_pool();
+    if (!pool) {
+      return false;
+    }
+    const std::uint32_t old_pages = pool->physical_pages();
+    const std::uint32_t max_pages = program->max_kv_pool_pages();
+    if (old_pages >= max_pages) {
+      return false;
+    }
+    const std::uint32_t free_now = pool->free_pages();
+    const std::uint32_t deficit =
+        (min_free_pages > free_now) ? (min_free_pages - free_now) : 1U;
+    std::uint32_t target = old_pages;
+    const std::uint64_t needed_total =
+        std::uint64_t(old_pages) + std::uint64_t(deficit);
+    while (std::uint64_t(target) < needed_total && target < max_pages) {
+      target = std::uint32_t(
+          std::min<std::uint64_t>(std::uint64_t(target) * 2ULL, max_pages));
+    }
+    if (target <= old_pages) {
+      return false;
+    }
+    const std::uint64_t add_bytes =
+        std::uint64_t(target - old_pages) * kv_per_page_all_layers_bytes;
+    if (uma_arbiter != nullptr) {
+      const auto host_snap = uma_arbiter->snapshot();
+      if (host_snap.host_guard_enabled &&
+          (host_snap.pressure_level == UmaPressureLevel::Hard ||
+           host_snap.pressure_level == UmaPressureLevel::Emergency ||
+           add_bytes > host_snap.host_free_headroom_bytes)) {
+        return false;
+      }
+    }
+    if (!program->grow_kv_pool_for_free_pages(min_free_pages)) {
+      return false;
+    }
+    refresh_slot_kv_uma_accounting();
+    {
+      std::scoped_lock lock(prefix_cache_mutex);
+      refresh_prefix_uma_accounting_locked();
+    }
+    return true;
   }
 
   void set_owner_thread_id(std::thread::id tid) noexcept {
@@ -7181,6 +7258,11 @@ public:
             "KV physical page pool exhausted") {
           throw;
         }
+        if (auto *pool = program().kv_page_pool();
+            pool != nullptr && owner_.try_grow_kv_pool_for_free_pages(
+                                   pool->free_pages() + 64U)) {
+          continue;
+        }
         bool evicted_any = false;
         std::uint64_t pinned_after = 0;
         {
@@ -8318,8 +8400,12 @@ public:
       if (const auto *pool = program().kv_page_pool();
           pool != nullptr && pool->physical_pages() > 0U &&
           !pool->is_physical_decoupled()) {
-        const std::size_t free_pct =
-            (pool->free_pages() * 100U) / pool->physical_pages();
+        const std::uint32_t phys_p = pool->physical_pages();
+        const std::uint32_t max_p = std::max<std::uint32_t>(
+            phys_p, program().max_kv_pool_pages());
+        const std::uint32_t eff_free =
+            pool->free_pages() + (max_p > phys_p ? (max_p - phys_p) : 0U);
+        const std::size_t free_pct = (eff_free * 100U) / max_p;
         if (free_pct < 12U) {
           uncontended_cap = std::min<std::uint32_t>(uncontended_cap, 128U);
         } else if (free_pct < 25U) {
@@ -10151,6 +10237,10 @@ public:
           if (in_flight_prefill_.has_value() ||
               in_flight_mtp_prime_.has_value()) {
             flush_in_flight_prefill(had_active_decodes);
+          }
+          if (!pool->can_append(std::uint32_t(count)) &&
+              owner_.try_grow_kv_pool_for_free_pages(chunk_pages_needed + 4U)) {
+            // Slab grew cleanly without evicting warm prefix checkpoints.
           }
           while (needs_prefix_yield()) {
             bool evicted_any = false;
@@ -14649,9 +14739,15 @@ NativeBackend::advance_batch(std::span<BackendTask *const> tasks,
     if (const auto *pool = owner.program->kv_page_pool();
         pool != nullptr && pool->physical_pages() > 0U) {
       const std::uint32_t free_p = pool->free_pages();
+      const std::uint32_t growable_p =
+          (owner.program->can_grow_kv_pool() &&
+           owner.program->max_kv_pool_pages() > pool->physical_pages())
+              ? (owner.program->max_kv_pool_pages() - pool->physical_pages())
+              : 0U;
+      const std::uint32_t eff_free_p = free_p + growable_p;
       const std::uint32_t dec_n = static_cast<std::uint32_t>(decode_slots.size());
-      stream_gate_pause_prefill = (free_p < dec_n * 4U);
-      stream_gate_strict_owner = (dec_n > 1U && free_p < dec_n * 2U);
+      stream_gate_pause_prefill = (eff_free_p < dec_n * 4U);
+      stream_gate_strict_owner = (dec_n > 1U && eff_free_p < dec_n * 2U);
       if (stream_gate_strict_owner &&
           !owner.scheduler.progress_owner_slot.has_value()) {
         std::size_t best_slot = decode_slots.front();
@@ -14791,6 +14887,30 @@ NativeBackend::advance_batch(std::span<BackendTask *const> tasks,
               std::uint64_t pinned_after = 0;
               if (std::string_view(error.what()) ==
                   "KV physical page pool exhausted") {
+                const std::uint32_t free_now =
+                    (owner.program != nullptr &&
+                     owner.program->kv_page_pool() != nullptr)
+                        ? owner.program->kv_page_pool()->free_pages()
+                        : 0U;
+                bool grew =
+                    owner.try_grow_kv_pool_for_free_pages(free_now + 64U);
+                if (!grew && owner.program != nullptr &&
+                    owner.program->can_grow_kv_pool()) {
+                  flush_all_in_flight_commits();
+                  for (std::size_t j = 0; j < tasks.size(); ++j) {
+                    if (outcomes[j].has_value())
+                      continue;
+                    auto *peer = static_cast<NativeTask *>(tasks[j]);
+                    if (peer->in_flight_prefill_.has_value() ||
+                        peer->in_flight_mtp_prime_.has_value()) {
+                      peer->flush_in_flight_prefill(!decode_slots.empty());
+                    }
+                  }
+                  grew = owner.try_grow_kv_pool_for_free_pages(free_now + 64U);
+                }
+                if (grew) {
+                  continue;
+                }
                 std::scoped_lock cache_lock(owner.prefix_cache_mutex);
                 evicted_any = owner.prefix_cache.evict_for_page_pressure(
                     std::nullopt, [&](std::size_t s) -> QwenForward & {
@@ -15060,6 +15180,27 @@ NativeBackend::advance_batch(std::span<BackendTask *const> tasks,
         }
         owner.reclaim_peer_l1_pages_on_owner_thread(task->slot_,
                                                     need_pages + 2U);
+      }
+    }
+    if (!pool->can_append(std::uint32_t(est_tok))) {
+      const std::uint32_t need_free = need_pages + 4U;
+      bool grew = owner.try_grow_kv_pool_for_free_pages(need_free);
+      if (!grew && owner.program != nullptr &&
+          owner.program->can_grow_kv_pool()) {
+        flush_all_in_flight_commits();
+        for (std::size_t j = 0; j < tasks.size(); ++j) {
+          if (outcomes[j].has_value())
+            continue;
+          auto *peer = static_cast<NativeTask *>(tasks[j]);
+          if (peer->in_flight_prefill_.has_value() ||
+              peer->in_flight_mtp_prime_.has_value()) {
+            peer->flush_in_flight_prefill(has_active_decodes);
+          }
+        }
+        grew = owner.try_grow_kv_pool_for_free_pages(need_free);
+      }
+      if (grew && pool->can_append(std::uint32_t(est_tok))) {
+        return false;
       }
     }
     while (!pool->can_append(std::uint32_t(est_tok))) {
@@ -15423,6 +15564,29 @@ NativeBackend::advance_batch(std::span<BackendTask *const> tasks,
         std::uint64_t pinned_after = 0;
         if (std::string_view(error.what()) ==
             "KV physical page pool exhausted") {
+          const std::uint32_t free_now =
+              (owner.program != nullptr &&
+               owner.program->kv_page_pool() != nullptr)
+                  ? owner.program->kv_page_pool()->free_pages()
+                  : 0U;
+          bool grew = owner.try_grow_kv_pool_for_free_pages(free_now + 64U);
+          if (!grew && owner.program != nullptr &&
+              owner.program->can_grow_kv_pool()) {
+            flush_all_in_flight_commits();
+            for (std::size_t j = 0; j < tasks.size(); ++j) {
+              if (outcomes[j].has_value())
+                continue;
+              auto *peer = static_cast<NativeTask *>(tasks[j]);
+              if (peer->in_flight_prefill_.has_value() ||
+                  peer->in_flight_mtp_prime_.has_value()) {
+                peer->flush_in_flight_prefill(has_active_decodes);
+              }
+            }
+            grew = owner.try_grow_kv_pool_for_free_pages(free_now + 64U);
+          }
+          if (grew) {
+            continue;
+          }
           std::scoped_lock cache_lock(owner.prefix_cache_mutex);
           evicted_any = owner.prefix_cache.evict_for_page_pressure(
               std::nullopt, [&](std::size_t s) -> QwenForward & {
