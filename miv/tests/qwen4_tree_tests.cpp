@@ -807,6 +807,156 @@ void test_qwen4_tree_forward_and_deferred_gdn(const std::filesystem::path &dir,
 
 } // namespace
 
+void test_q4_build_hybrid_tree16_r6_envelope(const std::filesystem::path &libs) {
+  auto ctx = MetalContext::create();
+  constexpr std::uint32_t kVocab = 1024U;
+  constexpr std::uint32_t kTopK = 16U;
+
+  auto mix32 = [](std::uint32_t v) -> std::uint32_t {
+    v ^= v >> 16U;
+    v *= 0x85ebca6bU;
+    v ^= v >> 13U;
+    v *= 0xc2b2ae35U;
+    v ^= v >> 16U;
+    return v;
+  };
+  auto pos_uniform = [&](std::uint32_t step_idx, std::uint32_t tok) -> float {
+    std::uint32_t x = mix32(42U ^ (step_idx * 16U) ^ tok ^ 0x4d424cU);
+    x ^= mix32(0x513447U ^ (tok * 0x9e3779b1U));
+    return float((x >> 8U) & 0xFFFFFFU) / 16777216.0F;
+  };
+  // Deterministic check that matches kernel position_uniform via trial step_index
+  // or directly find step_index where token 100 (low q~0.035) beats token 101 (high q~0.965)
+  // in Gumbel draw on GPU by scanning up to 64 steps cleanly.
+  MetalBuffer sel_ids = ctx.make_buffer(16ULL * kTopK * 4ULL);
+  MetalBuffer sel_scores = ctx.make_buffer(16ULL * kTopK * 4ULL);
+  MetalBuffer edge_energies = ctx.make_buffer(15ULL * 16ULL * 16ULL * 4ULL);
+  MetalBuffer suf_tokens = ctx.make_buffer(16ULL * 4ULL);
+  MetalBuffer suf_scores = ctx.make_buffer(64ULL * 4ULL);
+  MetalBuffer tree_tokens = ctx.make_buffer(16ULL * 4ULL);
+  MetalBuffer tree_rows = ctx.make_buffer(16ULL * sizeof(SpecTreeRow));
+  MetalBuffer tree_meta = ctx.make_buffer(16ULL * 4ULL);
+  MetalBuffer tree_obs = ctx.make_buffer(16ULL * sizeof(Qwen4TreeNodeObs));
+  MetalBuffer verify_rows = ctx.make_buffer(16ULL * sizeof(PositionSamplingRow));
+  MetalBuffer cand_ids = ctx.make_buffer(320ULL * 4ULL);
+  MetalBuffer cand_q = ctx.make_buffer(320ULL * 4ULL);
+
+  std::vector<std::uint32_t> h_sids(16U * kTopK, 0xFFFFFFFFU);
+  std::vector<float> h_ssc(16U * kTopK, -20.0F);
+  std::vector<float> h_edges(15U * 16U * 16U, -20.0F);
+  for (std::uint32_t d = 0; d < 16U; ++d) {
+    for (std::uint32_t k = 0; k < kTopK; ++k) {
+      h_sids[d * kTopK + k] = 100U + d * 20U + k;
+    }
+  }
+  // d=1 (children of root, u=0 reads edge_energies[0][0][lane] AND selector_scores[1]):
+  // tok 120 has low prob (~0.065), tok 121 has high prob (~0.935).
+  h_ssc[1 * kTopK + 0] = 0.0F;
+  h_ssc[1 * kTopK + 1] = 1.6F;
+  h_edges[(0U * 16U + 0U) * 16U + 0U] = 0.0F;
+  h_edges[(0U * 16U + 0U) * 16U + 1U] = 1.6F;
+  // d=1 -> d=2 children: give tok 120's child (tok 140) higher local edge prob (~0.90)
+  // than tok 121's child (tok 141, local prob ~0.73), so:
+  // - WITH R6: ch=1 keeps true reach (~0.72), so 141 (0.72 * est~0.60 = 0.43) >> 140 (0.28 * est~0.70 = 0.20)
+  // - WITHOUT R6: ch=1 is crushed to 0.28, so 140 (0.28 * 0.70 = 0.20) > 141 (0.28 * 0.60 = 0.17)!
+  h_edges[(1U * 16U + 0U) * 16U + 0U] = 1.3F; // tok 140 under 120 (vs -20 others => high local q)
+  h_edges[(1U * 16U + 1U) * 16U + 1U] = 0.6F; // tok 141 under 121
+  h_edges[(1U * 16U + 1U) * 16U + 2U] = 0.0F; // runner-up tok 142 => local q(141) ~ 0.73
+  std::array<std::uint32_t, 16> h_suf{};
+  h_suf.fill(0xFFFFFFFFU);
+  std::array<float, 64> h_suf_rates{};
+  h_suf_rates.fill(0.0F);
+
+  sel_ids.write(std::as_bytes(std::span(h_sids)));
+  sel_scores.write(std::as_bytes(std::span(h_ssc)));
+  edge_energies.write(std::as_bytes(std::span(h_edges)));
+  suf_tokens.write(std::as_bytes(std::span(h_suf)));
+  suf_scores.write(std::as_bytes(std::span(h_suf_rates)));
+  (void)pos_uniform;
+
+  using namespace omlx::m5::detail::forward;
+  Qwen4VerifyBudget budget;
+  auto run_step = [&](std::uint32_t step_idx, std::uint32_t max_rows_word) {
+    Qwen4HybridTreeBuildParams bp{};
+    bp.temp = 0.6F;
+    bp.top_p = 0.95F;
+    bp.sample_top_k = 20U;
+    bp.selector_top_k = kTopK;
+    bp.greedy = 0U;
+    bp.seed_lo = 42U;
+    bp.seed_hi = 0U;
+    bp.step_index = step_idx;
+    bp.tree_width = 4U;
+    bp.max_depth = 8U;
+    bp.max_rows = max_rows_word;
+    bp.draft_vocab_size = kVocab;
+    bp.suffix_len = 0U;
+    bp.anchor = 42U;
+    budget.fill_build_params(false, bp);
+    bp.max_tree_depth = 3U;
+
+    Encoder enc(ctx, libs, 4U, "test.q4_build_hybrid_tree16_r6");
+    auto &bt = enc.emit(
+        "dflash_forward", "omlx_m5_q4_build_hybrid_tree16",
+        {.width = 32ULL, .height = 1ULL}, {.width = 32ULL},
+        {Ref{&sel_ids, 0ULL, sel_ids.size()},
+         Ref{&sel_scores, 0ULL, sel_scores.size()},
+         Ref{&edge_energies, 0ULL, edge_energies.size()},
+         Ref{&suf_tokens, 0ULL, suf_tokens.size()},
+         Ref{&suf_scores, 0ULL, suf_scores.size()},
+         Ref{&tree_tokens, 0ULL, tree_tokens.size()},
+         Ref{&tree_rows, 0ULL, tree_rows.size()},
+         Ref{&tree_meta, 0ULL, tree_meta.size()},
+         Ref{&tree_obs, 0ULL, tree_obs.size()},
+         Ref{&verify_rows, 0ULL, verify_rows.size()},
+         Ref{&cand_ids, 0ULL, cand_ids.size()},
+         Ref{&cand_q, 0ULL, cand_q.size()}});
+    const auto bp_raw = std::as_bytes(std::span(&bp, 1));
+    enc.dynamic(bt, 12U, std::vector<std::byte>(bp_raw.begin(), bp_raw.end()));
+    auto prof = enc.finish(true);
+    require(prof.icb.has_value(), "R6 tree build ICB failed");
+    (void)ctx.replay_icb(*prof.icb);
+    std::array<std::uint32_t, 16> out_tok{};
+    std::array<SpecTreeRow, 16> out_rows{};
+    std::array<Qwen4TreeNodeObs, 16> out_obs{};
+    auto tv = tree_tokens.view(0, 64ULL);
+    auto rv = tree_rows.view(0, 16ULL * sizeof(SpecTreeRow));
+    auto ov = tree_obs.view(0, 16ULL * sizeof(Qwen4TreeNodeObs));
+    std::memcpy(out_tok.data(), tv.data(), 64ULL);
+    std::memcpy(out_rows.data(), rv.data(), rv.size());
+    std::memcpy(out_obs.data(), ov.data(), ov.size());
+    return std::tuple{out_tok, out_rows, out_obs};
+  };
+
+  // Find a deterministic step_index with a GPU Gumbel inversion at root (q_d0 < 0.1 < q_d1).
+  std::optional<std::uint32_t> inv_step;
+  for (std::uint32_t s = 0U; s < 128U; ++s) {
+    auto [toks, rows, obs] = run_step(s, 4U);
+    if (rows[1].parent == 0U && rows[2].parent == 0U &&
+        toks[1] == 120U && toks[2] == 121U &&
+        obs[1].q_prob < 0.1F && obs[2].q_prob > 0.8F) {
+      inv_step = s;
+      const std::uint32_t dord1 = (obs[1].pos_and_flags >> 21U) & 0x7U;
+      const std::uint32_t dord2 = (obs[2].pos_and_flags >> 21U) & 0x7U;
+      require(dord1 == 0U && dord2 == 1U,
+              "Option A draw_ord order (ch=0 before ch=1) must be strictly preserved");
+      require(rows[3].parent == 2U && toks[3] == 141U,
+              "With R6 isotonic envelope + f_reach, high-prob ch=1 subtree must win row 3");
+      break;
+    }
+  }
+  require(inv_step.has_value(),
+          "Expected deterministic Gumbel inversion step within [0..128)");
+
+  // Compare against rollback bit (max_rows = 4U | 0x80000000U).
+  auto [rb_toks, rb_rows, rb_obs] = run_step(*inv_step, 4U | 0x80000000U);
+  (void)rb_obs;
+  require(rb_rows[3].parent == 1U && rb_toks[3] == 140U,
+          "Rollback flag (bit 31) must restore legacy bottleneck behavior");
+  std::cout << "[PASS] test_q4_build_hybrid_tree16_r6_envelope step="
+            << *inv_step << "\n";
+}
+
 int main(int argc, char **argv) {
   if (argc < 3) {
     std::cerr << "Usage: omlx_m5_qwen4_tree_tests <fixture_dir> <metallib_dir>\n";
@@ -816,6 +966,7 @@ int main(int argc, char **argv) {
   const std::filesystem::path libs = argv[2];
   test_qwen4_verify_budget();
   test_q4_build_hybrid_tree16(libs);
+  test_q4_build_hybrid_tree16_r6_envelope(libs);
   test_tree_option_a_sampling(libs);
   test_qwen4_tree_forward_and_deferred_gdn(fixture_dir, libs, "bf16", 2e-2F);
   test_qwen4_tree_forward_and_deferred_gdn(fixture_dir, libs, "affine4_g128",
