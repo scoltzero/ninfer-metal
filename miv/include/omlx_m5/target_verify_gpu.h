@@ -60,6 +60,8 @@ struct TargetGpuTreeHandoffBuffers {
   MetalBuffer *sample_rows = nullptr;
   MetalBuffer *tree_meta = nullptr;
   MetalBuffer *accepted_path = nullptr;
+  const MetalBuffer *licensed = nullptr;
+  const MetalBuffer *meta = nullptr;
 };
 
 [[nodiscard]] std::uint64_t

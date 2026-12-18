@@ -25918,6 +25918,9 @@ QwenForward::tree_handoff_buffers() const noexcept {
       .kv_positions = const_cast<MetalBuffer *>(p.active_kv_positions.buffer),
       .accepted_path =
           const_cast<MetalBuffer *>(p.tree_accepted_path_buf_.buffer),
+      .verify_features = p.features.buffer,
+      .verify_features_offset = p.features.offset,
+      .verify_features_bytes = p.features.bytes,
   };
 }
 

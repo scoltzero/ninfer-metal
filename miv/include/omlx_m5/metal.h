@@ -306,6 +306,7 @@ public:
   [[nodiscard]] std::uint64_t field_count() const;
   void write(std::string_view field, std::span<const std::byte> data);
   [[nodiscard]] std::vector<std::byte> read(std::string_view field) const;
+  [[nodiscard]] const MetalBuffer &backing_buffer() const;
 
 private:
   class Impl;
@@ -493,6 +494,8 @@ public:
   [[nodiscard]] MetalPendingSubmission
   replay_icb_async(MetalIcbProfile &profile,
                    std::string_view range_key = "full") const;
+  [[nodiscard]] MetalPendingSubmission
+  replay_icb_batch_async(std::span<MetalIcbProfile *const> profiles) const;
   [[nodiscard]] MetalSubmission
   wait_submission(MetalPendingSubmission &&pending) const;
   [[nodiscard]] MetalSubmission

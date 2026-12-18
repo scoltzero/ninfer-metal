@@ -92,6 +92,22 @@ struct DFlashHandoffBuffers {
   std::uint32_t selector_rank = 0;
 };
 
+struct DFlashTreeAheadInputs {
+  const MetalBuffer *verifier_meta = nullptr;
+  const MetalBuffer *verifier_licensed = nullptr;
+  const MetalBuffer *accepted_path_slots = nullptr;
+  const MetalBuffer *verify_features = nullptr;
+  std::uint64_t verify_features_offset = 0;
+  std::uint64_t verify_features_bytes = 0;
+  std::uint32_t verify_max_rows = 16U;
+};
+
+struct DFlashPreparedTreeAhead {
+  MetalIcbProfile *patch_icb = nullptr;
+  MetalIcbProfile *trunk_icb = nullptr;
+  std::uint32_t ctx_cap = 0;
+};
+
 // Real companion execution. The target owns shared embedding/head and the
 // committed GPU feature history; all of those objects outlive this executor.
 class DFlashForward final {
@@ -129,6 +145,17 @@ public:
   // [MODEL:Qwen3.8-27B] Run 5-layer DFlash2 backbone + projection + top-16 chunks/merge
   // (width = 8) while skipping selector_finish so hybrid tree builder runs downstream.
   [[nodiscard]] bool supports_tree_draft() const noexcept;
+  void bind_q4_tree_draft_ahead(const DFlashTreeAheadInputs &inputs);
+  [[nodiscard]] bool supports_tree_draft_ahead() const noexcept;
+  [[nodiscard]] bool
+  will_keep_rope_anchor_for(std::uint32_t max_next_pos) const noexcept;
+  [[nodiscard]] DFlashPreparedTreeAhead
+  prepare_tree_draft_ahead(std::uint32_t max_new_rows,
+                           std::uint32_t base_pos,
+                           std::uint32_t slot_offset);
+  [[nodiscard]] MetalIcbProfile *
+  tree_draft_head_icb(DFlashVocabTier tier) noexcept;
+  void record_ahead_projection(std::uint32_t begin, std::uint32_t end) noexcept;
   [[nodiscard]] DFlashPreparedProposal
   prepare_propose_tree_draft(std::uint32_t anchor,
                              std::uint32_t context_tokens,

@@ -7144,3 +7144,117 @@ kernel void omlx_m5_q4_verify_select_tree_option_a(
     }
   }
 }
+
+// =============================================================================
+// [MODEL:Qwen4-35B-A3B] Stage 5.5 R7 (Step 3A): DraftAhead GPU Tail Pipeline
+// =============================================================================
+
+struct DraftAheadPatchEntry {
+  uint word_offset;
+  uint kind; // 0 = context_tokens (eff_kept * mult), 1 = context_local_pos, 2 = backbone_local_pos
+  uint mult;
+  uint pad;
+};
+
+struct DraftAheadParams {
+  uint max_ctx_cap;
+  uint local_base_pos;
+  uint slot_offset;
+  uint mask_token_id;
+  uint draft_width;
+  uint num_patches;
+  uint vocab_size;
+  uint pad;
+};
+
+struct DraftAheadCopyParams {
+  uint feature_width;
+  uint max_ctx_cap;
+  uint slot_offset;
+  uint max_src_rows;
+};
+
+[[max_total_threads_per_threadgroup(32)]]
+kernel void omlx_m5_draft_ahead_prepare_and_patch(
+    device const uint4 *meta [[buffer(0)]],
+    device const uint *licensed [[buffer(1)]],
+    device const DraftAheadPatchEntry *patch_entries [[buffer(2)]],
+    device uint *trunk_params [[buffer(3)]],
+    device uint *tokens_buf [[buffer(4)]],
+    device uint *ahead_status [[buffer(5)]],
+    constant DraftAheadParams &p [[buffer(6)]],
+    uint lane [[thread_index_in_simdgroup]]) {
+  const uint4 m = meta[0];
+  const uint raw_kept = m.x;
+  const uint flags = m.w;
+  const bool valid = (flags == 0u) && (raw_kept >= 1u) && (raw_kept <= p.max_ctx_cap);
+  const uint new_anchor = valid ? licensed[raw_kept - 1u] : 0u;
+  const bool tok_ok = valid && (new_anchor < p.vocab_size);
+  const uint eff_kept = tok_ok ? raw_kept : 0u;
+
+  if (lane == 0u) {
+    ahead_status[0] = eff_kept;
+  }
+  if (lane < p.draft_width) {
+    tokens_buf[lane] =
+        (lane == 0u) ? (tok_ok ? new_anchor : 0u) : p.mask_token_id;
+  }
+  for (uint i = lane; i < p.num_patches; i += 32u) {
+    const DraftAheadPatchEntry e = patch_entries[i];
+    uint val = 0u;
+    if (e.kind == 0u) {
+      val = eff_kept * e.mult;
+    } else if (e.kind == 1u) {
+      val = p.local_base_pos;
+    } else {
+      val = p.local_base_pos + eff_kept;
+    }
+    trunk_params[e.word_offset] = val;
+  }
+}
+
+[[max_total_threads_per_threadgroup(128)]]
+kernel void omlx_m5_draft_ahead_copy_features_vec8(
+    device const bfloat *verify_features [[buffer(0)]],
+    device const uint *accepted_path_slots [[buffer(1)]],
+    device const uint *ahead_status [[buffer(2)]],
+    device bfloat *context_input [[buffer(3)]],
+    constant DraftAheadCopyParams &p [[buffer(4)]],
+    uint2 gid [[thread_position_in_grid]]) {
+  const uint vec_w = p.feature_width >> 3u;
+  const uint col8 = gid.x;
+  const uint row = gid.y;
+  const uint kept = ahead_status[0];
+  if (row >= kept || row >= p.max_ctx_cap || col8 >= vec_w)
+    return;
+  const uint src_row = accepted_path_slots[p.slot_offset + row];
+  if (src_row >= p.max_src_rows)
+    return;
+  device const uint4 *src4 = reinterpret_cast<device const uint4 *>(
+      verify_features + ulong(src_row) * p.feature_width);
+  device uint4 *dst4 = reinterpret_cast<device uint4 *>(
+      context_input + ulong(row) * p.feature_width);
+  dst4[col8] = src4[col8];
+}
+
+[[max_total_threads_per_threadgroup(128)]]
+kernel void omlx_m5_draft_ahead_copy_features(
+    device const bfloat *verify_features [[buffer(0)]],
+    device const uint *accepted_path_slots [[buffer(1)]],
+    device const uint *ahead_status [[buffer(2)]],
+    device bfloat *context_input [[buffer(3)]],
+    constant DraftAheadCopyParams &p [[buffer(4)]],
+    uint i [[thread_position_in_grid]]) {
+  const uint kept = ahead_status[0];
+  const uint eff_rows = min(kept, p.max_ctx_cap);
+  const ulong total = ulong(eff_rows) * p.feature_width;
+  if (ulong(i) >= total)
+    return;
+  const uint row = i / p.feature_width;
+  const uint col = i % p.feature_width;
+  const uint src_row = accepted_path_slots[p.slot_offset + row];
+  if (src_row >= p.max_src_rows)
+    return;
+  context_input[ulong(row) * p.feature_width + col] =
+      verify_features[ulong(src_row) * p.feature_width + col];
+}

@@ -71,6 +71,31 @@ struct BatchedRopeParamsHost {
   std::array<U32, 8> slot_positions{};
 };
 static_assert(sizeof(BatchedRopeParamsHost) == 88);
+struct DraftAheadPatchEntryHost {
+  U32 word_offset = 0;
+  U32 kind = 0;
+  U32 mult = 1;
+  U32 pad = 0;
+};
+static_assert(sizeof(DraftAheadPatchEntryHost) == 16);
+struct DraftAheadParamsHost {
+  U32 max_ctx_cap = 0;
+  U32 local_base_pos = 0;
+  U32 slot_offset = 0;
+  U32 mask_token_id = 0;
+  U32 draft_width = 0;
+  U32 num_patches = 0;
+  U32 vocab_size = 0;
+  U32 pad = 0;
+};
+static_assert(sizeof(DraftAheadParamsHost) == 32);
+struct DraftAheadCopyParamsHost {
+  U32 feature_width = 0;
+  U32 max_ctx_cap = 0;
+  U32 slot_offset = 0;
+  U32 max_src_rows = 0;
+};
+static_assert(sizeof(DraftAheadCopyParamsHost) == 16);
 
 template <class T> std::vector<std::byte> pod_bytes(const T &v) {
   const auto b = std::as_bytes(std::span(&v, 1));
@@ -1835,30 +1860,32 @@ public:
                      q_stride_arg, nk_stride_arg, config.is_causal ? 1U : 0U}),
               0, 1);
   }
-  U64 encode_context_body(Encoder &e, U32 capacity) {
+  U64 encode_context_body(Encoder &e, U32 capacity, bool skip_gather = false) {
     e.begin_stage("draft_context_projection");
     const U32 feature_width = h * U32(config.target_layer_ids.size());
     if (!is_supported_dflash_linear_format(weight("fc.weight").format))
       throw std::invalid_argument(
           "DFlash incremental FC weight format unsupported");
     U64 gather_offset = 0;
-    if ((feature_width & 7u) == 0u) {
-      const U32 vec_width = feature_width >> 3u;
-      const U32 grid_x = ((vec_width + 127u) / 128u) * 128u;
-      auto &gather =
-          e.emit("dflash_forward", "omlx_m5_draft_context_gather_vec8",
-                 {.width = grid_x, .height = capacity}, {.width = 128},
-                 {features, get("context_input")});
-      gather_offset = e.dynamic(
-          gather, 2, words({capacity, feature_width, 0, feature_ring_rows}), 0,
-          2);
-    } else {
-      auto &gather = e.emit("dflash_forward", "omlx_m5_draft_context_gather",
-                            {.width = U64(capacity) * feature_width},
-                            {.width = 128}, {features, get("context_input")});
-      gather_offset = e.dynamic(
-          gather, 2, words({capacity, feature_width, 0, feature_ring_rows}), 0,
-          2);
+    if (!skip_gather) {
+      if ((feature_width & 7u) == 0u) {
+        const U32 vec_width = feature_width >> 3u;
+        const U32 grid_x = ((vec_width + 127u) / 128u) * 128u;
+        auto &gather =
+            e.emit("dflash_forward", "omlx_m5_draft_context_gather_vec8",
+                   {.width = grid_x, .height = capacity}, {.width = 128},
+                   {features, get("context_input")});
+        gather_offset = e.dynamic(
+            gather, 2, words({capacity, feature_width, 0, feature_ring_rows}), 0,
+            2);
+      } else {
+        auto &gather = e.emit("dflash_forward", "omlx_m5_draft_context_gather",
+                              {.width = U64(capacity) * feature_width},
+                              {.width = 128}, {features, get("context_input")});
+        gather_offset = e.dynamic(
+            gather, 2, words({capacity, feature_width, 0, feature_ring_rows}), 0,
+            2);
+      }
     }
     const Ref eff_ctx_sums = ctx_sums.buffer ? ctx_sums : get("sums");
     linear_with_sums(e, "fc.weight", get("context_input"), get("context_raw"),
@@ -1957,7 +1984,7 @@ public:
                        ring_cap, word(config.epsilon), word(config.rope_theta),
                        0}),
                 0, 3);
-      return gather_offset + 12ULL;
+      return skip_gather ? 0ULL : (gather_offset + 12ULL);
     }
     for (U32 layer = 0; layer < config.layer_count; ++layer) {
       const auto prefix = "layers." + std::to_string(layer) + ".";
@@ -2015,11 +2042,9 @@ public:
         e.dynamic(append, 4, words({capacity, kv, 0, ring_cap}), 0, 2);
       }
     }
-    return gather_offset + 12ULL;
+    return skip_gather ? 0ULL : (gather_offset + 12ULL);
   }
-  U64 encode_backbone_body(Encoder &e, bool gpu_selector,
-                           bool skip_selector_finish = false,
-                           DFlashVocabTier vocab_tier = DFlashVocabTier::Full) {
+  void encode_backbone_trunk(Encoder &e) {
     const U32 body_w = e.profile.capacity;
     e.begin_stage("draft_backbone");
     if (spinquant_r1_cache) {
@@ -2193,6 +2218,11 @@ public:
       conv_add_norm(e, p + "mlp_conv", next_norm_name, get("projected"),
                     get("hidden"), get("norm"));
     }
+  }
+  U64 encode_backbone_head(Encoder &e, bool gpu_selector,
+                           bool skip_selector_finish = false,
+                           DFlashVocabTier vocab_tier = DFlashVocabTier::Full) {
+    const U32 body_w = e.profile.capacity;
     Ref head_in = get("norm");
     if (spinquant_r1_cache) {
       linear_spinquant_r1(e, spinquant_r1_cache->head_rot_w,
@@ -2383,6 +2413,13 @@ public:
       keyed_off = e.dynamic(select, 9,
                             std::vector<std::byte>(sizeof(SelectorPositionKey)));
     return keyed_off;
+  }
+  U64 encode_backbone_body(Encoder &e, bool gpu_selector,
+                           bool skip_selector_finish = false,
+                           DFlashVocabTier vocab_tier = DFlashVocabTier::Full) {
+    encode_backbone_trunk(e);
+    return encode_backbone_head(e, gpu_selector, skip_selector_finish,
+                                vocab_tier);
   }
   Profile compile_tree_draft(U32 draft_w,
                              DFlashVocabTier vocab_tier = DFlashVocabTier::Full) {
@@ -3542,6 +3579,42 @@ public:
   bool narrow_vocab_eligible = false;
   bool tree_draft_enabled = false;
   std::array<TierProfileSet, 2> narrow_tier_sets_;
+  struct TreeAheadPair {
+    U32 ctx_cap = 0;
+    Profile trunk_profile;
+    Profile patch_profile;
+    U64 patch_params_offset = 0;
+    U64 copy_params_offset = 0;
+    U32 num_patches = 0;
+    Ref patch_entries_ref{};
+  };
+  std::array<TreeAheadPair, 2> tree_ahead_pairs_;
+  std::array<Profile, 3> tree_ahead_heads_;
+  Ref ahead_status_ref_{};
+  bool tree_ahead_bound_ = false;
+  U32 tree_ahead_verify_max_rows_ = 16U;
+
+  [[nodiscard]] bool keep_rope_anchor_for(U32 max_next_pos) const noexcept {
+    if (max_next_pos == 0U || max_next_pos > max_context) {
+      return false;
+    }
+    const U32 first = first_context_row(max_next_pos);
+    if (first < cached_begin) {
+      return false;
+    }
+    const U32 ring_cap = std::min(max_context, config.sliding_window);
+    const U32 native_cap = config.max_position_embeddings;
+    if (max_next_pos <= native_cap) {
+      return rope_base == 0U;
+    }
+    const U32 horizon = std::min<U32>(
+        kLocalRopeReanchorHorizon,
+        std::max<U32>(native_cap, 2U * std::max<U32>(1U, ring_cap)));
+    return (rope_base != 0U) && (first >= rope_base) &&
+           (max_next_pos >= rope_base) &&
+           ((max_next_pos - rope_base) <= horizon);
+  }
+
   void install_profile_icb(Profile &installed) {
     if (context.capabilities().profile.compute_icb_eligible)
       installed.icb.emplace(context.prepare_icb_profile(
@@ -3990,6 +4063,251 @@ bool DFlashForward::supports_narrow_vocab() const noexcept {
 }
 bool DFlashForward::supports_tree_draft() const noexcept {
   return impl_->tree_profile.icb.has_value();
+}
+
+void DFlashForward::bind_q4_tree_draft_ahead(
+    const DFlashTreeAheadInputs &inputs) {
+  auto &p = *impl_;
+  if (p.tree_ahead_bound_) {
+    return;
+  }
+  if (!is_q4_35b_dflash_cfg(p.config) || !p.tree_draft_enabled ||
+      !p.context.capabilities().profile.compute_icb_eligible || p.max_w != 8U ||
+      inputs.verifier_meta == nullptr || inputs.verifier_licensed == nullptr ||
+      inputs.accepted_path_slots == nullptr || inputs.verify_features == nullptr ||
+      inputs.verify_features_bytes == 0ULL || inputs.verify_max_rows == 0U) {
+    return;
+  }
+  const U32 feature_width = p.h * U32(p.config.target_layer_ids.size());
+  if (p.feature_row_bytes > 0ULL &&
+      inputs.verify_features_bytes <
+          mul(U64(inputs.verify_max_rows), p.feature_row_bytes)) {
+    throw std::invalid_argument(
+        "DFlash tree ahead verify_features buffer smaller than verify_max_rows");
+  }
+
+  auto status_buf = std::make_unique<MetalBuffer>(p.context.make_buffer(16ULL));
+  status_buf->zero();
+  p.ahead_status_ref_ = Ref{status_buf.get(), 0ULL, status_buf->size()};
+  p.buffers.push_back(std::move(status_buf));
+  p.tree_ahead_verify_max_rows_ = inputs.verify_max_rows;
+
+  const std::string key_suffix =
+      ".oid" + std::to_string(p.owner_id) +
+      (p.sampling_contract == SamplingContract::PositionCoupledV1
+           ? ".position-coupled-v1"
+           : "") +
+      std::string(p.linear_policy == LinearNumericPolicy::RowExactPortableV1
+                      ? ".linear-row-exact-v1"
+                      : "") +
+      p.plan_key_suffix();
+
+  constexpr std::array<U32, 2> kCaps{8U, 16U};
+  for (std::size_t idx = 0; idx < kCaps.size(); ++idx) {
+    const U32 ctx_cap = kCaps[idx];
+    auto &pa = p.tree_ahead_pairs_[idx];
+    pa.ctx_cap = ctx_cap;
+    {
+      Encoder e(p.context, p.directory, ctx_cap,
+                "dflash.tree.ahead.trunk.ctx" + std::to_string(ctx_cap) +
+                    key_suffix);
+      (void)p.encode_context_body(e, ctx_cap, /*skip_gather=*/true);
+      const std::size_t ctx_patches = e.profile.patches.size();
+      e.clear_dynamic_parameter_cache();
+      e.profile.capacity = p.max_w;
+      p.encode_backbone_trunk(e);
+      pa.trunk_profile = e.finish();
+      p.install_profile_icb(pa.trunk_profile);
+
+      std::vector<DraftAheadPatchEntryHost> entries;
+      entries.reserve(pa.trunk_profile.patches.size());
+      for (std::size_t pi = 0; pi < pa.trunk_profile.patches.size(); ++pi) {
+        const auto &patch = pa.trunk_profile.patches[pi];
+        const U64 byte_off = patch.offset + U64(patch.word) * 4ULL;
+        if ((byte_off & 3ULL) != 0ULL) {
+          throw std::logic_error("DFlash trunk parameter patch not 4B aligned");
+        }
+        const U32 word_off = U32(byte_off >> 2ULL);
+        if (pi < ctx_patches) {
+          entries.push_back({.word_offset = word_off,
+                             .kind = patch.position ? 1U : 0U,
+                             .mult = patch.position ? 1U : patch.multiplier,
+                             .pad = 0U});
+        } else if (patch.position) {
+          entries.push_back({.word_offset = word_off,
+                             .kind = 2U,
+                             .mult = 1U,
+                             .pad = 0U});
+        }
+      }
+      if (entries.empty()) {
+        entries.push_back({});
+        pa.num_patches = 0U;
+      } else {
+        pa.num_patches = U32(entries.size());
+      }
+      auto entries_buf = std::make_unique<MetalBuffer>(
+          p.context.upload(pod_span_bytes<DraftAheadPatchEntryHost>(entries)));
+      pa.patch_entries_ref =
+          Ref{entries_buf.get(), 0ULL, entries_buf->size()};
+      p.buffers.push_back(std::move(entries_buf));
+    }
+
+    {
+      Encoder e(p.context, p.directory, ctx_cap,
+                "dflash.tree.ahead.patch.ctx" + std::to_string(ctx_cap) +
+                    key_suffix);
+      e.begin_stage("draft_ahead_patch");
+      const DraftAheadParamsHost init_pp{
+          .max_ctx_cap = ctx_cap,
+          .local_base_pos = 0U,
+          .slot_offset = 0U,
+          .mask_token_id = p.config.mask_token_id,
+          .draft_width = p.max_w,
+          .num_patches = pa.num_patches,
+          .vocab_size = p.config.vocabulary_size,
+          .pad = 0U};
+      const auto &trunk_param_buf = pa.trunk_profile.parameters.backing_buffer();
+      auto &prep_disp = e.emit(
+          "dflash_forward", "omlx_m5_draft_ahead_prepare_and_patch",
+          {.width = 32U, .height = 1U}, {.width = 32U},
+          {Ref{inputs.verifier_meta, 0ULL, inputs.verifier_meta->size()},
+           Ref{inputs.verifier_licensed, 0ULL, inputs.verifier_licensed->size()},
+           pa.patch_entries_ref,
+           Ref{&trunk_param_buf, 0ULL, trunk_param_buf.size()},
+           p.get("tokens"),
+           p.ahead_status_ref_});
+      pa.patch_params_offset = e.dynamic(prep_disp, 6U, pod_bytes(init_pp));
+
+      const DraftAheadCopyParamsHost init_cp{
+          .feature_width = feature_width,
+          .max_ctx_cap = ctx_cap,
+          .slot_offset = 0U,
+          .max_src_rows = inputs.verify_max_rows};
+      const Ref vf_ref{inputs.verify_features, inputs.verify_features_offset,
+                       inputs.verify_features_bytes};
+      const Ref ap_ref{inputs.accepted_path_slots, 0ULL,
+                       inputs.accepted_path_slots->size()};
+      if ((feature_width & 7U) == 0U) {
+        const U32 vec_width = feature_width >> 3U;
+        const U32 grid_x = ((vec_width + 127U) / 128U) * 128U;
+        auto &cp_disp = e.emit(
+            "dflash_forward", "omlx_m5_draft_ahead_copy_features_vec8",
+            {.width = grid_x, .height = ctx_cap}, {.width = 128U},
+            {vf_ref, ap_ref, p.ahead_status_ref_, p.get("context_input")});
+        pa.copy_params_offset = e.dynamic(cp_disp, 4U, pod_bytes(init_cp));
+      } else {
+        auto &cp_disp = e.emit(
+            "dflash_forward", "omlx_m5_draft_ahead_copy_features",
+            {.width = U64(ctx_cap) * feature_width}, {.width = 128U},
+            {vf_ref, ap_ref, p.ahead_status_ref_, p.get("context_input")});
+        pa.copy_params_offset = e.dynamic(cp_disp, 4U, pod_bytes(init_cp));
+      }
+      pa.patch_profile = e.finish();
+      p.install_profile_icb(pa.patch_profile);
+    }
+  }
+
+  constexpr std::array<DFlashVocabTier, 3> kTiers{
+      DFlashVocabTier::Full, DFlashVocabTier::Tier1, DFlashVocabTier::Tier2};
+  for (std::size_t ti = 0; ti < kTiers.size(); ++ti) {
+    const DFlashVocabTier tier = kTiers[ti];
+    if (tier != DFlashVocabTier::Full && !p.narrow_vocab_eligible) {
+      continue;
+    }
+    Encoder e(p.context, p.directory, p.max_w,
+              "dflash.tree.ahead.head" +
+                  std::string(vocab_tier_plan_suffix(tier)) + key_suffix);
+    e.begin_stage("draft_head");
+    (void)p.encode_backbone_head(e, /*gpu_selector=*/true,
+                                 /*skip_selector_finish=*/true, tier);
+    p.tree_ahead_heads_[ti] = e.finish();
+    p.install_profile_icb(p.tree_ahead_heads_[ti]);
+  }
+  p.tree_ahead_bound_ =
+      p.tree_ahead_heads_[0].icb.has_value() &&
+      p.tree_ahead_pairs_[0].patch_profile.icb.has_value() &&
+      p.tree_ahead_pairs_[0].trunk_profile.icb.has_value() &&
+      p.tree_ahead_pairs_[1].patch_profile.icb.has_value() &&
+      p.tree_ahead_pairs_[1].trunk_profile.icb.has_value();
+}
+
+bool DFlashForward::supports_tree_draft_ahead() const noexcept {
+  return impl_->tree_ahead_bound_;
+}
+
+bool DFlashForward::will_keep_rope_anchor_for(
+    U32 max_next_pos) const noexcept {
+  return impl_->keep_rope_anchor_for(max_next_pos);
+}
+
+DFlashPreparedTreeAhead DFlashForward::prepare_tree_draft_ahead(
+    U32 max_new_rows, U32 base_pos, U32 slot_offset) {
+  auto &p = *impl_;
+  if (!p.tree_ahead_bound_) {
+    throw std::logic_error("DFlash tree draft ahead not bound");
+  }
+  if (base_pos < p.rope_base) {
+    throw std::invalid_argument("DFlash tree draft ahead base_pos < rope_base");
+  }
+  const std::size_t idx = (max_new_rows <= 8U) ? 0U : 1U;
+  auto &pa = p.tree_ahead_pairs_[idx];
+  const U32 local_base_pos = base_pos - p.rope_base;
+  const U32 feature_width = p.h * U32(p.config.target_layer_ids.size());
+
+  const DraftAheadParamsHost pp{
+      .max_ctx_cap = pa.ctx_cap,
+      .local_base_pos = local_base_pos,
+      .slot_offset = slot_offset,
+      .mask_token_id = p.config.mask_token_id,
+      .draft_width = p.max_w,
+      .num_patches = pa.num_patches,
+      .vocab_size = p.config.vocabulary_size,
+      .pad = 0U};
+  const DraftAheadCopyParamsHost cp{
+      .feature_width = feature_width,
+      .max_ctx_cap = pa.ctx_cap,
+      .slot_offset = slot_offset,
+      .max_src_rows = p.tree_ahead_verify_max_rows_};
+  std::memcpy(pa.patch_profile.parameter_data.data() + pa.patch_params_offset,
+              &pp, sizeof(pp));
+  std::memcpy(pa.patch_profile.parameter_data.data() + pa.copy_params_offset,
+              &cp, sizeof(cp));
+  pa.patch_profile.parameters.write("step", pa.patch_profile.parameter_data);
+  return DFlashPreparedTreeAhead{
+      .patch_icb = &(*pa.patch_profile.icb),
+      .trunk_icb = &(*pa.trunk_profile.icb),
+      .ctx_cap = pa.ctx_cap};
+}
+
+MetalIcbProfile *DFlashForward::tree_draft_head_icb(
+    DFlashVocabTier tier) noexcept {
+  auto &p = *impl_;
+  if (!p.tree_ahead_bound_) {
+    return nullptr;
+  }
+  std::size_t ti = 0U;
+  if (p.narrow_vocab_eligible) {
+    if (tier == DFlashVocabTier::Tier1) {
+      ti = 1U;
+    } else if (tier == DFlashVocabTier::Tier2) {
+      ti = 2U;
+    }
+  }
+  if (!p.tree_ahead_heads_[ti].icb.has_value()) {
+    ti = 0U;
+  }
+  return p.tree_ahead_heads_[ti].icb.has_value()
+             ? &(*p.tree_ahead_heads_[ti].icb)
+             : nullptr;
+}
+
+void DFlashForward::record_ahead_projection(U32 begin, U32 end) noexcept {
+  auto &p = *impl_;
+  p.record_projection(begin, end);
+  if (p.target_epoch != 0ULL) {
+    p.cached_epoch = p.target_epoch;
+  }
 }
 
 DFlashPreparedProposal DFlashForward::prepare_propose_tree_draft(

@@ -661,6 +661,8 @@ TargetGpuVerifier::tree_handoff_buffers() const noexcept {
       .sample_rows = p.tree_sample_rows_buf,
       .tree_meta = p.tree_meta_in_buf,
       .accepted_path = p.tree_accepted_path_buf,
+      .licensed = p.licensed_buf,
+      .meta = p.meta_buf,
   };
 }
 

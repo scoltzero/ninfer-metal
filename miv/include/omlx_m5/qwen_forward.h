@@ -594,6 +594,9 @@ public:
     MetalBuffer *rope_positions = nullptr;
     MetalBuffer *kv_positions = nullptr;
     MetalBuffer *accepted_path = nullptr;
+    const MetalBuffer *verify_features = nullptr;
+    std::uint64_t verify_features_offset = 0;
+    std::uint64_t verify_features_bytes = 0;
   };
   [[nodiscard]] bool supports_tree_verify() const noexcept;
   [[nodiscard]] bool supports_q4_deferred_tree() const noexcept;

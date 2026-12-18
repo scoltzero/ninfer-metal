@@ -461,6 +461,190 @@ void test_async_icb_barrier_and_profile_lifetime() {
   }
 }
 
+void test_replay_icb_batch_async_and_gpu_param_patch() {
+  using namespace omlx::m5;
+  auto context = MetalContext::create();
+  install_canary(context);
+
+  struct CanaryParams {
+    std::uint32_t addend = 0;
+    std::uint32_t multiplier = 1;
+    std::uint32_t xor_mask = 0;
+    std::uint32_t element_count = 0;
+  };
+  static_assert(sizeof(CanaryParams) == 16);
+
+  constexpr std::uint32_t kCount = 257;
+  constexpr std::uint64_t kBytes = std::uint64_t(kCount) * sizeof(std::uint32_t);
+  std::vector<std::uint32_t> src_a_vals(kCount);
+  std::vector<std::uint32_t> src_b_vals(kCount);
+  for (std::uint32_t i = 0; i < kCount; ++i) {
+    src_a_vals[i] = i * 2654435761U + 3U;
+    src_b_vals[i] = i * 1140071481U + 9U;
+  }
+  auto src_a = context.upload(std::as_bytes(std::span(src_a_vals)));
+  auto mid_a = context.make_buffer(kBytes);
+  auto out_a = context.make_buffer(kBytes);
+  auto src_b = context.upload(std::as_bytes(std::span(src_b_vals)));
+  auto mid_b = context.make_buffer(kBytes);
+  auto out_b = context.make_buffer(kBytes);
+
+  auto params_a = context.make_parameter_table({
+      .key = "async_batch.params_a",
+      .byte_size = sizeof(CanaryParams),
+      .fields = {{.key = "step",
+                  .offset = 0,
+                  .size = sizeof(CanaryParams),
+                  .alignment = 4}},
+  });
+  auto params_b = context.make_parameter_table({
+      .key = "async_batch.params_b",
+      .byte_size = sizeof(CanaryParams),
+      .fields = {{.key = "step",
+                  .offset = 0,
+                  .size = sizeof(CanaryParams),
+                  .alignment = 4}},
+  });
+
+  const auto make_stage_plan = [&](std::string key, std::string pipeline_key,
+                                   std::uint32_t grid_w, std::uint64_t min_bytes) {
+    const auto threads = std::max<std::uint64_t>(
+        1, context.pipeline_info(pipeline_key).thread_execution_width);
+    return context.prepare_command_plan({
+        .key = std::move(key),
+        .icb_qualified = true,
+        .dispatches = {{
+            .pipeline_key = std::move(pipeline_key),
+            .kind = MetalDispatchKind::threads,
+            .barrier_before = true,
+            .grid = {.width = grid_w, .height = 1, .depth = 1},
+            .threads_per_threadgroup = {.width = threads, .height = 1, .depth = 1},
+            .resources = {{.argument_index = 0,
+                           .resource_slot = 0,
+                           .minimum_bytes = min_bytes},
+                          {.argument_index = 1,
+                           .resource_slot = 1,
+                           .minimum_bytes = min_bytes}},
+            .dynamic_arguments = {{.argument_index = 2,
+                                   .parameter_offset = 0,
+                                   .minimum_bytes = sizeof(CanaryParams)}},
+        }},
+        .ranges = {{.key = "full", .location = 0, .length = 1}},
+    });
+  };
+
+  const auto plan_a = make_stage_plan(
+      "async_batch.plan_a", "b4.0.icb.stage_a.pipeline", kCount, kBytes);
+  const auto plan_b = make_stage_plan(
+      "async_batch.plan_b", "b4.0.icb.stage_b.pipeline", kCount, kBytes);
+
+  auto prof_a0 = context.prepare_icb_profile(
+      "async_batch.a0",
+      {.plan = &plan_a,
+       .bindings = {{0, &src_a, 0}, {1, &mid_a, 0}},
+       .parameters = &params_a});
+  auto prof_a1 = context.prepare_icb_profile(
+      "async_batch.a1",
+      {.plan = &plan_b,
+       .bindings = {{0, &mid_a, 0}, {1, &out_a, 0}},
+       .parameters = &params_a});
+  auto prof_b0 = context.prepare_icb_profile(
+      "async_batch.b0",
+      {.plan = &plan_a,
+       .bindings = {{0, &src_b, 0}, {1, &mid_b, 0}},
+       .parameters = &params_b});
+  auto prof_b1 = context.prepare_icb_profile(
+      "async_batch.b1",
+      {.plan = &plan_b,
+       .bindings = {{0, &mid_b, 0}, {1, &out_b, 0}},
+       .parameters = &params_b});
+
+  // 1) Two concurrent in-flight replay_icb_batch_async submissions on separate params/buffers.
+  {
+    const CanaryParams pa{
+        .addend = 21U, .multiplier = 3U, .xor_mask = 0x55551111U, .element_count = kCount};
+    const CanaryParams pb{
+        .addend = 43U, .multiplier = 5U, .xor_mask = 0xAAAABBBB, .element_count = kCount};
+    params_a.write("step", std::as_bytes(std::span(&pa, 1)));
+    params_b.write("step", std::as_bytes(std::span(&pb, 1)));
+    mid_a.zero();
+    out_a.zero();
+    mid_b.zero();
+    out_b.zero();
+    std::array<MetalIcbProfile *, 2> batch_a{&prof_a0, &prof_a1};
+    std::array<MetalIcbProfile *, 2> batch_b{&prof_b0, &prof_b1};
+    auto pend_a = context.replay_icb_batch_async(batch_a);
+    auto pend_b = context.replay_icb_batch_async(batch_b);
+    const auto sub_a = context.wait_submission(std::move(pend_a));
+    const auto sub_b = context.wait_submission(std::move(pend_b));
+    expect(sub_a.dispatch_count == 2 && sub_b.dispatch_count == 2,
+           "async batch dispatch_count mismatch");
+    expect(prof_a0.stats().replay_count == 1 && prof_a1.stats().replay_count == 1 &&
+               prof_b0.stats().replay_count == 1 && prof_b1.stats().replay_count == 1,
+           "async batch replay_count mismatch");
+
+    std::vector<std::uint32_t> got_a(kCount), got_b(kCount);
+    const auto raw_a = out_a.read(0, kBytes);
+    const auto raw_b = out_b.read(0, kBytes);
+    std::memcpy(got_a.data(), raw_a.data(), kBytes);
+    std::memcpy(got_b.data(), raw_b.data(), kBytes);
+    for (std::uint32_t i = 0; i < kCount; ++i) {
+      const std::uint32_t exp_a = ((src_a_vals[i] + pa.addend) * pa.multiplier) ^ pa.xor_mask;
+      const std::uint32_t exp_b = ((src_b_vals[i] + pb.addend) * pb.multiplier) ^ pb.xor_mask;
+      expect(got_a[i] == exp_a && got_b[i] == exp_b,
+             "concurrent replay_icb_batch_async output mismatch");
+    }
+  }
+
+  // 2) GPU-side write into target MetalParameterTable::backing_buffer() in ICB 0
+  //    consumed as constant buffer in ICB 1 within one replay_icb_batch_async call.
+  {
+    const CanaryParams patch_cfg{
+        .addend = 0U, .multiplier = 1U, .xor_mask = 0U, .element_count = 4U};
+    const CanaryParams gpu_written_target{
+        .addend = 77U, .multiplier = 9U, .xor_mask = 0x13572468U, .element_count = kCount};
+    const CanaryParams stale_init{
+        .addend = 0U, .multiplier = 1U, .xor_mask = 0U, .element_count = 1U};
+    params_a.write("step", std::as_bytes(std::span(&patch_cfg, 1)));
+    params_b.write("step", std::as_bytes(std::span(&stale_init, 1)));
+
+    std::array<std::uint32_t, 4> patch_words{
+        gpu_written_target.addend,
+        gpu_written_target.multiplier,
+        gpu_written_target.xor_mask,
+        gpu_written_target.element_count,
+    };
+    auto patch_src = context.upload(std::as_bytes(std::span(patch_words)));
+    const auto plan_patch = make_stage_plan(
+        "async_batch.plan_patch", "b4.0.icb.stage_a.pipeline", 4U, sizeof(CanaryParams));
+    auto prof_patch = context.prepare_icb_profile(
+        "async_batch.patch_params_b",
+        {.plan = &plan_patch,
+         .bindings = {{0, &patch_src, 0}, {1, &params_b.backing_buffer(), 0}},
+         .parameters = &params_a});
+
+    mid_b.zero();
+    out_b.zero();
+    std::array<MetalIcbProfile *, 3> patched_batch{&prof_patch, &prof_b0, &prof_b1};
+    auto pend = context.replay_icb_batch_async(patched_batch);
+    const auto sub = context.wait_submission(std::move(pend));
+    expect(sub.dispatch_count == 3,
+           "patched async batch dispatch_count mismatch");
+
+    std::vector<std::uint32_t> got_b(kCount);
+    const auto raw_b = out_b.read(0, kBytes);
+    std::memcpy(got_b.data(), raw_b.data(), kBytes);
+    for (std::uint32_t i = 0; i < kCount; ++i) {
+      const std::uint32_t exp_b =
+          ((src_b_vals[i] + gpu_written_target.addend) *
+           gpu_written_target.multiplier) ^
+          gpu_written_target.xor_mask;
+      expect(got_b[i] == exp_b,
+             "GPU-patched MetalParameterTable::backing_buffer() constant visibility mismatch");
+    }
+  }
+}
+
 } // namespace
 
 int main() {
@@ -469,6 +653,7 @@ int main() {
     test_replay_icb_batch_barriers_and_stats_locking();
     test_icb_rejects_threadgroups_indirect();
     test_async_icb_barrier_and_profile_lifetime();
+    test_replay_icb_batch_async_and_gpu_param_patch();
     std::cout << "B4.0 compute ICB canary tests passed\n";
     return 0;
   } catch (const std::exception &error) {

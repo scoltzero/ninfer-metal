@@ -866,6 +866,13 @@ std::vector<std::byte> MetalParameterTable::read(std::string_view field) const {
   return impl_->buffer.read(descriptor.offset, descriptor.size);
 }
 
+const MetalBuffer &MetalParameterTable::backing_buffer() const {
+  if (impl_ == nullptr) {
+    throw std::logic_error("Metal parameter table is empty");
+  }
+  return impl_->buffer;
+}
+
 MetalResidencySet::MetalResidencySet() = default;
 MetalResidencySet::MetalResidencySet(std::unique_ptr<Impl> impl)
     : impl_(std::move(impl)) {}
@@ -2680,6 +2687,7 @@ MetalIcbProfile MetalContext::prepare_icb_profile(
 struct MetalPendingSubmission::Impl {
   std::shared_ptr<RegistryState> owner;
   std::shared_ptr<MetalIcbProfile::Impl> profile;
+  std::vector<std::shared_ptr<MetalIcbProfile::Impl>> profiles;
   bool metal4_outer = false;
   id metal4_allocator = nil;
   std::uint64_t event_value = 0;
@@ -2989,7 +2997,12 @@ MetalContext::wait_submission(MetalPendingSubmission &&pending) const {
               .host_wake_s = wake_s};
   }
 
-  if (p->profile != nullptr) {
+  if (!p->profiles.empty()) {
+    for (const auto &prof : p->profiles) {
+      std::scoped_lock profile_lock(prof->mutex);
+      ++prof->stats.replay_count;
+    }
+  } else if (p->profile != nullptr) {
     std::scoped_lock profile_lock(p->profile->mutex);
     ++p->profile->stats.replay_count;
   }
@@ -3006,7 +3019,9 @@ MetalContext::wait_submission(MetalPendingSubmission &&pending) const {
           std::max(state.stats.last_shared_event_value, p->event_value);
     }
     state.stats.dispatches_submitted += p->dispatch_count;
-    if (p->profile != nullptr) {
+    if (!p->profiles.empty()) {
+      state.stats.icb_profile_replays += p->profiles.size();
+    } else if (p->profile != nullptr) {
       ++state.stats.icb_profile_replays;
     }
   }
@@ -3334,6 +3349,158 @@ MetalContext::replay_icb_batch(std::span<MetalIcbProfile *const> profiles) const
   return {.timing = timing,
           .shared_event_value = event_value,
           .dispatch_count = total_dispatches};
+}
+
+MetalPendingSubmission MetalContext::replay_icb_batch_async(
+    std::span<MetalIcbProfile *const> profiles) const {
+  if (profiles.empty()) {
+    auto empty_pending = std::make_unique<MetalPendingSubmission::Impl>();
+    empty_pending->owner = impl_->state;
+    empty_pending->completed_sync = true;
+    return MetalPendingSubmission(std::move(empty_pending));
+  }
+  if (profiles.size() == 1) {
+    return replay_icb_async(*profiles[0]);
+  }
+  std::uint64_t total_dispatches = 0;
+  bool all_metal4 = true;
+  bool any_metal4 = false;
+  for (auto *prof : profiles) {
+    if (prof == nullptr || prof->impl_ == nullptr ||
+        prof->impl_->owner.get() != impl_->state.get()) {
+      throw std::invalid_argument(
+          "Metal async ICB batch contains empty or foreign profile");
+    }
+    total_dispatches += prof->impl_->plan->descriptor.dispatches.size();
+    all_metal4 = all_metal4 && prof->impl_->metal4_outer;
+    any_metal4 = any_metal4 || prof->impl_->metal4_outer;
+  }
+  if (any_metal4 != all_metal4) {
+    throw std::invalid_argument(
+        "Metal async ICB batch mixes Metal 4 and classic profiles");
+  }
+
+  std::vector<std::mutex *> param_mutexes;
+  std::vector<std::mutex *> profile_mutexes;
+  param_mutexes.reserve(profiles.size());
+  profile_mutexes.reserve(profiles.size());
+  for (auto *prof : profiles) {
+    if (prof->impl_->parameters != nullptr) {
+      param_mutexes.push_back(&prof->impl_->parameters->mutex);
+    }
+    profile_mutexes.push_back(&prof->impl_->mutex);
+  }
+  std::sort(param_mutexes.begin(), param_mutexes.end());
+  param_mutexes.erase(std::unique(param_mutexes.begin(), param_mutexes.end()),
+                      param_mutexes.end());
+  std::sort(profile_mutexes.begin(), profile_mutexes.end());
+  profile_mutexes.erase(
+      std::unique(profile_mutexes.begin(), profile_mutexes.end()),
+      profile_mutexes.end());
+  std::vector<std::unique_lock<std::mutex>> parameter_locks;
+  std::vector<std::unique_lock<std::mutex>> profile_locks;
+  parameter_locks.reserve(param_mutexes.size());
+  profile_locks.reserve(profile_mutexes.size());
+  for (auto *m : param_mutexes) {
+    parameter_locks.emplace_back(*m);
+  }
+  for (auto *m : profile_mutexes) {
+    profile_locks.emplace_back(*m);
+  }
+
+  auto &state = *impl_->state;
+  auto pending = std::make_unique<MetalPendingSubmission::Impl>();
+  pending->owner = impl_->state;
+  pending->profiles.reserve(profiles.size());
+  for (auto *prof : profiles) {
+    pending->profiles.push_back(prof->impl_);
+  }
+  pending->metal4_outer = all_metal4;
+  pending->dispatch_count = total_dispatches;
+
+#if __MAC_OS_X_VERSION_MAX_ALLOWED >= 260000
+  if (all_metal4) {
+    if (@available(macOS 26.0, *)) {
+      std::scoped_lock submission_lock(state.submission_mutex);
+      @autoreleasepool {
+        std::vector<id<MTLResidencySet>> residency_sets;
+        residency_sets.reserve(profiles.size());
+        for (auto *prof : profiles) {
+          residency_sets.push_back(prof->impl_->residency);
+        }
+        const auto commit = submit_metal4_work_async_raw(
+            state, @"omlx_m5.replay_icb_batch.async", residency_sets, false,
+            false, "Metal 4 async ICB batch command buffer failed",
+            [&](id<MTL4CommandBuffer> command_buffer) {
+              const MTLStages queue_stages = MTLStageDispatch | MTLStageBlit;
+              for (auto *prof : profiles) {
+                const auto len =
+                    prof->impl_->plan->descriptor.dispatches.size();
+                if (len == 0)
+                  continue;
+                id<MTL4ComputeCommandEncoder> encoder =
+                    [command_buffer computeCommandEncoder];
+                if (encoder == nil) {
+                  throw std::runtime_error(
+                      "Metal 4 async ICB batch encoder failed");
+                }
+                [encoder barrierAfterQueueStages:queue_stages
+                                    beforeStages:queue_stages
+                               visibilityOptions:MTL4VisibilityOptionDevice];
+                [encoder executeCommandsInBuffer:prof->impl_->commands
+                                       withRange:NSMakeRange(0, len)];
+                [encoder barrierAfterStages:queue_stages
+                          beforeQueueStages:queue_stages
+                          visibilityOptions:MTL4VisibilityOptionDevice];
+                [encoder endEncoding];
+              }
+            });
+        pending->metal4_allocator = commit.allocator;
+        pending->metal4_fb = commit.fb_state;
+        pending->start = commit.start;
+        pending->commit_s = commit.commit_s;
+      }
+      return MetalPendingSubmission(std::move(pending));
+    }
+    throw std::runtime_error("Metal 4 ICB batch requires macOS 26+");
+  }
+#endif
+
+  @autoreleasepool {
+    id<MTLCommandBuffer> command_buffer = [state.queue commandBuffer];
+    if (command_buffer == nil) {
+      throw std::runtime_error("classic async ICB batch command buffer failed");
+    }
+    for (auto *prof : profiles) {
+      const auto len = prof->impl_->plan->descriptor.dispatches.size();
+      if (len == 0)
+        continue;
+      id<MTLComputeCommandEncoder> encoder =
+          [command_buffer computeCommandEncoder];
+      if (encoder == nil) {
+        throw std::runtime_error("classic async ICB batch encoder failed");
+      }
+      for (const auto &buffer : prof->impl_->retained_buffers) {
+        [encoder useResource:buffer
+                       usage:MTLResourceUsageRead | MTLResourceUsageWrite];
+      }
+      [encoder executeCommandsInBuffer:prof->impl_->commands
+                             withRange:NSMakeRange(0, len)];
+      [encoder endEncoding];
+    }
+    pending->classic_done = attach_classic_completion_semaphore(command_buffer);
+    {
+      std::scoped_lock submission_lock(state.submission_mutex);
+      pending->event_value = state.next_event_value.fetch_add(1) + 1;
+      [command_buffer encodeSignalEvent:state.shared_event
+                                  value:pending->event_value];
+      pending->start = std::chrono::steady_clock::now();
+      pending->commit_s = host_clock_s();
+      [command_buffer commit];
+    }
+    pending->classic_cb = command_buffer;
+  }
+  return MetalPendingSubmission(std::move(pending));
 }
 
 MetalSubmission MetalContext::replay_icb_batch_with_async_host_stage(
