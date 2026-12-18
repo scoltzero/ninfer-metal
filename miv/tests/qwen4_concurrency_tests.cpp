@@ -3274,6 +3274,74 @@ void test_stage3_packed_spec_chain_parity(
                   std::to_string(mmap_off_st.spec_ple_async_chain_rounds));
     }
   }
+
+  // Stage 6D-A lazy secondary slots (1..N-1) parity & UMA-drop check:
+  {
+    struct LazyEnvGuard {
+      ~LazyEnvGuard() { unsetenv("OMLX_M5_DISABLE_Q4_S10_6D_LAZY_SLOTS"); }
+    } env_guard;
+
+    const auto reqs_b1 = make_batch_reqs(1, 0.0F, 1U, 1.0F);
+    const auto reqs_b4_t0 = make_batch_reqs(4, 0.0F, 1U, 1.0F);
+    const auto reqs_b4_t06 = make_batch_reqs(4, 0.6F, 64U, 0.95F);
+
+    setenv("OMLX_M5_DISABLE_Q4_S10_6D_LAZY_SLOTS", "1", 1);
+    std::uint64_t eager_startup_bytes = 0ULL;
+    std::vector<std::vector<std::int32_t>> eager_b1_toks;
+    std::vector<std::vector<std::int32_t>> eager_b4_t0_toks;
+    std::vector<std::vector<std::int32_t>> eager_b4_t06_toks;
+    {
+      detail::NativeBackend eager_backend(make_df_opts(4, "resident"));
+      eager_backend.bind_owner(std::this_thread::get_id());
+      eager_startup_bytes = eager_backend.resident_memory_bytes();
+      eager_b1_toks = run_on_backend(eager_backend, reqs_b1);
+      eager_b4_t0_toks = run_on_backend(eager_backend, reqs_b4_t0);
+    }
+    {
+      detail::NativeBackend eager_t06(make_df_opts(4, "resident"));
+      eager_t06.bind_owner(std::this_thread::get_id());
+      static_cast<void>(run_on_backend(eager_t06, reqs_b1));
+      eager_b4_t06_toks = run_on_backend(eager_t06, reqs_b4_t06);
+    }
+
+    unsetenv("OMLX_M5_DISABLE_Q4_S10_6D_LAZY_SLOTS");
+    {
+      detail::NativeBackend lazy_backend(make_df_opts(4, "resident"));
+      lazy_backend.bind_owner(std::this_thread::get_id());
+      const std::uint64_t lazy_startup_bytes =
+          lazy_backend.resident_memory_bytes();
+      require(lazy_startup_bytes < eager_startup_bytes,
+              "Stage 6D-A lazy startup bytes did not drop below eager (" +
+                  std::to_string(lazy_startup_bytes) + " vs " +
+                  std::to_string(eager_startup_bytes) + ")");
+      const auto lazy_b1_toks = run_on_backend(lazy_backend, reqs_b1);
+      const std::uint64_t lazy_after_b1_bytes =
+          lazy_backend.resident_memory_bytes();
+      require(lazy_b1_toks == eager_b1_toks,
+              "Stage 6D-A B=1 tokens diverged from eager oracle");
+      require(lazy_after_b1_bytes == lazy_startup_bytes,
+              "Stage 6D-A B=1 unexpectedly materialized secondary slots (" +
+                  std::to_string(lazy_startup_bytes) + " -> " +
+                  std::to_string(lazy_after_b1_bytes) + ")");
+      static_cast<void>(lazy_backend.trim_cache(0ULL));
+      static_cast<void>(lazy_backend.clear_hot_cache(true));
+      const auto lazy_b4_t0_toks = run_on_backend(lazy_backend, reqs_b4_t0);
+      const std::uint64_t lazy_after_b4_bytes =
+          lazy_backend.resident_memory_bytes();
+      require(lazy_after_b4_bytes > lazy_after_b1_bytes,
+              "Stage 6D-A B=4 did not materialize secondary slots");
+      require(lazy_b4_t0_toks == eager_b4_t0_toks,
+              "Stage 6D-A B=1->B=4 T=0.0 tokens diverged from eager oracle");
+    }
+    {
+      detail::NativeBackend lazy_t06(make_df_opts(4, "resident"));
+      lazy_t06.bind_owner(std::this_thread::get_id());
+      static_cast<void>(run_on_backend(lazy_t06, reqs_b1));
+      const auto lazy_b4_t06_toks = run_on_backend(lazy_t06, reqs_b4_t06);
+      require(lazy_b4_t06_toks == eager_b4_t06_toks,
+              "Stage 6D-A B=1->B=4 T=0.6 tokens diverged from eager oracle");
+    }
+  }
 }
 
 } // namespace

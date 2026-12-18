@@ -444,6 +444,13 @@ void log_uma_top_buffers(const char *label, const QwenForwardMemoryPlan &plan,
   return env != nullptr && std::string_view(env) == "1";
 }
 
+// [MODEL:Qwen4-35B-A3B] Stage 6D-A rollback toggle: disable lazy initialization
+// of secondary slots 1..N-1 (eagerly materialize all slots at model load).
+[[nodiscard]] bool q4_s10_6d_lazy_slots_disabled() noexcept {
+  const char *env = std::getenv("OMLX_M5_DISABLE_Q4_S10_6D_LAZY_SLOTS");
+  return env != nullptr && std::string_view(env) == "1";
+}
+
 bool trace_native_requests() noexcept {
   static const bool enabled = [] {
     const char *value = std::getenv("OMLX_M5_TRACE_REQUESTS");
@@ -1043,8 +1050,9 @@ public:
         max_context_(max_context) {
     if (rows.size() < 2 || rows.size() > 8)
       throw std::invalid_argument("P10 batch sampler requires B=2..8");
+    static std::atomic<std::uint64_t> id{0};
     detail::forward::Encoder e(context, libraries, std::uint32_t(rows.size()),
-                               "p10.batch.sample");
+                               "p10.batch.sample." + std::to_string(++id));
     e.begin_stage("sample");
     const auto &get = [&](std::size_t i) -> const MetalBuffer & {
       return rows[std::min(i, rows.size() - 1)]->batch_logits_buffer();
@@ -3536,69 +3544,33 @@ public:
       }
     }
 
+    lazy_secondary_slots =
+        (options.max_concurrency > 1) && !detail::q4_s10_6d_lazy_slots_disabled();
+    lazy_slot_cfg = LazyExtraSlotConfig{
+        .max_context = max_context,
+        .any_speculative = any_speculative,
+        .enable_flash_nax_prefill = enable_flash_nax_prefill,
+        .enable_gpu_verify = enable_gpu_verify,
+        .pld_needs_verifier = pld_needs_verifier,
+        .coupled = coupled,
+        .lin_policy = lin_policy,
+        .attn_policy = attn_policy,
+        .secondary_prefill_opts = secondary_prefill_opts,
+        .target_rotation_basis_path = slot_target_rotation_basis_path,
+        .mtp_kv_dtype = mtp_kv_dtype,
+        .mtp_decoupled_kv_pool = mtp_decoupled_kv_pool,
+        .prime_prefix_leases = false,
+        .prime_lease_count = 40U,
+    };
+    extra_slots.resize(
+        std::size_t(options.max_concurrency > 1 ? options.max_concurrency - 1 : 0));
+
     std::int64_t extra_prog_ctx_delta = 0;
     std::int64_t extra_draft_ctx_delta = 0;
-    for (int index = 1; index < options.max_concurrency; ++index) {
-      auto &slot = extra_slots.emplace_back();
-      const std::uint64_t c0 = context.context_allocated_bytes();
-      slot.program = std::make_unique<QwenForward>(
-          context, weights, layers, config, max_context, slot_libraries,
-          slot_draft_config.target_layer_ids, false, any_speculative,
-          slot_short_routes, slot_route_override, slot_attention_split,
-          slot_batch_enabled, slot_moe_override, lin_policy, sampling_contract,
-          attn_policy, false, slot_kv_dtype, program.get(),
-          enable_flash_nax_prefill, 0U, merged_lora, bypass_lora,
-          secondary_prefill_opts,
-          engram_external_weights.valid() ? &engram_external_weights : nullptr);
-      extra_prog_ctx_delta +=
-          std::int64_t(context.context_allocated_bytes()) - std::int64_t(c0);
-      if (slot_speculative) {
-        if (slot_gpu_verify)
-          slot.verifier = std::make_unique<TargetGpuVerifier>(
-              context, slot.program->verification_logits_buffer(),
-              std::uint32_t(config.vocab_size), slot_libraries,
-              sampling_contract);
-        const std::uint64_t dc0 = context.context_allocated_bytes();
-        slot.draft = std::make_unique<DFlashForward>(
-            context, draft_weights, slot_draft_config, max_context,
-            slot.program->embedding_weight(), slot.program->head_weight(),
-            slot.program->feature_history(), slot_draft_libraries,
-            slot_short_routes, lin_policy, sampling_contract,
-            slot_target_rotation_basis_path);
-        sync_draft_target_ring(*slot.draft, slot.program->feature_ring_rows());
-        extra_draft_ctx_delta +=
-            std::int64_t(context.context_allocated_bytes()) - std::int64_t(dc0);
-      } else if (slot_mtp_enabled) {
-        if (slot_gpu_verify) {
-          slot.verifier = std::make_unique<TargetGpuVerifier>(
-              context, slot.program->verification_logits_buffer(),
-              std::uint32_t(config.vocab_size), slot_libraries,
-              sampling_contract);
-        }
-        const MaterializedModel &active_mtp_weights =
-            mtp_external_weights.valid() ? mtp_external_weights : weights;
-        const std::optional<std::filesystem::path> slot_mtp_rotation_basis =
-            (artifact_summary.spinquant_r1 &&
-             (artifact_summary.spinquant_mtp_unrotated ||
-              mtp_external_weights.valid()))
-                ? slot_target_rotation_basis_path
-                : std::nullopt;
-        slot.mtp = std::make_unique<MtpForward>(
-            context, active_mtp_weights, config, max_context,
-            slot.program->embedding_weight(), slot.program->head_weight(),
-            slot.program->final_norm_weight(),
-            slot.program->trunk_hidden_buffer(),
-            slot.program->normalization_weight_offset(), slot_libraries,
-            slot_short_routes, lin_policy, sampling_contract, mtp_kv_dtype,
-            &layers, &weights, &program->trunk_hidden_buffer(),
-            mtp_shared_kv_pages != 0U ? mtp.get() : nullptr, 0U,
-            slot_mtp_rotation_basis, rope_scaling_config,
-            mtp_decoupled_kv_pool);
-      } else if (pld_needs_verifier && slot_gpu_verify) {
-        slot.verifier = std::make_unique<TargetGpuVerifier>(
-            context, slot.program->verification_logits_buffer(),
-            std::uint32_t(config.vocab_size), slot_libraries,
-            sampling_contract);
+    if (!lazy_secondary_slots) {
+      for (int index = 1; index < options.max_concurrency; ++index) {
+        init_secondary_slot_core_locked(std::size_t(index), &extra_prog_ctx_delta,
+                                        &extra_draft_ctx_delta);
       }
     }
     log_uma_snap("extra_slots_1..N", context, audit_prev_ctx,
@@ -3606,9 +3578,10 @@ public:
     if (dump_uma_breakdown_enabled()) {
       std::fprintf(stderr,
                    "[UMA_AUDIT]   extra_slots breakdown: program=%.3f GiB "
-                   "draft=%.3f GiB\n",
+                   "draft=%.3f GiB (lazy=%d)\n",
                    double(extra_prog_ctx_delta) / double(1ULL << 30),
-                   double(extra_draft_ctx_delta) / double(1ULL << 30));
+                   double(extra_draft_ctx_delta) / double(1ULL << 30),
+                   int(lazy_secondary_slots));
       if (!extra_slots.empty() && extra_slots.front().program != nullptr) {
         log_uma_top_buffers(
             "extra_slot[1]", extra_slots.front().program->memory_plan(), 15U);
@@ -3636,53 +3609,8 @@ public:
             slot_draft_libraries / "omlx_m5_dflash_forward.metallib")) {
       slot_spec_bridges.resize(std::size_t(options.max_concurrency));
       for (std::size_t s = 0; s < slot_spec_bridges.size(); ++s) {
-        auto *df = draft_at(s);
-        auto *vf = verifier_at(s);
-        if (df == nullptr || vf == nullptr || !vf->can_enqueue_select(true))
-          continue;
-        const auto df_hb = df->handoff_buffers();
-        const auto vf_hb = vf->handoff_buffers();
-        const auto &q_toks = program_at(s).token_ids_buffer();
-        if (!df_hb.sel_tokens || !df_hb.sel_ids || !df_hb.sel_probs ||
-            !df_hb.sel_fallback || !vf_hb.proposal_tokens ||
-            !vf_hb.proposal_ids || !vf_hb.proposal_q)
-          continue;
-        SpecBridgeProfile sb;
-        sb.selector_top_k = df_hb.selector_top_k;
-        sb.max_proposal_k = vf_hb.max_proposal_k;
-        detail::forward::Encoder e(
-            context, slot_draft_libraries, 1U,
-            "dflash.to.verify.handoff.s" + std::to_string(s) + ".v" +
-                std::to_string(config.vocab_size));
-        e.begin_stage("draft_to_verify_handoff");
-        const DraftToVerifyHandoffParamsHost init_p{
-            .vocab = std::uint32_t(config.vocab_size),
-            .selector_top_k = sb.selector_top_k,
-            .max_proposal_k = sb.max_proposal_k};
-        const auto init_raw = std::as_bytes(std::span(&init_p, 1));
-        auto &d = e.emit(
-            "dflash_forward", "omlx_m5_draft_to_verify_handoff",
-            {.width = 32U}, {.width = 32U},
-            {detail::forward::Ref{df_hb.sel_tokens, 0ULL,
-                                  df_hb.sel_tokens->size()},
-             detail::forward::Ref{df_hb.sel_ids, 0ULL, df_hb.sel_ids->size()},
-             detail::forward::Ref{df_hb.sel_probs, 0ULL,
-                                  df_hb.sel_probs->size()},
-             detail::forward::Ref{df_hb.sel_fallback, 0ULL,
-                                  df_hb.sel_fallback->size()},
-             detail::forward::Ref{&q_toks, 0ULL, q_toks.size()},
-             detail::forward::Ref{vf_hb.proposal_tokens, 0ULL,
-                                  vf_hb.proposal_tokens->size()},
-             detail::forward::Ref{vf_hb.proposal_ids, 0ULL,
-                                  vf_hb.proposal_ids->size()},
-             detail::forward::Ref{vf_hb.proposal_q, 0ULL,
-                                  vf_hb.proposal_q->size()}});
-        sb.params_offset = e.dynamic(
-            d, 8U, std::vector<std::byte>(init_raw.begin(), init_raw.end()));
-        sb.profile = e.finish(true);
-        if (sb.profile.icb.has_value()) {
-          slot_spec_bridges[s] = std::move(sb);
-        }
+        if (slot_initialized(s))
+          init_slot_spec_bridge_locked(s);
       }
     }
 
@@ -3693,175 +3621,8 @@ public:
       slot_tree_bridges.resize(std::size_t(options.max_concurrency));
       std::size_t tree_ready_slots = 0U;
       for (std::size_t s = 0; s < slot_tree_bridges.size(); ++s) {
-        auto &qw = program_at(s);
-        auto *df = draft_at(s);
-        auto *vf = verifier_at(s);
-        if (!qw.supports_tree_verify() || df == nullptr ||
-            !df->supports_tree_draft() || vf == nullptr)
-          continue;
-        const auto df_hb = df->handoff_buffers();
-        const auto q_hb = qw.tree_handoff_buffers();
-        if (!df_hb.sel_ids || !df_hb.sel_scores || !df_hb.sel_projected ||
-            !df_hb.predecessor_codebook || !df_hb.successor_codebook ||
-            !q_hb.tokens || !q_hb.tree_rows || !q_hb.rope_positions ||
-            !q_hb.kv_positions || !q_hb.accepted_path ||
-            df_hb.selector_rank == 0 || df_hb.selector_top_k == 0)
-          continue;
-        const bool is_q4 = qw.supports_q4_deferred_tree();
-        SlotTreeBridge tb;
-        tb.is_q4_tree = is_q4;
-        tb.selector_rank = df_hb.selector_rank;
-        tb.selector_top_k = df_hb.selector_top_k;
-        const std::uint32_t max_draft_rows = std::clamp<std::uint32_t>(
-            std::uint32_t(df_hb.sel_ids->size() /
-                          (std::max<std::uint64_t>(1ULL, tb.selector_top_k) *
-                           4ULL)),
-            8U, 16U);
-        tb.draft_width = max_draft_rows;
-        tb.edge_energies = std::make_unique<MetalBuffer>(
-            context.make_buffer(15ULL * 16ULL * 16ULL * 4ULL));
-        tb.edge_energies->zero();
-
-        if (is_q4) {
-          tb.tree_obs = std::make_unique<MetalBuffer>(
-              context.make_buffer(16ULL * sizeof(Qwen4TreeNodeObs)));
-          tb.tree_obs->zero();
-          tb.tree_cand_ids =
-              std::make_unique<MetalBuffer>(context.make_buffer(320ULL * 4ULL));
-          tb.tree_cand_ids->zero();
-          tb.tree_cand_q =
-              std::make_unique<MetalBuffer>(context.make_buffer(320ULL * 4ULL));
-          tb.tree_cand_q->zero();
-          tb.suffix_tokens =
-              std::make_unique<MetalBuffer>(context.make_buffer(16ULL * 4ULL));
-          tb.suffix_tokens->zero();
-          tb.suffix_scores =
-              std::make_unique<MetalBuffer>(context.make_buffer(64ULL * 4ULL));
-          tb.suffix_scores->zero();
-          vf->bind_q4_tree_inputs(q_hb.tokens, q_hb.tree_rows, tb.tree_obs.get(),
-                                  tb.tree_cand_ids.get(), tb.tree_cand_q.get(),
-                                  q_hb.accepted_path);
-          if (!vf->can_enqueue_q4_tree_select(true))
-            continue;
-        } else {
-          vf->bind_tree_inputs(q_hb.tokens, q_hb.tree_rows, q_hb.accepted_path);
-          if (!vf->can_enqueue_tree_select(true))
-            continue;
-        }
-        const auto vf_hb = vf->tree_handoff_buffers();
-        if (!vf_hb.sample_rows || !vf_hb.tree_meta)
-          continue;
-        if (is_q4 && !q4_s10_r7_draft_ahead_disabled() &&
-            vf_hb.meta != nullptr && vf_hb.licensed != nullptr &&
-            q_hb.verify_features != nullptr && q_hb.accepted_path != nullptr) {
-          df->bind_q4_tree_draft_ahead(DFlashTreeAheadInputs{
-              .verifier_meta = vf_hb.meta,
-              .verifier_licensed = vf_hb.licensed,
-              .accepted_path_slots = q_hb.accepted_path,
-              .verify_features = q_hb.verify_features,
-              .verify_features_offset = q_hb.verify_features_offset,
-              .verify_features_bytes = q_hb.verify_features_bytes,
-              .verify_max_rows = 16U,
-          });
-        }
-
-        detail::forward::Encoder e(
-            context, slot_draft_libraries, 16U,
-            std::string(is_q4 ? "dflash.q4.hybrid.tree16.s"
-                              : "dflash.hybrid.tree16.s") +
-                std::to_string(s) + ".w" +
-                std::to_string(max_draft_rows) + ".k" +
-                std::to_string(tb.selector_top_k) + ".v" +
-                std::to_string(config.vocab_size));
-        e.begin_stage("selector_tree_edges");
-        const SelectorTreeEdgesParamsHost init_ep{
-            .vocab = std::uint32_t(config.vocab_size),
-            .rank = tb.selector_rank,
-            .top_k = tb.selector_top_k,
-            .width = max_draft_rows,
-        };
-        const auto ep_raw = std::as_bytes(std::span(&init_ep, 1));
-        auto &ed = e.emit(
-            "dflash_forward", "omlx_m5_selector_tree_edges",
-            {.width = 256ULL,
-             .height = std::uint64_t(max_draft_rows - 1U) * 16ULL},
-            {.width = 256ULL},
-            {detail::forward::Ref{df_hb.sel_ids, 0ULL, df_hb.sel_ids->size()},
-             detail::forward::Ref{df_hb.sel_scores, 0ULL,
-                                  df_hb.sel_scores->size()},
-             detail::forward::Ref{df_hb.sel_projected, 0ULL,
-                                  df_hb.sel_projected->size()},
-             detail::forward::Ref{df_hb.predecessor_codebook,
-                                  df_hb.predecessor_offset,
-                                  df_hb.predecessor_bytes},
-             detail::forward::Ref{df_hb.successor_codebook,
-                                  df_hb.successor_offset,
-                                  df_hb.successor_bytes},
-             detail::forward::Ref{tb.edge_energies.get(), 0ULL,
-                                  tb.edge_energies->size()}});
-        tb.edges_params_offset = e.dynamic(
-            ed, 6U, std::vector<std::byte>(ep_raw.begin(), ep_raw.end()));
-
-        if (is_q4) {
-          e.begin_stage("q4_build_hybrid_tree16");
-          const Qwen4HybridTreeBuildParams init_bp{};
-          const auto bp_raw = std::as_bytes(std::span(&init_bp, 1));
-          auto &bt = e.emit(
-              "dflash_forward", "omlx_m5_q4_build_hybrid_tree16",
-              {.width = 32ULL, .height = 1ULL}, {.width = 32ULL},
-              {detail::forward::Ref{df_hb.sel_ids, 0ULL, df_hb.sel_ids->size()},
-               detail::forward::Ref{df_hb.sel_scores, 0ULL,
-                                    df_hb.sel_scores->size()},
-               detail::forward::Ref{tb.edge_energies.get(), 0ULL,
-                                    tb.edge_energies->size()},
-               detail::forward::Ref{tb.suffix_tokens.get(), 0ULL,
-                                    tb.suffix_tokens->size()},
-               detail::forward::Ref{tb.suffix_scores.get(), 0ULL,
-                                    tb.suffix_scores->size()},
-               detail::forward::Ref{q_hb.tokens, 0ULL, q_hb.tokens->size()},
-               detail::forward::Ref{q_hb.tree_rows, 0ULL,
-                                    q_hb.tree_rows->size()},
-               detail::forward::Ref{vf_hb.tree_meta, 0ULL,
-                                    vf_hb.tree_meta->size()},
-               detail::forward::Ref{tb.tree_obs.get(), 0ULL,
-                                    tb.tree_obs->size()},
-               detail::forward::Ref{vf_hb.sample_rows, 0ULL,
-                                    vf_hb.sample_rows->size()},
-               detail::forward::Ref{tb.tree_cand_ids.get(), 0ULL,
-                                    tb.tree_cand_ids->size()},
-               detail::forward::Ref{tb.tree_cand_q.get(), 0ULL,
-                                    tb.tree_cand_q->size()}});
-          tb.build_params_offset = e.dynamic(
-              bt, 12U, std::vector<std::byte>(bp_raw.begin(), bp_raw.end()));
-        } else {
-          e.begin_stage("selector_build_hybrid_tree16");
-          const HybridTreeBuildParams init_bp{};
-          const auto bp_raw = std::as_bytes(std::span(&init_bp, 1));
-          auto &bt = e.emit(
-              "dflash_forward", "omlx_m5_selector_build_hybrid_tree16",
-              {.width = 32ULL, .height = 1ULL}, {.width = 32ULL},
-              {detail::forward::Ref{df_hb.sel_ids, 0ULL, df_hb.sel_ids->size()},
-               detail::forward::Ref{tb.edge_energies.get(), 0ULL,
-                                    tb.edge_energies->size()},
-               detail::forward::Ref{q_hb.tokens, 0ULL, q_hb.tokens->size()},
-               detail::forward::Ref{q_hb.tree_rows, 0ULL,
-                                    q_hb.tree_rows->size()},
-               detail::forward::Ref{q_hb.rope_positions, 0ULL,
-                                    q_hb.rope_positions->size()},
-               detail::forward::Ref{q_hb.kv_positions, 0ULL,
-                                    q_hb.kv_positions->size()},
-               detail::forward::Ref{vf_hb.sample_rows, 0ULL,
-                                    vf_hb.sample_rows->size()},
-               detail::forward::Ref{vf_hb.tree_meta, 0ULL,
-                                    vf_hb.tree_meta->size()}});
-          tb.build_params_offset = e.dynamic(
-              bt, 8U, std::vector<std::byte>(bp_raw.begin(), bp_raw.end()));
-        }
-        tb.profile = e.finish(true);
-        if (tb.profile.icb.has_value()) {
-          slot_tree_bridges[s] = std::move(tb);
+        if (slot_initialized(s) && init_slot_tree_bridge_locked(s))
           ++tree_ready_slots;
-        }
       }
       if (tree_ready_slots > 0U) {
         std::fprintf(stderr,
@@ -3965,8 +3726,10 @@ public:
     append_kv_accel_execution_identity_fields(options, execution_fields);
     append_rope_scaling_execution_identity_fields(options, execution_fields);
     execution_identity = execution_identity_digest(execution_fields);
-    for (std::size_t index = 0; index < occupied.size(); ++index)
-      program_at(index).bind_execution_identity(execution_identity);
+    for (std::size_t index = 0; index < occupied.size(); ++index) {
+      if (slot_initialized(index))
+        program_at(index).bind_execution_identity(execution_identity);
+    }
 
     {
       ExecutionIdentityFields nvme_fields = execution_fields;
@@ -4056,9 +3819,12 @@ public:
            context.capabilities().recommended_working_set_bytes >=
                (48ULL << 30));
       if (!prime_disabled && (prime_forced_on || prime_default_on)) {
+        lazy_slot_cfg.prime_prefix_leases = true;
         constexpr std::size_t kDefaultPrimedLeasesPerSlot = 40U;
         std::size_t reserved_bytes = 0;
         for (std::size_t slot = 0; slot < occupied.size(); ++slot) {
+          if (!slot_initialized(slot))
+            continue;
           if (auto *pool = program_at(slot).kv_page_pool())
             reserved_bytes +=
                 pool->prime_prefix_lease_storage(kDefaultPrimedLeasesPerSlot);
@@ -4080,21 +3846,8 @@ public:
             slot_libraries);
       }
     }
-    if (slot_batch_enabled) {
-      std::vector<QwenForward *> rows;
-      rows.reserve(occupied.size());
-      for (std::size_t i = 0; i < occupied.size(); ++i)
-        rows.push_back(&program_at(i));
-      if (coupled) {
-        coupled_batch_sampler = std::make_unique<CoupledBatchSampler>(
-            context, rows, slot_libraries);
-        if (shared_head_enabled)
-          shared_head = std::make_unique<SharedHeadProjection>(context, rows,
-                                                               slot_libraries);
-      } else {
-        batch_sampler = std::make_unique<NativeBatchSampler>(
-            context, rows, slot_libraries, max_context);
-      }
+    if (slot_batch_enabled && !lazy_secondary_slots) {
+      refresh_batch_samplers_locked();
     }
 
     spec_controller = AdaptiveSpecController(SpecControllerConfig{
@@ -4268,6 +4021,406 @@ public:
     std::unique_ptr<MtpForward> mtp;
     std::unique_ptr<TargetGpuVerifier> verifier;
   };
+  struct LazyExtraSlotConfig {
+    std::uint32_t max_context = 0U;
+    bool any_speculative = false;
+    bool enable_flash_nax_prefill = false;
+    bool enable_gpu_verify = false;
+    bool pld_needs_verifier = false;
+    bool coupled = false;
+    LinearNumericPolicy lin_policy = LinearNumericPolicy::Legacy;
+    AttentionNumericPolicy attn_policy = AttentionNumericPolicy::Legacy;
+    QwenPrefillOptions secondary_prefill_opts{};
+    std::optional<std::filesystem::path> target_rotation_basis_path;
+    std::string mtp_kv_dtype = "bf16";
+    bool mtp_decoupled_kv_pool = false;
+    bool prime_prefix_leases = false;
+    std::size_t prime_lease_count = 40U;
+  };
+  [[nodiscard]] bool slot_initialized(std::size_t index) const noexcept {
+    if (index == 0U) {
+      return program != nullptr;
+    }
+    return (index - 1U) < extra_slots.size() &&
+           extra_slots[index - 1U].program != nullptr;
+  }
+  void init_secondary_slot_core_locked(
+      std::size_t index, std::int64_t *prog_ctx_delta = nullptr,
+      std::int64_t *draft_ctx_delta = nullptr) {
+    if (index == 0U || (index - 1U) >= extra_slots.size() ||
+        extra_slots[index - 1U].program != nullptr) {
+      return;
+    }
+    auto &slot = extra_slots[index - 1U];
+    const std::uint64_t c0 = context.context_allocated_bytes();
+    slot.program = std::make_unique<QwenForward>(
+        context, weights, layers, config, lazy_slot_cfg.max_context,
+        slot_libraries, slot_draft_config.target_layer_ids, false,
+        lazy_slot_cfg.any_speculative, slot_short_routes, slot_route_override,
+        slot_attention_split, slot_batch_enabled, slot_moe_override,
+        lazy_slot_cfg.lin_policy, sampling_contract, lazy_slot_cfg.attn_policy,
+        false, slot_kv_dtype, program.get(),
+        lazy_slot_cfg.enable_flash_nax_prefill, 0U, merged_lora, bypass_lora,
+        lazy_slot_cfg.secondary_prefill_opts,
+        engram_external_weights.valid() ? &engram_external_weights : nullptr);
+    if (prog_ctx_delta != nullptr) {
+      *prog_ctx_delta +=
+          std::int64_t(context.context_allocated_bytes()) - std::int64_t(c0);
+    }
+    if (slot_speculative) {
+      if (slot_gpu_verify) {
+        slot.verifier = std::make_unique<TargetGpuVerifier>(
+            context, slot.program->verification_logits_buffer(),
+            std::uint32_t(config.vocab_size), slot_libraries,
+            sampling_contract);
+      }
+      const std::uint64_t dc0 = context.context_allocated_bytes();
+      slot.draft = std::make_unique<DFlashForward>(
+          context, draft_weights, slot_draft_config, lazy_slot_cfg.max_context,
+          slot.program->embedding_weight(), slot.program->head_weight(),
+          slot.program->feature_history(), slot_draft_libraries,
+          slot_short_routes, lazy_slot_cfg.lin_policy, sampling_contract,
+          lazy_slot_cfg.target_rotation_basis_path);
+      sync_draft_target_ring(*slot.draft, slot.program->feature_ring_rows());
+      if (draft_ctx_delta != nullptr) {
+        *draft_ctx_delta +=
+            std::int64_t(context.context_allocated_bytes()) - std::int64_t(dc0);
+      }
+    } else if (slot_mtp_enabled) {
+      if (slot_gpu_verify) {
+        slot.verifier = std::make_unique<TargetGpuVerifier>(
+            context, slot.program->verification_logits_buffer(),
+            std::uint32_t(config.vocab_size), slot_libraries,
+            sampling_contract);
+      }
+      const MaterializedModel &active_mtp_weights =
+          mtp_external_weights.valid() ? mtp_external_weights : weights;
+      const std::optional<std::filesystem::path> slot_mtp_rotation_basis =
+          (artifact_summary.spinquant_r1 &&
+           (artifact_summary.spinquant_mtp_unrotated ||
+            mtp_external_weights.valid()))
+              ? lazy_slot_cfg.target_rotation_basis_path
+              : std::nullopt;
+      slot.mtp = std::make_unique<MtpForward>(
+          context, active_mtp_weights, config, lazy_slot_cfg.max_context,
+          slot.program->embedding_weight(), slot.program->head_weight(),
+          slot.program->final_norm_weight(),
+          slot.program->trunk_hidden_buffer(),
+          slot.program->normalization_weight_offset(), slot_libraries,
+          slot_short_routes, lazy_slot_cfg.lin_policy, sampling_contract,
+          lazy_slot_cfg.mtp_kv_dtype, &layers, &weights,
+          &program->trunk_hidden_buffer(),
+          mtp_shared_kv_pages != 0U ? mtp.get() : nullptr, 0U,
+          slot_mtp_rotation_basis, rope_scaling_config,
+          lazy_slot_cfg.mtp_decoupled_kv_pool);
+      if (mtp_shared_kv_pages != 0U && slot.mtp && mtp_kv_reclaimer_fn) {
+        slot.mtp->set_kv_reclaimer(mtp_kv_reclaimer_fn);
+      }
+    } else if (lazy_slot_cfg.pld_needs_verifier && slot_gpu_verify) {
+      slot.verifier = std::make_unique<TargetGpuVerifier>(
+          context, slot.program->verification_logits_buffer(),
+          std::uint32_t(config.vocab_size), slot_libraries, sampling_contract);
+    }
+  }
+  void init_slot_spec_bridge_locked(std::size_t s) {
+    if (s >= slot_spec_bridges.size() || slot_spec_bridges[s].has_value() ||
+        !slot_initialized(s)) {
+      return;
+    }
+    auto *df = draft_at(s);
+    auto *vf = verifier_at(s);
+    if (df == nullptr || vf == nullptr || !vf->can_enqueue_select(true))
+      return;
+    const auto df_hb = df->handoff_buffers();
+    const auto vf_hb = vf->handoff_buffers();
+    const auto &q_toks = program_at(s).token_ids_buffer();
+    if (!df_hb.sel_tokens || !df_hb.sel_ids || !df_hb.sel_probs ||
+        !df_hb.sel_fallback || !vf_hb.proposal_tokens ||
+        !vf_hb.proposal_ids || !vf_hb.proposal_q)
+      return;
+    SpecBridgeProfile sb;
+    sb.selector_top_k = df_hb.selector_top_k;
+    sb.max_proposal_k = vf_hb.max_proposal_k;
+    detail::forward::Encoder e(
+        context, slot_draft_libraries, 1U,
+        "dflash.to.verify.handoff.s" + std::to_string(s) + ".v" +
+            std::to_string(config.vocab_size));
+    e.begin_stage("draft_to_verify_handoff");
+    const DraftToVerifyHandoffParamsHost init_p{
+        .vocab = std::uint32_t(config.vocab_size),
+        .selector_top_k = sb.selector_top_k,
+        .max_proposal_k = sb.max_proposal_k};
+    const auto init_raw = std::as_bytes(std::span(&init_p, 1));
+    auto &d = e.emit(
+        "dflash_forward", "omlx_m5_draft_to_verify_handoff",
+        {.width = 32U}, {.width = 32U},
+        {detail::forward::Ref{df_hb.sel_tokens, 0ULL, df_hb.sel_tokens->size()},
+         detail::forward::Ref{df_hb.sel_ids, 0ULL, df_hb.sel_ids->size()},
+         detail::forward::Ref{df_hb.sel_probs, 0ULL, df_hb.sel_probs->size()},
+         detail::forward::Ref{df_hb.sel_fallback, 0ULL,
+                              df_hb.sel_fallback->size()},
+         detail::forward::Ref{&q_toks, 0ULL, q_toks.size()},
+         detail::forward::Ref{vf_hb.proposal_tokens, 0ULL,
+                              vf_hb.proposal_tokens->size()},
+         detail::forward::Ref{vf_hb.proposal_ids, 0ULL,
+                              vf_hb.proposal_ids->size()},
+         detail::forward::Ref{vf_hb.proposal_q, 0ULL,
+                              vf_hb.proposal_q->size()}});
+    sb.params_offset = e.dynamic(
+        d, 8U, std::vector<std::byte>(init_raw.begin(), init_raw.end()));
+    sb.profile = e.finish(true);
+    if (sb.profile.icb.has_value()) {
+      slot_spec_bridges[s] = std::move(sb);
+    }
+  }
+  bool init_slot_tree_bridge_locked(std::size_t s) {
+    if (s >= slot_tree_bridges.size() || !slot_initialized(s)) {
+      return false;
+    }
+    if (slot_tree_bridges[s].has_value()) {
+      return true;
+    }
+    auto &qw = program_at(s);
+    auto *df = draft_at(s);
+    auto *vf = verifier_at(s);
+    if (!qw.supports_tree_verify() || df == nullptr ||
+        !df->supports_tree_draft() || vf == nullptr)
+      return false;
+    const auto df_hb = df->handoff_buffers();
+    const auto q_hb = qw.tree_handoff_buffers();
+    if (!df_hb.sel_ids || !df_hb.sel_scores || !df_hb.sel_projected ||
+        !df_hb.predecessor_codebook || !df_hb.successor_codebook ||
+        !q_hb.tokens || !q_hb.tree_rows || !q_hb.rope_positions ||
+        !q_hb.kv_positions || !q_hb.accepted_path ||
+        df_hb.selector_rank == 0 || df_hb.selector_top_k == 0)
+      return false;
+    const bool is_q4 = qw.supports_q4_deferred_tree();
+    SlotTreeBridge tb;
+    tb.is_q4_tree = is_q4;
+    tb.selector_rank = df_hb.selector_rank;
+    tb.selector_top_k = df_hb.selector_top_k;
+    const std::uint32_t max_draft_rows = std::clamp<std::uint32_t>(
+        std::uint32_t(df_hb.sel_ids->size() /
+                      (std::max<std::uint64_t>(1ULL, tb.selector_top_k) *
+                       4ULL)),
+        8U, 16U);
+    tb.draft_width = max_draft_rows;
+    tb.edge_energies = std::make_unique<MetalBuffer>(
+        context.make_buffer(15ULL * 16ULL * 16ULL * 4ULL));
+    tb.edge_energies->zero();
+
+    if (is_q4) {
+      tb.tree_obs = std::make_unique<MetalBuffer>(
+          context.make_buffer(16ULL * sizeof(Qwen4TreeNodeObs)));
+      tb.tree_obs->zero();
+      tb.tree_cand_ids =
+          std::make_unique<MetalBuffer>(context.make_buffer(320ULL * 4ULL));
+      tb.tree_cand_ids->zero();
+      tb.tree_cand_q =
+          std::make_unique<MetalBuffer>(context.make_buffer(320ULL * 4ULL));
+      tb.tree_cand_q->zero();
+      tb.suffix_tokens =
+          std::make_unique<MetalBuffer>(context.make_buffer(16ULL * 4ULL));
+      tb.suffix_tokens->zero();
+      tb.suffix_scores =
+          std::make_unique<MetalBuffer>(context.make_buffer(64ULL * 4ULL));
+      tb.suffix_scores->zero();
+      vf->bind_q4_tree_inputs(q_hb.tokens, q_hb.tree_rows, tb.tree_obs.get(),
+                              tb.tree_cand_ids.get(), tb.tree_cand_q.get(),
+                              q_hb.accepted_path);
+      if (!vf->can_enqueue_q4_tree_select(true))
+        return false;
+    } else {
+      vf->bind_tree_inputs(q_hb.tokens, q_hb.tree_rows, q_hb.accepted_path);
+      if (!vf->can_enqueue_tree_select(true))
+        return false;
+    }
+    const auto vf_hb = vf->tree_handoff_buffers();
+    if (!vf_hb.sample_rows || !vf_hb.tree_meta)
+      return false;
+    if (is_q4 && !q4_s10_r7_draft_ahead_disabled() &&
+        vf_hb.meta != nullptr && vf_hb.licensed != nullptr &&
+        q_hb.verify_features != nullptr && q_hb.accepted_path != nullptr) {
+      df->bind_q4_tree_draft_ahead(DFlashTreeAheadInputs{
+          .verifier_meta = vf_hb.meta,
+          .verifier_licensed = vf_hb.licensed,
+          .accepted_path_slots = q_hb.accepted_path,
+          .verify_features = q_hb.verify_features,
+          .verify_features_offset = q_hb.verify_features_offset,
+          .verify_features_bytes = q_hb.verify_features_bytes,
+          .verify_max_rows = 16U,
+      });
+    }
+
+    detail::forward::Encoder e(
+        context, slot_draft_libraries, 16U,
+        std::string(is_q4 ? "dflash.q4.hybrid.tree16.s"
+                          : "dflash.hybrid.tree16.s") +
+            std::to_string(s) + ".w" +
+            std::to_string(max_draft_rows) + ".k" +
+            std::to_string(tb.selector_top_k) + ".v" +
+            std::to_string(config.vocab_size));
+    e.begin_stage("selector_tree_edges");
+    const SelectorTreeEdgesParamsHost init_ep{
+        .vocab = std::uint32_t(config.vocab_size),
+        .rank = tb.selector_rank,
+        .top_k = tb.selector_top_k,
+        .width = max_draft_rows,
+    };
+    const auto ep_raw = std::as_bytes(std::span(&init_ep, 1));
+    auto &ed = e.emit(
+        "dflash_forward", "omlx_m5_selector_tree_edges",
+        {.width = 256ULL,
+         .height = std::uint64_t(max_draft_rows - 1U) * 16ULL},
+        {.width = 256ULL},
+        {detail::forward::Ref{df_hb.sel_ids, 0ULL, df_hb.sel_ids->size()},
+         detail::forward::Ref{df_hb.sel_scores, 0ULL, df_hb.sel_scores->size()},
+         detail::forward::Ref{df_hb.sel_projected, 0ULL,
+                              df_hb.sel_projected->size()},
+         detail::forward::Ref{df_hb.predecessor_codebook,
+                              df_hb.predecessor_offset,
+                              df_hb.predecessor_bytes},
+         detail::forward::Ref{df_hb.successor_codebook, df_hb.successor_offset,
+                              df_hb.successor_bytes},
+         detail::forward::Ref{tb.edge_energies.get(), 0ULL,
+                              tb.edge_energies->size()}});
+    tb.edges_params_offset = e.dynamic(
+        ed, 6U, std::vector<std::byte>(ep_raw.begin(), ep_raw.end()));
+
+    if (is_q4) {
+      e.begin_stage("q4_build_hybrid_tree16");
+      const Qwen4HybridTreeBuildParams init_bp{};
+      const auto bp_raw = std::as_bytes(std::span(&init_bp, 1));
+      auto &bt = e.emit(
+          "dflash_forward", "omlx_m5_q4_build_hybrid_tree16",
+          {.width = 32ULL, .height = 1ULL}, {.width = 32ULL},
+          {detail::forward::Ref{df_hb.sel_ids, 0ULL, df_hb.sel_ids->size()},
+           detail::forward::Ref{df_hb.sel_scores, 0ULL,
+                                df_hb.sel_scores->size()},
+           detail::forward::Ref{tb.edge_energies.get(), 0ULL,
+                                tb.edge_energies->size()},
+           detail::forward::Ref{tb.suffix_tokens.get(), 0ULL,
+                                tb.suffix_tokens->size()},
+           detail::forward::Ref{tb.suffix_scores.get(), 0ULL,
+                                tb.suffix_scores->size()},
+           detail::forward::Ref{q_hb.tokens, 0ULL, q_hb.tokens->size()},
+           detail::forward::Ref{q_hb.tree_rows, 0ULL, q_hb.tree_rows->size()},
+           detail::forward::Ref{vf_hb.tree_meta, 0ULL, vf_hb.tree_meta->size()},
+           detail::forward::Ref{tb.tree_obs.get(), 0ULL, tb.tree_obs->size()},
+           detail::forward::Ref{vf_hb.sample_rows, 0ULL,
+                                vf_hb.sample_rows->size()},
+           detail::forward::Ref{tb.tree_cand_ids.get(), 0ULL,
+                                tb.tree_cand_ids->size()},
+           detail::forward::Ref{tb.tree_cand_q.get(), 0ULL,
+                                tb.tree_cand_q->size()}});
+      tb.build_params_offset = e.dynamic(
+          bt, 12U, std::vector<std::byte>(bp_raw.begin(), bp_raw.end()));
+    } else {
+      e.begin_stage("selector_build_hybrid_tree16");
+      const HybridTreeBuildParams init_bp{};
+      const auto bp_raw = std::as_bytes(std::span(&init_bp, 1));
+      auto &bt = e.emit(
+          "dflash_forward", "omlx_m5_selector_build_hybrid_tree16",
+          {.width = 32ULL, .height = 1ULL}, {.width = 32ULL},
+          {detail::forward::Ref{df_hb.sel_ids, 0ULL, df_hb.sel_ids->size()},
+           detail::forward::Ref{tb.edge_energies.get(), 0ULL,
+                                tb.edge_energies->size()},
+           detail::forward::Ref{q_hb.tokens, 0ULL, q_hb.tokens->size()},
+           detail::forward::Ref{q_hb.tree_rows, 0ULL, q_hb.tree_rows->size()},
+           detail::forward::Ref{q_hb.rope_positions, 0ULL,
+                                q_hb.rope_positions->size()},
+           detail::forward::Ref{q_hb.kv_positions, 0ULL,
+                                q_hb.kv_positions->size()},
+           detail::forward::Ref{vf_hb.sample_rows, 0ULL,
+                                vf_hb.sample_rows->size()},
+           detail::forward::Ref{vf_hb.tree_meta, 0ULL,
+                                vf_hb.tree_meta->size()}});
+      tb.build_params_offset = e.dynamic(
+          bt, 8U, std::vector<std::byte>(bp_raw.begin(), bp_raw.end()));
+    }
+    tb.profile = e.finish(true);
+    if (tb.profile.icb.has_value()) {
+      slot_tree_bridges[s] = std::move(tb);
+      return true;
+    }
+    return false;
+  }
+  void refresh_batch_samplers_locked() {
+    if (!slot_batch_enabled) {
+      return;
+    }
+    std::vector<QwenForward *> rows;
+    rows.reserve(occupied.size());
+    for (std::size_t i = 0; i < occupied.size(); ++i) {
+      rows.push_back(slot_initialized(i) ? &program_at(i) : program.get());
+    }
+    coupled_batch_sampler.reset();
+    shared_head.reset();
+    batch_sampler.reset();
+    if (lazy_slot_cfg.coupled) {
+      coupled_batch_sampler = std::make_unique<CoupledBatchSampler>(
+          context, rows, slot_libraries);
+      if (shared_head_enabled) {
+        shared_head = std::make_unique<SharedHeadProjection>(context, rows,
+                                                             slot_libraries);
+      }
+    } else {
+      batch_sampler = std::make_unique<NativeBatchSampler>(
+          context, rows, slot_libraries, lazy_slot_cfg.max_context);
+    }
+  }
+  void ensure_slot_initialized(std::size_t index) {
+    if (index == 0U || slot_initialized(index)) {
+      return;
+    }
+    std::scoped_lock init_lock(slot_init_mutex);
+    if (slot_initialized(index)) {
+      return;
+    }
+    try {
+      ensure_kv_awake_on_start();
+      init_secondary_slot_core_locked(index);
+      auto &slot = extra_slots.at(index - 1U);
+      if (slot.program) {
+        slot.program->bind_execution_identity(execution_identity);
+        if (lazy_slot_cfg.prime_prefix_leases) {
+          if (auto *pool = slot.program->kv_page_pool()) {
+            (void)pool->prime_prefix_lease_storage(
+                lazy_slot_cfg.prime_lease_count);
+          }
+        }
+        if (bypass_lora != nullptr) {
+          lora_buffer_bytes += slot.program->lora_scratch_bytes();
+        }
+      }
+      if (slot_speculative &&
+          context.capabilities().profile.compute_icb_eligible &&
+          std::filesystem::is_regular_file(
+              slot_draft_libraries / "omlx_m5_dflash_forward.metallib")) {
+        if (slot_spec_bridges.size() < occupied.size()) {
+          slot_spec_bridges.resize(occupied.size());
+        }
+        init_slot_spec_bridge_locked(index);
+        if (slot_tree_bridges.size() < occupied.size()) {
+          slot_tree_bridges.resize(occupied.size());
+        }
+        (void)init_slot_tree_bridge_locked(index);
+      }
+      refresh_batch_samplers_locked();
+      refresh_live_rigid_uma_bytes();
+    } catch (...) {
+      if ((index - 1U) < extra_slots.size()) {
+        extra_slots[index - 1U] = {};
+      }
+      if (index < slot_spec_bridges.size()) {
+        slot_spec_bridges[index].reset();
+      }
+      if (index < slot_tree_bridges.size()) {
+        slot_tree_bridges[index].reset();
+      }
+      throw;
+    }
+  }
   QwenForward &program_at(std::size_t index) {
     return index ? *extra_slots.at(index - 1).program : *program;
   }
@@ -4570,8 +4723,10 @@ public:
     try {
       if (program) {
         program->abort_verify();
-        for (std::size_t i = 1; i < occupied.size(); ++i)
-          program_at(i).abort_verify();
+        for (std::size_t i = 1; i < occupied.size(); ++i) {
+          if (slot_initialized(i))
+            program_at(i).abort_verify();
+        }
         std::scoped_lock lock(prefix_cache_mutex);
         static_cast<void>(prefix_cache.shutdown_for_teardown(
             [this](std::size_t s) -> QwenForward & { return program_at(s); },
@@ -4679,7 +4834,7 @@ public:
     scheduler.progress_owner_slot.reset();
     bool under_severe_pressure = false;
     for (std::size_t s = 0; s < occupied.size(); ++s) {
-      if (!occupied[s])
+      if (!occupied[s] || !slot_initialized(s))
         continue;
       if (const auto *pool = program_at(s).kv_page_pool()) {
         if (pool->physical_pages() > 0 &&
@@ -5213,7 +5368,8 @@ public:
       return;
     }
     for (std::size_t s = 0; s < occupied.size(); ++s) {
-      if (s == requester_slot || s >= slot_actkv_managers.size() ||
+      if (s == requester_slot || !slot_initialized(s) ||
+          s >= slot_actkv_managers.size() ||
           slot_actkv_managers[s] == nullptr) {
         continue;
       }
@@ -5297,6 +5453,9 @@ public:
       std::scoped_lock occ_lock(uma_reclaim_mutex);
       for (std::size_t s = 0; s < occupied.size() && freed_total < target_bytes;
            ++s) {
+        if (!slot_initialized(s)) {
+          continue;
+        }
         if (occupied[s] && !on_owner) {
           if (const auto *pool = program_at(s).kv_page_pool();
               pool != nullptr && pool->l1_parked_pages() > 0U) {
@@ -5530,7 +5689,11 @@ private:
   std::uint64_t effective_ws_limit_bytes = 0;
   bool slot_short_routes = false, slot_speculative = false,
        slot_mtp_enabled = false, slot_gpu_verify = false,
-       slot_attention_split = false, slot_batch_enabled = false;
+       slot_attention_split = false, slot_batch_enabled = false,
+       lazy_secondary_slots = false;
+  LazyExtraSlotConfig lazy_slot_cfg{};
+  std::function<bool()> mtp_kv_reclaimer_fn;
+  mutable std::mutex slot_init_mutex;
   std::atomic<bool> external_gpu_contended{false};
   std::vector<ExtraSlot> extra_slots;
   struct SlotMtpFrontierSnapshot {
@@ -13591,30 +13754,34 @@ NativeBackend::NativeBackend(const LoadOptions &options) : options_(options) {
       model_dir, artifact, libraries,
       static_cast<std::uint32_t>(options.max_context), options);
   if (ar_program_->mtp_shared_kv_pages != 0U) {
+    auto reclaimer = [this] {
+      bool evicted_any = false;
+      std::uint64_t pinned_after = 0;
+      {
+        std::scoped_lock cache_lock(ar_program_->prefix_cache_mutex);
+        evicted_any = ar_program_->prefix_cache.evict_for_mtp_page_pressure(
+            [this](std::size_t s) -> QwenForward & {
+              return ar_program_->program_at(s);
+            });
+        pinned_after = ar_program_->prefix_cache.pinned_count();
+        if (evicted_any) {
+          ar_program_->refresh_prefix_uma_accounting_locked();
+        }
+      }
+      if (!evicted_any) {
+        return false;
+      }
+      ar_program_->refresh_slot_kv_uma_accounting();
+      std::scoped_lock lock(stats_mutex_);
+      ++backend_stats_.prefix_evictions;
+      backend_stats_.prefix_pinned_entries = pinned_after;
+      return true;
+    };
+    ar_program_->mtp_kv_reclaimer_fn = reclaimer;
     for (std::size_t slot = 0; slot < ar_program_->occupied.size(); ++slot) {
-      ar_program_->mtp_at(slot)->set_kv_reclaimer([this] {
-        bool evicted_any = false;
-        std::uint64_t pinned_after = 0;
-        {
-          std::scoped_lock cache_lock(ar_program_->prefix_cache_mutex);
-          evicted_any = ar_program_->prefix_cache.evict_for_mtp_page_pressure(
-              [this](std::size_t s) -> QwenForward & {
-                return ar_program_->program_at(s);
-              });
-          pinned_after = ar_program_->prefix_cache.pinned_count();
-          if (evicted_any) {
-            ar_program_->refresh_prefix_uma_accounting_locked();
-          }
-        }
-        if (!evicted_any) {
-          return false;
-        }
-        ar_program_->refresh_slot_kv_uma_accounting();
-        std::scoped_lock lock(stats_mutex_);
-        ++backend_stats_.prefix_evictions;
-        backend_stats_.prefix_pinned_entries = pinned_after;
-        return true;
-      });
+      if (auto *ms = ar_program_->mtp_at(slot); ms != nullptr) {
+        ms->set_kv_reclaimer(reclaimer);
+      }
     }
   }
   if (options_.speculative.backend == SpeculativeBackend::dflash2) {
@@ -13999,27 +14166,49 @@ NativeBackend::start(SubmitRequest request,
       }
     }
     if (slot >= num_slots && num_slots >= 2U) {
-      std::size_t non_main_slot = num_slots;
-      std::uint64_t oldest_non_main_tick = UINT64_MAX;
-      std::size_t any_secondary_slot = num_slots;
-      std::uint64_t oldest_secondary_tick = UINT64_MAX;
-      for (std::size_t s = num_slots; s-- > 1U;) {
+      // Stage 6D-A: prefer already-initialized idle secondary slots before
+      // materializing fresh secondary slots (and walk ascending 1..num_slots-1
+      // so low-concurrency bursts stay on a small initialized slot frontier).
+      std::size_t init_non_main_slot = num_slots;
+      std::uint64_t oldest_init_non_main_tick = UINT64_MAX;
+      std::size_t uninit_non_main_slot = num_slots;
+      std::size_t any_init_secondary_slot = num_slots;
+      std::uint64_t oldest_init_secondary_tick = UINT64_MAX;
+      std::size_t any_uninit_secondary_slot = num_slots;
+      for (std::size_t s = 1U; s < num_slots; ++s) {
         if (owner.occupied[s])
           continue;
+        const bool is_init = owner.slot_initialized(s);
         const std::uint64_t tick = slot_tick_at(s);
         if (slot_role_at(s) != SessionStreamRole::MainInteractive ||
             slot_hash_at(s) == 0ULL) {
-          if (tick < oldest_non_main_tick) {
-            oldest_non_main_tick = tick;
-            non_main_slot = s;
+          if (is_init) {
+            if (tick < oldest_init_non_main_tick) {
+              oldest_init_non_main_tick = tick;
+              init_non_main_slot = s;
+            }
+          } else if (uninit_non_main_slot == num_slots) {
+            uninit_non_main_slot = s;
           }
         }
-        if (tick < oldest_secondary_tick) {
-          oldest_secondary_tick = tick;
-          any_secondary_slot = s;
+        if (is_init) {
+          if (tick < oldest_init_secondary_tick) {
+            oldest_init_secondary_tick = tick;
+            any_init_secondary_slot = s;
+          }
+        } else if (any_uninit_secondary_slot == num_slots) {
+          any_uninit_secondary_slot = s;
         }
       }
-      slot = (non_main_slot < num_slots) ? non_main_slot : any_secondary_slot;
+      if (init_non_main_slot < num_slots) {
+        slot = init_non_main_slot;
+      } else if (uninit_non_main_slot < num_slots) {
+        slot = uninit_non_main_slot;
+      } else if (any_init_secondary_slot < num_slots) {
+        slot = any_init_secondary_slot;
+      } else {
+        slot = any_uninit_secondary_slot;
+      }
     }
     if (slot >= num_slots) {
       slot = 0U;
@@ -14031,6 +14220,7 @@ NativeBackend::start(SubmitRequest request,
     owner.occupied[slot] = true;
   }
   try {
+    owner.ensure_slot_initialized(slot);
     return std::make_unique<NativeTask>(
         *this, owner, slot, std::move(request), std::move(cancelled),
         std::move(emit), sampling, std::move(cancel_flags),
@@ -16935,7 +17125,7 @@ TrimCacheReport NativeBackend::trim_cache(std::uint64_t target_free_bytes) {
   auto reset_idle_slots = [&](bool reset_program_kv) {
     std::scoped_lock occ_lock(owner.uma_reclaim_mutex);
     for (std::size_t s = 0; s < owner.occupied.size(); ++s) {
-      if (owner.occupied[s]) {
+      if (owner.occupied[s] || !owner.slot_initialized(s)) {
         continue;
       }
       if (reset_program_kv) {
@@ -17013,6 +17203,9 @@ TrimCacheReport NativeBackend::trim_cache(std::uint64_t target_free_bytes) {
           std::max<std::uint64_t>(1ULL, owner.kv_per_page_all_layers_bytes);
       for (std::size_t s = 0;
            s < owner.occupied.size() && freed_cached < target_free_bytes; ++s) {
+        if (!owner.slot_initialized(s)) {
+          continue;
+        }
         if (const auto *pool = owner.program_at(s).kv_page_pool();
             pool != nullptr && pool->l1_parked_pages() > 0U) {
           const std::uint64_t rem = target_free_bytes - freed_cached;
@@ -17098,7 +17291,7 @@ TrimCacheReport NativeBackend::clear_hot_cache(bool include_pinned) {
   {
     std::scoped_lock occ_lock(owner.uma_reclaim_mutex);
     for (std::size_t s = 0; s < owner.occupied.size(); ++s) {
-      if (owner.occupied[s]) {
+      if (owner.occupied[s] || !owner.slot_initialized(s)) {
         continue;
       }
       owner.program_at(s).reset();
@@ -17438,6 +17631,9 @@ bool NativeBackend::reload_lora(const std::string &lora_adapter,
         execution_identity_digest(owner.execution_fields);
 
     for (std::size_t s = 0; s < owner.occupied.size(); ++s) {
+      if (!owner.slot_initialized(s)) {
+        continue;
+      }
       owner.program_at(s).set_bypass_lora(new_bypass, owner.execution_identity);
       owner.spec_controller.reset_slot(s);
       if (auto *dr = owner.draft_at(s)) {
@@ -17459,6 +17655,9 @@ bool NativeBackend::reload_lora(const std::string &lora_adapter,
     std::uint64_t scratch_sum = 0;
     if (new_bypass != nullptr) {
       for (std::size_t s = 0; s < owner.occupied.size(); ++s) {
+        if (!owner.slot_initialized(s)) {
+          continue;
+        }
         scratch_sum += owner.program_at(s).lora_scratch_bytes();
       }
     }
