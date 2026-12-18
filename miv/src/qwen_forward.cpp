@@ -282,6 +282,14 @@ bool qmv_narrow_r1_enabled(U32 gpu_cores) noexcept {
   return false;
 }
 
+// [MODEL:Qwen4-35B-A3B] Stage 6D-B rollback toggle: disable tiered on-demand
+// index_scores allocation (eagerly allocate max_context / ratio columns).
+bool q4_s10_6d_lazy_index_scores_disabled() noexcept {
+  const char *env =
+      std::getenv("OMLX_M5_DISABLE_Q4_S10_6D_LAZY_INDEX_SCORES");
+  return env != nullptr && std::string_view(env) == "1";
+}
+
 } // namespace
 
 struct Q5High1Cache::Impl {
@@ -871,7 +879,37 @@ public:
         index_query = allocate("index_query");
         if (!feature_layers.empty())
           index_taps = allocate("index_taps");
-        index_scores = allocate("index_scores");
+        if (shared_primary_ == nullptr && workspace_rows_ > 64U &&
+            max_context > 16384U && !q4_s10_6d_lazy_index_scores_disabled()) {
+          const U32 ratio = U32(std::max(1, c.indexer_compress_ratio));
+          index_scores_cap_tokens_ = std::min<U32>(
+              max_context,
+              std::max<U32>(16384U, U32(c.indexer_budget) + ratio));
+          const U64 tier_bytes = mul(
+              mul(U64(workspace_rows_),
+                  std::max<U64>(1ULL, U64(index_scores_cap_tokens_ / ratio))),
+              4ULL);
+          const U64 decode_floor_bytes = mul(
+              mul(U64(std::min<U32>(workspace_rows_, 32U)),
+                  std::max<U64>(1ULL, U64(max_context / ratio))),
+              4ULL);
+          const U64 init_bytes = std::max(tier_bytes, decode_floor_bytes);
+          index_scores = allocate_sized("index_scores", init_bytes);
+          index_scores_buf_vec_idx_ = buffers.size() - 1U;
+          for (auto &item : allocation_plan.buffers) {
+            if (item.name == "index_scores") {
+              if (item.bytes > init_bytes &&
+                  allocation_plan.workspace_bytes >=
+                      (item.bytes - init_bytes)) {
+                allocation_plan.workspace_bytes -= (item.bytes - init_bytes);
+              }
+              item.bytes = init_bytes;
+              break;
+            }
+          }
+        } else {
+          index_scores = allocate("index_scores");
+        }
         index_selected = allocate("index_selected");
       }
       hc_hidden = allocate("hc_hidden");
@@ -2578,6 +2616,182 @@ public:
     execution_identity = std::move(ex);
   }
 
+  void rebuild_mm_profiles() {
+    if (mm_vision_idx_buf_.buffer != nullptr) {
+      const U32 mm_max_cap = std::min(max_context, workspace_rows_);
+      std::vector<U32> mm_caps;
+      for (U32 c_cand : {8U, 64U, 256U, 1024U, mm_max_cap}) {
+        const U32 cap = std::min(c_cand, mm_max_cap);
+        if (cap > 0U &&
+            (mm_caps.empty() || mm_caps.back() != cap)) {
+          mm_caps.push_back(cap);
+        }
+      }
+      if (mm_caps.empty() && mm_max_cap > 0U) {
+        mm_caps.push_back(mm_max_cap);
+      }
+      for (const U32 cap : mm_caps) {
+        mm_profiles_.push_back(compile(cap, false, false, 0U, false, {}, {},
+                                       {}, ".mm", /*trunk_only=*/false, {},
+                                       std::nullopt, {}, nullptr, false, {}, {},
+                                       false, /*multimodal=*/true));
+        if (cap >= 64U || cap == mm_max_cap) {
+          mm_trunk_profiles_.push_back(compile(
+              cap, false, false, 0U, false, {}, {}, {}, ".mm.trunk",
+              /*trunk_only=*/true, {}, std::nullopt, {}, nullptr, false, {}, {},
+              false, /*multimodal=*/true));
+        }
+      }
+    }
+  }
+
+  void rebuild_prefill_pipe_and_lc_profiles() {
+    if (!shared_primary_ && !inspect_routes_enabled &&
+        !inspect_tensors_workspace && workspace_rows_ >= 64U &&
+        prefill_pipe_[0].token_ids.buffer != nullptr) {
+      for (U32 slot_i = 0; slot_i < 2U; ++slot_i) {
+        auto &pp = prefill_pipe_[slot_i];
+        const std::string tag = ".pf_pipe" + std::to_string(slot_i);
+        for (U32 capacity : {64U, 128U, 256U, 512U, 576U, 768U, 1024U, 2048U,
+                             4096U, 8192U}) {
+          if (capacity > workspace_rows_ || capacity > max_context)
+            break;
+          pp.profiles.push_back(compile(capacity, false, false, 0U, false, {},
+                                        pp.attn_pos, {}, tag,
+                                        /*trunk_only=*/true, pp.token_ids,
+                                        std::nullopt, pp.active_kv_pos));
+          ensure_profile_icb(context, pp.profiles.back());
+        }
+        const U32 final_pf_cap = std::min(max_context, workspace_rows_);
+        if (pp.profiles.empty() || pp.profiles.back().capacity < final_pf_cap) {
+          pp.profiles.push_back(compile(final_pf_cap, false, false, 0U, false,
+                                        {}, pp.attn_pos, {}, tag,
+                                        /*trunk_only=*/true, pp.token_ids,
+                                        std::nullopt, pp.active_kv_pos));
+          ensure_profile_icb(context, pp.profiles.back());
+        }
+      }
+    }
+    if (!inspect_tensors_workspace) {
+      const U32 max_cap = std::min(max_context, workspace_rows_);
+      auto precompile_lc = [&](U32 cap, U32 env, ChunkAttentionRoute route,
+                               bool include_pipe_slot1) {
+        const LongCtxProfileKey fk{cap, env, route, false, false, 0U};
+        if (!long_ctx_profiles_.contains(fk)) {
+          auto prof = compile(cap, false, false, env, false, {}, {}, {}, {},
+                              false, {}, route);
+          ensure_profile_icb(context, prof);
+          long_ctx_profiles_.emplace(fk, std::move(prof));
+        }
+        if (!shared_primary_ && !inspect_routes_enabled &&
+            prefill_pipe_[0].token_ids.buffer != nullptr && cap >= 64U) {
+          const U32 max_slot =
+              (include_pipe_slot1 &&
+               prefill_pipe_[1].token_ids.buffer != nullptr)
+                  ? 2U
+                  : 1U;
+          for (U32 slot_i = 0U; slot_i < max_slot; ++slot_i) {
+            const LongCtxProfileKey tk{cap, env, route, true, true,
+                                       std::uint8_t(slot_i)};
+            if (!long_ctx_profiles_.contains(tk)) {
+              auto tprof = compile(
+                  cap, false, false, env, false, {},
+                  prefill_pipe_[slot_i].attn_pos, {},
+                  ".pf_pipe" + std::to_string(slot_i), /*trunk_only=*/true,
+                  prefill_pipe_[slot_i].token_ids, route,
+                  prefill_pipe_[slot_i].active_kv_pos);
+              ensure_profile_icb(context, tprof);
+              long_ctx_profiles_.emplace(tk, std::move(tprof));
+            }
+          }
+        }
+      };
+
+      // WP4: Precompile tight Sage2Dense prefix envelopes (2K, 4K) with both
+      // double-buffered async pipe slots when max_context > 4K so prepare_k
+      // launches <= 64/128 blocks instead of max_context/32.
+      if (!config.is_qwen4_exp && sage2_enabled_ && max_context > 4096U &&
+          max_cap >= kFlashNaxPrefillMinTokens) {
+        for (const U32 env : {2048U, 4096U}) {
+          precompile_lc(max_cap, env, ChunkAttentionRoute::Sage2Dense,
+                        /*include_pipe_slot1=*/true);
+        }
+      }
+
+      // Precompile QSA short/mid-context dense Flash/NAX prefill profiles
+      // (end_pos <= indexer_budget) so warmup_sealed() hits dense Flash/NAX ICBs
+      // and skips QSA indexer query/scores/select dispatches.
+      if (config.is_qwen4_exp && config.indexer_budget > 0 && max_cap >= 16U) {
+        const U32 qsa_env = std::min(effective_kv_capacity_tokens(),
+                                     U32(config.indexer_budget));
+        for (U32 cap : {16U, 24U, 32U, 64U, 128U, 256U, 512U, 1024U, 2048U}) {
+          if (cap > max_cap || cap > qsa_env)
+            break;
+          precompile_lc(cap, qsa_env, ChunkAttentionRoute::ExactNax,
+                        /*include_pipe_slot1=*/true);
+        }
+        if (max_cap <= qsa_env) {
+          precompile_lc(max_cap, qsa_env, ChunkAttentionRoute::ExactNax,
+                        /*include_pipe_slot1=*/true);
+        }
+      }
+
+      if (!config.is_qwen4_exp &&
+          (minference_enabled_ ||
+           (flash_nax_prefill_ && split_attention_enabled &&
+            config.head_dim == 256)) &&
+          max_context >= kMInferenceMinContextTokens) {
+        std::vector<U32> lc_envs{max_context};
+        if (max_context > kMInferenceMinContextTokens) {
+          lc_envs.push_back(kMInferenceMinContextTokens);
+        }
+        std::ranges::sort(lc_envs);
+        lc_envs.erase(std::unique(lc_envs.begin(), lc_envs.end()),
+                      lc_envs.end());
+        std::vector<U32> lc_caps;
+        for (U32 cap : {64U, 256U, 1024U, max_cap}) {
+          if (cap >= kFlashNaxPrefillMinTokens && cap <= max_cap) {
+            lc_caps.push_back(cap);
+          }
+        }
+        std::ranges::sort(lc_caps);
+        lc_caps.erase(std::unique(lc_caps.begin(), lc_caps.end()),
+                      lc_caps.end());
+        for (const U32 env : lc_envs) {
+          for (const U32 cap : lc_caps) {
+            if (minference_enabled_) {
+              precompile_lc(cap, env, ChunkAttentionRoute::Sage2MInference,
+                            /*include_pipe_slot1=*/false);
+            } else if (gqa_flash_prefill_tail_needs_split_kv(
+                           cap, U32(config.num_attention_heads),
+                           U32(config.num_key_value_heads), env,
+                           silicon_tuning.gpu_cores)) {
+              precompile_lc(cap, env, ChunkAttentionRoute::ExactNax,
+                            /*include_pipe_slot1=*/false);
+            }
+          }
+        }
+      }
+    }
+  }
+
+  void rebuild_prefill_profiles_gt32() {
+    for (U32 capacity :
+         {64U, 128U, 256U, 512U, 576U, 768U, 1024U, 2048U, 4096U, 8192U}) {
+      if (capacity > workspace_rows_ || capacity > max_context)
+        break;
+      profiles.push_back(compile(capacity, false));
+      ensure_profile_icb(context, profiles.back());
+    }
+    const U32 final_capacity = std::min(max_context, workspace_rows_);
+    if (final_capacity > 32U &&
+        (profiles.empty() || profiles.back().capacity < final_capacity)) {
+      profiles.push_back(compile(final_capacity, false));
+      ensure_profile_icb(context, profiles.back());
+    }
+    rebuild_prefill_pipe_and_lc_profiles();
+  }
+
   void rebuild_profiles() {
     profiles.clear();
     batch_profiles.clear();
@@ -2633,18 +2847,19 @@ public:
       buffers.push_back(std::move(mph_buf));
     }
 
-    for (U32 capacity : {1U, 2U, 4U, 8U, 12U, 16U, 24U, 32U, 64U, 128U, 256U,
-                         512U, 576U, 768U, 1024U, 2048U, 4096U, 8192U}) {
+    for (U32 capacity : {1U, 2U, 4U, 8U, 12U, 16U, 24U, 32U}) {
       if (capacity > workspace_rows_ || capacity > max_context)
         break;
       profiles.push_back(compile(capacity, false));
       ensure_profile_icb(context, profiles.back());
     }
     const U32 final_capacity = std::min(max_context, workspace_rows_);
-    if (profiles.empty() || profiles.back().capacity < final_capacity) {
+    if (final_capacity <= 32U &&
+        (profiles.empty() || profiles.back().capacity < final_capacity)) {
       profiles.push_back(compile(final_capacity, false));
       ensure_profile_icb(context, profiles.back());
     }
+    rebuild_prefill_profiles_gt32();
     if (batch_enabled) {
       for (U32 capacity : {1U, 2U, 4U, 8U}) {
         if (capacity <= workspace_rows_ && capacity <= max_context) {
@@ -2875,160 +3090,10 @@ public:
         }
       }
     }
-    if (!shared_primary_ && !inspect_routes_enabled &&
-        !inspect_tensors_workspace && workspace_rows_ >= 64U &&
-        prefill_pipe_[0].token_ids.buffer != nullptr) {
-      for (U32 slot_i = 0; slot_i < 2U; ++slot_i) {
-        auto &pp = prefill_pipe_[slot_i];
-        const std::string tag = ".pf_pipe" + std::to_string(slot_i);
-        for (U32 capacity : {64U, 128U, 256U, 512U, 576U, 768U, 1024U, 2048U,
-                             4096U, 8192U}) {
-          if (capacity > workspace_rows_ || capacity > max_context)
-            break;
-          pp.profiles.push_back(compile(capacity, false, false, 0U, false, {},
-                                        pp.attn_pos, {}, tag,
-                                        /*trunk_only=*/true, pp.token_ids,
-                                        std::nullopt, pp.active_kv_pos));
-          ensure_profile_icb(context, pp.profiles.back());
-        }
-        const U32 final_pf_cap = std::min(max_context, workspace_rows_);
-        if (pp.profiles.empty() || pp.profiles.back().capacity < final_pf_cap) {
-          pp.profiles.push_back(compile(final_pf_cap, false, false, 0U, false,
-                                        {}, pp.attn_pos, {}, tag,
-                                        /*trunk_only=*/true, pp.token_ids,
-                                        std::nullopt, pp.active_kv_pos));
-          ensure_profile_icb(context, pp.profiles.back());
-        }
-      }
+    rebuild_mm_profiles();
+    if (!buffers.empty()) {
+      init_uma_checkpoint_copy_plans();
     }
-    if (!inspect_tensors_workspace) {
-      const U32 max_cap = std::min(max_context, workspace_rows_);
-      auto precompile_lc = [&](U32 cap, U32 env, ChunkAttentionRoute route,
-                               bool include_pipe_slot1) {
-        const LongCtxProfileKey fk{cap, env, route, false, false, 0U};
-        if (!long_ctx_profiles_.contains(fk)) {
-          auto prof = compile(cap, false, false, env, false, {}, {}, {}, {},
-                              false, {}, route);
-          ensure_profile_icb(context, prof);
-          long_ctx_profiles_.emplace(fk, std::move(prof));
-        }
-        if (!shared_primary_ && !inspect_routes_enabled &&
-            prefill_pipe_[0].token_ids.buffer != nullptr && cap >= 64U) {
-          const U32 max_slot =
-              (include_pipe_slot1 &&
-               prefill_pipe_[1].token_ids.buffer != nullptr)
-                  ? 2U
-                  : 1U;
-          for (U32 slot_i = 0U; slot_i < max_slot; ++slot_i) {
-            const LongCtxProfileKey tk{cap, env, route, true, true,
-                                       std::uint8_t(slot_i)};
-            if (!long_ctx_profiles_.contains(tk)) {
-              auto tprof = compile(
-                  cap, false, false, env, false, {},
-                  prefill_pipe_[slot_i].attn_pos, {},
-                  ".pf_pipe" + std::to_string(slot_i), /*trunk_only=*/true,
-                  prefill_pipe_[slot_i].token_ids, route,
-                  prefill_pipe_[slot_i].active_kv_pos);
-              ensure_profile_icb(context, tprof);
-              long_ctx_profiles_.emplace(tk, std::move(tprof));
-            }
-          }
-        }
-      };
-
-      // WP4: Precompile tight Sage2Dense prefix envelopes (2K, 4K) with both
-      // double-buffered async pipe slots when max_context > 4K so prepare_k
-      // launches <= 64/128 blocks instead of max_context/32.
-      if (!config.is_qwen4_exp && sage2_enabled_ && max_context > 4096U &&
-          max_cap >= kFlashNaxPrefillMinTokens) {
-        for (const U32 env : {2048U, 4096U}) {
-          precompile_lc(max_cap, env, ChunkAttentionRoute::Sage2Dense,
-                        /*include_pipe_slot1=*/true);
-        }
-      }
-
-      // Precompile QSA short/mid-context dense Flash/NAX prefill profiles
-      // (end_pos <= indexer_budget) so warmup_sealed() hits dense Flash/NAX ICBs
-      // and skips QSA indexer query/scores/select dispatches.
-      if (config.is_qwen4_exp && config.indexer_budget > 0 && max_cap >= 16U) {
-        const U32 qsa_env = std::min(effective_kv_capacity_tokens(),
-                                     U32(config.indexer_budget));
-        for (U32 cap : {16U, 24U, 32U, 64U, 128U, 256U, 512U, 1024U, 2048U}) {
-          if (cap > max_cap || cap > qsa_env)
-            break;
-          precompile_lc(cap, qsa_env, ChunkAttentionRoute::ExactNax,
-                        /*include_pipe_slot1=*/true);
-        }
-        if (max_cap <= qsa_env) {
-          precompile_lc(max_cap, qsa_env, ChunkAttentionRoute::ExactNax,
-                        /*include_pipe_slot1=*/true);
-        }
-      }
-
-      if (!config.is_qwen4_exp &&
-          (minference_enabled_ ||
-           (flash_nax_prefill_ && split_attention_enabled &&
-            config.head_dim == 256)) &&
-          max_context >= kMInferenceMinContextTokens) {
-        std::vector<U32> lc_envs{max_context};
-        if (max_context > kMInferenceMinContextTokens) {
-          lc_envs.push_back(kMInferenceMinContextTokens);
-        }
-        std::ranges::sort(lc_envs);
-        lc_envs.erase(std::unique(lc_envs.begin(), lc_envs.end()),
-                      lc_envs.end());
-        std::vector<U32> lc_caps;
-        for (U32 cap : {64U, 256U, 1024U, max_cap}) {
-          if (cap >= kFlashNaxPrefillMinTokens && cap <= max_cap) {
-            lc_caps.push_back(cap);
-          }
-        }
-        std::ranges::sort(lc_caps);
-        lc_caps.erase(std::unique(lc_caps.begin(), lc_caps.end()),
-                      lc_caps.end());
-        for (const U32 env : lc_envs) {
-          for (const U32 cap : lc_caps) {
-            if (minference_enabled_) {
-              precompile_lc(cap, env, ChunkAttentionRoute::Sage2MInference,
-                            /*include_pipe_slot1=*/false);
-            } else if (gqa_flash_prefill_tail_needs_split_kv(
-                           cap, U32(config.num_attention_heads),
-                           U32(config.num_key_value_heads), env,
-                           silicon_tuning.gpu_cores)) {
-              precompile_lc(cap, env, ChunkAttentionRoute::ExactNax,
-                            /*include_pipe_slot1=*/false);
-            }
-          }
-        }
-      }
-    }
-    if (mm_vision_idx_buf_.buffer != nullptr) {
-      const U32 mm_max_cap = std::min(max_context, workspace_rows_);
-      std::vector<U32> mm_caps;
-      for (U32 c_cand : {8U, 64U, 256U, 1024U, mm_max_cap}) {
-        const U32 cap = std::min(c_cand, mm_max_cap);
-        if (cap > 0U &&
-            (mm_caps.empty() || mm_caps.back() != cap)) {
-          mm_caps.push_back(cap);
-        }
-      }
-      if (mm_caps.empty() && mm_max_cap > 0U) {
-        mm_caps.push_back(mm_max_cap);
-      }
-      for (const U32 cap : mm_caps) {
-        mm_profiles_.push_back(compile(cap, false, false, 0U, false, {}, {},
-                                       {}, ".mm", /*trunk_only=*/false, {},
-                                       std::nullopt, {}, nullptr, false, {}, {},
-                                       false, /*multimodal=*/true));
-        if (cap >= 64U || cap == mm_max_cap) {
-          mm_trunk_profiles_.push_back(compile(
-              cap, false, false, 0U, false, {}, {}, {}, ".mm.trunk",
-              /*trunk_only=*/true, {}, std::nullopt, {}, nullptr, false, {}, {},
-              false, /*multimodal=*/true));
-        }
-      }
-    }
-    init_uma_checkpoint_copy_plans();
   }
 
   Ref allocate(std::string_view name) {
@@ -8338,11 +8403,14 @@ public:
       return;
     const U32 t = e.profile.capacity, d = config.indexer_head_dim;
     const U32 ratio = U32(std::max(1, config.indexer_compress_ratio));
+    const U32 scores_max_ctx =
+        (t > 32U && index_scores_cap_tokens_ > 0U) ? index_scores_cap_tokens_
+                                                   : so.max_context;
     const U32 env = e.profile.context_envelope;
     const U32 active_blocks =
-        (env > 0U && env < so.max_context)
+        (env > 0U && env < scores_max_ctx)
             ? std::max<U32>(1U, env / ratio)
-            : std::max<U32>(1U, so.max_context / ratio);
+            : std::max<U32>(1U, scores_max_ctx / ratio);
     const detail::forward::QsaShardSelectScratch *shard_ptr = nullptr;
     if (!dense_k_tight && active_blocks > 32768U && t <= 32U &&
         !detail::forward::qwen4_index_env_enabled(
@@ -8389,7 +8457,7 @@ public:
         ((h == 2048U && config.num_experts == 256) ||
          (h == 2560U && config.num_experts == 512));
     emit_qwen4_index(
-        e, config, so.max_context, t, index_qk, sb.index_raw, sb.index_pooled,
+        e, config, scores_max_ctx, t, index_qk, sb.index_raw, sb.index_pooled,
         direct(b.get("index_q_layernorm"), d),
         direct(b.get("index_k_layernorm"), d), index_query, index_scores,
         index_selected, 0, 1, rope_yarn_enabled_ ? so.rope_yarn_table_ref_ : Ref{},
@@ -13910,10 +13978,14 @@ public:
             const U32 slot_ratio =
                 U32(std::max(1, config.indexer_compress_ratio));
             const U32 slot_env_val = e.profile.context_envelope;
+            const U32 slot_scores_max_ctx =
+                (w_b > 32U && sp.index_scores_cap_tokens_ > 0U)
+                    ? sp.index_scores_cap_tokens_
+                    : sp.max_context;
             const U32 slot_active_blocks =
-                (slot_env_val > 0U && slot_env_val < sp.max_context)
+                (slot_env_val > 0U && slot_env_val < slot_scores_max_ctx)
                     ? std::max<U32>(1U, slot_env_val / slot_ratio)
-                    : std::max<U32>(1U, sp.max_context / slot_ratio);
+                    : std::max<U32>(1U, slot_scores_max_ctx / slot_ratio);
             const detail::forward::QsaShardSelectScratch *slot_shard_ptr =
                 nullptr;
             if (!packed_idx_k_tight && slot_active_blocks > 32768U &&
@@ -13934,7 +14006,7 @@ public:
                  (h == 2560U && config.num_experts == 512));
             std::vector<U64> idx_delta_offs;
             const U64 idx_off = detail::forward::emit_qwen4_index(
-                e, config, sp.max_context, w_b,
+                e, config, slot_scores_max_ctx, w_b,
                 row_slice_ref(index_qk, r_off, w_b,
                               packed_idx_k_tight ? idx_d : idx_qk_cols),
                 sb.index_raw, sb.index_pooled, idx_qn, idx_kn, sp.index_query,
@@ -17249,6 +17321,9 @@ public:
     }
 
     const U32 count = U32(tokens.size());
+    if (count > 32U) {
+      ensure_index_scores_capacity(sp.next_position + count);
+    }
     const U32 start_pos = sp.next_position;
     const U32 active_start_pos = sp.current_active_kv_tokens();
     auto &profile = acquire_delegated_prefill_profile(
@@ -17488,6 +17563,12 @@ public:
                              .sample_in_icb = sample_in_icb,
                              .scatter_slot_logits =
                                  sample_in_icb ? false : scatter_slot_logits};
+    for (const auto &s : inputs) {
+      if (s.slot_program && s.slot_program->impl_ && s.width > 32U) {
+        s.slot_program->impl_->ensure_index_scores_capacity(
+            s.slot_program->impl_->next_position + s.width);
+      }
+    }
 
     U32 total_m = 0;
     U32 max_w_run = 0;
@@ -23294,6 +23375,8 @@ public:
   Ref hc_hidden, hc_normed, hc_down, hc_up, hc_inject;
   Ref ple_embed, ple_key, ple_value, ple_tokens, q4_unit_scores;
   Ref index_qk, index_query, index_scores, index_selected, index_taps;
+  U32 index_scores_cap_tokens_ = 0U;
+  std::size_t index_scores_buf_vec_idx_ = SIZE_MAX;
   std::vector<Block> blocks;
   std::unique_ptr<KvPagePool> page_pool;
   std::vector<Profile> profiles, batch_profiles, verify_parity_t1_profiles;
@@ -24025,6 +24108,79 @@ public:
     }
   }
 
+  void ensure_index_scores_capacity(U32 required_end_pos) {
+    if (index_scores_cap_tokens_ == 0U ||
+        required_end_pos <= index_scores_cap_tokens_ ||
+        index_scores_buf_vec_idx_ >= buffers.size()) {
+      return;
+    }
+    require_no_async_in_flight("ensure_index_scores_capacity");
+    U32 target = max_context;
+    for (const U32 tier : {16384U, 65536U, max_context}) {
+      const U32 clamped = std::min(tier, max_context);
+      if (clamped >= required_end_pos) {
+        target = clamped;
+        break;
+      }
+    }
+    if (target <= index_scores_cap_tokens_) {
+      return;
+    }
+    const U32 ratio = U32(std::max(1, config.indexer_compress_ratio));
+    const U64 tier_bytes =
+        mul(mul(U64(workspace_rows_),
+                std::max<U64>(1ULL, U64(target / ratio))),
+            4ULL);
+    const U64 decode_floor_bytes =
+        mul(mul(U64(std::min<U32>(workspace_rows_, 32U)),
+                std::max<U64>(1ULL, U64(max_context / ratio))),
+            4ULL);
+    const U64 new_bytes = std::max(tier_bytes, decode_floor_bytes);
+
+    auto &slot_uptr = buffers.at(index_scores_buf_vec_idx_);
+    const MetalBuffer *old_ptr = slot_uptr.get();
+    if (new_bytes <= old_ptr->size()) {
+      index_scores_cap_tokens_ = target;
+      return;
+    }
+    *slot_uptr = MetalBuffer{};
+    auto new_buf =
+        std::make_unique<MetalBuffer>(context.make_buffer(new_bytes));
+    const MetalBuffer *new_ptr = new_buf.get();
+    slot_uptr = std::move(new_buf);
+    index_scores = Ref{new_ptr, 0ULL, new_bytes};
+    index_scores_cap_tokens_ = target;
+
+    for (auto &item : allocation_plan.buffers) {
+      if (item.name == "index_scores") {
+        if (new_bytes > item.bytes) {
+          allocation_plan.workspace_bytes += (new_bytes - item.bytes);
+        }
+        item.bytes = new_bytes;
+        allocation_plan.largest_buffer_bytes =
+            std::max(allocation_plan.largest_buffer_bytes, new_bytes);
+        break;
+      }
+    }
+
+    // Clear only t > 32 prefill profiles (t <= 32 keep max_context stride and
+    // only need buffer rebinding below without recompilation).
+    std::erase_if(profiles, [](const Profile &pr) { return pr.capacity > 32U; });
+    for (auto &pp : prefill_pipe_) {
+      pp.profiles.clear();
+    }
+    long_ctx_profiles_.clear();
+    qwen4_delegated_cache_.clear();
+    mm_profiles_.clear();
+    mm_trunk_profiles_.clear();
+
+    const std::unordered_map<const MetalBuffer *, const MetalBuffer *> ptr_map{
+        {old_ptr, new_ptr}};
+    rebind_all_profiles(ptr_map, /*rebuild_icbs=*/true);
+    rebuild_prefill_profiles_gt32();
+    rebuild_mm_profiles();
+  }
+
   void ensure_kv_awake() {
     if (shared_primary_ != nullptr && shared_primary_->impl_) {
       shared_primary_->impl_->ensure_kv_awake();
@@ -24572,6 +24728,10 @@ bool QwenForward::can_pipeline_prefill(std::size_t count) const noexcept {
   if (count < 64U || count > p.workspace_rows_ ||
       count > p.max_context - p.next_position)
     return false;
+  if (p.index_scores_cap_tokens_ > 0U && p.prefill_in_flight_count_ > 0U &&
+      (p.next_position + U32(count) > p.index_scores_cap_tokens_)) {
+    return false;
+  }
   if ((p.current_active_kv_tokens() % 64U) != 0U)
     return false;
   if (p.can_run_ane_chunk(U32(count), false, false, false))
@@ -24629,6 +24789,7 @@ QwenForward::enqueue_prefill_step(std::span<const U32> tokens) {
 
   const U32 slot_i = p.prefill_pipe_cursor_ & 1U;
   auto &pp = p.prefill_pipe_[slot_i];
+  p.ensure_index_scores_capacity(p.next_position + U32(tokens.size()));
   const U32 active_start_pos = p.current_active_kv_tokens();
   Profile *selected_ptr = nullptr;
   if (p.needs_long_ctx_prefill_profile(U32(tokens.size()), active_start_pos)) {
@@ -24829,6 +24990,7 @@ QwenForwardResult QwenForward::run_trunk(std::span<const U32> tokens,
     return total_res;
   }
 
+  p.ensure_index_scores_capacity(p.next_position + count);
   auto &pp = p.prefill_pipe_[0];
   const U32 active_start_pos = p.current_active_kv_tokens();
   Profile *lc_prof =
@@ -25478,6 +25640,9 @@ QwenForwardResult QwenForward::execute(std::span<const U32> tokens,
           "Qwen secondary slot diagnostic/verify width exceeds local scratch");
     return p.shared_primary_->impl_->execute_delegated_prefill(
         *this, tokens, sampling, use_icb);
+  }
+  if (tokens.size() > 32U) {
+    p.ensure_index_scores_capacity(p.next_position + U32(tokens.size()));
   }
 
   // Module 4b: Dual-ANE streaming co-execution for fixed T_chunk prefill steps
@@ -29911,6 +30076,9 @@ QwenForwardResult QwenForward::run_multimodal_prefill_chunk(
         "Qwen multimodal prefill requires non-null vision_embeds buffer");
   }
 
+  if (tokens.size() > 8U) {
+    p.ensure_index_scores_capacity(p.next_position + U32(tokens.size()));
+  }
   auto &profiles =
       (trunk_only && !p.mm_trunk_profiles_.empty()) ? p.mm_trunk_profiles_
                                                     : p.mm_profiles_;

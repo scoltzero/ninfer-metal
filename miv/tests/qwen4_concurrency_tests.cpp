@@ -3344,6 +3344,123 @@ void test_stage3_packed_spec_chain_parity(
   }
 }
 
+void test_stage6d_b_tiered_index_scores(
+    const std::filesystem::path &fixture_dir,
+    const std::filesystem::path &libraries) {
+  struct EnvGuard {
+    ~EnvGuard() { unsetenv("OMLX_M5_DISABLE_Q4_S10_6D_LAZY_INDEX_SCORES"); }
+  } guard;
+
+  constexpr std::uint32_t kMaxCtx = 32768U;
+  auto ctx = MetalContext::create();
+  auto artifact = ArtifactModel::open(fixture_dir / "model.miv", true);
+  auto cfg = load_qwen_model_config(fixture_dir / "source/config.json");
+  reconcile_qwen_config_with_artifact(cfg, artifact);
+  auto catalog = build_qwen_layer_catalog(artifact, cfg, kMaxCtx);
+  auto plan =
+      plan_model_materialization(artifact, ctx, {.ple_residency = "resident"});
+  auto weights = materialize_model(artifact, std::move(plan), ctx);
+
+  auto find_buf_bytes = [](const QwenForwardMemoryPlan &mp,
+                           std::string_view name) -> std::uint64_t {
+    for (const auto &b : mp.buffers) {
+      if (b.name == name) {
+        return b.bytes;
+      }
+    }
+    return 0ULL;
+  };
+
+  auto run_cross_boundary = [&](QwenForward &prog, bool check_mid_tier,
+                                std::uint64_t lazy_init_b,
+                                std::uint64_t eager_b) {
+    prog.reset();
+    std::vector<std::uint32_t> chunk(4096U);
+    for (std::uint32_t base = 0U; base < 16384U; base += 4096U) {
+      for (std::uint32_t i = 0U; i < 4096U; ++i) {
+        chunk[i] = std::uint32_t(((base + i) * 17U + 3U) % 110U) + 8U;
+      }
+      static_cast<void>(prog.run_trunk(chunk, true));
+    }
+    if (check_mid_tier) {
+      require(find_buf_bytes(prog.memory_plan(), "index_scores") == lazy_init_b,
+              "Stage 6D-B index_scores grew prematurely at <= 16384");
+    }
+    std::vector<std::uint32_t> tail(128U);
+    for (std::uint32_t i = 0U; i < 128U; ++i) {
+      tail[i] = std::uint32_t((i * 29U + 11U) % 110U) + 8U;
+    }
+    const GpuSamplingOptions samp{
+        .temperature = 0.0F,
+        .top_k = 1U,
+        .top_p = 1.0F,
+        .seed = 19ULL,
+        .contract = SamplingContract::PositionCoupledV1,
+    };
+    const auto r_tail = prog.run(tail, samp, false, true);
+    if (check_mid_tier) {
+      require(find_buf_bytes(prog.memory_plan(), "index_scores") == eager_b,
+              "Stage 6D-B index_scores did not grow at > 16384");
+    }
+    std::vector<std::uint32_t> out{r_tail.token};
+    for (int s = 0; s < 4; ++s) {
+      const std::array<std::uint32_t, 1> nxt{out.back()};
+      out.push_back(prog.run(nxt, samp, false, true).token);
+    }
+    const auto tail_logits = prog.read_last_logits_bf16();
+    for (std::size_t i = 0; i < tail_logits.size(); ++i) {
+      out.push_back(
+          std::uint32_t(std::to_integer<std::uint8_t>(tail_logits[i])));
+    }
+    const std::array<std::uint32_t, 4> ver_toks{
+        out[0], out[0] + 1U, out[0] + 2U, out[0] + 3U};
+    const auto vres = prog.verify(ver_toks, samp, /*inspect_tensors=*/true);
+    require(vres.logits.size() == 4ULL * std::size_t(cfg.vocab_size),
+            "Stage 6D-B verify(T=4) logits size mismatch");
+    prog.abort_verify();
+    out.push_back(vres.token);
+    for (const float lv : vres.logits) {
+      std::uint32_t bits = 0U;
+      std::memcpy(&bits, &lv, 4);
+      out.push_back(bits);
+    }
+    return out;
+  };
+
+  setenv("OMLX_M5_DISABLE_Q4_S10_6D_LAZY_INDEX_SCORES", "1", 1);
+  std::uint64_t eager_bytes = 0ULL;
+  std::vector<std::uint32_t> eager_out;
+  {
+    QwenForward eager(ctx, weights, catalog, cfg, kMaxCtx, libraries, {}, false,
+                      true, false, std::nullopt, true, true, std::nullopt,
+                      LinearNumericPolicy::RowExactPortableV1,
+                      SamplingContract::PositionCoupledV1,
+                      AttentionNumericPolicy::RowExactV1, false);
+    eager_bytes = find_buf_bytes(eager.memory_plan(), "index_scores");
+    require(eager_bytes > 0ULL, "Stage 6D-B missing eager index_scores");
+    eager_out = run_cross_boundary(eager, false, eager_bytes, eager_bytes);
+  }
+
+  unsetenv("OMLX_M5_DISABLE_Q4_S10_6D_LAZY_INDEX_SCORES");
+  {
+    QwenForward lazy(ctx, weights, catalog, cfg, kMaxCtx, libraries, {}, false,
+                     true, false, std::nullopt, true, true, std::nullopt,
+                     LinearNumericPolicy::RowExactPortableV1,
+                     SamplingContract::PositionCoupledV1,
+                     AttentionNumericPolicy::RowExactV1, false);
+    const std::uint64_t lazy_init_bytes =
+        find_buf_bytes(lazy.memory_plan(), "index_scores");
+    require(lazy_init_bytes > 0ULL && lazy_init_bytes < eager_bytes,
+            "Stage 6D-B lazy index_scores did not start below eager (" +
+                std::to_string(lazy_init_bytes) + " vs " +
+                std::to_string(eager_bytes) + ")");
+    const auto lazy_out =
+        run_cross_boundary(lazy, true, lazy_init_bytes, eager_bytes);
+    require(lazy_out == eager_out,
+            "Stage 6D-B cross-boundary outputs diverged from eager oracle");
+  }
+}
+
 } // namespace
 
 int main(int argc, char **argv) {
@@ -3380,6 +3497,7 @@ int main(int argc, char **argv) {
                                                           libraries);
     test_dual_inproc_engine_memory_budget(fixture_dir, libraries);
     test_stage3_packed_spec_chain_parity(fixture_dir, libraries);
+    test_stage6d_b_tiered_index_scores(fixture_dir, libraries);
 
     std::cout << "qwen4_concurrency_tests: PASS\n";
     return 0;
