@@ -2183,6 +2183,7 @@ void qwen4_layers(Encoder &e, bool verify, bool split, U32 envelope,
         e.dynamic(cp, 2, words({t, h * streams}), 0);
         hc_in_up = false;
       }
+      e.mark_sublayer("ple_layer", U16(b.layer_index));
       ple_layer(e, b, sb, so, q4_w4a8, input_tokens);
     }
     std::optional<bool> attn_mix_a8 = std::nullopt;
@@ -2209,6 +2210,7 @@ void qwen4_layers(Encoder &e, bool verify, bool split, U32 envelope,
       fused_attn_tap = deferred_mean_tap;
     }
     bool attn_tap_fused = false;
+    e.mark_sublayer("hc_read", U16(b.layer_index));
     hc_read(e, b.get("attn_hc_norm"), b.get("attn_input_mix_weight_down"),
             b.get("attn_input_mix_weight_up"),
             &b.get("attn_block_inject_weight"), pending, q4_w4a8, &hc_in_up,
@@ -2275,6 +2277,7 @@ void qwen4_layers(Encoder &e, bool verify, bool split, U32 envelope,
         mlp_mix_a8 = b.get("mlp_gate").has_fwht64();
       }
     }
+    e.mark_sublayer("hc_read", U16(b.layer_index));
     hc_read(e, b.get("mlp_hc_norm"), b.get("mlp_input_mix_weight_down"),
             b.get("mlp_input_mix_weight_up"), &b.get("mlp_block_inject_weight"),
             true, q4_w4a8, &hc_in_up, &inj_slot, std::nullopt, Ref{},
@@ -2330,6 +2333,7 @@ void qwen4_layers(Encoder &e, bool verify, bool split, U32 envelope,
     }
   }
   bool tail_tap_fused = false;
+  e.mark_sublayer("hc_read", U16(blocks.size()));
   hc_read(e, final_norm, final_hc_down, final_hc_up, nullptr, pending, q4_w4a8,
           &hc_in_up, &inj_slot, std::nullopt, Ref{}, std::nullopt, features,
           U32(feature_layers.size()), fused_tail_tap, &tail_tap_fused);

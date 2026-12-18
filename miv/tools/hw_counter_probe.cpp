@@ -538,6 +538,38 @@ Json profile_single_width_stages(
     }
   }
 
+  // Optional opt-in sublayer micro-X-ray when OMLX_M5_PROBE_SUBLAYERS=1.
+  std::map<std::string, std::vector<double>> sublayer_gpu_samples_ns;
+  std::map<std::string, std::uint64_t> sublayer_dispatches;
+  std::vector<std::string> sublayer_order;
+  if (const char *sub_env = std::getenv("OMLX_M5_PROBE_SUBLAYERS");
+      sub_env != nullptr && std::string_view(sub_env) == "1" &&
+      phase_name.rfind("verify_or_batch", 0) == 0) {
+    ::setenv("OMLX_M5_PROFILE_SUBLAYERS", "1", 1);
+    for (std::uint32_t r = 0; r < repeats + 1U; ++r) {
+      forward.reset();
+      if (actual_t <= 8U) {
+        std::vector<std::uint32_t> prefix(64U);
+        for (std::uint32_t i = 0; i < 64U; ++i) {
+          prefix[i] = (i * 37U + 11U) % vocab_bound;
+        }
+        static_cast<void>(forward.run(prefix, sampling, false, true, false));
+      }
+      const auto res = forward.run(tokens, sampling, false, true, false);
+      if (r == 0U) {
+        for (const auto &st : res.stage_timings) {
+          sublayer_order.push_back(st.stage);
+          sublayer_dispatches[st.stage] = st.dispatch_count;
+        }
+      } else {
+        for (const auto &st : res.stage_timings) {
+          sublayer_gpu_samples_ns[st.stage].push_back(st.gpu_ms * 1.0e6);
+        }
+      }
+    }
+    ::unsetenv("OMLX_M5_PROFILE_SUBLAYERS");
+  }
+
   // Measure per-stage ICB range execution across repeats.
   std::map<std::string, std::vector<double>> stage_gpu_samples_ns;
   std::map<std::string, std::vector<double>> stage_wall_samples_ns;
@@ -764,6 +796,40 @@ Json profile_single_width_stages(
     });
   }
 
+  Json sublayer_gpu_json = Json::array();
+  for (const auto &sl_name : sublayer_order) {
+    const auto sl_stats = compute_distribution_stats(sublayer_gpu_samples_ns[sl_name]);
+    sublayer_gpu_json.push_back({
+        {"sublayer", sl_name},
+        {"dispatches", sublayer_dispatches[sl_name]},
+        {"p50_gpu_ms", sl_stats.p50 * 1.0e-6},
+        {"mean_gpu_ms", sl_stats.mean * 1.0e-6},
+    });
+  }
+
+  Json stage_details_json = Json::array();
+  for (const auto &st_name : stage_order) {
+    const auto g_stats = compute_distribution_stats(stage_gpu_samples_ns[st_name]);
+    const auto acc_it = accounting.find(st_name);
+    Json w_list = Json::array();
+    for (const auto &w : desc.weights) {
+      if (w.stage == st_name) {
+        w_list.push_back({{"object", w.object},
+                          {"n", w.n},
+                          {"k", w.k},
+                          {"format", w.format},
+                          {"fn", w.library + ":" + w.function}});
+      }
+    }
+    stage_details_json.push_back({
+        {"stage", st_name},
+        {"dispatches", stage_dispatches[st_name]},
+        {"p50_gpu_ms", g_stats.p50 * 1.0e-6},
+        {"kernels", acc_it != accounting.end() ? Json(acc_it->second.kernels) : Json::array()},
+        {"weights", std::move(w_list)},
+    });
+  }
+
   return {
       {"phase", phase_name},
       {"tokens", actual_t},
@@ -800,8 +866,10 @@ Json profile_single_width_stages(
                                : 0.0,
                            mono_gpu.mean, mono_effective_gbs)},
       {"sublayer_breakdown", format_buckets(arch_buckets)},
+      {"sublayer_gpu_timings", std::move(sublayer_gpu_json)},
       {"kernel_family_breakdown", format_buckets(kernel_family_buckets)},
       {"projection_route_summary", operator_routes_json},
+      {"stage_details", std::move(stage_details_json)},
   };
 }
 

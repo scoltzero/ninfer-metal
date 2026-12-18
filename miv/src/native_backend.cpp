@@ -299,6 +299,31 @@ namespace {
   return !(env != nullptr && std::string_view(env) == "1");
 }
 
+// [MODEL:Qwen4-35B-A3B] Stage 5.5 R6 Target 2 rollback toggle.
+[[nodiscard]] bool q4_s10_r6_tree_opt_enabled() noexcept {
+  const char *env = std::getenv("OMLX_M5_DISABLE_Q4_S10_R6_TREE_OPT");
+  return !(env != nullptr && std::string_view(env) == "1");
+}
+
+[[nodiscard]] bool dump_q4_tree_stats_enabled() noexcept {
+  const char *env = std::getenv("OMLX_M5_DUMP_Q4_TREE_STATS");
+  return env != nullptr && std::string_view(env) == "1";
+}
+
+struct Q4TreeDumpLedger {
+  std::uint64_t rounds = 0;
+  std::uint64_t sum_root_deg = 0;
+  std::uint64_t sum_max_depth = 0;
+  std::uint64_t sum_al = 0;
+  std::uint64_t gumbel_inversions = 0;
+  std::uint64_t multi_child_root = 0;
+  std::uint64_t pld_mo4 = 0, pld_mo8 = 0, pld_mo12 = 0, sum_pld_cnt = 0;
+  std::array<std::uint64_t, 5> w_hist{};
+  std::array<std::uint64_t, 16> acc_depth_hist{};
+  std::array<std::uint64_t, 16> slot_hit_hist{};
+  bool last_greedy = true;
+};
+
 [[nodiscard]] bool dump_uma_breakdown_enabled() noexcept {
   const char *env = std::getenv("OMLX_M5_DUMP_UMA_BREAKDOWN");
   return env != nullptr && std::string_view(env) == "1";
@@ -6520,6 +6545,37 @@ public:
       } catch (...) {
       }
     }
+    if (detail::dump_q4_tree_stats_enabled() && q4_tree_dump_.rounds > 0ULL &&
+        slot_ < owner_.slot_q4_verify_budgets.size()) {
+      try {
+        const auto &vb = owner_.slot_q4_verify_budgets[slot_];
+        const auto &st = vb.state_for(q4_tree_dump_.last_greedy);
+        nlohmann::json j = {
+            {"prompt_tokens", prompt_.size()},
+            {"produced", produced_},
+            {"temp", sampling_.temperature},
+            {"greedy", q4_tree_dump_.last_greedy},
+            {"rounds", q4_tree_dump_.rounds},
+            {"mean_al", double(q4_tree_dump_.sum_al) / double(q4_tree_dump_.rounds)},
+            {"mean_root_deg", double(q4_tree_dump_.sum_root_deg) / double(q4_tree_dump_.rounds)},
+            {"mean_max_depth", double(q4_tree_dump_.sum_max_depth) / double(q4_tree_dump_.rounds)},
+            {"gumbel_inversions", q4_tree_dump_.gumbel_inversions},
+            {"multi_child_root", q4_tree_dump_.multi_child_root},
+            {"pld_mo4", q4_tree_dump_.pld_mo4},
+            {"pld_mo8", q4_tree_dump_.pld_mo8},
+            {"pld_mo12", q4_tree_dump_.pld_mo12},
+            {"mean_pld_cnt", double(q4_tree_dump_.sum_pld_cnt) / double(q4_tree_dump_.rounds)},
+            {"w_hist", q4_tree_dump_.w_hist},
+            {"acc_depth_hist", q4_tree_dump_.acc_depth_hist},
+            {"slot_hit_hist", q4_tree_dump_.slot_hit_hist},
+            {"slope", st.slope},
+            {"intercepts", st.intercepts},
+            {"ewma_al", st.ewma_al},
+        };
+        std::fprintf(stderr, "miv q4_tree_dump %s\n", j.dump().c_str());
+      } catch (...) {
+      }
+    }
     const bool unwinding = std::uncaught_exceptions() > 0;
     const bool hard_aborted = is_hard_aborted();
     const bool discard_spec_state = unwinding || hard_aborted || failed_;
@@ -11663,7 +11719,8 @@ private:
         q4_bp.max_depth = std::clamp<std::uint32_t>(
             std::min<std::uint32_t>(draft_prep.width, remaining_new_tokens),
             2U, 8U);
-        q4_bp.max_rows = 16U;
+        q4_bp.max_rows =
+            detail::q4_s10_r6_tree_opt_enabled() ? 16U : (16U | 0x80000000U);
         q4_bp.draft_vocab_size = std::uint32_t(owner_.config.vocab_size);
         q4_bp.suffix_len = std::min<std::uint32_t>(pld_count, 16U);
         q4_bp.anchor = anchor_;
@@ -11927,6 +11984,49 @@ private:
           owner_.slot_q4_verify_budgets.at(slot_).observe_round(
               is_greedy_tree, eff_tree_rows, rows_arr, obs_arr,
               preselected.accepted_path);
+          if (detail::dump_q4_tree_stats_enabled()) {
+            q4_tree_dump_.last_greedy = is_greedy_tree;
+            ++q4_tree_dump_.rounds;
+            for (std::size_t wi = 0; wi < Qwen4VerifyBudget::kWidths.size(); ++wi) {
+              if (eff_tree_rows == Qwen4VerifyBudget::kWidths[wi]) {
+                ++q4_tree_dump_.w_hist[wi];
+                break;
+              }
+            }
+            if (pld_match_order >= 4U) ++q4_tree_dump_.pld_mo4;
+            if (pld_match_order >= 8U) ++q4_tree_dump_.pld_mo8;
+            if (pld_match_order >= 12U) ++q4_tree_dump_.pld_mo12;
+            q4_tree_dump_.sum_pld_cnt += pld_count;
+            std::uint64_t rdeg = 0, md = 0;
+            float q_d0 = -1.0F, q_d1 = -1.0F;
+            for (std::uint32_t r = 1U; r < eff_tree_rows; ++r) {
+              if ((obs_arr[r].pos_and_flags & 0x80000000U) == 0U) continue;
+              md = std::max<std::uint64_t>(md, rows_arr[r].depth);
+              if (rows_arr[r].parent == 0U) {
+                ++rdeg;
+                const std::uint32_t dord = (obs_arr[r].pos_and_flags >> 21U) & 0x7U;
+                if (dord == 0U) q_d0 = obs_arr[r].q_prob;
+                else if (dord == 1U) q_d1 = obs_arr[r].q_prob;
+              }
+            }
+            if (rdeg >= 2ULL) {
+              ++q4_tree_dump_.multi_child_root;
+              if (q_d0 >= 0.0F && q_d1 > q_d0 + 1e-4F) {
+                ++q4_tree_dump_.gumbel_inversions;
+              }
+            }
+            q4_tree_dump_.sum_root_deg += rdeg;
+            q4_tree_dump_.sum_max_depth += md;
+            const std::size_t plen = preselected.accepted_path.size();
+            q4_tree_dump_.sum_al += plen;
+            if (!preselected.accepted_path.empty()) {
+              const std::uint32_t last_s = preselected.accepted_path.back();
+              if (last_s < 16U) {
+                ++q4_tree_dump_.slot_hit_hist[last_s];
+                ++q4_tree_dump_.acc_depth_hist[std::min<std::size_t>(rows_arr[last_s].depth, 15U)];
+              }
+            }
+          }
         }
       }
 
@@ -13253,6 +13353,7 @@ private:
   RequestStats request_stats_;
   // [Stage2A] OMLX_M5_PHASE_TIMING=1 ledger (untouched when disabled).
   phase_timing::RequestLedger pt_;
+  detail::Q4TreeDumpLedger q4_tree_dump_;
   double pt_dec_begin_us_ = 0.0, pt_dec_end_us_ = 0.0;
   std::uint32_t pt_step_kind_ = 0U; // 0 other, 1 AR decode, 2 DFlash2 round
   std::size_t offset_ = 0, matched_tokens_ = 0, prefix_created_tokens_ = 0,

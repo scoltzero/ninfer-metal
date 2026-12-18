@@ -6384,18 +6384,18 @@ inline float q4_tree_calib_est(float q_prob, uint pos, float slope,
 
 inline void q4_tree_expand_node(
     uint u, uint top_k, uint dflash_positions, uint active_w, uint vocab,
-    bool is_greedy, float inv_temp, ulong seed, uint step_index, uint suffix_len,
-    float suffix_rate, float slope, constant float *intercepts, uint lane,
-    device const float *selector_scores, device const float *edge_energies,
-    device uint *tree_cand_ids, device float *tree_cand_q,
-    threadgroup const ushort *tg_depth, threadgroup const uint *tg_sel_idx,
-    threadgroup const uchar *tg_on_suffix, threadgroup const float *tg_reach,
-    threadgroup const uint *tg_sel_ids, threadgroup const uint *tg_suf_tok,
-    threadgroup uint *tg_cand_toks, threadgroup uchar *tg_cand_live,
-    threadgroup float *f_score, threadgroup float *f_q,
-    threadgroup float *f_est, threadgroup float *f_cap,
-    threadgroup uint *f_tok, threadgroup uint *f_meta,
-    threadgroup uint &f_count) {
+    bool is_greedy, bool use_r6_opt, float inv_temp, ulong seed, uint step_index,
+    uint suffix_len, float suffix_rate, float slope, constant float *intercepts,
+    uint lane, device const float *selector_scores,
+    device const float *edge_energies, device uint *tree_cand_ids,
+    device float *tree_cand_q, threadgroup const ushort *tg_depth,
+    threadgroup const uint *tg_sel_idx, threadgroup const uchar *tg_on_suffix,
+    threadgroup const float *tg_reach, threadgroup const uint *tg_sel_ids,
+    threadgroup const uint *tg_suf_tok, threadgroup uint *tg_cand_toks,
+    threadgroup uchar *tg_cand_live, threadgroup float *f_score,
+    threadgroup float *f_reach, threadgroup float *f_q,
+    threadgroup float *f_est, threadgroup float *f_cap, threadgroup uint *f_tok,
+    threadgroup uint *f_meta, threadgroup uint &f_count) {
   const uint d = uint(tg_depth[u]);
   if (d >= dflash_positions || (d + 1u) >= 8u) {
     return;
@@ -6486,6 +6486,8 @@ inline void q4_tree_expand_node(
   float left = max(0.0f, 1.0f - chain_rate);
   float reserved = chain_rate;
   bool joined_suffix = false;
+  const uint edge_base = f_count;
+  uint edge_added = 0u;
   for (uint ch = 0u; ch < 4u; ++ch) {
     const float open_k = (cand_live && (taken & (1u << lane)) == 0u) ? k_val : -INFINITY;
     const float best_k = simd_max(open_k);
@@ -6512,16 +6514,37 @@ inline void q4_tree_expand_node(
     if (joins_chain) {
       reserved = 0.0f;
     }
-    bound = min(bound, tg_reach[u] * own);
-    if (lane == 0u && bound > 1e-6f && own > 1e-6f && f_count < 64u) {
+    const float raw_reach = tg_reach[u] * own;
+    bound = min(bound, raw_reach);
+    const float score_val = use_r6_opt ? raw_reach : bound;
+    if (lane == 0u && score_val > 1e-6f && own > 1e-6f && f_count < 64u) {
       const uint e = f_count++;
-      f_score[e] = bound;
+      f_score[e] = score_val;
+      f_reach[e] = raw_reach;
       f_q[e] = q_drawn;
       f_est[e] = own;
       f_cap[e] = cap;
       f_tok[e] = d_tok;
       f_meta[e] = (u & 0x1Fu) | ((drawn & 0x1Fu) << 8u) |
                   ((ch & 0x7u) << 21u) | (joins_chain ? 0x40000000u : 0u);
+      ++edge_added;
+    }
+  }
+  // [MODEL:Qwen4-35B-A3B] Stage 5.5 R6: Isotonic upper-concave-envelope prefix
+  // priorities preserve strict ch=0..3 Option-A ordering without crushing a
+  // high-probability ch=1 subtree behind a noisy low-prob ch=0 Gumbel draw.
+  if (use_r6_opt && lane == 0u && edge_added > 1u) {
+    float prev_prio = INFINITY;
+    for (uint c = 0u; c < edge_added; ++c) {
+      float sum_g = 0.0f;
+      float best_avg = 0.0f;
+      for (uint j = c; j < edge_added; ++j) {
+        sum_g += f_reach[edge_base + j];
+        best_avg = max(best_avg, sum_g / float(j - c + 1u));
+      }
+      const float prio = min(prev_prio, best_avg);
+      f_score[edge_base + c] = prio;
+      prev_prio = prio;
     }
   }
   if (lane == 0u && chain_tok < vocab && !joined_suffix && reserved > 1e-6f &&
@@ -6530,6 +6553,7 @@ inline void q4_tree_expand_node(
     if (extra_bound > 1e-6f) {
       const uint e = f_count++;
       f_score[e] = extra_bound;
+      f_reach[e] = extra_bound;
       f_q[e] = -1.0f;
       f_est[e] = reserved;
       f_cap[e] = reserved;
@@ -6568,6 +6592,7 @@ kernel void omlx_m5_q4_build_hybrid_tree16(
   threadgroup uint tg_cand_toks[16];
   threadgroup uchar tg_cand_live[16];
   threadgroup float f_score[64];
+  threadgroup float f_reach[64];
   threadgroup float f_q[64];
   threadgroup float f_est[64];
   threadgroup float f_cap[64];
@@ -6583,7 +6608,9 @@ kernel void omlx_m5_q4_build_hybrid_tree16(
       p.max_tree_depth != 0u ? p.max_tree_depth : 15u, 1u, 15u);
   const uint dflash_positions =
       min(min(deepest, 7u), clamp(p.max_depth, 2u, 8u) - 1u);
-  const uint max_rows = clamp(p.max_rows, 1u, 16u);
+  const uint raw_max_rows = p.max_rows & 0xFFFFu;
+  const bool use_r6_opt = ((p.max_rows & 0x80000000u) == 0u);
+  const uint max_rows = clamp(raw_max_rows, 1u, 16u);
   const uint active_w = clamp(p.tree_width, 1u, max_rows);
   const bool is_greedy = (p.greedy != 0u) || (p.temp <= 0.0f);
   const float inv_temp = is_greedy ? 1.0f : (1.0f / max(p.temp, 1e-4f));
@@ -6605,6 +6632,8 @@ kernel void omlx_m5_q4_build_hybrid_tree16(
   }
   f_score[lane] = -INFINITY;
   f_score[lane + 32u] = -INFINITY;
+  f_reach[lane] = 0.0f;
+  f_reach[lane + 32u] = 0.0f;
   for (uint d_row = 0u; d_row <= dflash_positions && d_row < 8u; ++d_row) {
     if (lane < 16u) {
       tg_sel_ids[d_row * 16u + lane] =
@@ -6636,12 +6665,12 @@ kernel void omlx_m5_q4_build_hybrid_tree16(
 
   if (dflash_positions > 0u) {
     q4_tree_expand_node(
-        0u, top_k, dflash_positions, active_w, vocab, is_greedy, inv_temp, seed,
-        p.step_index, p.suffix_len, suffix_rate, p.calib_slope,
+        0u, top_k, dflash_positions, active_w, vocab, is_greedy, use_r6_opt,
+        inv_temp, seed, p.step_index, p.suffix_len, suffix_rate, p.calib_slope,
         p.calib_intercepts, lane, selector_scores, edge_energies, tree_cand_ids,
         tree_cand_q, tg_depth, tg_sel_idx, tg_on_suffix, tg_reach, tg_sel_ids,
-        tg_suf_tok, tg_cand_toks, tg_cand_live, f_score, f_q, f_est, f_cap,
-        f_tok, f_meta, f_count);
+        tg_suf_tok, tg_cand_toks, tg_cand_live, f_score, f_reach, f_q, f_est,
+        f_cap, f_tok, f_meta, f_count);
   }
 
   uint made = 1u;
@@ -6705,7 +6734,7 @@ kernel void omlx_m5_q4_build_hybrid_tree16(
       tg_parent[r] = ushort(chosen_u);
       tg_depth[r] = ushort(d1);
       tg_anc[r] = anc;
-      tg_reach[r] = best_sc;
+      tg_reach[r] = use_r6_opt ? f_reach[best_e] : best_sc;
       tg_on_suffix[r] = on_suf ? 1 : 0;
 
       tree_tokens[r] = tok;
@@ -6720,12 +6749,12 @@ kernel void omlx_m5_q4_build_hybrid_tree16(
     simdgroup_barrier(mem_flags::mem_threadgroup);
     if (d1 < dflash_positions) {
       q4_tree_expand_node(
-          r, top_k, dflash_positions, active_w, vocab, is_greedy, inv_temp,
-          seed, p.step_index, p.suffix_len, suffix_rate, p.calib_slope,
+          r, top_k, dflash_positions, active_w, vocab, is_greedy, use_r6_opt,
+          inv_temp, seed, p.step_index, p.suffix_len, suffix_rate, p.calib_slope,
           p.calib_intercepts, lane, selector_scores, edge_energies,
           tree_cand_ids, tree_cand_q, tg_depth, tg_sel_idx, tg_on_suffix,
           tg_reach, tg_sel_ids, tg_suf_tok, tg_cand_toks, tg_cand_live,
-          f_score, f_q, f_est, f_cap, f_tok, f_meta, f_count);
+          f_score, f_reach, f_q, f_est, f_cap, f_tok, f_meta, f_count);
     } else if (on_suf && has_suf && d1 < deepest && d1 < p.suffix_len &&
                d1 < 16u) {
       if (lane == 0u && f_count < 64u) {
@@ -6735,6 +6764,7 @@ kernel void omlx_m5_q4_build_hybrid_tree16(
           if (extra_bound > 1e-6f) {
             const uint e = f_count++;
             f_score[e] = extra_bound;
+            f_reach[e] = extra_bound;
             f_q[e] = -1.0f;
             f_est[e] = suffix_rate;
             f_cap[e] = suffix_rate;
