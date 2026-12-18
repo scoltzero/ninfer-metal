@@ -266,6 +266,15 @@ inline U32 affine_nax_mp(U32 t) { return ((t + 7u) / 8u) * 8u; }
   return true;
 }
 
+// [MODEL:Qwen4-35B-A3B] Stage 5.5 R6 Target 1 rollback switch.
+[[nodiscard]] inline bool q4_s10_r6_attn_opt_enabled() noexcept {
+  if (const char *dis = std::getenv("OMLX_M5_DISABLE_Q4_S10_R6_ATTN_OPT");
+      dis != nullptr && std::string_view(dis) == "1") {
+    return false;
+  }
+  return true;
+}
+
 [[nodiscard]] inline bool
 affine_nax_apple10_or_forced(const Encoder &e) noexcept {
   const auto &cap = e.metal_context().capabilities();

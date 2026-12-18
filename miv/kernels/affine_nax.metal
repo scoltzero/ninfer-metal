@@ -12998,6 +12998,1101 @@ kernel void omlx_m5_qwen4_hc_all_mivfp4_down_q8_up_tap_h2048_r256_nax_bm16_t256(
 }
 
 // ============================================================================
+// [MODEL:Qwen4-35B-A3B] Stage 5.5 R6 Target 1B: 80-TG + Lower-GPR 1-Dispatch
+// HC Mega-Kernels (`bm8` and `bm16`):
+//   - Launches 80 TGs so tg[64..79] execute inject_w [4x8192] in parallel with
+//     tg[0..63] down_w [256x8192], reading hc_normed 1x instead of 4x.
+//   - Halves bm16 Phase 1b-A reduction barriers (4 -> 2) using parts[7*8*32].
+//   - Vectorizes coherent down_partials float4 stores / float2 loads and
+//     shortens A/B live ranges to reduce Apple10 GPR count.
+// ============================================================================
+
+union HcNaxBm16H2048SmemR6 {
+  struct {
+    float p1a_ss[8];
+    float parts[7u * 8u * 32u];
+  } p1;
+  struct {
+    bfloat act_bf[16][256];
+    bfloat mix_sh[16][4][32];
+  } p2;
+};
+
+template <typename SmemT>
+inline __attribute__((always_inline)) void hc_nax_p1b_inject_1x_impl(
+    device const uchar *inject_w,
+    device const bfloat *inject_s,
+    device const bfloat *inject_b,
+    device coherent(device) bfloat *hc_normed,
+    device coherent(device) float *inj_partials,
+    threadgroup SmemT &smem,
+    uint k_sp,
+    uint rows,
+    ulong kPartRowStride,
+    uint flags,
+    uint sgi,
+    uint lane) {
+  constexpr uint GROUPS = 128u;
+  constexpr uint K = 8192u;
+  const uint g = k_sp * 8u + sgi;
+  const ulong g_off = ulong(g) * 64ul;
+  const bool inj_nax_v2 = (flags & 2u) != 0u;
+  device const uint *inj_sb = reinterpret_cast<device const uint *>(inject_s);
+  const uint dr = lane >> 2u;
+  const uint k_l = lane & 3u;
+
+  half4 iw[4] = {half4(0.0h), half4(0.0h), half4(0.0h), half4(0.0h)};
+  float4 sci(0.0f);
+  float4 bii(0.0f);
+  if (lane < 16u) {
+    #pragma clang loop unroll(full)
+    for (uint ir = 0u; ir < 4u; ++ir) {
+      uint iw_u;
+      if (inj_nax_v2) {
+        device const uchar *ci = inject_w + ulong(g) * 1024ul;
+        iw_u = reinterpret_cast<device const uint *>(
+            ci + ulong(ir) * 64ul)[k_l * 4u + dr];
+        const uint sbi = inj_sb[ulong(g) * 16ul + ir];
+        sci[ir] = as_type<float>((sbi & 0xFFFFu) << 16u);
+        bii[ir] = as_type<float>(sbi & 0xFFFF0000u);
+      } else {
+        const ulong si_idx = ulong(ir) * GROUPS + ulong(g);
+        sci[ir] = float(inject_s[si_idx]);
+        bii[ir] = float(inject_b[si_idx]);
+        device const uint *wu = reinterpret_cast<device const uint *>(
+            inject_w + ulong(ir) * K + g_off);
+        iw_u = wu[lane];
+      }
+      iw[ir] = hc_nax_unpack_q8_h4(iw_u);
+    }
+  }
+
+  for (uint r = 0u; r < rows; ++r) {
+    float4 xf(0.0f);
+    float lsum = 0.0f;
+    if (lane < 16u) {
+      xf = float4(reinterpret_cast<device coherent(device) const bfloat4 *>(
+          hc_normed + ulong(r) * K + g_off)[lane]);
+      lsum = (xf.x + xf.y) + (xf.z + xf.w);
+    }
+    #pragma clang loop unroll(full)
+    for (uint ir = 0u; ir < 4u; ++ir) {
+      float acc = 0.0f;
+      if (lane < 16u) {
+        const float dt = dot(
+            float4(float(iw[ir].x), float(iw[ir].y), float(iw[ir].z),
+                   float(iw[ir].w)),
+            xf);
+        acc = fma(sci[ir], dt, bii[ir] * lsum);
+      }
+      const float iv = simd_sum(acc);
+      if (lane == 0u) {
+        smem.p1.parts[(ir * rows + r) * 8u + sgi] = iv;
+      }
+    }
+  }
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  if (sgi < 4u && lane < rows) {
+    const uint base = (sgi * rows + lane) * 8u;
+    const float sum_v =
+        ((smem.p1.parts[base + 0u] + smem.p1.parts[base + 1u]) +
+         (smem.p1.parts[base + 2u] + smem.p1.parts[base + 3u])) +
+        ((smem.p1.parts[base + 4u] + smem.p1.parts[base + 5u]) +
+         (smem.p1.parts[base + 6u] + smem.p1.parts[base + 7u]));
+    inj_partials[ulong(sgi * 16u + k_sp) * kPartRowStride + lane] = sum_v;
+  }
+}
+
+template <bool UpQ8, bool EmitTap>
+inline __attribute__((always_inline)) void hc_nax_all_h2048_r256_bm8_t256_r6_impl(
+    device const bfloat *hc_src,
+    device const bfloat *delta,
+    device const bfloat *nw,
+    device bfloat *hc_dst,
+    device const uchar *down_w,
+    device const bfloat *down_s,
+    device const uchar *inject_w,
+    device const bfloat *inject_s,
+    device const bfloat *inject_b,
+    device const uchar *up_w,
+    device const bfloat *up_s,
+    device atomic_uint *act_u32,
+    device bfloat *inj_buf,
+    device bfloat *mixed,
+    device atomic_uint *sync_buf,
+    device coherent(device) bfloat *hc_normed,
+    device coherent(device) bfloat *hc_fwht,
+    device bfloat *tap_features,
+    constant HcNaxAllParams &p,
+    threadgroup HcNaxBm8H2048Smem &smem,
+    threadgroup half2 *lut2,
+    uint3 group,
+    uint lane,
+    uint sgi) {
+  if (!affine_has_apple10_nax_layout()) {
+    return;
+  }
+  constexpr uint H = 2048u, HC = 4u, K = 8192u, R = 256u;
+  constexpr uint GROUPS = K / 64u;   // 128
+  constexpr uint GROUPS_R = R / 64u; // 4
+  constexpr uint kMaxRows = 8u;
+  constexpr ulong kPartRowStride = 8ul;
+  constexpr ulong kDownPartOff = 131072ul;
+  constexpr ulong kInjPartOff = 163840ul;
+
+  const uint tg = group.y;
+  const uint num_tgs = p.num_tgs;
+  const uint rows = p.rows;
+  if (rows == 0u || rows > kMaxRows || num_tgs == 0u || tg >= num_tgs) {
+    return;
+  }
+
+  const uint tid = sgi * 32u + lane;
+  const bool deferred = (p.deferred != 0u);
+  affine_mivfp4_init_lut2<1u, 256u>(lut2, tid);
+
+  const uint total_sr = rows * HC;
+  for (uint sr = tg; sr < total_sr; sr += num_tgs) {
+    const uint r = sr >> 2u;
+    const uint st = sr & 3u;
+    const ulong st_off = ulong(r) * K + ulong(st) * H;
+    const ulong nw_off = ulong(st) * H;
+    device const bfloat2 *src2 = reinterpret_cast<device const bfloat2 *>(hc_src + st_off);
+    device const bfloat2 *del2 = reinterpret_cast<device const bfloat2 *>(delta + ulong(r) * H);
+    device const bfloat2 *nw2 = reinterpret_cast<device const bfloat2 *>(nw + nw_off);
+    device bfloat2 *dst2 = reinterpret_cast<device bfloat2 *>(hc_dst + st_off);
+    device coherent(device) bfloat2 *norm2 =
+        reinterpret_cast<device coherent(device) bfloat2 *>(hc_normed + st_off);
+    device coherent(device) bfloat2 *fwht2 =
+        reinterpret_cast<device coherent(device) bfloat2 *>(hc_fwht + st_off);
+    const float gate =
+        deferred ? float(inj_buf[p.inj_in_off + ulong(r) * HC + st]) : 0.0f;
+
+    const uint i0 = 0u * 256u + tid;
+    const uint i1 = 1u * 256u + tid;
+    const uint i2 = 2u * 256u + tid;
+    const uint i3 = 3u * 256u + tid;
+    float ss = 0.0f;
+    const bfloat2 mv0 = hc_nax_p1a_load_add(src2, del2, dst2, i0, deferred, gate, ss);
+    const bfloat2 mv1 = hc_nax_p1a_load_add(src2, del2, dst2, i1, deferred, gate, ss);
+    const bfloat2 mv2 = hc_nax_p1a_load_add(src2, del2, dst2, i2, deferred, gate, ss);
+    const bfloat2 mv3 = hc_nax_p1a_load_add(src2, del2, dst2, i3, deferred, gate, ss);
+    const float ss_sg = simd_sum(ss);
+    if (lane == 0u) {
+      smem.p1.p1a_ss[sgi] = ss_sg;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    const float s_sum0 =
+        (smem.p1.p1a_ss[0] + smem.p1.p1a_ss[1]) +
+        (smem.p1.p1a_ss[2] + smem.p1.p1a_ss[3]);
+    const float s_sum1 =
+        (smem.p1.p1a_ss[4] + smem.p1.p1a_ss[5]) +
+        (smem.p1.p1a_ss[6] + smem.p1.p1a_ss[7]);
+    const float inv = precise::rsqrt((s_sum0 + s_sum1) / float(H) + p.eps);
+
+    hc_nax_p1a_norm_fwht(nw2, norm2, fwht2, i0, lane, mv0, inv);
+    hc_nax_p1a_norm_fwht(nw2, norm2, fwht2, i1, lane, mv1, inv);
+    hc_nax_p1a_norm_fwht(nw2, norm2, fwht2, i2, lane, mv2, inv);
+    hc_nax_p1a_norm_fwht(nw2, norm2, fwht2, i3, lane, mv3, inv);
+    if (sr + num_tgs < total_sr) {
+      threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+  }
+
+  hc_nax_grid_barrier<true>(sync_buf, p.sync_slot, num_tgs, sgi, lane);
+
+  device coherent(device) float *down_partials =
+      reinterpret_cast<device coherent(device) float *>(
+          reinterpret_cast<device coherent(device) uchar *>(hc_fwht) + kDownPartOff);
+  device coherent(device) float *inj_partials =
+      reinterpret_cast<device coherent(device) float *>(
+          reinterpret_cast<device coherent(device) uchar *>(hc_fwht) + kInjPartOff);
+
+  const uint qid = lane >> 2u;
+  const uint fm = (qid & 4u) | ((lane >> 1u) & 3u); // 0..7
+  const uint q = (qid & 2u) | (lane & 1u);           // 0..3
+  const uint fn = q * 4u;                            // 0, 4, 8, 12
+  const bool has_r0 = (fm < rows);
+
+  // Phase 1b: 80-way parallel down_w (0..63) + inject_w (64..79).
+  {
+    device const uint *down_sb = reinterpret_cast<device const uint *>(down_s);
+    for (uint b = tg; b < 80u; b += num_tgs) {
+      if (b < 64u) {
+        const uint tile_n = b >> 2u;
+        const uint k_split = b & 3u;
+        const uint g0 = k_split * 32u + sgi * 4u;
+        const uint g1 = g0 + 4u;
+        const uint row_idx = fm;
+        float4 D0(0.0f);
+
+        for (uint g = g0; g < g1; ++g) {
+          device coherent(device) const bfloat *xp =
+              hc_fwht + ulong(row_idx) * K + ulong(g) * 64ul + fn;
+          const uint ms0 = down_sb[ulong(g) * R + tile_n * 16u + fm];
+          const uint ms1 = down_sb[ulong(g) * R + tile_n * 16u + fm + 8u];
+          const float ss0 = omlx_m5_mivfp4_super_scale_f32(ms0);
+          const float ss1 = omlx_m5_mivfp4_super_scale_f32(ms1);
+          device const uint *wc0_u =
+              reinterpret_cast<device const uint *>(
+                  down_w + (ulong(tile_n) * GROUPS + ulong(g)) * 512ul +
+                  ulong(fm) * 32ul) +
+              ulong(q) * 2ul;
+          {
+            const bfloat4 a00 = has_r0 ? *reinterpret_cast<device coherent(device) const bfloat4 *>(xp + 0u) : bfloat4(0.0bf);
+            const bfloat4 a01 = has_r0 ? *reinterpret_cast<device coherent(device) const bfloat4 *>(xp + 16u) : bfloat4(0.0bf);
+            const uint u0_x = wc0_u[0ul];
+            const uint u1_x = wc0_u[64ul];
+            const bfloat4 b0_lo = affine_zram_mivfp4_unpack4(
+                u0_x, ss0 * float(half((ms0 >> 16u) & 0xFu)), lut2);
+            const bfloat4 b0_hi = affine_zram_mivfp4_unpack4(
+                u1_x, ss1 * float(half((ms1 >> 16u) & 0xFu)), lut2);
+            const bfloat4 b1_lo = affine_zram_mivfp4_unpack4(
+                u0_x >> 16u, ss0 * float(half((ms0 >> 20u) & 0xFu)), lut2);
+            const bfloat4 b1_hi = affine_zram_mivfp4_unpack4(
+                u1_x >> 16u, ss1 * float(half((ms1 >> 20u) & 0xFu)), lut2);
+            affine_nax_mma_bm8_bf16<true>(D0, a00, a01, b0_lo, b0_hi, b1_lo, b1_hi);
+          }
+          simdgroup_barrier(mem_flags::mem_none);
+          {
+            const bfloat4 a02 = has_r0 ? *reinterpret_cast<device coherent(device) const bfloat4 *>(xp + 32u) : bfloat4(0.0bf);
+            const bfloat4 a03 = has_r0 ? *reinterpret_cast<device coherent(device) const bfloat4 *>(xp + 48u) : bfloat4(0.0bf);
+            const uint u0_y = wc0_u[1ul];
+            const uint u1_y = wc0_u[65ul];
+            const bfloat4 b2_lo = affine_zram_mivfp4_unpack4(
+                u0_y, ss0 * float(half((ms0 >> 24u) & 0xFu)), lut2);
+            const bfloat4 b2_hi = affine_zram_mivfp4_unpack4(
+                u1_y, ss1 * float(half((ms1 >> 24u) & 0xFu)), lut2);
+            const bfloat4 b3_lo = affine_zram_mivfp4_unpack4(
+                u0_y >> 16u, ss0 * float(half((ms0 >> 28u) & 0xFu)), lut2);
+            const bfloat4 b3_hi = affine_zram_mivfp4_unpack4(
+                u1_y >> 16u, ss1 * float(half((ms1 >> 28u) & 0xFu)), lut2);
+            affine_nax_mma_bm8_bf16<true>(D0, a02, a03, b2_lo, b2_hi, b3_lo, b3_hi);
+          }
+        }
+
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (sgi > 0u) {
+          #pragma clang loop unroll(full)
+          for (uint i = 0u; i < 4u; ++i) {
+            smem.p1.parts[((sgi - 1u) * 4u + i) * 32u + lane] = D0[i];
+          }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (sgi == 0u && has_r0) {
+          for (uint s = 1u; s < 8u; ++s) {
+            #pragma clang loop unroll(full)
+            for (uint i = 0u; i < 4u; ++i) {
+              D0[i] += smem.p1.parts[((s - 1u) * 4u + i) * 32u + lane];
+            }
+          }
+          const ulong dp_off =
+              (ulong(k_split) * kPartRowStride + ulong(row_idx)) * R +
+              tile_n * 16u + fn;
+          *reinterpret_cast<device coherent(device) float4 *>(
+              down_partials + dp_off) = D0;
+        }
+      } else if (p.inject != 0u) {
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        hc_nax_p1b_inject_1x_impl(inject_w, inject_s, inject_b, hc_normed,
+                                  inj_partials, smem, b - 64u, rows,
+                                  kPartRowStride, p.flags, sgi, lane);
+      }
+      if (b + num_tgs < 80u) {
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+      }
+    }
+  }
+
+  hc_nax_grid_barrier<true>(sync_buf, p.sync_slot, num_tgs, sgi, lane);
+  if (tg >= 64u) {
+    return;
+  }
+
+  // Phase 2-A: Finalize inject + sum 4 K-splits of down_partials -> SiLU (+ FWHT-64)
+  if (p.inject != 0u && sgi == 0u) {
+    for (uint inj_row = tg; inj_row < HC; inj_row += 64u) {
+      for (uint r = 0u; r < rows; ++r) {
+        const float part =
+            (lane < 16u) ? inj_partials[ulong(inj_row * 16u + lane) * kPartRowStride + r] : 0.0f;
+        const float iv = simd_sum(part);
+        if (lane == 0u) {
+          float v = float(bfloat(iv));
+          v = float(bfloat(v * 0.25f));
+          inj_buf[p.inj_out_off + ulong(r) * HC + inj_row] =
+              bfloat(2.0f * float(bfloat(1.0f / (1.0f + metal::exp(-v)))));
+        }
+      }
+    }
+  }
+  {
+    device const uint *up_sb = reinterpret_cast<device const uint *>(up_s);
+    const uint st = sgi >> 1u;
+    const uint ht = sgi & 1u;
+    {
+      const uint total_g = rows * GROUPS_R;
+      for (uint rg = sgi; rg < total_g; rg += 8u) {
+        const uint r_st = rg >> 2u;
+        const uint g_st = rg & 3u;
+        const uint col0 = g_st * 64u + lane * 2u;
+        const ulong b0 = ulong(r_st) * R + col0;
+        const ulong b1 = b0 + kPartRowStride * R;
+        const ulong b2 = b0 + (2ul * kPartRowStride) * R;
+        const ulong b3 = b0 + (3ul * kPartRowStride) * R;
+        const float2 p0 = *reinterpret_cast<device coherent(device) const float2 *>(down_partials + b0);
+        const float2 p1 = *reinterpret_cast<device coherent(device) const float2 *>(down_partials + b1);
+        const float2 p2 = *reinterpret_cast<device coherent(device) const float2 *>(down_partials + b2);
+        const float2 p3 = *reinterpret_cast<device coherent(device) const float2 *>(down_partials + b3);
+        const float2 s_v = (p0 + p1) + (p2 + p3);
+        float v0 = float(bfloat(s_v.x));
+        v0 = float(bfloat(v0 * 0.25f));
+        const bfloat ao0 = bfloat(v0 / (1.0f + metal::exp(-v0)));
+        float v1 = float(bfloat(s_v.y));
+        v1 = float(bfloat(v1 * 0.25f));
+        const bfloat ao1 = bfloat(v1 / (1.0f + metal::exp(-v1)));
+        if (tg == 0u) {
+          const uint pk =
+              uint(as_type<ushort>(ao0)) | (uint(as_type<ushort>(ao1)) << 16u);
+          atomic_store_explicit(
+              &act_u32[ulong(r_st) * 128ul + g_st * 32u + lane], pk,
+              memory_order_relaxed);
+        }
+        if constexpr (!UpQ8) {
+          float f0 = float(ao0);
+          float f1 = float(ao1);
+          omlx_m5_fwht64_sg32(f0, f1, lane);
+          smem.p2.act_bf[r_st][col0 + 0u] = bfloat(f0);
+          smem.p2.act_bf[r_st][col0 + 1u] = bfloat(f1);
+        } else {
+          smem.p2.act_bf[r_st][col0 + 0u] = ao0;
+          smem.p2.act_bf[r_st][col0 + 1u] = ao1;
+        }
+      }
+      threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+
+    // Phase 2-B: Apple10 NAX BM=8 up_w [8192, 256]
+    {
+      const uint act_row = has_r0 ? fm : 0u;
+      const uint u_blk = tg;
+      const uint tile_n = st * 128u + u_blk * 2u + ht;
+      float4 D0(0.0f);
+
+      for (uint g = 0u; g < GROUPS_R; ++g) {
+        threadgroup const bfloat *ap = &smem.p2.act_bf[act_row][g * 64u + fn];
+        if constexpr (!UpQ8) {
+          const uint ms0 = up_sb[ulong(g) * K + tile_n * 16u + fm];
+          const uint ms1 = up_sb[ulong(g) * K + tile_n * 16u + fm + 8u];
+          const float ss0 = omlx_m5_mivfp4_super_scale_f32(ms0);
+          const float ss1 = omlx_m5_mivfp4_super_scale_f32(ms1);
+          device const uint *wc0_u =
+              reinterpret_cast<device const uint *>(
+                  up_w + (ulong(tile_n) * GROUPS_R + ulong(g)) * 512ul +
+                  ulong(fm) * 32ul) +
+              ulong(q) * 2ul;
+          {
+            const bfloat4 a00 = has_r0 ? *reinterpret_cast<threadgroup const bfloat4 *>(ap + 0u) : bfloat4(0.0bf);
+            const bfloat4 a01 = has_r0 ? *reinterpret_cast<threadgroup const bfloat4 *>(ap + 16u) : bfloat4(0.0bf);
+            const uint u0_x = wc0_u[0ul];
+            const uint u1_x = wc0_u[64ul];
+            const bfloat4 b0_lo = affine_zram_mivfp4_unpack4(
+                u0_x, ss0 * float(half((ms0 >> 16u) & 0xFu)), lut2);
+            const bfloat4 b0_hi = affine_zram_mivfp4_unpack4(
+                u1_x, ss1 * float(half((ms1 >> 16u) & 0xFu)), lut2);
+            const bfloat4 b1_lo = affine_zram_mivfp4_unpack4(
+                u0_x >> 16u, ss0 * float(half((ms0 >> 20u) & 0xFu)), lut2);
+            const bfloat4 b1_hi = affine_zram_mivfp4_unpack4(
+                u1_x >> 16u, ss1 * float(half((ms1 >> 20u) & 0xFu)), lut2);
+            affine_nax_mma_bm8_bf16<true>(D0, a00, a01, b0_lo, b0_hi, b1_lo, b1_hi);
+          }
+          simdgroup_barrier(mem_flags::mem_none);
+          {
+            const bfloat4 a02 = has_r0 ? *reinterpret_cast<threadgroup const bfloat4 *>(ap + 32u) : bfloat4(0.0bf);
+            const bfloat4 a03 = has_r0 ? *reinterpret_cast<threadgroup const bfloat4 *>(ap + 48u) : bfloat4(0.0bf);
+            const uint u0_y = wc0_u[1ul];
+            const uint u1_y = wc0_u[65ul];
+            const bfloat4 b2_lo = affine_zram_mivfp4_unpack4(
+                u0_y, ss0 * float(half((ms0 >> 24u) & 0xFu)), lut2);
+            const bfloat4 b2_hi = affine_zram_mivfp4_unpack4(
+                u1_y, ss1 * float(half((ms1 >> 24u) & 0xFu)), lut2);
+            const bfloat4 b3_lo = affine_zram_mivfp4_unpack4(
+                u0_y >> 16u, ss0 * float(half((ms0 >> 28u) & 0xFu)), lut2);
+            const bfloat4 b3_hi = affine_zram_mivfp4_unpack4(
+                u1_y >> 16u, ss1 * float(half((ms1 >> 28u) & 0xFu)), lut2);
+            affine_nax_mma_bm8_bf16<true>(D0, a02, a03, b2_lo, b2_hi, b3_lo, b3_hi);
+          }
+        } else {
+          device const uint2 *wc0_u2 =
+              reinterpret_cast<device const uint2 *>(
+                  up_w + (ulong(tile_n) * GROUPS_R + ulong(g)) * 1024ul +
+                  ulong(fm) * 64ul) +
+              ulong(q) * 2ul;
+          float4 P(0.0f);
+          float xsum_r = 0.0f;
+          {
+            const bfloat4 a00 = has_r0 ? *reinterpret_cast<threadgroup const bfloat4 *>(ap + 0u) : bfloat4(0.0bf);
+            const bfloat4 a01 = has_r0 ? *reinterpret_cast<threadgroup const bfloat4 *>(ap + 16u) : bfloat4(0.0bf);
+            const float4 sx = float4(a00) + float4(a01);
+            xsum_r = (sx.x + sx.y) + (sx.z + sx.w);
+            const uint2 u0_lo = wc0_u2[0ul];
+            const uint2 u1_lo = wc0_u2[64ul];
+            affine_nax_mma_bm8_bf16<false>(
+                P, a00, a01,
+                affine_zram_q8_unpack4(u0_lo.x),
+                affine_zram_q8_unpack4(u1_lo.x),
+                affine_zram_q8_unpack4(u0_lo.y),
+                affine_zram_q8_unpack4(u1_lo.y));
+          }
+          {
+            const bfloat4 a02 = has_r0 ? *reinterpret_cast<threadgroup const bfloat4 *>(ap + 32u) : bfloat4(0.0bf);
+            const bfloat4 a03 = has_r0 ? *reinterpret_cast<threadgroup const bfloat4 *>(ap + 48u) : bfloat4(0.0bf);
+            const float4 sx = float4(a02) + float4(a03);
+            xsum_r += (sx.x + sx.y) + (sx.z + sx.w);
+            xsum_r += simd_shuffle_xor(xsum_r, ushort(1u));
+            xsum_r += simd_shuffle_xor(xsum_r, ushort(8u));
+            const uint2 u0_hi = wc0_u2[1ul];
+            const uint2 u1_hi = wc0_u2[65ul];
+            affine_nax_mma_bm8_bf16<true>(
+                P, a02, a03,
+                affine_zram_q8_unpack4(u0_hi.x),
+                affine_zram_q8_unpack4(u1_hi.x),
+                affine_zram_q8_unpack4(u0_hi.y),
+                affine_zram_q8_unpack4(u1_hi.y));
+          }
+          const uint4 sb4 = *reinterpret_cast<device const uint4 *>(
+              up_sb + ulong(g) * K + ulong(tile_n) * 16u + fn);
+          #pragma clang loop unroll(full)
+          for (uint j = 0u; j < 4u; ++j) {
+            const vec<bfloat, 2> sb_p = as_type<vec<bfloat, 2>>(sb4[j]);
+            D0[j] = fma(float(sb_p[0]), P[j], fma(float(sb_p[1]), xsum_r, D0[j]));
+          }
+        }
+      }
+
+      if (has_r0) {
+        const uint local_h = ht * 16u + fn;
+        const uint out_row = st * H + u_blk * 32u + local_h;
+        const bfloat4 yv = *reinterpret_cast<device coherent(device) const bfloat4 *>(
+            hc_normed + ulong(fm) * K + out_row);
+        #pragma clang loop unroll(full)
+        for (uint j = 0u; j < 4u; ++j) {
+          const float u = float(bfloat(D0[j]));
+          const bfloat g_val = bfloat(1.0f / (1.0f + metal::exp(-u)));
+          smem.p2.mix_sh[fm][st][local_h + j] = bfloat(float(g_val) * float(yv[j]));
+        }
+      }
+      threadgroup_barrier(mem_flags::mem_threadgroup);
+
+      if (sgi < rows) {
+        const float mix_v =
+            ((float(smem.p2.mix_sh[sgi][0][lane]) +
+              float(smem.p2.mix_sh[sgi][1][lane])) +
+             float(smem.p2.mix_sh[sgi][2][lane])) +
+            float(smem.p2.mix_sh[sgi][3][lane]);
+        const uint col = u_blk * 32u + lane;
+        const bfloat out_bf = bfloat(mix_v * 0.25f);
+        mixed[ulong(sgi) * H + col] = out_bf;
+        if constexpr (EmitTap) {
+          if ((p.flags & 0x8000u) != 0u) {
+            const uint num_taps = (p.flags >> 16u) & 0xFFu;
+            const uint tap_idx = p.flags >> 24u;
+            tap_features[(ulong(sgi) * ulong(num_taps) + ulong(tap_idx)) * ulong(H) +
+                         ulong(col)] = out_bf;
+          }
+        }
+      }
+    }
+  }
+}
+
+template <bool UpQ8, bool EmitTap>
+inline __attribute__((always_inline)) void hc_nax_all_h2048_r256_bm16_t256_r6_impl(
+    device const bfloat *hc_src,
+    device const bfloat *delta,
+    device const bfloat *nw,
+    device bfloat *hc_dst,
+    device const uchar *down_w,
+    device const bfloat *down_s,
+    device const uchar *inject_w,
+    device const bfloat *inject_s,
+    device const bfloat *inject_b,
+    device const uchar *up_w,
+    device const bfloat *up_s,
+    device atomic_uint *act_u32,
+    device bfloat *inj_buf,
+    device bfloat *mixed,
+    device atomic_uint *sync_buf,
+    device coherent(device) bfloat *hc_normed,
+    device coherent(device) bfloat *hc_fwht,
+    device bfloat *tap_features,
+    constant HcNaxAllParams &p,
+    threadgroup HcNaxBm16H2048SmemR6 &smem,
+    threadgroup half2 *lut2,
+    uint3 group,
+    uint lane,
+    uint sgi) {
+  if (!affine_has_apple10_nax_layout()) {
+    return;
+  }
+  constexpr uint H = 2048u, HC = 4u, K = 8192u, R = 256u;
+  constexpr uint GROUPS = K / 64u;   // 128
+  constexpr uint GROUPS_R = R / 64u; // 4
+  constexpr uint kMaxRows = 16u;
+  constexpr ulong kPartRowStride = 16ul;
+  constexpr ulong kDownPartOff = 262144ul;
+  constexpr ulong kInjPartOff = 327680ul;
+
+  const uint tg = group.y;
+  const uint num_tgs = p.num_tgs;
+  const uint rows = p.rows;
+  if (rows == 0u || rows > kMaxRows || num_tgs == 0u || tg >= num_tgs) {
+    return;
+  }
+
+  const uint tid = sgi * 32u + lane;
+  const bool deferred = (p.deferred != 0u);
+  affine_mivfp4_init_lut2<1u, 256u>(lut2, tid);
+
+  const uint total_sr = rows * HC;
+  for (uint sr = tg; sr < total_sr; sr += num_tgs) {
+    const uint r = sr >> 2u;
+    const uint st = sr & 3u;
+    const ulong st_off = ulong(r) * K + ulong(st) * H;
+    const ulong nw_off = ulong(st) * H;
+    device const bfloat2 *src2 = reinterpret_cast<device const bfloat2 *>(hc_src + st_off);
+    device const bfloat2 *del2 = reinterpret_cast<device const bfloat2 *>(delta + ulong(r) * H);
+    device const bfloat2 *nw2 = reinterpret_cast<device const bfloat2 *>(nw + nw_off);
+    device bfloat2 *dst2 = reinterpret_cast<device bfloat2 *>(hc_dst + st_off);
+    device coherent(device) bfloat2 *norm2 =
+        reinterpret_cast<device coherent(device) bfloat2 *>(hc_normed + st_off);
+    device coherent(device) bfloat2 *fwht2 =
+        reinterpret_cast<device coherent(device) bfloat2 *>(hc_fwht + st_off);
+    const float gate =
+        deferred ? float(inj_buf[p.inj_in_off + ulong(r) * HC + st]) : 0.0f;
+
+    const uint i0 = 0u * 256u + tid;
+    const uint i1 = 1u * 256u + tid;
+    const uint i2 = 2u * 256u + tid;
+    const uint i3 = 3u * 256u + tid;
+    float ss = 0.0f;
+    const bfloat2 mv0 = hc_nax_p1a_load_add(src2, del2, dst2, i0, deferred, gate, ss);
+    const bfloat2 mv1 = hc_nax_p1a_load_add(src2, del2, dst2, i1, deferred, gate, ss);
+    const bfloat2 mv2 = hc_nax_p1a_load_add(src2, del2, dst2, i2, deferred, gate, ss);
+    const bfloat2 mv3 = hc_nax_p1a_load_add(src2, del2, dst2, i3, deferred, gate, ss);
+    const float ss_sg = simd_sum(ss);
+    if (lane == 0u) {
+      smem.p1.p1a_ss[sgi] = ss_sg;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    const float s_sum0 =
+        (smem.p1.p1a_ss[0] + smem.p1.p1a_ss[1]) +
+        (smem.p1.p1a_ss[2] + smem.p1.p1a_ss[3]);
+    const float s_sum1 =
+        (smem.p1.p1a_ss[4] + smem.p1.p1a_ss[5]) +
+        (smem.p1.p1a_ss[6] + smem.p1.p1a_ss[7]);
+    const float inv = precise::rsqrt((s_sum0 + s_sum1) / float(H) + p.eps);
+
+    hc_nax_p1a_norm_fwht(nw2, norm2, fwht2, i0, lane, mv0, inv);
+    hc_nax_p1a_norm_fwht(nw2, norm2, fwht2, i1, lane, mv1, inv);
+    hc_nax_p1a_norm_fwht(nw2, norm2, fwht2, i2, lane, mv2, inv);
+    hc_nax_p1a_norm_fwht(nw2, norm2, fwht2, i3, lane, mv3, inv);
+    if (sr + num_tgs < total_sr) {
+      threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+  }
+
+  hc_nax_grid_barrier<true>(sync_buf, p.sync_slot, num_tgs, sgi, lane);
+
+  device coherent(device) float *down_partials =
+      reinterpret_cast<device coherent(device) float *>(
+          reinterpret_cast<device coherent(device) uchar *>(hc_fwht) + kDownPartOff);
+  device coherent(device) float *inj_partials =
+      reinterpret_cast<device coherent(device) float *>(
+          reinterpret_cast<device coherent(device) uchar *>(hc_fwht) + kInjPartOff);
+
+  const uint qid = lane >> 2u;
+  const uint fm = (qid & 4u) | ((lane >> 1u) & 3u); // 0..7
+  const uint q = (qid & 2u) | (lane & 1u);           // 0..3
+  const uint fn = q * 4u;                            // 0, 4, 8, 12
+  const bool has_r0 = (fm < rows);
+  const bool has_r1 = ((fm + 8u) < rows);
+
+  // Phase 1b: 80-way parallel down_w (0..63) + inject_w (64..79), 2 barriers/blk.
+  {
+    device const uint *down_sb = reinterpret_cast<device const uint *>(down_s);
+    for (uint b = tg; b < 80u; b += num_tgs) {
+      if (b < 64u) {
+        const uint tile_n = b >> 2u;
+        const uint k_split = b & 3u;
+        const uint g0 = k_split * 32u + sgi * 4u;
+        const uint g1 = g0 + 4u;
+        float4 D0(0.0f);
+        float4 D1(0.0f);
+
+        for (uint g = g0; g < g1; ++g) {
+          const ulong g_off = ulong(g) * 64ul + fn;
+          device coherent(device) const bfloat *xp0 =
+              hc_fwht + ulong(fm) * K + g_off;
+          device coherent(device) const bfloat *xp1 =
+              hc_fwht + ulong(fm + 8u) * K + g_off;
+          const uint ms0 = down_sb[ulong(g) * R + tile_n * 16u + fm];
+          const uint ms1 = down_sb[ulong(g) * R + tile_n * 16u + fm + 8u];
+          const float ss0 = omlx_m5_mivfp4_super_scale_f32(ms0);
+          const float ss1 = omlx_m5_mivfp4_super_scale_f32(ms1);
+          device const uint *wc0_u =
+              reinterpret_cast<device const uint *>(
+                  down_w + (ulong(tile_n) * GROUPS + ulong(g)) * 512ul +
+                  ulong(fm) * 32ul) +
+              ulong(q) * 2ul;
+          {
+            const uint u0_x = wc0_u[0ul];
+            const uint u1_x = wc0_u[64ul];
+            const bfloat4 b0_lo = affine_zram_mivfp4_unpack4(
+                u0_x, ss0 * float(half((ms0 >> 16u) & 0xFu)), lut2);
+            const bfloat4 b0_hi = affine_zram_mivfp4_unpack4(
+                u1_x, ss1 * float(half((ms1 >> 16u) & 0xFu)), lut2);
+            const bfloat4 b1_lo = affine_zram_mivfp4_unpack4(
+                u0_x >> 16u, ss0 * float(half((ms0 >> 20u) & 0xFu)), lut2);
+            const bfloat4 b1_hi = affine_zram_mivfp4_unpack4(
+                u1_x >> 16u, ss1 * float(half((ms1 >> 20u) & 0xFu)), lut2);
+            {
+              const bfloat4 a00 = has_r0 ? *reinterpret_cast<device coherent(device) const bfloat4 *>(xp0 + 0u) : bfloat4(0.0bf);
+              const bfloat4 a01 = has_r0 ? *reinterpret_cast<device coherent(device) const bfloat4 *>(xp0 + 16u) : bfloat4(0.0bf);
+              affine_nax_mma_bm8_bf16<true>(D0, a00, a01, b0_lo, b0_hi, b1_lo, b1_hi);
+            }
+            {
+              const bfloat4 a10 = has_r1 ? *reinterpret_cast<device coherent(device) const bfloat4 *>(xp1 + 0u) : bfloat4(0.0bf);
+              const bfloat4 a11 = has_r1 ? *reinterpret_cast<device coherent(device) const bfloat4 *>(xp1 + 16u) : bfloat4(0.0bf);
+              affine_nax_mma_bm8_bf16<true>(D1, a10, a11, b0_lo, b0_hi, b1_lo, b1_hi);
+            }
+          }
+          simdgroup_barrier(mem_flags::mem_none);
+          {
+            const uint u0_y = wc0_u[1ul];
+            const uint u1_y = wc0_u[65ul];
+            const bfloat4 b2_lo = affine_zram_mivfp4_unpack4(
+                u0_y, ss0 * float(half((ms0 >> 24u) & 0xFu)), lut2);
+            const bfloat4 b2_hi = affine_zram_mivfp4_unpack4(
+                u1_y, ss1 * float(half((ms1 >> 24u) & 0xFu)), lut2);
+            const bfloat4 b3_lo = affine_zram_mivfp4_unpack4(
+                u0_y >> 16u, ss0 * float(half((ms0 >> 28u) & 0xFu)), lut2);
+            const bfloat4 b3_hi = affine_zram_mivfp4_unpack4(
+                u1_y >> 16u, ss1 * float(half((ms1 >> 28u) & 0xFu)), lut2);
+            {
+              const bfloat4 a02 = has_r0 ? *reinterpret_cast<device coherent(device) const bfloat4 *>(xp0 + 32u) : bfloat4(0.0bf);
+              const bfloat4 a03 = has_r0 ? *reinterpret_cast<device coherent(device) const bfloat4 *>(xp0 + 48u) : bfloat4(0.0bf);
+              affine_nax_mma_bm8_bf16<true>(D0, a02, a03, b2_lo, b2_hi, b3_lo, b3_hi);
+            }
+            {
+              const bfloat4 a12 = has_r1 ? *reinterpret_cast<device coherent(device) const bfloat4 *>(xp1 + 32u) : bfloat4(0.0bf);
+              const bfloat4 a13 = has_r1 ? *reinterpret_cast<device coherent(device) const bfloat4 *>(xp1 + 48u) : bfloat4(0.0bf);
+              affine_nax_mma_bm8_bf16<true>(D1, a12, a13, b2_lo, b2_hi, b3_lo, b3_hi);
+            }
+          }
+        }
+
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (sgi > 0u) {
+          #pragma clang loop unroll(full)
+          for (uint i = 0u; i < 4u; ++i) {
+            smem.p1.parts[((sgi - 1u) * 4u + i) * 32u + lane] = D0[i];
+            smem.p1.parts[896u + ((sgi - 1u) * 4u + i) * 32u + lane] = D1[i];
+          }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (sgi == 0u) {
+          if (has_r0) {
+            for (uint s = 1u; s < 8u; ++s) {
+              #pragma clang loop unroll(full)
+              for (uint i = 0u; i < 4u; ++i) {
+                D0[i] += smem.p1.parts[((s - 1u) * 4u + i) * 32u + lane];
+              }
+            }
+            const ulong dp_off =
+                (ulong(k_split) * kPartRowStride + ulong(fm)) * R +
+                tile_n * 16u + fn;
+            *reinterpret_cast<device coherent(device) float4 *>(
+                down_partials + dp_off) = D0;
+          }
+          if (has_r1) {
+            for (uint s = 1u; s < 8u; ++s) {
+              #pragma clang loop unroll(full)
+              for (uint i = 0u; i < 4u; ++i) {
+                D1[i] += smem.p1.parts[896u + ((s - 1u) * 4u + i) * 32u + lane];
+              }
+            }
+            const ulong dp_off =
+                (ulong(k_split) * kPartRowStride + ulong(fm + 8u)) * R +
+                tile_n * 16u + fn;
+            *reinterpret_cast<device coherent(device) float4 *>(
+                down_partials + dp_off) = D1;
+          }
+        }
+      } else if (p.inject != 0u) {
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        hc_nax_p1b_inject_1x_impl(inject_w, inject_s, inject_b, hc_normed,
+                                  inj_partials, smem, b - 64u, rows,
+                                  kPartRowStride, p.flags, sgi, lane);
+      }
+      if (b + num_tgs < 80u) {
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+      }
+    }
+  }
+
+  hc_nax_grid_barrier<true>(sync_buf, p.sync_slot, num_tgs, sgi, lane);
+  if (tg >= 64u) {
+    return;
+  }
+
+  // Phase 2-A: Finalize inject + sum 4 K-splits of down_partials -> SiLU (+ FWHT-64)
+  if (p.inject != 0u && sgi == 0u) {
+    for (uint inj_row = tg; inj_row < HC; inj_row += 64u) {
+      for (uint r = 0u; r < rows; ++r) {
+        const float part =
+            (lane < 16u) ? inj_partials[ulong(inj_row * 16u + lane) * kPartRowStride + r] : 0.0f;
+        const float iv = simd_sum(part);
+        if (lane == 0u) {
+          float v = float(bfloat(iv));
+          v = float(bfloat(v * 0.25f));
+          inj_buf[p.inj_out_off + ulong(r) * HC + inj_row] =
+              bfloat(2.0f * float(bfloat(1.0f / (1.0f + metal::exp(-v)))));
+        }
+      }
+    }
+  }
+  {
+    const uint total_g = rows * GROUPS_R;
+    for (uint rg = sgi; rg < total_g; rg += 8u) {
+      const uint r_st = rg >> 2u;
+      const uint g_st = rg & 3u;
+      const uint col0 = g_st * 64u + lane * 2u;
+      const ulong b0 = ulong(r_st) * R + col0;
+      const ulong b1 = b0 + kPartRowStride * R;
+      const ulong b2 = b0 + (2ul * kPartRowStride) * R;
+      const ulong b3 = b0 + (3ul * kPartRowStride) * R;
+      const float2 p0 = *reinterpret_cast<device coherent(device) const float2 *>(down_partials + b0);
+      const float2 p1 = *reinterpret_cast<device coherent(device) const float2 *>(down_partials + b1);
+      const float2 p2 = *reinterpret_cast<device coherent(device) const float2 *>(down_partials + b2);
+      const float2 p3 = *reinterpret_cast<device coherent(device) const float2 *>(down_partials + b3);
+      const float2 s_v = (p0 + p1) + (p2 + p3);
+      float v0 = float(bfloat(s_v.x));
+      v0 = float(bfloat(v0 * 0.25f));
+      const bfloat ao0 = bfloat(v0 / (1.0f + metal::exp(-v0)));
+      float v1 = float(bfloat(s_v.y));
+      v1 = float(bfloat(v1 * 0.25f));
+      const bfloat ao1 = bfloat(v1 / (1.0f + metal::exp(-v1)));
+      if (tg == 0u) {
+        const uint pk =
+            uint(as_type<ushort>(ao0)) | (uint(as_type<ushort>(ao1)) << 16u);
+        atomic_store_explicit(
+            &act_u32[ulong(r_st) * 128ul + g_st * 32u + lane], pk,
+            memory_order_relaxed);
+      }
+      if constexpr (!UpQ8) {
+        float f0 = float(ao0);
+        float f1 = float(ao1);
+        omlx_m5_fwht64_sg32(f0, f1, lane);
+        smem.p2.act_bf[r_st][col0 + 0u] = bfloat(f0);
+        smem.p2.act_bf[r_st][col0 + 1u] = bfloat(f1);
+      } else {
+        smem.p2.act_bf[r_st][col0 + 0u] = ao0;
+        smem.p2.act_bf[r_st][col0 + 1u] = ao1;
+      }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+  }
+
+  // Phase 2-B: Apple10 NAX BM=16 up_w [8192, 256] (low-GPR sequential A staging)
+  {
+    device const uint *up_sb = reinterpret_cast<device const uint *>(up_s);
+    const uint st = sgi >> 1u;
+    const uint ht = sgi & 1u;
+    const uint act_row0 = has_r0 ? fm : 0u;
+    const uint act_row1 = has_r1 ? (fm + 8u) : 0u;
+
+    const uint u_blk = tg;
+    const uint tile_n = st * 128u + u_blk * 2u + ht;
+    float4 D0(0.0f);
+    float4 D1(0.0f);
+
+    for (uint g = 0u; g < GROUPS_R; ++g) {
+      threadgroup const bfloat *ap0 = &smem.p2.act_bf[act_row0][g * 64u + fn];
+      threadgroup const bfloat *ap1 = &smem.p2.act_bf[act_row1][g * 64u + fn];
+
+      if constexpr (!UpQ8) {
+        const uint ms0 = up_sb[ulong(g) * K + tile_n * 16u + fm];
+        const uint ms1 = up_sb[ulong(g) * K + tile_n * 16u + fm + 8u];
+        const float ss0 = omlx_m5_mivfp4_super_scale_f32(ms0);
+        const float ss1 = omlx_m5_mivfp4_super_scale_f32(ms1);
+        device const uint *wc0_u =
+            reinterpret_cast<device const uint *>(
+                up_w + (ulong(tile_n) * GROUPS_R + ulong(g)) * 512ul +
+                ulong(fm) * 32ul) +
+            ulong(q) * 2ul;
+        {
+          const uint u0_x = wc0_u[0ul];
+          const uint u1_x = wc0_u[64ul];
+          const bfloat4 b0_lo = affine_zram_mivfp4_unpack4(
+              u0_x, ss0 * float(half((ms0 >> 16u) & 0xFu)), lut2);
+          const bfloat4 b0_hi = affine_zram_mivfp4_unpack4(
+              u1_x, ss1 * float(half((ms1 >> 16u) & 0xFu)), lut2);
+          const bfloat4 b1_lo = affine_zram_mivfp4_unpack4(
+              u0_x >> 16u, ss0 * float(half((ms0 >> 20u) & 0xFu)), lut2);
+          const bfloat4 b1_hi = affine_zram_mivfp4_unpack4(
+              u1_x >> 16u, ss1 * float(half((ms1 >> 20u) & 0xFu)), lut2);
+          {
+            const bfloat4 a00 = has_r0 ? *reinterpret_cast<threadgroup const bfloat4 *>(ap0 + 0u) : bfloat4(0.0bf);
+            const bfloat4 a01 = has_r0 ? *reinterpret_cast<threadgroup const bfloat4 *>(ap0 + 16u) : bfloat4(0.0bf);
+            affine_nax_mma_bm8_bf16<true>(D0, a00, a01, b0_lo, b0_hi, b1_lo, b1_hi);
+          }
+          {
+            const bfloat4 a10 = has_r1 ? *reinterpret_cast<threadgroup const bfloat4 *>(ap1 + 0u) : bfloat4(0.0bf);
+            const bfloat4 a11 = has_r1 ? *reinterpret_cast<threadgroup const bfloat4 *>(ap1 + 16u) : bfloat4(0.0bf);
+            affine_nax_mma_bm8_bf16<true>(D1, a10, a11, b0_lo, b0_hi, b1_lo, b1_hi);
+          }
+        }
+        simdgroup_barrier(mem_flags::mem_none);
+        {
+          const uint u0_y = wc0_u[1ul];
+          const uint u1_y = wc0_u[65ul];
+          const bfloat4 b2_lo = affine_zram_mivfp4_unpack4(
+              u0_y, ss0 * float(half((ms0 >> 24u) & 0xFu)), lut2);
+          const bfloat4 b2_hi = affine_zram_mivfp4_unpack4(
+              u1_y, ss1 * float(half((ms1 >> 24u) & 0xFu)), lut2);
+          const bfloat4 b3_lo = affine_zram_mivfp4_unpack4(
+              u0_y >> 16u, ss0 * float(half((ms0 >> 28u) & 0xFu)), lut2);
+          const bfloat4 b3_hi = affine_zram_mivfp4_unpack4(
+              u1_y >> 16u, ss1 * float(half((ms1 >> 28u) & 0xFu)), lut2);
+          {
+            const bfloat4 a02 = has_r0 ? *reinterpret_cast<threadgroup const bfloat4 *>(ap0 + 32u) : bfloat4(0.0bf);
+            const bfloat4 a03 = has_r0 ? *reinterpret_cast<threadgroup const bfloat4 *>(ap0 + 48u) : bfloat4(0.0bf);
+            affine_nax_mma_bm8_bf16<true>(D0, a02, a03, b2_lo, b2_hi, b3_lo, b3_hi);
+          }
+          {
+            const bfloat4 a12 = has_r1 ? *reinterpret_cast<threadgroup const bfloat4 *>(ap1 + 32u) : bfloat4(0.0bf);
+            const bfloat4 a13 = has_r1 ? *reinterpret_cast<threadgroup const bfloat4 *>(ap1 + 48u) : bfloat4(0.0bf);
+            affine_nax_mma_bm8_bf16<true>(D1, a12, a13, b2_lo, b2_hi, b3_lo, b3_hi);
+          }
+        }
+      } else {
+        device const uint2 *wc0_u2 =
+            reinterpret_cast<device const uint2 *>(
+                up_w + (ulong(tile_n) * GROUPS_R + ulong(g)) * 1024ul +
+                ulong(fm) * 64ul) +
+            ulong(q) * 2ul;
+        float4 P0(0.0f);
+        float4 P1(0.0f);
+        float xsum_r0 = 0.0f;
+        float xsum_r1 = 0.0f;
+        {
+          const uint2 u0_lo = wc0_u2[0ul];
+          const uint2 u1_lo = wc0_u2[64ul];
+          const bfloat4 b0_lo = affine_zram_q8_unpack4(u0_lo.x);
+          const bfloat4 b0_hi = affine_zram_q8_unpack4(u1_lo.x);
+          const bfloat4 b1_lo = affine_zram_q8_unpack4(u0_lo.y);
+          const bfloat4 b1_hi = affine_zram_q8_unpack4(u1_lo.y);
+          {
+            const bfloat4 a00 = has_r0 ? *reinterpret_cast<threadgroup const bfloat4 *>(ap0 + 0u) : bfloat4(0.0bf);
+            const bfloat4 a01 = has_r0 ? *reinterpret_cast<threadgroup const bfloat4 *>(ap0 + 16u) : bfloat4(0.0bf);
+            const float4 s0 = float4(a00) + float4(a01);
+            xsum_r0 = (s0.x + s0.y) + (s0.z + s0.w);
+            affine_nax_mma_bm8_bf16<false>(P0, a00, a01, b0_lo, b0_hi, b1_lo, b1_hi);
+          }
+          {
+            const bfloat4 a10 = has_r1 ? *reinterpret_cast<threadgroup const bfloat4 *>(ap1 + 0u) : bfloat4(0.0bf);
+            const bfloat4 a11 = has_r1 ? *reinterpret_cast<threadgroup const bfloat4 *>(ap1 + 16u) : bfloat4(0.0bf);
+            const float4 s1 = float4(a10) + float4(a11);
+            xsum_r1 = (s1.x + s1.y) + (s1.z + s1.w);
+            affine_nax_mma_bm8_bf16<false>(P1, a10, a11, b0_lo, b0_hi, b1_lo, b1_hi);
+          }
+        }
+        {
+          const uint2 u0_hi = wc0_u2[1ul];
+          const uint2 u1_hi = wc0_u2[65ul];
+          const bfloat4 b2_lo = affine_zram_q8_unpack4(u0_hi.x);
+          const bfloat4 b2_hi = affine_zram_q8_unpack4(u1_hi.x);
+          const bfloat4 b3_lo = affine_zram_q8_unpack4(u0_hi.y);
+          const bfloat4 b3_hi = affine_zram_q8_unpack4(u1_hi.y);
+          {
+            const bfloat4 a02 = has_r0 ? *reinterpret_cast<threadgroup const bfloat4 *>(ap0 + 32u) : bfloat4(0.0bf);
+            const bfloat4 a03 = has_r0 ? *reinterpret_cast<threadgroup const bfloat4 *>(ap0 + 48u) : bfloat4(0.0bf);
+            const float4 s0 = float4(a02) + float4(a03);
+            xsum_r0 += (s0.x + s0.y) + (s0.z + s0.w);
+            xsum_r0 += simd_shuffle_xor(xsum_r0, ushort(1u));
+            xsum_r0 += simd_shuffle_xor(xsum_r0, ushort(8u));
+            affine_nax_mma_bm8_bf16<true>(P0, a02, a03, b2_lo, b2_hi, b3_lo, b3_hi);
+          }
+          {
+            const bfloat4 a12 = has_r1 ? *reinterpret_cast<threadgroup const bfloat4 *>(ap1 + 32u) : bfloat4(0.0bf);
+            const bfloat4 a13 = has_r1 ? *reinterpret_cast<threadgroup const bfloat4 *>(ap1 + 48u) : bfloat4(0.0bf);
+            const float4 s1 = float4(a12) + float4(a13);
+            xsum_r1 += (s1.x + s1.y) + (s1.z + s1.w);
+            xsum_r1 += simd_shuffle_xor(xsum_r1, ushort(1u));
+            xsum_r1 += simd_shuffle_xor(xsum_r1, ushort(8u));
+            affine_nax_mma_bm8_bf16<true>(P1, a12, a13, b2_lo, b2_hi, b3_lo, b3_hi);
+          }
+        }
+        const uint4 sb4 = *reinterpret_cast<device const uint4 *>(
+            up_sb + ulong(g) * K + ulong(tile_n) * 16u + fn);
+        #pragma clang loop unroll(full)
+        for (uint j = 0u; j < 4u; ++j) {
+          const vec<bfloat, 2> sb_p = as_type<vec<bfloat, 2>>(sb4[j]);
+          D0[j] = fma(float(sb_p[0]), P0[j], fma(float(sb_p[1]), xsum_r0, D0[j]));
+          D1[j] = fma(float(sb_p[0]), P1[j], fma(float(sb_p[1]), xsum_r1, D1[j]));
+        }
+      }
+    }
+
+    if (has_r0) {
+      const uint local_h = ht * 16u + fn;
+      const uint out_row = st * H + u_blk * 32u + local_h;
+      const bfloat4 yv = *reinterpret_cast<device coherent(device) const bfloat4 *>(
+          hc_normed + ulong(fm) * K + out_row);
+      #pragma clang loop unroll(full)
+      for (uint j = 0u; j < 4u; ++j) {
+        const float u = float(bfloat(D0[j]));
+        const bfloat g_val = bfloat(1.0f / (1.0f + metal::exp(-u)));
+        smem.p2.mix_sh[fm][st][local_h + j] = bfloat(float(g_val) * float(yv[j]));
+      }
+    }
+    if (has_r1) {
+      const uint local_h = ht * 16u + fn;
+      const uint out_row = st * H + u_blk * 32u + local_h;
+      const bfloat4 yv = *reinterpret_cast<device coherent(device) const bfloat4 *>(
+          hc_normed + ulong(fm + 8u) * K + out_row);
+      #pragma clang loop unroll(full)
+      for (uint j = 0u; j < 4u; ++j) {
+        const float u = float(bfloat(D1[j]));
+        const bfloat g_val = bfloat(1.0f / (1.0f + metal::exp(-u)));
+        smem.p2.mix_sh[fm + 8u][st][local_h + j] = bfloat(float(g_val) * float(yv[j]));
+      }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    for (uint r = sgi; r < rows; r += 8u) {
+      const float mix_v =
+          ((float(smem.p2.mix_sh[r][0][lane]) +
+            float(smem.p2.mix_sh[r][1][lane])) +
+           float(smem.p2.mix_sh[r][2][lane])) +
+          float(smem.p2.mix_sh[r][3][lane]);
+      const uint col = u_blk * 32u + lane;
+      const bfloat out_bf = bfloat(mix_v * 0.25f);
+      mixed[ulong(r) * H + col] = out_bf;
+      if constexpr (EmitTap) {
+        if ((p.flags & 0x8000u) != 0u) {
+          const uint num_taps = (p.flags >> 16u) & 0xFFu;
+          const uint tap_idx = p.flags >> 24u;
+          tap_features[(ulong(r) * ulong(num_taps) + ulong(tap_idx)) * ulong(H) +
+                       ulong(col)] = out_bf;
+        }
+      }
+    }
+  }
+}
+
+#define DEFINE_HC_NAX_R6_KERNEL(NAME, IMPL_FN, SMEM_T, UP_Q8, EMIT_TAP)       \
+  [[max_total_threads_per_threadgroup(256)]]                                   \
+  kernel void NAME(                                                            \
+      device const bfloat *hc_src [[buffer(0)]],                               \
+      device const bfloat *delta [[buffer(1)]],                                \
+      device const bfloat *nw [[buffer(2)]],                                   \
+      device bfloat *hc_dst [[buffer(3)]],                                     \
+      device const uchar *down_w [[buffer(4)]],                                \
+      device const bfloat *down_s [[buffer(5)]],                               \
+      device const bfloat *down_b [[buffer(6)]],                               \
+      device const uchar *inject_w [[buffer(7)]],                              \
+      device const bfloat *inject_s [[buffer(8)]],                             \
+      device const bfloat *inject_b [[buffer(9)]],                             \
+      device const uchar *up_w [[buffer(10)]],                                 \
+      device const bfloat *up_s [[buffer(11)]],                                \
+      device const bfloat *up_b [[buffer(12)]],                                \
+      device atomic_uint *act_u32 [[buffer(13)]],                              \
+      device bfloat *inj_buf [[buffer(14)]],                                   \
+      device bfloat *mixed [[buffer(15)]],                                     \
+      device atomic_uint *sync_buf [[buffer(16)]],                             \
+      device coherent(device) bfloat *hc_normed [[buffer(17)]],                \
+      device coherent(device) bfloat *hc_fwht [[buffer(18)]],                  \
+      constant HcNaxAllParams &p [[buffer(19)]],                               \
+      uint3 group [[threadgroup_position_in_grid]],                            \
+      uint lane [[thread_index_in_simdgroup]],                                 \
+      uint sgi [[simdgroup_index_in_threadgroup]]) {                           \
+    (void)down_b;                                                              \
+    (void)up_b;                                                                \
+    threadgroup SMEM_T smem;                                                   \
+    threadgroup half2 lut2[256];                                               \
+    IMPL_FN<UP_Q8, EMIT_TAP>(                                                  \
+        hc_src, delta, nw, hc_dst, down_w, down_s, inject_w, inject_s,         \
+        inject_b, up_w, up_s, act_u32, inj_buf, mixed, sync_buf, hc_normed,    \
+        hc_fwht, nullptr, p, smem, lut2, group, lane, sgi);                    \
+  }
+
+#define DEFINE_HC_NAX_R6_TAP_KERNEL(NAME, IMPL_FN, SMEM_T, UP_Q8)              \
+  [[max_total_threads_per_threadgroup(256)]]                                   \
+  kernel void NAME(                                                            \
+      device const bfloat *hc_src [[buffer(0)]],                               \
+      device const bfloat *delta [[buffer(1)]],                                \
+      device const bfloat *nw [[buffer(2)]],                                   \
+      device bfloat *hc_dst [[buffer(3)]],                                     \
+      device const uchar *down_w [[buffer(4)]],                                \
+      device const bfloat *down_s [[buffer(5)]],                               \
+      device const bfloat *down_b [[buffer(6)]],                               \
+      device const uchar *inject_w [[buffer(7)]],                              \
+      device const bfloat *inject_s [[buffer(8)]],                             \
+      device const bfloat *inject_b [[buffer(9)]],                             \
+      device const uchar *up_w [[buffer(10)]],                                 \
+      device const bfloat *up_s [[buffer(11)]],                                \
+      device const bfloat *up_b [[buffer(12)]],                                \
+      device atomic_uint *act_u32 [[buffer(13)]],                              \
+      device bfloat *inj_buf [[buffer(14)]],                                   \
+      device bfloat *mixed [[buffer(15)]],                                     \
+      device atomic_uint *sync_buf [[buffer(16)]],                             \
+      device coherent(device) bfloat *hc_normed [[buffer(17)]],                \
+      device coherent(device) bfloat *hc_fwht [[buffer(18)]],                  \
+      device bfloat *tap_features [[buffer(19)]],                              \
+      constant HcNaxAllParams &p [[buffer(20)]],                               \
+      uint3 group [[threadgroup_position_in_grid]],                            \
+      uint lane [[thread_index_in_simdgroup]],                                 \
+      uint sgi [[simdgroup_index_in_threadgroup]]) {                           \
+    (void)down_b;                                                              \
+    (void)up_b;                                                                \
+    threadgroup SMEM_T smem;                                                   \
+    threadgroup half2 lut2[256];                                               \
+    IMPL_FN<UP_Q8, true>(                                                      \
+        hc_src, delta, nw, hc_dst, down_w, down_s, inject_w, inject_s,         \
+        inject_b, up_w, up_s, act_u32, inj_buf, mixed, sync_buf, hc_normed,    \
+        hc_fwht, tap_features, p, smem, lut2, group, lane, sgi);               \
+  }
+
+DEFINE_HC_NAX_R6_KERNEL(
+    omlx_m5_qwen4_hc_all_mivfp4_fwht_h2048_r256_nax_bm8_t256_r6,
+    hc_nax_all_h2048_r256_bm8_t256_r6_impl, HcNaxBm8H2048Smem, false, false)
+DEFINE_HC_NAX_R6_TAP_KERNEL(
+    omlx_m5_qwen4_hc_all_mivfp4_fwht_tap_h2048_r256_nax_bm8_t256_r6,
+    hc_nax_all_h2048_r256_bm8_t256_r6_impl, HcNaxBm8H2048Smem, false)
+DEFINE_HC_NAX_R6_KERNEL(
+    omlx_m5_qwen4_hc_all_mivfp4_down_q8_up_h2048_r256_nax_bm8_t256_r6,
+    hc_nax_all_h2048_r256_bm8_t256_r6_impl, HcNaxBm8H2048Smem, true, false)
+DEFINE_HC_NAX_R6_TAP_KERNEL(
+    omlx_m5_qwen4_hc_all_mivfp4_down_q8_up_tap_h2048_r256_nax_bm8_t256_r6,
+    hc_nax_all_h2048_r256_bm8_t256_r6_impl, HcNaxBm8H2048Smem, true)
+DEFINE_HC_NAX_R6_KERNEL(
+    omlx_m5_qwen4_hc_all_mivfp4_fwht_h2048_r256_nax_bm16_t256_r6,
+    hc_nax_all_h2048_r256_bm16_t256_r6_impl, HcNaxBm16H2048SmemR6, false, false)
+DEFINE_HC_NAX_R6_TAP_KERNEL(
+    omlx_m5_qwen4_hc_all_mivfp4_fwht_tap_h2048_r256_nax_bm16_t256_r6,
+    hc_nax_all_h2048_r256_bm16_t256_r6_impl, HcNaxBm16H2048SmemR6, false)
+DEFINE_HC_NAX_R6_KERNEL(
+    omlx_m5_qwen4_hc_all_mivfp4_down_q8_up_h2048_r256_nax_bm16_t256_r6,
+    hc_nax_all_h2048_r256_bm16_t256_r6_impl, HcNaxBm16H2048SmemR6, true, false)
+DEFINE_HC_NAX_R6_TAP_KERNEL(
+    omlx_m5_qwen4_hc_all_mivfp4_down_q8_up_tap_h2048_r256_nax_bm16_t256_r6,
+    hc_nax_all_h2048_r256_bm16_t256_r6_impl, HcNaxBm16H2048SmemR6, true)
+
+#undef DEFINE_HC_NAX_R6_KERNEL
+#undef DEFINE_HC_NAX_R6_TAP_KERNEL
+
+// ============================================================================
 // [MODEL:Qwen3.8-27B] Stage 9 (WI9.2a / WI9.3a): M=16 MLP Roofline-Squeezed Kernels
 // ============================================================================
 

@@ -886,7 +886,7 @@ void hc_read(Encoder &e, const MaterializedWeightView &nw,
           t <= 8u && hc_fwht.bytes >= 165888ULL &&
           affine_nax_apple10_or_forced(e) &&
           !detail::forward::env_flag_enabled("OMLX_M5_DISABLE_Q4_S9_HC_NAX_BM8");
-      const char *q4_nax_hc_fn =
+      const char *q4_nax_hc_fn_base =
           pure_miv_fwht
               ? (can_fuse_tap_base
                      ? "omlx_m5_qwen4_hc_all_mivfp4_fwht_tap_h2048_r256_nax_bm8_t256"
@@ -894,6 +894,12 @@ void hc_read(Encoder &e, const MaterializedWeightView &nw,
               : (can_fuse_tap_base
                      ? "omlx_m5_qwen4_hc_all_mivfp4_down_q8_up_tap_h2048_r256_nax_bm8_t256"
                      : "omlx_m5_qwen4_hc_all_mivfp4_down_q8_up_h2048_r256_nax_bm8_t256");
+      const std::string q4_nax_hc_fn_r6 = std::string(q4_nax_hc_fn_base) + "_r6";
+      const bool use_q4_r6_hc_bm8 =
+          detail::forward::q4_s10_r6_attn_opt_enabled() &&
+          has_optional_kernel("affine_nax", q4_nax_hc_fn_r6);
+      const std::string q4_nax_hc_fn =
+          use_q4_r6_hc_bm8 ? q4_nax_hc_fn_r6 : std::string(q4_nax_hc_fn_base);
       if (use_flash_hc_nax_bm8 &&
           has_optional_kernel("affine_nax", nax_hc_fn)) {
         if (can_fuse_mean_tap_base) {
@@ -923,8 +929,8 @@ void hc_read(Encoder &e, const MaterializedWeightView &nw,
         }
       } else if (use_q4_35b_hc_nax_bm8 &&
                  has_optional_kernel("affine_nax", q4_nax_hc_fn)) {
-        const U32 nax_q4_tgs =
-            hc_all_select_grid_tgs(silicon_tuning.gpu_cores, 64u);
+        const U32 nax_q4_tgs = hc_all_select_grid_tgs(
+            silicon_tuning.gpu_cores, use_q4_r6_hc_bm8 ? 80u : 64u);
         const auto nax_q4_words = words(
             {t, U32(injection != nullptr), U32(deferred),
              flags | (can_fuse_tap_base ? tap_flags : 0u), U32(eff_k(up_w)),
@@ -1079,19 +1085,27 @@ void hc_read(Encoder &e, const MaterializedWeightView &nw,
       const Ref hc_fwht =
           down.has_fwht64() ? ensure_hc_normed_fwht_buf(w) : hc_normed;
       const char *bm16_fn = make_q4_wide_fn("bm16");
+      const std::string bm16_r6_fn = std::string(bm16_fn) + "_r6";
+      const bool use_q4_r6_hc_bm16 =
+          detail::forward::q4_s10_r6_attn_opt_enabled() &&
+          has_optional_kernel("affine_nax", bm16_r6_fn);
+      const std::string eff_bm16_fn =
+          use_q4_r6_hc_bm16 ? bm16_r6_fn : std::string(bm16_fn);
       const char *bm32_fn = make_q4_wide_fn("bm32");
       const bool pick_bm16 =
           (t <= 16u) && hc_fwht.bytes >= 331776ULL &&
           !detail::forward::env_flag_enabled(
               "OMLX_M5_DISABLE_Q4_S10_HC_NAX_BM16") &&
-          has_optional_kernel("affine_nax", bm16_fn);
+          has_optional_kernel("affine_nax", eff_bm16_fn);
       const bool pick_bm32 = !pick_bm16 && hc_fwht.bytes >= 663552ULL &&
                              has_optional_kernel("affine_nax", bm32_fn);
       if ((pick_bm16 || pick_bm32) &&
           hc_down.bytes >= U64(t) * U64(rank) * 2ULL) {
-        const char *q4_nax_hc_wide_fn = pick_bm16 ? bm16_fn : bm32_fn;
-        const U32 nax_q4_tgs =
-            hc_all_select_grid_tgs(silicon_tuning.gpu_cores, 64u);
+        const std::string q4_nax_hc_wide_fn =
+            pick_bm16 ? eff_bm16_fn : std::string(bm32_fn);
+        const U32 nax_q4_tgs = hc_all_select_grid_tgs(
+            silicon_tuning.gpu_cores,
+            (pick_bm16 && use_q4_r6_hc_bm16) ? 80u : 64u);
         const U32 sync_slot = (hc_sync_slot_cursor_++) & (kHcSyncSlotCount - 1u);
         const auto nax_q4_words = words(
             {t, U32(injection != nullptr), U32(deferred),
