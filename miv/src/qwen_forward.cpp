@@ -290,6 +290,13 @@ bool q4_s10_6d_lazy_index_scores_disabled() noexcept {
   return env != nullptr && std::string_view(env) == "1";
 }
 
+// [MODEL:Qwen4-35B-A3B] Stage 6D-C rollback toggle: disable trimming
+// feature_ring_rows to DFlash2 sliding_window and small UMA slab quantum.
+bool q4_s10_6d_trim_ckpt_fh_disabled() noexcept {
+  const char *env = std::getenv("OMLX_M5_DISABLE_Q4_S10_6D_TRIM_CKPT_FH");
+  return env != nullptr && std::string_view(env) == "1";
+}
+
 } // namespace
 
 struct Q5High1Cache::Impl {
@@ -848,13 +855,16 @@ public:
         (shared_primary_ == nullptr &&
          prefill_options_.attention_mode == PrefillAttentionMode::Sage2 &&
          c.full_attention_layers() > 0 && c.head_dim == 256);
+    const U32 requested_ring_rows = q4_s10_6d_trim_ckpt_fh_disabled()
+                                      ? 0U
+                                      : prefill_options_.feature_ring_rows;
     allocation_plan = plan_qwen_forward_memory(
         c, max_context, U32(feature_layers.size()), inspect_routes, speculative,
         enable_attention_split,
         sampling_contract == SamplingContract::PositionCoupledV1,
         attention_policy == omlx::m5::AttentionNumericPolicy::RowExactV1,
-        inspect_tensors_workspace, 0U, workspace_rows_, affine4_kv,
-        plan_decoupled_kv_pool ? plan_kv_pool_pages : 0U,
+        inspect_tensors_workspace, requested_ring_rows, workspace_rows_,
+        affine4_kv, plan_decoupled_kv_pool ? plan_kv_pool_pages : 0U,
         flash_nax_prefill_, enable_w4a8_ws, enable_minf_ws,
         enable_sage2_kv_ws, enable_w4a4_ws,
         decouple_requested || plan_decoupled_kv_pool);
@@ -26955,10 +26965,15 @@ void QwenForward::Impl::capture_ar_rollback_snapshot(
   ar_rollback_offsets_ = layout.gdn_slab_offsets;
   ar_rollback_slab_bytes_ = layout.total_slab_bytes;
   if (layout.total_slab_bytes > 0ULL) {
+    const U64 large_quantum =
+        (!q4_s10_6d_trim_ckpt_fh_disabled() &&
+         layout.total_slab_bytes <= (128ULL << 20))
+            ? (4ULL << 20)
+            : (16ULL << 20);
     const U64 slab_quantum =
         (layout.feature_bytes == 0ULL && !config.is_qwen4_exp)
             ? 4096ULL
-            : (h >= 1024U ? (16ULL << 20) : (64ULL << 10));
+            : (h >= 1024U ? large_quantum : (64ULL << 10));
     if (!ar_rollback_slab_ ||
         ar_rollback_slab_->size() < layout.total_slab_bytes) {
       auto pool = uma_pool_shared();
@@ -27109,10 +27124,15 @@ QwenUmaContinuation QwenForward::checkpoint_uma() const {
     // index_pooled) to a coarse 16 MiB quantum on real models (64 KiB on tiny
     // fixtures) so monotonic multi-turn growth recycles slabs without per-turn
     // reallocations.
+    const U64 large_quantum =
+        (!q4_s10_6d_trim_ckpt_fh_disabled() &&
+         layout.total_slab_bytes <= (128ULL << 20))
+            ? (4ULL << 20)
+            : (16ULL << 20);
     const U64 slab_quantum =
         (layout.feature_bytes == 0ULL && !p.config.is_qwen4_exp)
             ? 4096ULL
-            : (p.h >= 1024U ? (16ULL << 20) : (64ULL << 10));
+            : (p.h >= 1024U ? large_quantum : (64ULL << 10));
     snapshot.uma_slab =
         pool->acquire(p.context, layout.total_slab_bytes, slab_quantum);
     trace.finish("checkpoint_slab_acquire");

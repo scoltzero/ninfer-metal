@@ -105,6 +105,8 @@ struct QwenPrefillOptions {
   // Flash-Next H=2560,E=512 -> 4-stream HC mean), 1=HcStreamMean, 2=PostPleAttnHcReadLPlus1.
   std::uint8_t dflash2_qwen4_tap_mode = 0;
   std::uint64_t physical_memory_override_bytes = 0;
+  // Optional cap on cyclic feature_history ring rows (0 => default min(max_ctx, 4096)).
+  std::uint32_t feature_ring_rows = 0;
 };
 
 struct QwenPrefillTelemetry {

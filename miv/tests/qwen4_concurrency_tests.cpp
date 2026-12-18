@@ -3461,6 +3461,193 @@ void test_stage6d_b_tiered_index_scores(
   }
 }
 
+void test_stage6d_c_trim_checkpoint_feature_history(
+    const std::filesystem::path &fixture_dir,
+    const std::filesystem::path &libraries) {
+  const auto dflash_dir = fixture_dir / "dflash2";
+  if (!std::filesystem::is_directory(dflash_dir))
+    return;
+
+  struct EnvGuard {
+    ~EnvGuard() { unsetenv("OMLX_M5_DISABLE_Q4_S10_6D_TRIM_CKPT_FH"); }
+  } guard;
+
+  // 1. Direct QwenForward UMA checkpoint/restore/cross-slot parity with
+  //    feature_ring_rows=64 (< max_context=512), covering pos=24 (<64) and
+  //    wrap-around pos=96 (>64) vs OMLX_M5_DISABLE_Q4_S10_6D_TRIM_CKPT_FH=1.
+  {
+    auto ctx = MetalContext::create();
+    auto art = ArtifactModel::open(fixture_dir / "model.miv", true);
+    auto cfg = load_qwen_model_config(fixture_dir / "source/config.json");
+    reconcile_qwen_config_with_artifact(cfg, art);
+    auto df_art = ArtifactModel::open(dflash_dir / "model.miv", true);
+    auto df_cfg = load_dflash2_model_config(dflash_dir / "config.json");
+    constexpr std::uint32_t kCtx = 512U;
+    constexpr std::uint32_t kTrimRing = 64U;
+    auto catalog = build_qwen_layer_catalog(art, cfg, kCtx);
+    auto weights = materialize_model(
+        art,
+        plan_model_materialization(art, ctx, {.ple_residency = "resident"}),
+        ctx);
+
+    QwenPrefillOptions pf_opts{};
+    pf_opts.feature_ring_rows = kTrimRing;
+
+    const GpuSamplingOptions samp{
+        .temperature = 0.0F,
+        .top_k = 1U,
+        .top_p = 1.0F,
+        .seed = 31ULL,
+        .contract = SamplingContract::PositionCoupledV1,
+    };
+
+    auto run_uma_ckpt_test = [&](bool disable_trim) {
+      if (disable_trim)
+        setenv("OMLX_M5_DISABLE_Q4_S10_6D_TRIM_CKPT_FH", "1", 1);
+      else
+        unsetenv("OMLX_M5_DISABLE_Q4_S10_6D_TRIM_CKPT_FH");
+
+      QwenForward pri(
+          ctx, weights, catalog, cfg, kCtx, libraries, df_cfg.target_layer_ids,
+          false, true, false, std::nullopt, true, true, std::nullopt,
+          LinearNumericPolicy::RowExactPortableV1,
+          SamplingContract::PositionCoupledV1, AttentionNumericPolicy::RowExactV1,
+          false, "bf16", nullptr, false, 64U, nullptr, nullptr, pf_opts);
+      QwenForward sec(
+          ctx, weights, catalog, cfg, kCtx, libraries, df_cfg.target_layer_ids,
+          false, true, false, std::nullopt, true, true, std::nullopt,
+          LinearNumericPolicy::RowExactPortableV1,
+          SamplingContract::PositionCoupledV1, AttentionNumericPolicy::RowExactV1,
+          false, "bf16", &pri, false, 0U, nullptr, nullptr, pf_opts);
+
+      const std::uint32_t expected_ring = disable_trim ? kCtx : kTrimRing;
+      require(pri.feature_ring_rows() == expected_ring &&
+                  sec.feature_ring_rows() == expected_ring,
+              "Stage 6D-C unexpected feature_ring_rows()");
+
+      std::vector<std::uint32_t> p_short(24U);
+      for (std::size_t i = 0; i < p_short.size(); ++i)
+        p_short[i] = std::uint32_t((i * 13U + 7U) % 110U) + 8U;
+      static_cast<void>(pri.run(p_short, samp, false, true));
+      auto ckpt_short = pri.checkpoint_uma();
+      const std::uint64_t per_row_b =
+          std::uint64_t(df_cfg.target_layer_ids.size()) *
+          std::uint64_t(cfg.hidden_size) * 2ULL;
+      require(ckpt_short.feature_bytes == 24ULL * per_row_b,
+              "Stage 6D-C short checkpoint feature_bytes mismatch");
+      pri.release_uma(ckpt_short);
+
+      pri.reset();
+      std::vector<std::uint32_t> p_wrap(96U);
+      for (std::size_t i = 0; i < p_wrap.size(); ++i)
+        p_wrap[i] = std::uint32_t((i * 19U + 5U) % 110U) + 8U;
+      const auto r_pre = pri.run(p_wrap, samp, false, true);
+      auto ckpt_wrap = pri.checkpoint_uma();
+      require(ckpt_wrap.feature_bytes ==
+                  std::uint64_t(disable_trim ? 96U : kTrimRing) * per_row_b,
+              "Stage 6D-C wrap checkpoint feature_bytes mismatch");
+
+      std::vector<std::uint32_t> out{r_pre.token};
+      // Same-slot restore + 6 decode tokens:
+      pri.reset();
+      pri.restore_uma(ckpt_wrap, /*mark_pinned=*/false);
+      std::uint32_t cur = r_pre.token;
+      for (int s = 0; s < 6; ++s) {
+        const std::array<std::uint32_t, 1> one{cur};
+        cur = pri.run(one, samp, false, true).token;
+        out.push_back(cur);
+      }
+      // Cross-slot restore into secondary slot + 6 decode tokens:
+      sec.reset();
+      sec.restore_shared_uma(ckpt_wrap, &pri, /*mark_pinned=*/false);
+      cur = r_pre.token;
+      for (int s = 0; s < 6; ++s) {
+        const std::array<std::uint32_t, 1> one{cur};
+        cur = sec.run(one, samp, false, true).token;
+        out.push_back(cur);
+      }
+      const std::uint64_t feat_b = ckpt_wrap.feature_bytes;
+      pri.release_uma(ckpt_wrap);
+      return std::pair{out, feat_b};
+    };
+
+    const auto [on_out, on_feat_b] = run_uma_ckpt_test(/*disable_trim=*/false);
+    const auto [off_out, off_feat_b] = run_uma_ckpt_test(/*disable_trim=*/true);
+    require(on_feat_b < off_feat_b,
+            "Stage 6D-C trimmed checkpoint feature_bytes did not shrink");
+    require(on_out == off_out,
+            "Stage 6D-C wrap-around checkpoint restore diverged from oracle");
+  }
+
+  // 2. End-to-end NativeBackend 2-turn DFlash2 prefix-cache hit/restore parity
+  //    at T=0.0 and T=0.6 ON vs OMLX_M5_DISABLE_Q4_S10_6D_TRIM_CKPT_FH=1.
+  for (const float temp : {0.0F, 0.6F}) {
+    auto run_two_turn = [&](bool disable_trim) {
+      if (disable_trim)
+        setenv("OMLX_M5_DISABLE_Q4_S10_6D_TRIM_CKPT_FH", "1", 1);
+      else
+        unsetenv("OMLX_M5_DISABLE_Q4_S10_6D_TRIM_CKPT_FH");
+
+      auto opts = make_options(fixture_dir, libraries, 2, /*use_mtp=*/false,
+                               "resident");
+      opts.max_context = 1024;
+      opts.speculative.backend = SpeculativeBackend::dflash2;
+      opts.speculative.draft_tokens = 4;
+      opts.draft_dir = dflash_dir.string();
+      opts.path_overrides["spec_search"] = "off";
+      opts.path_overrides["prefix_cache_bytes"] = "67108864";
+      detail::NativeBackend backend(opts);
+      backend.bind_owner(std::this_thread::get_id());
+
+      auto run_one = [&](const SubmitRequest &req) {
+        std::vector<std::int32_t> toks;
+        auto cancel = std::make_shared<std::atomic<bool>>(false);
+        auto task = backend.start(
+            req, cancel, [&](std::vector<std::int32_t> chunk) {
+              toks.insert(toks.end(), chunk.begin(), chunk.end());
+            });
+        std::optional<detail::ExecutionResult> res;
+        for (int iter = 0; iter < 512; ++iter) {
+          std::vector<detail::BackendTask *> act{task.get()};
+          auto outs = backend.advance_batch(act);
+          if (outs.at(0).has_value()) {
+            res = outs.at(0);
+            break;
+          }
+        }
+        require(res.has_value() && res->kind == EventKind::finished,
+                "Stage 6D-C 2-turn request failed");
+        return toks;
+      };
+
+      SubmitRequest t1 = make_request(701U, 96U, 16);
+      t1.session_id = "s6dc";
+      t1.prompt_lookup = PromptLookupMode::Off;
+      t1.sampling.temperature = temp;
+      t1.sampling.top_k = temp > 0.0F ? 64U : 1U;
+      t1.sampling.top_p = temp > 0.0F ? 0.95F : 1.0F;
+      t1.sampling.auto_generated_seed = true;
+
+      SubmitRequest t2 = t1;
+      for (int j = 0; j < 12; ++j)
+        t2.prompt_tokens.push_back(std::int32_t((j * 23 + 9) % 110 + 8));
+
+      auto o1 = run_one(t1);
+      auto o2 = run_one(t2);
+      StatsReport st{};
+      backend.populate_stats(st);
+      require(st.prefix_hits >= 1U && st.prefix_restored_tokens >= 96U,
+              "Stage 6D-C 2-turn test did not hit prefix cache");
+      return std::pair{std::move(o1), std::move(o2)};
+    };
+
+    const auto on_res = run_two_turn(/*disable_trim=*/false);
+    const auto off_res = run_two_turn(/*disable_trim=*/true);
+    require(on_res == off_res,
+            "Stage 6D-C NativeBackend 2-turn DFlash2 prefix parity diverged");
+  }
+}
+
 } // namespace
 
 int main(int argc, char **argv) {
@@ -3498,6 +3685,7 @@ int main(int argc, char **argv) {
     test_dual_inproc_engine_memory_budget(fixture_dir, libraries);
     test_stage3_packed_spec_chain_parity(fixture_dir, libraries);
     test_stage6d_b_tiered_index_scores(fixture_dir, libraries);
+    test_stage6d_c_trim_checkpoint_feature_history(fixture_dir, libraries);
 
     std::cout << "qwen4_concurrency_tests: PASS\n";
     return 0;

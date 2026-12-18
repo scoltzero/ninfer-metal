@@ -451,6 +451,13 @@ void log_uma_top_buffers(const char *label, const QwenForwardMemoryPlan &plan,
   return env != nullptr && std::string_view(env) == "1";
 }
 
+// [MODEL:Qwen4-35B-A3B] Stage 6D-C rollback toggle: disable trimming
+// feature_ring_rows to DFlash2 sliding_window and small UMA slab quantum.
+[[nodiscard]] bool q4_s10_6d_trim_ckpt_fh_disabled() noexcept {
+  const char *env = std::getenv("OMLX_M5_DISABLE_Q4_S10_6D_TRIM_CKPT_FH");
+  return env != nullptr && std::string_view(env) == "1";
+}
+
 bool trace_native_requests() noexcept {
   static const bool enabled = [] {
     const char *value = std::getenv("OMLX_M5_TRACE_REQUESTS");
@@ -3388,6 +3395,11 @@ public:
         .dflash2_qwen4_tap_mode =
             static_cast<std::uint8_t>(draft_config.qwen4_tap_mode),
         .physical_memory_override_bytes = phys_mem_override_bytes,
+        .feature_ring_rows =
+            (speculative && draft_config.sliding_window > 0 &&
+             !detail::q4_s10_6d_trim_ckpt_fh_disabled())
+                ? std::uint32_t(draft_config.sliding_window)
+                : 0U,
     };
     QwenPrefillOptions secondary_prefill_opts = primary_prefill_opts;
     secondary_prefill_opts.cache_blend = false;
@@ -3707,6 +3719,11 @@ public:
     }
     if (rolling_prefix_cache) {
       execution_fields.emplace("prefix_mode", "rolling_uma_v1");
+    }
+    if (speculative && primary_prefill_opts.feature_ring_rows > 0U &&
+        program != nullptr && program->feature_ring_rows() != 4096U) {
+      execution_fields.emplace("feature_ring_rows",
+                               std::to_string(program->feature_ring_rows()));
     }
     if (mtp_enabled) {
       execution_fields.emplace(
