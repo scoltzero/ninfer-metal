@@ -3341,7 +3341,8 @@ MetalSubmission MetalContext::replay_icb_batch_with_async_host_stage(
     MetalIcbProfile &split_profile,
     std::uint32_t split_dispatch_index,
     std::span<MetalIcbProfile *const> post_profiles,
-    std::function<void()> host_stage_fn) const {
+    std::function<void()> host_stage_fn,
+    std::function<void()> on_submitted_fn) const {
   if (!host_stage_fn) {
     throw std::invalid_argument(
         "async host stage callback must be non-empty");
@@ -3532,6 +3533,12 @@ MetalSubmission MetalContext::replay_icb_batch_with_async_host_stage(
               }
             });
         ++cmd_buffers_submitted;
+        if (on_submitted_fn) {
+          try {
+            on_submitted_fn();
+          } catch (...) {
+          }
+        }
 
         const auto cancel_and_drain = [&]() {
           stage_state->cancelled.store(true, std::memory_order_release);
@@ -3679,6 +3686,12 @@ MetalSubmission MetalContext::replay_icb_batch_with_async_host_stage(
       }
       [cb3 commit];
       ++cmd_buffers_submitted;
+      if (on_submitted_fn) {
+        try {
+          on_submitted_fn();
+        } catch (...) {
+        }
+      }
 
       if (dispatch_semaphore_wait(
               d1, dispatch_time(DISPATCH_TIME_NOW, 30LL * NSEC_PER_SEC)) != 0 ||

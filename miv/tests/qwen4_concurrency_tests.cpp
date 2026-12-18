@@ -3235,16 +3235,44 @@ void test_stage3_packed_spec_chain_parity(
             "Stage 3 workspace growth B=2->B=5 diverged from OFF oracle");
   }
 
-  // mmap PLE safe fallback check at B=2:
+  // Stage 6C mmap PLE async overlap + #1024 padded-capacity parity check (B=2, B=4, B=3):
   {
-    const auto reqs = make_batch_reqs(2, 0.0F, 1U, 1.0F);
-    const auto [mmap_toks, mmap_st] =
-        run_engine_batch(2, reqs, /*disable_chain=*/false, "mmap");
-    const auto [off_toks, off_st] =
-        run_engine_batch(2, reqs, /*disable_chain=*/true, "mmap");
-    static_cast<void>(off_st);
-    require(mmap_toks == off_toks && mmap_st.spec_rounds > 0U,
-            "Stage 3 mmap PLE fallback diverged or skipped spec rounds");
+    struct EnvResetGuard {
+      ~EnvResetGuard() {
+        unsetenv("OMLX_M5_DISABLE_Q4_S10_MMAP_PLE_OVERLAP");
+      }
+    } env_guard;
+
+    for (const int b : {2, 3, 4}) {
+      const auto reqs = make_batch_reqs(b, 0.0F, 1U, 1.0F);
+      unsetenv("OMLX_M5_DISABLE_Q4_S10_MMAP_PLE_OVERLAP");
+      const auto [res_toks, res_st] =
+          run_engine_batch(b, reqs, /*disable_chain=*/false, "resident");
+      const auto [mmap_on_toks, mmap_on_st] =
+          run_engine_batch(b, reqs, /*disable_chain=*/false, "mmap");
+      const auto [mmap_unchained_toks, mmap_unchained_st] =
+          run_engine_batch(b, reqs, /*disable_chain=*/true, "mmap");
+      setenv("OMLX_M5_DISABLE_Q4_S10_MMAP_PLE_OVERLAP", "1", 1);
+      const auto [mmap_off_toks, mmap_off_st] =
+          run_engine_batch(b, reqs, /*disable_chain=*/false, "mmap");
+      unsetenv("OMLX_M5_DISABLE_Q4_S10_MMAP_PLE_OVERLAP");
+
+      static_cast<void>(res_st);
+      static_cast<void>(mmap_unchained_st);
+      require(mmap_on_toks == res_toks &&
+                  mmap_on_toks == mmap_unchained_toks &&
+                  mmap_on_toks == mmap_off_toks,
+              "Stage 6C mmap PLE ON/OFF/resident parity diverged at B=" +
+                  std::to_string(b));
+      require(mmap_on_st.spec_rounds > 0U &&
+                  mmap_on_st.spec_ple_async_chain_rounds > 0U &&
+                  mmap_off_st.spec_ple_async_chain_rounds == 0U,
+              "Stage 6C mmap PLE async chain counters unexpected at B=" +
+                  std::to_string(b) + " on=" +
+                  std::to_string(mmap_on_st.spec_ple_async_chain_rounds) +
+                  " off=" +
+                  std::to_string(mmap_off_st.spec_ple_async_chain_rounds));
+    }
   }
 }
 

@@ -64,6 +64,11 @@ inline bool prefix_lease_trace_enabled() noexcept {
   return enabled;
 }
 
+inline bool q4_s10_junction_pin_enabled() noexcept {
+  const char *value = std::getenv("OMLX_M5_DISABLE_Q4_S10_JUNCTION_PIN");
+  return !(value && std::string_view(value) == "1");
+}
+
 // Opt-in timings include every metadata acquisition, including short lookup
 // and pressure paths that do not take the payload gate.
 class PrefixMetadataMutex {
@@ -468,6 +473,7 @@ public:
     std::uint64_t session_id_hash = 0;
     PrefixCheckpointKind kind = PrefixCheckpointKind::SessionAnchor;
     std::uint32_t waiting_leases = 0;
+    std::uint32_t active_junction_leases = 0;
   };
 
   struct MatchResult {
@@ -932,6 +938,49 @@ public:
       --leases;
     }
     return true;
+  }
+
+  [[nodiscard]] static bool entry_is_leased(const Entry &e) noexcept {
+    return e.waiting_leases > 0U || e.active_junction_leases > 0U;
+  }
+
+  bool acquire_active_junction_lease(std::uint64_t entry_id) noexcept {
+    if (entry_id == 0ULL || !prefix_detail::q4_s10_junction_pin_enabled()) {
+      return false;
+    }
+    const auto it = entry_index_by_id_.find(entry_id);
+    if (it == entry_index_by_id_.end() || it->second >= entries_.size()) {
+      return false;
+    }
+    ++entries_[it->second].active_junction_leases;
+    return true;
+  }
+
+  bool release_active_junction_lease(std::uint64_t entry_id) noexcept {
+    if (entry_id == 0ULL) {
+      return false;
+    }
+    const auto it = entry_index_by_id_.find(entry_id);
+    if (it == entry_index_by_id_.end() || it->second >= entries_.size()) {
+      return false;
+    }
+    auto &leases = entries_[it->second].active_junction_leases;
+    if (leases > 0U) {
+      --leases;
+    }
+    return true;
+  }
+
+  [[nodiscard]] std::uint32_t
+  active_junction_lease_count(std::uint64_t entry_id) const noexcept {
+    if (entry_id == 0ULL) {
+      return 0U;
+    }
+    const auto it = entry_index_by_id_.find(entry_id);
+    if (it == entry_index_by_id_.end() || it->second >= entries_.size()) {
+      return 0U;
+    }
+    return entries_[it->second].active_junction_leases;
   }
 
   // ninfer 3b76b98c recovery cost: linear MLP/GDN O(L) + quadratic attention O(L^2).
@@ -1784,8 +1833,8 @@ public:
             *out_inserted = true;
           return 0;
         }
-        if (entries_[i].waiting_leases > 0U) {
-          // Do not destroy an entry actively pinned by queued requests.
+        if (entry_is_leased(entries_[i])) {
+          // Do not destroy an entry actively pinned by queued or resumed requests.
           auto &existing = entries_[i];
           set_entry_pinned(existing, existing.pinned ||
                            (pin_entry && existing.continuation.dense_history));
@@ -1815,7 +1864,7 @@ public:
       if (const auto prev_idx = find_entry_index_by_id(supersede_entry_id);
           prev_idx.has_value()) {
         const auto &prev = entries_[*prev_idx];
-        if (!prev.pinned && prev.waiting_leases == 0U &&
+        if (!prev.pinned && !entry_is_leased(prev) &&
             prev.identity == execution_identity &&
             prev.token_span().size() < tokens.size() &&
             std::ranges::equal(prev.token_span(),
@@ -1915,6 +1964,7 @@ public:
     entry.session_id_hash = session_id_hash;
     entry.kind = kind;
     entry.waiting_leases = 0U;
+    entry.active_junction_leases = 0U;
 
     const auto published_id = entry.id;
     const auto published_lease = entry.continuation.kv_lease;
@@ -1999,7 +2049,7 @@ public:
     if (!idx_opt.has_value())
       return false;
     const auto &prev = entries_[*idx_opt];
-    if (!prev.pinned && prev.waiting_leases == 0U &&
+    if (!prev.pinned && !entry_is_leased(prev) &&
         prev.source_slot == source_slot &&
         prev.identity == execution_identity) {
       release_entry(*idx_opt, program_at, false, false, true);
@@ -2132,7 +2182,7 @@ public:
     std::uint64_t evicted = 0;
     for (std::size_t i = entries_.size(); i-- > 0;) {
       const auto &e = entries_[i];
-      if (e.waiting_leases > 0U) {
+      if (entry_is_leased(e)) {
         continue;
       }
       if (!include_pinned && e.pinned) {
@@ -2629,7 +2679,7 @@ public:
     std::vector<Candidate> candidates;
     candidates.reserve(entries_.size());
     for (const auto &e : entries_) {
-      if (e.waiting_leases > 0U || e.token_span().empty()) {
+      if (entry_is_leased(e) || e.token_span().empty()) {
         continue;
       }
       if (!include_pinned && e.pinned) {
@@ -2658,7 +2708,7 @@ public:
       }
       const std::size_t idx = *idx_opt;
       const Entry &e = entries_[idx];
-      if (e.waiting_leases > 0U) {
+      if (entry_is_leased(e)) {
         continue;
       }
       const bool already_cold = touch_and_check_already_cold(e, now_ms);
@@ -3082,7 +3132,7 @@ private:
   // newer resident entry, excluding each session's latest PreGenHistory guard.
   [[nodiscard]] bool is_superseded_ancestor(std::size_t idx) const noexcept {
     const auto &e = entries_[idx];
-    if (e.pinned || e.waiting_leases > 0U || is_latest_session_pre_gen(e)) {
+    if (e.pinned || entry_is_leased(e) || is_latest_session_pre_gen(e)) {
       return false;
     }
     return has_strict_resident_child(idx);
@@ -3134,7 +3184,7 @@ private:
       std::uint64_t oldest_tick = UINT64_MAX;
       for (std::size_t i = 0; i < entries_.size(); ++i) {
         const auto &e = entries_[i];
-        if (!e.pinned || e.id == protect_entry_id || e.waiting_leases > 0U) {
+        if (!e.pinned || e.id == protect_entry_id || entry_is_leased(e)) {
           continue;
         }
         if (e.last_access_tick < oldest_tick) {
@@ -3186,7 +3236,7 @@ private:
           continue;
         }
         ++count;
-        if (e.waiting_leases == 0U && e.last_access_tick < oldest_tick) {
+        if (!entry_is_leased(e) && e.last_access_tick < oldest_tick) {
           oldest_tick = e.last_access_tick;
           oldest_idx = i;
         }
@@ -3307,7 +3357,7 @@ private:
 
     for (std::size_t i = 0; i < entries_.size(); ++i) {
       const auto &e = entries_[i];
-      if (e.waiting_leases > 0U)
+      if (entry_is_leased(e))
         continue;
       if (!allow_pinned && e.pinned)
         continue;
@@ -3405,7 +3455,7 @@ private:
     std::size_t min_lru = victim_idx, min_lfu = victim_idx,
                 min_gdsf = victim_idx;
     for (std::size_t i = 0; i < entries_.size(); ++i) {
-      if (entries_[i].pinned || entries_[i].waiting_leases > 0U)
+      if (entries_[i].pinned || entry_is_leased(entries_[i]))
         continue;
       if (entries_[i].last_access_tick < entries_[min_lru].last_access_tick)
         min_lru = i;

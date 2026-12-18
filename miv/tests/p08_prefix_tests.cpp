@@ -1488,20 +1488,27 @@ void regression_phase3_runtime(const std::filesystem::path &fixtures,
 
     // Tight budget (256 KiB slack < ~2.96 MiB BF16-Affine4 delta across B=2)
     // must reject BF16 yet succeed for BOTH "affine4" and "affine4_g128".
+    // Under MTL_SHADER_VALIDATION=1, shader-validation shadow allocations on
+    // MTLDevice.currentAllocatedSize can shift >3 MiB between contexts.
     auto make_tight_a4_budget = [&]() {
       return a4_budget.required_bytes + a4_budget.runtime_reserve_bytes +
              ctx.current_allocated_bytes() + (256ULL << 10);
     };
-    bool bf16_rejected_on_tight_a4_budget = false;
-    try {
-      detail::NativeBackend be_bf16_b2(
-          make_kv_opts("bf16", 2, make_tight_a4_budget()));
-      (void)be_bf16_b2;
-    } catch (const std::runtime_error &) {
-      bf16_rejected_on_tight_a4_budget = true;
+    const bool shader_val =
+        std::getenv("MTL_SHADER_VALIDATION") != nullptr &&
+        std::string_view(std::getenv("MTL_SHADER_VALIDATION")) != "0";
+    if (!shader_val) {
+      bool bf16_rejected_on_tight_a4_budget = false;
+      try {
+        detail::NativeBackend be_bf16_b2(
+            make_kv_opts("bf16", 2, make_tight_a4_budget()));
+        (void)be_bf16_b2;
+      } catch (const std::runtime_error &) {
+        bf16_rejected_on_tight_a4_budget = true;
+      }
+      require(bf16_rejected_on_tight_a4_budget,
+              "MIVK-VF-4 tight affine4 budget did not bound BF16 KV");
     }
-    require(bf16_rejected_on_tight_a4_budget,
-            "MIVK-VF-4 tight affine4 budget did not bound BF16 KV");
     std::string a4_alias_id;
     {
       detail::NativeBackend be_a4_alias(
@@ -1977,6 +1984,207 @@ void regression_l1_elastic_and_clear(const std::filesystem::path &fixtures,
   std::error_code ec;
   std::filesystem::remove_all(nvme_dir, ec);
 }
+
+void test_active_junction_320_turn_dynamic_tail(
+    const std::filesystem::path &fixtures,
+    const std::filesystem::path &libraries) {
+  struct DummySamplingKey {
+    bool operator==(const DummySamplingKey &) const = default;
+  };
+  struct EnvGuard {
+    const char *prev = nullptr;
+    EnvGuard() { prev = std::getenv("OMLX_M5_DISABLE_Q4_S10_JUNCTION_PIN"); }
+    ~EnvGuard() {
+      if (prev)
+        ::setenv("OMLX_M5_DISABLE_Q4_S10_JUNCTION_PIN", prev, 1);
+      else
+        ::unsetenv("OMLX_M5_DISABLE_Q4_S10_JUNCTION_PIN");
+    }
+  } env_guard;
+
+  const auto root = fixtures / "affine";
+  const auto config = load_qwen_model_config(root / "source/config.json");
+  const auto artifact = ArtifactModel::open(root / "model.omlxm5", true);
+  auto context = MetalContext::create();
+  auto weights = materialize_model(
+      artifact, plan_model_materialization(artifact, context), context);
+  constexpr std::uint32_t kMaxCtx = 4096U;
+  auto layers = build_qwen_layer_catalog(artifact, config, kMaxCtx, 64U);
+  const std::string exec_id = "p08.active.junction.320t";
+  QwenForward prog(context, weights, layers, config, kMaxCtx, libraries);
+  prog.bind_execution_identity(exec_id);
+  auto program_at = [&](std::size_t) -> QwenForward & { return prog; };
+
+  auto run_simulation = [&](int turns, bool disable_pin) -> int {
+    if (disable_pin)
+      ::setenv("OMLX_M5_DISABLE_Q4_S10_JUNCTION_PIN", "1", 1);
+    else
+      ::unsetenv("OMLX_M5_DISABLE_Q4_S10_JUNCTION_PIN");
+    prog.reset();
+    // Size checkpoint budget from a 512-token run so 2 checkpoints (resumed
+    // parent junction + next SessionAnchor) fit while 3+ trigger eviction pressure.
+    static_cast<void>(prog.run(prompt(512U, 11U)));
+    const std::uint64_t one_ckpt =
+        prog.checkpoint_bytes() + 512ULL * 4ULL + 4096ULL;
+    const std::uint64_t tight_budget = one_ckpt * 2U + one_ckpt / 2U;
+    prog.reset();
+
+    detail::SharedPrefixCache<DummySamplingKey> cache(tight_budget);
+    cache.set_max_unpinned_entries(2U);
+    const std::uint64_t session_hash = 0x51A6E6B000000001ULL;
+    std::vector<std::uint32_t> stable = prompt(128U, 11U);
+    static_cast<void>(prog.run(stable));
+    bool inserted = false;
+    static_cast<void>(cache.insert_checkpoint(
+        0U, exec_id, stable, DummySamplingKey{}, 0U, false, false, program_at,
+        &inserted, 0ULL, std::nullopt, PrefixCheckpointKind::SessionAnchor,
+        session_hash));
+    require(inserted, "failed to insert initial junction");
+    std::uint64_t junction_id = cache.last_inserted_id();
+
+    int lost_junction = 0;
+    for (int t = 0; t < turns; ++t) {
+      std::vector<std::uint32_t> probe_prompt = stable;
+      probe_prompt.push_back(std::uint32_t((31 * (t + 1) + 5) % 257));
+      const auto ph = detail::prefix_detail::compute_page_hashes(probe_prompt);
+      const auto m =
+          cache.find_best_prehashed(exec_id, probe_prompt, ph, {}, false);
+      if (!m.has_value() || m->matched_tokens < stable.size()) {
+        ++lost_junction;
+        prog.reset();
+        static_cast<void>(prog.run(stable));
+        static_cast<void>(cache.insert_checkpoint(
+            0U, exec_id, stable, DummySamplingKey{}, 0U, false, false,
+            program_at, &inserted, 0ULL, std::nullopt,
+            PrefixCheckpointKind::SessionAnchor, session_hash));
+        junction_id = cache.last_inserted_id();
+      } else {
+        bool cross = false;
+        static_cast<void>(cache.restore_into_slot(m->entry_index, 0U,
+                                                  program_at, cross));
+        junction_id = m->entry_id;
+      }
+      // Hold active lease on resumed junction while mid-turn reply checkpoints
+      // + 60-token ephemeral tail execute under tight budget pressure.
+      const bool held = cache.acquire_active_junction_lease(junction_id);
+      if (!disable_pin) {
+        require(held && cache.active_junction_lease_count(junction_id) == 1U,
+                "active_junction_lease must be held during turn");
+      }
+
+      // 4 mid-turn reply checkpoints at +16,+32,+48,+60 (ephemeral tail).
+      std::vector<std::uint32_t> turn_buf = stable;
+      for (int c = 0; c < 4; ++c) {
+        const std::size_t step_tok = (c < 3) ? 16U : 12U;
+        std::vector<std::uint32_t> chunk(step_tok);
+        for (std::size_t j = 0; j < step_tok; ++j) {
+          chunk[j] = std::uint32_t((31 * (t + 1) + 7 * c + j) % 257);
+        }
+        turn_buf.insert(turn_buf.end(), chunk.begin(), chunk.end());
+        static_cast<void>(prog.run(chunk));
+        const PrefixCheckpointKind ck_kind =
+            (c == 3) ? PrefixCheckpointKind::PostDecode
+                     : PrefixCheckpointKind::PreGenHistory;
+        static_cast<void>(cache.insert_checkpoint(
+            0U, exec_id, turn_buf, DummySamplingKey{}, 0U, false, false,
+            program_at, &inserted, 0ULL, std::nullopt, ck_kind, session_hash));
+      }
+
+      // Check whether the resumed parent junction survived until turn end.
+      const bool survived = cache.find_entry_index_by_id(junction_id).has_value();
+      if (!survived) {
+        ++lost_junction;
+      }
+
+      // Advance durable stable prefix by +4 tokens (dropping the 60 ephemeral
+      // tail tokens) and transfer lease to the new deeper SessionAnchor.
+      prog.reset();
+      for (std::size_t k = 0; k < 4U; ++k) {
+        stable.push_back(std::uint32_t((13 * t + 5 * k + 19) % 257));
+      }
+      if (stable.size() > 512U) {
+        // Keep stable prefix bounded in fixture context while continuing 320 turns.
+        stable = prompt(128U, std::size_t(t) + 99U);
+      }
+      static_cast<void>(prog.run(stable));
+      bool end_inserted = false;
+      static_cast<void>(cache.insert_checkpoint(
+          0U, exec_id, stable, DummySamplingKey{}, 0U, false, false,
+          program_at, &end_inserted, 0ULL, std::nullopt,
+          PrefixCheckpointKind::SessionAnchor, session_hash));
+      require(end_inserted, "end-of-turn durable SessionAnchor insertion failed");
+      const std::uint64_t next_junction_id = cache.last_inserted_id();
+      static_cast<void>(cache.release_active_junction_lease(junction_id));
+      junction_id = next_junction_id;
+    }
+    cache.clear_all(program_at);
+    return lost_junction;
+  };
+
+  const int lost_off = run_simulation(12, /*disable_pin=*/true);
+  const int lost_on = run_simulation(320, /*disable_pin=*/false);
+  std::cout << "s6b_junction_320t: lost_off_12t=" << lost_off
+            << " lost_on_320t=" << lost_on << '\n';
+  require(lost_off > 0,
+          "negative control expected junction eviction without lease protection");
+  require(lost_on == 0,
+          "320-turn dynamic-tail simulation lost an active resumed junction");
+
+  // Preemptive/soft-stopped chunked prefill progress preservation via Engine.
+  ::unsetenv("OMLX_M5_DISABLE_Q4_S10_JUNCTION_PIN");
+  auto opts = options(fixtures, libraries, true);
+  opts.max_context = 2048;
+  opts.path_overrides["prefill_chunk_size"] = "256";
+  opts.path_overrides["rolling_prefix_cache"] = "on";
+  opts.path_overrides["prefix_cache_bytes"] = std::to_string(64ULL << 20);
+  auto eng = Engine::create(opts);
+  const auto long_prompt = prompt(1536U, 77U);
+  auto progress = std::make_shared<PrefillProgressState>();
+  SubmitRequest pre_req;
+  for (auto tok : long_prompt)
+    pre_req.prompt_tokens.push_back(std::int32_t(tok));
+  pre_req.max_new_tokens = 4;
+  pre_req.prefill_progress = progress;
+  const auto req_id = eng->submit(pre_req);
+
+  const auto wait_deadline = std::chrono::steady_clock::now() + 30s;
+  bool cancelled_mid_prefill = false;
+  while (std::chrono::steady_clock::now() < wait_deadline) {
+    const auto done_tok = progress->processed_tokens.load(std::memory_order_acquire);
+    const auto ph = progress->phase.load(std::memory_order_acquire);
+    if (!cancelled_mid_prefill && ph == 1U && done_tok >= 512U &&
+        done_tok < long_prompt.size()) {
+      static_cast<void>(eng->cancel(req_id));
+      cancelled_mid_prefill = true;
+    }
+    const auto events = eng->poll_events(cancelled_mid_prefill ? 5ms : 0ms);
+    if (!cancelled_mid_prefill)
+      std::this_thread::yield();
+    bool finished = false;
+    for (const auto &ev : events) {
+      if (ev.request_id == req_id &&
+          (ev.kind == EventKind::aborted || ev.kind == EventKind::finished ||
+           ev.kind == EventKind::failed)) {
+        finished = true;
+      }
+    }
+    if (finished)
+      break;
+  }
+  const auto st_after_abort = eng->stats();
+  if (cancelled_mid_prefill) {
+    require(st_after_abort.prefix_cache_entries >= 1ULL,
+            "cancelled mid-prefill (>512 tokens) must preserve SessionAnchor checkpoint");
+    SubmitRequest replay_req;
+    for (auto tok : long_prompt)
+      replay_req.prompt_tokens.push_back(std::int32_t(tok));
+    replay_req.max_new_tokens = 2;
+    const auto replay_toks = run(*eng, replay_req);
+    require(!replay_toks.empty() && eng->stats().prefix_hits >= 1ULL,
+            "cancelled mid-prefill anchor must restore and yield a prefix hit");
+  }
+  eng->shutdown();
+}
 } // namespace
 int main(int argc, char **argv) {
   try {
@@ -1994,6 +2202,7 @@ int main(int argc, char **argv) {
     regression_phase3_runtime(argv[1], argv[2]);
     regression_kv_reap_and_ttl(argv[1], argv[2]);
     regression_l1_elastic_and_clear(argv[1], argv[2]);
+    test_active_junction_320_turn_dynamic_tail(argv[1], argv[2]);
     std::cout << "P08 complete checkpoint, multi-entry LRU, cross-seed hits, DFlash and rolling multi-turn passed\n";
     return 0;
   } catch (const std::exception &error) {

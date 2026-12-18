@@ -1,5 +1,7 @@
 #pragma once
 
+#include <array>
+#include <atomic>
 #include <cstdint>
 #include <filesystem>
 #include <functional>
@@ -100,6 +102,7 @@ private:
   std::uint32_t physical_ = 0;
   std::vector<std::uint32_t> refs_;
   std::vector<std::uint32_t> free_;
+  std::atomic<std::uint32_t> free_count_{0};
 };
 
 // C1 page ownership shared by standalone Attention, QwenForward, and cross-slot

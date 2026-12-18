@@ -13,7 +13,9 @@
 #include <algorithm>
 #if defined(__APPLE__)
 #include <dispatch/dispatch.h>
+#include <libproc.h>
 #include <sys/sysctl.h>
+#include <unistd.h>
 #endif
 #include <array>
 #include <bit>
@@ -288,6 +290,83 @@ namespace {
   const char *env = std::getenv("OMLX_M5_DISABLE_QWEN4_PACKED_BATCH");
   return env != nullptr &&
          (std::string_view(env) == "1" || std::string_view(env) == "true");
+}
+
+// [MODEL:Qwen4-35B-A3B] Stage 6C rollback toggle for mmap PLE Draft-submit
+// prefaulting and B>=2 packed async host PLE staging overlap.
+[[nodiscard]] bool q4_s10_mmap_ple_overlap_enabled() noexcept {
+  const char *env = std::getenv("OMLX_M5_DISABLE_Q4_S10_MMAP_PLE_OVERLAP");
+  return !(env != nullptr && std::string_view(env) == "1");
+}
+
+[[nodiscard]] bool dump_uma_breakdown_enabled() noexcept {
+  const char *env = std::getenv("OMLX_M5_DUMP_UMA_BREAKDOWN");
+  return env != nullptr && std::string_view(env) == "1";
+}
+
+[[nodiscard]] std::uint64_t current_phys_footprint_bytes() noexcept {
+#if defined(__APPLE__)
+  rusage_info_v4 ri{};
+  if (proc_pid_rusage(getpid(), RUSAGE_INFO_V4,
+                      reinterpret_cast<rusage_info_t *>(&ri)) == 0) {
+    return ri.ri_phys_footprint;
+  }
+#endif
+  return 0ULL;
+}
+
+void log_uma_snap(const char *stage, const MetalContext &ctx,
+                  std::uint64_t &prev_ctx, std::uint64_t &prev_dev,
+                  std::uint64_t &prev_fp) noexcept {
+  if (!dump_uma_breakdown_enabled()) {
+    return;
+  }
+  const std::uint64_t ca = ctx.context_allocated_bytes();
+  const std::uint64_t da = ctx.current_allocated_bytes();
+  const std::uint64_t fp = current_phys_footprint_bytes();
+  const double to_mib = 1.0 / double(1ULL << 20);
+  const double to_gib = 1.0 / double(1ULL << 30);
+  std::fprintf(stderr,
+               "[UMA_AUDIT] %-22s ctx=%.3f GiB (%+.1f MiB) dev=%.3f GiB "
+               "(%+.1f MiB) phys=%.3f GiB (%+.1f MiB)\n",
+               stage, double(ca) * to_gib,
+               double(std::int64_t(ca) - std::int64_t(prev_ctx)) * to_mib,
+               double(da) * to_gib,
+               double(std::int64_t(da) - std::int64_t(prev_dev)) * to_mib,
+               double(fp) * to_gib,
+               double(std::int64_t(fp) - std::int64_t(prev_fp)) * to_mib);
+  prev_ctx = ca;
+  prev_dev = da;
+  prev_fp = fp;
+}
+
+void log_uma_top_buffers(const char *label, const QwenForwardMemoryPlan &plan,
+                         std::size_t limit) noexcept {
+  if (!dump_uma_breakdown_enabled()) {
+    return;
+  }
+  std::vector<std::pair<std::string, std::uint64_t>> bufs;
+  bufs.reserve(plan.buffers.size());
+  std::uint64_t total = 0ULL;
+  for (const auto &b : plan.buffers) {
+    bufs.emplace_back(b.name, b.bytes);
+    total += b.bytes;
+  }
+  std::sort(bufs.begin(), bufs.end(), [](const auto &a, const auto &b) {
+    return a.second > b.second;
+  });
+  std::fprintf(stderr,
+               "[UMA_AUDIT]   plan(%s): ws_rows=%u total=%.3f GiB "
+               "(ws=%.3f GiB state=%.3f GiB) top %zu:\n",
+               label, plan.workspace_rows, double(total) / double(1ULL << 30),
+               double(plan.workspace_bytes) / double(1ULL << 30),
+               double(plan.state_bytes) / double(1ULL << 30),
+               std::min(limit, bufs.size()));
+  for (std::size_t i = 0; i < std::min(limit, bufs.size()); ++i) {
+    std::fprintf(stderr, "[UMA_AUDIT]     %-30s %9.2f MiB\n",
+                 bufs[i].first.c_str(),
+                 double(bufs[i].second) / double(1ULL << 20));
+  }
 }
 
 // [MODEL:Qwen4-35B-A3B] Stage 8 WI1 rollback toggle for symmetric cold-start
@@ -3141,10 +3220,24 @@ public:
                         std::to_string(moe_route->capacity) + ":" +
                         moe_route->choice;
     const std::uint64_t main_upload_bytes = materialization.upload_bytes;
+    std::uint64_t audit_prev_ctx = context.context_allocated_bytes();
+    std::uint64_t audit_prev_dev = context.current_allocated_bytes();
+    std::uint64_t audit_prev_fp = detail::current_phys_footprint_bytes();
+    if (detail::dump_uma_breakdown_enabled()) {
+      std::fprintf(stderr,
+                   "[UMA_AUDIT] load_start ctx=%.3f GiB dev=%.3f GiB "
+                   "phys=%.3f GiB max_ctx=%u max_conc=%d\n",
+                   double(audit_prev_ctx) / double(1ULL << 30),
+                   double(audit_prev_dev) / double(1ULL << 30),
+                   double(audit_prev_fp) / double(1ULL << 30),
+                   max_context, options.max_concurrency);
+    }
     weights = materialize_model(
         *artifact, std::move(materialization), context,
         progress_tracker.make_byte_callback("uploading", verify_end,
                                             upload_end));
+    detail::log_uma_snap("main_weights", context, audit_prev_ctx,
+                         audit_prev_dev, audit_prev_fp);
     progress_tracker.emit_phase("initializing", main_upload_bytes,
                                 main_upload_bytes,
                                 has_companion_artifact ? 0.88 : 0.94);
@@ -3165,6 +3258,8 @@ public:
             context,
             progress_tracker.make_byte_callback("engram_uploading",
                                                 e_verify_end, e_upload_end));
+        detail::log_uma_snap("ext_engram", context, audit_prev_ctx,
+                             audit_prev_dev, audit_prev_fp);
         progress_tracker.emit_phase("initializing", main_upload_bytes,
                                     main_upload_bytes,
                                     has_spec_or_mtp ? 0.88 : 0.94);
@@ -3268,6 +3363,18 @@ public:
         attn_policy, false, slot_kv_dtype, nullptr, enable_flash_nax_prefill,
         shared_kv_pages, merged_lora, bypass_lora, primary_prefill_opts,
         engram_external_weights.valid() ? &engram_external_weights : nullptr);
+    detail::log_uma_snap("primary_program", context, audit_prev_ctx,
+                         audit_prev_dev, audit_prev_fp);
+    if (detail::dump_uma_breakdown_enabled()) {
+      detail::log_uma_top_buffers("primary", program->memory_plan(), 20U);
+      std::fprintf(stderr,
+                   "[UMA_AUDIT]   shared_kv_pages=%u per_page=%.1f KiB "
+                   "kv_arena=%.3f GiB\n",
+                   shared_kv_pages,
+                   double(kv_per_page_all_layers_bytes) / 1024.0,
+                   double(program->current_kv_arena_bytes()) /
+                       double(1ULL << 30));
+    }
     kv_accel_resolution = program->kv_accel_resolution();
     kv_arch_adapter_name = std::string(program->kv_arch_adapter().name());
     if (kv_accel_resolution.p1_actkv_enabled) {
@@ -3317,6 +3424,8 @@ public:
           program->feature_history(), draft_libraries, enable_m4_short_routes,
           lin_policy, sampling_contract, slot_target_rotation_basis_path);
       sync_draft_target_ring(*draft, program->feature_ring_rows());
+      detail::log_uma_snap("draft_w+slot0", context, audit_prev_ctx,
+                           audit_prev_dev, audit_prev_fp);
       route_table_id += apple9_or_newer
                             ? "+dflash-forward-v1:selector-gpu-" +
                                   gpu_family_tag
@@ -3397,8 +3506,11 @@ public:
       }
     }
 
+    std::int64_t extra_prog_ctx_delta = 0;
+    std::int64_t extra_draft_ctx_delta = 0;
     for (int index = 1; index < options.max_concurrency; ++index) {
       auto &slot = extra_slots.emplace_back();
+      const std::uint64_t c0 = context.context_allocated_bytes();
       slot.program = std::make_unique<QwenForward>(
           context, weights, layers, config, max_context, slot_libraries,
           slot_draft_config.target_layer_ids, false, any_speculative,
@@ -3408,12 +3520,15 @@ public:
           enable_flash_nax_prefill, 0U, merged_lora, bypass_lora,
           secondary_prefill_opts,
           engram_external_weights.valid() ? &engram_external_weights : nullptr);
+      extra_prog_ctx_delta +=
+          std::int64_t(context.context_allocated_bytes()) - std::int64_t(c0);
       if (slot_speculative) {
         if (slot_gpu_verify)
           slot.verifier = std::make_unique<TargetGpuVerifier>(
               context, slot.program->verification_logits_buffer(),
               std::uint32_t(config.vocab_size), slot_libraries,
               sampling_contract);
+        const std::uint64_t dc0 = context.context_allocated_bytes();
         slot.draft = std::make_unique<DFlashForward>(
             context, draft_weights, slot_draft_config, max_context,
             slot.program->embedding_weight(), slot.program->head_weight(),
@@ -3421,6 +3536,8 @@ public:
             slot_short_routes, lin_policy, sampling_contract,
             slot_target_rotation_basis_path);
         sync_draft_target_ring(*slot.draft, slot.program->feature_ring_rows());
+        extra_draft_ctx_delta +=
+            std::int64_t(context.context_allocated_bytes()) - std::int64_t(dc0);
       } else if (slot_mtp_enabled) {
         if (slot_gpu_verify) {
           slot.verifier = std::make_unique<TargetGpuVerifier>(
@@ -3452,6 +3569,19 @@ public:
             context, slot.program->verification_logits_buffer(),
             std::uint32_t(config.vocab_size), slot_libraries,
             sampling_contract);
+      }
+    }
+    log_uma_snap("extra_slots_1..N", context, audit_prev_ctx,
+                 audit_prev_dev, audit_prev_fp);
+    if (dump_uma_breakdown_enabled()) {
+      std::fprintf(stderr,
+                   "[UMA_AUDIT]   extra_slots breakdown: program=%.3f GiB "
+                   "draft=%.3f GiB\n",
+                   double(extra_prog_ctx_delta) / double(1ULL << 30),
+                   double(extra_draft_ctx_delta) / double(1ULL << 30));
+      if (!extra_slots.empty() && extra_slots.front().program != nullptr) {
+        log_uma_top_buffers(
+            "extra_slot[1]", extra_slots.front().program->memory_plan(), 15U);
       }
     }
 
@@ -4049,6 +4179,8 @@ public:
 
     {
       refresh_live_rigid_uma_bytes();
+      detail::log_uma_snap("load_complete", context, audit_prev_ctx,
+                           audit_prev_dev, audit_prev_fp);
       {
         std::scoped_lock cache_lock(prefix_cache_mutex);
         refresh_prefix_uma_accounting_locked();
@@ -4328,6 +4460,36 @@ public:
   }
 
   ~NativeQwenState() {
+    if (dump_uma_breakdown_enabled()) {
+      const double to_gib = 1.0 / double(1ULL << 30);
+      const std::uint64_t ca = context.context_allocated_bytes();
+      const std::uint64_t da = context.current_allocated_bytes();
+      const std::uint64_t fp = current_phys_footprint_bytes();
+      std::size_t p_entries = 0;
+      std::uint64_t p_total = 0, p_pin = 0, p_warm = 0, p_nonkv = 0;
+      {
+        std::scoped_lock lock(prefix_cache_mutex);
+        p_entries = prefix_cache.size();
+        p_total = prefix_cache.cached_bytes();
+        p_nonkv = prefix_cache.cached_non_kv_bytes();
+        std::tie(p_pin, p_warm) = prefix_cache.split_pinned_and_warm_bytes();
+      }
+      const std::uint64_t pool_tot =
+          program ? program->uma_checkpoint_pool_total_bytes() : 0ULL;
+      const std::uint64_t pool_free =
+          program ? program->uma_checkpoint_pool_free_bytes() : 0ULL;
+      const std::uint64_t kv_arena =
+          program ? program->current_kv_arena_bytes() : 0ULL;
+      std::fprintf(stderr,
+                   "[UMA_AUDIT] shutdown ctx=%.3f GiB dev=%.3f GiB "
+                   "phys=%.3f GiB kv_arena=%.3f GiB pfx(n=%zu tot=%.3f "
+                   "pin=%.3f warm=%.3f non_kv=%.3f) uma_pool=(tot=%.3f free=%.3f)\n",
+                   double(ca) * to_gib, double(da) * to_gib,
+                   double(fp) * to_gib, double(kv_arena) * to_gib, p_entries,
+                   double(p_total) * to_gib, double(p_pin) * to_gib,
+                   double(p_warm) * to_gib, double(p_nonkv) * to_gib,
+                   double(pool_tot) * to_gib, double(pool_free) * to_gib);
+    }
     if (uma_callback_gate) {
       std::scoped_lock gate_lock(uma_callback_gate->mutex);
       uma_callback_gate->self = nullptr;
@@ -6015,6 +6177,7 @@ public:
           }
           matched_tokens_ = offset_;
           matched_entry_id_ = cold.promoted_entry_id;
+          transfer_active_junction_lease_locked(matched_entry_id_);
           matched_pinned_prefix_ = cold.pinned && (offset_ < prompt_.size());
           matched_checkpoint_kind_ = cold.kind;
           if (!cold.pinned && cold.session_id_hash != 0ULL) {
@@ -6051,6 +6214,7 @@ public:
         offset_ = hit.token_span().size();
         matched_tokens_ = offset_;
         matched_entry_id_ = hit.id;
+        transfer_active_junction_lease_locked(matched_entry_id_);
         matched_pinned_prefix_ = hit.pinned && (offset_ < prompt_.size());
         matched_checkpoint_kind_ = hit.kind;
         if (!hit.pinned && hit.session_id_hash != 0ULL) {
@@ -6363,6 +6527,14 @@ public:
       drain_in_flight_prefill();
       drain_in_flight_ar();
       drain_in_flight_commit();
+      if (!unwinding && hard_aborted && !failed_ &&
+          prefix_detail::q4_s10_junction_pin_enabled() &&
+          !aborted_prefill_anchor_saved_ &&
+          (offset_ < prompt_.size() ||
+           (offset_ == prompt_.size() && produced_ == 0U &&
+            !saved_pre_gen_checkpoint_))) {
+        maybe_save_aborted_prefill_anchor();
+      }
       program().abort_verify();
       if (draft()) {
         const bool keep_draft =
@@ -6420,6 +6592,15 @@ public:
     }
     if (owner_.scheduler.progress_owner_slot == slot_)
       owner_.scheduler.progress_owner_slot.reset();
+    if (active_junction_lease_id_ != 0ULL) {
+      try {
+        std::scoped_lock cache_lock(owner_.prefix_cache_mutex);
+        static_cast<void>(owner_.prefix_cache.release_active_junction_lease(
+            active_junction_lease_id_));
+      } catch (...) {
+      }
+      active_junction_lease_id_ = 0ULL;
+    }
     {
       std::scoped_lock occ_lock(owner_.uma_reclaim_mutex);
       owner_.occupied.at(slot_) = false;
@@ -6461,6 +6642,12 @@ public:
       pending_verify_ = false;
     }
     flush_pending_post_ttft_prefix_save();
+    if (offset_ < prompt_.size() ||
+        (prefix_detail::q4_s10_junction_pin_enabled() &&
+         offset_ == prompt_.size() && produced_ == 0U &&
+         !saved_pre_gen_checkpoint_)) {
+      maybe_save_aborted_prefill_anchor();
+    }
     publisher_.finish();
     return finish_task(ExecutionResult{.kind = EventKind::finished,
                                        .finish_reason = "stop"});
@@ -6642,15 +6829,42 @@ public:
     return out;
   }
 
-  void maybe_save_aborted_prefill_anchor() {
-    if (failed_ ||
-        (owner_.uma_arbiter != nullptr &&
-         owner_.uma_arbiter->last_pressure_level() >= UmaPressureLevel::Hard)) {
+  void transfer_active_junction_lease_locked(
+      std::uint64_t new_entry_id) noexcept {
+    if (new_entry_id == active_junction_lease_id_) {
       return;
     }
+    if (active_junction_lease_id_ != 0ULL) {
+      static_cast<void>(owner_.prefix_cache.release_active_junction_lease(
+          active_junction_lease_id_));
+      active_junction_lease_id_ = 0ULL;
+    }
+    if (new_entry_id != 0ULL &&
+        owner_.prefix_cache.acquire_active_junction_lease(new_entry_id)) {
+      active_junction_lease_id_ = new_entry_id;
+    }
+  }
+
+  void maybe_save_aborted_prefill_anchor() {
+    if (aborted_prefill_anchor_saved_) {
+      return;
+    }
+    const bool jpin = prefix_detail::q4_s10_junction_pin_enabled();
+    const UmaPressureLevel pressure_limit =
+        jpin ? UmaPressureLevel::Emergency : UmaPressureLevel::Hard;
+    if (failed_ ||
+        (owner_.uma_arbiter != nullptr &&
+         owner_.uma_arbiter->last_pressure_level() >= pressure_limit)) {
+      return;
+    }
+    const bool len_invalid = jpin
+                                 ? (offset_ == 0U || offset_ > prompt_.size() ||
+                                    (offset_ == prompt_.size() && produced_ > 0U))
+                                 : (offset_ >= prompt_.size());
     if (is_structured_classifier() || !owner_.prefix_cache.enabled() ||
-        offset_ >= prompt_.size() || offset_ < matched_tokens_ + 512U ||
-        committed_tokens_.size() != offset_) {
+        len_invalid || offset_ < matched_tokens_ + 512U ||
+        committed_tokens_.size() != offset_ ||
+        (jpin && program().position() != offset_)) {
       return;
     }
     if (const auto *pool = program().kv_page_pool();
@@ -6661,19 +6875,27 @@ public:
     try {
       const auto sub =
           std::span<const std::uint32_t>(committed_tokens_).first(offset_);
+      const auto zero_copy_owner =
+          (jpin && offset_ <= prefix_key_.size() &&
+           std::equal(sub.begin(), sub.end(), prefix_key_.begin()))
+              ? prefix_key_owner_
+              : std::shared_ptr<const std::vector<std::uint32_t>>{};
       const auto evicted_sums =
           snapshot_evicted_summaries_for_checkpoint(/*pin_entry=*/false, offset_);
       std::uint64_t evicted = 0;
       std::uint64_t pinned_after = 0;
       {
-        std::scoped_lock cache_lock(owner_.prefix_cache_mutex);
+        prefix_detail::PayloadLock cache_lock(
+            owner_.prefix_payload_mutex, owner_.prefix_cache_mutex,
+            "aborted_prefill", slot_, &request_stats_.prefix_payload_cpu_ms);
         evicted = owner_.prefix_cache.insert_checkpoint(
             slot_, session_execution_identity_, sub, SamplingKey{}, 0u,
             /*include_anchor_logits=*/false, /*pin_entry=*/false,
             [&](std::size_t s) -> QwenForward & { return owner_.program_at(s); },
             nullptr, /*supersede_entry_id=*/0ULL, checkpoint_mtp(offset_),
             PrefixCheckpointKind::SessionAnchor, effective_session_id_hash_,
-            evicted_sums);
+            evicted_sums, &cache_lock, zero_copy_owner);
+        aborted_prefill_anchor_saved_ = true;
         pinned_after = owner_.prefix_cache.pinned_count();
         owner_.refresh_prefix_uma_accounting_locked();
       }
@@ -7431,6 +7653,11 @@ public:
           prefix_key_owner_);
       inserted_id = owner_.prefix_cache.last_inserted_id();
       pinned_after = owner_.prefix_cache.pinned_count();
+      if (inserted && inserted_id != 0ULL && offset_ > matched_tokens_ &&
+          (effective_kind == PrefixCheckpointKind::SessionAnchor ||
+           effective_kind == PrefixCheckpointKind::SharedPinned)) {
+        transfer_active_junction_lease_locked(inserted_id);
+      }
       owner_.refresh_prefix_uma_accounting_locked();
       cache_lock.mark_metadata_stage("refresh_uma_accounting");
     }
@@ -9362,7 +9589,9 @@ public:
       drain_in_flight_prefill();
       drain_in_flight_ar();
       drain_in_flight_commit();
-      if (offset_ < prompt_.size()) {
+      if (offset_ < prompt_.size() ||
+          (prefix_detail::q4_s10_junction_pin_enabled() &&
+           offset_ == prompt_.size() && produced_ == 0U)) {
         maybe_save_aborted_prefill_anchor();
       }
       return ExecutionResult{.kind = EventKind::aborted,
@@ -12072,11 +12301,21 @@ private:
         pre_arr[pre_count++] = &(*bridge->profile.icb);
         std::array<MetalIcbProfile *, 1> post_arr{select_prep.icb};
         auto &prog_ref = program();
+        std::function<void()> on_sub_fn;
+        if (q4_s10_mmap_ple_overlap_enabled()) {
+          const auto anchor_hint = prog_ref.capture_ple_anchor_hint(anchor_);
+          if (anchor_hint.prior_len > 0U) {
+            on_sub_fn = [&prog_ref, anchor_hint]() {
+              const std::array<PackedPleAnchorHint, 1> hints{anchor_hint};
+              prog_ref.prefault_ple_anchor_hints(hints);
+            };
+          }
+        }
         batch_sub = owner_.context.replay_icb_batch_with_async_host_stage(
             std::span<MetalIcbProfile *const>(pre_arr.data(), pre_count),
-            *verify_icb, ple_split_idx, post_arr, [&]() {
-              prog_ref.stage_ple_from_gpu_tokens(width, verify_pos);
-            });
+            *verify_icb, ple_split_idx, post_arr,
+            [&]() { prog_ref.stage_ple_from_gpu_tokens(width, verify_pos); },
+            std::move(on_sub_fn));
         {
           std::scoped_lock lock(backend_.stats_mutex_);
           ++backend_.backend_stats_.spec_ple_async_chain_rounds;
@@ -13002,6 +13241,7 @@ private:
        restored_pinned_prefix_ = false,
        pre_tail_pinned_ = false, post_decode_saved_ = false,
        saved_pre_gen_checkpoint_ = false,
+       aborted_prefill_anchor_saved_ = false,
        pending_post_ttft_prefix_save_ = false,
        blend_attempted_ = false, prefill_kv_boundary_done_ = false,
        started_event_consumed_ = false, failed_ = false;
@@ -13020,7 +13260,7 @@ private:
   std::uint64_t prefill_tokens_computed_ = 0;
   double prefill_wall_ms_ = 0.0;
   std::uint64_t matched_entry_id_ = 0, saved_think_anchor_id_ = 0,
-                effective_session_id_hash_ = 0;
+                effective_session_id_hash_ = 0, active_junction_lease_id_ = 0;
   PrefixCheckpointKind matched_checkpoint_kind_ =
       PrefixCheckpointKind::SessionAnchor;
   std::uint32_t produced_ = 0, anchor_ = 0, in_flight_ar_token_ = 0;
@@ -13633,7 +13873,9 @@ NativeBackend::advance_batch(std::span<BackendTask *const> tasks,
         }
         task->pending_verify_ = false;
       }
-      if (task->offset_ < task->prompt_.size()) {
+      if (task->offset_ < task->prompt_.size() ||
+          (prefix_detail::q4_s10_junction_pin_enabled() &&
+           task->offset_ == task->prompt_.size() && task->produced_ == 0U)) {
         task->maybe_save_aborted_prefill_anchor();
       }
       outcomes[i] = ExecutionResult{.kind = EventKind::aborted,
@@ -14727,11 +14969,17 @@ NativeBackend::advance_batch(std::span<BackendTask *const> tasks,
             ? 64U
             : 24U;
     std::uint32_t packed_chain_total_m = 0U;
+    const bool packed_ple_staging_needed =
+        owner.qwen4_needs_cpu_ple_staging();
+    const bool packed_ple_async_chain =
+        packed_ple_staging_needed && !owner.disable_ple_async_chain &&
+        q4_s10_mmap_ple_overlap_enabled();
     bool can_chain_packed_spec =
         !owner.disable_spec_chain && !owner.disable_packed_spec_chain &&
         owner.slot_batch_enabled && !owner.shared_head &&
         owner.draft != nullptr && owner.program != nullptr &&
-        owner.program->can_prepare_packed_verify_gpu_tokens() &&
+        owner.program->can_prepare_packed_verify_gpu_tokens(
+            packed_ple_async_chain) &&
         (!owner.config.is_qwen4_exp || !qwen4_packed_batch_disabled()) &&
         !cpu_sel && df_idxs.size() >= 2U && df_idxs.size() == staged.size() &&
         8U * df_idxs.size() <= df_ctx_cap;
@@ -14836,14 +15084,18 @@ NativeBackend::advance_batch(std::span<BackendTask *const> tasks,
         } pv_guard{owner.program.get(), &pv_prep, false};
 
         pv_prep = with_packed_page_pressure([&] {
-          return owner.program->prepare_packed_verify_gpu_tokens(pv_slices);
+          return owner.program->prepare_packed_verify_gpu_tokens(
+              pv_slices, packed_ple_async_chain);
         });
         pv_guard.active = true;
 
         auto *pbridge = owner.acquire_packed_spec_bridge(slot_ids);
         bool all_icb_ready = (df_prep.icb != nullptr) &&
                              (pv_prep->icb != nullptr) && (pbridge != nullptr) &&
-                             pbridge->profile.icb.has_value();
+                             pbridge->profile.icb.has_value() &&
+                             (!packed_ple_async_chain ||
+                              (pv_prep->ple_split_index.has_value() &&
+                               *pv_prep->ple_split_index > 0U));
         std::vector<std::optional<TargetGpuPreparedSelect>> sel_preps(B);
         if (all_icb_ready) {
           for (std::size_t k = 0; k < B; ++k) {
@@ -14906,18 +15158,6 @@ NativeBackend::advance_batch(std::span<BackendTask *const> tasks,
         } else {
           pbridge->profile.parameters.write("step",
                                             pbridge->profile.parameter_data);
-          std::vector<MetalIcbProfile *> chain_icbs;
-          chain_icbs.reserve(deferred_commits.size() + 3U + B);
-          for (auto *dc : deferred_commits) {
-            chain_icbs.push_back(dc);
-          }
-          chain_icbs.push_back(df_prep.icb);
-          chain_icbs.push_back(&(*pbridge->profile.icb));
-          chain_icbs.push_back(pv_prep->icb);
-          for (std::size_t k = 0; k < B; ++k) {
-            chain_icbs.push_back(sel_preps[k]->icb);
-          }
-
           if (owner.gpu_arbiter != nullptr &&
               owner.gpu_arbiter_client_id != 0U) {
             batch_arb_lease = owner.gpu_arbiter->acquire(
@@ -14925,9 +15165,65 @@ NativeBackend::advance_batch(std::span<BackendTask *const> tasks,
                 owner.scheduler.ema_decode_round_ms);
           }
           batch_round_begin = chain_begin;
-          const double pt_sub0 = pt_on ? phase_timing::now_us() : 0.0;
-          MetalSubmission chain_sub = owner.context.replay_icb_batch(chain_icbs);
-          const double pt_sub1 = pt_on ? phase_timing::now_us() : 0.0;
+          double pt_sub0 = 0.0;
+          double pt_sub1 = 0.0;
+          MetalSubmission chain_sub{};
+          if (packed_ple_async_chain) {
+            std::vector<MetalIcbProfile *> pre_icbs;
+            pre_icbs.reserve(deferred_commits.size() + 2U);
+            for (auto *dc : deferred_commits) {
+              pre_icbs.push_back(dc);
+            }
+            pre_icbs.push_back(df_prep.icb);
+            pre_icbs.push_back(&(*pbridge->profile.icb));
+            std::vector<MetalIcbProfile *> post_icbs;
+            post_icbs.reserve(B);
+            for (std::size_t k = 0; k < B; ++k) {
+              post_icbs.push_back(sel_preps[k]->icb);
+            }
+            std::vector<PackedPleAnchorHint> anchor_hints;
+            anchor_hints.reserve(B);
+            for (std::size_t s : df_idxs) {
+              auto *task = staged[s].task;
+              const auto hint =
+                  task->program().capture_ple_anchor_hint(task->anchor_);
+              if (hint.prior_len > 0U) {
+                anchor_hints.push_back(hint);
+              }
+            }
+            std::function<void()> on_sub_fn;
+            if (!anchor_hints.empty()) {
+              on_sub_fn = [prog_ptr = owner.program.get(),
+                           hints = std::move(anchor_hints)]() {
+                prog_ptr->prefault_ple_anchor_hints(hints);
+              };
+            }
+            pt_sub0 = pt_on ? phase_timing::now_us() : 0.0;
+            chain_sub = owner.context.replay_icb_batch_with_async_host_stage(
+                pre_icbs, *pv_prep->icb, *pv_prep->ple_split_index, post_icbs,
+                [&]() { owner.program->stage_ple_packed_from_gpu_tokens(*pv_prep); },
+                std::move(on_sub_fn));
+            pt_sub1 = pt_on ? phase_timing::now_us() : 0.0;
+            {
+              std::scoped_lock lock(stats_mutex_);
+              ++backend_stats_.spec_ple_async_chain_rounds;
+            }
+          } else {
+            std::vector<MetalIcbProfile *> chain_icbs;
+            chain_icbs.reserve(deferred_commits.size() + 3U + B);
+            for (auto *dc : deferred_commits) {
+              chain_icbs.push_back(dc);
+            }
+            chain_icbs.push_back(df_prep.icb);
+            chain_icbs.push_back(&(*pbridge->profile.icb));
+            chain_icbs.push_back(pv_prep->icb);
+            for (std::size_t k = 0; k < B; ++k) {
+              chain_icbs.push_back(sel_preps[k]->icb);
+            }
+            pt_sub0 = pt_on ? phase_timing::now_us() : 0.0;
+            chain_sub = owner.context.replay_icb_batch(chain_icbs);
+            pt_sub1 = pt_on ? phase_timing::now_us() : 0.0;
+          }
           flush_all_in_flight_commits();
 
           const double total_gpu_ms = chain_sub.timing.gpu_ms;

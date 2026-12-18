@@ -48,6 +48,7 @@ public:
   [[nodiscard]] std::vector<std::byte>
   read_rows_interleaved(std::span<const std::uint64_t> rows) const;
   void advise_rows(std::span<const std::uint64_t> rows) const;
+  void prefault_rows(std::span<const std::uint64_t> rows) const;
   std::vector<Shard> shards;
   [[nodiscard]] bool is_row_interleaved() const noexcept {
     return row_format >= PleRowFormat::RowInterleavedQ4;

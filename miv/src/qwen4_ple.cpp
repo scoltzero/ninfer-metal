@@ -275,6 +275,51 @@ void PleNgramTable::advise_rows(std::span<const uint64_t> rows) const {
   }
 }
 
+void PleNgramTable::prefault_rows(std::span<const std::uint64_t> rows) const {
+  if (rows.empty())
+    return;
+  advise_rows(rows);
+  if (mmap_base_ == nullptr || mmap_size_ == 0U)
+    return;
+  const auto page = static_cast<uint64_t>(::getpagesize());
+  std::vector<uint64_t> pages;
+  const bool interleaved = is_row_interleaved();
+  pages.reserve(rows.size() * (interleaved ? 1U : 3U));
+  for (auto id : rows) {
+    const auto s = std::ranges::upper_bound(shards, id, {}, &Shard::end_row);
+    if (s == shards.end())
+      continue;
+    const auto local = id - s->first_row;
+    const auto add = [&](uint64_t base, uint64_t stride) {
+      if (stride == 0U)
+        return;
+      const uint64_t pos = base + local * stride;
+      pages.push_back(pos / page);
+      if ((pos + stride - 1U) / page != pos / page)
+        pages.push_back((pos + stride - 1U) / page);
+    };
+    if (interleaved) {
+      add(s->code_offset, row_bytes_value);
+    } else {
+      add(s->code_offset, uint64_t(width) * bits / 8U);
+      add(s->scale_offset, width / 32U * 2U);
+      add(s->bias_offset, width / 32U * 2U);
+    }
+  }
+  std::ranges::sort(pages);
+  pages.erase(std::unique(pages.begin(), pages.end()), pages.end());
+  volatile std::uint8_t sink = 0U;
+  for (uint64_t p_idx : pages) {
+    const uint64_t file_off = p_idx * page;
+    if (file_off >= mmap_file_offset_ &&
+        file_off < mmap_file_offset_ + mmap_size_) {
+      sink ^= std::to_integer<std::uint8_t>(
+          mmap_base_[file_off - mmap_file_offset_]);
+    }
+  }
+  static_cast<void>(sink);
+}
+
 PleNgramTable::~PleNgramTable() {
   if (mmap_base_ != nullptr)
     (void)::munmap(const_cast<std::byte *>(mmap_base_), mmap_size_);

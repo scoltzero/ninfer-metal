@@ -36,6 +36,11 @@ U64 checked_add(U64 a, U64 b) {
   return a + b;
 }
 
+bool kv_host_tier0_enabled() noexcept {
+  const char *value = std::getenv("OMLX_M5_DISABLE_Q4_S10_KV_HOST_TIER0");
+  return !(value && std::string_view(value) == "1");
+}
+
 bool trace_kv_leases() noexcept {
   static const bool enabled = [] {
     const char *value = std::getenv("OMLX_M5_TRACE_REQUESTS");
@@ -99,7 +104,8 @@ U32 kv_copy_words16_per_page(KvStorageFormat format, U32 page_tokens,
 }
 
 SharedPhysicalPageAllocator::SharedPhysicalPageAllocator(U32 physical_pages)
-    : physical_(physical_pages), refs_(physical_pages, 0) {
+    : physical_(physical_pages), refs_(physical_pages, 0),
+      free_count_(physical_pages) {
   if (!physical_pages || physical_pages == UINT32_MAX)
     throw std::invalid_argument("KV physical page pool size invalid");
   free_.reserve(physical_pages);
@@ -112,6 +118,9 @@ U32 SharedPhysicalPageAllocator::physical_pages() const noexcept {
 }
 
 U32 SharedPhysicalPageAllocator::free_pages() const {
+  if (kv_host_tier0_enabled()) {
+    return free_count_.load(std::memory_order_relaxed);
+  }
   std::scoped_lock lock(mutex_);
   return U32(free_.size());
 }
@@ -163,7 +172,7 @@ public:
   std::size_t spare_lease_limit = 2;
   std::size_t spare_lease_count = 0;
   std::uint64_t next_lease = 1;
-  std::unique_ptr<Before> before;
+  std::optional<Before> before;
   KvPagePool::SummaryRefreshCallback summary_hook;
   MetalBuffer table;
   bool has_logical_table = false;
@@ -222,6 +231,35 @@ public:
               logical_uploaded.begin() + std::ptrdiff_t(first));
   }
 
+  void patch_logical_range(std::size_t begin_lp, std::size_t end_lp) {
+    if (!has_logical_table || !logical_table.has_value())
+      return;
+    if (logical_uploaded.size() != logical_mapping.size()) {
+      logical_table->write(std::as_bytes(std::span(logical_mapping)));
+      logical_uploaded = logical_mapping;
+      return;
+    }
+    const std::size_t hi = std::min(end_lp, logical_mapping.size());
+    if (begin_lp >= hi)
+      return;
+    std::size_t first = hi;
+    std::size_t last = 0;
+    for (std::size_t i = begin_lp; i < hi; ++i) {
+      if (logical_mapping[i] != logical_uploaded[i]) {
+        if (first == hi)
+          first = i;
+        last = i;
+      }
+    }
+    if (first == hi)
+      return;
+    const auto span_slice =
+        std::span<const U32>(logical_mapping).subspan(first, last - first + 1);
+    logical_table->write(std::as_bytes(span_slice), U64(first) * sizeof(U32));
+    std::copy(span_slice.begin(), span_slice.end(),
+              logical_uploaded.begin() + std::ptrdiff_t(first));
+  }
+
   void upload_range(std::size_t begin_idx, std::size_t end_idx) {
     if (uploaded.size() != mapping.size()) {
       table.write(std::as_bytes(std::span(mapping)));
@@ -254,6 +292,7 @@ public:
       throw std::overflow_error("KV physical page pool exhausted");
     const U32 slot = a.free_.back();
     a.free_.pop_back();
+    a.free_count_.store(U32(a.free_.size()), std::memory_order_relaxed);
     if (a.refs_[slot]++)
       throw std::logic_error("KV free slot has an active reference");
     return slot;
@@ -265,6 +304,7 @@ public:
     if (--a.refs_[slot] != 0)
       return false;
     a.free_.push_back(slot);
+    a.free_count_.store(U32(a.free_.size()), std::memory_order_relaxed);
     return true;
   }
 };
@@ -519,8 +559,32 @@ std::vector<KvPageCopy> KvPagePool::begin_append(U32 count) {
   const U32 dirty_begin =
       (cow_logical != unmapped) ? cow_logical : old_pages;
   p.upload_range(dirty_begin, target_pages);
-  p.sync_logical_table(p.active_kv_tokens, p.logical_rope_tokens, target_pages);
-  p.before = std::make_unique<Impl::Before>(Impl::Before{
+  if (kv_host_tier0_enabled() && p.has_logical_table &&
+      p.logical_table.has_value() &&
+      p.logical_uploaded.size() == p.logical_mapping.size()) {
+    if (cow_logical != unmapped && cow_logical < p.page_meta.size()) {
+      const U32 lp_cow = p.page_meta[cow_logical].original_rope_pos / p.page_size;
+      if (lp_cow < p.logical_mapping.size()) {
+        p.logical_mapping[lp_cow] = p.mapping[cow_logical];
+        p.patch_logical_range(lp_cow, U64(lp_cow) + 1U);
+      }
+    }
+    if (target_pages > old_pages) {
+      const U32 base_lp = pages_for(p.logical_rope_tokens, p.page_size);
+      const U32 added = target_pages - old_pages;
+      for (U32 k = 0; k < added; ++k) {
+        const U32 lp = base_lp + k;
+        if (lp < p.logical_mapping.size()) {
+          p.logical_mapping[lp] = p.mapping[old_pages + k];
+        }
+      }
+      p.patch_logical_range(base_lp, U64(base_lp) + added);
+    }
+  } else {
+    p.sync_logical_table(p.active_kv_tokens, p.logical_rope_tokens,
+                         target_pages);
+  }
+  p.before.emplace(Impl::Before{
       p.active_kv_tokens, p.logical_rope_tokens, cow_old, cow_logical,
       old_pages, target_pages});
   p.pending_width = count;
@@ -583,7 +647,32 @@ void KvPagePool::commit(U32 count) {
   p.logical_rope_tokens = new_logical;
   p.pending_width = 0;
   p.before.reset();
-  p.sync_logical_table(new_active, new_logical, new_pages);
+  if (kv_host_tier0_enabled() && p.has_logical_table &&
+      p.logical_table.has_value() &&
+      p.logical_uploaded.size() == p.logical_mapping.size()) {
+    const U32 base_lp = pages_for(old_logical, p.page_size);
+    bool sequential_aligned = true;
+    for (U32 logical = old_pages; logical < new_pages; ++logical) {
+      if (p.page_meta[logical].original_rope_pos / p.page_size !=
+          base_lp + (logical - old_pages)) {
+        sequential_aligned = false;
+        break;
+      }
+    }
+    if (!sequential_aligned) {
+      p.sync_logical_table(new_active, new_logical, new_pages);
+    } else if (new_pages < target_pages) {
+      const U32 clear_begin_lp = base_lp + (new_pages - old_pages);
+      const U32 clear_end_lp = base_lp + (target_pages - old_pages);
+      for (U32 lp = clear_begin_lp;
+           lp < clear_end_lp && lp < p.logical_mapping.size(); ++lp) {
+        p.logical_mapping[lp] = KvPagePool::unmapped;
+      }
+      p.patch_logical_range(clear_begin_lp, clear_end_lp);
+    }
+  } else {
+    p.sync_logical_table(new_active, new_logical, new_pages);
+  }
   p.publish_residency();
 }
 
@@ -607,14 +696,38 @@ void KvPagePool::abort() {
       }
     }
   }
+  const U32 old_logical = p.before->logical_tokens;
   const U32 dirty_begin =
       (cow_logical != unmapped) ? cow_logical : old_pages;
   p.upload_range(dirty_begin, target_pages);
   p.active_kv_tokens = p.before->active_tokens;
-  p.logical_rope_tokens = p.before->logical_tokens;
+  p.logical_rope_tokens = old_logical;
   p.pending_width = 0;
   p.before.reset();
-  p.sync_logical_table(p.active_kv_tokens, p.logical_rope_tokens, old_pages);
+  if (kv_host_tier0_enabled() && p.has_logical_table &&
+      p.logical_table.has_value() &&
+      p.logical_uploaded.size() == p.logical_mapping.size()) {
+    if (cow_logical != unmapped && cow_logical < p.page_meta.size()) {
+      const U32 lp_cow = p.page_meta[cow_logical].original_rope_pos / p.page_size;
+      if (lp_cow < p.logical_mapping.size()) {
+        p.logical_mapping[lp_cow] = p.mapping[cow_logical];
+        p.patch_logical_range(lp_cow, U64(lp_cow) + 1U);
+      }
+    }
+    if (target_pages > old_pages) {
+      const U32 base_lp = pages_for(old_logical, p.page_size);
+      const U32 added = target_pages - old_pages;
+      for (U32 k = 0; k < added; ++k) {
+        const U32 lp = base_lp + k;
+        if (lp < p.logical_mapping.size()) {
+          p.logical_mapping[lp] = KvPagePool::unmapped;
+        }
+      }
+      p.patch_logical_range(base_lp, U64(base_lp) + added);
+    }
+  } else {
+    p.sync_logical_table(p.active_kv_tokens, p.logical_rope_tokens, old_pages);
+  }
 }
 
 void KvPagePool::truncate(U32 count) {
@@ -649,6 +762,22 @@ void KvPagePool::truncate(U32 count) {
   std::erase_if(p.l1_parked, [&](const KvParkedPage &entry) {
     return entry.meta.original_rope_pos >= count;
   });
+  const bool incremental_truncate_ok =
+      kv_host_tier0_enabled() && p.has_logical_table &&
+      p.logical_table.has_value() &&
+      p.logical_uploaded.size() == p.logical_mapping.size() && count > 0U;
+  U32 min_trunc_lp = UINT32_MAX;
+  U32 max_trunc_lp = 0U;
+  if (incremental_truncate_ok) {
+    for (U32 logical = keep_pages; logical < old_pages; ++logical) {
+      const U32 lp = p.page_meta[logical].original_rope_pos / p.page_size;
+      if (lp < p.logical_mapping.size()) {
+        p.logical_mapping[lp] = KvPagePool::unmapped;
+        min_trunc_lp = std::min(min_trunc_lp, lp);
+        max_trunc_lp = std::max(max_trunc_lp, lp);
+      }
+    }
+  }
   for (U32 logical = keep_pages; logical < old_pages; ++logical) {
     p.page_meta[logical] = KvPageMeta{};
   }
@@ -663,7 +792,13 @@ void KvPagePool::truncate(U32 count) {
   p.logical_rope_tokens = count;
   if (count == 0U)
     p.dense_history = true;
-  p.sync_logical_table(new_active, count, keep_pages);
+  if (incremental_truncate_ok) {
+    if (min_trunc_lp <= max_trunc_lp) {
+      p.patch_logical_range(min_trunc_lp, U64(max_trunc_lp) + 1U);
+    }
+  } else {
+    p.sync_logical_table(new_active, count, keep_pages);
+  }
   p.publish_residency();
 }
 
@@ -1683,8 +1818,19 @@ std::optional<KvPageCopy> KvPagePool::cow_page_if_shared(U32 logical_page) {
   p.page_meta[logical_page].summary_dirty = true;
   p.page_meta[logical_page].flags &= ~kv_page_flag::kSummaryValid;
   p.upload_range(logical_page, logical_page + 1U);
-  p.sync_logical_table(p.active_kv_tokens, p.logical_rope_tokens,
-                       pages_for(p.active_kv_tokens, p.page_size));
+  if (kv_host_tier0_enabled() && p.has_logical_table &&
+      p.logical_table.has_value() &&
+      p.logical_uploaded.size() == p.logical_mapping.size() &&
+      logical_page < p.page_meta.size()) {
+    const U32 lp = p.page_meta[logical_page].original_rope_pos / p.page_size;
+    if (lp < p.logical_mapping.size()) {
+      p.logical_mapping[lp] = replacement;
+      p.patch_logical_range(lp, U64(lp) + 1U);
+    }
+  } else {
+    p.sync_logical_table(p.active_kv_tokens, p.logical_rope_tokens,
+                         pages_for(p.active_kv_tokens, p.page_size));
+  }
   return KvPageCopy{old_slot, replacement};
 }
 

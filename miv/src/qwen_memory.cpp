@@ -281,7 +281,24 @@ plan_qwen_forward_memory(const QwenModelConfig &c, U32 max_context,
     if (c.is_qwen4_exp && !affine4_kv && effective_kv_tokens > 4ULL) {
       max_splits = std::max<U64>(max_splits, 8ULL);
     }
-    const U64 split_rows = speculative ? 32ULL : 8ULL;
+    // [MODEL:Qwen4-35B-A3B] Stage 6 zero-throughput-cost UMA trim: every Qwen4
+    // QSA/split kernel hard-caps max_fit <= 64 splits, and secondary slots have
+    // workspace_rows=16, making 512-split x 32-row sizing (~2.02 GiB across 8
+    // slots) unreachable over-allocation.
+    const bool q4_s10_uma_trim = [&]() noexcept {
+      if (!(c.is_qwen4_exp && c.hidden_size == 2048 && c.num_experts == 256)) {
+        return false;
+      }
+      const char *val = std::getenv("OMLX_M5_DISABLE_Q4_S10_UMA_TRIM");
+      return !(val != nullptr && std::string_view(val) == "1");
+    }();
+    if (q4_s10_uma_trim) {
+      max_splits = std::min<U64>(max_splits, 64ULL);
+    }
+    const U64 split_rows = q4_s10_uma_trim
+                               ? std::min<U64>(U64(workspace_rows),
+                                               speculative ? 32ULL : 8ULL)
+                               : (speculative ? 32ULL : 8ULL);
     const U64 records =
         multiply(multiply(split_rows, positive(c.num_attention_heads)),
                  max_splits);

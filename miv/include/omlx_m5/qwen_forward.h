@@ -357,9 +357,16 @@ struct QwenPreparedPackedVerify {
   std::uint32_t short_matrix_calls = 0;
   std::uint32_t short_lane_calls = 0;
   bool use_packed_verify_logits = false;
+  std::optional<std::uint32_t> ple_split_index;
   std::vector<QwenForward *> slot_programs;
   std::vector<std::uint32_t> widths;
   std::vector<std::uint32_t> row_offsets;
+};
+
+struct PackedPleAnchorHint {
+  std::array<std::uint32_t, 4> prior{};
+  std::uint32_t prior_len = 0;
+  std::uint32_t anchor = 0;
 };
 
 // One prepared row in a P10 multi-invocation command buffer. Destruction
@@ -522,9 +529,12 @@ public:
   [[nodiscard]] PackedBatchResult
   run_packed_batch_and_sample(std::span<const PackedSlotSlice> slices,
                               bool use_icb = true);
-  [[nodiscard]] bool can_prepare_packed_verify_gpu_tokens() const noexcept;
+  [[nodiscard]] bool can_prepare_packed_verify_gpu_tokens(
+      bool allow_ple_staging = false) const noexcept;
   [[nodiscard]] QwenPreparedPackedVerify
-  prepare_packed_verify_gpu_tokens(std::span<const PackedVerifyGpuSlice> slices);
+  prepare_packed_verify_gpu_tokens(std::span<const PackedVerifyGpuSlice> slices,
+                                   bool allow_ple_staging = false);
+  void stage_ple_packed_from_gpu_tokens(const QwenPreparedPackedVerify &prep);
   [[nodiscard]] PackedBatchResult
   finish_prepared_packed_verify(QwenPreparedPackedVerify &&prepared,
                                 MetalSubmission submission);
@@ -754,6 +764,10 @@ public:
   [[nodiscard]] std::optional<std::uint32_t>
   prepared_verify_ple_split_index() const noexcept;
   void stage_ple_from_gpu_tokens(std::uint32_t count, std::uint32_t position);
+  [[nodiscard]] PackedPleAnchorHint
+  capture_ple_anchor_hint(std::uint32_t anchor) const;
+  void prefault_ple_anchor_hints(
+      std::span<const PackedPleAnchorHint> hints) const;
   [[nodiscard]] MetalIcbProfile *
   prepare_tree_verify_gpu_tokens(const GpuSamplingOptions &sampling = {},
                                  std::uint32_t *out_capacity = nullptr,

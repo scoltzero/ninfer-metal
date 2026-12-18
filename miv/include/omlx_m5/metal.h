@@ -502,7 +502,8 @@ public:
       MetalIcbProfile &split_profile,
       std::uint32_t split_dispatch_index,
       std::span<MetalIcbProfile *const> post_profiles,
-      std::function<void()> host_stage_fn) const;
+      std::function<void()> host_stage_fn,
+      std::function<void()> on_submitted_fn = {}) const;
   // B4.0 eligibility canary. The two supplied pipelines must opt into ICBs and
   // implement the fixed source->middle->output contract from icb_canary.metal.
   // A missing capability or dependency barrier fails closed to execute_batch.

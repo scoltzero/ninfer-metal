@@ -1806,6 +1806,9 @@ void emit_qwen4_packed_ple_layer(Encoder &e, const Block &b,
   } else {
     // 1-2. Staged mmap PLE: stage_ple_packed() already gathered per-slot N-gram
     // rows into contiguous b.codes/b.scales/b.biases and committed sp.ple_tokens.
+    if (!e.profile.ple_first_dispatch_index.has_value()) {
+      e.profile.ple_first_dispatch_index = e.dispatch_count();
+    }
     if (table.is_row_interleaved()) {
       auto &d = e.emit("qwen_forward", "qwen4_ple_lookup_interleaved",
                        {.width = U64(total_m) * ple_k}, {.width = 128},

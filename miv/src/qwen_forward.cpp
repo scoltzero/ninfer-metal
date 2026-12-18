@@ -13334,8 +13334,9 @@ public:
     U32 qsa_context_env = 0;
     U32 affine4_split_env = 0;
     U32 bf16_split_env = 0;
-    std::vector<Impl *> slots;
-    std::vector<U32> widths;
+    std::uint8_t slot_count = 0;
+    std::array<Impl *, 8> slots{};
+    std::array<U32, 8> widths{};
     bool operator==(const PackedShapeKey &) const = default;
   };
   struct CachedPackedProfile {
@@ -13347,7 +13348,7 @@ public:
 
   CachedPackedProfile
   compile_qwen4_packed_batch_profile(const PackedShapeKey &skey) {
-    const std::size_t B = skey.slots.size();
+    const std::size_t B = skey.slot_count;
     U32 total_m = 0;
     U32 min_w = UINT32_MAX;
     U32 max_w = 0;
@@ -13460,7 +13461,8 @@ public:
           hc_in_up = false;
         }
         emit_qwen4_packed_ple_layer(
-            e, b, skey.slots, row_offs, skey.widths, total_m, all_w_eq_1,
+            e, b, std::span<Impl *const>(skey.slots.data(), B), row_offs,
+            std::span<const U32>(skey.widths.data(), B), total_m, all_w_eq_1,
             token_ids, ple_tokens_committed,
             [&](U32 s_idx, U64 off, U32 wd) {
               push_pos_patch(s_idx, off, wd, PatchPositionKind::LogicalRope);
@@ -14933,7 +14935,7 @@ public:
     if (config.is_qwen4_exp) {
       return compile_qwen4_packed_batch_profile(skey);
     }
-    const std::size_t B = skey.slots.size();
+    const std::size_t B = skey.slot_count;
     U32 total_m = 0;
     U32 max_w = 0;
     bool all_w_eq_1 = true;
@@ -15045,18 +15047,22 @@ public:
           return blk.type == LayerType::linear_attention &&
                  blk.state0.bytes == U64(gv) * U64(kd) * 2ULL;
         }) ||
-        std::any_of(skey.slots.begin(), skey.slots.end(), [&](const Impl *sp) {
-          return sp != nullptr &&
-                 std::any_of(sp->blocks.begin(), sp->blocks.end(),
-                             [&](const Block &blk) {
-                               return blk.type == LayerType::linear_attention &&
-                                      blk.state0.bytes ==
-                                          U64(gv) * U64(kd) * 2ULL;
-                             });
-        });
+        std::any_of(skey.slots.begin(), skey.slots.begin() + B,
+                    [&](const Impl *sp) {
+                      return sp != nullptr &&
+                             std::any_of(
+                                 sp->blocks.begin(), sp->blocks.end(),
+                                 [&](const Block &blk) {
+                                   return blk.type ==
+                                              LayerType::linear_attention &&
+                                          blk.state0.bytes ==
+                                              U64(gv) * U64(kd) * 2ULL;
+                                 });
+                    });
     const bool all_gdn_st_f16 =
-        !skey.slots.empty() &&
-        std::all_of(skey.slots.begin(), skey.slots.end(), [&](const Impl *sp) {
+        B > 0U &&
+        std::all_of(skey.slots.begin(), skey.slots.begin() + B,
+                    [&](const Impl *sp) {
           if (sp == nullptr)
             return false;
           bool has_gdn = false;
@@ -17453,7 +17459,8 @@ public:
   PreparedPackedSetup prepare_packed_setup_common(
       std::span<const PackedSlotPrepareInput> inputs,
       std::span<const PackedSlotSlice> ple_token_slices,
-      bool gpu_tokens_mode, bool sample_in_icb, bool scatter_slot_logits) {
+      bool gpu_tokens_mode, bool sample_in_icb, bool scatter_slot_logits,
+      bool allow_ple_staging = false) {
     if (inputs.empty() || inputs.size() > 8U) {
       throw std::invalid_argument("Qwen packed batch requires 1..8 slot slices");
     }
@@ -17472,16 +17479,15 @@ public:
       throw std::invalid_argument(
           "Qwen run_packed_batch_and_sample does not support verify slices");
     }
-    if (gpu_tokens_mode && (!all_verify || qwen4_needs_cpu_ple_staging())) {
+    if (gpu_tokens_mode &&
+        (!all_verify || (!allow_ple_staging && qwen4_needs_cpu_ple_staging()))) {
       throw std::invalid_argument(
-          "Qwen GPU-token packed verify requires verify slices and resident PLE");
+          "Qwen GPU-token packed verify requires verify slices and resident or staged PLE");
     }
     PackedShapeKey shape_key{.verify = any_verify,
                              .sample_in_icb = sample_in_icb,
                              .scatter_slot_logits =
                                  sample_in_icb ? false : scatter_slot_logits};
-    shape_key.slots.reserve(inputs.size());
-    shape_key.widths.reserve(inputs.size());
 
     U32 total_m = 0;
     U32 max_w_run = 0;
@@ -17561,8 +17567,9 @@ public:
               shape_key.slot_kv_accel_mask | (1U << b_idx));
         }
       }
-      shape_key.slots.push_back(&sp);
-      shape_key.widths.push_back(w_b);
+      const std::uint8_t idx_s = shape_key.slot_count++;
+      shape_key.slots[idx_s] = &sp;
+      shape_key.widths[idx_s] = w_b;
     }
     // [MODEL:Qwen4-35B-A3B] Support up to M<=64 rows in Qwen4 packed batch for B=4..8 speculative verify.
     if (total_m == 0U || total_m > workspace_rows_ ||
@@ -17708,14 +17715,14 @@ public:
     setup.any_verify = any_verify;
     setup.all_verify = all_verify;
 
-    std::vector<U32> packed_positions;
-    std::vector<U32> packed_active_positions;
-    if (attention_positions.buffer) {
-      packed_positions.reserve(total_m);
+    if (pos_staging.size() < total_m) {
+      pos_staging.resize(total_m);
     }
-    if (active_kv_positions.buffer) {
-      packed_active_positions.reserve(total_m);
+    if (akv_pos_staging.size() < total_m) {
+      akv_pos_staging.resize(total_m);
     }
+    std::size_t pos_cursor = 0U;
+    std::size_t akv_cursor = 0U;
     for (std::size_t b_idx = 0; b_idx < inputs.size(); ++b_idx) {
       auto &sp = *inputs[b_idx].slot_program->impl_;
       const U32 w_b = inputs[b_idx].width;
@@ -17726,13 +17733,13 @@ public:
           const std::int64_t rc =
               static_cast<std::int64_t>(sp.next_position + i) +
               sp.mrope_position_delta_;
-          packed_positions.push_back(
-              static_cast<U32>(std::max<std::int64_t>(0, rc)));
+          pos_staging[pos_cursor++] =
+              static_cast<U32>(std::max<std::int64_t>(0, rc));
         }
       }
       if (active_kv_positions.buffer) {
         for (U32 i = 0; i < w_b; ++i)
-          packed_active_positions.push_back(active_base + i);
+          akv_pos_staging[akv_cursor++] = active_base + i;
       }
       if (sp.page_pool) {
         if (sp.page_pool->tokens() != sp.next_position)
@@ -17742,13 +17749,13 @@ public:
         sp.execute_cow_copies(copies);
       }
     }
-    if (attention_positions.buffer && !packed_positions.empty()) {
+    if (attention_positions.buffer && pos_cursor > 0U) {
       const_cast<MetalBuffer *>(attention_positions.buffer)
-          ->write(std::as_bytes(std::span(packed_positions)));
+          ->write(std::as_bytes(std::span(pos_staging).first(pos_cursor)));
     }
-    if (active_kv_positions.buffer && !packed_active_positions.empty()) {
+    if (active_kv_positions.buffer && akv_cursor > 0U) {
       const_cast<MetalBuffer *>(active_kv_positions.buffer)
-          ->write(std::as_bytes(std::span(packed_active_positions)));
+          ->write(std::as_bytes(std::span(akv_pos_staging).first(akv_cursor)));
     }
 
     bool primary_in_slices = false;
@@ -17768,21 +17775,25 @@ public:
     return setup;
   }
 
-  [[nodiscard]] bool can_prepare_packed_verify_gpu_tokens_impl() const noexcept {
+  [[nodiscard]] bool can_prepare_packed_verify_gpu_tokens_impl(
+      bool allow_ple_staging = false) const noexcept {
     if (shared_primary_ != nullptr) {
-      return shared_primary_->impl_->can_prepare_packed_verify_gpu_tokens_impl();
+      return shared_primary_->impl_->can_prepare_packed_verify_gpu_tokens_impl(
+          allow_ple_staging);
     }
     const_cast<Impl *>(this)->ensure_kv_awake();
-    return speculative_enabled && !qwen4_needs_cpu_ple_staging() &&
+    return speculative_enabled &&
+           (!qwen4_needs_cpu_ple_staging() || allow_ple_staging) &&
            context.capabilities().profile.compute_icb_eligible &&
            ar_in_flight_count_ == 0U && prefill_in_flight_count_ == 0U;
   }
 
   QwenPreparedPackedVerify prepare_packed_verify_gpu_tokens_impl(
-      std::span<const PackedVerifyGpuSlice> slices) {
+      std::span<const PackedVerifyGpuSlice> slices,
+      bool allow_ple_staging = false) {
     if (shared_primary_ != nullptr) {
       return shared_primary_->impl_->prepare_packed_verify_gpu_tokens_impl(
-          slices);
+          slices, allow_ple_staging);
     }
     ensure_kv_awake();
     if (slices.size() < 2U || slices.size() > 8U) {
@@ -17803,7 +17814,7 @@ public:
     }
     auto setup = prepare_packed_setup_common(
         inputs, {}, /*gpu_tokens_mode=*/true, /*sample_in_icb=*/false,
-        /*scatter_slot_logits=*/true);
+        /*scatter_slot_logits=*/true, allow_ple_staging);
     auto &prof = setup.entry->profile;
     if (!prof.icb.has_value()) {
       throw std::out_of_range("Qwen packed verify ICB profile unavailable");
@@ -17819,6 +17830,7 @@ public:
     out.short_matrix_calls = prof.short_matrix_calls;
     out.short_lane_calls = prof.short_lane_calls;
     out.use_packed_verify_logits = setup.use_packed_verify_logits;
+    out.ple_split_index = prof.ple_first_dispatch_index;
     out.row_offsets = std::move(setup.row_offsets);
     out.slot_programs.reserve(slices.size());
     out.widths.reserve(slices.size());
@@ -23909,6 +23921,8 @@ public:
   std::vector<Profile> mm_trunk_profiles_;
   std::vector<HibernatedKvSlab> hibernated_kv_slabs_;
   std::unordered_set<Profile *> hibernated_icb_profiles_;
+  mutable std::atomic<U64> cached_kv_arena_bytes_{0};
+  mutable std::atomic<bool> kv_arena_bytes_valid_{false};
   std::mutex shared_secondaries_mu_;
   std::vector<Impl *> shared_secondaries_;
 
@@ -24060,6 +24074,7 @@ public:
     hibernated_standby_pages_ = 0U;
     state_dirty_ = true;
     kv_hibernated_ = false;
+    kv_arena_bytes_valid_.store(false, std::memory_order_relaxed);
   }
 };
 
@@ -25173,13 +25188,62 @@ QwenForward::run_packed_batch_and_sample(
   return impl_->run_packed_batch_impl(slices, use_icb, true, false);
 }
 
-bool QwenForward::can_prepare_packed_verify_gpu_tokens() const noexcept {
-  return impl_->can_prepare_packed_verify_gpu_tokens_impl();
+bool QwenForward::can_prepare_packed_verify_gpu_tokens(
+    bool allow_ple_staging) const noexcept {
+  return impl_->can_prepare_packed_verify_gpu_tokens_impl(allow_ple_staging);
 }
 
 QwenPreparedPackedVerify QwenForward::prepare_packed_verify_gpu_tokens(
-    std::span<const PackedVerifyGpuSlice> slices) {
-  return impl_->prepare_packed_verify_gpu_tokens_impl(slices);
+    std::span<const PackedVerifyGpuSlice> slices, bool allow_ple_staging) {
+  return impl_->prepare_packed_verify_gpu_tokens_impl(slices,
+                                                      allow_ple_staging);
+}
+
+void QwenForward::stage_ple_packed_from_gpu_tokens(
+    const QwenPreparedPackedVerify &prep) {
+  auto &p = *impl_;
+  if (p.shared_primary_ != nullptr) {
+    p.shared_primary_->stage_ple_packed_from_gpu_tokens(prep);
+    return;
+  }
+  if (!p.qwen4_needs_cpu_ple_staging() || prep.total_m == 0U ||
+      prep.slot_programs.empty()) {
+    return;
+  }
+  if (prep.total_m > 64U || prep.slot_programs.size() > 8U ||
+      prep.slot_programs.size() != prep.widths.size() ||
+      prep.slot_programs.size() != prep.row_offsets.size()) {
+    throw std::invalid_argument(
+        "stage_ple_packed_from_gpu_tokens descriptor out of range");
+  }
+  std::array<U32, 64> toks{};
+  const auto raw = p.token_ids.buffer->view(0, U64(prep.total_m) * 4ULL);
+  std::memcpy(toks.data(), raw.data(), U64(prep.total_m) * 4ULL);
+  const U32 fallback_tok =
+      p.config.eos_token_id >= 0 ? U32(p.config.eos_token_id) : 0U;
+  for (U32 i = 0; i < prep.total_m; ++i) {
+    if (toks[i] >= p.v) {
+      toks[i] = fallback_tok;
+    }
+  }
+  std::array<PackedSlotSlice, 8> slices{};
+  const std::size_t n_slots = prep.slot_programs.size();
+  for (std::size_t i = 0; i < n_slots; ++i) {
+    const U32 off = prep.row_offsets[i];
+    const U32 w = prep.widths[i];
+    if (off + w > prep.total_m) {
+      throw std::invalid_argument(
+          "stage_ple_packed_from_gpu_tokens slice out of bounds");
+    }
+    slices[i] = PackedSlotSlice{
+        .slot_program = prep.slot_programs[i],
+        .slot_index = U32(i),
+        .tokens = std::span<const U32>(toks.data() + off, w),
+        .sampling = {},
+        .verify = true,
+    };
+  }
+  p.stage_ple_packed(std::span<const PackedSlotSlice>(slices.data(), n_slots));
 }
 
 PackedBatchResult QwenForward::finish_prepared_packed_verify(
@@ -27254,6 +27318,9 @@ std::uint64_t QwenForward::current_kv_arena_bytes() const noexcept {
   if (!p.page_pool) {
     return 0ULL;
   }
+  if (p.kv_arena_bytes_valid_.load(std::memory_order_relaxed)) {
+    return p.cached_kv_arena_bytes_.load(std::memory_order_relaxed);
+  }
   U64 sum = 0ULL;
   for (const auto &b : p.blocks) {
     if (!p.block_uses_kv_page_pool(b))
@@ -27263,6 +27330,8 @@ std::uint64_t QwenForward::current_kv_arena_bytes() const noexcept {
     if (b.type == LayerType::full_attention && b.state1.buffer)
       sum += b.state1.buffer->size();
   }
+  p.cached_kv_arena_bytes_.store(sum, std::memory_order_relaxed);
+  p.kv_arena_bytes_valid_.store(true, std::memory_order_relaxed);
   return sum;
 }
 
@@ -27420,6 +27489,7 @@ QwenForward::shrink_kv_pool_when_idle(std::uint32_t standby_pages) {
   }
   p.hibernated_standby_pages_ = standby;
   p.kv_hibernated_ = true;
+  p.kv_arena_bytes_valid_.store(false, std::memory_order_relaxed);
   return freed_bytes;
 }
 
@@ -29613,6 +29683,68 @@ void QwenForward::stage_ple_from_gpu_tokens(U32 count, U32 position) {
     }
   }
   p.stage_ple(std::span<const U32>(toks.data(), count), position);
+}
+
+PackedPleAnchorHint QwenForward::capture_ple_anchor_hint(U32 anchor) const {
+  const auto &p = *impl_;
+  PackedPleAnchorHint hint{};
+  if (!p.qwen4_needs_cpu_ple_staging() || !p.ple_tokens.buffer ||
+      p.config.ngram_size <= 1) {
+    return hint;
+  }
+  const U32 ctx = std::min<U32>(4U, U32(p.config.ngram_size - 1));
+  const U32 eos_id =
+      p.config.eos_token_id >= 0 ? U32(p.config.eos_token_id) : 0U;
+  std::fill_n(hint.prior.begin(), ctx, eos_id);
+  const U32 n = std::min(p.next_position, ctx);
+  if (n > 0U) {
+    const auto bytes =
+        p.ple_tokens.buffer->view(U64(p.next_position - n) * 4ULL, U64(n) * 4ULL);
+    std::memcpy(hint.prior.data() + (ctx - n), bytes.data(), bytes.size());
+    for (U32 i = ctx; i > 0U; --i) {
+      if (hint.prior[i - 1U] == eos_id) {
+        std::fill(hint.prior.begin(), hint.prior.begin() + std::ptrdiff_t(i),
+                  eos_id);
+        break;
+      }
+    }
+  }
+  hint.prior_len = ctx;
+  hint.anchor = (anchor < p.v) ? anchor : eos_id;
+  return hint;
+}
+
+void QwenForward::prefault_ple_anchor_hints(
+    std::span<const PackedPleAnchorHint> hints) const {
+  const auto &p = *impl_;
+  if (p.shared_primary_ != nullptr) {
+    p.shared_primary_->prefault_ple_anchor_hints(hints);
+    return;
+  }
+  if (!p.qwen4_needs_cpu_ple_staging() || hints.empty()) {
+    return;
+  }
+  std::vector<U64> rows;
+  std::vector<U32> hist;
+  for (const auto &block : p.blocks) {
+    if (!block.ple || block.ple_resident) {
+      continue;
+    }
+    rows.clear();
+    for (const auto &h : hints) {
+      if (h.prior_len == 0U || h.prior_len > h.prior.size()) {
+        continue;
+      }
+      hist.assign(h.prior.begin(),
+                  h.prior.begin() + std::ptrdiff_t(h.prior_len));
+      const U32 anchor_tok = h.anchor;
+      auto r = block.ple->indices(std::span<const U32>(&anchor_tok, 1U), hist);
+      rows.insert(rows.end(), r.begin(), r.end());
+    }
+    if (!rows.empty()) {
+      block.ple->prefault_rows(rows);
+    }
+  }
 }
 
 MetalIcbProfile *
