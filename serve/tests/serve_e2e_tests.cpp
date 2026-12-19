@@ -2637,6 +2637,48 @@ void test_default_config_auto_discovery_tilde_and_auto_spec() {
             "to_load_options(--spec-backend dflash2) failed to auto-select causal Q8");
     }
 
+    // (c2) v2 BF16 companion beats v1 BF16 when Q8 is absent.
+    {
+      const auto bf_root = spec_root / "qwen4-35b-a3b-bf16-v2";
+      const auto bf_model = bf_root / "Qwen4-35B-A3B-MIVFP4e";
+      const auto bf_v1 = bf_root / "Qwen4-35B-A3B-MIVFP4e-DFlash2";
+      const auto bf_v2 = bf_root / "Qwen4-35B-A3B-DFlash2-v2";
+      std::filesystem::create_directories(bf_model);
+      std::filesystem::create_directories(bf_v1);
+      std::filesystem::create_directories(bf_v2);
+      std::filesystem::copy_file(q4_model / "config.json", bf_model / "config.json");
+      std::ofstream(bf_v1 / "config.json") << R"({"is_causal": true})";
+      std::ofstream(bf_v1 / "model.miv") << "dummy";
+      std::ofstream(bf_v2 / "config.json") << R"({"is_causal": true})";
+      std::ofstream(bf_v2 / "model.miv") << "dummy";
+      const auto r_bf_v2 = resolve_for(bf_model);
+      check(r_bf_v2.spec_backend == SpeculativeBackend::dflash2 &&
+                r_bf_v2.draft_dir == bf_v2.string() &&
+                r_bf_v2.draft_artifact == (bf_v2 / "model.miv").string(),
+            "v2 BF16 companion was not preferred over v1 BF16");
+    }
+
+    // (c3) v2 causal Q8 companion beats v1 Q8 (both --spec-backend auto and dflash2).
+    const auto q4_q8_v2 = q4_root / "Qwen4-35B-A3B-MIVFP4e-DFlash2-Q8-v2";
+    std::filesystem::create_directories(q4_q8_v2);
+    std::ofstream(q4_q8_v2 / "config.json") << R"({"is_causal": true})";
+    std::ofstream(q4_q8_v2 / "model.miv") << "dummy";
+    const auto r_causal_q8_v2 = resolve_for(q4_model);
+    check(r_causal_q8_v2.spec_backend == SpeculativeBackend::dflash2 &&
+              r_causal_q8_v2.draft_dir == q4_q8_v2.string() &&
+              r_causal_q8_v2.draft_artifact == (q4_q8_v2 / "model.miv").string(),
+          "causal Q8-v2 companion was not auto-selected over Q8 v1");
+    {
+      const auto explicit_df_cfg = parse_args(
+          {"ninfer-metal-serve", "--no-default-config", "--model-dir",
+           q4_model.string(), "--spec-backend", "dflash2"});
+      const auto explicit_df_models = resolve_model_configs(explicit_df_cfg);
+      check(explicit_df_models.size() == 1, "expected 1 explicit dflash2 model");
+      const auto lo = to_load_options(explicit_df_models.front());
+      check(lo.draft_dir == q4_q8_v2.string(),
+            "to_load_options(--spec-backend dflash2) failed to auto-select causal Q8-v2");
+    }
+
     // (d) Explicit --draft-dir overrides unconditionally.
     {
       const auto ov_cfg = parse_args(

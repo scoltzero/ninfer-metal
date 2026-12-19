@@ -1893,7 +1893,11 @@ public:
         if (has_draft_files(in_tree_df)) {
           effective_draft_dir = in_tree_df;
         } else if (auto_comp_35b) {
-          const std::array<std::filesystem::path, 3> q8_cands = {
+          // [MODEL:Qwen4-35B-A3B] Prefer v2 ThinkDistill companion drafts over v1.
+          const std::array<std::filesystem::path, 6> q8_cands = {
+              parent / (base_name + "-DFlash2-Q8-v2"),
+              parent / "Qwen4-35B-A3B-MIVFP4e-DFlash2-Q8-v2",
+              parent / "Qwen4-35B-A3B-DFlash2-Q8-v2",
               parent / (base_name + "-DFlash2-Q8"),
               parent / "Qwen4-35B-A3B-MIVFP4e-DFlash2-Q8",
               parent / "Qwen4-35B-A3B-DFlash2-Q8",
@@ -1906,7 +1910,10 @@ public:
             }
           }
           if (effective_draft_dir.empty()) {
-            const std::array<std::filesystem::path, 3> bf16_cands = {
+            const std::array<std::filesystem::path, 6> bf16_cands = {
+                parent / (base_name + "-DFlash2-v2"),
+                parent / "Qwen4-35B-A3B-MIVFP4e-DFlash2-v2",
+                parent / "Qwen4-35B-A3B-DFlash2-v2",
                 parent / (base_name + "-DFlash2"),
                 parent / "Qwen4-35B-A3B-MIVFP4e-DFlash2",
                 parent / "Qwen4-35B-A3B-DFlash2",

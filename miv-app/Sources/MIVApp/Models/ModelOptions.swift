@@ -792,7 +792,8 @@ enum MIVModelPreset: String, CaseIterable, Identifiable {
     }
 
     /// Picks the best companion DFlash2 draft directory when `draft_dir` is empty.
-    /// Requires matching model family and ranks draft format by target family:
+    /// Requires matching model family and ranks draft format by target family
+    /// (preferring `v2` over `v1` within the same format):
     /// - Qwen4-35B-A3B & Qwen3.8-Flash-Next: Q8 > BF16 > MIVFP4
     /// - Qwen3.8-27B & generic: MIVFP4 > Q8 > BF16
     static func preferredDraftDirectory(forModelName modelName: String,
@@ -803,7 +804,7 @@ enum MIVModelPreset: String, CaseIterable, Identifiable {
         let targetFamily = MIVPresetModelFamily.detect(modelID: modelName)
         let prefersQ8First = (targetFamily == .qwen4_35b_a3b || targetFamily == .qwen38_flash_next)
 
-        func rank(_ item: (name: String, directory: String)) -> (family: Int, format: Int, prefix: Int) {
+        func rank(_ item: (name: String, directory: String)) -> (family: Int, format: Int, version: Int, prefix: Int) {
             let nameLower = item.name.lowercased()
             let dirLower = URL(fileURLWithPath: item.directory).lastPathComponent.lowercased()
             let candFamily = MIVPresetModelFamily.detect(modelID: item.name, directory: item.directory)
@@ -834,8 +835,17 @@ enum MIVModelPreset: String, CaseIterable, Identifiable {
                     return 1 // BF16 (e.g. -DFlash2)
                 }
             }
+            func versionScore(_ text: String) -> Int {
+                guard let r = text.range(of: "dflash") else { return 0 }
+                let tail = String(text[r.upperBound...])
+                if tail.contains("-v2") || tail.contains("_v2") || tail.hasSuffix("v2") {
+                    return 1
+                }
+                return 0
+            }
             let format = max(formatScore(nameLower), formatScore(dirLower))
-            return (family, format, prefixHit ? 1 : 0)
+            let version = max(versionScore(nameLower), versionScore(dirLower))
+            return (family, format, version, prefixHit ? 1 : 0)
         }
 
         let ranked = candidates
@@ -844,6 +854,7 @@ enum MIVModelPreset: String, CaseIterable, Identifiable {
             .sorted { lhs, rhs in
                 if lhs.score.family != rhs.score.family { return lhs.score.family > rhs.score.family }
                 if lhs.score.format != rhs.score.format { return lhs.score.format > rhs.score.format }
+                if lhs.score.version != rhs.score.version { return lhs.score.version > rhs.score.version }
                 if lhs.score.prefix != rhs.score.prefix { return lhs.score.prefix > rhs.score.prefix }
                 return lhs.item.name.localizedStandardCompare(rhs.item.name) == .orderedAscending
             }
