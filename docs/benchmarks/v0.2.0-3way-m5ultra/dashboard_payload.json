@@ -733,8 +733,8 @@
       "arch_en": "Arch-3b · GDN + QSA + 4-Stream HC + PLE (35B-A3B, 256×8, H=2048)",
       "arch_zh": "Arch-3b · GDN + QSA + 4-Stream HC + PLE (35B-A3B, 256×8, H=2048)",
       "rec_conc": "B = 1–4 (Batch 8)",
-      "miv_spec": "MIVFP4e + DFlash2-Q8-v2",
-      "splash_format_label": "MLX-4bit + incoai-DF2 (INT8KV, lossless 9/9)",
+      "miv_spec": "MIVFP4e + DFlash2-Q8 (v1 no-think/B≥2 · v2 think)",
+      "splash_format_label": "MLX-4bit (af4g64) + incoai-DF2 (INT8KV, lossless 9/9)",
       "splash_version": "1.8.2",
       "prefill_points": [
         "≤512",
@@ -925,17 +925,17 @@
       "workloads": {
         "w1_coding_math": {
           "miv": {
-            "decode_tps": 428.37,
-            "al": null,
+            "decode_tps": 418.4,
+            "al": 4.5823,
             "ttft_ms": 655.24,
-            "format_tag": "MIVFP4e + DFlash2-Q8-v2",
+            "format_tag": "MIVFP4e + DFlash2-Q8-v1",
             "samples": 8
           },
           "splash": {
             "decode_tps": 403.88,
             "al": null,
             "ttft_ms": 767.27,
-            "format_tag": "MLX-4bit + incoai-DF2 (INT8KV)",
+            "format_tag": "MLX-4bit (af4g64) + incoai-DF2 (INT8KV)",
             "samples": 8
           },
           "omlx": {
@@ -951,7 +951,7 @@
             "think_tps": 289.52,
             "answer_tps": 292.71,
             "overall_tps": 291.8,
-            "al": null,
+            "al": 3.0274,
             "max_gap_ms": 14.82,
             "format_tag": "MIVFP4e + DFlash2-Q8-v2",
             "samples": 6
@@ -962,7 +962,7 @@
             "overall_tps": 294.15,
             "al": null,
             "max_gap_ms": 22.01,
-            "format_tag": "MLX-4bit + incoai-DF2 (INT8KV)",
+            "format_tag": "MLX-4bit (af4g64) + incoai-DF2 (INT8KV)",
             "samples": 6
           },
           "omlx": {
@@ -985,7 +985,7 @@
             "tpot_p95_ms": 32.27,
             "wall_time_s": 11.35,
             "tool_json_pass": "11/11",
-            "format_tag": "MIVFP4e + DFlash2-Q8-v2"
+            "format_tag": "MIVFP4e + DFlash2-Q8-v2 (v1 tied 11.30s)"
           },
           "splash": {
             "followup_ttft_p50_ms": 161.69,
@@ -1013,8 +1013,9 @@
         "w4_temp0_nothink": {
           "miv": {
             "ar_tps": 204.4,
-            "spec_tps": 478.07,
-            "format_tag": "MIVFP4e + DFlash2-Q8-v2"
+            "spec_tps": 587.51,
+            "format_tag": "MIVFP4e + DFlash2-Q8-v1",
+            "al": 6.1021
           },
           "splash": {
             "ar_tps": null,
@@ -1033,13 +1034,15 @@
         "miv": {
           "peak_uma_gib": 52.04,
           "b1_decode_tps": 360.84,
-          "rec_b_per_stream_tps": 154.99,
-          "rec_b_agg_decode_tps": 554.61,
-          "rec_b_e2e_tps": 112.54,
+          "rec_b_per_stream_tps": 149.53,
+          "rec_b_agg_decode_tps": 572.6,
+          "rec_b_e2e_tps": 116.37,
           "ppl_delta": "0-ULP",
           "niah": "9/9",
           "tool_json_pass": "11/11",
           "rec_b": 4,
+          "rec_b_al": 2.6357,
+          "format_tag": "MIVFP4e + DFlash2-Q8-v1",
           "b8_per_stream_tps": 64.02,
           "b8_agg_decode_tps": 488.51,
           "b8_e2e_tps": 129.97

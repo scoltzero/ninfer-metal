@@ -189,15 +189,15 @@ def render_prefill_ladder_svg(payload: dict[str, Any]) -> str:
         f'  <line x1="24" y1="62" x2="{W-24}" y2="62" stroke="{C_BORDER}" stroke-width="1"/>',
         # Legend
         f'  <rect x="24" y="72" width="11" height="11" rx="2.5" fill="{C_MIV}"/>',
-        f'  <text x="40" y="81.5" font-family="{FONT_SANS}" font-size="10.2" font-weight="600" fill="{C_INK}">ninfer-metal (miv) · MIVFP4e</text>',
-        f'  <rect x="210" y="72" width="11" height="11" rx="2.5" fill="{C_SPL}"/>',
-        f'  <text x="226" y="81.5" font-family="{FONT_SANS}" font-size="10.2" font-weight="600" fill="{C_INK}">Splash 1.7.7 · MLX</text>',
-        f'  <rect x="342" y="72" width="11" height="11" rx="2.5" fill="{C_SPL182}" stroke="{C_SPL182_STROKE}" stroke-width="0.9"/>',
-        f'  <text x="358" y="81.5" font-family="{FONT_SANS}" font-size="10.2" font-weight="600" fill="{C_INK}">Splash 1.8.2 · INT8KV (Qwen4)</text>',
+        f'  <text x="40" y="81.5" font-family="{FONT_SANS}" font-size="10.0" font-weight="600" fill="{C_INK}">ninfer-metal (miv) · MIVFP4e</text>',
+        f'  <rect x="200" y="72" width="11" height="11" rx="2.5" fill="{C_SPL}"/>',
+        f'  <text x="216" y="81.5" font-family="{FONT_SANS}" font-size="10.0" font-weight="600" fill="{C_INK}">Splash 1.7.7 · MLX</text>',
+        f'  <rect x="326" y="72" width="11" height="11" rx="2.5" fill="{C_SPL182}" stroke="{C_SPL182_STROKE}" stroke-width="0.9"/>',
+        f'  <text x="342" y="81.5" font-family="{FONT_SANS}" font-size="10.0" font-weight="600" fill="{C_INK}">Splash 1.8.2 · af4g64 INT8KV (Q4)</text>',
         f'  <line x1="544" y1="77.5" x2="564" y2="77.5" stroke="{C_SPL}" stroke-width="1.8" stroke-dasharray="4 3"/>',
-        f'  <text x="570" y="81.5" font-family="{FONT_SANS}" font-size="10.0" fill="{C_MUTE}">Splash 1.7.7 GGUF (+8% est.)</text>',
-        f'  <rect x="742" y="72" width="11" height="11" rx="2.5" fill="{C_OML}" stroke="{C_OML_STROKE}" stroke-width="0.8"/>',
-        f'  <text x="758" y="81.5" font-family="{FONT_SANS}" font-size="10.2" font-weight="600" fill="{C_INK}">oMLX v0.8.5 · oQ4e</text>',
+        f'  <text x="570" y="81.5" font-family="{FONT_SANS}" font-size="9.8" fill="{C_MUTE}">Splash 1.7.7 GGUF (+8% est.)</text>',
+        f'  <rect x="738" y="72" width="11" height="11" rx="2.5" fill="{C_OML}" stroke="{C_OML_STROKE}" stroke-width="0.8"/>',
+        f'  <text x="754" y="81.5" font-family="{FONT_SANS}" font-size="10.0" font-weight="600" fill="{C_INK}">oMLX v0.8.5 · oQ4e</text>',
     ]
 
     model_order = [("qwen38-27b", "Qwen3.8-27B (512K)"), ("qwen38-flash-next", "Qwen3.8-Flash-Next"), ("qwen4-35b-a3b", "Qwen4-35B-A3B")]
@@ -288,13 +288,13 @@ def render_harness_decode_svg(payload: dict[str, Any]) -> str:
         f'  <text x="24" y="50" font-family="{FONT_SANS}" font-size="11" fill="{C_SUB}">Apple M5 Ultra (80-GPU Apple10 NAX) · Identical client SSE timing &amp; official tokenizer · tok/s (higher = better)</text>',
         f'  <line x1="24" y1="62" x2="{W-24}" y2="62" stroke="{C_BORDER}" stroke-width="1"/>',
         f'  <rect x="24" y="72" width="11" height="11" rx="2.5" fill="{C_MIV}"/>',
-        f'  <text x="40" y="81.5" font-family="{FONT_SANS}" font-size="10.4" font-weight="600" fill="{C_INK}">ninfer-metal (miv) · MIVFP4e + DFlash2</text>',
-        f'  <rect x="276" y="72" width="11" height="11" rx="2.5" fill="{C_SPL}"/>',
-        f'  <text x="292" y="81.5" font-family="{FONT_SANS}" font-size="10.4" font-weight="600" fill="{C_INK}">Splash 1.7.7 · MLX + DF2</text>',
-        f'  <rect x="444" y="72" width="11" height="11" rx="2.5" fill="{C_SPL182}" stroke="{C_SPL182_STROKE}" stroke-width="0.9"/>',
-        f'  <text x="460" y="81.5" font-family="{FONT_SANS}" font-size="10.4" font-weight="600" fill="{C_INK}">Splash 1.8.2 · Lossless KV (Qwen4)</text>',
-        f'  <rect x="674" y="72" width="11" height="11" rx="2.5" fill="{C_OML}" stroke="{C_OML_STROKE}" stroke-width="0.8"/>',
-        f'  <text x="690" y="81.5" font-family="{FONT_SANS}" font-size="10.4" font-weight="600" fill="{C_INK}">oMLX v0.8.5 · oQ4e (MTP / DF2)</text>',
+        f'  <text x="40" y="81.5" font-family="{FONT_SANS}" font-size="10.0" font-weight="600" fill="{C_INK}">ninfer-metal (miv) · DF2 (Q4: v1/v2)</text>',
+        f'  <rect x="268" y="72" width="11" height="11" rx="2.5" fill="{C_SPL}"/>',
+        f'  <text x="284" y="81.5" font-family="{FONT_SANS}" font-size="10.0" font-weight="600" fill="{C_INK}">Splash 1.7.7 · MLX + DF2</text>',
+        f'  <rect x="434" y="72" width="11" height="11" rx="2.5" fill="{C_SPL182}" stroke="{C_SPL182_STROKE}" stroke-width="0.9"/>',
+        f'  <text x="450" y="81.5" font-family="{FONT_SANS}" font-size="10.0" font-weight="600" fill="{C_INK}">Splash 1.8.2 · af4g64 INT8KV (Q4)</text>',
+        f'  <rect x="664" y="72" width="11" height="11" rx="2.5" fill="{C_OML}" stroke="{C_OML_STROKE}" stroke-width="0.8"/>',
+        f'  <text x="680" y="81.5" font-family="{FONT_SANS}" font-size="10.0" font-weight="600" fill="{C_INK}">oMLX v0.8.5 · oQ4e (MTP / DF2)</text>',
     ]
 
     model_order = [("qwen38-27b", "Qwen3.8-27B"), ("qwen38-flash-next", "Qwen3.8-Flash-Next"), ("qwen4-35b-a3b", "Qwen4-35B-A3B")]
@@ -310,7 +310,7 @@ def render_harness_decode_svg(payload: dict[str, Any]) -> str:
         if mkey == "qwen38-flash-next":
             parts.append(f'  <text x="{px + panel_w - 10}" y="{top_y + 20}" text-anchor="end" font-family="{FONT_SANS}" font-size="8.6" fill="{C_MUTE}">Splash oQ4e (MLX +8% est.)</text>')
         elif m.get("splash_version") == "1.8.2":
-            parts.append(f'  <text x="{px + panel_w - 10}" y="{top_y + 20}" text-anchor="end" font-family="{FONT_SANS}" font-size="8.4" fill="{C_SPL182_TXT}">Splash 1.8.2 INT8KV (9/9)</text>')
+            parts.append(f'  <text x="{px + panel_w - 10}" y="{top_y + 20}" text-anchor="end" font-family="{FONT_SANS}" font-size="7.9" fill="{C_SPL182_TXT}">v1(W1)/v2(W2) · Spl af4g64 (9/9)</text>')
 
         w1 = m["workloads"]["w1_coding_math"]
         w2 = m["workloads"]["w2_thinking"]
@@ -369,13 +369,13 @@ def render_claudecode_concurrency_svg(payload: dict[str, Any]) -> str:
         f'  <text x="24" y="50" font-family="{FONT_SANS}" font-size="11" fill="{C_SUB}">Left: W3 12-turn follow-up TTFT p50 (ms, lower = better) · Right: Aggregate Pure Decode at Rec. B (tok/s, higher = better)</text>',
         f'  <line x1="24" y1="62" x2="{W-24}" y2="62" stroke="{C_BORDER}" stroke-width="1"/>',
         f'  <rect x="24" y="72" width="11" height="11" rx="2.5" fill="{C_MIV}"/>',
-        f'  <text x="40" y="81.5" font-family="{FONT_SANS}" font-size="10.6" font-weight="600" fill="{C_INK}">ninfer-metal (miv)</text>',
-        f'  <rect x="166" y="72" width="11" height="11" rx="2.5" fill="{C_SPL}"/>',
-        f'  <text x="182" y="81.5" font-family="{FONT_SANS}" font-size="10.6" font-weight="600" fill="{C_INK}">Splash 1.7.7</text>',
-        f'  <rect x="276" y="72" width="11" height="11" rx="2.5" fill="{C_SPL182}" stroke="{C_SPL182_STROKE}" stroke-width="0.9"/>',
-        f'  <text x="292" y="81.5" font-family="{FONT_SANS}" font-size="10.6" font-weight="600" fill="{C_INK}">Splash 1.8.2 · Lossless KV (Qwen4)</text>',
-        f'  <rect x="498" y="72" width="11" height="11" rx="2.5" fill="{C_OML}" stroke="{C_OML_STROKE}" stroke-width="0.8"/>',
-        f'  <text x="514" y="81.5" font-family="{FONT_SANS}" font-size="10.6" font-weight="600" fill="{C_INK}">oMLX v0.8.5</text>',
+        f'  <text x="40" y="81.5" font-family="{FONT_SANS}" font-size="10.1" font-weight="600" fill="{C_INK}">ninfer-metal (miv) · Q4: v2(W3) / v1(B=4)</text>',
+        f'  <rect x="294" y="72" width="11" height="11" rx="2.5" fill="{C_SPL}"/>',
+        f'  <text x="310" y="81.5" font-family="{FONT_SANS}" font-size="10.1" font-weight="600" fill="{C_INK}">Splash 1.7.7</text>',
+        f'  <rect x="400" y="72" width="11" height="11" rx="2.5" fill="{C_SPL182}" stroke="{C_SPL182_STROKE}" stroke-width="0.9"/>',
+        f'  <text x="416" y="81.5" font-family="{FONT_SANS}" font-size="10.1" font-weight="600" fill="{C_INK}">Splash 1.8.2 · af4g64 INT8KV (Q4)</text>',
+        f'  <rect x="646" y="72" width="11" height="11" rx="2.5" fill="{C_OML}" stroke="{C_OML_STROKE}" stroke-width="0.8"/>',
+        f'  <text x="662" y="81.5" font-family="{FONT_SANS}" font-size="10.1" font-weight="600" fill="{C_INK}">oMLX v0.8.5</text>',
     ]
 
     model_order = [("qwen38-27b", "27B (B=4)"), ("qwen38-flash-next", "Flash-Next (B=4)"), ("qwen4-35b-a3b", "35B-A3B (B=4)")]

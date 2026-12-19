@@ -4,13 +4,13 @@
   <text x="24" y="50" font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Text', 'Inter', 'Helvetica Neue', Arial, sans-serif" font-size="11" fill="#334155">Left: W3 12-turn follow-up TTFT p50 (ms, lower = better) · Right: Aggregate Pure Decode at Rec. B (tok/s, higher = better)</text>
   <line x1="24" y1="62" x2="936" y2="62" stroke="#cbd5e1" stroke-width="1"/>
   <rect x="24" y="72" width="11" height="11" rx="2.5" fill="#059669"/>
-  <text x="40" y="81.5" font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Text', 'Inter', 'Helvetica Neue', Arial, sans-serif" font-size="10.6" font-weight="600" fill="#0f172a">ninfer-metal (miv)</text>
-  <rect x="166" y="72" width="11" height="11" rx="2.5" fill="#2563eb"/>
-  <text x="182" y="81.5" font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Text', 'Inter', 'Helvetica Neue', Arial, sans-serif" font-size="10.6" font-weight="600" fill="#0f172a">Splash 1.7.7</text>
-  <rect x="276" y="72" width="11" height="11" rx="2.5" fill="#38bdf8" stroke="#0284c7" stroke-width="0.9"/>
-  <text x="292" y="81.5" font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Text', 'Inter', 'Helvetica Neue', Arial, sans-serif" font-size="10.6" font-weight="600" fill="#0f172a">Splash 1.8.2 · Lossless KV (Qwen4)</text>
-  <rect x="498" y="72" width="11" height="11" rx="2.5" fill="#ea580c" stroke="#c2410c" stroke-width="0.8"/>
-  <text x="514" y="81.5" font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Text', 'Inter', 'Helvetica Neue', Arial, sans-serif" font-size="10.6" font-weight="600" fill="#0f172a">oMLX v0.8.5</text>
+  <text x="40" y="81.5" font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Text', 'Inter', 'Helvetica Neue', Arial, sans-serif" font-size="10.1" font-weight="600" fill="#0f172a">ninfer-metal (miv) · Q4: v2(W3) / v1(B=4)</text>
+  <rect x="294" y="72" width="11" height="11" rx="2.5" fill="#2563eb"/>
+  <text x="310" y="81.5" font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Text', 'Inter', 'Helvetica Neue', Arial, sans-serif" font-size="10.1" font-weight="600" fill="#0f172a">Splash 1.7.7</text>
+  <rect x="400" y="72" width="11" height="11" rx="2.5" fill="#38bdf8" stroke="#0284c7" stroke-width="0.9"/>
+  <text x="416" y="81.5" font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Text', 'Inter', 'Helvetica Neue', Arial, sans-serif" font-size="10.1" font-weight="600" fill="#0f172a">Splash 1.8.2 · af4g64 INT8KV (Q4)</text>
+  <rect x="646" y="72" width="11" height="11" rx="2.5" fill="#ea580c" stroke="#c2410c" stroke-width="0.8"/>
+  <text x="662" y="81.5" font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Text', 'Inter', 'Helvetica Neue', Arial, sans-serif" font-size="10.1" font-weight="600" fill="#0f172a">oMLX v0.8.5</text>
   <rect x="24" y="96" width="448" height="242" rx="8" fill="#ffffff" stroke="#cbd5e1" stroke-width="1"/>
   <text x="38" y="118" font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Text', 'Inter', 'Helvetica Neue', Arial, sans-serif" font-size="12" font-weight="600" fill="#0f172a">W3 Claude Code Follow-Up TTFT p50 (ms ↓)</text>
   <line x1="70" y1="306.0" x2="458" y2="306.0" stroke="#cbd5e1" stroke-width="0.9"/>
@@ -71,8 +71,8 @@
   <path d="M 748.0 306.0 L 748.0 292.1 Q 748.0 289.1 751.0 289.1 L 773.0 289.1 Q 776.0 289.1 776.0 292.1 L 776.0 306.0 Z" fill="#ea580c" stroke="#c2410c" stroke-width="0.6"/>
   <text x="762.0" y="285.1" text-anchor="middle" font-family="'SF Mono', ui-monospace, SFMono-Regular, Menlo, monospace" font-size="8.8" font-weight="600" fill="#c2410c">79</text>
   <text x="857.3" y="322" text-anchor="middle" font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Text', 'Inter', 'Helvetica Neue', Arial, sans-serif" font-size="10.2" font-weight="600" fill="#334155">35B-A3B (B=4)</text>
-  <path d="M 809.3 306.0 L 809.3 191.1 Q 809.3 188.1 812.3 188.1 L 834.3 188.1 Q 837.3 188.1 837.3 191.1 L 837.3 306.0 Z" fill="#059669" stroke="#059669" stroke-width="0.6"/>
-  <text x="823.3" y="184.1" text-anchor="middle" font-family="'SF Mono', ui-monospace, SFMono-Regular, Menlo, monospace" font-size="8.8" font-weight="600" fill="#047857">555</text>
+  <path d="M 809.3 306.0 L 809.3 187.3 Q 809.3 184.3 812.3 184.3 L 834.3 184.3 Q 837.3 184.3 837.3 187.3 L 837.3 306.0 Z" fill="#059669" stroke="#059669" stroke-width="0.6"/>
+  <text x="823.3" y="180.3" text-anchor="middle" font-family="'SF Mono', ui-monospace, SFMono-Regular, Menlo, monospace" font-size="8.8" font-weight="600" fill="#047857">573</text>
   <path d="M 843.3 306.0 L 843.3 262.7 Q 843.3 259.7 846.3 259.7 L 868.3 259.7 Q 871.3 259.7 871.3 262.7 L 871.3 306.0 Z" fill="#38bdf8" stroke="#0284c7" stroke-width="0.6"/>
   <text x="857.3" y="255.7" text-anchor="middle" font-family="'SF Mono', ui-monospace, SFMono-Regular, Menlo, monospace" font-size="8.8" font-weight="600" fill="#0284c7">218</text>
   <path d="M 877.3 306.0 L 877.3 289.3 Q 877.3 286.3 880.3 286.3 L 902.3 286.3 Q 905.3 286.3 905.3 289.3 L 905.3 306.0 Z" fill="#ea580c" stroke="#c2410c" stroke-width="0.6"/>

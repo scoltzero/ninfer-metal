@@ -4,7 +4,7 @@
     "engine_version": "0.2.0-stage9c-ddcc06c8",
     "model_key": "qwen4-35b-a3b",
     "model_id": "Qwen4-35B-A3B-MIVFP4e",
-    "format_tag": "MIVFP4e + DFlash2-Q8-v2",
+    "format_tag": "MIVFP4e + DFlash2-Q8 (v1 no-think/B≥2 · v2 think)",
     "protocol": "anthropic",
     "updated_utc": "2026-12-19T06:01:03+00:00"
   },
@@ -83,10 +83,10 @@
     }
   ],
   "w1_coding_math": {
-    "decode_tps": 428.37,
+    "decode_tps": 418.4,
     "ttft_ms": 655.24,
-    "al": null,
-    "format_tag": "MIVFP4e + DFlash2-Q8-v2",
+    "al": 4.5823,
+    "format_tag": "MIVFP4e + DFlash2-Q8-v1",
     "samples": 8
   },
   "w2_thinking": {
@@ -94,7 +94,7 @@
     "answer_tps": 292.71,
     "overall_tps": 291.8,
     "max_gap_ms": 14.82,
-    "al": null,
+    "al": 3.0274,
     "format_tag": "MIVFP4e + DFlash2-Q8-v2",
     "samples": 6
   },
@@ -107,19 +107,22 @@
     "tpot_p95_ms": 32.27,
     "wall_time_s": 11.35,
     "tool_json_pass": "11/11",
-    "format_tag": "MIVFP4e + DFlash2-Q8-v2"
+    "format_tag": "MIVFP4e + DFlash2-Q8-v2 (v1 tied 11.30s)"
   },
   "w4_temp0_nothink": {
     "ar_tps": 204.4,
-    "spec_tps": 478.07,
-    "format_tag": "MIVFP4e + DFlash2-Q8-v2"
+    "spec_tps": 587.51,
+    "al": 6.1021,
+    "format_tag": "MIVFP4e + DFlash2-Q8-v1"
   },
   "concurrency_uma": {
     "rec_b": 4,
     "b1_decode_tps": 360.84,
-    "rec_b_per_stream_tps": 154.99,
-    "rec_b_agg_decode_tps": 554.61,
-    "rec_b_e2e_tps": 112.54,
+    "rec_b_per_stream_tps": 149.53,
+    "rec_b_agg_decode_tps": 572.6,
+    "rec_b_e2e_tps": 116.37,
+    "rec_b_al": 2.6357,
+    "format_tag": "MIVFP4e + DFlash2-Q8-v1",
     "b8_per_stream_tps": 64.02,
     "b8_agg_decode_tps": 488.51,
     "b8_e2e_tps": 129.97,

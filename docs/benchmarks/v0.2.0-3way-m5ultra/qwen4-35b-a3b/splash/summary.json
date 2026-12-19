@@ -4,7 +4,7 @@
     "engine_version": "1.8.2",
     "model_key": "qwen4-35b-a3b",
     "model_id": "mlx-community/Qwen4-35B-A3B-4bit",
-    "format_tag": "MLX-4bit + incoai-DF2 (INT8KV, lossless 9/9)",
+    "format_tag": "MLX-4bit (af4g64) + incoai-DF2 (INT8KV, lossless 9/9)",
     "protocol": "anthropic",
     "updated_utc": "2026-12-17T07:16:38.015939+00:00"
   },
@@ -86,7 +86,7 @@
     "decode_tps": 403.88,
     "ttft_ms": 767.27,
     "al": null,
-    "format_tag": "MLX-4bit + incoai-DF2 (INT8KV)",
+    "format_tag": "MLX-4bit (af4g64) + incoai-DF2 (INT8KV)",
     "samples": 8
   },
   "w2_thinking": {
@@ -95,7 +95,7 @@
     "overall_tps": 294.15,
     "max_gap_ms": 22.01,
     "al": null,
-    "format_tag": "MLX-4bit + incoai-DF2 (INT8KV)",
+    "format_tag": "MLX-4bit (af4g64) + incoai-DF2 (INT8KV)",
     "samples": 6
   },
   "w3_claudecode": {
