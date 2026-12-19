@@ -1005,7 +1005,7 @@
           "arch_zh": "Arch-3b · GDN + QSA + 4-Stream HC + PLE (35B-A3B, 256×8, H=2048)",
           "rec_conc": "B = 1–4 (Batch 8)",
           "miv_spec": "MIVFP4e + DFlash2-Q8-v2",
-          "splash_format_label": "MLX-4bit + incoai-DF2 (nvfp4+ResPLE+A8, lossy 8/9)",
+          "splash_format_label": "MLX-4bit + incoai-DF2 (INT8KV, lossless 9/9)",
           "splash_version": "1.8.2",
           "prefill_points": [
             "≤512",
@@ -1079,37 +1079,37 @@
             "splash": [
               {
                 "len": "≤512",
-                "ttft_ms": 74.78,
-                "prefill_tps": 7047.4,
-                "peak_uma_gib": 34.12,
+                "ttft_ms": 87.82,
+                "prefill_tps": 5999.5,
+                "peak_uma_gib": 23.42,
                 "status": "ok"
               },
               {
                 "len": "4K",
-                "ttft_ms": 329.33,
-                "prefill_tps": 11804.35,
-                "peak_uma_gib": 34.22,
+                "ttft_ms": 378.82,
+                "prefill_tps": 10260.95,
+                "peak_uma_gib": 23.56,
                 "status": "ok"
               },
               {
                 "len": "16K",
-                "ttft_ms": 1468.03,
-                "prefill_tps": 11018.15,
-                "peak_uma_gib": 34.68,
+                "ttft_ms": 1649.84,
+                "prefill_tps": 9804.1,
+                "peak_uma_gib": 24.21,
                 "status": "ok"
               },
               {
                 "len": "32K",
-                "ttft_ms": 3081.94,
-                "prefill_tps": 10564.3,
-                "peak_uma_gib": 35.31,
+                "ttft_ms": 3425.15,
+                "prefill_tps": 9505.8,
+                "peak_uma_gib": 25.24,
                 "status": "ok"
               },
               {
                 "len": "64K",
-                "ttft_ms": 6450.9,
-                "prefill_tps": 10126.8,
-                "peak_uma_gib": 36.48,
+                "ttft_ms": 7160.34,
+                "prefill_tps": 9123.6,
+                "peak_uma_gib": 27.42,
                 "status": "ok"
               },
               {
@@ -1121,16 +1121,16 @@
               },
               {
                 "len": "128K",
-                "ttft_ms": 13719.99,
-                "prefill_tps": 9538.05,
-                "peak_uma_gib": 38.18,
+                "ttft_ms": 15035.35,
+                "prefill_tps": 8703.6,
+                "peak_uma_gib": 30.17,
                 "status": "ok"
               },
               {
                 "len": "256K",
-                "ttft_ms": 29397.86,
-                "prefill_tps": 8910.0,
-                "peak_uma_gib": 41.33,
+                "ttft_ms": 32171.11,
+                "prefill_tps": 8141.95,
+                "peak_uma_gib": 35.68,
                 "status": "ok"
               }
             ],
@@ -1203,10 +1203,10 @@
                 "samples": 8
               },
               "splash": {
-                "decode_tps": 427.02,
+                "decode_tps": 403.88,
                 "al": null,
-                "ttft_ms": 679.91,
-                "format_tag": "MLX-4bit + incoai-DF2 (nvfp4+ResPLE+A8)",
+                "ttft_ms": 767.27,
+                "format_tag": "MLX-4bit + incoai-DF2 (INT8KV)",
                 "samples": 8
               },
               "omlx": {
@@ -1228,12 +1228,12 @@
                 "samples": 6
               },
               "splash": {
-                "think_tps": 288.92,
-                "answer_tps": 307.14,
-                "overall_tps": 292.25,
+                "think_tps": 298.28,
+                "answer_tps": 298.99,
+                "overall_tps": 294.15,
                 "al": null,
-                "max_gap_ms": 19.32,
-                "format_tag": "MLX-4bit + incoai-DF2 (nvfp4+ResPLE+A8)",
+                "max_gap_ms": 22.01,
+                "format_tag": "MLX-4bit + incoai-DF2 (INT8KV)",
                 "samples": 6
               },
               "omlx": {
@@ -1259,15 +1259,15 @@
                 "format_tag": "MIVFP4e + DFlash2-Q8-v2"
               },
               "splash": {
-                "followup_ttft_p50_ms": 142.66,
-                "followup_ttft_p95_ms": 1959.13,
+                "followup_ttft_p50_ms": 161.69,
+                "followup_ttft_p95_ms": 2212.21,
                 "l3_hit_pct": 90.9,
-                "recomputed_tok_turn": 985.0,
-                "max_gap_ms": 75.85,
-                "tpot_p95_ms": 75.85,
-                "wall_time_s": 15.8,
-                "tool_json_pass": "10/11",
-                "format_tag": "MLX-4bit + incoai-DF2 (nvfp4+ResPLE+A8)"
+                "recomputed_tok_turn": 993.0,
+                "max_gap_ms": 65.58,
+                "tpot_p95_ms": 58.79,
+                "wall_time_s": 19.0,
+                "tool_json_pass": "8/11",
+                "format_tag": "MLX-4bit + incoai-DF2 (INT8KV)"
               },
               "omlx": {
                 "followup_ttft_p50_ms": 214.39,
@@ -1289,8 +1289,8 @@
               },
               "splash": {
                 "ar_tps": null,
-                "spec_tps": 307.4,
-                "format_tag": "MLX-4bit + incoai-DF2 (nvfp4+ResPLE+A8)"
+                "spec_tps": 356.15,
+                "format_tag": "MLX-4bit + incoai-DF2 (INT8KV)"
               },
               "omlx": {
                 "ar_tps": 181.75,
@@ -1316,18 +1316,18 @@
               "b8_e2e_tps": 129.97
             },
             "splash": {
-              "peak_uma_gib": 51.05,
-              "b1_decode_tps": 321.83,
-              "rec_b_per_stream_tps": 128.19,
-              "rec_b_agg_decode_tps": 249.27,
-              "rec_b_e2e_tps": 213.46,
+              "peak_uma_gib": 49.96,
+              "b1_decode_tps": 331.15,
+              "rec_b_per_stream_tps": 128.91,
+              "rec_b_agg_decode_tps": 217.97,
+              "rec_b_e2e_tps": 186.8,
               "ppl_delta": "—",
-              "niah": "8/9",
-              "tool_json_pass": "10/11",
+              "niah": "9/9",
+              "tool_json_pass": "8/11",
               "rec_b": 4,
-              "b8_per_stream_tps": 94.38,
-              "b8_agg_decode_tps": 243.6,
-              "b8_e2e_tps": 225.44
+              "b8_per_stream_tps": 93.43,
+              "b8_agg_decode_tps": 220.63,
+              "b8_e2e_tps": 203.74
             },
             "omlx": {
               "peak_uma_gib": 69.97,
@@ -1420,8 +1420,8 @@
       const zh = lang === 'zh';
       if (m && m.splash_version === '1.8.2') {
         return zh
-          ? 'Splash 1.8.2 · 全速模式 (nvfp4+ResPLE+A8, 8/9)'
-          : 'Splash 1.8.2 · Full-Speed (nvfp4+ResPLE+A8, 8/9)';
+          ? 'Splash 1.8.2 · 无损 KV (INT8KV, 9/9)'
+          : 'Splash 1.8.2 · Lossless KV (INT8KV, 9/9)';
       }
       const e = BENCHMARK_DATA.engines.find(x => x.key === 'splash');
       return zh ? e.zh : e.en;
@@ -1950,7 +1950,7 @@
         legendEl.innerHTML = `<div class="legend">
           <span class="legend-item"><span class="dot" style="background:var(--pine)"></span>ninfer-metal (miv) · MIVFP4e</span>
           <span class="legend-item"><span class="dot" style="background:var(--slate)"></span>${zh ? 'Splash 1.7.7 · MLX' : 'Splash 1.7.7 · MLX'}</span>
-          <span class="legend-item"><span class="dot" style="background:var(--sky);border:1px solid var(--sky-strong)"></span>${zh ? 'Splash 1.8.2 · 全速模式 (Qwen4)' : 'Splash 1.8.2 · Full-Speed (Qwen4)'}</span>
+          <span class="legend-item"><span class="dot" style="background:var(--sky);border:1px solid var(--sky-strong)"></span>${zh ? 'Splash 1.8.2 · 无损 KV (Qwen4)' : 'Splash 1.8.2 · Lossless KV (Qwen4)'}</span>
           <span class="legend-item"><span class="dot" style="background:var(--taupe)"></span>oMLX v0.8.5 · oQ4e</span>
           <span class="legend-meta">${zh ? m.arch_zh : m.arch_en} · ${zh ? '推荐并发' : 'Rec.'} ${m.rec_conc}</span>
         </div>`;
