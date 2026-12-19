@@ -129,9 +129,9 @@
 
 ---
 
-## 五、`Qwen4-35B-A3B` Stage 1–6D & Stage 5.5（R5–R8）对标满血 Splash 1.8.2 实证收口总结（`98a45100 -> ddcc06c8`）
+## 五、`Qwen4-35B-A3B` Stage 1–9（含 R5–R8 与双草稿按负载路由）实证收口总结（`98a45100 -> 6600102c`）
 
-针对 `Qwen4-35B-A3B`（`H=2048, 40L = 30L GDN + 10L QSA, E=256, top_k=8+1, 4-stream HC + Resident/mmap PLE + DFlash2-Q8`），在 Stage 9 (`98a45100`) 基础上经 11 个独立单变量 Commit 完成全维度收口，所有运行时库严格保持 **`0 B spill` / `<= 16,384 B` TG SRAM**：
+针对 `Qwen4-35B-A3B`（`H=2048, 40L = 30L GDN + 10L QSA, E=256, top_k=8+1, 4-stream HC + Resident/mmap PLE + DFlash2-Q8`），在 Stage 9 (`98a45100`) 基础上完成全维度压榨、Stage 9C `<think>` 自蒸馏与双草稿按负载路由收口，所有 `49` 个运行时库严格保持 **`0 B spill` / `<= 16,384 B` TG SRAM**：
 
 1. **已验证净胜配方链（KEEP，`88e68053 -> ddcc06c8`）**：
    - **伴生草稿升级 + 零拷贝双段窄词表 Draft Head（Stage 1–2，`88e68053`）**：升级至 `incoai/Qwen4-35B-A3B-DFlash2`（`DFlash2-Q8, 524 MiB, SQNR 45.188 dB, cos >= 0.99980`，严守 `is_causal: true` 与 `L_i+1` `[20,24,28,32,36]` post-PLE `attn_hc_read` 抽头，`W3 12.5s -> 10.5s`）；利用 `lm_head` `bn=32` 预切瓦对齐边界构造零拷贝双段视图（Tier 1 `[0,95744) ∪ [248000,248320) = 96,064` 列 `-61.3% / -175.3 MB/rnd`；Tier 2 `148,608` 列 `-40.2%`），零新增 split-K scratch，`sp_draft_gpu -0.180 ms/rnd`，`W4 402.3 -> 500.6 tok/s`。
@@ -139,10 +139,16 @@
    - **零拷贝 16-Row 混合推测树 + 1-Dispatch 无死锁 Chained MoE（Stage 5.5 + 5B R5，`2265a3d8`）**：打通 `omlx_m5_q4_build_hybrid_tree16` + 历史节点 damped-Newton 校准 `Qwen4VerifyBudget (W ∈ {4,6,8,12,16})` + 30L `256-TG × 4-SG` NAX MMA GDN 下轮 prologue 延迟 `tape` 折叠 + PLE 树祖先 3-gram 哈希 + `omlx_m5_q4_verify_select_tree_option_a`；配合有界轮询 + `kChainedGivenUp` 最后到达 `gate_up` TG 兜底接管的 1-Dispatch `routed_chained_{m8,m16}_bt`（`T=8 -0.142ms, T=16 -0.741ms`，`Conc B=4 -> 583.4 / 586.1 steady`）。
    - **等调包络建树 + `80-TG 62-GPR hc_read _r6` + `DraftAhead` 尾流水（Stage 5.5 R6–R7，`2059a598`..`662d6035`）**：R6 用 `f_reach` + 等调上凹包络前缀优先级消除 `T=0.6` Gumbel 逆序对 `ch=1` 子树的 `10×` 压扁，并将 81 次 `hc_read` 升级为 `80-TG` 并行 `down_w [0..63] + inject_w [64..79]` 压进 `62 GPR <= 64`（`T=8 -0.217ms, T=16 -0.416ms, 0-ULP`）；R7 Step 3A 在 `CB1` 后紧接异步排队 `[patch_icb, trunk_icb]` `DraftAhead` 尾批，将轮间 Host 空泡从 `0.222 ms` 压至 **`0.017 ms`（`99.83%` GPU 占空比）**，推高 `W1` 至 **`420.0–424.4`（中位 `436.9–444.6 > Splash 438.8`）**、`W2` 5 轮均值 **`301.9`（峰值 `311.8`，`max_gap 14.7ms` 优于 Splash `19.3ms`）**、`w4_split 4k_copy` **`1,033–1,034`**、`Conc B=4` **`568.5–610.8`（稳态 `584.4–640.8`，达满血 Splash `249.3` 的 `2.3x–2.6x`）**、`256K Prefill` **`10,151–10,209`（领先 Splash `8,910` `+14%`）**、`W3` **`11.0s 11/11`（领先 Splash `15.8s 10/11`）**、`Passkey 9/9`（Splash `8/9`）。
    - **系统韧性与零吞吐损失 UMA 收敛（Stage 6 `9f0692a7` + Stage 6D `1a37595b..ddcc06c8`）**：`8×204.8K` Host 准备 `100.13 -> 0.666 us`（6A）、320 轮动态尾巴 `lost_junction=0`（6B）、`mmap PLE B=4 513.6 tok/s @ 48.1 GiB`（6C）；叠加副槽 `1..7` 懒加载（6D-A）、`index_scores` `16K->64K->256K` 分级扩容（6D-B）、检查点 `feature_history` `min(pos,2048)` 裁切 + `4 MiB` Slab（6D-C）与共享物理 KV Slab `1.41 GiB` 起步 2 的幂次 GPU Blit 扩容（6D-D），加载完成 `phys_footprint` 仅 **`37.74 GiB`**，`W1/W2/W3` 全程峰值 UMA **`41.08–47.18 GiB`**（彻底对齐并优于满血 Splash `41.3–51.1 GiB`）。
+   - **Stage 9C `<think>` BF16→Q8 自蒸馏 + 按负载择优双草稿路由（`9c294cbe` + `6600102c`）**：在只读 `incoai` BF16 母本上用 `29,221` 条原生轨迹（`78:19:3` 有效锚点配比，`HardCE` + `CandidateSelector` 联合反传，`spinquant_r1=false`，零 4-bit/QAT）产出 `ThinkDistill-Q8 (v2)`（权重仅漂移 `~0.74%`, `SQNR 45.188 dB`），将 `W2_SEEDED AL` 由 `2.9008` 提至 **`3.0274 (+4.36%)`**、`w2_extra +8.7..+11.6 tok/s`；因 `v1 (incoai-Q8)` 在 `W1_SEEDED AL (4.5823 vs 4.3718)`、`W4 AL (6.1021 vs 4.4435)` 与 `Conc B=4 (572.60 vs 547.15)` 占优（`W3` 持平），`6600102c` 在 `miv/+serve/+miv-app` 落地 `--draft-policy {v1,v2,auto}` 共享缓冲双草稿驻留（`B=1 && thinking` 用 `v2`，其余及 `B>=2` 整批原子回退 `v1`，跨切 `2× Cold T=0` bit-exact 同 SHA）。
 
-2. **`Qwen4-35B-A3B` 已真机证伪禁区（ROLLBACK 归档 · 严禁重踩）**：
+2. **`Qwen4-35B-A3B` 已真机证伪 / 不做禁区（ROLLBACK / NO-GO 归档 · 严禁重踩）**：
    - **拆 `hc_read _r6` 为零自旋锁 3-Dispatch（R7 Step 1）**：`+162` 次跨 Die 硬件 barrier + SLC 往返致 `T=8 +0.485ms / T=16 +0.820ms` 退化；单核片上 coherent 同步优于拆核。
    - **MoE 活跃 Tile 间接派发 & 静态 ICB 内边际 `floor` 行剪枝 / 下调 `cost(16)`（R7 Step 2 & Step 5）**：`MetalIcbProfile` 禁 `threadgroups_indirect`（破静态 ICB 必丢 `0.54–0.62 ms/step` 合并红利）；静态 ICB 内纯 MoE 剪 6.2 行仅省 `0.02–0.22 ms` 却损 `AL -10.5%`，且 `W=16` 跨入 `bm16` MoE 硬贵 `+2.09 ms`，下调 `cost(16)` 必亏。
    - **5 层 `DFlash2` Trunk 压 4-Bit `MIVFP4e-g64`（R7 Step 3B）**：`524 MB` Q8 草稿经 `DraftAhead` 遮蔽后剩余暴露带宽省时 `<0.15 ms`，被 4-bit `AL` 退化反噬（`W1 422.3 -> 410.3`, `w2_extra 285.4 -> 276.4`）。
    - **Splash 式 `{32 TG × 16 SG}` 单调度 GDN（R7 Step 4）& 1-Dispatch `tree16` GDN / 强压 `routed_chained <=64 GPR`（R6 ①A / ④）**：`32 TG` 在 80 核 M5 Ultra 空转 48 核（`greedy_quicksort 409.3 -> 363.2`），不及 `256-TG × 4-SG` NAX MMA；强压 Chained MoE `<=64 GPR` 破坏瓦片驻留与 MLP 无净胜。
    - **草稿提案 `q_draft` `top_p=0.95` 核截断与深度温度缩放（R8）**：并行草稿 `slope ≈ 0.33` 下 `q_0 >= 0.95` 对应真实接受率仅 `~64%`，`top_p` 截断提前抹零 `q_1..15` 误杀 `ch=1` 树兜底分支，致 `W1 (T=0.2)` 固定种子 `AL -3.94%` 且全长 `W2 / w2_extra` 无净胜。
+   - **Stage 7（`nvfp4` KV / 社区权重直载 — NO-GO）**：Splash 仅改 `nvfp4` 时 `W1` 仅 `+0.2%`；现役 `affine4_g128` 占 `544 B/tok/层` 小于 `nvfp4 576 B`；QSA `indexer_budget=2048` 使单步 KV 读取极小；社区直载属产品功能非性能项。
+   - **Stage 9A（`Hot-32K` 词频紧凑草稿头 + `vocab_map[32768]`）**：7 组真实轨迹 `CandA` 仅覆盖 `86.85%–96.03%`，现役 `Tier1 (96,064)` 已覆 `99.41%–100%`；理论省时 `<0.09 ms < 0.18 ms` 门禁且多占 `36.1 MiB` UMA。
+   - **Stage 9B-1A（`81× hc_read` 消自旋流水线 `_s9b`）**：`T=8` 冷探针 `hc_read` 仅省 `-0.0287 ms`、`mono -0.0384 ms < 0.15 ms` 硬止损门且 `bm8` 寄存器升至 `65/72 GPR` 跌出 `64 GPR` 高驻留档。
+   - **Stage 9C `S9C_CALIB` / `SoftKL-5K` / `probe_lr15e5`**：`S9C_CALIB` 降低 `Sampled` `slope` 先验至 `0.3501` 令 `W=6` 占比翻倍（`9.7% -> 20.4%`），`W2_SEEDED AL 3.0274 -> 2.9063`；`SoftKL-5K` 虽抬高 `slope (0.338 -> 0.416)` 但未转化为 `AL` 且令 `W1_SEEDED AL -3.46%`；`probe_lr15e5`（`1.5e-4`, 漂移放大 `5×`）离线与 `AL_t00` 全线退化。
+   - **混编 `W=12` 核、按轮动态选宽与建树估值修正（Oracle 结题）**：树宽 Oracle（`N=7,957`）证实逐轮全知 Oracle 仅 `+0.80%`、无断崖 `W=12` Oracle 仅 `+0.90%`（`c-b=+0.10%`）、仅上一轮选宽 `a=1.0` 反跌 `-0.50%`；树形 Oracle（`N=8,334`）证实 `d=1..3` `edge_ratio` 已达 `1.0021/1.0019/1.0061`，估值修正全线 `<= 0.00%`——全部直接结题不动核。

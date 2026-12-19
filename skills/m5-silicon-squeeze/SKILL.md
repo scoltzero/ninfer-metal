@@ -109,6 +109,8 @@ Produces in `< 50 ms`: (1) zero-error `packer`/`encoder` transcode plan; (2) run
 
 ### Stage 4: Single-Variable Real-Silicon A/B Verdict, Per-Step Independent Commit & Surgical `Xb`
 After each integration round, evaluate on real M5 silicon (never judge M5 speed on M4):
+- **Oracle-First before coding**: before writing any Metal kernel, scheduler, hybrid bucket, tree-valuation tweak, or narrow vocab subset, run a cheap 1-shot dump + offline replay/coverage probe to bound its free theoretical ceiling (e.g., `Qwen4` width oracle `+0.80%`, cliff-free `W=12` `+0.90%`, tree-shape valuation `<=0%`, `Hot-32K` coverage `86.85%–96.03%`). Close directions below threshold without coding.
+- **KPI governance**: derive throughput targets strictly from measured per-depth survival rates × measured `sp_interval` (e.g., `AL 2.94–3.15 × 10.0–10.5 ms -> 280–314 tok/s`), never speculative targets; judge `W2` decisions primarily by **`seeded AL + sp_interval`**.
 - **Net win → Immediate per-step Git commit**: whenever a single step passes Apple10 `0 B` spill (`<= 16 KiB` SRAM) + `MTL_SHADER_VALIDATION=1` CTests + real-silicon single-variable A/B net win, **record it in `perf_state.json` and commit a clean, independent local Git commit immediately** (never stack multiple uncommitted targets in the worktree).
 - **Mixed sub-results → Surgical `Xb`**: isolate each sub-change via `git stash` or independent rollback switches, retain only winning sub-kernels (e.g., R6 keeping `80-TG 62-GPR hc_read _r6` while dropping `1-disp tree16 GDN`), and gate/dispatch by `gpu_cores >= 64`, `rows == 1 vs >= 2`, or exact geometry; **never blanket-revert winners or stack mixed diffs**.
 - **Falsified / regressive**: **`git restore` immediately** to the last clean commit, physically deleting dead kernels, dead branches, and unused env switches (archiving the trial patch to `scratch/` for audit).
@@ -128,7 +130,7 @@ Strictly follow this order (never package before accuracy & full tests pass):
 |---|---|---|
 | **Iteration (Stage 1–4)** | Stage 1 `T=1 vs T=64` parity; 1–2 targeted unit tests for touched module; `MTL_SHADER_VALIDATION=1` on touched `.metal`; audit **two-tier gating (semantic arch+contract vs hardware/alignment invariants — never point-locking general fast paths)**, **`// [MODEL:<Name>]`**, **`RowExactPortableV1`**, **`plan_key_suffix()`**, and Apple10 `0 B` spill via `--discover-all --strict-all-psos` or `--libs <touched>` on real Apple10 silicon | No full `ctest` per micro-edit; no repeated full 256K evals; no Apple10 `MTLBinaryArchive` spill audit on Apple9 M4 |
 | **Pure `0-ULP` Fusion** | 512-token `max_abs_diff == 0` smoke | Skip PPL / Needle / acceptance reruns |
-| **Precision / Quant / Draft / State** | Align target artifact & oracle first; run short+long PPL, 32K+ Passkey Needle, and `temp=0.6` acceptance gate | Do not distort `MIVFP4e` to match `oQ4e`/MLX rounding |
+| **Precision / Quant / Draft / State** | Align target artifact & oracle first; run short+long PPL, 32K+ Passkey Needle, and live `seeded AL + sp_interval` gate (`2× Cold T=0` SHA-256 holds per-draft, not cross-draft; compare cross-draft `W4` by `AL`; cross-audit local vs HF SHA-256 before publishing) | Do not distort `MIVFP4e` to match `oQ4e`/MLX rounding; do not substitute offline `Val150` for live `seeded AL` |
 | **Final Delivery (Stage 5)** | ① Target-artifact PPL + Passkey + `0-bit` determinism → ② Clean-`HOME` full CTest + Swift tests → ③ Frozen single package + Mach-O audit → ④ 4-table report | Never package before tests & accuracy pass |
 
 ---

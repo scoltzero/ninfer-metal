@@ -158,6 +158,8 @@ python3 .agents/skills/m5ultra-squeeze/scripts/inspect_and_plan.py \
 
 ### Stage 4：内嵌于每轮集成后的 M5 Ultra 单变量 A/B 裁决 + 外科子阶段 `Xb`
 每轮 `integrator` 合入后，由 `Tier 0` 在 M5 Ultra 执行单变量 A/B 对账（严禁拿 M4 速度做去留裁决！）：
+- **先算免费上限再动手（Oracle-First 止损）**：在为树宽选择、混编核、建树估值或词表裁剪写任何一行 Metal 核前，先做 1 次轻量埋点 + 离线回放/覆盖率探针算出理论上限（如 `Qwen4` 树宽 Oracle `+0.80%`、无断崖 `W=12` Oracle `+0.90%`、树形估值修正 `<=0%`、`Hot-32K` 覆盖 `86.85%–96.03%`），上限低于门禁直接结题，绝不盲写无效核；
+- **KPI 物理溯源**：性能目标必须由实测逐层接受存活率 × 实测 `sp_interval`（如 `AL 2.94–3.15 × 10.0–10.5 ms -> 280–314 tok/s`）推导，禁止拍脑袋设定无物理依据的靶值；`W2` 决策统一以 **`seeded AL + sp_interval`** 为主指标。
 - **全胜 → 每步独立 Commit**：凡单子步通过 `0 B spill (<=16 KiB)` + `MTL_SHADER_VALIDATION=1` 单测 + M5 Ultra 单变量 A/B 确认净胜，**立即记入 `perf_state.json` 并单独提交一个干净的本地 Git Commit**（严禁把多个未验证靶点堆在工作区混测）；
 - **子项喜忧参半 → 启动外科子阶段 `Xb`**：用 `git stash` / 独立开关拆离各子改动，只保留单流/并发净胜子核（如 R6 拆离保留 `hc_read _r6` 丢弃 `1-disp tree16 GDN`、R8 拆离验证 `top_p` 核截断与温度校准），按 `gpu_cores >= 64`、`rows == 1 vs rows >= 2` 或上下文深度分流，**严禁一刀切整包回滚或带病叠代码**；
 - **整体证伪**：**当场 `git restore` 淘汰即删**（彻底移除死内核、死分支与冗余 env 开关，归档补丁至 `scratch/` 备查，遵守 `ponytail` 零死代码原则）；
@@ -187,7 +189,7 @@ python3 .agents/skills/m5ultra-squeeze/scripts/inspect_and_plan.py \
 |---|---|---|
 | 开发迭代（Stage 1–4） | Stage 1 必跑 1 次 `T=1 vs T=64` 真题对拍；迭代仅跑受影响模块的 1–2 个定向单测 + 改动 `.metal` 的 1 次 `MTL_SHADER_VALIDATION=1`；`integrator` 必查 **双层门控（语义走架构族+契约、通用快核走硬件/对齐不变量，禁把通用优化锁死在单模型点相等）+ `[MODEL:<ModelName>]` 标签注释 + `RowExactPortableV1` 数值策略门控（铁律 15）** + **零静默回退** + **`plan_key_suffix()` ICB 缓存隔离**；Apple10 `0 B` 溢出在 M5 Ultra 远端按 `--discover-all --strict-all-psos` 或 `--libs <触及库>` 全覆盖审计（含 Decode/Verify/Draft/GDN/QSA/HC，不局限于默认 15 个 Prefill 库） | 迭代期禁跑全量 CTest、禁反复跑完整长上下文评估、禁在本机 Apple9 跑全量 `MTLBinaryArchive` 审计 |
 | 纯 `0-ULP` 算子融合 | 1 次 512-token `max_abs_diff == 0` 冒烟 | 跳过 PPL / Needle / 接受率重跑 |
-| 精度/量化/草稿/状态改动 | **先对齐目标量化路线与参照系（铁律 16：`MIVFP4e` 主模型以 BF16 语义 + 自身 `0-bit` 确定性 + 真题为准，严禁错拿社区 `oQ4e`/MLX 舍入细节当 Oracle）**；必跑短+长上下文 PPL、32K+ Passkey Needle（`stage1-stage2-sol-passkey.py`）与 `temp=0.6` 接受率门控 | 严禁对非目标量化族（如 `oQ4e`/`affine4`）做无意义的舍入细节过度对齐 |
+| 精度/量化/草稿/状态改动 | **先对齐目标量化路线与参照系（铁律 16：`MIVFP4e` 主模型以 BF16 语义 + 自身 `0-bit` 确定性 + 真题为准，严禁错拿社区 `oQ4e`/MLX 舍入细节当 Oracle）**；必跑短+长上下文 PPL、32K+ Passkey Needle（`stage1-stage2-sol-passkey.py`）与固定种子 `seeded AL + sp_interval` 门控（`2× Cold T=0` 同哈希仅限同一草稿内部；跨草稿 `W4` 以 `AL` 裁决；发版/挂链前核对本地与 HF SHA-256） | 严禁对非目标量化族（如 `oQ4e`/`affine4`）做无意义的舍入细节过度对齐；严禁用离线 `Val150` 替代线上 `seeded AL` |
 | 终验交付（Stage 5） | 严格按 **① 找对参照系的 PPL+Passkey+0-bit 确定性真题门禁 → ② 唯一 1 次洁净 `HOME` 全量 CTest + Swift 测试 → ③ 代码冻结后唯一 1 次签名打包与 Mach-O 审计 → ④ 四表终验报告（含多轮工具流 `PostDecode` 命中）** 顺序执行 | 严禁在真题/CTest 全绿前提前打包导致二次重打 |
 
 ---
