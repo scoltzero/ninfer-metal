@@ -21,6 +21,8 @@ import numpy as np
 HEADER_STRUCT = struct.Struct("<8sIIQQQQIIII")
 HEADER_BYTES = HEADER_STRUCT.size  # 64
 VALID_MAGICS = (b"MIV00001", b"OMLXM5A1")
+_MIVFP4_COLOCATED_LAYOUT = "mivfp4_expert_gate_up_colocated_g64_v1"
+_MIVFP4_COLOCATED_ALIAS_LAYOUT = "mivfp4_expert_colocated_alias_v1"
 
 # Involutive intra-row Apple10 NAX quartet permutation pi64.
 _PI64_IDX_NP = np.array(
@@ -87,6 +89,7 @@ class MivWeightObject:
     input_transform: str
     planes: dict[str, tuple[int, int]]  # kind -> (file_offset, byte_len)
     object_bytes: int
+    colocated_with: str | None = None
 
 
 @dataclass
@@ -235,6 +238,9 @@ class MivArtifactReader:
                 input_transform=str(rec.get("input_transform") or "none"),
                 planes=planes,
                 object_bytes=int(rec["object_bytes"]),
+                colocated_with=(
+                    str(rec["colocated_with"]) if rec.get("colocated_with") else None
+                ),
             )
             self.objects[obj.name] = obj
 
@@ -311,10 +317,46 @@ class MivArtifactReader:
             f32 = self.plane_numpy(obj, "data", "<f4").reshape(obj.shape)
             arr = mx.array(f32, dtype=mx.float32)
             return arr.astype(mx.bfloat16) if as_bf16 else arr
+        if obj.format == "direct_i64_v1":
+            i64 = self.plane_numpy(obj, "data", "<i8").reshape(obj.shape)
+            return mx.array(i64, dtype=mx.int64)
         # Fallback for quantized embeddings / direct tables
         packed = self.load_packed_planes_mlx(obj)
         w = dequantize_packed_weight_bf16(obj, packed)
         return w if as_bf16 else w.astype(mx.float32)
+
+    def _load_colocated_expert_slot_mlx(
+        self, target: MivWeightObject, slot: int
+    ) -> dict[str, mx.array]:
+        if slot not in (0, 1):
+            raise ValueError(f"Invalid colocated MoE slot {slot}; expected 0 or 1")
+        if len(target.shape) < 2:
+            raise ValueError(
+                f"Expected >=2D colocated MoE weight for {target.name}, got {target.shape}"
+            )
+        pk = int(target.padded_k)
+        if pk <= 0 or (pk % 64) != 0:
+            raise ValueError(
+                f"Colocated MoE weight {target.name} requires padded_k divisible by 64, got {pk}"
+            )
+        num_lead = int(np.prod(target.shape[:-2])) if len(target.shape) > 2 else 1
+        n = int(target.shape[-2])
+        padded_n = ((n + 15) // 16) * 16
+        tiles_n = padded_n // 16
+        r4 = padded_n // 4
+        groups = pk // 64
+        c = self.plane_numpy(target, "nax_codes", np.uint8).reshape(
+            num_lead, tiles_n, groups, 2, 512
+        )
+        m = self.plane_numpy(target, "nax_ms", "<u4").reshape(
+            num_lead, groups, r4, 2, 4
+        )
+        c_slot = np.ascontiguousarray(c[:, :, :, slot, :]).reshape(-1)
+        m_slot = np.ascontiguousarray(m[:, :, :, slot, :]).reshape(-1)
+        return {
+            "nax_codes": mx.array(c_slot, dtype=mx.uint8),
+            "nax_ms": mx.array(m_slot, dtype=mx.uint32),
+        }
 
     def load_packed_planes_mlx(self, obj: MivWeightObject) -> dict[str, mx.array]:
         """Load compact frozen weight planes directly into MLX arrays (no BF16 expansion)."""
@@ -331,6 +373,30 @@ class MivArtifactReader:
             f32 = self.plane_numpy(obj, "data", "<f4").reshape(obj.shape)
             planes["data"] = mx.array(f32, dtype=mx.float32)
             return planes
+        if obj.format == "direct_i64_v1":
+            i64 = self.plane_numpy(obj, "data", "<i8").reshape(obj.shape)
+            planes["data"] = mx.array(i64, dtype=mx.int64)
+            return planes
+        if obj.layout == _MIVFP4_COLOCATED_LAYOUT:
+            return self._load_colocated_expert_slot_mlx(obj, slot=0)
+        if obj.layout == _MIVFP4_COLOCATED_ALIAS_LAYOUT:
+            if not obj.colocated_with or obj.colocated_with not in self.objects:
+                raise ValueError(
+                    f"Colocated alias {obj.name} missing valid colocated_with target: {obj.colocated_with!r}"
+                )
+            target = self.objects[obj.colocated_with]
+            if (
+                target.layout != _MIVFP4_COLOCATED_LAYOUT
+                or target.format != obj.format
+                or target.shape != obj.shape
+                or target.padded_k != obj.padded_k
+            ):
+                raise ValueError(
+                    f"Colocated alias {obj.name} does not match target {target.name}: "
+                    f"({obj.format}, {obj.layout}, {obj.shape}, {obj.padded_k}) vs "
+                    f"({target.format}, {target.layout}, {target.shape}, {target.padded_k})"
+                )
+            return self._load_colocated_expert_slot_mlx(target, slot=1)
         for kind in obj.planes:
             if kind in ("ms", "nax_ms", "nax_sb"):
                 planes[kind] = mx.array(self.plane_numpy(obj, kind, "<u4"), dtype=mx.uint32)
@@ -370,6 +436,8 @@ def dequantize_packed_weight_bf16(
         return planes["data"]
     if fmt in ("direct_f16_v1", "direct_f32_v1"):
         return planes["data"].astype(mx.bfloat16)
+    if fmt == "direct_i64_v1":
+        return planes["data"]
 
     if len(obj.shape) < 2:
         raise ValueError(f"Expected >=2D weight for dequantization, got {obj.shape}")
@@ -403,6 +471,38 @@ def dequantize_packed_weight_bf16(
             nibs = mx.transpose(nibs, (0, 1, 3, 2, 4)).reshape(num_lead, padded_n, groups, 64)[:, :n]
             nibs = nibs[:, :, :, _PI64_IDX_MX].reshape(num_lead * n, groups, 64)
             ms = planes["nax_ms"].reshape(num_lead, groups, padded_n)
+            ms = mx.transpose(ms, (0, 2, 1))[:, :n, :].reshape(num_lead * n, groups)
+        elif layout in (_MIVFP4_COLOCATED_LAYOUT, _MIVFP4_COLOCATED_ALIAS_LAYOUT):
+            bn = 16
+            padded_n = ((n + bn - 1) // bn) * bn
+            tiles_n = padded_n // bn
+            r4 = padded_n // 4
+            single_c = num_lead * tiles_n * groups * 512
+            single_m = num_lead * groups * padded_n
+            slot = 1 if layout == _MIVFP4_COLOCATED_ALIAS_LAYOUT else 0
+            c_arr = planes["nax_codes"]
+            m_arr = planes["nax_ms"]
+            if c_arr.size == single_c and m_arr.size == single_m:
+                raw_c = c_arr.reshape(num_lead, tiles_n, groups, bn, 32)
+                ms = m_arr.reshape(num_lead, groups, padded_n)
+            elif c_arr.size == 2 * single_c and m_arr.size == 2 * single_m:
+                raw_c = c_arr.reshape(num_lead, tiles_n, groups, 2, 512)[:, :, :, slot, :].reshape(
+                    num_lead, tiles_n, groups, bn, 32
+                )
+                ms = m_arr.reshape(num_lead, groups, r4, 2, 4)[:, :, :, slot, :].reshape(
+                    num_lead, groups, padded_n
+                )
+            else:
+                raise ValueError(
+                    f"Unexpected colocated MoE plane sizes for {obj.name}: "
+                    f"nax_codes={c_arr.size} (expected {single_c} or {2 * single_c}), "
+                    f"nax_ms={m_arr.size} (expected {single_m} or {2 * single_m})"
+                )
+            lo = raw_c & 0x0F
+            hi = (raw_c >> 4) & 0x0F
+            nibs = mx.stack([lo, hi], axis=-1).reshape(num_lead, tiles_n, groups, bn, 64)
+            nibs = mx.transpose(nibs, (0, 1, 3, 2, 4)).reshape(num_lead, padded_n, groups, 64)[:, :n]
+            nibs = nibs[:, :, :, _PI64_IDX_MX].reshape(num_lead * n, groups, 64)
             ms = mx.transpose(ms, (0, 2, 1))[:, :n, :].reshape(num_lead * n, groups)
         else:
             # mivfp4_rowsplit_g64_v1 or mivfp4_expert_rowsplit_g64_v1
