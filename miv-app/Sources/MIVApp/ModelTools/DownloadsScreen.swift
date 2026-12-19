@@ -104,10 +104,9 @@ struct MIVDownloadsScreen: View {
             )
 
             SupportedModelsCatalogSection(
-                installedFolderNames: Set(
-                    service.libraryRows.map {
-                        URL(fileURLWithPath: $0.directory).lastPathComponent.lowercased()
-                    }
+                installedMatches: MIVSupportedDownloadCatalog.installedMatches(
+                    libraryRows: service.libraryRows,
+                    metadata: { service.metadata(for: $0) }
                 ),
                 onGet: { repo in
                     vm.source = .hf
@@ -992,10 +991,260 @@ enum MIVSupportedDownloadCatalog {
             )
         ]
     }
+
+    // MARK: - 3-tier installed-model identity matching
+
+    private static let derivativeTokens = ["heretic", "abliterat", "uncensored"]
+
+    /// Verified fast header/manifest SHA-256 prefixes (first 16 lowercase hex chars)
+    /// from canonical flagship artifacts, used for instant rename-proof identification.
+    private static let manifestSHA16ByItemID: [String: Set<String>] = [
+        "qwen4-35b-mivfp4e": ["9c4b5d71e8f48461"],
+        "qwen4-35b-draft-q8-v1": ["8a381fa044f46645"],
+        "qwen4-35b-draft-q8-v2": ["9a4f06fc32395f59"],
+        "qwen38-27b-mivfp4e": ["4bdf190e9785d7fd"],
+        "qwen38-27b-draft-mivfp4": ["e2087d054d5a8973"],
+    ]
+
+    private static let conversionSHA16ByItemID: [String: Set<String>] = [
+        "qwen4-35b-mivfp4e": ["c6b066cdc5965430"],
+        "qwen4-35b-draft-q8-v1": ["74215685f319004c"],
+        "qwen4-35b-draft-q8-v2": ["f73919e41e2bbe98"],
+        "qwen38-27b-mivfp4e": ["c1dec49d8851c27e"],
+        "qwen38-27b-draft-mivfp4": ["eb4e56ed3abc5dd1"],
+    ]
+
+    private static let safetensorsHeaderSHA16ByItemID: [String: Set<String>] = [
+        "qwen4-35b-draft-bf16-v1": ["0544780a28ce66c0"],
+        "qwen4-35b-draft-bf16-v2": ["a2691c1831ac11c0"],
+        "qwen38-27b-draft-bf16": ["0c2c70601b30f8d1"],
+        "qwen38-fn-draft-bf16": ["5ef4772f77b6a3ea"],
+    ]
+
+    private static let knownFolderAliasesByItemID: [String: Set<String>] = [
+        "qwen4-35b-draft-bf16-v2": ["qwen4-35b-a3b-dflash2-thinkdistill-bf16"],
+    ]
+
+    static func installedMatches(
+        libraryRows: [MIVLibraryModel],
+        metadata: (MIVLibraryModel) -> MIVModelMetadata
+    ) -> [String: MIVLibraryModel] {
+        var matched: [String: MIVLibraryModel] = [:]
+        let metas = libraryRows.map { (row: $0, meta: metadata($0)) }
+        for group in models {
+            for item in group.items where item.repoId != nil {
+                if let hit = metas.first(where: { matches(item, row: $0.row, meta: $0.meta) }) {
+                    matched[item.id] = hit.row
+                }
+            }
+        }
+        return matched
+    }
+
+    static func isInstalled(
+        _ item: MIVSupportedDownloadItem,
+        libraryRows: [MIVLibraryModel],
+        metadata: (MIVLibraryModel) -> MIVModelMetadata
+    ) -> Bool {
+        libraryRows.contains { matches(item, row: $0, meta: metadata($0)) }
+    }
+
+    static func matches(
+        _ item: MIVSupportedDownloadItem,
+        row: MIVLibraryModel,
+        meta: MIVModelMetadata
+    ) -> Bool {
+        guard let repoId = item.repoId else { return false }
+        guard !meta.isIncomplete else { return false }
+
+        let id = meta.identity
+        let folderLower = URL(fileURLWithPath: row.directory).lastPathComponent.lowercased()
+        let sourceIDLower = (row.sourceID ?? "").lowercased()
+        let displayNameLower = row.displayName.lowercased()
+
+        // Exclude local unuploaded derivative variants (e.g. heretic-mlx).
+        if id.isDerivativeVariant { return false }
+        let derivativeProbes = [folderLower, sourceIDLower, displayNameLower, id.readmeHeading]
+        if derivativeProbes.contains(where: { probe in derivativeTokens.contains { probe.contains($0) } }) {
+            return false
+        }
+
+        // For models requiring external engram artifacts, require at least one (q6 or q4 or any engram_*.miv).
+        if item.kind == .mivfp4e && id.requiresExternalEngram && meta.engramArtifacts.isEmpty {
+            return false
+        }
+
+        // Tier 1: Exact provenance and fast cryptographic header/manifest fingerprints.
+        let formatContradicts = formatContradictsItem(item, meta: meta)
+        if !id.sourceRepoID.isEmpty && id.sourceRepoID.lowercased() == repoId.lowercased() && !formatContradicts {
+            return true
+        }
+
+        var claimedByOtherFingerprint = false
+        if !id.mivManifestSHA16.isEmpty {
+            for (itemID, hashes) in manifestSHA16ByItemID where hashes.contains(id.mivManifestSHA16) {
+                if itemID == item.id { return true }
+                claimedByOtherFingerprint = true
+            }
+        }
+        if !id.conversionArtifactSHA256.isEmpty {
+            let convPrefix = String(id.conversionArtifactSHA256.prefix(16))
+            for (itemID, hashes) in conversionSHA16ByItemID where hashes.contains(convPrefix) {
+                if itemID == item.id { return true }
+                claimedByOtherFingerprint = true
+            }
+        }
+        if !id.safetensorsHeaderSHA16.isEmpty {
+            for (itemID, hashes) in safetensorsHeaderSHA16ByItemID where hashes.contains(id.safetensorsHeaderSHA16) {
+                if itemID == item.id { return true }
+                claimedByOtherFingerprint = true
+            }
+        }
+        if claimedByOtherFingerprint {
+            return false
+        }
+
+        // Tier 2: Content & architecture metadata match.
+        let isDraftArch = meta.isDraft || id.architectures.contains("dflash2draftmodel")
+        let isMIVFP4e = meta.hasNativeMIV && (id.packQuantFormat == "mivfp4e" || meta.weightFormat.lowercased() == "mivfp4e")
+        let isBF16Main = !meta.isDraft && !meta.hasNativeMIV && id.hasWeightSafetensors
+            && (meta.weightFormat.isEmpty || meta.weightFormat.uppercased() == "BF16")
+        let isBF16Draft = isDraftArch && id.hasWeightSafetensors
+            && id.packDFlash2Quant != "q8" && id.packDFlash2Quant != "mivfp4"
+            && id.packQuantFormat != "dflash2_q8" && id.packQuantFormat != "dflash2_mivfp4"
+        let isQ8Draft = isDraftArch && meta.hasNativeMIV
+            && (id.packQuantFormat == "dflash2_q8" || id.packDFlash2Quant == "q8")
+        let isMIVFP4Draft = isDraftArch && meta.hasNativeMIV
+            && (id.packQuantFormat == "dflash2_mivfp4" || id.packDFlash2Quant == "mivfp4")
+        let isV2Draft = isLikelyV2Draft(folderLower: folderLower, displayNameLower: displayNameLower, identity: id)
+
+        switch item.id {
+        case "qwen4-35b-mivfp4e":
+            if !isDraftArch && isMIVFP4e
+                && (id.configModelType == "qwen4_moe" || id.architectures.contains("qwen4moeforconditionalgeneration"))
+                && id.numHiddenLayers == 40 && id.hiddenSize == 2048 && id.numExperts == 256 {
+                return true
+            }
+        case "qwen4-35b-bf16":
+            if isBF16Main
+                && (id.configModelType == "qwen4_moe" || id.architectures.contains("qwen4moeforconditionalgeneration"))
+                && id.numHiddenLayers == 40 && id.hiddenSize == 2048 && id.numExperts == 256 {
+                return true
+            }
+        case "qwen4-35b-draft-q8-v2":
+            if isQ8Draft && id.hiddenSize == 2048 && id.dflashTargetLayerIDs == [19, 23, 27, 31, 35] && isV2Draft {
+                return true
+            }
+        case "qwen4-35b-draft-q8-v1":
+            if isQ8Draft && id.hiddenSize == 2048 && id.dflashTargetLayerIDs == [19, 23, 27, 31, 35] && !isV2Draft {
+                return true
+            }
+        case "qwen4-35b-draft-bf16-v2":
+            if isBF16Draft && id.hiddenSize == 2048 && id.dflashTargetLayerIDs == [19, 23, 27, 31, 35] && isV2Draft {
+                return true
+            }
+        case "qwen4-35b-draft-bf16-v1":
+            if isBF16Draft && id.hiddenSize == 2048 && id.dflashTargetLayerIDs == [19, 23, 27, 31, 35] && !isV2Draft {
+                return true
+            }
+        case "qwen38-27b-mivfp4e":
+            if !isDraftArch && isMIVFP4e
+                && (id.configModelType == "qwen3_5" || id.architectures.contains("qwen3_5forconditionalgeneration"))
+                && id.numHiddenLayers == 64 && id.hiddenSize == 5120 && (id.numExperts ?? 0) <= 1 {
+                return true
+            }
+        case "qwen38-27b-bf16":
+            if isBF16Main
+                && (id.configModelType == "qwen3_5" || id.architectures.contains("qwen3_5forconditionalgeneration"))
+                && id.numHiddenLayers == 64 && id.hiddenSize == 5120 && (id.numExperts ?? 0) <= 1 {
+                return true
+            }
+        case "qwen38-27b-draft-mivfp4":
+            if isMIVFP4Draft && id.hiddenSize == 5120 && id.dflashTargetLayerIDs == [5, 19, 33, 47, 61] {
+                return true
+            }
+        case "qwen38-27b-draft-bf16":
+            if isBF16Draft && id.hiddenSize == 5120 && id.dflashTargetLayerIDs == [5, 19, 33, 47, 61] {
+                return true
+            }
+        case "qwen38-fn-bf16":
+            if isBF16Main
+                && (id.configModelType == "qwen4_exp" || id.architectures.contains("qwen4expforconditionalgeneration"))
+                && id.numHiddenLayers == 48 && id.hiddenSize == 2560 && id.numExperts == 512 {
+                return true
+            }
+        case "qwen38-fn-draft-bf16":
+            if isBF16Draft && id.hiddenSize == 2560 && id.dflashTargetLayerIDs == [5, 15, 25, 35, 45] {
+                return true
+            }
+        default:
+            break
+        }
+
+        // Tier 3: Normalized folder-name / alias fallback when format does not contradict item kind.
+        guard !formatContradicts, let expected = item.folderNameLowercased else { return false }
+        if folderLower == expected {
+            return true
+        }
+        if let aliases = knownFolderAliasesByItemID[item.id], aliases.contains(folderLower) {
+            return true
+        }
+        if item.kind == .mivfp4e || item.kind == .bf16 {
+            let normalized = stripRevisionSuffix(folderLower)
+            if normalized == expected {
+                return true
+            }
+        }
+        return false
+    }
+
+    private static func formatContradictsItem(_ item: MIVSupportedDownloadItem, meta: MIVModelMetadata) -> Bool {
+        let id = meta.identity
+        if meta.isDraft && item.kind != .draft { return true }
+        if meta.hasNativeMIV && !id.hasWeightSafetensors && item.kind == .bf16 { return true }
+        if !meta.hasNativeMIV && id.hasWeightSafetensors && item.kind == .mivfp4e { return true }
+        return false
+    }
+
+    private static func isLikelyV2Draft(
+        folderLower: String,
+        displayNameLower: String,
+        identity: MIVModelIdentity
+    ) -> Bool {
+        if identity.readmeHasSelfDistilled { return true }
+        if identity.readmeHeading.range(of: #"(^|[^a-z0-9])v2([^a-z0-9]|$)"#, options: .regularExpression) != nil {
+            return true
+        }
+        if identity.conversionSourceModel.contains("thinkdistill")
+            || identity.conversionSourceModel.range(of: #"[-_]v2([^a-z0-9]|$)"#, options: .regularExpression) != nil {
+            return true
+        }
+        for text in [folderLower, displayNameLower] where !text.isEmpty {
+            if text.contains("thinkdistill") { return true }
+            if let r = text.range(of: "dflash") {
+                let tail = String(text[r.upperBound...])
+                if tail.contains("-v2") || tail.contains("_v2") || tail.hasSuffix("v2") {
+                    return true
+                }
+            }
+            if text.hasSuffix("-v2") || text.hasSuffix("_v2") {
+                return true
+            }
+        }
+        return false
+    }
+
+    private static func stripRevisionSuffix(_ lower: String) -> String {
+        var result = lower
+        while let range = result.range(of: #"([-_]v\d+|[-_]p\d+(v\d+)?)$"#, options: .regularExpression) {
+            result.removeSubrange(range)
+        }
+        return result
+    }
 }
 
 private struct SupportedModelsCatalogSection: View {
-    let installedFolderNames: Set<String>
+    let installedMatches: [String: MIVLibraryModel]
     let onGet: (String) -> Void
     let onShowCard: (String) -> Void
 
@@ -1027,7 +1276,8 @@ private struct SupportedModelsCatalogSection: View {
                 ListGroup {
                     ForEach(Array(group.items.enumerated()), id: \.element.id) { idx, item in
                         let isLast = idx == group.items.count - 1
-                        let isInstalled = item.folderNameLowercased.map { installedFolderNames.contains($0) } ?? false
+                        let matchedModel = installedMatches[item.id]
+                        let isInstalled = matchedModel != nil
                         FreeRow(isLast: isLast) {
                             HStack(spacing: 10) {
                                 ModelIconTile(systemSymbol: symbol(for: item.kind))
@@ -1047,6 +1297,7 @@ private struct SupportedModelsCatalogSection: View {
                                                   systemImage: "checkmark.circle.fill")
                                                 .font(.omlxText(10.5, weight: .medium))
                                                 .foregroundStyle(.green)
+                                                .help(matchedModel?.directory ?? "")
                                         }
                                     }
                                     Text(item.repoId.map { "\($0) · \(item.detail)" } ?? item.detail)

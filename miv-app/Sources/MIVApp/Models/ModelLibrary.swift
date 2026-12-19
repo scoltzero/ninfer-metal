@@ -1,3 +1,4 @@
+import CryptoKit
 import Foundation
 
 enum MIVModelCapabilityStatus: String, Sendable, Equatable {
@@ -46,6 +47,27 @@ struct MIVModelLibraryPartition {
     let hiddenBF16Count: Int
 }
 
+struct MIVModelIdentity: Equatable, Sendable {
+    var configModelType: String = ""
+    var architectures: [String] = []
+    var numHiddenLayers: Int? = nil
+    var hiddenSize: Int? = nil
+    var numExperts: Int? = nil
+    var dflashTargetLayerIDs: [Int] = []
+    var packQuantFormat: String = ""
+    var packDFlash2Quant: String = ""
+    var requiresExternalEngram: Bool = false
+    var hasWeightSafetensors: Bool = false
+    var conversionArtifactSHA256: String = ""
+    var conversionSourceModel: String = ""
+    var mivManifestSHA16: String = ""
+    var safetensorsHeaderSHA16: String = ""
+    var readmeHeading: String = ""
+    var readmeHasSelfDistilled: Bool = false
+    var isDerivativeVariant: Bool = false
+    var sourceRepoID: String = ""
+}
+
 struct MIVModelMetadata: Equatable, Sendable {
     var sizeBytes: Int64 = 0
     var modelType: String = "llm" // llm, vlm, embedding, audio, draft
@@ -64,6 +86,7 @@ struct MIVModelMetadata: Equatable, Sendable {
     var capabilityReason: String = ""
     var isIncomplete: Bool = false
     var missingFiles: [String] = []
+    var identity: MIVModelIdentity = MIVModelIdentity()
 
     var formattedSize: String {
         let b = Double(max(0, sizeBytes))
@@ -752,11 +775,15 @@ extension CoreService {
                     loadError = error.localizedDescription
                 }
             }
-            let cachedSet = Set(cached.map(\.directory))
+            let cachedByDir = Dictionary(uniqueKeysWithValues: cached.map { ($0.directory, $0.repoID) })
             let allDirs = Set(paths + cached.map(\.directory) + configured.map { Self.normalPath($0.directory) } + tracked)
             var metaMap: [String: MIVModelMetadata] = [:]
             for dir in allDirs {
-                metaMap[dir] = Self.inspectModelDirectory(URL(fileURLWithPath: dir), isInHFCache: cachedSet.contains(dir))
+                var inspected = Self.inspectModelDirectory(URL(fileURLWithPath: dir), isInHFCache: cachedByDir[dir] != nil)
+                if inspected.identity.sourceRepoID.isEmpty, let repoID = cachedByDir[dir] {
+                    inspected.identity.sourceRepoID = repoID
+                }
+                metaMap[dir] = inspected
             }
             return (paths, cached, configured, metaMap, loadError)
         }.value
@@ -827,12 +854,16 @@ extension CoreService {
         let fm = FileManager.default
         var meta = MIVModelMetadata()
         meta.isInHFCache = isInHFCache
-        guard let entries = try? fm.contentsOfDirectory(at: url, includingPropertiesForKeys: [.fileSizeKey, .isRegularFileKey], options: [.skipsHiddenFiles]) else {
+        guard let entries = try? fm.contentsOfDirectory(at: url, includingPropertiesForKeys: [.fileSizeKey, .isRegularFileKey, .isDirectoryKey], options: [.skipsHiddenFiles]) else {
             return meta
         }
         var totalBytes: Int64 = 0
         var hasSafetensors = false
+        var hasWeightSafetensors = false
         var hasGGUF = false
+        var hasReproduceDir = false
+        var mainMIVURL: URL?
+        var singleSafetensorsURL: URL?
         var emptyWeightFiles: [String] = []
         var indexFiles: [URL] = []
         var engramCandidates: [MIVEngramArtifactCandidate] = []
@@ -840,10 +871,14 @@ extension CoreService {
             let resolved = file.resolvingSymlinksInPath()
             let name = file.lastPathComponent.lowercased()
             var fileSize: Int64 = 0
-            if let vals = try? resolved.resourceValues(forKeys: [.fileSizeKey, .isRegularFileKey]),
-               vals.isRegularFile == true {
-                fileSize = Int64(vals.fileSize ?? 0)
-                totalBytes += fileSize
+            if let vals = try? resolved.resourceValues(forKeys: [.fileSizeKey, .isRegularFileKey, .isDirectoryKey]) {
+                if vals.isDirectory == true, name == "reproduce" {
+                    hasReproduceDir = true
+                }
+                if vals.isRegularFile == true {
+                    fileSize = Int64(vals.fileSize ?? 0)
+                    totalBytes += fileSize
+                }
             }
             if fileSize > 0,
                (name == "engram.miv" || name == "engram.omlxm5" ||
@@ -862,13 +897,25 @@ extension CoreService {
             }
             if name == "model.miv" || name == "model.omlxm5" || name.hasSuffix(".miv") {
                 meta.hasNativeMIV = true
+                if name == "model.miv" {
+                    mainMIVURL = resolved
+                } else if name == "model.omlxm5", mainMIVURL == nil {
+                    mainMIVURL = resolved
+                }
                 if fileSize == 0 {
                     emptyWeightFiles.append(file.lastPathComponent)
                 }
             } else if name.hasSuffix(".safetensors.index.json") {
                 indexFiles.append(file)
+                hasWeightSafetensors = true
             } else if name.hasSuffix(".safetensors") {
                 hasSafetensors = true
+                if name != "miv_rotation_basis.safetensors" {
+                    hasWeightSafetensors = true
+                }
+                if name == "model.safetensors" {
+                    singleSafetensorsURL = resolved
+                }
                 if fileSize == 0 {
                     emptyWeightFiles.append(file.lastPathComponent)
                 }
@@ -879,6 +926,7 @@ extension CoreService {
                 }
             }
         }
+        meta.identity.hasWeightSafetensors = hasWeightSafetensors
         var missingShards = emptyWeightFiles
         for indexURL in indexFiles {
             if let data = try? Data(contentsOf: indexURL),
@@ -945,6 +993,18 @@ extension CoreService {
                 meta.hasEngramPLE = true
             }
             let archs = (cfg["architectures"] as? [String]) ?? []
+            meta.identity.configModelType = ((cfg["model_type"] as? String) ?? "").lowercased()
+            meta.identity.architectures = archs.map { $0.lowercased() }
+            meta.identity.numHiddenLayers = (textCfg["num_hidden_layers"] as? Int) ?? (cfg["num_hidden_layers"] as? Int)
+            meta.identity.hiddenSize = (textCfg["hidden_size"] as? Int) ?? (cfg["hidden_size"] as? Int)
+            meta.identity.numExperts = (textCfg["num_experts"] as? Int)
+                ?? (textCfg["num_local_experts"] as? Int)
+                ?? (cfg["num_experts"] as? Int)
+                ?? (cfg["num_local_experts"] as? Int)
+            if let dflashCfg = cfg["dflash_config"] as? [String: Any],
+               let ids = dflashCfg["target_layer_ids"] as? [Int] {
+                meta.identity.dflashTargetLayerIDs = ids
+            }
             if cfg["dflash_config"] != nil || archs.contains("DFlash2DraftModel") {
                 meta.isDraft = true
                 meta.modelType = "draft"
@@ -995,6 +1055,68 @@ extension CoreService {
                 else if qm.contains("gptq") { meta.weightFormat = "GPTQ" }
             }
         }
+        if let packData = try? Data(contentsOf: url.appendingPathComponent("model_pack.json")),
+           let pack = try? JSONSerialization.jsonObject(with: packData) as? [String: Any] {
+            meta.identity.packQuantFormat = (pack["quant_format"] as? String ?? "").lowercased()
+            meta.identity.packDFlash2Quant = (pack["dflash2_quant"] as? String ?? "").lowercased()
+            meta.identity.requiresExternalEngram = !(pack["engram_artifact"] as? String ?? "")
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+                .isEmpty
+            if meta.weightFormat.isEmpty {
+                if meta.identity.packQuantFormat == "mivfp4e" { meta.weightFormat = "MIVFP4e" }
+                else if meta.identity.packQuantFormat == "mivfp4" { meta.weightFormat = "MIVFP4" }
+            }
+        }
+        let convURL = url.appendingPathComponent("model.miv.conversion.json").resolvingSymlinksInPath()
+        if let convVals = try? convURL.resourceValues(forKeys: [.fileSizeKey, .isRegularFileKey]),
+           convVals.isRegularFile == true,
+           (convVals.fileSize ?? 0) > 0,
+           (convVals.fileSize ?? 0) <= 2 * 1024 * 1024,
+           let convData = try? Data(contentsOf: convURL),
+           let conv = try? JSONSerialization.jsonObject(with: convData) as? [String: Any] {
+            meta.identity.conversionArtifactSHA256 = (conv["artifact_sha256"] as? String ?? "").lowercased()
+            meta.identity.conversionSourceModel = ((conv["source_repo"] as? String)
+                ?? (conv["source_model"] as? String)
+                ?? "").lowercased()
+        }
+        if let mainMIVURL {
+            meta.identity.mivManifestSHA16 = Self.inspectMIVManifestSHA16(at: mainMIVURL)
+        }
+        if let singleSafetensorsURL {
+            meta.identity.safetensorsHeaderSHA16 = Self.inspectSafetensorsHeaderSHA16(at: singleSafetensorsURL)
+        }
+        let readmeURL = url.appendingPathComponent("README.md").resolvingSymlinksInPath()
+        if let fh = try? FileHandle(forReadingFrom: readmeURL) {
+            defer { try? fh.close() }
+            if let snippetData = try? fh.read(upToCount: 4096),
+               let snippet = String(data: snippetData, encoding: .utf8) ?? String(data: snippetData, encoding: .isoLatin1) {
+                let lowerSnippet = snippet.lowercased()
+                for line in snippet.split(whereSeparator: \.isNewline) {
+                    let trimmed = line.trimmingCharacters(in: .whitespaces)
+                    if trimmed.hasPrefix("# ") {
+                        meta.identity.readmeHeading = trimmed.lowercased()
+                        break
+                    }
+                }
+                if lowerSnippet.contains("self-distilled") || lowerSnippet.contains("thinkdistill") {
+                    meta.identity.readmeHasSelfDistilled = true
+                }
+            }
+        }
+        let derivativeTokens = ["heretic", "abliterat", "uncensored"]
+        var isDerivative = derivativeTokens.contains { folderLower.contains($0) || meta.identity.readmeHeading.contains($0) }
+        if !isDerivative && hasReproduceDir {
+            let reproURL = url.appendingPathComponent("reproduce/reproduce.json").resolvingSymlinksInPath()
+            if let fh = try? FileHandle(forReadingFrom: reproURL) {
+                defer { try? fh.close() }
+                if let snippetData = try? fh.read(upToCount: 4096),
+                   let snippet = String(data: snippetData, encoding: .utf8) {
+                    let lowerSnippet = snippet.lowercased()
+                    isDerivative = derivativeTokens.contains { lowerSnippet.contains($0) }
+                }
+            }
+        }
+        meta.identity.isDerivativeVariant = isDerivative
         if meta.weightFormat.isEmpty {
             if folderLower.contains("mivfp4e") { meta.weightFormat = "MIVFP4e" }
             else if folderLower.contains("mivfp4") { meta.weightFormat = "MIVFP4" }
@@ -1061,6 +1183,44 @@ extension CoreService {
             meta.capabilityReason = "缺少权重文件"
         }
         return meta
+    }
+
+    nonisolated static func inspectMIVManifestSHA16(at url: URL) -> String {
+        guard let fh = try? FileHandle(forReadingFrom: url) else { return "" }
+        defer { try? fh.close() }
+        guard let header = try? fh.read(upToCount: 64), header.count == 64 else { return "" }
+        let magic = Data(header.prefix(8))
+        guard magic == Data("MIV2\0\0\0\0".utf8) || magic == Data("OMLXM5\0\0".utf8) else { return "" }
+        func readLE64(_ offset: Int) -> UInt64 {
+            var value: UInt64 = 0
+            for i in 0..<8 {
+                value |= UInt64(header[offset + i]) << UInt64(i * 8)
+            }
+            return value
+        }
+        let manifestOffset = readLE64(16)
+        let manifestBytes = readLE64(24)
+        guard manifestOffset == 64 && manifestBytes > 0 && manifestBytes <= 4 * 1024 * 1024 else { return "" }
+        guard (try? fh.seek(toOffset: manifestOffset)) != nil,
+              let manifestData = try? fh.read(upToCount: Int(manifestBytes)),
+              manifestData.count == Int(manifestBytes) else { return "" }
+        let digest = SHA256.hash(data: manifestData)
+        return digest.prefix(8).map { String(format: "%02x", $0) }.joined()
+    }
+
+    nonisolated static func inspectSafetensorsHeaderSHA16(at url: URL) -> String {
+        guard let fh = try? FileHandle(forReadingFrom: url) else { return "" }
+        defer { try? fh.close() }
+        guard let lenData = try? fh.read(upToCount: 8), lenData.count == 8 else { return "" }
+        var headerLen: UInt64 = 0
+        for i in 0..<8 {
+            headerLen |= UInt64(lenData[i]) << UInt64(i * 8)
+        }
+        guard headerLen > 0 && headerLen <= 4 * 1024 * 1024 else { return "" }
+        guard let headerData = try? fh.read(upToCount: Int(headerLen)),
+              headerData.count == Int(headerLen) else { return "" }
+        let digest = SHA256.hash(data: headerData)
+        return digest.prefix(8).map { String(format: "%02x", $0) }.joined()
     }
 
     nonisolated static func engramPriorityRank(fileName: String, precisionTag: String?) -> Int {
