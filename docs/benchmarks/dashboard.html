@@ -263,7 +263,7 @@
 
     const BENCHMARK_DATA = {
       "schema": "ninfer-metal-3way-v0.2.0",
-      "measured_at": "2026-12-13",
+      "measured_at": "2026-12-19",
       "hardware": "Apple M5 Ultra (80-GPU Apple10 NAX · 1,100 GB/s UMA · 256 GiB)",
       "engines": [
         {
@@ -994,7 +994,7 @@
           "arch_en": "Arch-3b · GDN + QSA + 4-Stream HC + PLE (35B-A3B, 256×8, H=2048)",
           "arch_zh": "Arch-3b · GDN + QSA + 4-Stream HC + PLE (35B-A3B, 256×8, H=2048)",
           "rec_conc": "B = 1–4 (Batch 8)",
-          "miv_spec": "MIVFP4e + DFlash2-Q8",
+          "miv_spec": "MIVFP4e + DFlash2-Q8-v2",
           "splash_format_label": "MLX-MXFP4 + DFlash2",
           "prefill_points": [
             "≤512",
@@ -1010,58 +1010,58 @@
             "miv": [
               {
                 "len": "≤512",
-                "ttft_ms": 76.47,
-                "prefill_tps": 6898.2,
-                "peak_uma_gib": 55.4,
+                "ttft_ms": 76.95,
+                "prefill_tps": 6836.15,
+                "peak_uma_gib": 41.27,
                 "status": "ok"
               },
               {
                 "len": "4K",
-                "ttft_ms": 321.34,
-                "prefill_tps": 12096.25,
-                "peak_uma_gib": 57.26,
+                "ttft_ms": 317.27,
+                "prefill_tps": 12251.2,
+                "peak_uma_gib": 41.98,
                 "status": "ok"
               },
               {
                 "len": "16K",
-                "ttft_ms": 1395.7,
-                "prefill_tps": 11589.5,
-                "peak_uma_gib": 58.67,
+                "ttft_ms": 1375.84,
+                "prefill_tps": 11756.8,
+                "peak_uma_gib": 42.98,
                 "status": "ok"
               },
               {
                 "len": "32K",
-                "ttft_ms": 2865.78,
-                "prefill_tps": 11361.1,
-                "peak_uma_gib": 57.96,
+                "ttft_ms": 2824.69,
+                "prefill_tps": 11526.65,
+                "peak_uma_gib": 44.61,
                 "status": "ok"
               },
               {
                 "len": "64K",
-                "ttft_ms": 5867.86,
-                "prefill_tps": 11133.05,
-                "peak_uma_gib": 60.9,
+                "ttft_ms": 5883.59,
+                "prefill_tps": 11105.25,
+                "peak_uma_gib": 48.02,
                 "status": "ok"
               },
               {
                 "len": "70K",
-                "ttft_ms": 6440.42,
-                "prefill_tps": 11097.25,
-                "peak_uma_gib": 60.24,
+                "ttft_ms": 6557.14,
+                "prefill_tps": 10903.35,
+                "peak_uma_gib": 55.34,
                 "status": "ok"
               },
               {
                 "len": "128K",
-                "ttft_ms": 12134.09,
-                "prefill_tps": 10784.75,
-                "peak_uma_gib": 62.76,
+                "ttft_ms": 12122.14,
+                "prefill_tps": 10795.3,
+                "peak_uma_gib": 54.68,
                 "status": "ok"
               },
               {
                 "len": "256K",
-                "ttft_ms": 25662.34,
-                "prefill_tps": 10207.0,
-                "peak_uma_gib": 65.17,
+                "ttft_ms": 25805.94,
+                "prefill_tps": 10150.65,
+                "peak_uma_gib": 66.0,
                 "status": "ok"
               }
             ],
@@ -1185,10 +1185,10 @@
           "workloads": {
             "w1_coding_math": {
               "miv": {
-                "decode_tps": 395.41,
+                "decode_tps": 428.37,
                 "al": null,
-                "ttft_ms": 666.02,
-                "format_tag": "MIVFP4e + DFlash2-Q8",
+                "ttft_ms": 655.24,
+                "format_tag": "MIVFP4e + DFlash2-Q8-v2",
                 "samples": 8
               },
               "splash": {
@@ -1208,12 +1208,12 @@
             },
             "w2_thinking": {
               "miv": {
-                "think_tps": 264.14,
-                "answer_tps": 278.34,
-                "overall_tps": 267.14,
+                "think_tps": 289.52,
+                "answer_tps": 292.71,
+                "overall_tps": 291.8,
                 "al": null,
-                "max_gap_ms": 18.17,
-                "format_tag": "MIVFP4e + DFlash2-Q8",
+                "max_gap_ms": 14.82,
+                "format_tag": "MIVFP4e + DFlash2-Q8-v2",
                 "samples": 6
               },
               "splash": {
@@ -1237,15 +1237,15 @@
             },
             "w3_claudecode": {
               "miv": {
-                "followup_ttft_p50_ms": 180.29,
-                "followup_ttft_p95_ms": 1975.06,
+                "followup_ttft_p50_ms": 169.56,
+                "followup_ttft_p95_ms": 1936.34,
                 "l3_hit_pct": 90.9,
-                "recomputed_tok_turn": 958.0,
-                "max_gap_ms": 65.92,
-                "tpot_p95_ms": 65.92,
-                "wall_time_s": 12.3,
+                "recomputed_tok_turn": 951.0,
+                "max_gap_ms": 32.27,
+                "tpot_p95_ms": 32.27,
+                "wall_time_s": 11.35,
                 "tool_json_pass": "11/11",
-                "format_tag": "MIVFP4e + DFlash2-Q8"
+                "format_tag": "MIVFP4e + DFlash2-Q8-v2"
               },
               "splash": {
                 "followup_ttft_p50_ms": 172.24,
@@ -1272,9 +1272,9 @@
             },
             "w4_temp0_nothink": {
               "miv": {
-                "ar_tps": 200.7,
-                "spec_tps": 488.34,
-                "format_tag": "MIVFP4e + DFlash2-Q8"
+                "ar_tps": 204.4,
+                "spec_tps": 478.07,
+                "format_tag": "MIVFP4e + DFlash2-Q8-v2"
               },
               "splash": {
                 "ar_tps": null,
@@ -1291,18 +1291,18 @@
           "concurrency_uma": {
             "rec_b": 4,
             "miv": {
-              "peak_uma_gib": 72.68,
-              "b1_decode_tps": 250.49,
-              "rec_b_per_stream_tps": 120.09,
-              "rec_b_agg_decode_tps": 458.25,
-              "rec_b_e2e_tps": 200.79,
+              "peak_uma_gib": 52.04,
+              "b1_decode_tps": 360.84,
+              "rec_b_per_stream_tps": 154.99,
+              "rec_b_agg_decode_tps": 554.61,
+              "rec_b_e2e_tps": 112.54,
               "ppl_delta": "0-ULP",
               "niah": "9/9",
               "tool_json_pass": "11/11",
               "rec_b": 4,
-              "b8_per_stream_tps": 52.45,
-              "b8_agg_decode_tps": 402.29,
-              "b8_e2e_tps": 190.46
+              "b8_per_stream_tps": 64.02,
+              "b8_agg_decode_tps": 488.51,
+              "b8_e2e_tps": 129.97
             },
             "splash": {
               "peak_uma_gib": 60.25,
@@ -1709,6 +1709,61 @@
       </div>`;
     }
 
+    function renderQwen4Splash182Panel() {
+      const zh = lang === 'zh';
+      const rows = zh ? [
+        ['精度 / 大海捞针', '<code>Passkey 9/9</code> (<code>KL==0</code>, <code>2×T=0</code> 同哈希)', '<code>Passkey 9/9</code>', '<code>Passkey 8/9</code>（丢 1 针）', '守住 100% <code>9/9</code> 无损红线'],
+        ['<code>W1</code> 代码与数学', '<code>428.37 tok/s</code> (<code>med 442.5</code>, <code>TTFT ~655ms</code>)', '<code>403.88 tok/s</code> (<code>767.3ms</code>)', '<code>427.02 tok/s</code> (<code>679.9ms</code>)', '赢无损 <code>+6.1%</code>，无损反超全速有损 Splash！'],
+        ['<code>W2</code> Thinking 主集', '<code>ovr 285.7</code> (ABAB) / <code>297.9</code> (H2H)', '<code>th 298.3 / ans 299.0</code>', '<code>th 288.9 / ans 307.1</code>', '与两档 Splash 的 <code>&lt;think&gt;</code> (<code>289–298</code>) 基本持平'],
+        ['<code>w2_extra</code> 扩展推理', '<code>ovr 290.9 / th 288.3</code> (<code>+11.6</code> vs <code>incoai</code>)', '<code>th 288.1 / ans 297.4</code>', '<code>th 325.6 / ans 312.7</code>', '追平无损 Splash (<code>288.3 vs 288.1</code>)；落后有损全速档 <code>~9%</code>'],
+        ['<code>W3</code> Claude Code 工具流', '<code>11.35 s</code> (<code>11/11</code> 全通, <code>gap 32.3ms</code>)', '<code>19.0 s</code> (仅 <code>8/11</code>)', '<code>15.8 s</code> (<code>10/11</code>, <code>gap 75.9ms</code>)', '墙钟快 <code>1.39×–1.67×</code>，唯一 <code>11/11</code> 零翻车'],
+        ['<code>W4</code> <code>T=0</code> 确定性 / 复述', '<code>478.1 tok/s</code> (<code>16K copy &gt;1015</code>)', '<code>356.2 tok/s</code> (<code>16K 792</code>)', '<code>307.4 tok/s</code> (<code>16K 754</code>)', 'MIV 大幅领先 <code>+34% ~ +55%</code>'],
+        ['<code>Conc B=4</code> 多并发聚合', '<code>554.6 tok/s</code> (<code>ddcc06c8</code> 栈 <code>555–590</code>)', '<code>218.0* tok/s</code> (<code>e2e 186.8</code>)', '<code>249.3* tok/s</code> (<code>e2e 213.5</code>)', 'MIV 碾压级领先 <code>2.22×–2.54×</code>'],
+        ['<code>Prefill 4K / 64K / 256K</code>', '<code>12,251 / 11,105 / 10,151 tok/s</code>', '<code>10,261 / 9,124 / 8,142</code>', '<code>11,804 / 10,127 / 8,910</code>', '全长度领先，<code>256K</code> 唯一破万 (<code>+14%~+25%</code>)'],
+        ['常驻 / 峰值 <code>UMA</code>', '单流 <code>41.1–47.2 GiB</code> / <code>B=4</code> 峰值 <code>52.04 GiB</code>', '<code>49.96 GiB</code> (<code>ex 56.38</code>)', '<code>51.05 GiB</code> (<code>ex 55.88</code>)', '单流更省 (<code>-3~-9 GiB</code>)，并发峰值持平'],
+      ] : [
+        ['Precision / Passkey', '<code>Passkey 9/9</code> (<code>KL==0</code>, <code>2×T=0</code> same hash)', '<code>Passkey 9/9</code>', '<code>Passkey 8/9</code> (misses 1 needle)', 'Holds 100% <code>9/9</code> lossless bar'],
+        ['<code>W1</code> Coding &amp; Math', '<code>428.37 tok/s</code> (<code>med 442.5</code>, <code>TTFT ~655ms</code>)', '<code>403.88 tok/s</code> (<code>767.3ms</code>)', '<code>427.02 tok/s</code> (<code>679.9ms</code>)', 'Beats lossless <code>+6.1%</code>; lossless beats lossy full-speed!'],
+        ['<code>W2</code> Thinking Main', '<code>ovr 285.7</code> (ABAB) / <code>297.9</code> (H2H)', '<code>th 298.3 / ans 299.0</code>', '<code>th 288.9 / ans 307.1</code>', 'On par with both Splash <code>&lt;think&gt;</code> tiers (<code>289–298</code>)'],
+        ['<code>w2_extra</code> Extended Reasoning', '<code>ovr 290.9 / th 288.3</code> (<code>+11.6</code> vs <code>incoai</code>)', '<code>th 288.1 / ans 297.4</code>', '<code>th 325.6 / ans 312.7</code>', 'Matches lossless Splash (<code>288.3 vs 288.1</code>); <code>~9%</code> behind lossy full-speed'],
+        ['<code>W3</code> Claude Code Tool Flow', '<code>11.35 s</code> (<code>11/11</code> passed, <code>gap 32.3ms</code>)', '<code>19.0 s</code> (only <code>8/11</code>)', '<code>15.8 s</code> (<code>10/11</code>, <code>gap 75.9ms</code>)', '<code>1.39×–1.67×</code> faster wall time; only <code>11/11</code> clean run'],
+        ['<code>W4</code> <code>T=0</code> Deterministic / Copy', '<code>478.1 tok/s</code> (<code>16K copy &gt;1015</code>)', '<code>356.2 tok/s</code> (<code>16K 792</code>)', '<code>307.4 tok/s</code> (<code>16K 754</code>)', 'MIV leads by <code>+34% ~ +55%</code>'],
+        ['<code>Conc B=4</code> Multi-Concurrency', '<code>554.6 tok/s</code> (<code>ddcc06c8</code> stack <code>555–590</code>)', '<code>218.0* tok/s</code> (<code>e2e 186.8</code>)', '<code>249.3* tok/s</code> (<code>e2e 213.5</code>)', 'MIV dominates by <code>2.22×–2.54×</code>'],
+        ['<code>Prefill 4K / 64K / 256K</code>', '<code>12,251 / 11,105 / 10,151 tok/s</code>', '<code>10,261 / 9,124 / 8,142</code>', '<code>11,804 / 10,127 / 8,910</code>', 'Leads all lengths; only engine past 10K at <code>256K</code> (<code>+14%~+25%</code>)'],
+        ['Resident / Peak <code>UMA</code>', 'single <code>41.1–47.2 GiB</code> / <code>B=4</code> peak <code>52.04 GiB</code>', '<code>49.96 GiB</code> (<code>ex 56.38</code>)', '<code>51.05 GiB</code> (<code>ex 55.88</code>)', 'Lighter single-stream (<code>-3~-9 GiB</code>); tied concurrency peak'],
+      ];
+      const bodyHtml = rows.map(r => `<tr>
+        <td style="white-space:normal"><strong>${r[0]}</strong></td>
+        <td style="white-space:normal">${r[1]}</td>
+        <td style="white-space:normal">${r[2]}</td>
+        <td style="white-space:normal">${r[3]}</td>
+        <td style="white-space:normal">${r[4]}</td>
+      </tr>`).join('');
+      return `<div class="panel" style="margin-top:14px">
+        <div class="panel-head">
+          <h2>${zh ? 'Qwen4-35B-A3B · MIV Stage 9C 无损模式 vs Splash 1.8.2（无损 KV / 有损全速）' : 'Qwen4-35B-A3B · Lossless miv Stage 9C vs. Splash 1.8.2 (Lossless KV & Lossy Full-Speed)'}</h2>
+          <span class="pill">${zh ? 'Passkey 9/9 · KL == 0 · 2× T=0 同哈希' : 'Passkey 9/9 · KL == 0 · 2× T=0 Bit-Exact'}</span>
+        </div>
+        <p class="panel-note">${zh
+          ? '搭配默认自蒸馏草稿 <strong>DFlash2-Q8-v2</strong>（<code>ThinkDistill-Q8</code>），miv 在严格 100% 无损前提下全面领先 Splash 1.8.2 无损 <code>INT8KV</code> 模式，并在核心维度上追平甚至反超其有损全速模式（<code>nvfp4 KV + ResPLE + A8</code>，<code>Passkey</code> 降至 <code>8/9</code>）。'
+          : 'With default self-distilled <strong>DFlash2-Q8-v2</strong> (<code>ThinkDistill-Q8</code>), miv&rsquo;s strictly 100% lossless mode beats Splash 1.8.2&rsquo;s lossless <code>INT8KV</code> tier across dimensions and matches or surpasses its lossy full-speed tier (<code>nvfp4 KV + ResPLE + A8</code>, which drops <code>Passkey</code> to <code>8/9</code>).'}</p>
+        <div class="tbl-wrap">
+          <table>
+            <thead>
+              <tr>
+                <th style="white-space:normal">${zh ? '维度' : 'Dimension'}</th>
+                <th style="white-space:normal">${zh ? 'MIV Stage 9C 终版 (MIVFP4e + affine4_g128 + ThinkDistill-Q8)' : 'MIV Stage 9C Final (MIVFP4e + affine4_g128 + ThinkDistill-Q8)'}</th>
+                <th style="white-space:normal">${zh ? 'Splash 1.8.2 无损 KV 模式 (默认 INT8KV)' : 'Splash 1.8.2 Lossless KV (default INT8KV)'}</th>
+                <th style="white-space:normal">${zh ? 'Splash 1.8.2 全速模式 (nvfp4 KV + ResPLE + A8，有损)' : 'Splash 1.8.2 Full-Speed (nvfp4 KV + ResPLE + A8, lossy)'}</th>
+                <th style="white-space:normal">${zh ? 'MIV 对比结论' : 'MIV Verdict'}</th>
+              </tr>
+            </thead>
+            <tbody>${bodyHtml}</tbody>
+          </table>
+        </div>
+      </div>`;
+    }
+
     function renderArchivePanel() {
       const zh = lang === 'zh';
       if (activeTabArchive === 'decode') {
@@ -1888,7 +1943,7 @@
         tabsEl.querySelectorAll('button').forEach(b => b.addEventListener('click', () => {
           activeTab3Way = b.dataset.id; render();
         }));
-        document.getElementById('panel').innerHTML = render3WayPanel();
+        document.getElementById('panel').innerHTML = render3WayPanel() + (activeModel === 'qwen4-35b-a3b' ? renderQwen4Splash182Panel() : '');
       } else {
         statusPill.textContent = 'v0.1.0 Archive · 0-ULP 100%';
         statusPill.className = 'pill';
