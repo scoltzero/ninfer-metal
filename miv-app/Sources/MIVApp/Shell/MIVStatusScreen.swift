@@ -50,6 +50,7 @@ struct MIVServerHero: View {
         if let msg = service.serviceMessage, !msg.isEmpty { return msg }
         if let err = service.healthError, !err.isEmpty { return err }
         if let warn = service.modelTransitionNotice, !warn.isEmpty { return warn }
+        if let warn = service.modelTransitionNotice, !warn.isEmpty { return warn }
         if service.settings.mode == .managed {
             let host = service.settings.bindHost
             let port = String(service.settings.port)

@@ -1973,6 +1973,57 @@ final class ModelLibraryTests: XCTestCase {
         XCTAssertEqual(completeMeta.capability, .needsRepack)
     }
 
+    @MainActor func testMissingEnabledStartupModelIsDisabledAndExcludedFromOverlay() throws {
+        let fm = FileManager.default
+        let suite = UUID().uuidString
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+
+        let existingDir = fm.temporaryDirectory.appendingPathComponent("miv-existing-\(UUID().uuidString)")
+        try fm.createDirectory(at: existingDir, withIntermediateDirectories: true)
+        defer { try? fm.removeItem(at: existingDir) }
+        let missingDir = fm.temporaryDirectory.appendingPathComponent("miv-missing-\(UUID().uuidString)")
+        let tomlFakeDir = "/models/toml-override-\(UUID().uuidString)"
+
+        let service = CoreService(defaults: defaults)
+        var existing = MIVLibraryModel(directory: existingDir.path)
+        existing.enabled = true
+        var missing = MIVLibraryModel(directory: missingDir.path)
+        missing.enabled = true
+        missing.engine = ["max_context": "65536"]
+        var tomlOverride = MIVLibraryModel(directory: tomlFakeDir, sourceID: "toml-variant")
+        tomlOverride.enabled = nil
+
+        try service.saveModel(existing)
+        try service.saveModel(missing)
+        try service.saveModel(tomlOverride)
+
+        // Overlay must force enabled=false on missing enabled model, keep existing enabled=true, and leave nil untouched.
+        let overlayURL = try XCTUnwrap(try service.writeModelOverlay())
+        defer { try? fm.removeItem(at: overlayURL.deletingLastPathComponent()) }
+        let overlayJSON = try XCTUnwrap(JSONSerialization.jsonObject(with: Data(contentsOf: overlayURL)) as? [String: Any])
+        let overlayModels = try XCTUnwrap(overlayJSON["models"] as? [[String: Any]])
+        let byDir = Dictionary(uniqueKeysWithValues: overlayModels.compactMap { rec in
+            (rec["directory"] as? String).map { ($0, rec) }
+        })
+        XCTAssertEqual(byDir[missingDir.path]?["enabled"] as? Bool, false)
+        XCTAssertEqual(byDir[existingDir.path]?["enabled"] as? Bool, true)
+        XCTAssertNil(byDir[tomlFakeDir]?["enabled"])
+
+        // disableMissingStartupModels persists enabled=false on missing entry while preserving its settings and sibling entries.
+        let skipped = service.disableMissingStartupModels()
+        XCTAssertEqual(skipped.map(\.directory), [missingDir.path])
+
+        let restored = CoreService(defaults: defaults)
+        let restoredMissing = try XCTUnwrap(restored.modelLibrary.first(where: { $0.directory == missingDir.path }))
+        let restoredExisting = try XCTUnwrap(restored.modelLibrary.first(where: { $0.directory == existingDir.path }))
+        let restoredTOML = try XCTUnwrap(restored.modelLibrary.first(where: { $0.directory == tomlFakeDir }))
+        XCTAssertEqual(restoredMissing.enabled, false)
+        XCTAssertEqual(restoredMissing.engine["max_context"], "65536")
+        XCTAssertEqual(restoredExisting.enabled, true)
+        XCTAssertNil(restoredTOML.enabled)
+    }
+
     func testLibraryPartitionSeparatesDraftModelsAndHidesBF16() {
         func makeItem(_ name: String) -> MIVLibraryModel {
             MIVLibraryModel(directory: "/models/\(name)")

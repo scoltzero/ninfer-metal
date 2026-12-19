@@ -468,6 +468,7 @@ final class CoreService: ObservableObject {
             if process !== child { try? FileManager.default.removeItem(at: routing.deletingLastPathComponent()) }
         }
         child.environment?["MIV_MODEL_FALLBACK_FILE"] = routing.path
+        let skippedMissingModels = disableMissingStartupModels()
         let overlay = try writeModelOverlay()
         defer {
             if process !== child, let overlay { try? FileManager.default.removeItem(at: overlay.deletingLastPathComponent()) }
@@ -505,7 +506,12 @@ final class CoreService: ObservableObject {
         logText = ""
         logRevision &+= 1
         serviceMessage = nil
-        modelTransitionNotice = nil
+        if !skippedMissingModels.isEmpty {
+            let names = skippedMissingModels.map(\.title).joined(separator: "、")
+            modelTransitionNotice = "已跳过缺失的自启模型（已关闭自启，核心正常启动）：\(names)"
+        } else {
+            modelTransitionNotice = nil
+        }
         hasBoundListener = false
         outputTail = output
         runningRoutingFile = routing

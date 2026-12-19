@@ -14820,6 +14820,143 @@ int main(int argc, char **argv) {
     std::cout << "[serve_e2e] PASS: L1 elastic config, /health hot_cache telemetry, "
                  "separate hot/cold clear & active UMA warm reclaim\n";
 
+    {
+      const std::filesystem::path serve_bin =
+          std::filesystem::path(argv[0]).parent_path() / "ninfer-metal-serve";
+      if (std::filesystem::is_regular_file(serve_bin)) {
+        const std::filesystem::path missing_dir =
+            std::filesystem::temp_directory_path() /
+            "miv_nonexistent_startup_model_e2e";
+        std::error_code ec;
+        std::filesystem::remove_all(missing_dir, ec);
+        const std::filesystem::path log_file =
+            std::filesystem::temp_directory_path() /
+            "miv_startup_missing_model_e2e.log";
+        std::filesystem::remove(log_file, ec);
+
+        // Pick an ephemeral free localhost port.
+        int probe_fd = ::socket(AF_INET, SOCK_STREAM, 0);
+        check(probe_fd >= 0, "startup resilience: socket() failed");
+        sockaddr_in addr{};
+        addr.sin_family = AF_INET;
+        addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+        addr.sin_port = 0;
+        check(::bind(probe_fd, reinterpret_cast<sockaddr *>(&addr),
+                     sizeof(addr)) == 0,
+              "startup resilience: bind(0) failed");
+        socklen_t addr_len = sizeof(addr);
+        check(::getsockname(probe_fd, reinterpret_cast<sockaddr *>(&addr),
+                            &addr_len) == 0,
+              "startup resilience: getsockname() failed");
+        const int free_port = ntohs(addr.sin_port);
+        ::close(probe_fd);
+
+#ifdef __APPLE__
+        char **spawn_env = *_NSGetEnviron();
+#else
+        char **spawn_env = environ;
+#endif
+        // 1) With --allow-empty: server must warn, emit failed LOAD_PROGRESS, and still serve /health.
+        {
+          const std::string bin_s = serve_bin.string();
+          const std::string missing_s = missing_dir.string();
+          const std::string port_s = std::to_string(free_port);
+          std::vector<std::string> args = {
+              bin_s, "--no-default-config", "--allow-empty",
+              "--explicit-providers-only", "--model-dir", missing_s,
+              "--host", "127.0.0.1", "--port", port_s};
+          std::vector<char *> cargv;
+          for (auto &a : args) cargv.push_back(a.data());
+          cargv.push_back(nullptr);
+
+          posix_spawn_file_actions_t fa;
+          ::posix_spawn_file_actions_init(&fa);
+          ::posix_spawn_file_actions_addopen(
+              &fa, STDERR_FILENO, log_file.c_str(),
+              O_WRONLY | O_CREAT | O_TRUNC, 0600);
+          ::posix_spawn_file_actions_addopen(
+              &fa, STDOUT_FILENO, "/dev/null", O_WRONLY, 0600);
+          pid_t pid = -1;
+          const int sp_rc = ::posix_spawn(&pid, bin_s.c_str(), &fa, nullptr,
+                                          cargv.data(), spawn_env);
+          ::posix_spawn_file_actions_destroy(&fa);
+          check(sp_rc == 0 && pid > 0,
+                "startup resilience: posix_spawn(--allow-empty) failed");
+
+          bool healthy = false;
+          httplib::Client hc("127.0.0.1", free_port);
+          hc.set_connection_timeout(1, 0);
+          hc.set_read_timeout(2, 0);
+          for (int i = 0; i < 60; ++i) {
+            int st = 0;
+            if (::waitpid(pid, &st, WNOHANG) == pid) {
+              break;
+            }
+            if (auto res = hc.Get("/health"); res && res->status == 200) {
+              const auto body = nlohmann::json::parse(res->body);
+              check(body.value("status", "") == "ok",
+                    "startup resilience: /health status must be ok");
+              check(body.contains("models") && body["models"].is_array() &&
+                        body["models"].empty(),
+                    "startup resilience: /health models must be empty");
+              healthy = true;
+              break;
+            }
+            std::this_thread::sleep_for(std::chrono::milliseconds(100));
+          }
+          ::kill(pid, SIGTERM);
+          int status = 0;
+          ::waitpid(pid, &status, 0);
+          check(healthy,
+                "startup resilience: --allow-empty must stay alive and serve /health when startup model dir is missing");
+
+          std::ifstream ifs(log_file);
+          std::ostringstream oss;
+          oss << ifs.rdbuf();
+          const std::string log_text = oss.str();
+          check(log_text.find("WARNING: skipping startup model") !=
+                    std::string::npos,
+                "startup resilience: stderr must log WARNING: skipping startup model");
+          check(log_text.find("LOAD_PROGRESS") != std::string::npos &&
+                    log_text.find("\"state\":\"failed\"") != std::string::npos,
+                "startup resilience: stderr must emit failed LOAD_PROGRESS");
+        }
+
+        // 2) Without --allow-empty: server must still fail non-zero on missing model dir.
+        {
+          const std::string bin_s = serve_bin.string();
+          const std::string missing_s = missing_dir.string();
+          std::vector<std::string> args = {
+              bin_s, "--no-default-config", "--explicit-providers-only",
+              "--model-dir", missing_s, "--host", "127.0.0.1",
+              "--port", std::to_string(free_port)};
+          std::vector<char *> cargv;
+          for (auto &a : args) cargv.push_back(a.data());
+          cargv.push_back(nullptr);
+
+          posix_spawn_file_actions_t fa;
+          ::posix_spawn_file_actions_init(&fa);
+          ::posix_spawn_file_actions_addopen(
+              &fa, STDERR_FILENO, "/dev/null", O_WRONLY, 0600);
+          ::posix_spawn_file_actions_addopen(
+              &fa, STDOUT_FILENO, "/dev/null", O_WRONLY, 0600);
+          pid_t pid = -1;
+          const int sp_rc = ::posix_spawn(&pid, bin_s.c_str(), &fa, nullptr,
+                                          cargv.data(), spawn_env);
+          ::posix_spawn_file_actions_destroy(&fa);
+          check(sp_rc == 0 && pid > 0,
+                "startup resilience: posix_spawn(strict) failed");
+          int status = 0;
+          ::waitpid(pid, &status, 0);
+          check(!WIFEXITED(status) || WEXITSTATUS(status) != 0,
+                "startup resilience: strict mode without --allow-empty must exit non-zero");
+        }
+        std::filesystem::remove(log_file, ec);
+        std::cout << "[serve_e2e] PASS: Startup missing-model resilience "
+                     "(--allow-empty warns & serves /health, strict mode fails)\n";
+      }
+    }
+
     if (argc > 2 && std::string_view(argv[2]).size() > 0) {
       const std::filesystem::path mock_bin(argv[2]);
       test_multi_microkernel_parallel_e2e(mock_bin);

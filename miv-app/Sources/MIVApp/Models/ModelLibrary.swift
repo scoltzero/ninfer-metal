@@ -1222,12 +1222,49 @@ extension CoreService {
             .overlay()
     }
 
-    func writeModelOverlay() throws -> URL? {
+    nonisolated static func directoryExistsOnDisk(_ path: String) -> Bool {
+        var isDir: ObjCBool = false
+        return !path.isEmpty && FileManager.default.fileExists(atPath: path, isDirectory: &isDir) && isDir.boolValue
+    }
+
+    @discardableResult
+    func disableMissingStartupModels(
+        directoryExists: (String) -> Bool = CoreService.directoryExistsOnDisk
+    ) -> [MIVLibraryModel] {
+        var skipped: [MIVLibraryModel] = []
+        var updated = modelLibrary
+        for idx in updated.indices where updated[idx].enabled == true {
+            let dir = updated[idx].directory
+            if dir.isEmpty || !directoryExists(dir) {
+                skipped.append(updated[idx])
+                updated[idx].enabled = false
+            }
+        }
+        guard !skipped.isEmpty else { return [] }
+        let encoder = JSONEncoder()
+        encoder.outputFormatting = [.sortedKeys]
+        if let data = try? encoder.encode(updated), defaults.data(forKey: "modelLibrary") != data {
+            defaults.set(data, forKey: "modelLibrary")
+        }
+        modelLibrary = updated
+        return skipped
+    }
+
+    func writeModelOverlay(
+        directoryExists: (String) -> Bool = CoreService.directoryExistsOnDisk
+    ) throws -> URL? {
         guard !modelLibrary.isEmpty || !globalGeneration.isEmpty else { return nil }
         var sanitizedDefaults = globalGeneration
         sanitizedDefaults.removeValue(forKey: "temperature")
         MIVPhaseTemperature.migrateLegacyRoutes(in: &sanitizedDefaults)
-        let contents: [String: Any] = ["models": try modelLibrary.map { try resolvedOverlay(for: $0) },
+        let modelRecords: [[String: Any]] = try modelLibrary.map { entry in
+            var record = try resolvedOverlay(for: entry)
+            if entry.enabled == true && (entry.directory.isEmpty || !directoryExists(entry.directory)) {
+                record["enabled"] = false
+            }
+            return record
+        }
+        let contents: [String: Any] = ["models": modelRecords,
             "defaults": try ModelField.typed(sanitizedDefaults, fields: ModelField.generationAll)]
         let data = try JSONSerialization.data(withJSONObject: contents, options: [.sortedKeys])
         let directory = FileManager.default.temporaryDirectory.appendingPathComponent("MIV-models-" + UUID().uuidString)

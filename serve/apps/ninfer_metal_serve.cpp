@@ -347,47 +347,70 @@ int main(int argc, char **argv) {
               << std::setprecision(2) << budget_gib << " GiB\n";
 
     for (const auto &mcfg : model_configs) {
-      const auto resolved =
-          omlx::m5::serve::resolve_provider(mcfg, registry);
-      std::cerr << "[ninfer-metal-serve] Loading model '" << mcfg.id
-                << "' from " << mcfg.model_dir << " (provider="
-                << resolved.provider_id << ", mode=" << resolved.backend_mode
-                << ", reason=" << resolved.reason
-                << ", max_concurrency=" << mcfg.max_concurrency
-                << ", max_context=" << mcfg.max_context
-                << ", kv_dtype=" << mcfg.kv_dtype << ", spec="
-                << omlx::m5::serve::spec_backend_name(mcfg.spec_backend,
-                                                      mcfg.spec_backend_auto);
-      if (!mcfg.lora_adapter.empty()) {
-        std::cerr << ", lora=" << mcfg.lora_adapter << " (" << mcfg.lora_mode
-                  << ")";
+      try {
+        const auto resolved =
+            omlx::m5::serve::resolve_provider(mcfg, registry);
+        std::cerr << "[ninfer-metal-serve] Loading model '" << mcfg.id
+                  << "' from " << mcfg.model_dir << " (provider="
+                  << resolved.provider_id << ", mode=" << resolved.backend_mode
+                  << ", reason=" << resolved.reason
+                  << ", max_concurrency=" << mcfg.max_concurrency
+                  << ", max_context=" << mcfg.max_context
+                  << ", kv_dtype=" << mcfg.kv_dtype << ", spec="
+                  << omlx::m5::serve::spec_backend_name(mcfg.spec_backend,
+                                                        mcfg.spec_backend_auto);
+        if (!mcfg.lora_adapter.empty()) {
+          std::cerr << ", lora=" << mcfg.lora_adapter << " (" << mcfg.lora_mode
+                    << ")";
+        }
+        if (mcfg.kv_accel_mode != omlx::m5::KvAccelMode::off) {
+          std::cerr << ", kv_accel="
+                    << omlx::m5::kv_accel_mode_to_string(mcfg.kv_accel_mode);
+        }
+        if (mcfg.rope_scaling_mode != omlx::m5::RopeScalingMode::off) {
+          std::cerr << ", rope_scaling="
+                    << omlx::m5::rope_scaling_mode_to_string(
+                           mcfg.rope_scaling_mode);
+        }
+        std::cerr << ")...\n";
+        auto effective_mcfg = mcfg;
+        if (!effective_mcfg.prefix_cache_gb_explicit &&
+            config.prefix_cache_gb.has_value() && model_configs.size() > 1) {
+          effective_mcfg.prefix_cache_gb =
+              host->resolve_effective_prefix_cache_gb(effective_mcfg,
+                                                      model_configs);
+        }
+        auto inst = host->load_model(effective_mcfg, registry,
+                                     model_configs.size());
+        std::cerr << "[ninfer-metal-serve] Ready: '" << inst->id
+                  << "' (provider=" << inst->provider_id
+                  << ", mode=" << inst->backend_mode
+                  << ", template=" << inst->chat_template->metadata().source_name
+                  << ", eos_ids="
+                  << inst->chat_template->metadata().eos_token_ids.size()
+                  << ")\n";
+      } catch (const std::exception &ex) {
+        if (!config.allow_empty) {
+          throw;
+        }
+        std::cerr << "[ninfer-metal-serve] WARNING: skipping startup model '"
+                  << mcfg.id << "' (" << mcfg.model_dir
+                  << "): " << ex.what() << '\n';
+        nlohmann::json failed_payload = {
+            {"id", mcfg.id},
+            {"alias", mcfg.api_alias},
+            {"state", "failed"},
+            {"phase", "failed"},
+            {"bytes_done", 0},
+            {"bytes_total", 0},
+            {"progress", 0.0},
+            {"bytes_per_second", 0.0},
+            {"error", ex.what()},
+        };
+        std::cerr << "[ninfer-metal-serve] LOAD_PROGRESS "
+                  << failed_payload.dump() << '\n'
+                  << std::flush;
       }
-      if (mcfg.kv_accel_mode != omlx::m5::KvAccelMode::off) {
-        std::cerr << ", kv_accel="
-                  << omlx::m5::kv_accel_mode_to_string(mcfg.kv_accel_mode);
-      }
-      if (mcfg.rope_scaling_mode != omlx::m5::RopeScalingMode::off) {
-        std::cerr << ", rope_scaling="
-                  << omlx::m5::rope_scaling_mode_to_string(
-                         mcfg.rope_scaling_mode);
-      }
-      std::cerr << ")...\n";
-      auto effective_mcfg = mcfg;
-      if (!effective_mcfg.prefix_cache_gb_explicit &&
-          config.prefix_cache_gb.has_value() && model_configs.size() > 1) {
-        effective_mcfg.prefix_cache_gb =
-            host->resolve_effective_prefix_cache_gb(effective_mcfg,
-                                                    model_configs);
-      }
-      auto inst = host->load_model(effective_mcfg, registry,
-                                   model_configs.size());
-      std::cerr << "[ninfer-metal-serve] Ready: '" << inst->id
-                << "' (provider=" << inst->provider_id
-                << ", mode=" << inst->backend_mode
-                << ", template=" << inst->chat_template->metadata().source_name
-                << ", eos_ids="
-                << inst->chat_template->metadata().eos_token_ids.size()
-                << ")\n";
     }
 
     if (config.idle_timeout_seconds > 0) {

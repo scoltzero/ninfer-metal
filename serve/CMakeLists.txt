@@ -256,7 +256,8 @@ target_link_libraries(
   omlx_m5_core_runtime)
 add_dependencies(
   omlx_m5_serve_e2e
-  omlx_m5_mock_spi_provider)
+  omlx_m5_mock_spi_provider
+  ninfer-metal-serve)
 add_test(
   NAME omlx_m5_serve_e2e
   COMMAND
