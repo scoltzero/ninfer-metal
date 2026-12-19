@@ -256,6 +256,32 @@ jobs:
           if [[ "${{ inputs.draft_release }}" == "true" ]]; then
             DRAFT_FLAG="--draft"
           fi
+          NOTES_FILE="dist/release-assets/release-notes.md"
+          python3 - "${TAG}" "${NOTES_FILE}" <<'PY'
+          import re, sys
+          from pathlib import Path
+
+          tag, out_path = sys.argv[1], Path(sys.argv[2])
+          default_note = (
+              f"Pure Metal 4 / NAX `ninfer-metal` core release `{tag}` "
+              f"(codename `${{ steps.meta.outputs.codename }}`, "
+              f"semver `${{ steps.meta.outputs.semver }}`, `core_abi: 1`, `protocol_version: 2`). "
+              "Zero MLX runtime or Homebrew dependencies."
+          )
+          cl = Path("CHANGELOG.md")
+          if cl.is_file():
+              text = cl.read_text(encoding="utf-8")
+              m = re.search(rf"^## \[{re.escape(tag)}\].*?$", text, re.MULTILINE)
+              if m:
+                  start = m.start()
+                  next_m = re.search(r"^## \[", text[m.end():], re.MULTILINE)
+                  end = m.end() + next_m.start() if next_m else len(text)
+                  section = text[start:end].strip()
+                  if section:
+                      out_path.write_text(section + "\n", encoding="utf-8")
+                      raise SystemExit(0)
+          out_path.write_text(default_note + "\n", encoding="utf-8")
+          PY
           if gh release view "${TAG}" --repo "${GITHUB_REPOSITORY}" >/dev/null 2>&1; then
             gh release upload "${TAG}" \
               "${{ steps.package.outputs.tarball }}" \
@@ -263,6 +289,10 @@ jobs:
               dist/release-assets/provider.json \
               dist/release-assets/latest.json \
               --repo "${GITHUB_REPOSITORY}" --clobber
+            gh release edit "${TAG}" \
+              --repo "${GITHUB_REPOSITORY}" \
+              --title "MIV ${TAG}" \
+              --notes-file "${NOTES_FILE}"
           else
             LATEST_FLAG="--latest"
             if [[ "${{ inputs.draft_release }}" == "true" ]]; then
@@ -276,6 +306,6 @@ jobs:
               ${DRAFT_FLAG} \
               ${LATEST_FLAG} \
               --repo "${GITHUB_REPOSITORY}" \
-              --title "ninfer-metal ${TAG} (${{ steps.meta.outputs.codename }})" \
-              --notes "Pure Metal 4 / NAX \`ninfer-metal\` core release \`${TAG}\` (codename \`${{ steps.meta.outputs.codename }}\`, semver \`${{ steps.meta.outputs.semver }}\`, \`core_abi: 1\`, \`protocol_version: 2\`). Zero MLX runtime or Homebrew dependencies."
+              --title "MIV ${TAG}" \
+              --notes-file "${NOTES_FILE}"
           fi
