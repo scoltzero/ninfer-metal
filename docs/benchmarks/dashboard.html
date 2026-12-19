@@ -21,6 +21,10 @@
       --slate: #2563eb;
       --slate-bg: #eff6ff;
       --slate-bd: #93c5fd;
+      --sky: #38bdf8;
+      --sky-strong: #0284c7;
+      --sky-bg: #f0f9ff;
+      --sky-bd: #7dd3fc;
       --taupe: #ea580c;
       --taupe-bg: #fff7ed;
       --taupe-bd: #fdba74;
@@ -48,6 +52,10 @@
       --slate: #3b82f6;
       --slate-bg: rgba(59, 130, 246, 0.14);
       --slate-bd: rgba(59, 130, 246, 0.32);
+      --sky: #38bdf8;
+      --sky-strong: #7dd3fc;
+      --sky-bg: rgba(56, 189, 248, 0.14);
+      --sky-bd: rgba(56, 189, 248, 0.35);
       --taupe: #f97316;
       --taupe-bg: rgba(249, 115, 22, 0.14);
       --taupe-bd: rgba(249, 115, 22, 0.32);
@@ -293,6 +301,7 @@
           "rec_conc": "B = 1–4",
           "miv_spec": "MIVFP4e + DFlash2-MIVFP4",
           "splash_format_label": "MLX-MXFP4 + DFlash2",
+          "splash_version": "1.7.7",
           "prefill_points": [
             "≤512",
             "4K",
@@ -654,6 +663,7 @@
           "rec_conc": "B = 1–4",
           "miv_spec": "MIVFP4e-P3 + DFlash2-Q8",
           "splash_format_label": "oQ4e + DFlash2",
+          "splash_version": "1.7.7",
           "prefill_points": [
             "≤512",
             "4K",
@@ -995,7 +1005,8 @@
           "arch_zh": "Arch-3b · GDN + QSA + 4-Stream HC + PLE (35B-A3B, 256×8, H=2048)",
           "rec_conc": "B = 1–4 (Batch 8)",
           "miv_spec": "MIVFP4e + DFlash2-Q8-v2",
-          "splash_format_label": "MLX-MXFP4 + DFlash2",
+          "splash_format_label": "MLX-4bit + incoai-DF2 (nvfp4+ResPLE+A8, lossy 8/9)",
+          "splash_version": "1.8.2",
           "prefill_points": [
             "≤512",
             "4K",
@@ -1068,58 +1079,58 @@
             "splash": [
               {
                 "len": "≤512",
-                "ttft_ms": 93.5,
-                "prefill_tps": 5641.75,
-                "peak_uma_gib": 31.35,
+                "ttft_ms": 74.78,
+                "prefill_tps": 7047.4,
+                "peak_uma_gib": 34.12,
                 "status": "ok"
               },
               {
                 "len": "4K",
-                "ttft_ms": 422.0,
-                "prefill_tps": 9211.05,
-                "peak_uma_gib": 31.51,
+                "ttft_ms": 329.33,
+                "prefill_tps": 11804.35,
+                "peak_uma_gib": 34.22,
                 "status": "ok"
               },
               {
                 "len": "16K",
-                "ttft_ms": 1831.78,
-                "prefill_tps": 8829.9,
-                "peak_uma_gib": 32.14,
+                "ttft_ms": 1468.03,
+                "prefill_tps": 11018.15,
+                "peak_uma_gib": 34.68,
                 "status": "ok"
               },
               {
                 "len": "32K",
-                "ttft_ms": 3815.28,
-                "prefill_tps": 8533.7,
-                "peak_uma_gib": 33.21,
-                "status": "ok"
-              },
-              {
-                "len": "64K",
-                "ttft_ms": 7945.7,
-                "prefill_tps": 8221.65,
+                "ttft_ms": 3081.94,
+                "prefill_tps": 10564.3,
                 "peak_uma_gib": 35.31,
                 "status": "ok"
               },
               {
-                "len": "70K",
-                "ttft_ms": 8730.71,
-                "prefill_tps": 8186.2,
-                "peak_uma_gib": 37.62,
+                "len": "64K",
+                "ttft_ms": 6450.9,
+                "prefill_tps": 10126.8,
+                "peak_uma_gib": 36.48,
                 "status": "ok"
               },
               {
+                "len": "70K",
+                "ttft_ms": null,
+                "prefill_tps": null,
+                "peak_uma_gib": null,
+                "status": "not_measured"
+              },
+              {
                 "len": "128K",
-                "ttft_ms": 16673.1,
-                "prefill_tps": 7848.75,
-                "peak_uma_gib": 40.41,
+                "ttft_ms": 13719.99,
+                "prefill_tps": 9538.05,
+                "peak_uma_gib": 38.18,
                 "status": "ok"
               },
               {
                 "len": "256K",
-                "ttft_ms": 35533.76,
-                "prefill_tps": 7371.45,
-                "peak_uma_gib": 45.93,
+                "ttft_ms": 29397.86,
+                "prefill_tps": 8910.0,
+                "peak_uma_gib": 41.33,
                 "status": "ok"
               }
             ],
@@ -1192,10 +1203,10 @@
                 "samples": 8
               },
               "splash": {
-                "decode_tps": 383.06,
+                "decode_tps": 427.02,
                 "al": null,
-                "ttft_ms": 855.9,
-                "format_tag": "MLX-MXFP4 + DFlash2",
+                "ttft_ms": 679.91,
+                "format_tag": "MLX-4bit + incoai-DF2 (nvfp4+ResPLE+A8)",
                 "samples": 8
               },
               "omlx": {
@@ -1217,12 +1228,12 @@
                 "samples": 6
               },
               "splash": {
-                "think_tps": 235.33,
-                "answer_tps": 264.62,
-                "overall_tps": 246.88,
+                "think_tps": 288.92,
+                "answer_tps": 307.14,
+                "overall_tps": 292.25,
                 "al": null,
-                "max_gap_ms": 20.64,
-                "format_tag": "MLX-MXFP4 + DFlash2",
+                "max_gap_ms": 19.32,
+                "format_tag": "MLX-4bit + incoai-DF2 (nvfp4+ResPLE+A8)",
                 "samples": 6
               },
               "omlx": {
@@ -1248,15 +1259,15 @@
                 "format_tag": "MIVFP4e + DFlash2-Q8-v2"
               },
               "splash": {
-                "followup_ttft_p50_ms": 172.24,
-                "followup_ttft_p95_ms": 2438.3,
+                "followup_ttft_p50_ms": 142.66,
+                "followup_ttft_p95_ms": 1959.13,
                 "l3_hit_pct": 90.9,
-                "recomputed_tok_turn": 994.0,
-                "max_gap_ms": 95.48,
-                "tpot_p95_ms": 73.88,
-                "wall_time_s": 18.3,
-                "tool_json_pass": "9/11",
-                "format_tag": "MLX-MXFP4 + DFlash2"
+                "recomputed_tok_turn": 985.0,
+                "max_gap_ms": 75.85,
+                "tpot_p95_ms": 75.85,
+                "wall_time_s": 15.8,
+                "tool_json_pass": "10/11",
+                "format_tag": "MLX-4bit + incoai-DF2 (nvfp4+ResPLE+A8)"
               },
               "omlx": {
                 "followup_ttft_p50_ms": 214.39,
@@ -1278,8 +1289,8 @@
               },
               "splash": {
                 "ar_tps": null,
-                "spec_tps": 285.25,
-                "format_tag": "MLX-MXFP4 + DFlash2"
+                "spec_tps": 307.4,
+                "format_tag": "MLX-4bit + incoai-DF2 (nvfp4+ResPLE+A8)"
               },
               "omlx": {
                 "ar_tps": 181.75,
@@ -1305,18 +1316,18 @@
               "b8_e2e_tps": 129.97
             },
             "splash": {
-              "peak_uma_gib": 60.25,
-              "b1_decode_tps": 248.95,
-              "rec_b_per_stream_tps": 109.95,
-              "rec_b_agg_decode_tps": 201.02,
-              "rec_b_e2e_tps": 171.73,
+              "peak_uma_gib": 51.05,
+              "b1_decode_tps": 321.83,
+              "rec_b_per_stream_tps": 128.19,
+              "rec_b_agg_decode_tps": 249.27,
+              "rec_b_e2e_tps": 213.46,
               "ppl_delta": "—",
-              "niah": "9/9",
-              "tool_json_pass": "9/11",
+              "niah": "8/9",
+              "tool_json_pass": "10/11",
               "rec_b": 4,
-              "b8_per_stream_tps": 82.03,
-              "b8_agg_decode_tps": 194.85,
-              "b8_e2e_tps": 180.27
+              "b8_per_stream_tps": 94.38,
+              "b8_agg_decode_tps": 243.6,
+              "b8_e2e_tps": 225.44
             },
             "omlx": {
               "peak_uma_gib": 69.97,
@@ -1401,6 +1412,21 @@
     let activeTab3Way = 'prefill_ladder';
     let activeTabArchive = 'decode';
 
+    function splashColorVar(m) {
+      return m && m.splash_version === '1.8.2' ? '--sky' : '--slate';
+    }
+
+    function splashEngLabel(m) {
+      const zh = lang === 'zh';
+      if (m && m.splash_version === '1.8.2') {
+        return zh
+          ? 'Splash 1.8.2 · 全速模式 (nvfp4+ResPLE+A8, 8/9)'
+          : 'Splash 1.8.2 · Full-Speed (nvfp4+ResPLE+A8, 8/9)';
+      }
+      const e = BENCHMARK_DATA.engines.find(x => x.key === 'splash');
+      return zh ? e.zh : e.en;
+    }
+
     function applyTheme() {
       document.documentElement.setAttribute('data-theme', theme);
       document.getElementById('themeBtn').textContent = theme === 'dark' ? 'Light' : 'Dark';
@@ -1478,15 +1504,16 @@
           </text>`;
       } else {
         [...BENCHMARK_DATA.engines].reverse().forEach(eng => {
+          const engColor = eng.key === 'splash' ? splashColorVar(model) : eng.color;
           const pts = model.prefill[eng.key]
             .map((d, i) => (d.prefill_tps !== null ? `${xPos(i).toFixed(1)},${yPos(d.prefill_tps).toFixed(1)}` : null))
             .filter(Boolean);
           if (pts.length > 1) {
-            seriesSvg += `<polyline fill="none" stroke="var(${eng.color})" stroke-width="${eng.key === 'miv' ? '2.8' : '2.2'}" points="${pts.join(' ')}" />`;
+            seriesSvg += `<polyline fill="none" stroke="var(${engColor})" stroke-width="${eng.key === 'miv' ? '2.8' : '2.2'}" points="${pts.join(' ')}" />`;
           }
           model.prefill[eng.key].forEach((d, i) => {
             if (d.prefill_tps !== null) {
-              seriesSvg += `<circle cx="${xPos(i).toFixed(1)}" cy="${yPos(d.prefill_tps).toFixed(1)}" r="4" fill="var(${eng.color})" stroke="var(--card)" stroke-width="1.4" />`;
+              seriesSvg += `<circle cx="${xPos(i).toFixed(1)}" cy="${yPos(d.prefill_tps).toFixed(1)}" r="4" fill="var(${engColor})" stroke="var(--card)" stroke-width="1.4" />`;
             }
           });
         });
@@ -1505,7 +1532,10 @@
       const zh = lang === 'zh';
       const m = BENCHMARK_DATA.models[activeModel];
       const points = m.prefill_points || PREFILL_POINTS_256K;
+      const isSpl182 = m.splash_version === '1.8.2';
+      const splColor = splashColorVar(m);
       const engLabel = k => {
+        if (k === 'splash') return splashEngLabel(m);
         const e = BENCHMARK_DATA.engines.find(x => x.key === k);
         return zh ? e.zh : e.en;
       };
@@ -1515,14 +1545,19 @@
           const mv = m.prefill.miv[i], sp = m.prefill.splash[i], om = m.prefill.omlx[i];
           const fmtCell = (obj, field, u = '') => {
             if (obj && obj.status === 'oom_or_exceeded') return `<td class="tbd" style="color:var(--amber)">${zh ? '超限 / OOM' : 'Cap / OOM'}</td>`;
+            if (obj && obj.status === 'not_measured') return `<td class="tbd">—</td>`;
             const v = obj ? obj[field] : null;
             return v === null || v === undefined ? `<td class="tbd">${I18N[lang].tbd}</td>` : `<td class="num">${v}${u}</td>`;
           };
           const spPrefillCell = sp && sp.status === 'oom_or_exceeded'
             ? `<td class="tbd" style="color:var(--amber)">${zh ? '超限 / OOM' : 'Cap / OOM'}</td>`
-            : (sp.prefill_tps === null
-              ? `<td class="tbd">${I18N[lang].tbd}</td>`
-              : `<td class="num">${sp.prefill_tps} tok/s <span class="bar-sub">(GGUF ~${(sp.prefill_tps * 1.08).toFixed(0)})</span></td>`);
+            : (sp && sp.status === 'not_measured'
+              ? `<td class="tbd">—</td>`
+              : (sp.prefill_tps === null
+                ? `<td class="tbd">${I18N[lang].tbd}</td>`
+                : (isSpl182
+                  ? `<td class="num">${sp.prefill_tps} tok/s</td>`
+                  : `<td class="num">${sp.prefill_tps} tok/s <span class="bar-sub">(GGUF ~${(sp.prefill_tps * 1.08).toFixed(0)})</span></td>`)));
           return `<tr>
             <td><strong>${len}</strong>${len === '70K' ? ` <span class="badge">${zh ? '64K 越界点' : 'Post-64K'}</span>` : ''}${len === '512K' ? ` <span class="badge">512K</span>` : ''}</td>
             ${fmtCell(mv, 'prefill_tps', ' tok/s')}${fmtCell(mv, 'ttft_ms', ' ms')}
@@ -1546,8 +1581,8 @@
                   <th>${zh ? '上下文' : 'Context'}</th>
                   <th style="text-align:right">miv (MIVFP4e) tok/s</th>
                   <th style="text-align:right">miv TTFT</th>
-                  <th style="text-align:right">Splash (MLX/GGUF) tok/s</th>
-                  <th style="text-align:right">Splash TTFT</th>
+                  <th style="text-align:right">${isSpl182 ? 'Splash 1.8.2 tok/s' : 'Splash (MLX/GGUF) tok/s'}</th>
+                  <th style="text-align:right">${isSpl182 ? 'Splash 1.8.2 TTFT' : 'Splash TTFT'}</th>
                   <th style="text-align:right">oMLX (oQ4e) tok/s</th>
                   <th style="text-align:right">oMLX TTFT</th>
                   <th style="text-align:right">miv Peak UMA</th>
@@ -1580,7 +1615,7 @@
             <div class="panel-head"><h2>W1 · ${zh ? '写代码 & 数学公式（Harness 实测）' : 'Coding & Mathematical Formulas (Harness)'}</h2><span class="pill neutral">Decode tok/s</span></div>
             <p class="panel-note">${zh ? '高结构化代码与 LaTeX 数学公式生成，检验真实解码速度与冷启动延迟。' : 'Structured code & LaTeX formula generation measuring live decode speed and latency.'}</p>
             ${barRow(engLabel('miv'), `${m.miv_spec}`, w1.miv.decode_tps, maxW1, ' tok/s', '--pine', w1.miv.ttft_ms ? `TTFT ${w1.miv.ttft_ms}ms` : I18N[lang].tbd)}
-            ${barRow(engLabel('splash'), `${w1.splash.format_tag || m.splash_format_label}${oq4Est(w1.splash.decode_tps)}`, w1.splash.decode_tps, maxW1, ' tok/s', '--slate', w1.splash.ttft_ms ? `TTFT ${w1.splash.ttft_ms}ms` : I18N[lang].tbd)}
+            ${barRow(engLabel('splash'), `${w1.splash.format_tag || m.splash_format_label}${oq4Est(w1.splash.decode_tps)}`, w1.splash.decode_tps, maxW1, ' tok/s', splColor, w1.splash.ttft_ms ? `TTFT ${w1.splash.ttft_ms}ms` : I18N[lang].tbd)}
             ${barRow(engLabel('omlx'), `oQ4e`, w1.omlx.decode_tps, maxW1, ' tok/s', '--taupe', w1.omlx.ttft_ms ? `TTFT ${w1.omlx.ttft_ms}ms` : I18N[lang].tbd)}
           </div>
 
@@ -1588,7 +1623,7 @@
             <div class="panel-head"><h2>W2 · ${zh ? '深度思考链路 (Thinking ON, temp=0.6)' : 'Long Thinking Chain (Thinking ON, temp=0.6)'}</h2><span class="pill neutral">&lt;think&gt; vs Answer</span></div>
             <p class="panel-note">${zh ? '区分高熵思考段 (&lt;think&gt;) 与正文输出段速率，并监控 max_gap_ms 卡顿。' : 'Splits high-entropy <think> tokens vs final answer tokens alongside max_gap_ms jitter.'}</p>
             ${barRow(`${engLabel('miv')} · <think>`, `Overall: ${fmtNum(w2.miv.overall_tps, ' tok/s')} · Answer: ${fmtNum(w2.miv.answer_tps, ' tok/s')} · Gap: ${fmtNum(w2.miv.max_gap_ms, ' ms', 0)}`, w2.miv.think_tps, maxW2, ' tok/s', '--pine', `Ans ${fmtNum(w2.miv.answer_tps)}`)}
-            ${barRow(`${engLabel('splash')} · <think>`, `Overall: ${fmtNum(w2.splash.overall_tps, ' tok/s')} · Answer: ${fmtNum(w2.splash.answer_tps, ' tok/s')}${oq4Est(w2.splash.think_tps)} · Gap: ${fmtNum(w2.splash.max_gap_ms, ' ms', 0)}`, w2.splash.think_tps, maxW2, ' tok/s', '--slate', `Ans ${fmtNum(w2.splash.answer_tps)}`)}
+            ${barRow(`${engLabel('splash')} · <think>`, `Overall: ${fmtNum(w2.splash.overall_tps, ' tok/s')} · Answer: ${fmtNum(w2.splash.answer_tps, ' tok/s')}${oq4Est(w2.splash.think_tps)} · Gap: ${fmtNum(w2.splash.max_gap_ms, ' ms', 0)}`, w2.splash.think_tps, maxW2, ' tok/s', splColor, `Ans ${fmtNum(w2.splash.answer_tps)}`)}
             ${barRow(`${engLabel('omlx')} · <think>`, `Overall: ${fmtNum(w2.omlx.overall_tps, ' tok/s')} · Answer: ${fmtNum(w2.omlx.answer_tps, ' tok/s')} · Gap: ${fmtNum(w2.omlx.max_gap_ms, ' ms', 0)}`, w2.omlx.think_tps, maxW2, ' tok/s', '--taupe', `Ans ${fmtNum(w2.omlx.answer_tps)}`)}
           </div>
 
@@ -1596,16 +1631,16 @@
             <div class="panel-head"><h2>W4 · ${zh ? '理论基线 (temp=0.0, 不开思考 · Spec)' : 'Deterministic Baseline (temp=0.0, No-Think · Spec)'}</h2><span class="pill neutral">Spec Decode</span></div>
             <p class="panel-note">${zh ? '关闭采样随机性与思考链路，测试引擎与投机解码的纯净理论上限。' : 'Zero-temperature non-thinking baseline isolating pure kernel + speculative ceiling.'}</p>
             ${barRow(engLabel('miv'), m.miv_spec, w4.miv.spec_tps, maxW4, ' tok/s', '--pine', `AR ${fmtNum(w4.miv.ar_tps)}`)}
-            ${barRow(engLabel('splash'), `${w4.splash.format_tag || m.splash_format_label}${oq4Est(w4.splash.spec_tps)}`, w4.splash.spec_tps, maxW4, ' tok/s', '--slate', splashArBadge)}
+            ${barRow(engLabel('splash'), `${w4.splash.format_tag || m.splash_format_label}${oq4Est(w4.splash.spec_tps)}`, w4.splash.spec_tps, maxW4, ' tok/s', splColor, splashArBadge)}
             ${barRow(engLabel('omlx'), 'oQ4e', w4.omlx.spec_tps, maxW4, ' tok/s', '--taupe', `AR ${fmtNum(w4.omlx.ar_tps)}`)}
             ${activeModel === 'qwen38-27b' ? `<p class="panel-note" style="margin-top:2px">${zh ? '注：W4 开放式续写受随机 uuid4 触发“复述抄写 (~374–409)”与“新生成 (~180–215)”双峰分叉（miv 1 抄 3 新 = 202.3 vs Splash 2 抄 2 新 = 291.4）；受控 W4_SPLIT 实测：16K 新写 215.7 &gt; Splash 215.1，4K 新写 233.7，4K 复述 351.4–385.3 tok/s。' : 'Note: Open-ended W4 uuid4 prompts fork between verbatim copy (~374–409 tok/s) and novel generation (~180–215 tok/s) across quant formats (miv WI9.6 landed 1-copy/3-novel = 202.3 vs Splash 2-copy/2-novel = 291.4; controlled W4_SPLIT: 16K novel 215.7 > Splash 215.1, 4K novel 233.7, 4K copy 351.4–385.3 tok/s).'}</p>` : ''}
           </div>
 
           <div class="panel">
             <div class="panel-head"><h2>W4 · ${zh ? '理论基线 (temp=0.0, 不开思考 · 纯 AR)' : 'Deterministic Baseline (temp=0.0, No-Think · Pure AR)'}</h2><span class="pill neutral">Pure AR Bandwidth</span></div>
-            <p class="panel-note">${zh ? '无投机草稿纯自回归吞吐，直接反映 Apple10 活跃字节带宽利用率（Splash 1.7.7 固定绑定 DFlash2，无纯 AR 模式）。' : 'Unassisted autoregressive decode reflecting Apple10 active-byte bandwidth attainment (Splash 1.7.7 always pairs with DFlash2).'}</p>
+            <p class="panel-note">${zh ? '无投机草稿纯自回归吞吐，直接反映 Apple10 活跃字节带宽利用率（Splash 1.7.7 / 1.8.2 固定绑定 DFlash2，无纯 AR 模式）。' : 'Unassisted autoregressive decode reflecting Apple10 active-byte bandwidth attainment (Splash 1.7.7 / 1.8.2 always pairs with DFlash2).'}</p>
             ${barRow(engLabel('miv'), 'MIVFP4e Pure AR', w4.miv.ar_tps, maxW4, ' tok/s', '--pine', '')}
-            ${barRow(engLabel('splash'), w4.splash.format_tag || m.splash_format_label, w4.splash.ar_tps, maxW4, ' tok/s', '--slate', w4.splash.spec_tps !== null ? (zh ? '仅 DFlash2' : 'DFlash2-only') : '')}
+            ${barRow(engLabel('splash'), w4.splash.format_tag || m.splash_format_label, w4.splash.ar_tps, maxW4, ' tok/s', splColor, w4.splash.spec_tps !== null ? (zh ? '仅 DFlash2' : 'DFlash2-only') : '')}
             ${barRow(engLabel('omlx'), 'oQ4e Pure AR', w4.omlx.ar_tps, maxW4, ' tok/s', '--taupe', '')}
           </div>
         </div>`;
@@ -1615,9 +1650,11 @@
         const w3 = m.workloads.w3_claudecode;
         const rows = BENCHMARK_DATA.engines.map(eng => {
           const r = w3[eng.key];
+          const dotColor = eng.key === 'splash' ? splColor : eng.color;
+          const label = eng.key === 'splash' ? splashEngLabel(m) : (zh ? eng.zh : eng.en);
           const c = (v, u = '', d = 1) => v === null ? `<td class="tbd">${I18N[lang].tbd}</td>` : `<td class="num">${Number(v).toFixed(d)}${u}</td>`;
           return `<tr>
-            <td><span class="dot" style="background:var(${eng.color});margin-right:6px"></span><strong>${zh ? eng.zh : eng.en}</strong></td>
+            <td><span class="dot" style="background:var(${dotColor});margin-right:6px"></span><strong>${label}</strong></td>
             ${c(r.followup_ttft_p50_ms, ' ms', 1)}
             ${c(r.followup_ttft_p95_ms, ' ms', 1)}
             ${c(r.l3_hit_pct, '%', 1)}
@@ -1659,9 +1696,11 @@
       const maxAgg = Math.max(300, cu.miv.rec_b_agg_decode_tps || 0, cu.splash.rec_b_agg_decode_tps || 0, cu.omlx.rec_b_agg_decode_tps || 0) * 1.15;
       const qualRows = BENCHMARK_DATA.engines.map(eng => {
         const r = cu[eng.key];
+        const dotColor = eng.key === 'splash' ? splColor : eng.color;
+        const label = eng.key === 'splash' ? splashEngLabel(m) : (zh ? eng.zh : eng.en);
         const cell = v => v === null ? `<td class="tbd">${I18N[lang].tbd}</td>` : `<td class="num">${v}</td>`;
         return `<tr>
-          <td><span class="dot" style="background:var(${eng.color});margin-right:6px"></span><strong>${zh ? eng.zh : eng.en}</strong></td>
+          <td><span class="dot" style="background:var(${dotColor});margin-right:6px"></span><strong>${label}</strong></td>
           ${cell(r.peak_uma_gib !== null ? `${r.peak_uma_gib} GiB` : null)}
           ${cell(r.rec_b_per_stream_tps !== null ? `${r.rec_b_per_stream_tps} tok/s` : null)}
           ${cell(r.rec_b_agg_decode_tps !== null ? `${r.rec_b_agg_decode_tps} tok/s` : null)}
@@ -1676,14 +1715,14 @@
         <div class="panel">
           <div class="panel-head"><h2>${zh ? '峰值物理统一内存 (Peak UMA · 越低越好)' : 'Peak Physical Unified Memory (Peak UMA · Lower = Better)'}</h2><span class="pill neutral">GiB (phys_footprint)</span></div>
           ${barRow(engLabel('miv'), m.miv_spec, cu.miv.peak_uma_gib, maxUma, ' GiB', '--pine', '')}
-          ${barRow(engLabel('splash'), m.splash_format_label, cu.splash.peak_uma_gib, maxUma, ' GiB', '--slate', '')}
+          ${barRow(engLabel('splash'), m.splash_format_label, cu.splash.peak_uma_gib, maxUma, ' GiB', splColor, '')}
           ${barRow(engLabel('omlx'), 'oQ4e', cu.omlx.peak_uma_gib, maxUma, ' GiB', '--taupe', '')}
         </div>
         <div class="panel">
           <div class="panel-head"><h2>${zh ? `推荐并发纯解码合计吞吐 (B=${cu.rec_b})` : `Aggregate Pure Decode @ Rec. Concurrency (B=${cu.rec_b})`}</h2><span class="pill neutral">Decoupled Decode</span></div>
           <p class="panel-note">${zh ? '纯解码并发窗口（剔除冷预填 TTFT），与含预填 E2E 严格分列。' : 'Pure concurrent decode window excluding cold prefill TTFT (reported separately from E2E).'}</p>
           ${barRow(engLabel('miv'), `Per-stream: ${fmtNum(cu.miv.rec_b_per_stream_tps, ' tok/s')}`, cu.miv.rec_b_agg_decode_tps, maxAgg, ' tok/s', '--pine', `E2E ${fmtNum(cu.miv.rec_b_e2e_tps)}`)}
-          ${barRow(engLabel('splash'), `Per-stream: ${fmtNum(cu.splash.rec_b_per_stream_tps, ' tok/s')}`, cu.splash.rec_b_agg_decode_tps, maxAgg, ' tok/s', '--slate', `E2E ${fmtNum(cu.splash.rec_b_e2e_tps)}`)}
+          ${barRow(engLabel('splash'), `Per-stream: ${fmtNum(cu.splash.rec_b_per_stream_tps, ' tok/s')}`, cu.splash.rec_b_agg_decode_tps, maxAgg, ' tok/s', splColor, `E2E ${fmtNum(cu.splash.rec_b_e2e_tps)}`)}
           ${barRow(engLabel('omlx'), `Per-stream: ${fmtNum(cu.omlx.rec_b_per_stream_tps, ' tok/s')}`, cu.omlx.rec_b_agg_decode_tps, maxAgg, ' tok/s', '--taupe', `E2E ${fmtNum(cu.omlx.rec_b_e2e_tps)}`)}
         </div>
       </div>
@@ -1909,7 +1948,10 @@
         }));
 
         legendEl.innerHTML = `<div class="legend">
-          ${BENCHMARK_DATA.engines.map(e => `<span class="legend-item"><span class="dot" style="background:var(${e.color})"></span>${zh ? e.zh : e.en}</span>`).join('')}
+          <span class="legend-item"><span class="dot" style="background:var(--pine)"></span>ninfer-metal (miv) · MIVFP4e</span>
+          <span class="legend-item"><span class="dot" style="background:var(--slate)"></span>${zh ? 'Splash 1.7.7 · MLX' : 'Splash 1.7.7 · MLX'}</span>
+          <span class="legend-item"><span class="dot" style="background:var(--sky);border:1px solid var(--sky-strong)"></span>${zh ? 'Splash 1.8.2 · 全速模式 (Qwen4)' : 'Splash 1.8.2 · Full-Speed (Qwen4)'}</span>
+          <span class="legend-item"><span class="dot" style="background:var(--taupe)"></span>oMLX v0.8.5 · oQ4e</span>
           <span class="legend-meta">${zh ? m.arch_zh : m.arch_en} · ${zh ? '推荐并发' : 'Rec.'} ${m.rec_conc}</span>
         </div>`;
 

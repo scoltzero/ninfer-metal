@@ -4,13 +4,15 @@
   <text x="24" y="50" font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Text', 'Inter', 'Helvetica Neue', Arial, sans-serif" font-size="11" fill="#334155">Apple M5 Ultra (80-GPU Apple10 NAX · 256 GiB) · Coherent corpus + unique nonce · Dashed line: Splash GGUF +8% ref. est.</text>
   <line x1="24" y1="62" x2="936" y2="62" stroke="#cbd5e1" stroke-width="1"/>
   <rect x="24" y="72" width="11" height="11" rx="2.5" fill="#059669"/>
-  <text x="40" y="81.5" font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Text', 'Inter', 'Helvetica Neue', Arial, sans-serif" font-size="10.8" font-weight="600" fill="#0f172a">ninfer-metal (miv) · MIVFP4e</text>
-  <rect x="220" y="72" width="11" height="11" rx="2.5" fill="#2563eb"/>
-  <text x="236" y="81.5" font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Text', 'Inter', 'Helvetica Neue', Arial, sans-serif" font-size="10.8" font-weight="600" fill="#0f172a">Splash 1.7.7 · MLX</text>
-  <line x1="366" y1="77.5" x2="386" y2="77.5" stroke="#2563eb" stroke-width="1.8" stroke-dasharray="4 3"/>
-  <text x="392" y="81.5" font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Text', 'Inter', 'Helvetica Neue', Arial, sans-serif" font-size="10.5" fill="#64748b">Splash GGUF (+8% est.)</text>
-  <rect x="536" y="72" width="11" height="11" rx="2.5" fill="#ea580c" stroke="#c2410c" stroke-width="0.8"/>
-  <text x="552" y="81.5" font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Text', 'Inter', 'Helvetica Neue', Arial, sans-serif" font-size="10.8" font-weight="600" fill="#0f172a">oMLX v0.8.5 · oQ4e</text>
+  <text x="40" y="81.5" font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Text', 'Inter', 'Helvetica Neue', Arial, sans-serif" font-size="10.5" font-weight="600" fill="#0f172a">ninfer-metal (miv) · MIVFP4e</text>
+  <rect x="218" y="72" width="11" height="11" rx="2.5" fill="#2563eb"/>
+  <text x="234" y="81.5" font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Text', 'Inter', 'Helvetica Neue', Arial, sans-serif" font-size="10.5" font-weight="600" fill="#0f172a">Splash 1.7.7 · MLX</text>
+  <rect x="354" y="72" width="11" height="11" rx="2.5" fill="#38bdf8" stroke="#0284c7" stroke-width="0.9"/>
+  <text x="370" y="81.5" font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Text', 'Inter', 'Helvetica Neue', Arial, sans-serif" font-size="10.5" font-weight="600" fill="#0f172a">Splash 1.8.2 (Qwen4)</text>
+  <line x1="514" y1="77.5" x2="534" y2="77.5" stroke="#2563eb" stroke-width="1.8" stroke-dasharray="4 3"/>
+  <text x="540" y="81.5" font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Text', 'Inter', 'Helvetica Neue', Arial, sans-serif" font-size="10.2" fill="#64748b">Splash 1.7.7 GGUF (+8% est.)</text>
+  <rect x="714" y="72" width="11" height="11" rx="2.5" fill="#ea580c" stroke="#c2410c" stroke-width="0.8"/>
+  <text x="730" y="81.5" font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Text', 'Inter', 'Helvetica Neue', Arial, sans-serif" font-size="10.5" font-weight="600" fill="#0f172a">oMLX v0.8.5 · oQ4e</text>
   <rect x="24" y="98" width="294" height="268" rx="8" fill="#ffffff" stroke="#cbd5e1" stroke-width="1"/>
   <text x="36" y="118" font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Text', 'Inter', 'Helvetica Neue', Arial, sans-serif" font-size="12" font-weight="600" fill="#0f172a">Qwen3.8-27B (512K)</text>
   <line x1="68" y1="336.0" x2="306" y2="336.0" stroke="#cbd5e1" stroke-width="0.9"/>
@@ -131,7 +133,6 @@
   <text x="856.0" y="350" text-anchor="middle" font-family="'SF Mono', ui-monospace, SFMono-Regular, Menlo, monospace" font-size="8.2" font-weight="700" fill="#047857">70K</text>
   <text x="890.0" y="350" text-anchor="middle" font-family="'SF Mono', ui-monospace, SFMono-Regular, Menlo, monospace" font-size="8.2" font-weight="500" fill="#64748b">128K</text>
   <text x="924.0" y="350" text-anchor="middle" font-family="'SF Mono', ui-monospace, SFMono-Regular, Menlo, monospace" font-size="8.2" font-weight="500" fill="#64748b">256K</text>
-  <polyline fill="none" stroke="#2563eb" stroke-opacity="0.55" stroke-width="1.4" stroke-dasharray="3.5 3" points="686.0,253.1 720.0,200.7 754.0,206.3 788.0,210.7 822.0,215.2 856.0,215.8 890.0,220.7 924.0,227.7"/>
   <polyline fill="none" stroke="#ea580c" stroke-width="2.1" points="686.0,275.2 720.0,188.2 754.0,174.8 788.0,183.0 822.0,186.8 856.0,188.0 890.0,191.3 924.0,205.1"/>
   <circle cx="686.0" cy="275.2" r="3.2" fill="#ea580c" stroke="#ffffff" stroke-width="1.1"/>
   <circle cx="720.0" cy="188.2" r="3.2" fill="#ea580c" stroke="#ffffff" stroke-width="1.1"/>
@@ -141,15 +142,14 @@
   <circle cx="856.0" cy="188.0" r="3.2" fill="#ea580c" stroke="#ffffff" stroke-width="1.1"/>
   <circle cx="890.0" cy="191.3" r="3.2" fill="#ea580c" stroke="#ffffff" stroke-width="1.1"/>
   <circle cx="924.0" cy="205.1" r="3.2" fill="#ea580c" stroke="#ffffff" stroke-width="1.1"/>
-  <polyline fill="none" stroke="#2563eb" stroke-width="2.2" points="686.0,259.3 720.0,210.7 754.0,215.9 788.0,219.9 822.0,224.2 856.0,224.7 890.0,229.3 924.0,235.7"/>
-  <circle cx="686.0" cy="259.3" r="3.2" fill="#2563eb" stroke="#ffffff" stroke-width="1.1"/>
-  <circle cx="720.0" cy="210.7" r="3.2" fill="#2563eb" stroke="#ffffff" stroke-width="1.1"/>
-  <circle cx="754.0" cy="215.9" r="3.2" fill="#2563eb" stroke="#ffffff" stroke-width="1.1"/>
-  <circle cx="788.0" cy="219.9" r="3.2" fill="#2563eb" stroke="#ffffff" stroke-width="1.1"/>
-  <circle cx="822.0" cy="224.2" r="3.2" fill="#2563eb" stroke="#ffffff" stroke-width="1.1"/>
-  <circle cx="856.0" cy="224.7" r="3.2" fill="#2563eb" stroke="#ffffff" stroke-width="1.1"/>
-  <circle cx="890.0" cy="229.3" r="3.2" fill="#2563eb" stroke="#ffffff" stroke-width="1.1"/>
-  <circle cx="924.0" cy="235.7" r="3.2" fill="#2563eb" stroke="#ffffff" stroke-width="1.1"/>
+  <polyline fill="none" stroke="#38bdf8" stroke-width="2.2" points="686.0,240.2 720.0,175.5 754.0,186.2 788.0,192.3 822.0,198.3 890.0,206.3 924.0,214.8"/>
+  <circle cx="686.0" cy="240.2" r="3.2" fill="#38bdf8" stroke="#0284c7" stroke-width="1.1"/>
+  <circle cx="720.0" cy="175.5" r="3.2" fill="#38bdf8" stroke="#0284c7" stroke-width="1.1"/>
+  <circle cx="754.0" cy="186.2" r="3.2" fill="#38bdf8" stroke="#0284c7" stroke-width="1.1"/>
+  <circle cx="788.0" cy="192.3" r="3.2" fill="#38bdf8" stroke="#0284c7" stroke-width="1.1"/>
+  <circle cx="822.0" cy="198.3" r="3.2" fill="#38bdf8" stroke="#0284c7" stroke-width="1.1"/>
+  <circle cx="890.0" cy="206.3" r="3.2" fill="#38bdf8" stroke="#0284c7" stroke-width="1.1"/>
+  <circle cx="924.0" cy="214.8" r="3.2" fill="#38bdf8" stroke="#0284c7" stroke-width="1.1"/>
   <polyline fill="none" stroke="#059669" stroke-width="2.6" points="686.0,243.0 720.0,169.4 754.0,176.1 788.0,179.2 822.0,185.0 856.0,187.7 890.0,189.2 924.0,198.0"/>
   <circle cx="686.0" cy="243.0" r="3.2" fill="#059669" stroke="#ffffff" stroke-width="1.1"/>
   <circle cx="720.0" cy="169.4" r="3.2" fill="#059669" stroke="#ffffff" stroke-width="1.1"/>
