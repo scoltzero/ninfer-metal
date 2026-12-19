@@ -5715,7 +5715,7 @@ LoadOptions to_load_options(const ModelServeConfig &model_cfg) {
   case SpeculativeBackend::dflash2:
     if (opts.speculative.draft_tokens > kMaxDFlash2DraftTokens) {
       throw std::invalid_argument(
-          "DFlash2 requires draft_tokens in [0, 7] (0 = auto)");
+          "DFlash2 requires draft_tokens in [0, 15] (0 = auto)");
     }
     break;
   case SpeculativeBackend::mtp:

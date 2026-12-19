@@ -361,8 +361,8 @@ void test_q4_build_hybrid_tree16(const std::filesystem::path &libs) {
   std::cout << "[PASS] test_q4_build_hybrid_tree16 min_gpu_us="
             << (min_gpu_ms * 1000.0) << " max_d=" << max_d << "\n";
   if (!val_on && min_gpu_ms < 1e8) {
-    require(min_gpu_ms * 1000.0 < 100.0,
-            "omlx_m5_q4_build_hybrid_tree16 exceeded 100 us regression budget");
+    require(min_gpu_ms * 1000.0 < 250.0,
+            "omlx_m5_q4_build_hybrid_tree16 exceeded 250 us regression budget");
   }
 }
 

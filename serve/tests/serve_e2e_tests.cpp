@@ -5927,7 +5927,7 @@ void test_kv_accel_config_spi_http_and_metrics(
           << "actkv_adaptive_budget = true\n"
           << "actkv_lrfu_decay = 0.95\n"
           << "kvmem_disk_path = \"~/kvmem-global\"\n"
-          << "kvmem_disk_gb = 32.0\n"
+          << "kvmem_disk_gb = 4.0\n"
           << "kvmem_recall_top_pages = 16\n"
           << "rope_scaling_mode = \"off\"\n"
           << "rope_yarn_factor = 0.0\n"
@@ -5947,7 +5947,7 @@ void test_kv_accel_config_spi_http_and_metrics(
           << "actkv_adaptive_budget = false\n"
           << "actkv_lrfu_decay = 0.85\n"
           << "kvmem_disk_path = \"~/kvmem-custom\"\n"
-          << "kvmem_disk_gb = 12.5\n"
+          << "kvmem_disk_gb = 1.5\n"
           << "kvmem_recall_top_pages = 24\n"
           << "rope_scaling_mode = \"dynamic_yarn\"\n"
           << "rope_yarn_factor = 4.0\n"
@@ -5984,7 +5984,7 @@ void test_kv_accel_config_spi_http_and_metrics(
                 std::fabs(m_cus.actkv_lrfu_decay - 0.85) < 1e-9 &&
                 m_cus.kvmem_disk_path ==
                     (fake_home / "kvmem-custom").string() &&
-                std::fabs(m_cus.kvmem_disk_gb - 12.5) < 1e-9 &&
+                std::fabs(m_cus.kvmem_disk_gb - 1.5) < 1e-9 &&
                 m_cus.kvmem_recall_top_pages == 24U &&
                 m_cus.rope_scaling_mode == RopeScalingMode::dynamic_yarn &&
                 std::fabs(m_cus.rope_yarn_factor - 4.0) < 1e-9 &&
@@ -6001,7 +6001,7 @@ void test_kv_accel_config_spi_http_and_metrics(
                 lo.actkv_sink_pages == 4U && !lo.actkv_adaptive_budget &&
                 std::fabs(lo.actkv_lrfu_decay - 0.85F) < 1e-6F &&
                 lo.kvmem_disk_path == (fake_home / "kvmem-custom").string() &&
-                std::fabs(lo.kvmem_disk_gb - 12.5) < 1e-9 &&
+                std::fabs(lo.kvmem_disk_gb - 1.5) < 1e-9 &&
                 lo.kvmem_recall_top_pages == 24U &&
                 lo.rope_scaling_mode == RopeScalingMode::dynamic_yarn &&
                 std::fabs(lo.rope_yarn_factor - 4.0) < 1e-9 &&
@@ -6016,7 +6016,7 @@ void test_kv_accel_config_spi_http_and_metrics(
     //     still takes precedence over global env!
     ::setenv("NINFER_KV_ACCEL_MODE", "actkv_lite", 1);
     ::setenv("NINFER_ACTKV_BUDGET_TOKENS", "8192", 1);
-    ::setenv("NINFER_KVMEM_DISK_GB", "64.0", 1);
+    ::setenv("NINFER_KVMEM_DISK_GB", "6.0", 1);
     ::setenv("NINFER_ROPE_SCALING_MODE", "static_yarn", 1);
     ::setenv("NINFER_ROPE_YARN_FACTOR", "2.0", 1);
     ::setenv("NINFER_ROPE_YARN_ORIGINAL_MAX_POSITION_EMBEDDINGS", "131072", 1);
@@ -6031,7 +6031,7 @@ void test_kv_accel_config_spi_http_and_metrics(
         if (m.id == "m-inherit") {
           check(m.kv_accel_mode == KvAccelMode::actkv_lite &&
                     m.actkv_budget_tokens == 8192U &&
-                    std::fabs(m.kvmem_disk_gb - 64.0) < 1e-9 &&
+                    std::fabs(m.kvmem_disk_gb - 6.0) < 1e-9 &&
                     m.rope_scaling_mode == RopeScalingMode::static_yarn &&
                     std::fabs(m.rope_yarn_factor - 2.0) < 1e-9 &&
                     m.rope_yarn_original_max_position_embeddings == 131072U &&
@@ -6042,7 +6042,7 @@ void test_kv_accel_config_spi_http_and_metrics(
         } else if (m.id == "m-custom") {
           check(m.kv_accel_mode == KvAccelMode::kvmem_actkv &&
                     m.actkv_budget_tokens == 16384U &&
-                    std::fabs(m.kvmem_disk_gb - 12.5) < 1e-9 &&
+                    std::fabs(m.kvmem_disk_gb - 1.5) < 1e-9 &&
                     m.rope_scaling_mode == RopeScalingMode::dynamic_yarn &&
                     std::fabs(m.rope_yarn_factor - 4.0) < 1e-9 &&
                     m.rope_yarn_original_max_position_embeddings == 262144U &&
@@ -6073,7 +6073,7 @@ void test_kv_accel_config_spi_http_and_metrics(
             "actkv_adaptive_budget": true,
             "actkv_lrfu_decay": 0.9,
             "kvmem_disk_path": "~/kvmem-app",
-            "kvmem_disk_gb": 48,
+            "kvmem_disk_gb": 3.5,
             "kvmem_recall_top_pages": 20,
             "rope_scaling_mode": "dynamic_yarn",
             "rope_yarn_factor": 0,
@@ -6104,7 +6104,7 @@ void test_kv_accel_config_spi_http_and_metrics(
           "--kvmem-disk-path",
           "~/kvmem-cli",
           "--kvmem-disk-gb",
-          "20.0",
+          "2.5",
           "--kvmem-recall-top-pages",
           "10",
           "--rope-scaling-mode",
@@ -6131,7 +6131,7 @@ void test_kv_accel_config_spi_http_and_metrics(
                     m.actkv_sink_pages == 5U && !m.actkv_adaptive_budget &&
                     std::fabs(m.actkv_lrfu_decay - 0.8) < 1e-9 &&
                     m.kvmem_disk_path == (fake_home / "kvmem-cli").string() &&
-                    std::fabs(m.kvmem_disk_gb - 20.0) < 1e-9 &&
+                    std::fabs(m.kvmem_disk_gb - 2.5) < 1e-9 &&
                     m.kvmem_recall_top_pages == 10U &&
                     m.rope_scaling_mode == RopeScalingMode::static_yarn &&
                     std::fabs(m.rope_yarn_factor - 3.0) < 1e-9 &&
@@ -6148,7 +6148,7 @@ void test_kv_accel_config_spi_http_and_metrics(
                     m.actkv_sink_pages == 3U && m.actkv_adaptive_budget &&
                     std::fabs(m.actkv_lrfu_decay - 0.9) < 1e-9 &&
                     m.kvmem_disk_path == (fake_home / "kvmem-app").string() &&
-                    std::fabs(m.kvmem_disk_gb - 48.0) < 1e-9 &&
+                    std::fabs(m.kvmem_disk_gb - 3.5) < 1e-9 &&
                     m.kvmem_recall_top_pages == 20U &&
                     m.rope_scaling_mode == RopeScalingMode::dynamic_yarn &&
                     std::fabs(m.rope_yarn_factor) < 1e-9 &&
@@ -6182,7 +6182,7 @@ void test_kv_accel_config_spi_http_and_metrics(
       check(models.size() == 1 &&
                 models[0].kv_accel_mode == KvAccelMode::kvmem_actkv &&
                 models[0].actkv_budget_tokens == 24576U &&
-                std::fabs(models[0].kvmem_disk_gb - 64.0) < 1e-9 &&
+                std::fabs(models[0].kvmem_disk_gb - 6.0) < 1e-9 &&
                 models[0].rope_scaling_mode == RopeScalingMode::dynamic_yarn &&
                 std::fabs(models[0].rope_yarn_factor - 2.0) < 1e-9,
             "override-only [models.\"single-m\"] failed to beat env while inheriting unset env fields");
