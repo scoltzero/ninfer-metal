@@ -834,133 +834,164 @@ struct MIVSupportedDownloadGroup: Identifiable, Equatable, Sendable {
 }
 
 enum MIVSupportedDownloadCatalog {
-    static let models: [MIVSupportedDownloadGroup] = [
-        MIVSupportedDownloadGroup(
-            id: "qwen4-35b-a3b",
-            title: "Qwen4-35B-A3B",
-            subtitle: "35B-A3B · GDN + QSA + 4-Stream HC + PLE · 推荐并发 B=1–4",
-            items: [
-                MIVSupportedDownloadItem(
-                    id: "qwen4-35b-mivfp4e",
-                    label: "MIVFP4e",
-                    repoId: "scoltzero/Qwen4-35B-A3B-MIVFP4e",
-                    badge: "推荐",
-                    detail: "3 文件解耦（model 19.36 + mtp 0.46 + engram q6 16.69 GiB）",
-                    kind: .mivfp4e
-                ),
-                MIVSupportedDownloadItem(
-                    id: "qwen4-35b-bf16",
-                    label: "BF16",
-                    repoId: "Qwen/Qwen4-35B-A3B",
-                    badge: "原版",
-                    detail: "官方 BF16 权重（用于本地 encoder/ 编码）",
-                    kind: .bf16
-                ),
-                MIVSupportedDownloadItem(
-                    id: "qwen4-35b-draft-q8-v1",
-                    label: "DFlash2-Q8 v1",
-                    repoId: "scoltzero/Qwen4-35B-A3B-MIVFP4e-DFlash2-Q8-v1",
-                    badge: "推荐 · 代码/并发",
-                    detail: "incoai 源 · W1 AL +4.8% · W4 +37% · B=4 +4.7%",
-                    kind: .draft
-                ),
-                MIVSupportedDownloadItem(
-                    id: "qwen4-35b-draft-q8-v2",
-                    label: "DFlash2-Q8 v2",
-                    repoId: "scoltzero/Qwen4-35B-A3B-MIVFP4e-DFlash2-Q8-v2",
-                    badge: "推荐 · Thinking",
-                    detail: "ThinkDistill 自蒸馏 · W2_SEEDED AL +4.4%",
-                    kind: .draft
-                ),
-                MIVSupportedDownloadItem(
-                    id: "qwen4-35b-draft-bf16-v1",
-                    label: "DFlash2 BF16 v1",
-                    repoId: "incoai/Qwen4-35B-A3B-DFlash2",
-                    badge: "草稿原版",
-                    detail: "v1 对应 BF16 源权重",
-                    kind: .draft
-                ),
-                MIVSupportedDownloadItem(
-                    id: "qwen4-35b-draft-bf16-v2",
-                    label: "DFlash2 BF16 v2",
-                    repoId: "scoltzero/Qwen4-35B-A3B-DFlash2-v2",
-                    badge: "草稿母本",
-                    detail: "v2 自蒸馏 BF16 母本",
-                    kind: .draft
-                )
-            ]
-        ),
-        MIVSupportedDownloadGroup(
-            id: "qwen38-27b",
-            title: "Qwen3.8-27B",
-            subtitle: "27B Dense · 3:1 GDN + GQA · 512K/1M YaRN · 推荐并发 B=1–4",
-            items: [
-                MIVSupportedDownloadItem(
-                    id: "qwen38-27b-mivfp4e",
-                    label: "MIVFP4e",
-                    repoId: "scoltzero/Qwen3.8-27B-MIVFP4e",
-                    badge: "推荐",
-                    detail: "15.24 GiB · 含无损 VLM 视觉塔",
-                    kind: .mivfp4e
-                ),
-                MIVSupportedDownloadItem(
-                    id: "qwen38-27b-bf16",
-                    label: "BF16",
-                    repoId: "Qwen/Qwen3.8-27B",
-                    badge: "原版",
-                    detail: "官方 BF16 权重（用于本地 encoder/ 编码）",
-                    kind: .bf16
-                ),
-                MIVSupportedDownloadItem(
-                    id: "qwen38-27b-draft-mivfp4",
-                    label: "DFlash2-MIVFP4",
-                    repoId: "scoltzero/Qwen3.8-27B-MIVFP4e-DFlash2-MIVFP4",
-                    badge: "推荐",
-                    detail: "配套 4-bit 加速草稿",
-                    kind: .draft
-                ),
-                MIVSupportedDownloadItem(
-                    id: "qwen38-27b-draft-bf16",
-                    label: "DFlash2 BF16",
-                    repoId: "z-lab/Qwen3.8-27B-DFlash2",
-                    badge: "草稿原版",
-                    detail: "z-lab 上游 BF16 草稿源权重",
-                    kind: .draft
-                )
-            ]
-        ),
-        MIVSupportedDownloadGroup(
-            id: "qwen38-flash-next",
-            title: "Qwen3.8-Flash-Next",
-            subtitle: "180B-A6.04B · GDN + QSA + 4-Stream HC + PLE · 推荐并发 B=1–2",
-            items: [
-                MIVSupportedDownloadItem(
-                    id: "qwen38-fn-mivfp4e",
-                    label: "MIVFP4e",
-                    repoId: nil,
-                    badge: "即将上线",
-                    detail: "暂未发布公开 HF 镜像，请从 BF16 通过 encoder/ 本地编码",
-                    kind: .mivfp4e
-                ),
-                MIVSupportedDownloadItem(
-                    id: "qwen38-fn-bf16",
-                    label: "BF16",
-                    repoId: "Qwen/Qwen3.8-Flash-Next",
-                    badge: "原版",
-                    detail: "官方 BF16 权重（用于本地 P3v2 编码）",
-                    kind: .bf16
-                ),
-                MIVSupportedDownloadItem(
-                    id: "qwen38-fn-draft-bf16",
-                    label: "DFlash2 BF16",
-                    repoId: "incoai/Qwen3.8-Flash-Next-DFlash2",
-                    badge: "草稿原版",
-                    detail: "incoai 上游 BF16 草稿源权重",
-                    kind: .draft
-                )
-            ]
-        )
-    ]
+    static var models: [MIVSupportedDownloadGroup] {
+        [
+            MIVSupportedDownloadGroup(
+                id: "qwen4-35b-a3b",
+                title: "Qwen4-35B-A3B",
+                subtitle: String(localized: "downloads.supported.qwen4.subtitle",
+                                 defaultValue: "35B-A3B · GDN + QSA + 4-Stream HC + PLE · Recommended B=1–4"),
+                items: [
+                    MIVSupportedDownloadItem(
+                        id: "qwen4-35b-mivfp4e",
+                        label: "MIVFP4e",
+                        repoId: "scoltzero/Qwen4-35B-A3B-MIVFP4e",
+                        badge: String(localized: "downloads.supported.badge.recommended",
+                                      defaultValue: "Recommended"),
+                        detail: String(localized: "downloads.supported.qwen4.mivfp4e.detail",
+                                       defaultValue: "3-file split (model 19.36 + mtp 0.46 + engram q6 16.69 GiB)"),
+                        kind: .mivfp4e
+                    ),
+                    MIVSupportedDownloadItem(
+                        id: "qwen4-35b-bf16",
+                        label: "BF16",
+                        repoId: "Qwen/Qwen4-35B-A3B",
+                        badge: String(localized: "downloads.supported.badge.original",
+                                      defaultValue: "Original"),
+                        detail: String(localized: "downloads.supported.bf16.detail",
+                                       defaultValue: "Official BF16 weights (for local encoder/ conversion)"),
+                        kind: .bf16
+                    ),
+                    MIVSupportedDownloadItem(
+                        id: "qwen4-35b-draft-q8-v1",
+                        label: "DFlash2-Q8 v1",
+                        repoId: "scoltzero/Qwen4-35B-A3B-MIVFP4e-DFlash2-Q8-v1",
+                        badge: String(localized: "downloads.supported.badge.v1",
+                                      defaultValue: "Recommended · Code/Batch"),
+                        detail: String(localized: "downloads.supported.qwen4.v1.detail",
+                                       defaultValue: "incoai source · W1 AL +4.8% · W4 +37% · B=4 +4.7%"),
+                        kind: .draft
+                    ),
+                    MIVSupportedDownloadItem(
+                        id: "qwen4-35b-draft-q8-v2",
+                        label: "DFlash2-Q8 v2",
+                        repoId: "scoltzero/Qwen4-35B-A3B-MIVFP4e-DFlash2-Q8-v2",
+                        badge: String(localized: "downloads.supported.badge.v2",
+                                      defaultValue: "Recommended · Thinking"),
+                        detail: String(localized: "downloads.supported.qwen4.v2.detail",
+                                       defaultValue: "ThinkDistill self-distilled · W2_SEEDED AL +4.4%"),
+                        kind: .draft
+                    ),
+                    MIVSupportedDownloadItem(
+                        id: "qwen4-35b-draft-bf16-v1",
+                        label: "DFlash2 BF16 v1",
+                        repoId: "incoai/Qwen4-35B-A3B-DFlash2",
+                        badge: String(localized: "downloads.supported.badge.draft_base",
+                                      defaultValue: "Draft Source"),
+                        detail: String(localized: "downloads.supported.qwen4.bf16_v1.detail",
+                                       defaultValue: "BF16 source weights for v1"),
+                        kind: .draft
+                    ),
+                    MIVSupportedDownloadItem(
+                        id: "qwen4-35b-draft-bf16-v2",
+                        label: "DFlash2 BF16 v2",
+                        repoId: "scoltzero/Qwen4-35B-A3B-DFlash2-v2",
+                        badge: String(localized: "downloads.supported.badge.draft_master",
+                                      defaultValue: "Draft Master"),
+                        detail: String(localized: "downloads.supported.qwen4.bf16_v2.detail",
+                                       defaultValue: "Self-distilled BF16 master for v2"),
+                        kind: .draft
+                    )
+                ]
+            ),
+            MIVSupportedDownloadGroup(
+                id: "qwen38-27b",
+                title: "Qwen3.8-27B",
+                subtitle: String(localized: "downloads.supported.qwen38_27b.subtitle",
+                                 defaultValue: "27B Dense · 3:1 GDN + GQA · 512K/1M YaRN · Recommended B=1–4"),
+                items: [
+                    MIVSupportedDownloadItem(
+                        id: "qwen38-27b-mivfp4e",
+                        label: "MIVFP4e",
+                        repoId: "scoltzero/Qwen3.8-27B-MIVFP4e",
+                        badge: String(localized: "downloads.supported.badge.recommended",
+                                      defaultValue: "Recommended"),
+                        detail: String(localized: "downloads.supported.qwen38_27b.mivfp4e.detail",
+                                       defaultValue: "15.24 GiB · includes lossless VLM vision tower"),
+                        kind: .mivfp4e
+                    ),
+                    MIVSupportedDownloadItem(
+                        id: "qwen38-27b-bf16",
+                        label: "BF16",
+                        repoId: "Qwen/Qwen3.8-27B",
+                        badge: String(localized: "downloads.supported.badge.original",
+                                      defaultValue: "Original"),
+                        detail: String(localized: "downloads.supported.bf16.detail",
+                                       defaultValue: "Official BF16 weights (for local encoder/ conversion)"),
+                        kind: .bf16
+                    ),
+                    MIVSupportedDownloadItem(
+                        id: "qwen38-27b-draft-mivfp4",
+                        label: "DFlash2-MIVFP4",
+                        repoId: "scoltzero/Qwen3.8-27B-MIVFP4e-DFlash2-MIVFP4",
+                        badge: String(localized: "downloads.supported.badge.recommended",
+                                      defaultValue: "Recommended"),
+                        detail: String(localized: "downloads.supported.qwen38_27b.draft.detail",
+                                       defaultValue: "Companion 4-bit speculative draft"),
+                        kind: .draft
+                    ),
+                    MIVSupportedDownloadItem(
+                        id: "qwen38-27b-draft-bf16",
+                        label: "DFlash2 BF16",
+                        repoId: "z-lab/Qwen3.8-27B-DFlash2",
+                        badge: String(localized: "downloads.supported.badge.draft_base",
+                                      defaultValue: "Draft Source"),
+                        detail: String(localized: "downloads.supported.qwen38_27b.draft_bf16.detail",
+                                       defaultValue: "Upstream z-lab BF16 draft weights"),
+                        kind: .draft
+                    )
+                ]
+            ),
+            MIVSupportedDownloadGroup(
+                id: "qwen38-flash-next",
+                title: "Qwen3.8-Flash-Next",
+                subtitle: String(localized: "downloads.supported.qwen38_fn.subtitle",
+                                 defaultValue: "180B-A6.04B · GDN + QSA + 4-Stream HC + PLE · Recommended B=1–2"),
+                items: [
+                    MIVSupportedDownloadItem(
+                        id: "qwen38-fn-mivfp4e",
+                        label: "MIVFP4e",
+                        repoId: nil,
+                        badge: String(localized: "downloads.supported.badge.coming_soon",
+                                      defaultValue: "Coming Soon"),
+                        detail: String(localized: "downloads.supported.qwen38_fn.mivfp4e.detail",
+                                       defaultValue: "Public HF mirror not yet published; encode locally from BF16 via encoder/"),
+                        kind: .mivfp4e
+                    ),
+                    MIVSupportedDownloadItem(
+                        id: "qwen38-fn-bf16",
+                        label: "BF16",
+                        repoId: "Qwen/Qwen3.8-Flash-Next",
+                        badge: String(localized: "downloads.supported.badge.original",
+                                      defaultValue: "Original"),
+                        detail: String(localized: "downloads.supported.qwen38_fn.bf16.detail",
+                                       defaultValue: "Official BF16 weights (for local P3v2 encoding)"),
+                        kind: .bf16
+                    ),
+                    MIVSupportedDownloadItem(
+                        id: "qwen38-fn-draft-bf16",
+                        label: "DFlash2 BF16",
+                        repoId: "incoai/Qwen3.8-Flash-Next-DFlash2",
+                        badge: String(localized: "downloads.supported.badge.draft_base",
+                                      defaultValue: "Draft Source"),
+                        detail: String(localized: "downloads.supported.qwen38_fn.draft_bf16.detail",
+                                       defaultValue: "Upstream incoai BF16 draft weights"),
+                        kind: .draft
+                    )
+                ]
+            )
+        ]
+    }
 }
 
 private struct SupportedModelsCatalogSection: View {
