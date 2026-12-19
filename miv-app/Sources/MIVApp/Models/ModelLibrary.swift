@@ -40,6 +40,12 @@ struct MIVEngramArtifactCandidate: Equatable, Sendable, Identifiable {
     }
 }
 
+struct MIVModelLibraryPartition {
+    let mainModels: [MIVLibraryModel]
+    let draftModels: [MIVLibraryModel]
+    let hiddenBF16Count: Int
+}
+
 struct MIVModelMetadata: Equatable, Sendable {
     var sizeBytes: Int64 = 0
     var modelType: String = "llm" // llm, vlm, embedding, audio, draft
@@ -1127,11 +1133,62 @@ extension CoreService {
         return (nil, false)
     }
 
+    nonisolated static func isDraftModel(_ item: MIVLibraryModel, meta: MIVModelMetadata) -> Bool {
+        if meta.isDraft || meta.modelType == "draft" { return true }
+        let dirName = URL(fileURLWithPath: item.directory).lastPathComponent.lowercased()
+        return item.title.lowercased().contains("dflash")
+            || dirName.contains("dflash")
+            || meta.weightFormat.lowercased().contains("dflash")
+    }
+
+    nonisolated static func isBF16Model(_ item: MIVLibraryModel, meta: MIVModelMetadata) -> Bool {
+        if isDraftModel(item, meta: meta) { return false }
+        let fmt = meta.weightFormat.trimmingCharacters(in: .whitespacesAndNewlines).uppercased()
+        if fmt == "BF16" { return true }
+        let isQuantized = fmt.contains("MIVFP4")
+            || fmt.contains("MXFP4")
+            || fmt.contains("NVFP4")
+            || fmt.contains("FP8")
+            || fmt.hasPrefix("OQ")
+            || fmt.contains("AWQ")
+            || fmt.contains("GPTQ")
+            || fmt.contains("GGUF")
+        if isQuantized { return false }
+        let dirName = URL(fileURLWithPath: item.directory).lastPathComponent.lowercased()
+        return dirName.contains("bf16") || item.title.lowercased().contains("bf16")
+    }
+
+    nonisolated static func partitionLibraryRows(
+        _ rows: [MIVLibraryModel],
+        metadata: (MIVLibraryModel) -> MIVModelMetadata
+    ) -> MIVModelLibraryPartition {
+        var mainModels: [MIVLibraryModel] = []
+        var draftModels: [MIVLibraryModel] = []
+        var hiddenBF16Count = 0
+        for item in rows {
+            let meta = metadata(item)
+            if isDraftModel(item, meta: meta) {
+                draftModels.append(item)
+            } else if isBF16Model(item, meta: meta) {
+                hiddenBF16Count += 1
+            } else {
+                mainModels.append(item)
+            }
+        }
+        return MIVModelLibraryPartition(
+            mainModels: mainModels,
+            draftModels: draftModels,
+            hiddenBF16Count: hiddenBF16Count
+        )
+    }
+
+    func partitionedLibraryRows() -> MIVModelLibraryPartition {
+        Self.partitionLibraryRows(libraryRows) { metadata(for: $0) }
+    }
+
     var discoveredDraftModels: [MIVLibraryModel] {
         libraryRows.filter { item in
-            let meta = metadata(for: item)
-            let lower = item.title.lowercased()
-            return meta.isDraft || lower.contains("dflash")
+            Self.isDraftModel(item, meta: metadata(for: item))
         }
     }
 

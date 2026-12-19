@@ -49,6 +49,7 @@ struct MIVServerHero: View {
     private var subtitleText: String {
         if let msg = service.serviceMessage, !msg.isEmpty { return msg }
         if let err = service.healthError, !err.isEmpty { return err }
+        if let warn = service.modelTransitionNotice, !warn.isEmpty { return warn }
         if service.settings.mode == .managed {
             let host = service.settings.bindHost
             let port = String(service.settings.port)
@@ -336,7 +337,7 @@ struct MIVStatusScreen: View {
                     }))
                 }
                 Row(label: "后台自动下载",
-                    sublabel: "发现新版本时自动在后台静默下载 DMG 并暂存，就绪后可一键重启替换") {
+                    sublabel: "关闭时（默认）发现更新先弹窗确认再下载；开启后自动静默下载并在就绪后提示重启") {
                     RowSwitch(isOn: Binding(get: { autoDownloadUpdates }, set: { v in
                         autoDownloadUpdates = v
                         var s = MIVManagement.settings; s.autoDownloadUpdates = v; MIVManagement.settings = s
@@ -353,6 +354,13 @@ struct MIVStatusScreen: View {
             }
 
             FooterBar(error: service.healthError)
+        }
+        .onAppear {
+            let s = MIVManagement.settings
+            autoCheckUpdates = s.autoCheckUpdates
+            autoDownloadUpdates = s.autoDownloadUpdates
+            autoNotifyUpdates = s.autoNotifyUpdates
+            updateChannel = s.updateChannel
         }
         .confirmationDialog(
             String(localized: "status.confirm.clear_alltime", defaultValue: "Clear all-time stats? This cannot be undone."),
@@ -1097,6 +1105,8 @@ struct MIVStatusScreen: View {
             return "发现新版本 MIV \(u.version)"
         case .downloading(let u, let pct):
             return "正在下载 MIV \(u.version)（\(pct)%）"
+        case .verifying(let u):
+            return "正在校验 MIV \(u.version)…"
         case .ready(let u, _):
             return "MIV \(u.version) 已下载就绪"
         case .error:
@@ -1118,6 +1128,8 @@ struct MIVStatusScreen: View {
             return "\(cur) → \(u.tagName)"
         case .downloading(_, let pct):
             return "正在后台下载 DMG 安装包（\(pct)%）…"
+        case .verifying:
+            return "正在解压并校验更新包签名…"
         case .ready(let u, _):
             return "\(cur) → \(u.tagName) · 已校验签名，点击立即安装并重启"
         case .error(let msg):
@@ -1133,9 +1145,11 @@ struct MIVStatusScreen: View {
                 .buttonStyle(.omlx(.normal, size: .small))
                 .disabled(true)
         case .downloading(_, let pct):
-            Button("下载中 \(pct)%") {}
+            Button("查看进度 \(pct)%") { updater.openConfirmation() }
                 .buttonStyle(.omlx(.normal, size: .small))
-                .disabled(true)
+        case .verifying:
+            Button("校验中…") { updater.openConfirmation() }
+                .buttonStyle(.omlx(.normal, size: .small))
         case .available:
             Button("查看更新") { updater.openConfirmation() }
                 .buttonStyle(.omlx(.primary, size: .small))

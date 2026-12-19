@@ -10,6 +10,7 @@ struct MIVModelsScreen: View {
     @State private var pendingDelete: MIVLibraryModel?
     @State private var deletingID: String?
     @State private var isRefreshingLibrary = false
+    @State private var showDraftModels = false
     @State private var notice: String?
 
     private var managed: Bool { service.settings.mode == .managed }
@@ -105,8 +106,34 @@ struct MIVModelsScreen: View {
         return parts.joined(separator: " · ")
     }
 
-    private var totalLibraryDiskBytes: Int64 {
-        service.libraryRows.reduce(0) { $0 + service.metadata(for: $1).sizeBytes }
+    private func libraryRowView(_ item: MIVLibraryModel, isLast: Bool) -> some View {
+        let active = service.models.contains { $0.id == item.apiID }
+        let meta = service.metadata(for: item)
+        let repack = service.activeRepacks[item.directory]
+        let transition = service.transition(for: item.apiID)
+        return MIVLibraryRow(
+            model: item,
+            meta: meta,
+            repack: repack,
+            transition: transition,
+            isLast: isLast,
+            isLoaded: active,
+            isDeleting: deletingID == item.id,
+            isBusy: (transition?.isActive == true) || service.isChangingModels || service.isStopping || deletingID == item.id,
+            onToggleLoad: { load in change(item, load: load) },
+            onCancelRepack: { service.cancelRepack(for: item.directory) },
+            onToggleFavorite: {
+                var edited = item
+                edited.favorite.toggle()
+                do { try service.saveModel(edited) } catch { notice = error.localizedDescription }
+            },
+            onOpenSettings: { navigation.openModelDetail(item) },
+            onGoQuantize: {
+                navigation.pendingQuantizeModelPath = item.directory
+                navigation.section = .quantization
+            },
+            onRequestDelete: { pendingDelete = item }
+        )
     }
 
     var body: some View {
@@ -198,11 +225,15 @@ struct MIVModelsScreen: View {
 
                 // MARK: Model Library (1:1 oMLX — directories configured in Server → Storage)
                 if managed {
-                    let rows = service.libraryRows
+                    let partition = service.partitionedLibraryRows()
+                    let mainRows = partition.mainModels
+                    let draftRows = partition.draftModels
+                    let mainDiskBytes = mainRows.reduce(Int64(0)) { $0 + service.metadata(for: $1).sizeBytes }
+                    let draftDiskBytes = draftRows.reduce(Int64(0)) { $0 + service.metadata(for: $1).sizeBytes }
                     SectionHeader(
                         String(localized: "models.library.title", defaultValue: "Model Library"),
                         subtitle: String(localized: "models.library.subtitle",
-                                         defaultValue: "Models: \(rows.count) · \(formatBytes(totalLibraryDiskBytes)) on disk")
+                                         defaultValue: "Models: \(mainRows.count) · \(formatBytes(mainDiskBytes)) on disk")
                     ) {
                         Button {
                             Task {
@@ -225,7 +256,7 @@ struct MIVModelsScreen: View {
                     }
 
                     ListGroup {
-                        if rows.isEmpty {
+                        if mainRows.isEmpty {
                             FreeRow(isLast: true) {
                                 VStack(spacing: 8) {
                                     Text(String(localized: "models.library.empty.title", defaultValue: "No models discovered"))
@@ -236,6 +267,11 @@ struct MIVModelsScreen: View {
                                         .font(.omlxText(DesignTokens.FontSize.subheadline))
                                         .foregroundStyle(theme.textTertiary)
                                         .multilineTextAlignment(.center)
+                                    if partition.hiddenBF16Count > 0 {
+                                        Text("已隐藏 \(partition.hiddenBF16Count) 个 BF16 模型（可在「量化」中使用）")
+                                            .font(.omlxText(DesignTokens.FontSize.caption))
+                                            .foregroundStyle(theme.textTertiary)
+                                    }
                                     HStack(spacing: 8) {
                                         Button("前往服务器 → 存储") { navigation.section = .server }
                                             .buttonStyle(.omlx(.normal, size: .small))
@@ -248,34 +284,46 @@ struct MIVModelsScreen: View {
                                 .padding(.vertical, 16)
                             }
                         } else {
-                            ForEach(Array(rows.enumerated()), id: \.element.id) { idx, item in
-                                let active = service.models.contains { $0.id == item.apiID }
-                                let meta = service.metadata(for: item)
-                                let repack = service.activeRepacks[item.directory]
-                                let transition = service.transition(for: item.apiID)
-                                MIVLibraryRow(
-                                    model: item,
-                                    meta: meta,
-                                    repack: repack,
-                                    transition: transition,
-                                    isLast: idx == rows.count - 1,
-                                    isLoaded: active,
-                                    isDeleting: deletingID == item.id,
-                                    isBusy: (transition?.isActive == true) || service.isChangingModels || service.isStopping || deletingID == item.id,
-                                    onToggleLoad: { load in change(item, load: load) },
-                                    onCancelRepack: { service.cancelRepack(for: item.directory) },
-                                    onToggleFavorite: {
-                                        var edited = item
-                                        edited.favorite.toggle()
-                                        do { try service.saveModel(edited) } catch { notice = error.localizedDescription }
-                                    },
-                                    onOpenSettings: { navigation.openModelDetail(item) },
-                                    onGoQuantize: {
-                                        navigation.pendingQuantizeModelPath = item.directory
-                                        navigation.section = .quantization
-                                    },
-                                    onRequestDelete: { pendingDelete = item }
-                                )
+                            ForEach(Array(mainRows.enumerated()), id: \.element.id) { idx, item in
+                                libraryRowView(item, isLast: idx == mainRows.count - 1)
+                            }
+                        }
+                    }
+
+                    if !draftRows.isEmpty {
+                        ListGroup {
+                            FreeRow(isLast: !showDraftModels, verticalPadding: 7) {
+                                Button {
+                                    withAnimation(.easeInOut(duration: 0.16)) {
+                                        showDraftModels.toggle()
+                                    }
+                                } label: {
+                                    HStack(spacing: 6) {
+                                        Image(systemName: showDraftModels ? "chevron.down" : "chevron.right")
+                                            .font(.system(size: 10, weight: .semibold))
+                                            .foregroundStyle(theme.textTertiary)
+                                            .frame(width: 12, alignment: .center)
+                                        Text("草稿模型（\(draftRows.count)）")
+                                            .font(.omlxText(DesignTokens.FontSize.subheadline, weight: .medium))
+                                            .foregroundStyle(theme.textSecondary)
+                                        if draftDiskBytes > 0 {
+                                            Text("· \(formatBytes(draftDiskBytes))")
+                                                .font(.omlxText(DesignTokens.FontSize.subheadline))
+                                                .foregroundStyle(theme.textTertiary)
+                                        }
+                                        Spacer()
+                                        Text(showDraftModels ? "收起" : "展开")
+                                            .font(.omlxText(DesignTokens.FontSize.caption))
+                                            .foregroundStyle(theme.textTertiary)
+                                    }
+                                    .contentShape(Rectangle())
+                                }
+                                .buttonStyle(.plain)
+                            }
+                            if showDraftModels {
+                                ForEach(Array(draftRows.enumerated()), id: \.element.id) { idx, item in
+                                    libraryRowView(item, isLast: idx == draftRows.count - 1)
+                                }
                             }
                         }
                     }
@@ -641,6 +689,7 @@ struct MIVModelsScreen: View {
             if navigation.selectedModel == nil {
                 let activeIDs = Set(service.models.map(\.id))
                 if let candidate = service.libraryRows.first(where: { activeIDs.contains($0.apiID) })
+                    ?? service.partitionedLibraryRows().mainModels.first
                     ?? service.libraryRows.first {
                     navigation.openModelDetail(candidate, page: target.rawValue)
                 }

@@ -317,20 +317,92 @@ private struct MIVUpdateSheet: View {
     @ObservedObject var updater: MIVUpdateController
     @Environment(\.omlxTheme) private var theme
 
+    private enum Stage {
+        case available
+        case downloading(percent: Int)
+        case verifying
+        case ready
+    }
+
+    private var stage: Stage {
+        switch updater.state {
+        case .downloading(let u, let pct) where u.version == update.version:
+            return .downloading(percent: pct)
+        case .verifying(let u) where u.version == update.version:
+            return .verifying
+        case .ready(let u, _) where u.version == update.version:
+            return .ready
+        default:
+            return updater.stagedForConfirmation != nil ? .ready : .available
+        }
+    }
+
+    private var formattedSize: String? {
+        guard let bytes = update.dmgSize, bytes > 0 else { return nil }
+        return ByteCountFormatter.string(fromByteCount: bytes, countStyle: .file)
+    }
+
+    private var versionSubtitle: String {
+        let base = "当前版本 \(MIVReleasesChecker.currentVersion) → \(update.tagName)"
+        if let formattedSize {
+            return "\(base) · \(formattedSize)"
+        }
+        return base
+    }
+
+    private var headerTitle: String {
+        switch stage {
+        case .available:
+            return "发现新版本 MIV \(update.version)"
+        case .downloading:
+            return "正在下载 MIV \(update.version)"
+        case .verifying:
+            return "正在校验 MIV \(update.version)"
+        case .ready:
+            return "MIV \(update.version) 已下载完成"
+        }
+    }
+
+    private var headerSubtitle: String {
+        switch stage {
+        case .ready:
+            return "是否现在关闭当前应用并重启以完成更新？"
+        case .available, .downloading, .verifying:
+            return versionSubtitle
+        }
+    }
+
     var body: some View {
         VStack(alignment: .leading, spacing: 14) {
             HStack(spacing: 12) {
                 Squircle(systemSymbol: "arrow.down.circle.fill", size: 40, gradient: SquircleGradient.update)
                 VStack(alignment: .leading, spacing: 2) {
-                    Text("发现新版本 MIV \(update.version)")
+                    Text(headerTitle)
                         .font(.omlxText(DesignTokens.FontSize.title3, weight: .semibold))
                         .foregroundStyle(theme.text)
-                    Text("当前版本 \(MIVReleasesChecker.currentVersion) → \(update.tagName)")
+                    Text(headerSubtitle)
                         .font(.omlxText(DesignTokens.FontSize.subheadline))
                         .foregroundStyle(theme.textSecondary)
                 }
                 Spacer()
             }
+
+            if case .ready = stage {
+                HStack(spacing: 8) {
+                    Image(systemName: "checkmark.circle.fill")
+                        .foregroundStyle(theme.greenDot)
+                    Text("更新包已校验完成，重启后将自动替换为新版本。")
+                        .font(.omlxText(DesignTokens.FontSize.subheadline))
+                        .foregroundStyle(theme.text)
+                }
+                .padding(.horizontal, 12)
+                .padding(.vertical, 8)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .background(theme.groupBg)
+                .clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
+                .overlay(RoundedRectangle(cornerRadius: 8, style: .continuous).stroke(theme.rowSep, lineWidth: 1))
+            }
+
             ScrollView {
                 Text(update.releaseNotes.isEmpty ? "此版本未附带更新说明。" : update.releaseNotes)
                     .font(.omlxText(DesignTokens.FontSize.callout))
@@ -344,6 +416,34 @@ private struct MIVUpdateSheet: View {
             .clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
             .overlay(RoundedRectangle(cornerRadius: 8, style: .continuous).stroke(theme.rowSep, lineWidth: 1))
 
+            switch stage {
+            case .downloading(let pct):
+                VStack(alignment: .leading, spacing: 6) {
+                    HStack {
+                        Text("正在下载更新包… \(pct)%")
+                            .font(.omlxText(DesignTokens.FontSize.subheadline))
+                            .foregroundStyle(theme.textSecondary)
+                        Spacer()
+                        Text("\(pct)%")
+                            .font(.omlxMono(DesignTokens.FontSize.subheadline, weight: .semibold))
+                            .monospacedDigit()
+                            .foregroundStyle(theme.text)
+                    }
+                    ProgressBar(progress: max(0.02, Double(pct) / 100.0), colors: [theme.blueDot, theme.accent])
+                }
+            case .verifying:
+                VStack(alignment: .leading, spacing: 6) {
+                    Text("正在解压并校验更新包签名…")
+                        .font(.omlxText(DesignTokens.FontSize.subheadline))
+                        .foregroundStyle(theme.textSecondary)
+                    ProgressView()
+                        .progressViewStyle(.linear)
+                        .controlSize(.small)
+                }
+            case .available, .ready:
+                EmptyView()
+            }
+
             if let err = updater.installError {
                 Text(err)
                     .font(.omlxText(DesignTokens.FontSize.subheadline))
@@ -351,21 +451,52 @@ private struct MIVUpdateSheet: View {
             }
 
             HStack {
-                Button("稍后提醒") { updater.deferUpdate(update) }
-                    .buttonStyle(.omlx(.normal, size: .regular))
-                Button("打开 Releases 页面") {
-                    NSWorkspace.shared.open(update.htmlURL)
-                }
-                .buttonStyle(.omlx(.normal, size: .regular))
-                Spacer()
-                if updater.stagedForConfirmation != nil {
-                    Button("立即安装并重启") { updater.installStagedAndRestart() }
+                switch stage {
+                case .downloading(let pct):
+                    Button("取消下载") { updater.cancelDownload() }
+                        .buttonStyle(.omlx(.normal, size: .regular))
+                    Button("后台下载") { updater.dismissForBackgroundDownload() }
+                        .buttonStyle(.omlx(.normal, size: .regular))
+                    Spacer()
+                    Button("下载中 \(pct)%") {}
                         .buttonStyle(.omlx(.primary, size: .regular))
-                } else if update.dmgURL != nil {
-                    Button("下载并安装") {
-                        Task { await updater.downloadUpdate(update, showPromptWhenDone: true) }
+                        .disabled(true)
+                case .verifying:
+                    Button("取消下载") { updater.cancelDownload() }
+                        .buttonStyle(.omlx(.normal, size: .regular))
+                    Button("后台下载") { updater.dismissForBackgroundDownload() }
+                        .buttonStyle(.omlx(.normal, size: .regular))
+                    Spacer()
+                    Button("校验中…") {}
+                        .buttonStyle(.omlx(.primary, size: .regular))
+                        .disabled(true)
+                case .ready:
+                    Button("稍后重启") { updater.deferUpdate(update) }
+                        .buttonStyle(.omlx(.normal, size: .regular))
+                    Button("打开 Releases 页面") {
+                        NSWorkspace.shared.open(update.htmlURL)
+                    }
+                    .buttonStyle(.omlx(.normal, size: .regular))
+                    Spacer()
+                    Button(updater.isInstalling ? "正在重启…" : "立即重启并更新") {
+                        updater.installStagedAndRestart()
                     }
                     .buttonStyle(.omlx(.primary, size: .regular))
+                    .disabled(updater.isInstalling)
+                case .available:
+                    Button("稍后提醒") { updater.deferUpdate(update) }
+                        .buttonStyle(.omlx(.normal, size: .regular))
+                    Button("打开 Releases 页面") {
+                        NSWorkspace.shared.open(update.htmlURL)
+                    }
+                    .buttonStyle(.omlx(.normal, size: .regular))
+                    Spacer()
+                    if update.dmgURL != nil {
+                        Button("下载更新") {
+                            updater.startDownload(update)
+                        }
+                        .buttonStyle(.omlx(.primary, size: .regular))
+                    }
                 }
             }
         }

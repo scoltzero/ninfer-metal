@@ -1477,7 +1477,7 @@ struct MIVPerformanceScreen: View {
                     isLast: true
                 ) {
                     let candidateIDs = Set(
-                        service.libraryRows.map(\.apiID)
+                        service.partitionedLibraryRows().mainModels.map(\.apiID)
                         + service.models.map(\.id)
                         + [fastModelChoice]
                     ).subtracting([""]).sorted()

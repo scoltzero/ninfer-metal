@@ -34,6 +34,7 @@ enum MIVUpdateState: Equatable {
     case upToDate(lastChecked: Date)
     case available(MIVAvailableUpdate)
     case downloading(MIVAvailableUpdate, percent: Int)
+    case verifying(MIVAvailableUpdate)
     case ready(MIVAvailableUpdate, stagedBundle: URL)
     case error(String)
 }
@@ -217,6 +218,7 @@ private final class MIVDMGDownloadDelegate: NSObject, URLSessionDownloadDelegate
     private let onProgress: @Sendable (Int) -> Void
     private let lock = NSLock()
     private var lastReported = -1
+    private var activeTask: URLSessionDownloadTask?
     private var continuation: CheckedContinuation<URL, Error>?
 
     init(destinationURL: URL, expectedSizeHint: Int64, onProgress: @escaping @Sendable (Int) -> Void) {
@@ -228,18 +230,42 @@ private final class MIVDMGDownloadDelegate: NSObject, URLSessionDownloadDelegate
     func download(from url: URL) async throws -> URL {
         let session = URLSession(configuration: .default, delegate: self, delegateQueue: nil)
         defer { session.finishTasksAndInvalidate() }
-        return try await withCheckedThrowingContinuation { cont in
-            lock.lock()
-            continuation = cont
-            lock.unlock()
-            session.downloadTask(with: url).resume()
+        return try await withTaskCancellationHandler {
+            try await withCheckedThrowingContinuation { cont in
+                let task = session.downloadTask(with: url)
+                lock.lock()
+                if Task.isCancelled {
+                    lock.unlock()
+                    task.cancel()
+                    cont.resume(throwing: CancellationError())
+                    return
+                }
+                continuation = cont
+                activeTask = task
+                lock.unlock()
+                task.resume()
+            }
+        } onCancel: {
+            self.cancel()
         }
+    }
+
+    func cancel() {
+        lock.lock()
+        let task = activeTask
+        activeTask = nil
+        let cont = continuation
+        continuation = nil
+        lock.unlock()
+        task?.cancel()
+        cont?.resume(throwing: CancellationError())
     }
 
     private func resumeOnce(with result: Result<URL, Error>) {
         lock.lock()
         let cont = continuation
         continuation = nil
+        activeTask = nil
         lock.unlock()
         cont?.resume(with: result)
     }
@@ -281,7 +307,11 @@ private final class MIVDMGDownloadDelegate: NSObject, URLSessionDownloadDelegate
 
     func urlSession(_ session: URLSession, task: URLSessionTask, didCompleteWithError error: Error?) {
         if let error {
-            resumeOnce(with: .failure(error))
+            if (error as NSError).code == NSURLErrorCancelled {
+                resumeOnce(with: .failure(CancellationError()))
+            } else {
+                resumeOnce(with: .failure(error))
+            }
         } else {
             resumeOnce(with: .failure(CoreFailure("下载更新包失败。")))
         }
@@ -300,8 +330,12 @@ enum MIVAppUpdater {
     }
 
     /// Downloads the DMG, mounts it, stages `.MIV-update.app` beside the running bundle,
-    /// and verifies its code signature (allowing ad-hoc local signatures without Team ID lock).
-    static func downloadAndStage(update: MIVAvailableUpdate, onProgress: @escaping @Sendable (Int) -> Void) async throws -> URL {
+    /// strips quarantine, and verifies its code signature (allowing ad-hoc local signatures without Team ID lock).
+    static func downloadAndStage(
+        update: MIVAvailableUpdate,
+        onProgress: @escaping @Sendable (Int) -> Void,
+        onVerifying: @escaping @Sendable () -> Void = {}
+    ) async throws -> URL {
         guard let dmgURL = update.dmgURL else {
             throw CoreFailure("此版本未附带 macOS DMG 安装包。")
         }
@@ -317,8 +351,11 @@ enum MIVAppUpdater {
             onProgress: onProgress
         )
         _ = try await delegate.download(from: dmgURL)
+        try Task.checkCancellation()
+        onVerifying()
 
         return try await Task.detached(priority: .utility) {
+            try Task.checkCancellation()
             let mountDir = tmpDir.appendingPathComponent("mnt", isDirectory: true)
             try fm.createDirectory(at: mountDir, withIntermediateDirectories: true)
             let attach = Process()
@@ -341,6 +378,10 @@ enum MIVAppUpdater {
             }
 
             let targetStaged = Self.stagedBundleURL
+            if Task.isCancelled {
+                try? fm.removeItem(at: targetStaged)
+                throw CancellationError()
+            }
             try? fm.removeItem(at: targetStaged)
             let copy = Process()
             copy.executableURL = URL(fileURLWithPath: "/usr/bin/ditto")
@@ -351,6 +392,20 @@ enum MIVAppUpdater {
                 throw CoreFailure("无法将更新包复制到应用目录（请检查目录写权限）。")
             }
 
+            if Task.isCancelled {
+                try? fm.removeItem(at: targetStaged)
+                throw CancellationError()
+            }
+
+            // Strip quarantine before verification/execution so Gatekeeper never blocks the update worker.
+            let xattr = Process()
+            xattr.executableURL = URL(fileURLWithPath: "/usr/bin/xattr")
+            xattr.arguments = ["-dr", "com.apple.quarantine", targetStaged.path]
+            xattr.standardOutput = FileHandle.nullDevice
+            xattr.standardError = FileHandle.nullDevice
+            try? xattr.run()
+            xattr.waitUntilExit()
+
             // Verify bundle integrity (relaxed for local ad-hoc builds: checks codesign validity without Team ID lock).
             let verify = Process()
             verify.executableURL = URL(fileURLWithPath: "/usr/bin/codesign")
@@ -360,6 +415,10 @@ enum MIVAppUpdater {
             guard verify.terminationStatus == 0 else {
                 try? fm.removeItem(at: targetStaged)
                 throw CoreFailure("更新包代码签名完整性校验失败。")
+            }
+            if Task.isCancelled {
+                try? fm.removeItem(at: targetStaged)
+                throw CancellationError()
             }
             return targetStaged
         }.value
@@ -373,6 +432,10 @@ enum MIVUpdateInstaller {
     private static var agentPlistURL: URL {
         FileManager.default.homeDirectoryForCurrentUser
             .appendingPathComponent("Library/LaunchAgents/\(agentLabel).plist")
+    }
+
+    static func cleanupLaunchAgent() {
+        try? FileManager.default.removeItem(at: agentPlistURL)
     }
 
     /// Submits a one-shot LaunchAgent that waits for this PID to exit, swaps the bundle atomically,
@@ -404,12 +467,25 @@ enum MIVUpdateInstaller {
         try? bootout.run()
         bootout.waitUntilExit()
 
-        let launch = Process()
-        launch.executableURL = URL(fileURLWithPath: "/bin/launchctl")
-        launch.arguments = ["bootstrap", "gui/\(uid)", agentPlistURL.path]
-        try launch.run()
-        launch.waitUntilExit()
-        if launch.terminationStatus != 0 {
+        func runBootstrap() -> Int32 {
+            let launch = Process()
+            launch.executableURL = URL(fileURLWithPath: "/bin/launchctl")
+            launch.arguments = ["bootstrap", "gui/\(uid)", agentPlistURL.path]
+            do {
+                try launch.run()
+                launch.waitUntilExit()
+                return launch.terminationStatus
+            } catch {
+                return -1
+            }
+        }
+
+        var status = runBootstrap()
+        if status != 0 {
+            Thread.sleep(forTimeInterval: 0.2)
+            status = runBootstrap()
+        }
+        if status != 0 {
             let legacy = Process()
             legacy.executableURL = URL(fileURLWithPath: "/bin/launchctl")
             legacy.arguments = ["load", "-w", agentPlistURL.path]
@@ -421,6 +497,19 @@ enum MIVUpdateInstaller {
         }
     }
 
+    private static func isProcessAlive(_ pid: Int32) -> Bool {
+        if kill(pid, 0) == 0 { return true }
+        return errno != ESRCH
+    }
+
+    private static func waitForExit(_ pid: Int32, timeout: TimeInterval) -> Bool {
+        let deadline = Date().addingTimeInterval(timeout)
+        while isProcessAlive(pid) && Date() < deadline {
+            Thread.sleep(forTimeInterval: 0.1)
+        }
+        return !isProcessAlive(pid)
+    }
+
     /// Entry point invoked when `MIVApp` is spawned with `--miv-update-worker <pid> <target> <staged>`.
     static func runWorkerIfRequested(arguments: [String]) -> Never? {
         guard let idx = arguments.firstIndex(of: workerFlag),
@@ -430,12 +519,21 @@ enum MIVUpdateInstaller {
         }
         let target = URL(fileURLWithPath: arguments[idx + 2])
         let staged = URL(fileURLWithPath: arguments[idx + 3])
-        defer { try? FileManager.default.removeItem(at: agentPlistURL) }
 
-        // Wait up to 15s for parent app to terminate cleanly.
-        let deadline = Date().addingTimeInterval(15.0)
-        while kill(parentPID, 0) == 0 && Date() < deadline {
-            Thread.sleep(forTimeInterval: 0.1)
+        func cleanupAndExit(_ code: Int32) -> Never {
+            cleanupLaunchAgent()
+            exit(code)
+        }
+
+        // Wait up to 10s for parent app to terminate cleanly; escalate to SIGTERM (3s) then SIGKILL (2s).
+        if !waitForExit(parentPID, timeout: 10.0) {
+            _ = kill(parentPID, SIGTERM)
+            if !waitForExit(parentPID, timeout: 3.0) {
+                _ = kill(parentPID, SIGKILL)
+                if !waitForExit(parentPID, timeout: 2.0) {
+                    cleanupAndExit(1)
+                }
+            }
         }
 
         let fm = FileManager.default
@@ -451,20 +549,33 @@ enum MIVUpdateInstaller {
             if fm.fileExists(atPath: backup.path) && !fm.fileExists(atPath: target.path) {
                 try? fm.moveItem(at: backup, to: target)
             }
-            exit(1)
+            cleanupAndExit(1)
         }
+
+        try? fm.setAttributes([.modificationDate: Date()], ofItemAtPath: target.path)
 
         let xattr = Process()
         xattr.executableURL = URL(fileURLWithPath: "/usr/bin/xattr")
         xattr.arguments = ["-dr", "com.apple.quarantine", target.path]
+        xattr.standardOutput = FileHandle.nullDevice
+        xattr.standardError = FileHandle.nullDevice
         try? xattr.run()
         xattr.waitUntilExit()
 
-        let open = Process()
-        open.executableURL = URL(fileURLWithPath: "/usr/bin/open")
-        open.arguments = ["-n", target.path]
-        try? open.run()
-        open.waitUntilExit()
+        cleanupLaunchAgent()
+
+        let openNew = Process()
+        openNew.executableURL = URL(fileURLWithPath: "/usr/bin/open")
+        openNew.arguments = ["-n", target.path]
+        try? openNew.run()
+        openNew.waitUntilExit()
+        if openNew.terminationStatus != 0 {
+            let openFallback = Process()
+            openFallback.executableURL = URL(fileURLWithPath: "/usr/bin/open")
+            openFallback.arguments = [target.path]
+            try? openFallback.run()
+            openFallback.waitUntilExit()
+        }
         exit(0)
     }
 }
@@ -472,30 +583,68 @@ enum MIVUpdateInstaller {
 @MainActor
 final class MIVUpdateController: ObservableObject {
     static let shared = MIVUpdateController()
+    static let autoDownloadMigrationKey = "miv.updater.migratedAutoDownloadDefaultOffV1"
 
     @Published private(set) var state: MIVUpdateState = .idle(lastChecked: nil)
     @Published var confirmationUpdate: MIVAvailableUpdate?
     @Published var stagedForConfirmation: URL?
     @Published var installError: String?
+    @Published private(set) var isInstalling = false
 
     private var timer: Timer?
+    private var downloadTask: Task<Void, Never>?
+    private let defaults: UserDefaults
+    private let settingsProvider: () -> MIVManagementSettings
+    private let settingsWriter: (MIVManagementSettings) -> Void
+    private let fetchLatest: (MIVUpdateChannel) async throws -> MIVAvailableUpdate?
+    private let downloadAndStage: (MIVAvailableUpdate, @escaping @Sendable (Int) -> Void, @escaping @Sendable () -> Void) async throws -> URL
+    private let scheduleSwapAndRelaunch: (URL) throws -> Void
+    private let requestAppTermination: @MainActor () -> Void
     private let lastCheckedKey = "miv.updater.lastChecked"
     private let deferredVersionKey = "miv.updater.deferredVersion"
 
-    private init() {
-        if let ts = UserDefaults.standard.object(forKey: lastCheckedKey) as? Date {
+    init(
+        defaults: UserDefaults = .standard,
+        settingsProvider: @escaping () -> MIVManagementSettings = { MIVManagement.settings },
+        settingsWriter: @escaping (MIVManagementSettings) -> Void = { MIVManagement.settings = $0 },
+        fetchLatest: @escaping (MIVUpdateChannel) async throws -> MIVAvailableUpdate? = { try await MIVReleasesChecker.fetchLatest(channel: $0) },
+        downloadAndStage: @escaping (MIVAvailableUpdate, @escaping @Sendable (Int) -> Void, @escaping @Sendable () -> Void) async throws -> URL = { try await MIVAppUpdater.downloadAndStage(update: $0, onProgress: $1, onVerifying: $2) },
+        scheduleSwapAndRelaunch: @escaping (URL) throws -> Void = { try MIVUpdateInstaller.scheduleSwapAndRelaunch(stagedBundle: $0) },
+        requestAppTermination: @escaping @MainActor () -> Void = { MIVUpdateController.performCleanTerminationForUpdate() }
+    ) {
+        self.defaults = defaults
+        self.settingsProvider = settingsProvider
+        self.settingsWriter = settingsWriter
+        self.fetchLatest = fetchLatest
+        self.downloadAndStage = downloadAndStage
+        self.scheduleSwapAndRelaunch = scheduleSwapAndRelaunch
+        self.requestAppTermination = requestAppTermination
+        migrateAutoDownloadDefaultIfNeeded()
+        if let ts = defaults.object(forKey: lastCheckedKey) as? Date {
             state = .idle(lastChecked: ts)
         }
     }
 
+    func migrateAutoDownloadDefaultIfNeeded() {
+        guard !defaults.bool(forKey: Self.autoDownloadMigrationKey) else { return }
+        var s = settingsProvider()
+        if s.autoDownloadUpdates {
+            s.autoDownloadUpdates = false
+            settingsWriter(s)
+        }
+        defaults.set(true, forKey: Self.autoDownloadMigrationKey)
+    }
+
     var lastCheckedDate: Date? {
-        UserDefaults.standard.object(forKey: lastCheckedKey) as? Date
+        defaults.object(forKey: lastCheckedKey) as? Date
     }
 
     func bootstrap() {
         MIVAppUpdater.cleanupStaged()
+        MIVUpdateInstaller.cleanupLaunchAgent()
+        migrateAutoDownloadDefaultIfNeeded()
         scheduleTimer()
-        if MIVManagement.settings.autoCheckUpdates {
+        if settingsProvider().autoCheckUpdates {
             if let last = lastCheckedDate, abs(Date().timeIntervalSince(last)) < 24 * 3600 {
                 return
             }
@@ -506,31 +655,70 @@ final class MIVUpdateController: ObservableObject {
     func scheduleTimer() {
         timer?.invalidate()
         timer = nil
-        guard MIVManagement.settings.autoCheckUpdates else { return }
+        guard settingsProvider().autoCheckUpdates else { return }
         timer = Timer.scheduledTimer(withTimeInterval: 24 * 3600, repeats: true) { [weak self] _ in
             Task { @MainActor in await self?.checkForUpdates(userInitiated: false) }
         }
     }
 
     func checkForUpdates(userInitiated: Bool) async {
-        if case .checking = state { return }
-        if case .downloading = state { return }
+        switch state {
+        case .checking, .downloading, .verifying:
+            return
+        case .ready(let existing, let staged) where !userInitiated && FileManager.default.fileExists(atPath: staged.path):
+            let s = settingsProvider()
+            let deferred = defaults.string(forKey: deferredVersionKey)
+            if s.autoNotifyUpdates && deferred != existing.version {
+                stagedForConfirmation = staged
+                confirmationUpdate = existing
+            }
+            return
+        default:
+            break
+        }
+
+        let previousReady: (MIVAvailableUpdate, URL)?
+        if case .ready(let existing, let staged) = state,
+           FileManager.default.fileExists(atPath: staged.path) {
+            previousReady = (existing, staged)
+        } else {
+            previousReady = nil
+        }
+
+        installError = nil
         state = .checking
-        let s = MIVManagement.settings
+        let s = settingsProvider()
         let channel = MIVUpdateChannel(rawValue: s.updateChannel) ?? .stable
         do {
-            let found = try await MIVReleasesChecker.fetchLatest(channel: channel)
+            let found = try await fetchLatest(channel)
             let now = Date()
-            UserDefaults.standard.set(now, forKey: lastCheckedKey)
+            defaults.set(now, forKey: lastCheckedKey)
             guard let update = found else {
+                stagedForConfirmation = nil
                 state = .upToDate(lastChecked: now)
                 return
             }
-            state = .available(update)
-            let deferred = UserDefaults.standard.string(forKey: deferredVersionKey)
+            let deferred = defaults.string(forKey: deferredVersionKey)
             let shouldAutoPrompt = userInitiated || (s.autoNotifyUpdates && deferred != update.version)
 
-            if s.autoDownloadUpdates, update.dmgURL != nil {
+            if let (existing, staged) = previousReady,
+               existing.version == update.version,
+               FileManager.default.fileExists(atPath: staged.path) {
+                state = .ready(existing, stagedBundle: staged)
+                if shouldAutoPrompt {
+                    stagedForConfirmation = staged
+                    confirmationUpdate = existing
+                }
+                return
+            }
+
+            state = .available(update)
+            stagedForConfirmation = nil
+
+            if userInitiated {
+                confirmationUpdate = update
+                stagedForConfirmation = nil
+            } else if s.autoDownloadUpdates, update.dmgURL != nil {
                 await downloadUpdate(update, showPromptWhenDone: shouldAutoPrompt)
             } else if shouldAutoPrompt {
                 confirmationUpdate = update
@@ -541,24 +729,93 @@ final class MIVUpdateController: ObservableObject {
         }
     }
 
+    func startDownload(_ update: MIVAvailableUpdate) {
+        switch state {
+        case .downloading, .verifying:
+            return
+        default:
+            break
+        }
+        installError = nil
+        downloadTask = Task { @MainActor [weak self] in
+            await self?.downloadUpdate(update, showPromptWhenDone: true)
+        }
+    }
+
+    func cancelDownload() {
+        downloadTask?.cancel()
+        downloadTask = nil
+        switch state {
+        case .downloading(let u, _), .verifying(let u):
+            state = .available(u)
+            stagedForConfirmation = nil
+            installError = nil
+        default:
+            break
+        }
+    }
+
+    func dismissForBackgroundDownload() {
+        confirmationUpdate = nil
+    }
+
     func downloadUpdate(_ update: MIVAvailableUpdate, showPromptWhenDone: Bool = true) async {
+        switch state {
+        case .downloading, .verifying:
+            return
+        default:
+            break
+        }
+        installError = nil
+        stagedForConfirmation = nil
         state = .downloading(update, percent: 0)
         do {
-            let staged = try await MIVAppUpdater.downloadAndStage(update: update) { [weak self] pct in
-                Task { @MainActor in
-                    self?.state = .downloading(update, percent: pct)
+            let staged = try await downloadAndStage(
+                update,
+                { [weak self] pct in
+                    Task { @MainActor in
+                        guard let self, case .downloading(let cur, _) = self.state, cur.version == update.version else { return }
+                        self.state = .downloading(update, percent: pct)
+                    }
+                },
+                { [weak self] in
+                    Task { @MainActor in
+                        guard let self, case .downloading(let cur, _) = self.state, cur.version == update.version else { return }
+                        self.state = .verifying(update)
+                    }
                 }
+            )
+            if Task.isCancelled {
+                try? FileManager.default.removeItem(at: staged)
+                state = .available(update)
+                stagedForConfirmation = nil
+                downloadTask = nil
+                return
             }
             state = .ready(update, stagedBundle: staged)
+            stagedForConfirmation = staged
+            downloadTask = nil
             if showPromptWhenDone {
-                stagedForConfirmation = staged
                 confirmationUpdate = update
             }
-        } catch {
+        } catch is CancellationError {
             state = .available(update)
-            installError = error.localizedDescription
-            if showPromptWhenDone {
+            stagedForConfirmation = nil
+            installError = nil
+            downloadTask = nil
+        } catch {
+            if Task.isCancelled {
+                state = .available(update)
                 stagedForConfirmation = nil
+                installError = nil
+                downloadTask = nil
+                return
+            }
+            state = .available(update)
+            stagedForConfirmation = nil
+            installError = error.localizedDescription
+            downloadTask = nil
+            if showPromptWhenDone {
                 confirmationUpdate = update
             }
         }
@@ -567,6 +824,9 @@ final class MIVUpdateController: ObservableObject {
     func openConfirmation() {
         switch state {
         case .available(let u):
+            stagedForConfirmation = nil
+            confirmationUpdate = u
+        case .downloading(let u, _), .verifying(let u):
             stagedForConfirmation = nil
             confirmationUpdate = u
         case .ready(let u, let staged):
@@ -578,17 +838,89 @@ final class MIVUpdateController: ObservableObject {
     }
 
     func deferUpdate(_ update: MIVAvailableUpdate) {
-        UserDefaults.standard.set(update.version, forKey: deferredVersionKey)
+        defaults.set(update.version, forKey: deferredVersionKey)
         confirmationUpdate = nil
     }
 
     func installStagedAndRestart() {
-        guard let staged = stagedForConfirmation else { return }
+        guard !isInstalling else { return }
+        let resolvedStaged: URL? = stagedForConfirmation ?? {
+            if case .ready(_, let s) = state { return s }
+            return nil
+        }()
+        guard let staged = resolvedStaged else { return }
+        guard FileManager.default.fileExists(atPath: staged.path) else {
+            installError = "暂存更新包已失效，请重新下载。"
+            stagedForConfirmation = nil
+            if case .ready(let u, _) = state {
+                state = .available(u)
+            } else if let u = confirmationUpdate {
+                state = .available(u)
+            }
+            return
+        }
+        isInstalling = true
+        installError = nil
         do {
-            try MIVUpdateInstaller.scheduleSwapAndRelaunch(stagedBundle: staged)
-            NSApp.terminate(nil)
+            try scheduleSwapAndRelaunch(staged)
         } catch {
+            isInstalling = false
             installError = error.localizedDescription
+            return
+        }
+        // Dismiss the SwiftUI modal sheet BEFORE requesting app termination so AppKit never beeps.
+        confirmationUpdate = nil
+        requestAppTermination()
+    }
+
+    @MainActor
+    static func performCleanTerminationForUpdate() {
+        Task { @MainActor in
+            // Allow SwiftUI to start dismissing the sheet.
+            try? await Task.sleep(for: .milliseconds(50))
+
+            if let modal = NSApp.modalWindow {
+                NSApp.abortModal()
+                for window in NSApp.windows {
+                    if let sheet = window.attachedSheet {
+                        window.endSheet(sheet)
+                        sheet.orderOut(nil)
+                    }
+                }
+                modal.orderOut(nil)
+            } else {
+                for window in NSApp.windows {
+                    if let sheet = window.attachedSheet {
+                        window.endSheet(sheet)
+                        sheet.orderOut(nil)
+                    }
+                }
+            }
+
+            // Wait up to 400ms for all modal windows and attached sheets to close.
+            for _ in 0..<16 {
+                let hasModal = NSApp.modalWindow != nil
+                let hasSheet = NSApp.windows.contains { $0.attachedSheet != nil }
+                if !hasModal && !hasSheet { break }
+                for window in NSApp.windows {
+                    if let sheet = window.attachedSheet {
+                        window.endSheet(sheet)
+                        sheet.orderOut(nil)
+                    }
+                }
+                if let modal = NSApp.modalWindow {
+                    NSApp.abortModal()
+                    modal.orderOut(nil)
+                }
+                try? await Task.sleep(for: .milliseconds(25))
+            }
+
+            NSApp.terminate(nil)
+
+            // Safety fallback if AppKit still declined to exit after 500ms.
+            try? await Task.sleep(for: .milliseconds(500))
+            (NSApp.delegate as? AppDelegate)?.performTerminationCleanupIfNeeded()
+            Foundation.exit(0)
         }
     }
 }

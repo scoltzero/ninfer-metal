@@ -1972,4 +1972,43 @@ final class ModelLibraryTests: XCTestCase {
         XCTAssertTrue(completeMeta.missingFiles.isEmpty)
         XCTAssertEqual(completeMeta.capability, .needsRepack)
     }
+
+    func testLibraryPartitionSeparatesDraftModelsAndHidesBF16() {
+        func makeItem(_ name: String) -> MIVLibraryModel {
+            MIVLibraryModel(directory: "/models/\(name)")
+        }
+
+        let mainMIV = makeItem("Qwen3.5-27B-MIVFP4e")
+        let mainOQ4 = makeItem("Qwen3-32B-oQ4")
+        let mainFP8 = makeItem("DeepSeek-FP8")
+        let mainQuantFromBF16 = makeItem("Qwen3-MIVFP4e-from-BF16")
+        let draftQ8 = makeItem("Qwen3.5-27B-DFlash2-Q8")
+        let draftBF16 = makeItem("Qwen4-35B-A3B-DFlash2")
+        let bf16Raw = makeItem("Qwen3.5-27B")
+        let bf16Packed = makeItem("Qwen3.5-27B-BF16")
+
+        let metaByDir: [String: MIVModelMetadata] = [
+            mainMIV.directory: MIVModelMetadata(weightFormat: "MIVFP4e", hasNativeMIV: true),
+            mainOQ4.directory: MIVModelMetadata(weightFormat: "oQ4 (g64)"),
+            mainFP8.directory: MIVModelMetadata(weightFormat: "FP8"),
+            mainQuantFromBF16.directory: MIVModelMetadata(weightFormat: "MIVFP4e", hasNativeMIV: true),
+            draftQ8.directory: MIVModelMetadata(weightFormat: "DFlash2 Q8 (.miv)", hasNativeMIV: true, isDraft: true),
+            draftBF16.directory: MIVModelMetadata(weightFormat: "BF16", isDraft: false),
+            bf16Raw.directory: MIVModelMetadata(weightFormat: "BF16"),
+            bf16Packed.directory: MIVModelMetadata(weightFormat: ".miv", hasNativeMIV: true),
+        ]
+
+        let rows = [mainMIV, mainOQ4, mainFP8, mainQuantFromBF16, draftQ8, draftBF16, bf16Raw, bf16Packed]
+        let partition = CoreService.partitionLibraryRows(rows) { metaByDir[$0.directory] ?? MIVModelMetadata() }
+
+        XCTAssertEqual(
+            partition.mainModels.map(\.apiID),
+            ["Qwen3.5-27B-MIVFP4e", "Qwen3-32B-oQ4", "DeepSeek-FP8", "Qwen3-MIVFP4e-from-BF16"]
+        )
+        XCTAssertEqual(
+            partition.draftModels.map(\.apiID),
+            ["Qwen3.5-27B-DFlash2-Q8", "Qwen4-35B-A3B-DFlash2"]
+        )
+        XCTAssertEqual(partition.hiddenBF16Count, 2)
+    }
 }
