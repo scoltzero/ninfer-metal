@@ -25,6 +25,10 @@ on:
         description: "Publish as draft GitHub Release"
         type: boolean
         default: false
+      skip_tests:
+        description: "Skip CTest suite (use only when GPU is busy on an already-verified commit)"
+        type: boolean
+        default: false
 
 permissions:
   contents: write
@@ -123,6 +127,7 @@ jobs:
           cmake --build build/release
 
       - name: Run CTest verification suite
+        if: ${{ inputs.skip_tests != true }}
         shell: bash
         run: |
           set -euo pipefail
