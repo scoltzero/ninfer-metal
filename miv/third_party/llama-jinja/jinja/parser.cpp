@@ -544,13 +544,14 @@ private:
     }
 
     statement_ptr parse_comparison_expression() {
-        // NOTE: membership has same precedence as comparison
-        // e.g., ('a' in 'apple' == 'b' in 'banana') evaluates as ('a' in ('apple' == ('b' in
-        // 'banana')))
-        auto left = parse_additive_expression();
+        // Supports single binary comparisons as well as chained Python comparisons
+        // such as `1 <= reasoning_effort <= 100`.
+        auto first = parse_additive_expression();
+        size_t chain_start = current;
+        std::vector<token> ops;
+        statements rights;
         while (true) {
             token op;
-            size_t start_pos = current;
             if (is_identifier("not") && peek(1).t == token::identifier && peek(1).value == "in") {
                 op = {token::identifier, "not in", tokens[current].pos};
                 ++current; // consume 'not'
@@ -559,12 +560,27 @@ private:
                 op = next();
             } else if (is(token::comparison_binary_operator)) {
                 op = next();
-            } else
+            } else {
                 break;
-            left = mk_stmt<binary_expression>(start_pos, op, std::move(left),
-                                              parse_additive_expression());
+            }
+            ops.push_back(std::move(op));
+            rights.push_back(parse_additive_expression());
         }
-        return left;
+        if (ops.empty()) {
+            return first;
+        }
+        if (ops.size() == 1) {
+            return mk_stmt<binary_expression>(chain_start, std::move(ops[0]), std::move(first),
+                                              std::move(rights[0]));
+        }
+        statements operands;
+        operands.reserve(rights.size() + 1);
+        operands.push_back(std::move(first));
+        for (auto& rhs : rights) {
+            operands.push_back(std::move(rhs));
+        }
+        return mk_stmt<chained_comparison_expression>(chain_start, std::move(ops),
+                                                      std::move(operands));
     }
 
     statement_ptr parse_additive_expression() {
@@ -641,11 +657,16 @@ private:
         statements args;
         while (!is(token::close_paren)) {
             statement_ptr arg;
-            // unpacking: *expr
+            // unpacking: **kwargs or *expr
             if (peek().t == token::multiplicative_binary_operator && peek().value == "*") {
                 size_t start_pos = current;
                 ++current; // consume *
-                arg = mk_stmt<spread_expression>(start_pos, parse_expression());
+                if (peek().t == token::multiplicative_binary_operator && peek().value == "*") {
+                    ++current; // consume second *
+                    arg = mk_stmt<kwarg_spread_expression>(start_pos, parse_expression());
+                } else {
+                    arg = mk_stmt<spread_expression>(start_pos, parse_expression());
+                }
             } else {
                 arg = parse_expression();
                 if (is(token::equals)) {

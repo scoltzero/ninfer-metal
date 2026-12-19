@@ -91,6 +91,26 @@ QuantizationSpec parse_quantization_spec(const Json &value,
     if (!has_group) {
       result.group_size = 16;
     }
+  } else if (result.mode == "fp8") {
+    if (!has_bits) {
+      result.bits = 8;
+    }
+    if (!has_group) {
+      result.group_size = 32;
+      if (value.contains("weight_block_size") &&
+          value.at("weight_block_size").is_array() &&
+          !value.at("weight_block_size").empty() &&
+          value.at("weight_block_size").at(0).is_number_integer()) {
+        result.group_size = value.at("weight_block_size").at(0).get<std::int32_t>();
+      }
+    }
+  } else if (result.mode == "mivt" || result.mode == "mivt25e") {
+    if (!has_bits) {
+      result.bits = 3;
+    }
+    if (!has_group) {
+      result.group_size = 16;
+    }
   } else if (result.mode == "affine" && !has_group &&
              result.group_size != 64 && result.group_size != 128) {
     result.group_size = 64;
@@ -109,7 +129,15 @@ QuantizationSpec parse_quantization_spec(const Json &value,
   const bool nvfp4 =
       (result.mode == "nvfp4" || result.mode == "compressed-tensors") &&
       result.bits == 4 && (result.group_size == 16 || result.group_size == 32);
-  if (!affine && !mxfp4 && !mivfp4 && !nvfp4) {
+  const bool fp8 =
+      result.mode == "fp8" && result.bits == 8 &&
+      (result.group_size == 32 || result.group_size == 64 ||
+       result.group_size == 128);
+  const bool mivt =
+      (result.mode == "mivt" || result.mode == "mivt25e") &&
+      (result.bits == 2 || result.bits == 3) &&
+      (result.group_size == 16 || result.group_size == 64);
+  if (!affine && !mxfp4 && !mivfp4 && !nvfp4 && !fp8 && !mivt) {
     throw std::runtime_error("unsupported Qwen quantization specification");
   }
   return result;
@@ -178,6 +206,73 @@ bool optional_bool_fallback(const Json &primary, const Json &secondary,
                              std::string(key));
   }
   return found->get<bool>();
+}
+
+// [MODEL:DeepSeek-V4.1-Flash] 64-bit integer and array config helpers.
+std::int64_t optional_i64_fallback(const Json &primary, const Json &secondary,
+                                   std::string_view key,
+                                   std::int64_t fallback) {
+  const Json *found = find_nonnull_field(primary, secondary, key);
+  if (found == nullptr) {
+    return fallback;
+  }
+  if (!found->is_number_integer()) {
+    throw std::runtime_error("invalid int64 model config field: " +
+                             std::string(key));
+  }
+  return found->get<std::int64_t>();
+}
+
+std::vector<std::int32_t> optional_i32_array_fallback(const Json &primary,
+                                                      const Json &secondary,
+                                                      std::string_view key) {
+  const Json *found = find_nonnull_field(primary, secondary, key);
+  if (found == nullptr) {
+    return {};
+  }
+  if (!found->is_array()) {
+    throw std::runtime_error("invalid array model config field: " +
+                             std::string(key));
+  }
+  std::vector<std::int32_t> out;
+  out.reserve(found->size());
+  for (const auto &elem : *found) {
+    if (!elem.is_number_integer()) {
+      throw std::runtime_error("invalid integer element in model config array: " +
+                               std::string(key));
+    }
+    const auto v = elem.get<std::int64_t>();
+    if (v < std::numeric_limits<std::int32_t>::min() ||
+        v > std::numeric_limits<std::int32_t>::max()) {
+      throw std::runtime_error("integer array element out of range: " +
+                               std::string(key));
+    }
+    out.push_back(static_cast<std::int32_t>(v));
+  }
+  return out;
+}
+
+std::vector<std::int64_t> optional_i64_array_fallback(const Json &primary,
+                                                      const Json &secondary,
+                                                      std::string_view key) {
+  const Json *found = find_nonnull_field(primary, secondary, key);
+  if (found == nullptr) {
+    return {};
+  }
+  if (!found->is_array()) {
+    throw std::runtime_error("invalid int64 array model config field: " +
+                             std::string(key));
+  }
+  std::vector<std::int64_t> out;
+  out.reserve(found->size());
+  for (const auto &elem : *found) {
+    if (!elem.is_number_integer()) {
+      throw std::runtime_error("invalid int64 element in model config array: " +
+                               std::string(key));
+    }
+    out.push_back(elem.get<std::int64_t>());
+  }
+  return out;
 }
 
 std::int32_t parse_eos_token_id_value(const Json &elem_or_val) {
@@ -286,13 +381,100 @@ load_qwen_model_config(const std::filesystem::path &config_path) {
     config.num_hidden_layers =
         required_positive_i32_fallback(text, root, "num_hidden_layers");
     config.hc_count = optional_i32_fallback(text, root, "hc_count", 1);
+    // [MODEL:DeepSeek-V4.1-Flash] Isolate DeepSeek-V4.1 detection explicitly
+    // before Qwen4 so hc_count / MoE fields never collide.
+    const auto is_dsv41_type = [](std::string_view mt) noexcept {
+      return mt == "deepseek_v41" || mt == "deepseek_v41_text";
+    };
+    config.is_deepseek_v41 = is_dsv41_type(config.model_type) ||
+                             is_dsv41_type(config.text_model_type);
     const auto is_qwen4_type = [](std::string_view mt) noexcept {
       return mt == "qwen4_exp" || mt == "qwen4_exp_text" || mt == "qwen4" ||
              mt == "qwen4_text" || mt == "qwen4_moe" || mt == "qwen4_moe_text";
     };
-    config.is_qwen4_exp = is_qwen4_type(config.model_type) ||
-                          is_qwen4_type(config.text_model_type) ||
-                          config.hc_count > 1;
+    config.is_qwen4_exp = !config.is_deepseek_v41 &&
+                          (is_qwen4_type(config.model_type) ||
+                           is_qwen4_type(config.text_model_type) ||
+                           config.hc_count > 1);
+    if (config.is_deepseek_v41) {
+      config.o_lora_rank = optional_i32_fallback(text, root, "o_lora_rank", 0);
+      config.o_groups = optional_i32_fallback(text, root, "o_groups", 0);
+      config.swiglu_limit =
+          optional_double_fallback(text, root, "swiglu_limit", 0.0);
+      config.sliding_window =
+          optional_i32_fallback(text, root, "sliding_window", 0);
+      config.moe_topk_method =
+          optional_string(text, "topk_method")
+              .value_or(optional_string(root, "topk_method").value_or(""));
+      config.compress_ratios =
+          optional_i32_array_fallback(text, root, "compress_ratios");
+      if (!config.compress_ratios.empty() &&
+          config.compress_ratios.size() <
+              static_cast<std::size_t>(config.num_hidden_layers)) {
+        throw std::runtime_error(
+            "DeepSeek-V4.1 compress_ratios shorter than num_hidden_layers");
+      }
+      config.compress_rope_theta =
+          optional_double_fallback(text, root, "compress_rope_theta", 0.0);
+      config.kv_source_layer_ids =
+          optional_i32_array_fallback(text, root, "kv_source_layer_ids");
+      config.index_source_layer_ids =
+          optional_i32_array_fallback(text, root, "index_source_layer_ids");
+      config.index_n_heads =
+          optional_i32_fallback(text, root, "index_n_heads", 0);
+      config.index_head_dim =
+          optional_i32_fallback(text, root, "index_head_dim", 0);
+      config.index_topk = optional_i32_fallback(text, root, "index_topk", 0);
+      config.candidate_source_layer_id =
+          optional_i32_fallback(text, root, "candidate_source_layer_id", -1);
+      config.candidate_topk_blocks =
+          optional_i32_fallback(text, root, "candidate_topk_blocks", 0);
+      config.candidate_block_size =
+          optional_i32_fallback(text, root, "candidate_block_size", 0);
+      config.hc_mult = optional_i32_fallback(text, root, "hc_mult", 1);
+      if (config.hc_mult < 2) {
+        throw std::runtime_error("DeepSeek-V4.1 requires hc_mult >= 2");
+      }
+      config.hc_sinkhorn_iters =
+          optional_i32_fallback(text, root, "hc_sinkhorn_iters", 20);
+      config.hc_eps = optional_double_fallback(text, root, "hc_eps", 1.0e-6);
+      config.engram_layer_ids =
+          optional_i32_array_fallback(text, root, "engram_layer_ids");
+      config.engram_num_embeddings =
+          optional_i64_array_fallback(text, root, "engram_num_embeddings");
+      if (config.engram_num_embeddings.size() !=
+          config.engram_layer_ids.size()) {
+        throw std::runtime_error(
+            "DeepSeek-V4.1 engram_num_embeddings length mismatch");
+      }
+      config.engram_max_ngram_size =
+          optional_i32_fallback(text, root, "engram_max_ngram_size", 0);
+      config.engram_vocab_size =
+          optional_i64_fallback(text, root, "engram_vocab_size", 0);
+      config.engram_n_heads =
+          optional_i32_fallback(text, root, "engram_n_heads", 0);
+      config.engram_head_dim =
+          optional_i32_fallback(text, root, "engram_head_dim", 0);
+      config.engram_pad_token_id =
+          optional_i32_fallback(text, root, "engram_pad_token_id", -1);
+      config.engram_compressed_vocab_size =
+          optional_i32_fallback(text, root, "engram_compressed_vocab_size", 0);
+      config.num_nextn_predict_layers =
+          optional_i32_fallback(text, root, "num_nextn_predict_layers", 0);
+      config.dspark_block_size =
+          optional_i32_fallback(text, root, "dspark_block_size", 0);
+      config.dspark_noise_token_id =
+          optional_i32_fallback(text, root, "dspark_noise_token_id", -1);
+      config.dspark_target_layer_ids =
+          optional_i32_array_fallback(text, root, "dspark_target_layer_ids");
+      config.dspark_markov_rank =
+          optional_i32_fallback(text, root, "dspark_markov_rank", 0);
+      config.dspark_n_routed_experts =
+          optional_i32_fallback(text, root, "dspark_n_routed_experts", 0);
+      config.dspark_num_experts_per_tok =
+          optional_i32_fallback(text, root, "dspark_num_experts_per_tok", 0);
+      config.has_official_fp4_kv = !config.kv_source_layer_ids.empty();
+    }
     if (config.is_qwen4_exp) {
       const auto positive = [&](std::string_view key) {
         return required_positive_i32_fallback(text, root, key);
@@ -394,9 +576,11 @@ load_qwen_model_config(const std::filesystem::path &config_path) {
           optional_i32_fallback(text, root, "moe_intermediate_size", 0));
       config.dense_intermediate_size = config.intermediate_size;
     } else if (config.num_experts < 2 ||
-               config.num_experts > (config.is_qwen4_exp ? 512 : 256) ||
+               config.num_experts >
+                   ((config.is_qwen4_exp || config.is_deepseek_v41) ? 512 : 256) ||
                config.num_experts_per_token < 1 ||
-               config.num_experts_per_token > (config.is_qwen4_exp ? 16 : 8) ||
+               config.num_experts_per_token >
+                   ((config.is_qwen4_exp || config.is_deepseek_v41) ? 16 : 8) ||
                config.num_experts_per_token > config.num_experts) {
       throw std::runtime_error("invalid MoE model geometry");
     } else {
@@ -561,6 +745,18 @@ load_qwen_model_config(const std::filesystem::path &config_path) {
         config.partial_rotary_factor =
             rs_ptr->at("partial_rotary_factor").get<double>();
       }
+      // [MODEL:DeepSeek-V4.1-Flash] Parse YaRN rope_scaling metadata.
+      if (rs_ptr->contains("rope_type") && rs_ptr->at("rope_type").is_string()) {
+        config.rope_scaling_type = rs_ptr->at("rope_type").get<std::string>();
+      }
+      config.rope_scaling_factor =
+          optional_double_fallback(*rs_ptr, *rs_ptr, "factor", 1.0);
+      config.rope_yarn_beta_fast =
+          optional_double_fallback(*rs_ptr, *rs_ptr, "beta_fast", 32.0);
+      config.rope_yarn_beta_slow =
+          optional_double_fallback(*rs_ptr, *rs_ptr, "beta_slow", 1.0);
+      config.rope_original_max_position_embeddings = optional_i32_fallback(
+          *rs_ptr, *rs_ptr, "original_max_position_embeddings", 0);
     }
     if (!std::isfinite(config.rope_theta) || !(config.rope_theta > 0.0) ||
         !std::isfinite(config.partial_rotary_factor) ||
@@ -592,13 +788,14 @@ load_qwen_model_config(const std::filesystem::path &config_path) {
       }
       config.has_attn_output_gate = gate_alt->get<bool>();
       config.has_attn_output_gate_explicit = true;
-    } else if (config.is_mla) {
+    } else if (config.is_mla || config.is_deepseek_v41) {
       config.has_attn_output_gate = false;
     }
-    config.has_qk_norm =
-        optional_bool_fallback(text, root, "has_qk_norm", !config.is_mla);
+    config.has_qk_norm = optional_bool_fallback(
+        text, root, "has_qk_norm", !config.is_mla && !config.is_deepseek_v41);
     config.has_shared_expert_gate = optional_bool_fallback(
-        text, root, "has_shared_expert_gate", !config.is_mla);
+        text, root, "has_shared_expert_gate",
+        !config.is_mla && !config.is_deepseek_v41);
 
     const Json *quant_ptr = find_nonnull_field(root, text, "quantization");
     if (quant_ptr == nullptr) {
@@ -606,6 +803,21 @@ load_qwen_model_config(const std::filesystem::path &config_path) {
     }
     if (quant_ptr != nullptr && quant_ptr->is_object()) {
       const auto &quantization = *quant_ptr;
+      // [MODEL:DeepSeek-V4.1-Flash] Capture official mixed-precision metadata.
+      if (config.is_deepseek_v41) {
+        if (quantization.contains("weight_block_size") &&
+            quantization.at("weight_block_size").is_array() &&
+            quantization.at("weight_block_size").size() == 2) {
+          config.official_fp8_block_size[0] =
+              quantization.at("weight_block_size").at(0).get<std::int32_t>();
+          config.official_fp8_block_size[1] =
+              quantization.at("weight_block_size").at(1).get<std::int32_t>();
+        }
+        config.official_scale_fmt =
+            optional_string(quantization, "scale_fmt").value_or("");
+        config.official_expert_dtype =
+            optional_string(quantization, "expert_dtype").value_or("");
+      }
       const bool has_top_spec = quantization.contains("bits") ||
                                 quantization.contains("group_size") ||
                                 quantization.contains("mode") ||
@@ -655,8 +867,12 @@ load_qwen_model_config(const std::filesystem::path &config_path) {
       v.hidden_size = optional_i32_fallback(vc, vc, "hidden_size", v.hidden_size);
       v.intermediate_size = optional_i32_fallback(
           vc, vc, "intermediate_size", v.intermediate_size);
-      v.num_heads = optional_i32_fallback(vc, vc, "num_heads", v.num_heads);
-      v.depth = optional_i32_fallback(vc, vc, "depth", v.depth);
+      v.num_heads = optional_i32_fallback(
+          vc, vc, "num_heads",
+          optional_i32_fallback(vc, vc, "num_attention_heads", v.num_heads));
+      v.depth = optional_i32_fallback(
+          vc, vc, "depth",
+          optional_i32_fallback(vc, vc, "num_hidden_layers", v.depth));
       v.in_channels = optional_i32_fallback(vc, vc, "in_channels", v.in_channels);
       v.patch_size = optional_i32_fallback(vc, vc, "patch_size", v.patch_size);
       v.temporal_patch_size = optional_i32_fallback(
@@ -672,6 +888,18 @@ load_qwen_model_config(const std::filesystem::path &config_path) {
           optional_double_fallback(vc, vc, "layer_norm_eps", v.norm_eps);
       v.use_postshuffle_norm = optional_bool_fallback(
           vc, vc, "use_postshuffle_norm", v.use_postshuffle_norm);
+      if (config.is_deepseek_v41) {
+        v.downsample_ratio =
+            optional_i32_fallback(vc, vc, "downsample_ratio", 0);
+        v.max_image_tokens =
+            optional_i32_fallback(vc, vc, "max_image_tokens", 0);
+        v.rope_theta =
+            optional_double_fallback(vc, vc, "rope_theta", v.rope_theta);
+        if (const auto mp_it = vc.find("min_pixels");
+            mp_it != vc.end() && mp_it->is_number_integer()) {
+          v.min_pixels = mp_it->get<std::int64_t>();
+        }
+      }
       if (v.hidden_size <= 0 || v.intermediate_size <= 0 || v.num_heads <= 0 ||
           v.depth <= 0 || v.in_channels <= 0 || v.patch_size <= 0 ||
           v.temporal_patch_size <= 0 || v.spatial_merge_size <= 0 ||
@@ -784,6 +1012,9 @@ void reconcile_qwen_config_with_artifact(QwenModelConfig &config,
   }
 
   for (std::size_t layer = 0; layer < config.layer_types.size(); ++layer) {
+    if (config.is_deepseek_v41) {
+      break;
+    }
     if (config.layer_types[layer] != LayerType::full_attention) {
       continue;
     }
@@ -868,6 +1099,12 @@ void reconcile_qwen_config_with_artifact(QwenModelConfig &config,
     if (sh_gate_proj == nullptr) {
       sh_gate_proj = find_text_suffix("layers.0.mlp.shared_experts.gate_proj");
     }
+    if (sh_gate_proj == nullptr && config.is_deepseek_v41) {
+      sh_gate_proj = find_text_suffix(".ffn.shared_experts.w1");
+      if (sh_gate_proj == nullptr) {
+        sh_gate_proj = find_text_suffix("layers.0.ffn.shared_experts.w1");
+      }
+    }
     if (sh_gate_proj == nullptr) {
       config.shared_expert_intermediate_size = 0;
       config.has_shared_expert_gate = false;
@@ -888,7 +1125,11 @@ void reconcile_qwen_config_with_artifact(QwenModelConfig &config,
     if (is_text_obj(obj) &&
         (obj.name == "lm_head" || obj.name == "lm_head.weight" ||
          obj.name.ends_with(".lm_head") ||
-         obj.name.ends_with(".lm_head.weight"))) {
+         obj.name.ends_with(".lm_head.weight") ||
+         (config.is_deepseek_v41 &&
+          (obj.name == "head" || obj.name == "head.weight" ||
+           obj.name.ends_with(".head") ||
+           obj.name.ends_with(".head.weight"))))) {
       has_dedicated_lm_head = true;
       break;
     }

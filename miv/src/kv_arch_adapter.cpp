@@ -45,6 +45,12 @@ bool is_affine4_dtype(std::string_view kv_dtype) noexcept {
          kv_accel_detail::ascii_iequals(kv_dtype, "affine4");
 }
 
+bool is_fp4_kv_dtype(std::string_view kv_dtype) noexcept {
+  return kv_accel_detail::ascii_iequals(kv_dtype, "fp4") ||
+         kv_accel_detail::ascii_iequals(kv_dtype, "fp4_e2m1_e4m3") ||
+         kv_accel_detail::ascii_iequals(kv_dtype, "official_fp4_kv");
+}
+
 U32 round_down_page(U32 tokens, U32 page_tokens) noexcept {
   if (page_tokens == 0U) {
     return tokens;
@@ -131,6 +137,11 @@ void populate_budget_params(const KvArchitectureAdapter &adapter,
 
 KvArchAdapterKind
 detect_kv_arch_adapter_kind(const QwenModelConfig &config) noexcept {
+  // [MODEL:DeepSeek-V4.1-Flash] Explicitly isolate DeepSeek-V4.1 4-layer shared
+  // CSA2 KV before indexer_n_heads / is_mla checks.
+  if (config.is_deepseek_v41) {
+    return KvArchAdapterKind::deepseek_v41_csa2;
+  }
   if (config.indexer_n_heads > 0)
     return KvArchAdapterKind::qwen4_qsa_hybrid;
   if (config.is_mla || config.mla_attention_layers() > 0) {
@@ -145,6 +156,8 @@ detect_kv_arch_adapter_kind(const QwenModelConfig &config) noexcept {
 std::unique_ptr<KvArchitectureAdapter>
 create_kv_architecture_adapter(const QwenModelConfig &config, U32 page_tokens) {
   switch (detect_kv_arch_adapter_kind(config)) {
+  case KvArchAdapterKind::deepseek_v41_csa2:
+    return std::make_unique<DeepSeekV41Csa2Adapter>(config, page_tokens);
   case KvArchAdapterKind::mla_latent:
     return std::make_unique<MlaLatentAdapter>(config, page_tokens);
   case KvArchAdapterKind::qwen4_qsa_hybrid:
@@ -758,6 +771,264 @@ MlaLatentAdapter::resolve(const KvAccelSupportQuery &query) const {
 }
 
 // ============================================================================
+// DeepSeekV41Csa2Adapter
+// ============================================================================
+
+DeepSeekV41Csa2Adapter::DeepSeekV41Csa2Adapter(const QwenModelConfig &config,
+                                               U32 page_tokens)
+    : page_tokens_(page_tokens ? page_tokens : kDefaultKvPageTokens),
+      head_dim_(config.head_dim > 0 ? static_cast<U32>(config.head_dim) : 512U),
+      index_head_dim_(config.index_head_dim > 0
+                          ? static_cast<U32>(config.index_head_dim)
+                          : 64U),
+      sliding_window_(config.sliding_window > 0
+                          ? static_cast<U32>(config.sliding_window)
+                          : 128U) {
+  const U32 total_layers =
+      config.num_hidden_layers > 0 ? static_cast<U32>(config.num_hidden_layers)
+                                   : 40U;
+  std::vector<std::int32_t> kv_owners = config.kv_source_layer_ids;
+  if (kv_owners.empty() && total_layers >= 21U) {
+    kv_owners = {2, 8, 14, 20};
+  }
+  std::vector<std::int32_t> idx_owners = config.index_source_layer_ids;
+  if (idx_owners.empty() && total_layers >= 21U) {
+    idx_owners = {2, 8, 14, 20, 22, 26, 30, 34};
+  }
+  index_owner_layer_count_ = static_cast<U32>(idx_owners.size());
+
+  policies_.reserve(total_layers);
+  for (U32 i = 0U; i < total_layers; ++i) {
+    const bool is_owner =
+        std::find(kv_owners.begin(), kv_owners.end(),
+                  static_cast<std::int32_t>(i)) != kv_owners.end();
+    KvLayerPolicy policy;
+    policy.layer_index = i;
+    policy.layer_type = LayerType::mla_attention;
+    if (is_owner) {
+      policy.eviction_policy = KvLayerEvictionPolicy::participate_paged_eviction;
+      policy.offload_granularity = KvLayerOffloadGranularity::page_level;
+      policy.exempt_from_eviction = false;
+      policy.allows_page_recall = true;
+      policy.requires_session_slab_checkpoint = false;
+      evictable_.push_back(i);
+      std::uint32_t ratio = 1U;
+      if (i < config.compress_ratios.size() && config.compress_ratios[i] > 1) {
+        ratio = static_cast<std::uint32_t>(config.compress_ratios[i]);
+      } else if (i < 20U && config.compress_ratios.empty()) {
+        ratio = 2U;
+      }
+      owner_compress_ratios_.push_back(ratio);
+    } else {
+      policy.eviction_policy = KvLayerEvictionPolicy::exempt_from_eviction;
+      policy.offload_granularity =
+          KvLayerOffloadGranularity::session_checkpoint_only;
+      policy.exempt_from_eviction = true;
+      policy.allows_page_recall = false;
+      policy.requires_session_slab_checkpoint = true;
+      exempt_.push_back(i);
+    }
+    policies_.push_back(policy);
+  }
+}
+
+KvArchAdapterKind DeepSeekV41Csa2Adapter::kind() const noexcept {
+  return KvArchAdapterKind::deepseek_v41_csa2;
+}
+
+std::string_view DeepSeekV41Csa2Adapter::name() const noexcept {
+  return kv_arch_adapter_kind_to_string(KvArchAdapterKind::deepseek_v41_csa2);
+}
+
+U32 DeepSeekV41Csa2Adapter::total_layers() const noexcept {
+  return static_cast<U32>(policies_.size());
+}
+
+U32 DeepSeekV41Csa2Adapter::page_tokens() const noexcept { return page_tokens_; }
+
+const std::vector<KvLayerPolicy> &
+DeepSeekV41Csa2Adapter::layer_policies() const noexcept {
+  return policies_;
+}
+
+const KvLayerPolicy &
+DeepSeekV41Csa2Adapter::layer_policy(U32 layer_index) const {
+  if (layer_index >= policies_.size()) {
+    throw std::out_of_range("DeepSeekV41Csa2Adapter layer_index out of range");
+  }
+  return policies_[layer_index];
+}
+
+std::span<const U32>
+DeepSeekV41Csa2Adapter::evictable_layers() const noexcept {
+  return evictable_;
+}
+
+std::span<const U32> DeepSeekV41Csa2Adapter::exempt_layers() const noexcept {
+  return exempt_;
+}
+
+bool DeepSeekV41Csa2Adapter::has_recurrent_state() const noexcept {
+  return true;
+}
+
+bool DeepSeekV41Csa2Adapter::uses_latent_kv_pages() const noexcept {
+  return true;
+}
+
+bool DeepSeekV41Csa2Adapter::allows_intra_session_cold_kv_recall() const noexcept {
+  return !evictable_.empty();
+}
+
+bool DeepSeekV41Csa2Adapter::never_backtrack_recurrent_on_recall() const noexcept {
+  return true;
+}
+
+bool DeepSeekV41Csa2Adapter::supports_storage_format(
+    KvStorageFormat format) const noexcept {
+  return format == KvStorageFormat::Fp4E2M1E4M3 ||
+         format == KvStorageFormat::BFloat16;
+}
+
+bool DeepSeekV41Csa2Adapter::supports_kv_dtype(
+    std::string_view kv_dtype) const noexcept {
+  return is_fp4_kv_dtype(kv_dtype) || is_bf16_dtype(kv_dtype);
+}
+
+U64 DeepSeekV41Csa2Adapter::kv_page_bytes_per_layer(
+    KvStorageFormat format) const {
+  if (!supports_storage_format(format)) {
+    throw std::invalid_argument(
+        "DeepSeekV41Csa2Adapter: only fp4 and bf16 KV formats are supported");
+  }
+  if (head_dim_ == 0U) {
+    return 0ULL;
+  }
+  // 1 KV latent head per owner layer (compressed K/V vector of head_dim).
+  return kv_page_bytes(format, page_tokens_, 1U, head_dim_);
+}
+
+U64 DeepSeekV41Csa2Adapter::kv_page_bytes_all_evictable_layers(
+    KvStorageFormat format) const {
+  return checked_mul(static_cast<U64>(evictable_.size()),
+                     kv_page_bytes_per_layer(format));
+}
+
+double DeepSeekV41Csa2Adapter::effective_bytes_per_token(
+    KvStorageFormat format) const noexcept {
+  // Exact CSA2 owner storage: each KV owner stores `vec_bytes / compress_ratio`
+  // per logical token, plus each Indexer owner stores FP8 keys (`index_head_dim`
+  // bytes + per-32 UE8M0 scale). On 1214 (owners [2,8,14] ratio 2 + [20] ratio 1,
+  // 8 index owners dim=64):
+  //   - FP4 (288 B/vec): 2.5 * 288 = 720 B Main KV + 8 * 66 = 528 B Indexer (+metadata)
+  //   - Upper-bound accounting aligned with Stage 6 budget (~1.7 KiB/tok FP4, ~3.7 KiB/tok BF16).
+  double vec_bytes = 0.0;
+  if (format == KvStorageFormat::Fp4E2M1E4M3) {
+    vec_bytes = static_cast<double>(head_dim_ / 2U + head_dim_ / 16U);
+  } else {
+    vec_bytes = static_cast<double>(head_dim_) * 2.0;
+  }
+  double main_per_tok = 0.0;
+  for (const U32 ratio : owner_compress_ratios_) {
+    main_per_tok += vec_bytes / static_cast<double>(std::max(1U, ratio));
+  }
+  const double idx_vec_bytes =
+      static_cast<double>(index_head_dim_) +
+      static_cast<double>((index_head_dim_ + 31U) / 32U);
+  const double idx_per_tok =
+      static_cast<double>(index_owner_layer_count_) * idx_vec_bytes;
+  // Include 15% page alignment / slab overhead so capacity estimates match RSS.
+  return (main_per_tok + idx_per_tok) * 1.15;
+}
+
+U64 DeepSeekV41Csa2Adapter::estimated_session_kv_bytes(
+    KvStorageFormat format, U32 tokens) const noexcept {
+  const double per_tok = effective_bytes_per_token(format);
+  const double main_idx = per_tok * static_cast<double>(tokens);
+  // Per-layer sliding window cache ([window * head_dim * bf16]) is bounded O(1).
+  const double window_bytes =
+      static_cast<double>(total_layers()) *
+      static_cast<double>(sliding_window_) *
+      static_cast<double>(head_dim_) * 2.0;
+  return static_cast<U64>(std::ceil(main_idx + window_bytes));
+}
+
+bool DeepSeekV41Csa2Adapter::is_actkv_recommended(
+    KvStorageFormat format, U32 max_context, U32 max_concurrency) noexcept {
+  // For <=256K or FP4 KV, 4-layer CSA2 KV is already <=435 MiB/session (1.74 GiB at B=4).
+  // ActKV is only recommended if user forces BF16 KV on B>=4 x 1M contexts.
+  return format == KvStorageFormat::BFloat16 && max_context >= 1048576U &&
+         max_concurrency >= 4U;
+}
+
+U32 DeepSeekV41Csa2Adapter::recommend_budget_tokens(
+    U32 max_context, U64 memory_budget_bytes) const noexcept {
+  U64 page_bytes_all = 0ULL;
+  try {
+    page_bytes_all =
+        kv_page_bytes_all_evictable_layers(KvStorageFormat::Fp4E2M1E4M3);
+  } catch (...) {
+    page_bytes_all = 0ULL;
+  }
+  return compute_auto_budget_tokens(max_context, page_tokens_, page_bytes_all,
+                                    memory_budget_bytes, true);
+}
+
+KvAccelResolution
+DeepSeekV41Csa2Adapter::resolve(const KvAccelSupportQuery &query) const {
+  const KvAccelMode req = query.config.mode;
+  if (req == KvAccelMode::off) {
+    return make_off_resolution(kind(), req);
+  }
+  if (!validate_kv_accel_config(query.config)) {
+    return make_off_resolution(kind(), req, kv_accel_reason::kInvalidConfig);
+  }
+  if (!supports_kv_dtype(query.kv_dtype)) {
+    return make_off_resolution(kind(), req,
+                               kv_accel_reason::kUnsupportedStorageFormat);
+  }
+  if (evictable_.empty()) {
+    return make_off_resolution(kind(), req, kv_accel_reason::kNoEvictableLayers);
+  }
+
+  const bool want_p1 = kv_accel_uses_actkv(req);
+  const bool want_p2 = kv_accel_uses_kvmem(req);
+  const bool nvme_disk_ok = query.config.kvmem_disk_gb > 0.0;
+  const bool nvme_ok = nvme_disk_ok && query.nvme_tier_ready;
+
+  if (want_p2 && !nvme_ok) {
+    const std::string_view reason =
+        !nvme_disk_ok ? kv_accel_reason::kNvmeDiskDisabled
+                      : kv_accel_reason::kNvmeInitFailed;
+    if (!want_p1) {
+      return make_off_resolution(kind(), req, reason);
+    }
+    KvAccelResolution res;
+    res.adapter_kind = kind();
+    res.requested_mode = req;
+    res.effective_mode = KvAccelMode::actkv_lite;
+    res.active = true;
+    res.p1_actkv_enabled = true;
+    res.p2_session_offload_enabled = false;
+    res.p2_page_recall_enabled = false;
+    res.inactive_reason = std::string(reason);
+    populate_budget_params(*this, query, res);
+    return res;
+  }
+
+  KvAccelResolution res;
+  res.adapter_kind = kind();
+  res.requested_mode = req;
+  res.effective_mode = req;
+  res.active = true;
+  res.p1_actkv_enabled = want_p1;
+  res.p2_session_offload_enabled = want_p2;
+  res.p2_page_recall_enabled = want_p1 && want_p2;
+  populate_budget_params(*this, query, res);
+  return res;
+}
+
+// ============================================================================
 // Dynamic / Static YaRN RoPE Scaling & Frequency Table Generation
 // ============================================================================
 
@@ -842,7 +1113,7 @@ resolve_effective_rope_scaling(const RopeScalingConfig &cfg, U32 seq_len,
 }
 
 U32 resolve_model_rotary_dim(const QwenModelConfig &config) noexcept {
-  if (config.is_mla || config.mla_attention_layers() > 0) {
+  if (config.is_deepseek_v41 || config.is_mla || config.mla_attention_layers() > 0) {
     return config.qk_rope_head_dim > 0
                ? (static_cast<U32>(config.qk_rope_head_dim) & ~1U)
                : 0U;

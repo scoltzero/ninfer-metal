@@ -79,6 +79,10 @@ add_library(
   src/artifact.cpp
   src/bounded_batch.cpp
   src/capability.cpp
+  src/deepseek_v41_backend.mm
+  src/deepseek_v41_forward.cpp
+  src/deepseek_v41_mivt.mm
+  src/deepseek_engram.cpp
   src/dflash2.cpp
   src/dflash2_program.cpp
   src/dflash_forward.cpp
@@ -560,6 +564,63 @@ add_custom_target(
   omlx_m5_mivfp4_encoder
   ALL
   DEPENDS mivfp4_encoder "${_mivfp4_encoder_metallib}")
+
+# [MODEL:DeepSeek-V4.1-Flash] Metal MIVT SyAv tail-biting cyclic Viterbi encoder
+set(_mivt_trellis_encoder_air "${OMLX_M5_ENCODER_OUTPUT_DIR}/trellis_search.air")
+set(_mivt_trellis_encoder_metallib "${OMLX_M5_ENCODER_OUTPUT_DIR}/mivt_trellis_encoder.metallib")
+add_custom_command(
+  OUTPUT "${_mivt_trellis_encoder_air}"
+  COMMAND
+    "${CMAKE_COMMAND}" -E env
+    "DEVELOPER_DIR=${OMLX_M5_DEVELOPER_DIR}"
+    "${OMLX_M5_XCRUN}" -sdk macosx metal
+    -O3
+    -fno-fast-math
+    -mmacosx-version-min=15.0
+    -c "${CMAKE_SOURCE_DIR}/encoder/metal/trellis_search.metal"
+    -o "${_mivt_trellis_encoder_air}"
+  DEPENDS "${CMAKE_SOURCE_DIR}/encoder/metal/trellis_search.metal"
+  COMMENT "Compiling encoder/metal/trellis_search.metal"
+  VERBATIM)
+add_custom_command(
+  OUTPUT "${_mivt_trellis_encoder_metallib}"
+  COMMAND
+    "${CMAKE_COMMAND}" -E env
+    "DEVELOPER_DIR=${OMLX_M5_DEVELOPER_DIR}"
+    "${OMLX_M5_XCRUN}" -sdk macosx metallib
+    "${_mivt_trellis_encoder_air}"
+    -o "${_mivt_trellis_encoder_metallib}"
+  DEPENDS "${_mivt_trellis_encoder_air}"
+  COMMENT "Linking mivt_trellis_encoder.metallib"
+  VERBATIM)
+add_library(
+  mivt_trellis_encoder
+  SHARED
+  "${CMAKE_SOURCE_DIR}/encoder/metal/trellis_bridge.mm")
+set_target_properties(
+  mivt_trellis_encoder
+  PROPERTIES
+    OUTPUT_NAME "mivt_trellis_encoder"
+    LIBRARY_OUTPUT_DIRECTORY "${OMLX_M5_ENCODER_OUTPUT_DIR}")
+target_compile_features(mivt_trellis_encoder PRIVATE cxx_std_20)
+target_compile_options(
+  mivt_trellis_encoder
+  PRIVATE
+  -O3
+  -ffp-contract=off
+  -fobjc-arc
+  -Wall
+  -Wextra
+  -Werror)
+target_link_libraries(
+  mivt_trellis_encoder
+  PRIVATE
+  "-framework Foundation"
+  "-framework Metal")
+add_custom_target(
+  omlx_m5_mivt_trellis_encoder
+  ALL
+  DEPENDS mivt_trellis_encoder "${_mivt_trellis_encoder_metallib}")
 
 omlx_m5_compile_metallib(
   omlx_m5_dflash_forward_metallib
@@ -2245,6 +2306,63 @@ omlx_m5_compile_metallib(omlx_m5_attention_page_score_metallib
   "omlx_m5_attention_page_score.metallib" "15.0")
 add_dependencies(omlx_m5_qwen_forward_resources omlx_m5_attention_page_score_metallib)
 
+# [MODEL:DeepSeek-V4.1-Flash] Isolated Metal kernel compilations
+omlx_m5_compile_metallib(omlx_m5_deepseek_v41_hc_metallib
+  "${CMAKE_CURRENT_SOURCE_DIR}/kernels/deepseek_v41_hc.metal"
+  "omlx_m5_deepseek_v41_hc.metallib" "15.0")
+add_dependencies(omlx_m5_qwen_forward_resources omlx_m5_deepseek_v41_hc_metallib)
+
+omlx_m5_compile_metallib(omlx_m5_deepseek_v41_mla_csa2_metallib
+  "${CMAKE_CURRENT_SOURCE_DIR}/kernels/deepseek_v41_mla_csa2.metal"
+  "omlx_m5_deepseek_v41_mla_csa2.metallib" "15.0")
+add_dependencies(omlx_m5_qwen_forward_resources omlx_m5_deepseek_v41_mla_csa2_metallib)
+
+omlx_m5_compile_metallib(omlx_m5_deepseek_v41_moe_gate_metallib
+  "${CMAKE_CURRENT_SOURCE_DIR}/kernels/deepseek_v41_moe_gate.metal"
+  "omlx_m5_deepseek_v41_moe_gate.metallib" "15.0")
+add_dependencies(omlx_m5_qwen_forward_resources omlx_m5_deepseek_v41_moe_gate_metallib)
+
+omlx_m5_compile_metallib(omlx_m5_deepseek_v41_engram_metallib
+  "${CMAKE_CURRENT_SOURCE_DIR}/kernels/deepseek_v41_engram.metal"
+  "omlx_m5_deepseek_v41_engram.metallib" "15.0")
+add_dependencies(omlx_m5_qwen_forward_resources omlx_m5_deepseek_v41_engram_metallib)
+
+if(OMLX_M5_MACOS_SDK_VERSION VERSION_GREATER_EQUAL 27.0)
+  omlx_m5_compile_metallib(omlx_m5_mivt_moe_decode_metallib
+    "${CMAKE_CURRENT_SOURCE_DIR}/kernels/mivt_moe_decode.metal"
+    "omlx_m5_mivt_moe_decode.metallib" "27.0"
+    EXTRA_FLAGS -std=metal4.0
+    EXTRA_DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/kernels/mivt_common.h"
+                  "${CMAKE_CURRENT_SOURCE_DIR}/kernels/fwht64.h")
+  add_dependencies(omlx_m5_qwen_forward_resources omlx_m5_mivt_moe_decode_metallib)
+
+  omlx_m5_compile_metallib(omlx_m5_mivt_verify_nax_metallib
+    "${CMAKE_CURRENT_SOURCE_DIR}/kernels/mivt_verify_nax.metal"
+    "omlx_m5_mivt_verify_nax.metallib" "27.0"
+    EXTRA_FLAGS -std=metal4.0
+    EXTRA_DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/kernels/mivt_common.h"
+                  "${CMAKE_CURRENT_SOURCE_DIR}/kernels/fwht64.h")
+  add_dependencies(omlx_m5_qwen_forward_resources omlx_m5_mivt_verify_nax_metallib)
+
+  omlx_m5_compile_metallib(omlx_m5_mivt_wxa8_nax_metallib
+    "${CMAKE_CURRENT_SOURCE_DIR}/kernels/mivt_wxa8_nax.metal"
+    "omlx_m5_mivt_wxa8_nax.metallib" "27.0"
+    EXTRA_FLAGS -std=metal4.0
+    EXTRA_DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/kernels/mivt_common.h"
+                  "${CMAKE_CURRENT_SOURCE_DIR}/kernels/fwht64.h")
+  add_dependencies(omlx_m5_qwen_forward_resources omlx_m5_mivt_wxa8_nax_metallib)
+
+  omlx_m5_compile_metallib(omlx_m5_deepseek_v41_backend_metallib
+    "${CMAKE_CURRENT_SOURCE_DIR}/kernels/deepseek_v41_backend.metal"
+    "omlx_m5_deepseek_v41_backend.metallib" "27.0"
+    EXTRA_FLAGS -std=metal4.0
+    EXTRA_DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/kernels/mivt_common.h"
+                  "${CMAKE_CURRENT_SOURCE_DIR}/kernels/fwht64.h"
+                  "${CMAKE_CURRENT_SOURCE_DIR}/kernels/common_math.h"
+                  "${CMAKE_CURRENT_SOURCE_DIR}/kernels/fp4_codec.h")
+  add_dependencies(omlx_m5_qwen_forward_resources omlx_m5_deepseek_v41_backend_metallib)
+endif()
+
 add_dependencies(mseries_backendd omlx_m5_qwen_forward_resources)
 if(TARGET omlx_m5_native)
   add_dependencies(omlx_m5_native omlx_m5_qwen_forward_resources)
@@ -2265,6 +2383,85 @@ add_test(NAME omlx_m5_p02_tf_row_exact COMMAND $<TARGET_FILE:omlx_m5_tf_row_exac
   "${OMLX_M5_METAL_OUTPUT_DIR}")
 add_test(NAME omlx_m5_full_model_measurement COMMAND "${Python_EXECUTABLE}"
   "${CMAKE_CURRENT_SOURCE_DIR}/tests/full_model_measurement_tests.py")
+
+# [MODEL:DeepSeek-V4.1-Flash] Stage 2 unit/Metal tests & Tiny-Config PyTorch parity runner
+add_executable(omlx_m5_dsv41_stage2_tests tests/dsv41_stage2_tests.cpp)
+target_link_libraries(omlx_m5_dsv41_stage2_tests PRIVATE omlx_m5_runtime)
+add_dependencies(omlx_m5_dsv41_stage2_tests
+  omlx_m5_deepseek_v41_hc_metallib
+  omlx_m5_deepseek_v41_mla_csa2_metallib
+  omlx_m5_deepseek_v41_moe_gate_metallib
+  omlx_m5_deepseek_v41_engram_metallib)
+add_test(NAME omlx_m5_dsv41_stage2 COMMAND $<TARGET_FILE:omlx_m5_dsv41_stage2_tests>
+  "${OMLX_M5_METAL_OUTPUT_DIR}")
+
+add_executable(omlx_m5_dsv41_stage2_runner tests/dsv41_stage2_oracle_runner.cpp)
+target_include_directories(omlx_m5_dsv41_stage2_runner PRIVATE ${OMLX_M5_THIRD_PARTY_INCLUDE_DIR})
+target_link_libraries(omlx_m5_dsv41_stage2_runner PRIVATE omlx_m5_runtime)
+
+# [MODEL:DeepSeek-V4.1-Flash] Stage 3 Row-Interleaved Engram SSD Offload & 0-ULP GPU tests
+add_executable(omlx_m5_dsv41_stage3_tests tests/dsv41_stage3_tests.cpp)
+target_link_libraries(omlx_m5_dsv41_stage3_tests PRIVATE omlx_m5_runtime)
+add_dependencies(omlx_m5_dsv41_stage3_tests omlx_m5_deepseek_v41_engram_metallib)
+add_test(NAME omlx_m5_dsv41_stage3 COMMAND $<TARGET_FILE:omlx_m5_dsv41_stage3_tests>
+  "${OMLX_M5_METAL_OUTPUT_DIR}")
+
+# [MODEL:DeepSeek-V4.1-Flash] Stage 5 Tri-State MIVT2.5e Metal 4 Microkernels & SharedEvent Engram
+if(TARGET omlx_m5_mivt_moe_decode_metallib AND
+   TARGET omlx_m5_mivt_verify_nax_metallib AND
+   TARGET omlx_m5_mivt_wxa8_nax_metallib)
+  add_executable(omlx_m5_dsv41_stage5_tests tests/dsv41_stage5_tests.mm)
+  target_include_directories(omlx_m5_dsv41_stage5_tests PRIVATE
+    ${OMLX_M5_THIRD_PARTY_INCLUDE_DIR})
+  target_compile_features(omlx_m5_dsv41_stage5_tests PRIVATE cxx_std_20)
+  target_compile_options(omlx_m5_dsv41_stage5_tests PRIVATE
+    -Wall -Wextra -Wpedantic -Werror
+    "$<$<COMPILE_LANGUAGE:OBJCXX>:-fobjc-arc>")
+  target_link_libraries(omlx_m5_dsv41_stage5_tests PRIVATE
+    omlx_m5_runtime
+    "-framework Foundation"
+    "-framework Metal")
+  add_dependencies(omlx_m5_dsv41_stage5_tests
+    omlx_m5_mivt_moe_decode_metallib
+    omlx_m5_mivt_verify_nax_metallib
+    omlx_m5_mivt_wxa8_nax_metallib
+    omlx_m5_deepseek_v41_engram_metallib)
+  add_test(NAME omlx_m5_dsv41_stage5 COMMAND $<TARGET_FILE:omlx_m5_dsv41_stage5_tests>
+    "${OMLX_M5_METAL_OUTPUT_DIR}" --mode unit)
+endif()
+
+# [MODEL:DeepSeek-V4.1-Flash] Stage 6 UMA/KV/SharedPinned/NvmeKvTier Suite
+add_executable(omlx_m5_dsv41_stage6_tests tests/dsv41_stage6_tests.mm)
+target_include_directories(omlx_m5_dsv41_stage6_tests PRIVATE
+  ${CMAKE_CURRENT_SOURCE_DIR}/src
+  ${OMLX_M5_THIRD_PARTY_INCLUDE_DIR})
+target_compile_features(omlx_m5_dsv41_stage6_tests PRIVATE cxx_std_20)
+target_compile_options(omlx_m5_dsv41_stage6_tests PRIVATE
+  -Wall -Wextra -Wpedantic -Werror
+  "$<$<COMPILE_LANGUAGE:OBJCXX>:-fobjc-arc>")
+target_link_libraries(omlx_m5_dsv41_stage6_tests PRIVATE
+  omlx_m5_runtime
+  "-framework Foundation"
+  "-framework Metal")
+add_test(NAME omlx_m5_dsv41_stage6 COMMAND $<TARGET_FILE:omlx_m5_dsv41_stage6_tests>
+  --mode unit)
+
+# [MODEL:DeepSeek-V4.1-Flash] Stage 7 GPU-Resident MIVT2.5e + DSpark + Engram End-to-End Backend Suite
+add_executable(omlx_m5_dsv41_stage7_tests tests/dsv41_stage7_tests.mm)
+target_include_directories(omlx_m5_dsv41_stage7_tests PRIVATE
+  ${CMAKE_CURRENT_SOURCE_DIR}/src
+  ${OMLX_M5_THIRD_PARTY_INCLUDE_DIR})
+target_compile_features(omlx_m5_dsv41_stage7_tests PRIVATE cxx_std_20)
+target_compile_options(omlx_m5_dsv41_stage7_tests PRIVATE
+  -Wall -Wextra -Wpedantic -Werror
+  "$<$<COMPILE_LANGUAGE:OBJCXX>:-fobjc-arc>")
+target_link_libraries(omlx_m5_dsv41_stage7_tests PRIVATE
+  omlx_m5_runtime
+  "-framework Foundation"
+  "-framework Metal")
+add_dependencies(omlx_m5_dsv41_stage7_tests omlx_m5_qwen_forward_resources)
+add_test(NAME omlx_m5_dsv41_stage7 COMMAND $<TARGET_FILE:omlx_m5_dsv41_stage7_tests>
+  "${OMLX_M5_METAL_OUTPUT_DIR}" --mode unit)
 
 if(OMLX_M5_HAS_NUMPY)
   add_executable(omlx_m5_control_fixture_runner tests/control_fixture_runner.cpp)
@@ -3095,6 +3292,15 @@ if(OMLX_M5_BUILD_NAX_METALLIB AND
       omlx_m5_gdn_chunk_nax_metallib
       omlx_m5_cache_blend_metallib
       omlx_m5_ane_pack_unpack_metallib)
+    if(TARGET omlx_m5_mivt_moe_decode_metallib AND
+       TARGET omlx_m5_mivt_verify_nax_metallib AND
+       TARGET omlx_m5_mivt_wxa8_nax_metallib)
+      add_dependencies(
+        omlx_m5_prefill_sram_spill_audit_tests
+        omlx_m5_mivt_moe_decode_metallib
+        omlx_m5_mivt_verify_nax_metallib
+        omlx_m5_mivt_wxa8_nax_metallib)
+    endif()
     add_test(
       NAME omlx_m5_prefill_sram_spill_audit
       COMMAND

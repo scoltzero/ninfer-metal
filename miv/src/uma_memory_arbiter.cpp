@@ -13,6 +13,7 @@
 #include <algorithm>
 #include <cctype>
 #include <cmath>
+#include <cstdio>
 #include <limits>
 #include <utility>
 #include <vector>
@@ -66,6 +67,74 @@ query_sysctl_u64(const char *name) noexcept {
   return std::nullopt;
 }
 #endif
+
+struct TierReserveSpec {
+  std::uint64_t reserve_bytes = 0;
+  double active_reclaim_ratio = 0.25;
+};
+
+[[nodiscard]] TierReserveSpec compute_tier_reserve(std::uint64_t total_ram,
+                                                   UmaGuardTier tier) noexcept {
+  constexpr std::uint64_t kGiB = 1ULL << 30;
+  const std::uint64_t aggressive_reserve = std::clamp(
+      static_cast<std::uint64_t>(static_cast<double>(total_ram) *
+                                 (3.0 / 128.0)),
+      (3ULL * kGiB) / 2ULL, 12ULL * kGiB);
+
+  double share = 0.08;
+  std::uint64_t min_reserve = 3ULL * kGiB;
+  std::uint64_t max_reserve = 13ULL * kGiB;
+  double active_reclaim_ratio = 0.25;
+
+  switch (tier) {
+  case UmaGuardTier::Safe:
+    share = 0.20;
+    min_reserve = 6ULL * kGiB;
+    max_reserve = 32ULL * kGiB;
+    active_reclaim_ratio = 0.00;
+    break;
+  case UmaGuardTier::Balanced:
+    share = 0.08;
+    min_reserve = 3ULL * kGiB;
+    max_reserve = 13ULL * kGiB;
+    active_reclaim_ratio = 0.25;
+    break;
+  case UmaGuardTier::Aggressive:
+    active_reclaim_ratio = 0.50;
+    break;
+  case UmaGuardTier::Custom:
+    active_reclaim_ratio = 0.25;
+    break;
+  }
+
+  std::uint64_t tier_reserve = 0ULL;
+  if (tier == UmaGuardTier::Aggressive) {
+    tier_reserve = aggressive_reserve;
+  } else if (tier == UmaGuardTier::Custom) {
+    tier_reserve = std::max<std::uint64_t>(2ULL * kGiB, aggressive_reserve);
+  } else {
+    const std::uint64_t raw_share_reserve =
+        static_cast<std::uint64_t>(static_cast<double>(total_ram) * share);
+    tier_reserve = std::clamp(raw_share_reserve, min_reserve, max_reserve);
+    if (tier == UmaGuardTier::Balanced) {
+      const std::uint64_t balanced_floor_reserve =
+          static_cast<std::uint64_t>(static_cast<double>(total_ram) * 0.05);
+      tier_reserve = std::max(tier_reserve, balanced_floor_reserve);
+    }
+  }
+  if (tier_reserve > total_ram / 2ULL) {
+    tier_reserve = total_ram / 2ULL;
+  }
+  return {.reserve_bytes = tier_reserve,
+          .active_reclaim_ratio = active_reclaim_ratio};
+}
+
+[[nodiscard]] std::string format_gib_1dp(std::uint64_t bytes) {
+  char buf[32]{};
+  const double gib = static_cast<double>(bytes) / static_cast<double>(1ULL << 30);
+  std::snprintf(buf, sizeof(buf), "%.1f", gib);
+  return std::string(buf);
+}
 
 } // namespace
 
@@ -374,6 +443,14 @@ UmaMemoryArbiter::~UmaMemoryArbiter() {
 
 void UmaMemoryArbiter::configure_host_guard(UmaHostGuardConfig config) {
   std::scoped_lock lock(guard_mu_);
+  const std::uint64_t existing_reserve =
+      engram_page_cache_reserve_bytes_.load(std::memory_order_acquire);
+  if (config.engram_page_cache_reserve_bytes > 0ULL) {
+    engram_page_cache_reserve_bytes_.store(
+        config.engram_page_cache_reserve_bytes, std::memory_order_release);
+  } else if (existing_reserve > 0ULL) {
+    config.engram_page_cache_reserve_bytes = existing_reserve;
+  }
   host_guard_ = std::move(config);
   release_credit_bytes_ = 0ULL;
   release_credit_ts_ = {};
@@ -381,6 +458,21 @@ void UmaMemoryArbiter::configure_host_guard(UmaHostGuardConfig config) {
   last_own_phys_bytes_ = 0ULL;
   consecutive_over_abort_ = 0U;
   last_pressure_level_.store(UmaPressureLevel::Ok, std::memory_order_release);
+}
+
+void UmaMemoryArbiter::set_engram_page_cache_reserve_bytes(
+    std::uint64_t bytes) noexcept {
+  engram_page_cache_reserve_bytes_.store(bytes, std::memory_order_release);
+}
+
+std::uint64_t UmaMemoryArbiter::engram_page_cache_reserve_bytes() const noexcept {
+  const std::uint64_t atomic_res =
+      engram_page_cache_reserve_bytes_.load(std::memory_order_acquire);
+  if (atomic_res > 0ULL) {
+    return atomic_res;
+  }
+  std::scoped_lock lock(guard_mu_);
+  return host_guard_.engram_page_cache_reserve_bytes;
 }
 
 void UmaMemoryArbiter::register_child_pid(std::int32_t pid) noexcept {
@@ -549,56 +641,9 @@ UmaMemoryArbiter::compute_host_guard_metrics(
   }
 
   const std::uint64_t total_ram = stats.total_ram_bytes;
-  constexpr std::uint64_t kGiB = 1ULL << 30;
-  const std::uint64_t aggressive_reserve = std::clamp(
-      static_cast<std::uint64_t>(static_cast<double>(total_ram) *
-                                 (3.0 / 128.0)),
-      (3ULL * kGiB) / 2ULL, 12ULL * kGiB);
-
-  double share = 0.08;
-  std::uint64_t min_reserve = 3ULL * kGiB;
-  std::uint64_t max_reserve = 13ULL * kGiB;
-  double active_reclaim_ratio = 0.25;
-
-  switch (cfg.tier) {
-  case UmaGuardTier::Safe:
-    share = 0.20;
-    min_reserve = 6ULL * kGiB;
-    max_reserve = 32ULL * kGiB;
-    active_reclaim_ratio = 0.00;
-    break;
-  case UmaGuardTier::Balanced:
-    share = 0.08;
-    min_reserve = 3ULL * kGiB;
-    max_reserve = 13ULL * kGiB;
-    active_reclaim_ratio = 0.25;
-    break;
-  case UmaGuardTier::Aggressive:
-    active_reclaim_ratio = 0.50;
-    break;
-  case UmaGuardTier::Custom:
-    active_reclaim_ratio = 0.25;
-    break;
-  }
-
-  std::uint64_t tier_reserve = 0ULL;
-  if (cfg.tier == UmaGuardTier::Aggressive) {
-    tier_reserve = aggressive_reserve;
-  } else if (cfg.tier == UmaGuardTier::Custom) {
-    tier_reserve = std::max<std::uint64_t>(2ULL * kGiB, aggressive_reserve);
-  } else {
-    const std::uint64_t raw_share_reserve =
-        static_cast<std::uint64_t>(static_cast<double>(total_ram) * share);
-    tier_reserve = std::clamp(raw_share_reserve, min_reserve, max_reserve);
-    if (cfg.tier == UmaGuardTier::Balanced) {
-      const std::uint64_t balanced_floor_reserve =
-          static_cast<std::uint64_t>(static_cast<double>(total_ram) * 0.05);
-      tier_reserve = std::max(tier_reserve, balanced_floor_reserve);
-    }
-  }
-  if (tier_reserve > total_ram / 2ULL) {
-    tier_reserve = total_ram / 2ULL;
-  }
+  const TierReserveSpec tier_spec = compute_tier_reserve(total_ram, cfg.tier);
+  const std::uint64_t tier_reserve = tier_spec.reserve_bytes;
+  const double active_reclaim_ratio = tier_spec.active_reclaim_ratio;
 
   std::uint64_t static_ceiling = sat_sub(total_ram, tier_reserve);
   if (cfg.tier == UmaGuardTier::Custom && cfg.custom_ceiling_bytes.has_value() &&
@@ -619,6 +664,13 @@ UmaMemoryArbiter::compute_host_guard_metrics(
       sat_sub(stats.external_bytes, stats.inactive_bytes);
   const std::uint64_t reclaimable_file =
       sat_add(stats.inactive_bytes, extra_external);
+  // [MODEL:DeepSeek-V4.1-Flash] Protect mmap Engram OS file page cache from
+  // being counted in reclaimable_file (`external_bytes + inactive_bytes`).
+  const std::uint64_t engram_reserve = std::max(
+      cfg.engram_page_cache_reserve_bytes,
+      engram_page_cache_reserve_bytes_.load(std::memory_order_acquire));
+  const std::uint64_t effective_reclaimable_file =
+      sat_sub(reclaimable_file, engram_reserve);
   const std::uint64_t file_active =
       std::min(stats.active_bytes, extra_external);
   const std::uint64_t other_active_anon =
@@ -655,7 +707,7 @@ UmaMemoryArbiter::compute_host_guard_metrics(
 
   const std::uint64_t raw_dynamic = sat_add(
       sat_add(sat_add(own_phys, stats.free_bytes),
-              sat_add(reclaimable_file, reclaimable_other_active)),
+              sat_add(effective_reclaimable_file, reclaimable_other_active)),
       credit);
   const std::uint64_t dynamic_ceiling = sat_sub(raw_dynamic, tier_reserve);
 
@@ -735,6 +787,7 @@ UmaMemoryArbiter::compute_host_guard_metrics(
   out.own_graphics_footprint_bytes = own_gfx;
   out.release_credit_bytes = credit;
   out.host_free_headroom_bytes = host_headroom;
+  out.engram_page_cache_reserve_bytes = engram_reserve;
   out.pressure_level = level;
   out.os_pressure_level = eff_os_level;
   out.tier = cfg.tier;
@@ -867,6 +920,10 @@ UmaMemorySnapshot UmaMemoryArbiter::snapshot_with_transient(
   snap.process_footprint_bytes =
       hg.valid && hg.own_phys_footprint_bytes > 0ULL ? hg.own_phys_footprint_bytes
                                                     : proc_fp;
+  snap.engram_page_cache_reserve_bytes =
+      hg.valid ? hg.engram_page_cache_reserve_bytes
+               : engram_page_cache_reserve_bytes_.load(
+                     std::memory_order_acquire);
   snap.above_high_watermark = (warm > 0ULL && used > eff_high);
 
   if (hg.valid) {
@@ -880,6 +937,7 @@ UmaMemorySnapshot UmaMemoryArbiter::snapshot_with_transient(
     snap.own_graphics_footprint_bytes = hg.own_graphics_footprint_bytes;
     snap.release_credit_bytes = hg.release_credit_bytes;
     snap.host_free_headroom_bytes = hg.host_free_headroom_bytes;
+    snap.engram_page_cache_reserve_bytes = hg.engram_page_cache_reserve_bytes;
     snap.pressure_level = hg.pressure_level;
     snap.os_pressure_level = hg.os_pressure_level;
   }
@@ -1057,6 +1115,224 @@ void UmaMemoryArbiter::drain_worker_loop() {
     }
     lock.lock();
   }
+}
+
+std::vector<ExternalProcessMemoryInfo> sample_top_external_memory_processes(
+    std::size_t max_count, std::uint64_t min_bytes,
+    const std::vector<std::int32_t> &exclude_pids) noexcept {
+  std::vector<ExternalProcessMemoryInfo> out;
+#ifdef __APPLE__
+  try {
+    const int est_count = ::proc_listallpids(nullptr, 0);
+    if (est_count <= 0) {
+      return out;
+    }
+    std::vector<pid_t> pids(static_cast<std::size_t>(est_count) + 64U, 0);
+    const int actual_count = ::proc_listallpids(
+        pids.data(), static_cast<int>(pids.size() * sizeof(pid_t)));
+    if (actual_count <= 0) {
+      return out;
+    }
+    const std::int32_t self_pid = static_cast<std::int32_t>(::getpid());
+    const std::size_t count =
+        std::min<std::size_t>(static_cast<std::size_t>(actual_count), pids.size());
+    for (std::size_t i = 0; i < count; ++i) {
+      const std::int32_t pid = static_cast<std::int32_t>(pids[i]);
+      if (pid <= 0 || pid == self_pid ||
+          std::ranges::find(exclude_pids, pid) != exclude_pids.end()) {
+        continue;
+      }
+      const std::uint64_t fp = query_process_phys_footprint_bytes(pid);
+      if (fp < min_bytes || fp == 0ULL) {
+        continue;
+      }
+      char name_buf[256]{};
+      const int name_len =
+          ::proc_name(static_cast<int>(pid), name_buf, sizeof(name_buf));
+      name_buf[sizeof(name_buf) - 1U] = '\0';
+      std::string pname = (name_len > 0 && name_buf[0] != '\0')
+                              ? std::string(name_buf)
+                              : ("pid:" + std::to_string(pid));
+      out.push_back(ExternalProcessMemoryInfo{
+          .pid = pid, .name = std::move(pname), .phys_footprint_bytes = fp});
+    }
+    std::sort(out.begin(), out.end(),
+              [](const ExternalProcessMemoryInfo &a,
+                 const ExternalProcessMemoryInfo &b) {
+                if (a.phys_footprint_bytes != b.phys_footprint_bytes) {
+                  return a.phys_footprint_bytes > b.phys_footprint_bytes;
+                }
+                return a.pid < b.pid;
+              });
+    if (max_count > 0U && out.size() > max_count) {
+      out.resize(max_count);
+    }
+  } catch (...) {
+  }
+#else
+  (void)max_count;
+  (void)min_bytes;
+  (void)exclude_pids;
+#endif
+  return out;
+}
+
+HostLoadPreflightResult evaluate_host_load_preflight(
+    const HostLoadPreflightRequest &req, const HostMemoryStats &stats,
+    const std::vector<ExternalProcessMemoryInfo> &external_procs) noexcept {
+  HostLoadPreflightResult res{};
+  try {
+    if (!stats.valid || stats.total_ram_bytes == 0ULL) {
+      return res;
+    }
+    constexpr std::uint64_t kGiB = 1ULL << 30;
+    constexpr std::uint64_t kMiB = 1ULL << 20;
+    const TierReserveSpec tier_spec =
+        compute_tier_reserve(stats.total_ram_bytes, req.guard_tier);
+    const std::uint64_t tier_reserve = tier_spec.reserve_bytes;
+
+    res.total_ram_bytes = stats.total_ram_bytes;
+    res.live_wired_limit_bytes = stats.metal_cap_bytes;
+
+    const std::uint64_t live_wired = stats.metal_cap_bytes;
+    const std::uint64_t needed_total_metal =
+        sat_add(req.required_metal_bytes, req.own_already_allocated_bytes);
+    const bool is_256g_dsv41 =
+        req.is_deepseek_v41 && req.required_metal_bytes >= (64ULL * kGiB) &&
+        stats.total_ram_bytes >= (240ULL * kGiB) &&
+        stats.total_ram_bytes <= (264ULL * kGiB);
+    if (is_256g_dsv41) {
+      res.required_wired_limit_bytes =
+          std::max(needed_total_metal, 243ULL * kGiB);
+      res.recommended_wired_limit_mb = 256000ULL;
+    } else {
+      res.required_wired_limit_bytes =
+          std::max(needed_total_metal, req.recommended_wired_limit_bytes);
+      if (live_wired > 0ULL && live_wired < res.required_wired_limit_bytes) {
+        const std::uint64_t safe_ceiling =
+            sat_sub(stats.total_ram_bytes, 6ULL * kGiB);
+        const std::uint64_t target_cap = std::min(
+            safe_ceiling,
+            std::max(res.required_wired_limit_bytes,
+                     sat_sub(stats.total_ram_bytes, tier_reserve)));
+        res.recommended_wired_limit_mb =
+            std::max<std::uint64_t>(1ULL, (target_cap + kMiB - 1ULL) / kMiB);
+      }
+    }
+    if (live_wired > 0ULL && live_wired < res.required_wired_limit_bytes) {
+      res.wired_limit_insufficient = true;
+      res.ok = false;
+    }
+
+    if (stats.os_memory_pressure_level >= 1) {
+      res.os_pressure_high = true;
+      res.ok = false;
+    }
+
+    const std::uint64_t extra_external =
+        sat_sub(stats.external_bytes, stats.inactive_bytes);
+    const std::uint64_t reclaimable_file =
+        sat_add(stats.inactive_bytes, extra_external);
+    const std::uint64_t usable_file =
+        sat_sub(reclaimable_file, req.engram_page_cache_reserve_bytes);
+    res.estimated_available_headroom_bytes =
+        sat_sub(sat_add(stats.free_bytes, usable_file), tier_reserve);
+    if (req.required_metal_bytes > res.estimated_available_headroom_bytes) {
+      res.host_headroom_insufficient = true;
+      res.headroom_deficit_bytes =
+          req.required_metal_bytes - res.estimated_available_headroom_bytes;
+      res.ok = false;
+    }
+
+    res.compressed_bytes = stats.compressed_bytes;
+    if (req.max_safe_compressed_bytes > 0ULL &&
+        stats.compressed_bytes > req.max_safe_compressed_bytes &&
+        res.estimated_available_headroom_bytes <
+            sat_add(req.required_metal_bytes, 16ULL * kGiB)) {
+      res.swap_or_compressor_stressed = true;
+      res.ok = false;
+    }
+
+    res.top_external_processes = external_procs;
+    std::sort(res.top_external_processes.begin(),
+              res.top_external_processes.end(),
+              [](const ExternalProcessMemoryInfo &a,
+                 const ExternalProcessMemoryInfo &b) {
+                if (a.phys_footprint_bytes != b.phys_footprint_bytes) {
+                  return a.phys_footprint_bytes > b.phys_footprint_bytes;
+                }
+                return a.pid < b.pid;
+              });
+    for (const auto &p : res.top_external_processes) {
+      res.external_processes_bytes =
+          sat_add(res.external_processes_bytes, p.phys_footprint_bytes);
+    }
+
+    if (!res.ok) {
+      std::string msg = "Host pre-load memory safety preflight failed:";
+      if (res.wired_limit_insufficient) {
+        msg += " iogpu.wired_limit_mb too low (" + format_gib_1dp(live_wired) +
+               " GiB < required " +
+               format_gib_1dp(res.required_wired_limit_bytes) +
+               " GiB; run `sudo sysctl -w iogpu.wired_limit_mb=" +
+               std::to_string(res.recommended_wired_limit_mb) + "`).";
+      }
+      if (res.host_headroom_insufficient) {
+        msg += " insufficient conservative UMA headroom (required=" +
+               format_gib_1dp(req.required_metal_bytes) +
+               " GiB, available=" +
+               format_gib_1dp(res.estimated_available_headroom_bytes) +
+               " GiB, deficit=" + format_gib_1dp(res.headroom_deficit_bytes) +
+               " GiB).";
+      }
+      if (res.os_pressure_high) {
+        msg += " macOS memory pressure is elevated (level=" +
+               std::to_string(stats.os_memory_pressure_level) + ").";
+      }
+      if (res.swap_or_compressor_stressed) {
+        msg += " compressed memory is stressed (" +
+               format_gib_1dp(res.compressed_bytes) + " GiB > safe limit " +
+               format_gib_1dp(req.max_safe_compressed_bytes) + " GiB).";
+      }
+      if (!res.top_external_processes.empty()) {
+        msg += " Top external memory consumers to quit/free:";
+        const std::size_t n =
+            std::min<std::size_t>(res.top_external_processes.size(), 5U);
+        for (std::size_t i = 0; i < n; ++i) {
+          const auto &p = res.top_external_processes[i];
+          msg += (i == 0U ? " " : ", ") + p.name + " (" +
+                 format_gib_1dp(p.phys_footprint_bytes) +
+                 " GiB, pid=" + std::to_string(p.pid) + ")";
+        }
+        msg += ".";
+      }
+      res.summary = std::move(msg);
+    } else if (is_256g_dsv41 && res.recommended_wired_limit_mb > 0ULL &&
+               live_wired > 0ULL &&
+               live_wired < (res.recommended_wired_limit_mb * kMiB)) {
+      res.summary = "Advisory: iogpu.wired_limit_mb (" +
+                    format_gib_1dp(live_wired) +
+                    " GiB) is below recommended 250 GiB; run `sudo sysctl -w "
+                    "iogpu.wired_limit_mb=" +
+                    std::to_string(res.recommended_wired_limit_mb) + "`.";
+    }
+  } catch (...) {
+  }
+  return res;
+}
+
+HostLoadPreflightResult run_host_load_preflight(
+    const HostLoadPreflightRequest &req,
+    const std::vector<std::int32_t> &exclude_pids) noexcept {
+  const HostMemoryStats stats = sample_host_memory_stats();
+  HostLoadPreflightResult initial = evaluate_host_load_preflight(req, stats);
+  if (!initial.ok || initial.host_headroom_insufficient ||
+      initial.swap_or_compressor_stressed) {
+    const auto procs = sample_top_external_memory_processes(
+        8U, 256ULL << 20, exclude_pids);
+    return evaluate_host_load_preflight(req, stats, procs);
+  }
+  return initial;
 }
 
 } // namespace omlx::m5

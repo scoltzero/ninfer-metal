@@ -1,0 +1,96 @@
+{
+  "git_commit": "67b8da6ea73fd68e87a579abb7033cd1889d90e1",
+  "core_id": "deepseek-v41-flash-1214-mivt25e",
+  "core_version": "0.2.0",
+  "core_abi_version": 1,
+  "kernel_bundle_id": "sha256:bb499d1c9d56e6b9deede82855f4da6bd1f58d678c60b662d0cbe80f895fc532",
+  "hardware_fingerprint": {
+    "chip": "Apple M5 Ultra",
+    "agx_io_class": "AGXAcceleratorG17X",
+    "architecture_name": "applegpu_g17d",
+    "gpu_cores": 80,
+    "system_memory_gib": 256.0,
+    "macos": "27.2.1",
+    "macos_build": "26B131",
+    "xcode": "Xcode 27.2 Build version 27B52",
+    "iogpu_wired_limit_mb": 256000
+  },
+  "schema": "certification-h0-capability-v1",
+  "device_counter_capabilities": {
+    "apple_gpu_family": 10,
+    "architecture_name": "applegpu_g17d",
+    "counter_sets": [
+      {
+        "canonical_kind": "timestamp",
+        "counters": [
+          "GPUTimestamp"
+        ],
+        "name": "timestamp",
+        "private_sample_buffer_supported": true,
+        "shared_sample_buffer_supported": true
+      }
+    ],
+    "device_name": "Apple M5 Ultra",
+    "max_buffer_length": 193273528320,
+    "metal3_counter_sets_available": true,
+    "metal4_counter_heap_supported": true,
+    "metal4_heap_tick_to_ns_scale": 41.666666666666664,
+    "metal4_timestamp_entry_bytes": 8,
+    "metal4_timestamp_frequency_hz": 24000000,
+    "recommended_working_set_bytes": 268435456000,
+    "resolved_timestamp_to_ns_scale": 1.0,
+    "runtime_os": "27.2.1",
+    "sampled_cpu_timestamp_ns": 1886809638324708,
+    "sampled_gpu_timestamp": 1886809638324708,
+    "sampling_points": {
+      "at_blit_boundary": false,
+      "at_dispatch_boundary": false,
+      "at_draw_boundary": false,
+      "at_stage_boundary": true,
+      "at_tile_dispatch_boundary": false
+    },
+    "stage_utilization_supported": false,
+    "statistic_counter_supported": false,
+    "timestamp_calibration_source": "metal4_query_timestamp_frequency",
+    "timestamp_counter_supported": true
+  },
+  "detected_hardware": {
+    "agx_io_class": "AGXAcceleratorG17X",
+    "chip": "Apple M5 Ultra",
+    "cpu_eff_cores": 24,
+    "cpu_perf_cores": 12,
+    "cpu_total_cores": 36,
+    "gpu_core_count": 80,
+    "gpu_probe_source": "ioreg_plist",
+    "macos": "27.2.1",
+    "macos_build": "26B131",
+    "macos_sdk": "27.2",
+    "metal_plugin_name": "AGXMetalG17X",
+    "system_memory_bytes": 274877906944,
+    "system_memory_gib": 256.0,
+    "xcode": "Xcode 27.2\nBuild version 27B52"
+  },
+  "hardware_h0_live": {
+    "device": "Apple M5 Ultra (80c NAX, 256 GiB UMA)",
+    "blit_private_256mb_p50_gbs": 1070.44,
+    "blit_shared_256mb_p50_gbs": 1093.61,
+    "metal4_compute_64mb_p50_gbs": 1141.87,
+    "nax_bf16_peak_tflops_ref": 118.4,
+    "nax_int8_peak_tflops_playbook": 174.9,
+    "recommended_working_set_gib": 250.0
+  },
+  "calibration_status": "measured_calibrated",
+  "apple10_runtime_validation": {
+    "prod24_libraries_audited": 24,
+    "prod24_total_kernels": 1983,
+    "prod24_psos_checked": 3966,
+    "prod24_max_spill_bytes": 0,
+    "prod24_max_tg_sram_bytes": 16384,
+    "layer4_shader_validation_passed": true,
+    "layer3_binary_archive_archs": [
+      "air64_v27",
+      "air64_v29",
+      "applegpu_g17d"
+    ]
+  }
+}

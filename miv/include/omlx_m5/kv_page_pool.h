@@ -19,6 +19,8 @@ namespace omlx::m5 {
 enum class KvStorageFormat : std::uint8_t {
   BFloat16 = 0,
   Affine4Group128 = 1,
+  // [MODEL:DeepSeek-V4.1-Flash] Official CSA2 native FP4 Main KV (E2M1 + E4M3 per-16 scale).
+  Fp4E2M1E4M3 = 2,
 };
 
 [[nodiscard]] constexpr std::string_view
@@ -28,6 +30,8 @@ kv_storage_format_name(KvStorageFormat format) noexcept {
     return "bf16";
   case KvStorageFormat::Affine4Group128:
     return "affine4_g128";
+  case KvStorageFormat::Fp4E2M1E4M3:
+    return "fp4";
   }
   return "bf16";
 }

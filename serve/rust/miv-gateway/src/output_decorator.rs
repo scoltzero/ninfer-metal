@@ -37,6 +37,7 @@ const THINK_CLOSE_TAGS: &[&str] = &[
 
 const IMPLICIT_TOOL_OPENERS: &[&str] = &[
     "<tool_call>",
+    "<｜DSML｜ calls>",
     "<｜DSML｜tool_calls>",
     "<｜DSML｜function_calls>",
     "<｜tool▁calls▁begin｜>",
@@ -242,6 +243,7 @@ impl MivQwen3ReasoningParser {
             "</thought>",
             "<|end_thought|>",
             "<tool_call>",
+            "<｜DSML｜ calls>",
             "<｜DSML｜tool_calls>",
             "<｜DSML｜function_calls>",
             "<｜tool▁calls▁begin｜>",

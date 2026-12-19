@@ -10,6 +10,7 @@
 #include <ranges>
 #include <stdexcept>
 #include <sys/sysctl.h>
+#include <unistd.h>
 #include <unordered_map>
 #include <unordered_set>
 #include <utility>
@@ -99,7 +100,10 @@ bool same_placement(const WeightPlanePlacement &left,
          left.plane_kind == right.plane_kind &&
          left.segment_index == right.segment_index &&
          left.offset == right.offset && left.bytes == right.bytes &&
-         left.alignment == right.alignment;
+         left.alignment == right.alignment &&
+         left.source_plane_offset == right.source_plane_offset &&
+         left.expert_begin == right.expert_begin &&
+         left.expert_count == right.expert_count;
 }
 
 bool same_plan(const ModelMaterializationPlan &left,
@@ -107,6 +111,8 @@ bool same_plan(const ModelMaterializationPlan &left,
   return left.source == right.source &&
          left.options.components == right.options.components &&
          left.options.max_segment_bytes == right.options.max_segment_bytes &&
+         left.options.expert_slice_threshold_bytes ==
+             right.options.expert_slice_threshold_bytes &&
          left.options.plane_alignment == right.options.plane_alignment &&
          left.options.require_verified_payload ==
              right.options.require_verified_payload &&
@@ -185,12 +191,19 @@ ModelComponent classify_model_component(std::string_view name) {
   }
   if (contains(".ple_embedding.ngram_embedding.shards."))
     return ModelComponent::ple_ngram;
+  // [MODEL:DeepSeek-V4.1-Flash] Route Engram SSD embedding tables to ple_ngram
+  // (0 B Metal resident in mmap mode) while keeping .engram.{q,k,wkv} in text.
+  if (contains(".engram.embed") || name.starts_with("engram.embed")) {
+    return ModelComponent::ple_ngram;
+  }
   if (contains("vision_model") || contains("vision_tower") ||
+      name.starts_with("vision.") || contains(".vision.") ||
       name.starts_with("visual.") || contains(".visual.") ||
       contains("multi_modal_projector") || contains("mm_projector") ||
       name.starts_with("aligner.") || contains(".aligner.") ||
-      contains("audio_tower") || name.starts_with("talker.") ||
-      contains(".talker.")) {
+      name == "image_start" || name == "image_end" ||
+      name == "image_newline" || contains("audio_tower") ||
+      name.starts_with("talker.") || contains(".talker.")) {
     return ModelComponent::vision;
   }
   if (contains("draft_model") || contains(".draft.") || contains(".dflash") ||
@@ -316,13 +329,17 @@ plan_model_materialization(const ArtifactModel &artifact,
     }
     plan.object_ids.push_back(object.id);
     selected_ids.insert(object.id);
-    for (const auto &plane : object.planes) {
+    // Helper to append a plane slice into weight segments.
+    auto place_plane_slice = [&](const ArtifactPlane &plane,
+                                 std::uint64_t src_off, std::uint64_t slice_bytes,
+                                 std::uint32_t exp_begin,
+                                 std::uint32_t exp_count) {
       const auto alignment =
           std::max(plan.options.plane_alignment, plane.alignment);
       const bool oversize_single_plane =
-          plan.options.max_segment_bytes == 0 && plane.bytes > segment_limit &&
-          plane.bytes <= device_limit;
-      if (plane.bytes > segment_limit && !oversize_single_plane) {
+          plan.options.max_segment_bytes == 0 && slice_bytes > segment_limit &&
+          slice_bytes <= device_limit;
+      if (slice_bytes > segment_limit && !oversize_single_plane) {
         throw std::length_error(
             "artifact plane exceeds the Metal segment limit: " + object.name +
             "/" + plane.kind);
@@ -334,7 +351,7 @@ plan_model_materialization(const ArtifactModel &artifact,
       auto offset = align_up(segment->bytes, alignment, "weight segment");
       if (segment->bytes != 0 &&
           (oversize_single_plane ||
-           checked_add(offset, plane.bytes, "weight segment") >
+           checked_add(offset, slice_bytes, "weight segment") >
                segment_limit)) {
         if (plan.segments.size() >= std::numeric_limits<std::uint32_t>::max()) {
           throw std::overflow_error("weight segment count overflow");
@@ -347,22 +364,74 @@ plan_model_materialization(const ArtifactModel &artifact,
       const auto padding = offset - segment->bytes;
       segment->padding_bytes =
           checked_add(segment->padding_bytes, padding, "segment padding");
-      segment->upload_bytes = checked_add(segment->upload_bytes, plane.bytes,
+      segment->upload_bytes = checked_add(segment->upload_bytes, slice_bytes,
                                           "segment upload bytes");
-      segment->bytes = checked_add(offset, plane.bytes, "segment bytes");
+      segment->bytes = checked_add(offset, slice_bytes, "segment bytes");
       plan.padding_bytes =
           checked_add(plan.padding_bytes, padding, "weight padding");
       plan.upload_bytes =
-          checked_add(plan.upload_bytes, plane.bytes, "weight upload bytes");
+          checked_add(plan.upload_bytes, slice_bytes, "weight upload bytes");
       plan.placements.push_back({
           .object_id = object.id,
           .object_name = object.name,
           .plane_kind = plane.kind,
           .segment_index = segment->index,
           .offset = offset,
-          .bytes = plane.bytes,
+          .bytes = slice_bytes,
           .alignment = alignment,
+          .source_plane_offset = src_off,
+          .expert_begin = exp_begin,
+          .expert_count = exp_count,
       });
+    };
+
+    // [MODEL:DeepSeek-V4.1-Flash] Sub-slice rank-3 expert tensors whose
+    // largest plane exceeds expert_slice_threshold_bytes (default 1.5 GiB)
+    // so every ICB buffer offset remains strictly <= 2 GiB.
+    bool sliced_experts = false;
+    const std::uint64_t eff_slice_limit =
+        plan.options.expert_slice_threshold_bytes > 0
+            ? std::min<std::uint64_t>(segment_limit,
+                                      plan.options.expert_slice_threshold_bytes)
+            : segment_limit;
+    if (plan.options.expert_slice_threshold_bytes > 0 &&
+        object.shape.size() == 3 && object.shape[0] >= 2ULL &&
+        object.layout != "mivfp4_expert_colocated_alias_v1") {
+      const auto experts = object.shape[0];
+      std::uint64_t max_plane_bytes = 0;
+      bool divisible = !object.planes.empty();
+      for (const auto &plane : object.planes) {
+        if ((plane.bytes % experts) != 0) {
+          divisible = false;
+          break;
+        }
+        max_plane_bytes = std::max(max_plane_bytes, plane.bytes);
+      }
+      const auto max_per_expert = divisible ? (max_plane_bytes / experts) : 0ULL;
+      if (divisible && max_plane_bytes > eff_slice_limit &&
+          max_per_expert > 0 && eff_slice_limit >= max_per_expert) {
+        const auto max_e_per_slice = std::min<std::uint64_t>(
+            experts - 1ULL, eff_slice_limit / max_per_expert);
+        const auto num_slices =
+            (experts + max_e_per_slice - 1ULL) / max_e_per_slice;
+        const auto experts_per_slice =
+            (experts + num_slices - 1ULL) / num_slices;
+        for (std::uint64_t e0 = 0; e0 < experts; e0 += experts_per_slice) {
+          const auto ec = std::min<std::uint64_t>(experts_per_slice, experts - e0);
+          for (const auto &plane : object.planes) {
+            const auto per_e = plane.bytes / experts;
+            place_plane_slice(plane, e0 * per_e, ec * per_e,
+                              static_cast<std::uint32_t>(e0),
+                              static_cast<std::uint32_t>(ec));
+          }
+        }
+        sliced_experts = true;
+      }
+    }
+    if (!sliced_experts) {
+      for (const auto &plane : object.planes) {
+        place_plane_slice(plane, 0ULL, plane.bytes, 0U, 0U);
+      }
     }
   }
   if (plan.object_ids.empty() || plan.placements.empty()) {
@@ -395,10 +464,17 @@ public:
     std::uint64_t bytes = 0;
   };
 
+  struct ExpertSliceStorage {
+    std::uint32_t expert_begin = 0;
+    std::uint32_t expert_count = 0;
+    std::vector<PlaneStorage> planes;
+  };
+
   struct ObjectStorage {
     ArtifactObject object;
     ModelComponent component = ModelComponent::text;
     std::vector<PlaneStorage> planes;
+    std::vector<ExpertSliceStorage> expert_slices;
   };
 
   [[nodiscard]] const ObjectStorage &object(std::uint32_t id) const {
@@ -422,6 +498,87 @@ public:
                    object_record.format.starts_with("direct_"))) {
       throw std::invalid_argument(
           "row views require a quantized rank-2 or rank-3 parent");
+    }
+    // [MODEL:DeepSeek-V4.1-Flash] Dispatch expert-sliced storage views.
+    if (!storage.expert_slices.empty()) {
+      if (!sliced || object_record.shape.size() != 3 ||
+          row_count != object_record.shape[1] ||
+          (row_start % object_record.shape[1]) != 0) {
+        throw std::logic_error(
+            "materialized expert tensor is sub-sliced; use expert_view or expert_slice_view");
+      }
+      const auto expert = row_start / object_record.shape[1];
+      const ExpertSliceStorage *found = nullptr;
+      for (const auto &es : storage.expert_slices) {
+        if (expert >= es.expert_begin &&
+            expert < static_cast<std::uint64_t>(es.expert_begin) + es.expert_count) {
+          found = &es;
+          break;
+        }
+      }
+      if (found == nullptr) {
+        throw std::out_of_range("expert slice lookup failed");
+      }
+      const auto local_expert = expert - found->expert_begin;
+      MaterializedWeightView result{
+          .object_id = object_record.id,
+          .component = storage.component,
+          .name = object_record.name,
+          .format = object_record.format,
+          .layout = object_record.layout,
+          .parent_shape = object_record.shape,
+          .padded_k = object_record.padded_k,
+          .row_start = row_start,
+          .row_count = row_count,
+          .in_features =
+              object_record.shape.empty() ? 0 : object_record.shape.back(),
+          .planes = {},
+          .input_transform = object_record.input_transform,
+      };
+      result.planes.reserve(found->planes.size());
+      const auto slice_rows = checked_multiply(
+          found->expert_count, object_record.shape[1], "slice rows");
+      const bool per_expert_plane =
+          object_record.layout == "mivt_expert_tile16_q4_v1" ||
+          object_record.layout == "mivfp4_expert_nax_lane_g64_v2" ||
+          object_record.layout == "oq_expert_nax_lane_g64_v2" ||
+          object_record.layout == "mivfp4_expert_gate_up_colocated_g64_v1";
+      for (const auto &plane : found->planes) {
+        std::uint64_t stride = 0;
+        if (plane.bytes % slice_rows == 0) {
+          stride = plane.bytes / slice_rows;
+        }
+        std::uint64_t offset = plane.offset;
+        std::uint64_t bytes = plane.bytes;
+        if (per_expert_plane && (plane.bytes % found->expert_count) == 0) {
+          const auto expert_bytes = plane.bytes / found->expert_count;
+          offset = checked_add(
+              offset,
+              checked_multiply(local_expert, expert_bytes, "expert plane offset"),
+              "expert plane view offset");
+          bytes = expert_bytes;
+        } else {
+          if (stride == 0) {
+            throw std::runtime_error(
+                "materialized expert slice plane has no integral stride");
+          }
+          offset = checked_add(
+              offset,
+              checked_multiply(local_expert * row_count, stride,
+                               "expert slice row offset"),
+              "expert slice view offset");
+          bytes = checked_multiply(row_count, stride, "expert slice view bytes");
+        }
+        result.planes.push_back({
+            .kind = plane.kind,
+            .buffer = &segments.at(plane.segment_index),
+            .segment_index = plane.segment_index,
+            .offset = offset,
+            .bytes = bytes,
+            .row_stride = stride,
+        });
+      }
+      return result;
     }
     MaterializedWeightView result{
         .object_id = object_record.id,
@@ -447,7 +604,8 @@ public:
         stride = plane.bytes / rows;
       }
       if (sliced) {
-        if ((object_record.layout == "mivfp4_expert_nax_lane_g64_v2" ||
+        if ((object_record.layout == "mivt_expert_tile16_q4_v1" ||
+             object_record.layout == "mivfp4_expert_nax_lane_g64_v2" ||
              object_record.layout == "oq_expert_nax_lane_g64_v2") &&
             object_record.shape.size() == 3 &&
             row_count == object_record.shape[1] &&
@@ -593,6 +751,83 @@ MaterializedWeightView MaterializedModel::expert_row_view(
   return impl_->view(object_id, row_start, 1, true);
 }
 
+std::uint64_t
+MaterializedModel::expert_slice_count(std::uint32_t object_id) const {
+  if (impl_ == nullptr) {
+    throw std::logic_error("materialized model is empty");
+  }
+  const auto &storage = impl_->object(object_id);
+  if (!storage.expert_slices.empty()) {
+    return storage.expert_slices.size();
+  }
+  return storage.object.shape.size() == 3 ? 1ULL : 0ULL;
+}
+
+MaterializedExpertSliceView
+MaterializedModel::expert_slice_view(std::uint32_t object_id,
+                                     std::uint64_t slice_index) const {
+  if (impl_ == nullptr) {
+    throw std::logic_error("materialized model is empty");
+  }
+  const auto &storage = impl_->object(object_id);
+  const auto &object_record = storage.object;
+  if (object_record.shape.size() != 3) {
+    throw std::invalid_argument(
+        "expert slice view requires a rank-3 expert parent");
+  }
+  if (storage.expert_slices.empty()) {
+    if (slice_index != 0) {
+      throw std::out_of_range("expert slice index is out of range");
+    }
+    return {
+        .expert_begin = 0U,
+        .expert_count = static_cast<std::uint32_t>(object_record.shape[0]),
+        .weight = parent_view(object_id),
+    };
+  }
+  if (slice_index >= storage.expert_slices.size()) {
+    throw std::out_of_range("expert slice index is out of range");
+  }
+  const auto &es = storage.expert_slices[slice_index];
+  MaterializedWeightView w{
+      .object_id = object_record.id,
+      .component = storage.component,
+      .name = object_record.name,
+      .format = object_record.format,
+      .layout = object_record.layout,
+      .parent_shape = object_record.shape,
+      .padded_k = object_record.padded_k,
+      .row_start =
+          checked_multiply(es.expert_begin, object_record.shape[1], "slice row start"),
+      .row_count =
+          checked_multiply(es.expert_count, object_record.shape[1], "slice row count"),
+      .in_features =
+          object_record.shape.empty() ? 0 : object_record.shape.back(),
+      .planes = {},
+      .input_transform = object_record.input_transform,
+  };
+  w.planes.reserve(es.planes.size());
+  for (const auto &plane : es.planes) {
+    const std::uint64_t stride =
+        (w.row_count > 0 && plane.bytes % w.row_count == 0)
+            ? (plane.bytes / w.row_count)
+            : 0ULL;
+    w.planes.push_back({
+        .kind = plane.kind,
+        .buffer = &impl_->segments.at(plane.segment_index),
+        .segment_index = plane.segment_index,
+        .offset = plane.offset,
+        .bytes = plane.bytes,
+        .row_stride = stride,
+    });
+  }
+  return {
+      .expert_begin = es.expert_begin,
+      .expert_count = es.expert_count,
+      .weight = std::move(w),
+  };
+}
+
 MaterializedBindingView
 MaterializedModel::binding_view(std::string_view name) const {
   if (impl_ == nullptr) {
@@ -644,10 +879,24 @@ MaterializedModel materialize_model(
   std::vector<std::byte> staging;
   const bool has_engram =
       std::ranges::any_of(artifact.objects(), [](const auto &o) {
-        return o.layout == "oq_rowsplit_k32_v1";
+        return o.layout == "oq_rowsplit_k32_v1" ||
+               o.layout == "engram_row_interleaved_v1";
       });
   std::uint64_t uploaded_bytes = 0;
   const std::uint64_t total_upload_bytes = plan.upload_bytes;
+  const bool stream_via_pread =
+      has_engram || total_upload_bytes >= (2ULL << 30);
+  struct NocacheFdGuard {
+    int fd = -1;
+    ~NocacheFdGuard() {
+      if (fd >= 0) {
+        ::close(fd);
+      }
+    }
+    NocacheFdGuard(const NocacheFdGuard &) = delete;
+    NocacheFdGuard &operator=(const NocacheFdGuard &) = delete;
+    explicit NocacheFdGuard(int value) noexcept : fd(value) {}
+  } nocache_fd(stream_via_pread ? artifact.open_nocache_descriptor() : -1);
   auto last_emit = std::chrono::steady_clock::now();
   if (progress_cb && total_upload_bytes > 0) {
     progress_cb(0, total_upload_bytes);
@@ -670,39 +919,66 @@ MaterializedModel materialize_model(
     const auto &object = artifact.object(placement.object_id);
     const auto &plane = artifact.plane(object, placement.plane_kind);
     if (object.name != placement.object_name ||
-        plane.bytes != placement.bytes ||
+        placement.source_plane_offset > plane.bytes ||
+        placement.bytes > plane.bytes - placement.source_plane_offset ||
         placement.segment_index >= impl->segments.size()) {
       throw std::logic_error("materialization placement contract mismatch");
     }
     auto &storage = *impl->objects.at(object.id);
-    if (has_engram) {
-      for (uint64_t offset = 0; offset < plane.bytes;) {
-        staging.resize(std::min<uint64_t>(8ULL << 20, plane.bytes - offset));
-        artifact.read_plane_chunk(plane, offset, staging);
+    if (stream_via_pread) {
+      for (uint64_t off = 0; off < placement.bytes;) {
+        staging.resize(std::min<uint64_t>(8ULL << 20, placement.bytes - off));
+        if (nocache_fd.fd >= 0) {
+          artifact.read_plane_chunk_from_fd(
+              nocache_fd.fd, plane, placement.source_plane_offset + off, staging);
+        } else {
+          artifact.read_plane_chunk(plane, placement.source_plane_offset + off,
+                                    staging);
+        }
         context.upload_into(impl->segments[placement.segment_index], staging,
-                            placement.offset + offset);
-        offset += staging.size();
+                            placement.offset + off);
+        off += staging.size();
         uploaded_bytes += staging.size();
         maybe_emit_upload(false);
       }
     } else {
-      context.upload_into(impl->segments[placement.segment_index],
-                          artifact.plane_bytes(object, plane),
+      const auto src_span = artifact.plane_bytes(object, plane).subspan(
+          static_cast<std::size_t>(placement.source_plane_offset),
+          static_cast<std::size_t>(placement.bytes));
+      context.upload_into(impl->segments[placement.segment_index], src_span,
                           placement.offset);
-      uploaded_bytes += plane.bytes;
+      uploaded_bytes += placement.bytes;
       maybe_emit_upload(false);
     }
-    storage.planes.push_back({
+    MaterializedModel::Impl::PlaneStorage ps{
         .kind = plane.kind,
         .segment_index = placement.segment_index,
         .offset = placement.offset,
         .bytes = placement.bytes,
-    });
+    };
+    if (placement.expert_count > 0) {
+      auto &slices = storage.expert_slices;
+      if (slices.empty() || slices.back().expert_begin != placement.expert_begin ||
+          slices.back().expert_count != placement.expert_count) {
+        slices.push_back({.expert_begin = placement.expert_begin,
+                          .expert_count = placement.expert_count,
+                          .planes = {}});
+      }
+      slices.back().planes.push_back(std::move(ps));
+    } else {
+      storage.planes.push_back(std::move(ps));
+    }
   }
   maybe_emit_upload(true);
   for (const auto object_id : plan.object_ids) {
     const auto &storage = *impl->objects.at(object_id);
-    if (storage.planes.size() != storage.object.planes.size()) {
+    const bool ok =
+        storage.expert_slices.empty()
+            ? (storage.planes.size() == storage.object.planes.size())
+            : std::ranges::all_of(storage.expert_slices, [&](const auto &es) {
+                return es.planes.size() == storage.object.planes.size();
+              });
+    if (!ok) {
       throw std::logic_error(
           "materialized object plane coverage is incomplete");
     }

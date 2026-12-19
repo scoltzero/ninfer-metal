@@ -804,8 +804,9 @@ void validate_sidecar_override(const SidecarModelOverride &ov,
       *ov.ple_residency != "resident" && *ov.ple_residency != "mmap")
     throw std::invalid_argument("ple_residency must be auto, resident or mmap");
   if (ov.kv_dtype.has_value() && *ov.kv_dtype != "bf16" &&
-      *ov.kv_dtype != "affine4_g128") {
-    throw std::invalid_argument("--kv-dtype must be bf16 or affine4_g128");
+      *ov.kv_dtype != "affine4_g128" && *ov.kv_dtype != "fp4") {
+    throw std::invalid_argument(
+        "--kv-dtype must be bf16, affine4_g128, or fp4");
   }
   if (ov.prefill_workspace_mode.has_value() &&
       !is_valid_prefill_workspace_mode(*ov.prefill_workspace_mode)) {
@@ -882,8 +883,10 @@ void validate_model_config(const ModelServeConfig &model_cfg) {
       model_cfg.ple_residency != "resident" &&
       model_cfg.ple_residency != "mmap")
     throw std::invalid_argument("ple_residency must be auto, resident or mmap");
-  if (model_cfg.kv_dtype != "bf16" && model_cfg.kv_dtype != "affine4_g128") {
-    throw std::invalid_argument("--kv-dtype must be bf16 or affine4_g128");
+  if (model_cfg.kv_dtype != "bf16" && model_cfg.kv_dtype != "affine4_g128" &&
+      model_cfg.kv_dtype != "fp4") {
+    throw std::invalid_argument(
+        "--kv-dtype must be bf16, affine4_g128, or fp4");
   }
   if (!is_valid_prefill_workspace_mode(model_cfg.prefill_workspace_mode)) {
     throw std::invalid_argument(
@@ -956,8 +959,10 @@ void validate_serve_config(const ServeConfig &config) {
   if (config.ple_residency != "auto" && config.ple_residency != "resident" &&
       config.ple_residency != "mmap")
     throw std::invalid_argument("ple_residency must be auto, resident or mmap");
-  if (config.kv_dtype != "bf16" && config.kv_dtype != "affine4_g128") {
-    throw std::invalid_argument("--kv-dtype must be bf16 or affine4_g128");
+  if (config.kv_dtype != "bf16" && config.kv_dtype != "affine4_g128" &&
+      config.kv_dtype != "fp4") {
+    throw std::invalid_argument(
+        "--kv-dtype must be bf16, affine4_g128, or fp4");
   }
   if (config.lora_mode != "merge" && config.lora_mode != "bypass") {
     throw std::invalid_argument(
@@ -1257,7 +1262,8 @@ void apply_model_override(ModelServeConfig &m, const ServeConfig &config,
         if (!ov->draft_artifact.has_value()) {
           m.draft_artifact.clear();
         }
-        if (!ov->draft_tokens.has_value() && m.draft_tokens > 4) {
+        if (!ov->draft_tokens.has_value() &&
+            m.draft_tokens > static_cast<int>(kMaxMtpDraftTokens)) {
           m.draft_tokens = 0;
         }
       }
@@ -2280,7 +2286,7 @@ void resolve_auto_speculative(ModelServeConfig &model_cfg) {
     model_cfg.spec_backend_auto = false;
     model_cfg.draft_dir.clear();
     model_cfg.draft_artifact.clear();
-    if (model_cfg.draft_tokens > 4) {
+    if (model_cfg.draft_tokens > static_cast<int>(kMaxMtpDraftTokens)) {
       model_cfg.draft_tokens = 0;
     }
   };
@@ -5266,7 +5272,7 @@ LoadOptions to_load_options(const ModelServeConfig &model_cfg) {
   case SpeculativeBackend::mtp:
     if (opts.speculative.draft_tokens > kMaxMtpDraftTokens) {
       throw std::invalid_argument(
-          "MTP requires draft_tokens in [0, 4] (0 = auto)");
+          "MTP requires draft_tokens in [0, 5] (0 = auto)");
     }
     break;
   case SpeculativeBackend::dflash:
@@ -5487,7 +5493,7 @@ std::string format_help_string() {
          "(default: 32768)\n"
       << "  --ple-residency auto|resident|mmap  Qwen4 Engram table storage "
          "(default: auto)\n"
-      << "  --kv-dtype bf16|affine4_g128     KV cache storage format (default: "
+      << "  --kv-dtype bf16|affine4_g128|fp4 KV cache storage format (default: "
          "bf16)\n"
       << "  --spec-backend auto|none|mtp|dflash2\n"
       << "                                   Speculative decoding backend "

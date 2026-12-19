@@ -102,6 +102,13 @@ struct MIVFP4EstimateResponse: Codable, Equatable, Sendable {
     let memoryStreamingBytes: Int64?
     let memoryStreamingFormatted: String?
     let dflash2Quant: String?
+    let engramFormat: String?
+    let modelMivBytes: Int64?
+    let mtpMivBytes: Int64?
+    let engramMivBytes: Int64?
+    let t3RatioPct: Double?
+    let t2p5RatioPct: Double?
+    let isDeepseekV41: Bool?
 }
 
 struct MIVFP4StartRequest: Encodable, Sendable {
@@ -113,6 +120,8 @@ struct MIVFP4StartRequest: Encodable, Sendable {
     let sensitivityModelPath: String
     let dflash2ModelPath: String
     let dflash2Quant: String
+    let engramFormat: String?
+    let resume: Bool?
 
     init(
         modelPath: String,
@@ -122,7 +131,9 @@ struct MIVFP4StartRequest: Encodable, Sendable {
         preserveMtp: Bool,
         sensitivityModelPath: String,
         dflash2ModelPath: String,
-        dflash2Quant: String = "q8"
+        dflash2Quant: String = "q8",
+        engramFormat: String? = nil,
+        resume: Bool? = nil
     ) {
         self.modelPath = modelPath
         self.tier = tier
@@ -132,6 +143,8 @@ struct MIVFP4StartRequest: Encodable, Sendable {
         self.sensitivityModelPath = sensitivityModelPath
         self.dflash2ModelPath = dflash2ModelPath
         self.dflash2Quant = dflash2Quant
+        self.engramFormat = engramFormat
+        self.resume = resume
     }
 }
 
@@ -149,6 +162,31 @@ struct MIVModelCapabilityDTO: Codable, Sendable, Equatable {
     let canRepack: Bool
     let hasMiv: Bool
     let reason: String
+    let isDeepseekV41: Bool?
+
+    init(
+        path: String,
+        status: String,
+        isDraft: Bool,
+        formatLabel: String,
+        sourceKind: String,
+        canQuantize: Bool,
+        canRepack: Bool,
+        hasMiv: Bool,
+        reason: String,
+        isDeepseekV41: Bool? = nil
+    ) {
+        self.path = path
+        self.status = status
+        self.isDraft = isDraft
+        self.formatLabel = formatLabel
+        self.sourceKind = sourceKind
+        self.canQuantize = canQuantize
+        self.canRepack = canRepack
+        self.hasMiv = hasMiv
+        self.reason = reason
+        self.isDeepseekV41 = isDeepseekV41
+    }
 }
 
 struct MIVInspectModelsResponse: Codable, Sendable {

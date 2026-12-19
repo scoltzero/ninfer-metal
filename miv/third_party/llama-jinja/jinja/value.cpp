@@ -260,6 +260,43 @@ const func_builtins& global_builtins() {
              }
              return out;
          }},
+        {"dict",
+         [](const func_args& args) -> value {
+             auto out        = mk_val<value_object>();
+             bool seen_kwarg = false;
+             bool seen_pos   = false;
+             for (const auto& arg : args.get_args()) {
+                 if (is_val<value_kwarg>(arg)) {
+                     seen_kwarg = true;
+                     auto kwarg = cast_val<value_kwarg>(arg);
+                     out->insert(kwarg->key, kwarg->val);
+                 } else {
+                     if (seen_kwarg || seen_pos) {
+                         throw raised_exception(
+                             "dict() accepts at most one positional mapping before kwargs");
+                     }
+                     seen_pos = true;
+                     if (is_val<value_object>(arg)) {
+                         for (const auto& [k, v] : arg->as_ordered_object()) {
+                             out->insert(k, v);
+                         }
+                     } else if (is_val<value_array>(arg)) {
+                         for (const auto& entry : arg->as_array()) {
+                             const auto& pair = entry->as_array();
+                             if (pair.size() != 2) {
+                                 throw raised_exception(
+                                     "dict() sequence element must have length 2");
+                             }
+                             out->insert(pair[0], pair[1]);
+                         }
+                     } else if (!arg->is_none() && !arg->is_undefined()) {
+                         throw raised_exception(
+                             "dict() positional argument must be a mapping or pairs iterable");
+                     }
+                 }
+             }
+             return out;
+         }},
         {"strftime_now",
          [](const func_args& args) -> value {
              args.ensure_vals<value_string>();

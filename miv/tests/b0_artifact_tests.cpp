@@ -921,9 +921,9 @@ void test_v2_artifact_pi64_fwht64_and_materialization() {
 
   const auto p_bad_flags = tmp_dir / "bad_v2_flags.miv";
   write_bytes(p_bad_flags,
-              build_v2_affine_lane_artifact(4U, 64U, 16U, 512U, true, 2U, 0x4U,
+              build_v2_affine_lane_artifact(4U, 64U, 16U, 512U, true, 2U, 0x10U,
                                             "", ""));
-  expect_open_fail(p_bad_flags, "v2 artifact with reserved flags=0x4 accepted");
+  expect_open_fail(p_bad_flags, "v2 artifact with reserved flags=0x10 accepted");
 
   const auto p_bad_ver = tmp_dir / "bad_v3.miv";
   write_bytes(p_bad_ver,
@@ -1371,6 +1371,580 @@ void test_mivfp4_v21_pad64_2d_and_3d_expert_contract() {
   }
 }
 
+void test_mivt_and_engram_row_v2_contracts() {
+  const auto tmp_dir = std::filesystem::temp_directory_path() /
+                       ("omlx-m5-b0-mivt-" + std::to_string(::getpid()));
+  std::filesystem::create_directories(tmp_dir);
+  struct Cleanup {
+    std::filesystem::path dir;
+    ~Cleanup() { std::filesystem::remove_all(dir); }
+  } cleanup{tmp_dir};
+
+  const auto write_bytes = [](const std::filesystem::path &p,
+                              const std::vector<std::byte> &data) {
+    std::ofstream out(p, std::ios::binary);
+    out.write(reinterpret_cast<const char *>(data.data()),
+              static_cast<std::streamsize>(data.size()));
+  };
+  const auto expect_open_fail = [&](const std::filesystem::path &path,
+                                    const std::string &why) {
+    bool failed = false;
+    try {
+      static_cast<void>(omlx::m5::ArtifactModel::open(path, true));
+    } catch (const std::exception &) {
+      failed = true;
+    }
+    expect(failed, why);
+  };
+
+  auto fwht_vec = [](std::vector<float> &v, std::size_t block) {
+    const float inv_sqrt = 1.0F / std::sqrt(static_cast<float>(block));
+    for (std::size_t base = 0; base < v.size(); base += block) {
+      for (std::size_t h = 1; h < block; h <<= 1U) {
+        for (std::size_t i = 0; i < block; i += (h << 1U)) {
+          for (std::size_t j = 0; j < h; ++j) {
+            const float a = v[base + i + j];
+            const float b = v[base + i + j + h];
+            v[base + i + j] = a + b;
+            v[base + i + j + h] = a - b;
+          }
+        }
+      }
+      for (std::size_t i = 0; i < block; ++i) {
+        v[base + i] *= inv_sqrt;
+      }
+    }
+  };
+  auto syav_ref_tile_row = [](const std::vector<std::uint32_t> &tile_words,
+                              std::uint32_t ks, std::uint32_t w_words,
+                              float unit, float rscale, std::uint32_t rl,
+                              std::size_t tile_u32_base, float *out16) {
+    static constexpr std::array<std::uint32_t, 4> kSyAv = {
+        0x229C08B7U, 0x1721C301U, 0x1CBE79B1U, 0xEF93FDEDU};
+    for (std::uint32_t ql = 0; ql < 4U; ++ql) {
+      const std::uint32_t q = rl * 4U + ql;
+      const std::uint32_t bp = q * ks;
+      const std::uint32_t wi = bp >> 5U;
+      const std::uint32_t bo = bp & 31U;
+      const std::uint32_t w0 = tile_words[tile_u32_base + wi];
+      const std::uint32_t raw_win =
+          (bo == 0U)
+              ? w0
+              : ((w0 >> bo) |
+                 (tile_words[tile_u32_base + ((wi + 1U) % w_words)]
+                  << (32U - bo)));
+      const std::uint32_t s16 = raw_win & 0xFFFFU;
+      const std::uint32_t r1 = s16 * kSyAv[ql];
+      const std::uint32_t d = ((r1 & 0x87878787U) * 0x11U) + r1;
+      for (std::uint32_t j = 0; j < 4U; ++j) {
+        const std::uint32_t b = (d >> (j * 8U)) & 0xFFU;
+        out16[ql * 4U + j] = rscale * unit * (static_cast<float>(b) - 32347.0F / 256.0F);
+      }
+    }
+  };
+  auto f16_from_small = [](std::uint32_t idx) -> std::pair<std::uint16_t, float> {
+    static constexpr std::array<std::pair<std::uint16_t, float>, 4> kF16 = {{
+        {0x3C00U, 1.0F},
+        {0x3800U, 0.5F},
+        {0x3E00U, 1.5F},
+        {0x3A00U, 0.75F},
+    }};
+    return kF16[idx % kF16.size()];
+  };
+
+  struct MivtSpecTest {
+    std::string name;
+    std::string format;
+    std::string layout;
+    std::string transform;
+    std::uint32_t ks;
+    std::uint32_t w_words;
+    float unit;
+    std::uint32_t e;
+    std::uint32_t n;
+    std::uint32_t k;
+  };
+  const std::array<MivtSpecTest, 3> mivt_specs = {{
+      {"mivt_t2_2d", "mivt_syav_t2_v1", "mivt_tile16_q4_v1", "none", 8U, 16U,
+       0.01878814958035946F, 1U, 19U, 128U},
+      {"mivt_t2p5_3d", "mivt_syav_t2p5_v1", "mivt_expert_tile16_q4_v1", "rht64",
+       10U, 20U, 0.020539404824376106F, 3U, 19U, 128U},
+      {"mivt_t3_2d", "mivt_syav_t3_v1", "mivt_tile16_q4_v1", "rht256", 12U, 24U,
+       0.02089974470436573F, 1U, 32U, 256U},
+  }};
+
+  struct ObjPlaneData {
+    std::string kind;
+    std::vector<std::byte> bytes;
+  };
+  struct BuiltMivt {
+    MivtSpecTest spec;
+    std::vector<ObjPlaneData> planes;
+    std::vector<float> ref_weights;
+  };
+  std::vector<BuiltMivt> built_mivt;
+
+  for (std::size_t si = 0; si < mivt_specs.size(); ++si) {
+    const auto &s = mivt_specs[si];
+    const std::uint32_t pn = ((s.n + 15U) / 16U) * 16U;
+    const std::uint32_t nt = pn / 16U;
+    const std::uint32_t kt = s.k / 16U;
+    const std::uint32_t kt_groups = kt / 4U;
+    const std::uint32_t w_groups = s.w_words / 4U;
+
+    std::vector<std::uint32_t> logical_words(
+        std::size_t(s.e) * nt * kt * s.w_words, 0U);
+    for (std::size_t idx = 0; idx < logical_words.size(); ++idx) {
+      logical_words[idx] =
+          static_cast<std::uint32_t>((idx * 2654435761ULL + si * 97ULL + 13ULL) &
+                                    0xFFFFFFFFULL);
+    }
+    std::vector<std::byte> tq_words(logical_words.size() * 4ULL, std::byte{0});
+    for (std::uint32_t e = 0; e < s.e; ++e) {
+      for (std::uint32_t tn = 0; tn < nt; ++tn) {
+        for (std::uint32_t g = 0; g < kt_groups; ++g) {
+          for (std::uint32_t q4 = 0; q4 < w_groups; ++q4) {
+            for (std::uint32_t sub = 0; sub < 4U; ++sub) {
+              for (std::uint32_t lane = 0; lane < 4U; ++lane) {
+                const std::uint32_t tk = g * 4U + sub;
+                const std::uint32_t w_idx = q4 * 4U + lane;
+                const std::size_t src_i =
+                    ((std::size_t(e) * nt + tn) * kt + tk) * s.w_words + w_idx;
+                const std::size_t dst_i =
+                    ((((std::size_t(e) * nt + tn) * kt_groups + g) * w_groups +
+                      q4) *
+                         4ULL +
+                     sub) *
+                        4ULL +
+                    lane;
+                std::memcpy(tq_words.data() + dst_i * 4ULL,
+                            &logical_words[src_i], 4U);
+              }
+            }
+          }
+        }
+      }
+    }
+
+    std::vector<std::byte> tq_rscale(std::size_t(s.e) * pn * 2ULL, std::byte{0});
+    std::vector<float> rscale_f(std::size_t(s.e) * pn, 1.0F);
+    for (std::uint32_t e = 0; e < s.e; ++e) {
+      for (std::uint32_t r = 0; r < pn; ++r) {
+        const auto [bits, fval] = f16_from_small(e * 3U + r + static_cast<std::uint32_t>(si));
+        rscale_f[std::size_t(e) * pn + r] = fval;
+        std::memcpy(tq_rscale.data() + (std::size_t(e) * pn + r) * 2ULL, &bits, 2U);
+      }
+    }
+    std::vector<std::byte> tq_isign(std::size_t(s.e) * (s.k / 8U), std::byte{0});
+    std::vector<std::byte> tq_osign(std::size_t(s.e) * (pn / 8U), std::byte{0});
+    for (std::size_t i = 0; i < tq_isign.size(); ++i) {
+      tq_isign[i] = static_cast<std::byte>((i * 53U + 0xA5U + si) & 0xFFU);
+    }
+    for (std::size_t i = 0; i < tq_osign.size(); ++i) {
+      tq_osign[i] = static_cast<std::byte>((i * 29U + 0x5AU + si) & 0xFFU);
+    }
+
+    std::vector<float> ref(std::size_t(s.e) * s.n * s.k, 0.0F);
+    const std::size_t rht_b =
+        (s.transform == "rht256") ? 256U : ((s.transform == "rht64") ? 64U : 0U);
+    for (std::uint32_t e = 0; e < s.e; ++e) {
+      for (std::uint32_t tn = 0; tn < nt; ++tn) {
+        std::vector<float> panel(16ULL * s.k, 0.0F);
+        for (std::uint32_t rl = 0; rl < 16U; ++rl) {
+          const float rsc = rscale_f[std::size_t(e) * pn + tn * 16U + rl];
+          for (std::uint32_t tk = 0; tk < kt; ++tk) {
+            const std::size_t tile_base =
+                ((std::size_t(e) * nt + tn) * kt + tk) * s.w_words;
+            syav_ref_tile_row(logical_words, s.ks, s.w_words, s.unit, rsc, rl,
+                              tile_base,
+                              panel.data() + std::size_t(rl) * s.k + tk * 16ULL);
+          }
+          if (rht_b > 0U) {
+            std::vector<float> row_slice(panel.begin() + std::ptrdiff_t(rl * s.k),
+                                         panel.begin() + std::ptrdiff_t((rl + 1U) * s.k));
+            fwht_vec(row_slice, rht_b);
+            std::copy(row_slice.begin(), row_slice.end(),
+                      panel.begin() + std::ptrdiff_t(rl * s.k));
+          }
+        }
+        if (rht_b > 0U) {
+          for (std::uint32_t col = 0; col < s.k; ++col) {
+            std::vector<float> col16(16U);
+            for (std::uint32_t rl = 0; rl < 16U; ++rl) {
+              col16[rl] = panel[std::size_t(rl) * s.k + col];
+            }
+            fwht_vec(col16, 16U);
+            for (std::uint32_t rl = 0; rl < 16U; ++rl) {
+              panel[std::size_t(rl) * s.k + col] = col16[rl];
+            }
+          }
+          const std::size_t is_off = std::size_t(e) * (s.k / 8U);
+          const std::size_t os_off = std::size_t(e) * (pn / 8U);
+          for (std::uint32_t rl = 0; rl < 16U; ++rl) {
+            const std::uint32_t r_e = tn * 16U + rl;
+            if (r_e >= s.n) {
+              continue;
+            }
+            const float os =
+                ((static_cast<std::uint8_t>(tq_osign[os_off + (r_e >> 3U)]) >>
+                  (r_e & 7U)) &
+                 1U)
+                    ? -1.0F
+                    : 1.0F;
+            for (std::uint32_t col = 0; col < s.k; ++col) {
+              const float is =
+                  ((static_cast<std::uint8_t>(tq_isign[is_off + (col >> 3U)]) >>
+                    (col & 7U)) &
+                   1U)
+                      ? -1.0F
+                      : 1.0F;
+              ref[(std::size_t(e) * s.n + r_e) * s.k + col] =
+                  panel[std::size_t(rl) * s.k + col] * os * is;
+            }
+          }
+        } else {
+          for (std::uint32_t rl = 0; rl < 16U; ++rl) {
+            const std::uint32_t r_e = tn * 16U + rl;
+            if (r_e < s.n) {
+              std::copy(panel.begin() + std::ptrdiff_t(rl * s.k),
+                        panel.begin() + std::ptrdiff_t((rl + 1U) * s.k),
+                        ref.begin() +
+                            std::ptrdiff_t((std::size_t(e) * s.n + r_e) * s.k));
+            }
+          }
+        }
+      }
+    }
+
+    std::vector<ObjPlaneData> planes = {
+        {"tq_words", std::move(tq_words)},
+        {"tq_rscale", std::move(tq_rscale)},
+        {"tq_isign", std::move(tq_isign)},
+        {"tq_osign", std::move(tq_osign)},
+    };
+    built_mivt.push_back({s, std::move(planes), std::move(ref)});
+  }
+
+  // Build Engram FP8+UE8M0 [8, 256] (264 B/row) & Engram Q6 G64 [8, 256] (208 B/row)
+  constexpr std::uint32_t kEngRows = 8U;
+  constexpr std::uint32_t kEngK = 256U;
+  std::vector<std::byte> eng_fp8(std::size_t(kEngRows) * 264ULL, std::byte{0});
+  std::vector<float> eng_fp8_ref(std::size_t(kEngRows) * kEngK, 0.0F);
+  for (std::uint32_t r = 0; r < kEngRows; ++r) {
+    for (std::uint32_t c = 0; c < kEngK; ++c) {
+      std::uint8_t code = static_cast<std::uint8_t>((r * 31U + c * 7U + 19U) & 0xFFU);
+      if ((code & 0x7FU) == 0x7FU) {
+        code = static_cast<std::uint8_t>(code ^ 0x01U); // avoid FP8 NaN
+      }
+      eng_fp8[std::size_t(r) * 264ULL + c] = static_cast<std::byte>(code);
+    }
+    for (std::uint32_t b = 0; b < 8U; ++b) {
+      const std::uint8_t uexp = static_cast<std::uint8_t>(125U + ((r + b) % 5U));
+      eng_fp8[std::size_t(r) * 264ULL + kEngK + b] = static_cast<std::byte>(uexp);
+      const float bscale = std::ldexp(1.0F, static_cast<int>(uexp) - 127);
+      for (std::uint32_t i = 0; i < 32U; ++i) {
+        const std::uint8_t code = static_cast<std::uint8_t>(
+            eng_fp8[std::size_t(r) * 264ULL + b * 32U + i]);
+        const float sign_v = (code & 0x80U) ? -1.0F : 1.0F;
+        const std::uint32_t e = (code >> 3U) & 0x0FU;
+        const std::uint32_t m = code & 0x07U;
+        const float mag = (e == 0U)
+                              ? std::ldexp(static_cast<float>(m) / 8.0F, -6)
+                              : std::ldexp(1.0F + static_cast<float>(m) / 8.0F,
+                                           static_cast<int>(e) - 7);
+        eng_fp8_ref[std::size_t(r) * kEngK + b * 32U + i] =
+            std::copysign(mag, sign_v) * bscale;
+      }
+    }
+  }
+
+  std::vector<std::byte> eng_q6(std::size_t(kEngRows) * 208ULL, std::byte{0});
+  std::vector<float> eng_q6_ref(std::size_t(kEngRows) * kEngK, 0.0F);
+  for (std::uint32_t r = 0; r < kEngRows; ++r) {
+    const std::size_t rb = std::size_t(r) * 208ULL;
+    for (std::uint32_t g = 0; g < 4U; ++g) {
+      const float sc_f = 0.03F * float(g + 1U) + 0.002F * float(r);
+      const float bi_f = -0.5F + 0.05F * float(r + g);
+      const std::uint16_t sc_bf = float_to_bf16_bits(sc_f);
+      const std::uint16_t bi_bf = float_to_bf16_bits(bi_f);
+      const std::uint32_t sb =
+          static_cast<std::uint32_t>(sc_bf) |
+          (static_cast<std::uint32_t>(bi_bf) << 16U);
+      std::memcpy(eng_q6.data() + rb + 192ULL + std::size_t(g) * 4ULL, &sb, 4U);
+      const float sc_dec = bf16_bits_to_float(sc_bf);
+      const float bi_dec = bf16_bits_to_float(bi_bf);
+      for (std::uint32_t sub = 0; sub < 64U; ++sub) {
+        const std::uint32_t c = g * 64U + sub;
+        const std::uint8_t q6 = static_cast<std::uint8_t>((r * 23U + c * 11U) & 0x3FU);
+        const std::uint8_t lo4 = q6 & 0x0FU;
+        const std::uint8_t hi2 = (q6 >> 4U) & 0x03U;
+        auto &b4 = eng_q6[rb + c / 2U];
+        b4 = static_cast<std::byte>(
+            static_cast<std::uint8_t>(b4) |
+            static_cast<std::uint8_t>(lo4 << ((c & 1U) * 4U)));
+        auto &h2 = eng_q6[rb + 128ULL + c / 4U];
+        h2 = static_cast<std::byte>(
+            static_cast<std::uint8_t>(h2) |
+            static_cast<std::uint8_t>(hi2 << ((c & 3U) * 2U)));
+        eng_q6_ref[std::size_t(r) * kEngK + c] =
+            std::fma(sc_dec, static_cast<float>(q6), bi_dec);
+      }
+    }
+  }
+
+  auto emit_v2_file = [&](const std::vector<BuiltMivt> &mivts,
+                          bool include_engram, bool drop_osign_on_first,
+                          bool corrupt_tq_words_len, std::uint32_t ver,
+                          std::uint32_t flags, std::uint32_t eng_k_override) {
+    std::vector<std::byte> payload;
+    const auto align_p = [&](std::size_t al) {
+      while (payload.size() % al != 0U) {
+        payload.push_back(std::byte{0});
+      }
+    };
+    struct ManifestPlane {
+      std::string kind;
+      std::uint64_t offset;
+      std::uint64_t bytes;
+      std::uint32_t crc;
+      std::string sha;
+    };
+    struct ManifestObj {
+      std::uint32_t id;
+      std::string name;
+      std::string format;
+      std::string layout;
+      std::string transform;
+      std::vector<std::uint64_t> shape;
+      std::uint64_t padded_k;
+      std::uint64_t off;
+      std::uint64_t bytes;
+      std::string sha;
+      std::vector<ManifestPlane> planes;
+    };
+    std::vector<ManifestObj> objs;
+    std::uint32_t next_id = 0U;
+
+    for (std::size_t i = 0; i < mivts.size(); ++i) {
+      align_p(256U);
+      const std::uint64_t o_off = payload.size();
+      std::vector<ManifestPlane> mp;
+      for (const auto &pl : mivts[i].planes) {
+        if (drop_osign_on_first && i == 0U && pl.kind == "tq_osign") {
+          continue;
+        }
+        align_p(256U);
+        const std::uint64_t p_off = payload.size();
+        std::vector<std::byte> pbytes = pl.bytes;
+        if (corrupt_tq_words_len && i == 0U && pl.kind == "tq_words") {
+          pbytes.resize(pbytes.size() - 64U);
+        }
+        payload.insert(payload.end(), pbytes.begin(), pbytes.end());
+        mp.push_back({pl.kind, p_off, pbytes.size(),
+                      omlx::m5::artifact_crc32(pbytes),
+                      omlx::m5::artifact_sha256_hex(pbytes)});
+      }
+      const std::uint64_t o_bytes = payload.size() - o_off;
+      const auto o_span = std::span<const std::byte>(payload).subspan(
+          static_cast<std::size_t>(o_off), static_cast<std::size_t>(o_bytes));
+      std::vector<std::uint64_t> sh;
+      if (mivts[i].spec.e > 1U) {
+        sh.push_back(mivts[i].spec.e);
+      }
+      sh.push_back(mivts[i].spec.n);
+      sh.push_back(mivts[i].spec.k);
+      objs.push_back({next_id++, mivts[i].spec.name, mivts[i].spec.format,
+                      mivts[i].spec.layout, mivts[i].spec.transform,
+                      std::move(sh), mivts[i].spec.k, o_off, o_bytes,
+                      omlx::m5::artifact_sha256_hex(o_span), std::move(mp)});
+    }
+    if (include_engram) {
+      struct EngItem {
+        std::string name;
+        std::string format;
+        const std::vector<std::byte> *data;
+      };
+      const std::array<EngItem, 2> eitems = {{
+          {"layers.1.engram.embed", "engram_fp8_e4m3_ue8m0_row_v1", &eng_fp8},
+          {"layers.14.engram.embed", "engram_affine_q6_g64_row_v1", &eng_q6},
+      }};
+      for (const auto &ei : eitems) {
+        align_p(256U);
+        const std::uint64_t o_off = payload.size();
+        payload.insert(payload.end(), ei.data->begin(), ei.data->end());
+        const auto crc = omlx::m5::artifact_crc32(*ei.data);
+        const auto sha = omlx::m5::artifact_sha256_hex(*ei.data);
+        objs.push_back(
+            {next_id++, ei.name, ei.format, "engram_row_interleaved_v1", "",
+             {kEngRows, eng_k_override}, eng_k_override, o_off, ei.data->size(),
+             sha, {{"data", o_off, ei.data->size(), crc, sha}}});
+      }
+    }
+
+    std::ostringstream json;
+    json << "{\"bindings\":[";
+    for (std::size_t i = 0; i < objs.size(); ++i) {
+      const auto &o = objs[i];
+      if (i > 0U) {
+        json << ",";
+      }
+      const std::string use_str =
+          o.name.find("engram") != std::string::npos
+              ? "deepseek_engram_embed"
+              : (o.shape.size() == 3U ? "moe_expert_gate" : "linear");
+      json << "{\"activation_policy\":\"A16Only\",\"format\":\"" << o.format
+           << "\",\"in_features\":" << o.shape.back() << ",\"leading_shape\":[";
+      for (std::size_t ls = 0; ls + 2U < o.shape.size(); ++ls) {
+        if (ls > 0U) {
+          json << ",";
+        }
+        json << o.shape[ls];
+      }
+      json << "],\"name\":\"" << o.name << "\",\"object_id\":" << o.id
+           << ",\"out_features\":" << o.shape[o.shape.size() - 2U]
+           << ",\"use\":\"" << use_str << "\"}";
+    }
+    json << "],\"container_version\":" << ver
+         << ",\"model\":{\"source_profile\":\"mivt\",\"source_repo\":\"test/mivt\","
+         << "\"source_revision\":\"v2\"},\"objects\":[";
+    for (std::size_t i = 0; i < objs.size(); ++i) {
+      const auto &o = objs[i];
+      if (i > 0U) {
+        json << ",";
+      }
+      json << "{\"format\":\"" << o.format << "\",\"id\":" << o.id;
+      if (!o.transform.empty()) {
+        json << ",\"input_transform\":\"" << o.transform << "\"";
+      }
+      json << ",\"layout\":\"" << o.layout << "\",\"name\":\"" << o.name
+           << "\",\"object_bytes\":" << o.bytes << ",\"object_offset\":" << o.off
+           << ",\"object_sha256\":\"" << o.sha << "\",\"padded_k\":" << o.padded_k
+           << ",\"planes\":[";
+      for (std::size_t j = 0; j < o.planes.size(); ++j) {
+        const auto &p = o.planes[j];
+        if (j > 0U) {
+          json << ",";
+        }
+        json << "{\"alignment\":256,\"bytes\":" << p.bytes << ",\"crc32\":\""
+             << hex_crc32(p.crc) << "\",\"kind\":\"" << p.kind
+             << "\",\"offset\":" << p.offset << ",\"sha256\":\"" << p.sha
+             << "\"}";
+      }
+      json << "],\"shape\":[";
+      for (std::size_t j = 0; j < o.shape.size(); ++j) {
+        if (j > 0U) {
+          json << ",";
+        }
+        json << o.shape[j];
+      }
+      json << "],\"source_tensors\":[\"" << o.name << "\"]}";
+    }
+    json << "],\"payload_bytes\":" << payload.size() << ",\"schema\":\""
+         << (ver == 2U ? omlx::m5::kArtifactSchemaV2 : omlx::m5::kArtifactSchemaV1)
+         << "\",\"views\":[]}";
+
+    const auto mstr = json.str();
+    const auto mbytes = std::as_bytes(std::span(mstr.data(), mstr.size()));
+    const std::uint64_t poff = (64ULL + mbytes.size() + 16383ULL) & ~16383ULL;
+    std::vector<std::byte> file;
+    for (char c : omlx::m5::kArtifactMagic) {
+      file.push_back(static_cast<std::byte>(c));
+    }
+    append_u32(file, ver);
+    append_u32(file, 64U);
+    append_u64(file, 64ULL);
+    append_u64(file, mbytes.size());
+    append_u64(file, poff);
+    append_u64(file, payload.size());
+    append_u32(file, static_cast<std::uint32_t>(objs.size()));
+    append_u32(file, omlx::m5::artifact_crc32(mbytes));
+    append_u32(file, omlx::m5::artifact_crc32(
+                         std::span<const std::byte>(file.data(), 56U)));
+    append_u32(file, flags);
+    file.insert(file.end(), mbytes.begin(), mbytes.end());
+    file.resize(static_cast<std::size_t>(poff), std::byte{0});
+    file.insert(file.end(), payload.begin(), payload.end());
+    return file;
+  };
+
+  // Positive: full v2 artifact with MIVT (t2/t2p5/t3, 2D/3D, none/rht64/rht256) + Engram (FP8 + Q6)
+  const std::uint32_t v2_flags = omlx::m5::kArtifactFlagMivtTrellis |
+                                 omlx::m5::kArtifactFlagEngramRowInterleaved;
+  const auto p_ok = tmp_dir / "mivt_engram_v2.miv";
+  write_bytes(p_ok, emit_v2_file(built_mivt, true, false, false, 2U, v2_flags, kEngK));
+  const auto art = omlx::m5::ArtifactModel::open(p_ok, true);
+  expect(art.summary().container_version == 2U &&
+             art.summary().container_flags == v2_flags &&
+             art.objects().size() == 5U,
+         "MIVT/Engram v2 header summary mismatch");
+
+  for (std::size_t si = 0; si < built_mivt.size(); ++si) {
+    const auto &bm = built_mivt[si];
+    const auto &obj = art.object(si);
+    const std::uint32_t total_rows = bm.spec.e * bm.spec.n;
+    const std::vector<std::uint32_t> check_rows = {
+        0U, 15U, 16U, total_rows - 1U};
+    for (const std::uint32_t r : check_rows) {
+      const auto dec = art.decode_weight_row(obj, r, 0U, bm.spec.k, true);
+      expect(dec.size() == bm.spec.k, "MIVT decode_weight_row length mismatch");
+      const float tol = bm.spec.transform == "none" ? 0.0F : 1.0e-5F;
+      for (std::uint32_t c = 0; c < bm.spec.k; ++c) {
+        const float expected = bm.ref_weights[std::size_t(r) * bm.spec.k + c];
+        expect(std::abs(dec[c] - expected) <= tol,
+               "MIVT decode_weight_row mismatch on " + bm.spec.name);
+      }
+      // Sub-slice decode check
+      const auto sub = art.decode_weight_row(obj, r, 7U, 37U, true);
+      for (std::uint32_t c = 0; c < 37U; ++c) {
+        const float expected = bm.ref_weights[std::size_t(r) * bm.spec.k + 7U + c];
+        expect(std::abs(sub[c] - expected) <= tol,
+               "MIVT sub-slice decode_weight_row mismatch on " + bm.spec.name);
+      }
+    }
+  }
+
+  for (const std::uint32_t r : {0U, 3U, 7U}) {
+    const auto dec_fp8 =
+        art.decode_weight_row(art.object("layers.1.engram.embed"), r, 0U, kEngK, true);
+    const auto dec_q6 =
+        art.decode_weight_row(art.object("layers.14.engram.embed"), r, 0U, kEngK, true);
+    for (std::uint32_t c = 0; c < kEngK; ++c) {
+      expect(dec_fp8[c] == eng_fp8_ref[std::size_t(r) * kEngK + c],
+             "Engram FP8 decode_weight_row 0-ULP mismatch");
+      expect(dec_q6[c] == eng_q6_ref[std::size_t(r) * kEngK + c],
+             "Engram Q6 decode_weight_row 0-ULP mismatch");
+    }
+  }
+
+  // Negative 1: missing tq_osign on rotated MIVT rejected
+  const std::vector<BuiltMivt> one_rot = {built_mivt[1]};
+  const auto p_no_osign = tmp_dir / "bad_no_osign.miv";
+  write_bytes(p_no_osign,
+              emit_v2_file(one_rot, false, true, false, 2U,
+                           omlx::m5::kArtifactFlagMivtTrellis, kEngK));
+  expect_open_fail(p_no_osign, "MIVT missing tq_osign was accepted");
+
+  // Negative 2: wrong tq_words byte count rejected
+  const auto p_bad_words = tmp_dir / "bad_tq_words.miv";
+  write_bytes(p_bad_words,
+              emit_v2_file(one_rot, false, false, true, 2U,
+                           omlx::m5::kArtifactFlagMivtTrellis, kEngK));
+  expect_open_fail(p_bad_words, "MIVT truncated tq_words was accepted");
+
+  // Negative 3: v1 container rejecting MIVT format
+  const auto p_v1_mivt = tmp_dir / "bad_v1_mivt.miv";
+  write_bytes(p_v1_mivt,
+              emit_v2_file(one_rot, false, false, false, 1U, 0U, kEngK));
+  expect_open_fail(p_v1_mivt, "container_version=1 accepted MIVT format");
+
+  // Negative 4: Engram with non-256 K rejected
+  const auto p_bad_eng_k = tmp_dir / "bad_eng_k192.miv";
+  write_bytes(p_bad_eng_k,
+              emit_v2_file({}, true, false, false, 2U,
+                           omlx::m5::kArtifactFlagEngramRowInterleaved, 192U));
+  expect_open_fail(p_bad_eng_k, "Engram row_interleaved K=192 was accepted");
+}
+
 } // namespace
 
 int main() {
@@ -1381,6 +1955,7 @@ int main() {
     test_v2_artifact_pi64_fwht64_and_materialization();
     test_dual_magic_and_schema_interop();
     test_mivfp4_v21_pad64_2d_and_3d_expert_contract();
+    test_mivt_and_engram_row_v2_contracts();
     std::cout << "b0 artifact native tests passed\n";
     return 0;
   } catch (const std::exception &error) {

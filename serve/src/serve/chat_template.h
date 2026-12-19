@@ -28,6 +28,9 @@ enum class ThinkingControlMode : std::uint8_t {
 
 struct ReasoningEffortCapabilities {
   bool supported = false;
+  bool supports_numeric_range = false;
+  int numeric_min = 0;
+  int numeric_max = 0;
   std::vector<std::string> levels;
   std::string default_level;
 };
@@ -54,6 +57,8 @@ struct ChatTemplateMetadata {
   bool structured_content_only = false;
   bool think_in_prefill = false;
   bool uses_qwen_xml_tools = false;
+  bool uses_deepseek_v41_dsml = false;
+  bool preserves_mid_conversation_system = false;
   bool supports_tools = false;
   bool uses_native_reasoning_content = false;
   bool has_vision_config = false;

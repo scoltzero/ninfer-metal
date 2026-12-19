@@ -16,11 +16,13 @@
 #include <bit>
 #include <chrono>
 #include <cmath>
+#include <cstdlib>
 #include <cstring>
 #include <exception>
 #include <limits>
 #include <map>
 #include <mutex>
+#include <new>
 #include <optional>
 #include <ranges>
 #include <stdexcept>
@@ -93,10 +95,10 @@ constexpr std::uint64_t pi64_slot(std::uint64_t off) noexcept {
   return ((off & 12ULL) << 2U) | ((off >> 2U) & 12ULL) | (off & 3ULL);
 }
 
-void fwht64_block_inplace(float *block) noexcept {
-  for (std::size_t h = 1; h < 64; h <<= 1) {
-    const std::size_t step = h << 1;
-    for (std::size_t i = 0; i < 64; i += step) {
+void fwht_block_inplace(float *block, std::size_t n) noexcept {
+  for (std::size_t h = 1; h < n; h <<= 1U) {
+    const std::size_t step = h << 1U;
+    for (std::size_t i = 0; i < n; i += step) {
       for (std::size_t j = 0; j < h; ++j) {
         const float a = block[i + j];
         const float b = block[i + j + h];
@@ -105,8 +107,120 @@ void fwht64_block_inplace(float *block) noexcept {
       }
     }
   }
-  for (std::size_t i = 0; i < 64; ++i) {
-    block[i] *= 0.125F;
+  const float scale = 1.0F / std::sqrt(static_cast<float>(n));
+  for (std::size_t i = 0; i < n; ++i) {
+    block[i] *= scale;
+  }
+}
+
+void fwht64_block_inplace(float *block) noexcept {
+  fwht_block_inplace(block, 64U);
+}
+
+// [MODEL:DeepSeek-V4.1-Flash] MIVT SyAv zero-LUT trellis tables & Engram codecs.
+struct MivtFormatSpec {
+  std::string_view id;
+  std::uint32_t ks;
+  std::uint32_t words_per_tile;
+  float unit;
+};
+
+constexpr float kMivtSyAvCentre = 32347.0F / 256.0F;
+constexpr std::array<std::uint32_t, 4> kMivtSyAvK = {
+    0x229C08B7U, 0x1721C301U, 0x1CBE79B1U, 0xEF93FDEDU};
+
+const MivtFormatSpec *mivt_format(std::string_view id) noexcept {
+  static constexpr std::array<MivtFormatSpec, 3> kSpecs = {{
+      {"mivt_syav_t2_v1", 8U, 16U, 0.01878814958035946F},
+      {"mivt_syav_t2p5_v1", 10U, 20U, 0.020539404824376106F},
+      {"mivt_syav_t3_v1", 12U, 24U, 0.02089974470436573F},
+  }};
+  const auto found = std::ranges::find(kSpecs, id, &MivtFormatSpec::id);
+  return found == kSpecs.end() ? nullptr : &*found;
+}
+
+float decode_f16(std::uint16_t bits) noexcept {
+  const std::uint32_t sign = static_cast<std::uint32_t>(bits & 0x8000U) << 16U;
+  const std::uint32_t exp = (bits >> 10U) & 0x1FU;
+  const std::uint32_t mant = bits & 0x03FFU;
+  const float sign_val = (sign != 0U) ? -1.0F : 1.0F;
+  if (exp == 0U) {
+    if (mant == 0U) {
+      return std::bit_cast<float>(sign);
+    }
+    return std::copysign(std::ldexp(static_cast<float>(mant), -24), sign_val);
+  }
+  if (exp == 31U) {
+    return mant == 0U ? std::copysign(std::numeric_limits<float>::infinity(),
+                                      sign_val)
+                      : std::numeric_limits<float>::quiet_NaN();
+  }
+  const std::uint32_t f32_bits =
+      sign | ((exp + 112U) << 23U) | (mant << 13U);
+  return std::bit_cast<float>(f32_bits);
+}
+
+float decode_f8_e4m3fn(std::uint8_t code) noexcept {
+  const float sign_val = (code & 0x80U) != 0U ? -1.0F : 1.0F;
+  const std::uint32_t exp = (code >> 3U) & 0x0FU;
+  const std::uint32_t mant = code & 0x07U;
+  if (exp == 15U && mant == 7U) {
+    return std::numeric_limits<float>::quiet_NaN();
+  }
+  const float mag =
+      (exp == 0U)
+          ? std::ldexp(static_cast<float>(mant) / 8.0F, -6)
+          : std::ldexp(1.0F + static_cast<float>(mant) / 8.0F,
+                       static_cast<int>(exp) - 7);
+  return std::copysign(mag, sign_val);
+}
+
+float decode_bitmask_sign(std::span<const std::byte> bits,
+                          std::uint64_t idx) noexcept {
+  const auto byte_val = static_cast<std::uint8_t>(bits[idx >> 3U]);
+  return ((byte_val >> (idx & 7U)) & 1U) != 0U ? -1.0F : 1.0F;
+}
+
+void decode_syav_tile_row(const std::byte *tq_words_base, std::uint64_t e,
+                          std::uint64_t nt, std::uint64_t kt, std::uint64_t tn,
+                          std::uint64_t tk, std::uint64_t r_local,
+                          const MivtFormatSpec &spec, float rscale,
+                          float *out16) {
+  const std::uint64_t kt_groups = kt / 4ULL;
+  const std::uint64_t g = tk / 4ULL;
+  const std::uint64_t sub = tk % 4ULL;
+  const std::uint64_t w_groups = spec.words_per_tile / 4U;
+  const auto load_word = [&](std::uint32_t w_idx) -> std::uint32_t {
+    const std::uint64_t q4 = w_idx / 4U;
+    const std::uint64_t lane = w_idx % 4U;
+    const std::uint64_t u32_idx =
+        ((((e * nt + tn) * kt_groups + g) * w_groups + q4) * 4ULL + sub) *
+            4ULL +
+        lane;
+    std::uint32_t word = 0U;
+    std::memcpy(&word, tq_words_base + u32_idx * 4ULL, sizeof(word));
+    return word;
+  };
+  for (std::uint32_t ql = 0; ql < 4U; ++ql) {
+    const std::uint32_t q =
+        static_cast<std::uint32_t>(r_local) * 4U + ql;
+    const std::uint32_t bit_pos = q * spec.ks;
+    const std::uint32_t wi = bit_pos >> 5U;
+    const std::uint32_t bo = bit_pos & 31U;
+    const std::uint32_t w0 = load_word(wi);
+    const std::uint32_t raw_win =
+        (bo == 0U)
+            ? w0
+            : ((w0 >> bo) |
+               (load_word((wi + 1U) % spec.words_per_tile) << (32U - bo)));
+    const std::uint32_t state16 = raw_win & 0xFFFFU;
+    const std::uint32_t r1 = state16 * kMivtSyAvK[ql];
+    const std::uint32_t d = ((r1 & 0x87878787U) * 0x11U) + r1;
+    for (std::uint32_t j = 0; j < 4U; ++j) {
+      const std::uint32_t b = (d >> (j * 8U)) & 0xFFU;
+      out16[ql * 4U + j] =
+          rscale * spec.unit * (static_cast<float>(b) - kMivtSyAvCentre);
+    }
   }
 }
 
@@ -307,11 +421,13 @@ std::uint64_t flattened_rows(const ArtifactObject &object) {
 
 void validate_format_contract(const ArtifactObject &object,
                               std::uint32_t container_version) {
-  if (object.input_transform != "none" && object.input_transform != "fwht64") {
+  if (object.input_transform != "none" && object.input_transform != "fwht64" &&
+      object.input_transform != "rht64" && object.input_transform != "rht256") {
     throw std::runtime_error("unsupported artifact input_transform: " +
                              object.input_transform);
   }
   const auto *mivfp4 = mivfp4_format(object.format);
+  const auto *mivt = mivt_format(object.format);
   const bool is_v21_pad64_layout =
       mivfp4 != nullptr || object.layout == "oq_nax_lane_g64_v2";
   if (object.input_transform == "fwht64") {
@@ -332,6 +448,19 @@ void validate_format_contract(const ArtifactObject &object,
     } else if (object.shape.back() < 64 || (object.shape.back() % 64) != 0) {
       throw std::runtime_error(
           "artifact input_transform=fwht64 requires quantized weight with K >= 64 and K % 64 == 0");
+    }
+  }
+  if (object.has_rht()) {
+    if (container_version < kVersionV2) {
+      throw std::runtime_error(
+          "artifact input_transform=rht64/rht256 requires container version 2");
+    }
+    const auto rht_b = object.rht_block_size();
+    if (object.format.starts_with("direct_") || object.shape.size() < 2 ||
+        object.shape.back() == 0 || object.padded_k < rht_b ||
+        (object.padded_k % rht_b) != 0) {
+      throw std::runtime_error(
+          "artifact input_transform=rht requires valid padded_k alignment");
     }
   }
   if (object.format.starts_with("direct_")) {
@@ -378,6 +507,91 @@ void validate_format_contract(const ArtifactObject &object,
     if (object.planes.front().bytes != expected) {
       throw std::runtime_error("artifact direct plane size mismatch");
     }
+    return;
+  }
+  // [MODEL:DeepSeek-V4.1-Flash] Validate row-interleaved Engram before padded_k >= 128 check.
+  if (is_engram_row_format(object.format)) {
+    if (container_version < kVersionV2 || object.input_transform != "none" ||
+        object.layout != "engram_row_interleaved_v1" ||
+        object.shape.size() != 2 || object.shape[0] == 0 ||
+        object.shape[1] == 0 || object.padded_k != object.shape[1] ||
+        object.planes.size() != 1) {
+      throw std::runtime_error(
+          "artifact engram_row_interleaved contract mismatch: " + object.name);
+    }
+    const auto rows = object.shape[0];
+    const auto k = object.shape[1];
+    std::uint64_t row_bytes = 0;
+    if (object.format == "engram_fp8_e4m3_ue8m0_row_v1") {
+      if ((k % 32ULL) != 0) {
+        throw std::runtime_error(
+            "engram_fp8_e4m3_ue8m0_row_v1 requires K divisible by 32");
+      }
+      row_bytes = checked_add(k, k / 32ULL, "engram fp8 row bytes");
+    } else {
+      if ((k % 64ULL) != 0) {
+        throw std::runtime_error(
+            "engram_affine_q6_g64_row_v1 requires K divisible by 64");
+      }
+      row_bytes = checked_add(
+          checked_add(k / 2ULL, k / 4ULL, "engram q6 code bytes"),
+          checked_multiply(k / 64ULL, 4ULL, "engram q6 sb bytes"),
+          "engram q6 row bytes");
+    }
+    static_cast<void>(require_plane(
+        object, 0, "data",
+        checked_multiply(rows, row_bytes, "engram row table bytes")));
+    return;
+  }
+  // [MODEL:DeepSeek-V4.1-Flash] Validate MIVT SyAv trellis containers (t2/t2p5/t3).
+  if (mivt != nullptr) {
+    if (container_version < kVersionV2 || object.has_fwht64() ||
+        (object.shape.size() != 2 && object.shape.size() != 3) ||
+        object.shape.back() == 0 || !object.colocated_with.empty()) {
+      throw std::runtime_error("artifact mivt format contract mismatch: " +
+                               object.name);
+    }
+    const std::uint64_t req_k =
+        object.input_transform == "rht256" ? 256ULL : 64ULL;
+    if (object.padded_k < align_up(object.shape.back(), req_k, "mivt k") ||
+        (object.padded_k % req_k) != 0) {
+      throw std::runtime_error("artifact mivt padded_k contract mismatch: " +
+                               object.name);
+    }
+    const std::string_view expected_layout =
+        object.shape.size() == 2 ? "mivt_tile16_q4_v1"
+                                 : "mivt_expert_tile16_q4_v1";
+    if (object.layout != expected_layout || object.planes.size() != 4) {
+      throw std::runtime_error("artifact mivt layout contract mismatch: " +
+                               object.name);
+    }
+    const std::uint64_t e_count =
+        object.shape.size() == 3 ? object.shape[0] : 1ULL;
+    const std::uint64_t n_dim = object.shape[object.shape.size() - 2];
+    if (e_count == 0 || n_dim == 0) {
+      throw std::runtime_error("artifact mivt dimensions must be positive");
+    }
+    const auto padded_n = align_up(n_dim, 16ULL, "mivt padded_n");
+    const auto nt = padded_n / 16ULL;
+    const auto kt = object.padded_k / 16ULL;
+    const auto tile_count =
+        checked_multiply(checked_multiply(e_count, nt, "mivt nt"), kt,
+                         "mivt tile count");
+    const auto total_padded_n =
+        checked_multiply(e_count, padded_n, "mivt total padded_n");
+    static_cast<void>(require_plane(
+        object, 0, "tq_words",
+        checked_multiply(tile_count, mivt->words_per_tile * 4ULL,
+                         "mivt tq_words")));
+    static_cast<void>(require_plane(
+        object, 1, "tq_rscale",
+        checked_multiply(total_padded_n, 2ULL, "mivt tq_rscale")));
+    static_cast<void>(require_plane(
+        object, 2, "tq_isign",
+        checked_multiply(e_count, object.padded_k / 8ULL, "mivt tq_isign")));
+    static_cast<void>(require_plane(
+        object, 3, "tq_osign",
+        checked_multiply(e_count, padded_n / 8ULL, "mivt tq_osign")));
     return;
   }
   const bool compact = object.format == "oq_affine_q4_g32_bf16_v1" ||
@@ -671,6 +885,20 @@ public:
     return fd;
   }
 
+  int open_nocache_descriptor() const {
+    const int nc_fd = ::open(path_.c_str(), O_RDONLY | O_CLOEXEC);
+    if (nc_fd < 0) {
+      return -1;
+    }
+#ifdef F_NOCACHE
+    static_cast<void>(::fcntl(nc_fd, F_NOCACHE, 1));
+#endif
+#ifdef F_RDAHEAD
+    static_cast<void>(::fcntl(nc_fd, F_RDAHEAD, 0));
+#endif
+    return nc_fd;
+  }
+
   void advise_sequential(bool sequential) const {
     if (mapping_ != nullptr && size_ != 0) {
       static_cast<void>(::posix_madvise(
@@ -759,6 +987,71 @@ void read_exact_at(int fd, std::uint64_t offset, std::span<std::byte> dest) {
   }
 }
 
+struct AlignedBounceBuffer {
+  static constexpr std::size_t kAlignment = 16384U;
+  std::byte *data = nullptr;
+  std::size_t capacity = 0;
+
+  AlignedBounceBuffer() noexcept = default;
+  ~AlignedBounceBuffer() { std::free(data); }
+  AlignedBounceBuffer(const AlignedBounceBuffer &) = delete;
+  AlignedBounceBuffer &operator=(const AlignedBounceBuffer &) = delete;
+  AlignedBounceBuffer(AlignedBounceBuffer &&other) noexcept
+      : data(std::exchange(other.data, nullptr)),
+        capacity(std::exchange(other.capacity, 0U)) {}
+  AlignedBounceBuffer &operator=(AlignedBounceBuffer &&other) noexcept {
+    if (this != &other) {
+      std::free(data);
+      data = std::exchange(other.data, nullptr);
+      capacity = std::exchange(other.capacity, 0U);
+    }
+    return *this;
+  }
+
+  void ensure(std::size_t need) {
+    if (need <= capacity) {
+      return;
+    }
+    const std::size_t next_cap =
+        (need + kAlignment - 1U) & ~(kAlignment - 1U);
+    void *ptr = nullptr;
+    if (::posix_memalign(&ptr, kAlignment, next_cap) != 0 || ptr == nullptr) {
+      throw std::bad_alloc();
+    }
+    std::free(data);
+    data = static_cast<std::byte *>(ptr);
+    capacity = next_cap;
+  }
+};
+
+void read_exact_at_aligned_nocache(
+    int fd, std::uint64_t file_size, std::uint64_t offset,
+    std::span<std::byte> dest, AlignedBounceBuffer &bounce,
+    std::size_t max_chunk_bytes = 8ULL << 20) {
+  constexpr std::uint64_t kAlign = AlignedBounceBuffer::kAlignment;
+  if (offset > file_size || dest.size() > file_size - offset) {
+    throw std::out_of_range("artifact aligned pread range exceeds file size");
+  }
+  while (!dest.empty()) {
+    const std::uint64_t aligned_off = offset & ~(kAlign - 1ULL);
+    const std::uint64_t lead = offset - aligned_off;
+    const std::uint64_t take =
+        std::min<std::uint64_t>(dest.size(), max_chunk_bytes);
+    const std::uint64_t raw_need = lead + take;
+    const std::uint64_t aligned_len =
+        ((raw_need + kAlign - 1ULL) / kAlign) * kAlign;
+    const std::uint64_t read_len =
+        std::min<std::uint64_t>(aligned_len, file_size - aligned_off);
+    bounce.ensure(static_cast<std::size_t>(read_len));
+    read_exact_at(
+        fd, aligned_off,
+        std::span<std::byte>(bounce.data, static_cast<std::size_t>(read_len)));
+    std::memcpy(dest.data(), bounce.data + lead, static_cast<std::size_t>(take));
+    offset += take;
+    dest = dest.subspan(static_cast<std::size_t>(take));
+  }
+}
+
 struct VerifyProgressReporter {
   ArtifactModel::ByteProgressCallback cb;
   std::uint64_t total_bytes = 0;
@@ -813,10 +1106,34 @@ struct VerifyProgressReporter {
   }
 };
 
+struct ScopedFdClose {
+  int fd = -1;
+  ~ScopedFdClose() {
+    if (fd >= 0) {
+      ::close(fd);
+    }
+  }
+  ScopedFdClose(const ScopedFdClose &) = delete;
+  ScopedFdClose &operator=(const ScopedFdClose &) = delete;
+  explicit ScopedFdClose(int value) noexcept : fd(value) {}
+};
+
+bool should_stream_artifact_via_pread(const std::vector<ArtifactObject> &objects,
+                                      std::uint64_t payload_bytes) noexcept {
+  if (payload_bytes >= (2ULL << 30)) {
+    return true;
+  }
+  return std::ranges::any_of(objects, [](const auto &o) {
+    return o.layout == "oq_rowsplit_k32_v1" ||
+           o.layout == "engram_row_interleaved_v1";
+  });
+}
+
 void verify_object_payload(const std::byte *payload_base,
                            const ArtifactObject &object, int fd,
-                           uint64_t file_offset,
+                           uint64_t file_offset, std::uint64_t file_size,
                            std::vector<std::byte> &scratch,
+                           AlignedBounceBuffer &bounce,
                            VerifyProgressReporter *reporter = nullptr) {
   const bool single_exact_plane =
       object.planes.size() == 1 &&
@@ -829,25 +1146,48 @@ void verify_object_payload(const std::byte *payload_base,
   std::string first_plane_sha256;
   std::uint64_t cursor = object.object_offset;
   constexpr std::uint64_t kProgressBatchBytes = 4ULL << 20;
+  constexpr std::size_t kNocacheVerifyChunkBytes = 1024 * 1024;
   std::uint64_t pending_progress_bytes = 0;
   for (const auto &plane : object.planes) {
     if (object_hasher.has_value() && plane.offset > cursor) {
-      object_hasher->update(
-          {payload_base + cursor,
-           checked_size(plane.offset - cursor, "plane padding")});
+      if (fd >= 0) {
+        auto pad_rem = checked_size(plane.offset - cursor, "plane padding");
+        std::uint64_t pad_off = cursor;
+        while (pad_rem != 0) {
+          const auto chunk_len =
+              std::min(pad_rem, kNocacheVerifyChunkBytes);
+          scratch.resize(chunk_len);
+          read_exact_at_aligned_nocache(fd, file_size, file_offset + pad_off,
+                                        scratch, bounce,
+                                        kNocacheVerifyChunkBytes);
+          object_hasher->update(scratch);
+          pad_off += chunk_len;
+          pad_rem -= chunk_len;
+        }
+      } else {
+        object_hasher->update(
+            {payload_base + cursor,
+             checked_size(plane.offset - cursor, "plane padding")});
+      }
     }
     const auto *plane_data = payload_base + plane.offset;
     auto remaining = checked_size(plane.bytes, "plane");
+    const std::size_t verify_chunk_bytes =
+        (fd >= 0) ? kNocacheVerifyChunkBytes : kVerifyStreamChunkBytes;
     std::uint32_t crc = 0;
     Sha256Hasher plane_hasher;
     std::size_t offset = 0;
     while (remaining != 0) {
-      const auto chunk_len = std::min(remaining, kVerifyStreamChunkBytes);
-      std::span<const std::byte> chunk(plane_data + offset, chunk_len);
+      const auto chunk_len = std::min(remaining, verify_chunk_bytes);
+      std::span<const std::byte> chunk;
       if (fd >= 0) {
         scratch.resize(chunk_len);
-        read_exact_at(fd, file_offset + plane.offset + offset, scratch);
+        read_exact_at_aligned_nocache(
+            fd, file_size, file_offset + plane.offset + offset, scratch,
+            bounce, kNocacheVerifyChunkBytes);
         chunk = scratch;
+      } else {
+        chunk = std::span<const std::byte>(plane_data + offset, chunk_len);
       }
       crc = artifact_crc32(chunk, crc);
       plane_hasher.update(chunk);
@@ -889,12 +1229,11 @@ void verify_object_payload(const std::byte *payload_base,
 void verify_objects_parallel(
     const std::byte *payload_base, const std::vector<ArtifactObject> &objects,
     std::uint64_t payload_bytes, int fd, uint64_t file_offset,
+    std::uint64_t file_size,
     ArtifactModel::ByteProgressCallback progress_cb = {}) {
-  // Keep the entire SSD embedding table out of the process working set, even
-  // for the first checksum pass on a cold model.
-  if (!std::ranges::any_of(objects, [](const auto &o) {
-        return o.layout == "oq_rowsplit_k32_v1";
-      }))
+  // Stream large artifacts (>= 32 GiB) and SSD Engram tables via F_NOCACHE pread
+  // so verification does not populate hundreds of GiB of MAP_PRIVATE / UBC pages.
+  if (!should_stream_artifact_via_pread(objects, payload_bytes))
     fd = -1;
   if (objects.empty()) {
     return;
@@ -921,9 +1260,10 @@ void verify_objects_parallel(
           : std::min<std::size_t>({hw, 16, objects.size()});
   if (workers <= 1) {
     std::vector<std::byte> scratch;
+    AlignedBounceBuffer bounce;
     for (const auto &object : objects) {
-      verify_object_payload(payload_base, object, fd, file_offset, scratch,
-                            reporter_ptr);
+      verify_object_payload(payload_base, object, fd, file_offset, file_size,
+                            scratch, bounce, reporter_ptr);
     }
     if (reporter_ptr != nullptr) {
       reporter_ptr->emit_done();
@@ -938,6 +1278,7 @@ void verify_objects_parallel(
 
   auto worker_fn = [&]() {
     std::vector<std::byte> scratch;
+    AlignedBounceBuffer bounce;
     while (true) {
       const std::size_t idx = next.fetch_add(1, std::memory_order_relaxed);
       if (idx >= objects.size() ||
@@ -946,7 +1287,7 @@ void verify_objects_parallel(
       }
       try {
         verify_object_payload(payload_base, objects[idx], fd, file_offset,
-                              scratch, reporter_ptr);
+                              file_size, scratch, bounce, reporter_ptr);
       } catch (...) {
         std::scoped_lock lock(err_mutex);
         if (idx < captured_idx) {
@@ -1048,6 +1389,21 @@ public:
       : path(std::move(selected_path)), file(std::move(selected_file)) {}
 };
 
+void ArtifactModel::read_plane_chunk_from_fd(int fd,
+                                             const ArtifactPlane &plane,
+                                             uint64_t offset,
+                                             std::span<std::byte> out) const {
+  if (offset > plane.bytes || out.size() > plane.bytes - offset ||
+      plane.offset > impl_->summary.payload_bytes ||
+      plane.bytes > impl_->summary.payload_bytes - plane.offset)
+    throw std::out_of_range("artifact plane read range");
+  thread_local AlignedBounceBuffer tl_bounce;
+  read_exact_at_aligned_nocache(
+      fd, impl_->file.size(),
+      impl_->summary.payload_offset + plane.offset + offset, out, tl_bounce,
+      8ULL << 20);
+}
+
 void ArtifactModel::read_plane_chunk(const ArtifactPlane &plane,
                                      uint64_t offset,
                                      std::span<std::byte> out) const {
@@ -1061,6 +1417,10 @@ void ArtifactModel::read_plane_chunk(const ArtifactPlane &plane,
 
 int ArtifactModel::duplicate_file_descriptor() const {
   return impl_->file.duplicate_descriptor();
+}
+
+int ArtifactModel::open_nocache_descriptor() const {
+  return impl_->file.open_nocache_descriptor();
 }
 
 ArtifactModel ArtifactModel::open(const std::filesystem::path &path,
@@ -1190,9 +1550,6 @@ ArtifactModel ArtifactModel::open(const std::filesystem::path &path,
           ff.at("rotation_basis_sha256").get<std::string>();
     }
   }
-  if (verify_payload) {
-    impl->file.advise_sequential(true);
-  }
   std::uint64_t previous_object_end = 0;
   for (std::size_t index = 0; index < manifest.at("objects").size(); ++index) {
     const auto &record = manifest.at("objects").at(index);
@@ -1304,10 +1661,22 @@ ArtifactModel ArtifactModel::open(const std::filesystem::path &path,
     }
   }
   if (verify_payload) {
-    verify_objects_parallel(impl->file.data() + payload_offset, impl->objects,
-                            payload_bytes, impl->file.descriptor(),
-                            payload_offset);
-    impl->file.advise_sequential(false);
+    const bool stream_pread =
+        should_stream_artifact_via_pread(impl->objects, payload_bytes);
+    if (stream_pread) {
+      ScopedFdClose nc_guard(impl->file.open_nocache_descriptor());
+      const int read_fd =
+          nc_guard.fd >= 0 ? nc_guard.fd : impl->file.descriptor();
+      verify_objects_parallel(impl->file.data() + payload_offset, impl->objects,
+                              payload_bytes, read_fd, payload_offset,
+                              impl->file.size());
+    } else {
+      impl->file.advise_sequential(true);
+      verify_objects_parallel(impl->file.data() + payload_offset, impl->objects,
+                              payload_bytes, -1, payload_offset,
+                              impl->file.size());
+      impl->file.advise_sequential(false);
+    }
   }
   std::unordered_set<std::uint32_t> bound_ids;
   std::unordered_set<std::uint32_t> primary_bound_ids;
@@ -1385,13 +1754,23 @@ void ArtifactModel::verify_payload(ByteProgressCallback progress_cb) {
     }
     return;
   }
-  impl_->file.advise_sequential(true);
   const auto *payload_base = impl_->file.data() + impl_->summary.payload_offset;
-  verify_objects_parallel(
-      payload_base, impl_->objects, impl_->summary.payload_bytes,
-      impl_->file.descriptor(), impl_->summary.payload_offset,
-      std::move(progress_cb));
-  impl_->file.advise_sequential(false);
+  if (should_stream_artifact_via_pread(impl_->objects,
+                                       impl_->summary.payload_bytes)) {
+    ScopedFdClose nc_guard(impl_->file.open_nocache_descriptor());
+    const int read_fd = nc_guard.fd >= 0 ? nc_guard.fd : impl_->file.descriptor();
+    verify_objects_parallel(payload_base, impl_->objects,
+                            impl_->summary.payload_bytes, read_fd,
+                            impl_->summary.payload_offset, impl_->file.size(),
+                            std::move(progress_cb));
+  } else {
+    impl_->file.advise_sequential(true);
+    verify_objects_parallel(payload_base, impl_->objects,
+                            impl_->summary.payload_bytes, -1,
+                            impl_->summary.payload_offset, impl_->file.size(),
+                            std::move(progress_cb));
+    impl_->file.advise_sequential(false);
+  }
   impl_->summary.payload_verified = true;
 }
 const std::vector<ArtifactObject> &ArtifactModel::objects() const {
@@ -1841,6 +2220,130 @@ ArtifactModel::decode_weight_row(const ArtifactObject &selected_object,
       result.push_back(value);
     }
     return finalize_row(std::move(result));
+  }
+
+  // [MODEL:DeepSeek-V4.1-Flash] Row-interleaved Engram CPU reference decoder (pread).
+  if (is_engram_row_format(selected_object.format)) {
+    const auto &data_plane = plane(selected_object, "data");
+    const auto row_bytes = data_plane.bytes / rows;
+    std::vector<std::byte> row_buf(static_cast<std::size_t>(row_bytes));
+    read_plane_chunk(data_plane, row * row_bytes, row_buf);
+    if (selected_object.format == "engram_fp8_e4m3_ue8m0_row_v1") {
+      for (std::uint64_t col = start; col < start + count; ++col) {
+        const auto fp8_code = static_cast<std::uint8_t>(row_buf[col]);
+        const auto sc_code =
+            static_cast<std::uint8_t>(row_buf[logical_k + col / 32ULL]);
+        const float value =
+            decode_f8_e4m3fn(fp8_code) * decode_e8m0(sc_code);
+        if (!std::isfinite(value)) {
+          throw std::runtime_error(
+              "Engram FP8 decode produced a non-finite value");
+        }
+        result.push_back(value);
+      }
+      return result;
+    }
+    const auto hi_off = logical_k / 2ULL;
+    const auto sb_off = hi_off + logical_k / 4ULL;
+    for (std::uint64_t col = start; col < start + count; ++col) {
+      const auto b = static_cast<std::uint8_t>(row_buf[col / 2ULL]);
+      const auto hi = static_cast<std::uint8_t>(row_buf[hi_off + col / 4ULL]);
+      const std::uint32_t code =
+          ((b >> ((col & 1U) * 4U)) & 0x0FU) |
+          (((hi >> ((col & 3U) * 2U)) & 0x03U) << 4U);
+      const std::uint64_t g = col / 64ULL;
+      std::uint32_t packed_sb = 0U;
+      std::memcpy(&packed_sb, row_buf.data() + sb_off + g * 4ULL, 4U);
+      const float sc =
+          bf16_to_float(static_cast<std::uint16_t>(packed_sb & 0xFFFFU));
+      const float bi =
+          bf16_to_float(static_cast<std::uint16_t>(packed_sb >> 16U));
+      result.push_back(std::fma(sc, static_cast<float>(code), bi));
+    }
+    return result;
+  }
+
+  // [MODEL:DeepSeek-V4.1-Flash] MIVT SyAv trellis CPU reference decoder.
+  if (const auto *mivt = mivt_format(selected_object.format); mivt != nullptr) {
+    const std::uint64_t n_dim =
+        selected_object.shape[selected_object.shape.size() - 2];
+    const auto padded_n = align_up(n_dim, 16ULL, "mivt decode padded_n");
+    const auto nt = padded_n / 16ULL;
+    const auto kt = padded_k / 16ULL;
+    const auto e = row / n_dim;
+    const auto r_in_e = row % n_dim;
+    const auto tn = r_in_e / 16ULL;
+    const auto r_local = r_in_e % 16ULL;
+    const auto tq_words =
+        plane_bytes(selected_object, plane(selected_object, "tq_words"));
+    const auto tq_rscale =
+        plane_bytes(selected_object, plane(selected_object, "tq_rscale"));
+    const auto tq_isign =
+        plane_bytes(selected_object, plane(selected_object, "tq_isign"));
+    const auto tq_osign =
+        plane_bytes(selected_object, plane(selected_object, "tq_osign"));
+
+    const auto load_rscale = [&](std::uint64_t rr) -> float {
+      std::uint16_t bits = 0U;
+      std::memcpy(&bits,
+                  tq_rscale.data() + (e * padded_n + rr) * 2ULL, sizeof(bits));
+      return decode_f16(bits);
+    };
+
+    const bool unrotate_mivt = logical_unrotated && selected_object.has_rht();
+    if (!unrotate_mivt) {
+      const float rscale = load_rscale(r_in_e);
+      const std::uint64_t tk_begin = start / 16ULL;
+      const std::uint64_t tk_end = (start + count + 15ULL) / 16ULL;
+      std::array<float, 16> tile_row{};
+      for (std::uint64_t tk = tk_begin; tk < tk_end; ++tk) {
+        decode_syav_tile_row(tq_words.data(), e, nt, kt, tn, tk, r_local, *mivt,
+                             rscale, tile_row.data());
+        const std::uint64_t c0 = std::max<std::uint64_t>(start, tk * 16ULL);
+        const std::uint64_t c1 =
+            std::min<std::uint64_t>(start + count, (tk + 1ULL) * 16ULL);
+        for (std::uint64_t col = c0; col < c1; ++col) {
+          result.push_back(tile_row[col - tk * 16ULL]);
+        }
+      }
+      return result;
+    }
+
+    const std::uint64_t rht_b = selected_object.rht_block_size();
+    const std::uint64_t rht_start = (start / rht_b) * rht_b;
+    const std::uint64_t rht_end = ((start + count + rht_b - 1ULL) / rht_b) * rht_b;
+    const std::uint64_t rht_count = rht_end - rht_start;
+    std::vector<float> panel(16ULL * static_cast<std::size_t>(rht_count), 0.0F);
+    const std::uint64_t tk_begin = rht_start / 16ULL;
+    const std::uint64_t tk_end = rht_end / 16ULL;
+    for (std::uint64_t rl = 0; rl < 16ULL; ++rl) {
+      const float rscale = load_rscale(tn * 16ULL + rl);
+      float *dst_row = panel.data() + rl * static_cast<std::size_t>(rht_count);
+      for (std::uint64_t tk = tk_begin; tk < tk_end; ++tk) {
+        decode_syav_tile_row(tq_words.data(), e, nt, kt, tn, tk, rl, *mivt,
+                             rscale,
+                             dst_row + (tk - tk_begin) * 16ULL);
+      }
+      for (std::uint64_t off = 0; off < rht_count; off += rht_b) {
+        fwht_block_inplace(dst_row + off, static_cast<std::size_t>(rht_b));
+      }
+    }
+    const auto isign_base = tq_isign.subspan(
+        static_cast<std::size_t>(e * (padded_k / 8ULL)), padded_k / 8ULL);
+    const auto osign_base = tq_osign.subspan(
+        static_cast<std::size_t>(e * (padded_n / 8ULL)), padded_n / 8ULL);
+    const float osign_val = decode_bitmask_sign(osign_base, r_in_e);
+    std::array<float, 16> col16{};
+    for (std::uint64_t col = start; col < start + count; ++col) {
+      const std::uint64_t c_off = col - rht_start;
+      for (std::uint64_t rl = 0; rl < 16ULL; ++rl) {
+        col16[rl] = panel[rl * static_cast<std::size_t>(rht_count) + c_off];
+      }
+      fwht_block_inplace(col16.data(), 16U);
+      const float isign_val = decode_bitmask_sign(isign_base, col);
+      result.push_back(col16[r_local] * osign_val * isign_val);
+    }
+    return result;
   }
 
   throw std::invalid_argument("artifact object is not a decodable R1 weight: " +

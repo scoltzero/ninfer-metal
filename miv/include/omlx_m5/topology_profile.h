@@ -21,6 +21,8 @@ enum class QwenQuantProfile : std::uint8_t {
   oq_affine,
   mxfp4,
   mivfp4,
+  // [MODEL:DeepSeek-V4.1-Flash] Mixed MIVT SyAv trellis + MIVFP4e/Q8 profile.
+  mivt,
 };
 
 enum class TopologyProfileMode : std::uint8_t {
@@ -59,6 +61,9 @@ struct QwenTopologyDescriptor {
   std::uint32_t hc_count = 1, indexer_budget = 0;
   bool gdn_gate_sigmoid = false;
   std::vector<std::int32_t> ple_layer_ids;
+  // [MODEL:DeepSeek-V4.1-Flash] Topology isolation descriptor fields.
+  bool is_deepseek_v41 = false;
+  std::string topology_family;
   std::vector<TopologyDispatchRecord> dispatches;
   std::vector<MetalCommandRangeDescriptor> ranges;
   std::string signature;

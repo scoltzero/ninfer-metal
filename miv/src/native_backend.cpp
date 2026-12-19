@@ -43,6 +43,7 @@
 #include "lora_runtime.h"
 #include "omlx_m5/artifact.h"
 #include "omlx_m5/bounded_batch.h"
+#include "omlx_m5/deepseek_v41_runtime_policy.h"
 #include "omlx_m5/dflash_forward.h"
 #include "omlx_m5/dispatch.h"
 #include "omlx_m5/execution_contract.h"
@@ -976,10 +977,16 @@ struct ModelChunkPolicy {
     ModelChunkPolicy p{};
     const std::uint32_t ws = std::max<std::uint32_t>(64U, slot_ws_rows);
     p.uncontended_max = ws;
-    if (cfg.num_experts >= 256) {
+    if (cfg.num_experts >= 256 && !cfg.is_deepseek_v41) {
       p.contended_min = std::min<std::uint32_t>(1024U, ws);
       p.contended_target = std::min<std::uint32_t>(2048U, ws);
       p.max_decode_credit_rounds = 8U;
+    } else if (cfg.is_deepseek_v41) {
+      // [MODEL:DeepSeek-V4.1-Flash] Cap concurrent B>=2 prefill workspace rows
+      // so transient scratch stays <= 2.5 GiB alongside 198.9 GB weights.
+      p.contended_min = std::min<std::uint32_t>(512U, ws);
+      p.contended_target = std::min<std::uint32_t>(1024U, ws);
+      p.max_decode_credit_rounds = 6U;
     } else {
       p.contended_min = std::min<std::uint32_t>(512U, ws);
       p.contended_target = std::min<std::uint32_t>(1024U, ws);
@@ -1341,6 +1348,22 @@ public:
         elastic_prefix_max_bytes_manual = parsed_em;
       }
     }
+    if (config.is_deepseek_v41) {
+      // [MODEL:DeepSeek-V4.1-Flash] Stage 6 WI6.1: default to 4 GiB prefix
+      // cache + <= 4 GiB SharedPinned sub-cap + Soft-pressure spill to L2 NVMe.
+      if (!options.path_overrides.contains("prefix_cache_bytes") &&
+          cache_budget_bytes == 0ULL) {
+        cache_budget_bytes = static_cast<std::uint64_t>(
+            dsv41::DeepSeekV41RuntimePolicy{}.prefix_cache_gb *
+            static_cast<double>(1ULL << 30));
+        prefix_cache.set_budget_bytes(cache_budget_bytes);
+        rolling_prefix_cache =
+            resolve_rolling_prefix_cache(options, cache_budget_bytes);
+      }
+      prefix_cache.set_shared_pinned_max_bytes(
+          dsv41::DeepSeekV41RuntimePolicy{}.shared_pinned_max_bytes);
+      prefix_cache.set_spill_inactive_shared_pinned_on_soft_pressure(true);
+    }
     strict_prefix_cap =
         explicit_strict_cap || elastic_override_forces_strict ||
         (!explicit_elastic_opt_in && cache_budget_bytes > 0ULL &&
@@ -1398,8 +1421,11 @@ public:
                   ? (cache_budget_bytes * 3ULL)
                   : std::numeric_limits<std::uint64_t>::max();
           const std::uint64_t auto_ceiling =
-              std::min<std::uint64_t>(
-                  std::max<std::uint64_t>(floor_x3, 24ULL << 30), 40ULL << 30);
+              config.is_deepseek_v41
+                  ? std::max<std::uint64_t>(cache_budget_bytes, 10ULL << 30)
+                  : std::min<std::uint64_t>(
+                        std::max<std::uint64_t>(floor_x3, 24ULL << 30),
+                        40ULL << 30);
           const std::uint64_t auto_extra_cap =
               (auto_ceiling > cache_budget_bytes)
                   ? (auto_ceiling - cache_budget_bytes)
@@ -1791,10 +1817,21 @@ public:
     slot_route_override = diagnostic_route;
     slot_moe_override = moe_route;
     slot_libraries = libraries;
+    // [MODEL:DeepSeek-V4.1-Flash] Default to official FP4 Main KV (~890 B/tok)
+    // unless caller explicitly requests bf16/bfloat16. Global ninfer-metal.toml
+    // defaults to "affine4_g128", so upgrade empty/fp4/affine4_g128 cleanly
+    // for DeepSeek-V4.1's CSA2 head_dim=512 geometry.
     KvStorageFormat kv_format = parse_kv_storage_format(options.kv_dtype);
-    if (kv_format == KvStorageFormat::Affine4Group128 &&
-        config.head_dim != 64 && config.head_dim != 128 &&
-        config.head_dim != 256) {
+    const bool explicit_bf16 =
+        kv_accel_detail::ascii_iequals(options.kv_dtype, "bf16") ||
+        kv_accel_detail::ascii_iequals(options.kv_dtype, "bfloat16");
+    if (config.is_deepseek_v41 && config.has_official_fp4_kv && !explicit_bf16 &&
+        (options.kv_dtype.empty() || kv_format == KvStorageFormat::Fp4E2M1E4M3 ||
+         kv_format == KvStorageFormat::Affine4Group128)) {
+      kv_format = KvStorageFormat::Fp4E2M1E4M3;
+    } else if (kv_format == KvStorageFormat::Affine4Group128 &&
+               config.head_dim != 64 && config.head_dim != 128 &&
+               config.head_dim != 256) {
       kv_format = KvStorageFormat::BFloat16;
     }
     slot_kv_dtype = std::string(kv_storage_format_name(kv_format));
@@ -2876,6 +2913,47 @@ public:
       }
     }
 
+    if (phys_mem_override_bytes == 0ULL &&
+        ((config.is_deepseek_v41 && budget.required_bytes >= (64ULL << 30)) ||
+         budget.required_bytes >= (128ULL << 30))) {
+      UmaGuardTier preflight_tier = UmaGuardTier::Balanced;
+      std::uint64_t arbiter_ram_budget = detect_physical_memory_bytes();
+      if (options.uma_arbiter != nullptr) {
+        const auto pf_snap = options.uma_arbiter->snapshot();
+        if (pf_snap.host_guard_enabled) {
+          preflight_tier = pf_snap.tier;
+        }
+        if (options.uma_arbiter->total_budget_bytes() > 0ULL) {
+          arbiter_ram_budget = options.uma_arbiter->total_budget_bytes();
+        }
+      }
+      const auto preflight_dsv41_policy =
+          config.is_deepseek_v41
+              ? dsv41::DeepSeekV41RuntimePolicy::resolve(
+                    config, arbiter_ram_budget, options.kv_dtype,
+                    effective_ple_residency,
+                    std::uint32_t(options.max_concurrency), max_context,
+                    kv_accel_config.mode)
+              : dsv41::DeepSeekV41RuntimePolicy{};
+      const HostLoadPreflightRequest pf_req{
+          .required_metal_bytes = budget.required_bytes,
+          .engram_page_cache_reserve_bytes =
+              preflight_dsv41_policy.applicable
+                  ? preflight_dsv41_policy.engram_page_cache_reserve_bytes
+                  : 0ULL,
+          .is_deepseek_v41 = config.is_deepseek_v41,
+          .guard_tier = preflight_tier,
+          .own_already_allocated_bytes = context.current_allocated_bytes(),
+      };
+      const auto preflight = run_host_load_preflight(pf_req);
+      if (!preflight.ok) {
+        throw std::runtime_error(preflight.summary);
+      }
+      if (!preflight.summary.empty()) {
+        std::cerr << "[omlx-m5] " << preflight.summary << '\n';
+      }
+    }
+
     const LoadProgressTracker progress_tracker(options.progress_callback);
     const bool has_companion_artifact =
         speculative || (mtp_enabled && ext_mtp_artifact.has_value());
@@ -3484,7 +3562,8 @@ public:
     }
 
     if ((kv_accel_resolution.p2_session_offload_enabled ||
-         (options.prefix_cache_nvme_spill && cache_budget_bytes > 0ULL)) &&
+         ((options.prefix_cache_nvme_spill || config.is_deepseek_v41) &&
+          cache_budget_bytes > 0ULL)) &&
         nvme_tier != nullptr && nvme_tier->ready()) {
       prefix_cache.attach_nvme_tier(
           nvme_tier.get(),
@@ -3731,6 +3810,19 @@ public:
       refresh_slot_kv_uma_accounting();
       if (uma_arbiter != nullptr && uma_gauges != nullptr &&
           uma_callback_gate != nullptr) {
+        if (config.is_deepseek_v41) {
+          dsv41_policy = dsv41::DeepSeekV41RuntimePolicy::resolve(
+              config, uma_arbiter->total_budget_bytes(), options.kv_dtype,
+              effective_ple_residency, std::uint32_t(options.max_concurrency),
+              max_context, kv_accel_config.mode);
+          dsv41_registered_engram_reserve_bytes =
+              dsv41_policy.engram_page_cache_reserve_bytes;
+          if (dsv41_registered_engram_reserve_bytes > 0ULL) {
+            uma_arbiter->set_engram_page_cache_reserve_bytes(
+                uma_arbiter->engram_page_cache_reserve_bytes() +
+                dsv41_registered_engram_reserve_bytes);
+          }
+        }
         auto gauges = uma_gauges;
         auto gate = uma_callback_gate;
         uma_arbiter_client_id = uma_arbiter->register_client(
@@ -3866,10 +3958,35 @@ public:
     return n;
   }
 
+  [[nodiscard]] std::uint32_t
+  dsv41_total_active_tokens(std::size_t current_slot,
+                            std::uint32_t current_prompt_len) const noexcept {
+    std::uint64_t total = 0ULL;
+    for (std::size_t i = 0U; i < occupied.size(); ++i) {
+      if (!occupied[i]) {
+        continue;
+      }
+      const auto *prog =
+          (i == 0U) ? program.get() : extra_slots.at(i - 1U).program.get();
+      const std::uint32_t pos = (prog != nullptr) ? prog->position() : 0U;
+      total += (i == current_slot) ? std::max(current_prompt_len, pos) : pos;
+    }
+    return static_cast<std::uint32_t>(
+        std::min<std::uint64_t>(total, UINT32_MAX));
+  }
+
   ~NativeQwenState() {
     if (uma_callback_gate) {
       std::scoped_lock gate_lock(uma_callback_gate->mutex);
       uma_callback_gate->self = nullptr;
+    }
+    if (uma_arbiter != nullptr && dsv41_registered_engram_reserve_bytes > 0ULL) {
+      const std::uint64_t cur = uma_arbiter->engram_page_cache_reserve_bytes();
+      uma_arbiter->set_engram_page_cache_reserve_bytes(
+          cur > dsv41_registered_engram_reserve_bytes
+              ? (cur - dsv41_registered_engram_reserve_bytes)
+              : 0ULL);
+      dsv41_registered_engram_reserve_bytes = 0ULL;
     }
     if (uma_arbiter != nullptr && uma_arbiter_client_id != 0U) {
       try {
@@ -4690,6 +4807,9 @@ public:
   mutable std::mutex kv_accel_cold_mutex;
   mutable std::mutex pending_cold_pages_mutex;
   mutable std::mutex uma_reclaim_mutex;
+  mutable std::mutex dsv41_heavy_prefill_mutex;
+  dsv41::DeepSeekV41RuntimePolicy dsv41_policy{};
+  std::uint64_t dsv41_registered_engram_reserve_bytes = 0;
   // Only the owner and UMA eviction mutate checkpoint payloads/leases.
   mutable std::mutex prefix_payload_mutex;
   mutable prefix_detail::PrefixMetadataMutex prefix_cache_mutex;
@@ -7350,6 +7470,17 @@ public:
             64U, std::min<std::uint32_t>(uncontended_cap, 512U));
       }
     }
+    if (owner_.config.is_deepseek_v41) {
+      // [MODEL:DeepSeek-V4.1-Flash] Cap concurrent prefill chunk size on
+      // B>=2 (>8K tokens) so transient workspace + logits stay <= 2.5 GiB.
+      const std::uint32_t active_slots = std::max<std::uint32_t>(
+          1U, static_cast<std::uint32_t>(owner_.active_occupied_count()));
+      const std::uint32_t total_active_tokens =
+          owner_.dsv41_total_active_tokens(
+              slot_, static_cast<std::uint32_t>(prompt_.size()));
+      uncontended_cap = dsv41::DeepSeekV41RuntimePolicy::effective_prefill_chunk_cap(
+          uncontended_cap, active_slots, total_active_tokens);
+    }
     return uncontended_cap;
   }
 
@@ -9299,6 +9430,22 @@ public:
         }
 
         {
+          // [MODEL:DeepSeek-V4.1-Flash] Serialize heavy cold prefills when B>=2
+          // so only one slot allocates a full prefill workspace slab at a time.
+          std::unique_lock<std::mutex> dsv41_heavy_pf_lock;
+          if (owner_.config.is_deepseek_v41) {
+            const std::uint32_t active_slots =
+                static_cast<std::uint32_t>(owner_.active_occupied_count());
+            const std::uint32_t remaining =
+                (prompt_.size() > offset_)
+                    ? static_cast<std::uint32_t>(prompt_.size() - offset_)
+                    : 0U;
+            if (dsv41::DeepSeekV41RuntimePolicy::requires_heavy_prefill_serialization(
+                    active_slots, remaining)) {
+              dsv41_heavy_pf_lock =
+                  std::unique_lock<std::mutex>(owner_.dsv41_heavy_prefill_mutex);
+            }
+          }
           // Delegated prefill on a secondary slot executes inside slot 0's shared
           // workspace (clobbering slot 0's trunk_hidden_buffer). Preserve slot 0's
           // post-verify trunk rows via GPU-side copy (0 CPU readback/writeback).

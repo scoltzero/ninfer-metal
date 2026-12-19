@@ -416,7 +416,7 @@ def run_session(
                 "subscribe_events",
             ):
                 assert cap in hello["capabilities"], (cap, hello["capabilities"])
-            assert hello["kv_formats"] == ["bf16", "affine4_g128"]
+            assert hello["kv_formats"] == ["bf16", "affine4_g128", "fp4"]
             assert "lora_adapter" in hello["supported_standard_settings"]
             assert "mtp_enabled" in hello["supported_standard_settings"]
             assert "turboquant_kv_scheme" in hello["supported_standard_settings"]

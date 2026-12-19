@@ -1,5 +1,9 @@
+#include "omlx_m5/deepseek_v41_backend.h"
 #include "omlx_m5/engine.h"
+#include "omlx_m5/model_config.h"
 #include "omlx_m5/position_sampling.h"
+
+#include <filesystem>
 
 #include <algorithm>
 #include <atomic>
@@ -105,7 +109,7 @@ public:
     case SpeculativeBackend::mtp:
       if (load_options_.speculative.draft_tokens > kMaxMtpDraftTokens) {
         throw std::invalid_argument(
-            "MTP requires draft_tokens in [0, 4] (0 = auto)");
+            "MTP requires draft_tokens in [0, 5] (0 = auto)");
       }
       break;
     case SpeculativeBackend::dflash:
@@ -113,9 +117,10 @@ public:
           "selected speculative backend is declared but not implemented in R1");
     }
     if (load_options_.kv_dtype != "bf16" &&
-        load_options_.kv_dtype != "affine4_g128") {
+        load_options_.kv_dtype != "affine4_g128" &&
+        load_options_.kv_dtype != "fp4") {
       throw std::invalid_argument(
-          "kv_dtype must be bf16 or affine4_g128");
+          "kv_dtype must be bf16, affine4_g128, or fp4");
     }
     if (load_options_.prefill_engine != "auto" &&
         load_options_.prefill_engine != "nax" &&
@@ -1035,7 +1040,25 @@ std::unique_ptr<Engine> Engine::create(const LoadOptions &load_options) {
   if (normalized.lora_mode != "merge" && normalized.lora_mode != "bypass") {
     throw std::invalid_argument("lora_mode must be merge or bypass");
   }
-  auto backend = std::make_unique<detail::NativeBackend>(normalized);
+  std::unique_ptr<detail::Backend> backend;
+  {
+    std::filesystem::path cfg_path =
+        std::filesystem::path(normalized.model_dir) / "config.json";
+    if (const auto it = normalized.path_overrides.find("config");
+        it != normalized.path_overrides.end() && !it->second.empty()) {
+      cfg_path = std::filesystem::path(it->second);
+    }
+    std::error_code cfg_ec;
+    if (std::filesystem::is_regular_file(cfg_path, cfg_ec)) {
+      const auto model_cfg = load_qwen_model_config(cfg_path);
+      if (model_cfg.is_deepseek_v41) {
+        backend = std::make_unique<dsv41::DeepSeekV41Backend>(normalized);
+      }
+    }
+  }
+  if (!backend) {
+    backend = std::make_unique<detail::NativeBackend>(normalized);
+  }
   return std::unique_ptr<Engine>(
       new Engine(std::make_unique<Impl>(normalized, std::move(backend))));
 }

@@ -60,3 +60,6 @@ omlx/**/*.log
 /miv-app/.swiftpm/
 /apps/miv-mac/.build/
 /apps/miv-mac/.swiftpm/
+/docs/deepseek-v41-flash-1214-m5ultra-roofline-squeeze-plan.md
+/encoder/metal/*.dylib
+/encoder/metal/*.metallib

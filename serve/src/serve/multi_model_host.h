@@ -57,6 +57,7 @@ struct ModelInstance {
   std::int32_t max_concurrency = 1;
   std::uint64_t allocated_budget_bytes = 0;
   std::uint64_t estimated_resident_bytes_override = 0;
+  std::uint64_t sidecar_engram_reserve_bytes = 0;
   bool pinned = false;
   bool kvmem_persisted_capable = false;
   std::uint64_t kvmem_cap_bytes = 0; // 0 = auto (uses shared SSD pool)

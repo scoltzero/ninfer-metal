@@ -593,6 +593,38 @@ public:
     }
   }
 
+  void set_budget_bytes(std::uint64_t budget_bytes) noexcept {
+    budget_bytes_ = budget_bytes;
+    guaranteed_floor_bytes_ = budget_bytes;
+    if (!explicit_max_unpinned_) {
+      max_unpinned_entries_ =
+          (!strict_budget_cap_ && elastic_headroom_fn_ && budget_bytes_ > 0ULL)
+              ? std::max<std::size_t>(
+                    compute_adaptive_max_unpinned_entries(budget_bytes_), 512U)
+              : compute_adaptive_max_unpinned_entries(budget_bytes_);
+    }
+  }
+
+  // [MODEL:DeepSeek-V4.1-Flash] Dedicated <= 4-6 GiB SharedPinned sub-cap and
+  // Soft-pressure spill of inactive SharedPinned anchors to L2 NvmeKvTier.
+  void set_shared_pinned_max_bytes(std::uint64_t max_bytes) noexcept {
+    shared_pinned_max_bytes_ = max_bytes;
+  }
+
+  [[nodiscard]] std::uint64_t shared_pinned_max_bytes() const noexcept {
+    return shared_pinned_max_bytes_;
+  }
+
+  void set_spill_inactive_shared_pinned_on_soft_pressure(
+      bool enable) noexcept {
+    spill_inactive_shared_pinned_on_soft_pressure_ = enable;
+  }
+
+  [[nodiscard]] bool
+  spill_inactive_shared_pinned_on_soft_pressure() const noexcept {
+    return spill_inactive_shared_pinned_on_soft_pressure_;
+  }
+
   [[nodiscard]] std::uint64_t guaranteed_floor_bytes() const noexcept {
     return guaranteed_floor_bytes_;
   }
@@ -2201,6 +2233,44 @@ public:
     const std::uint64_t mid_freed =
         (before_bytes > cached_bytes()) ? (before_bytes - cached_bytes())
                                         : 0ULL;
+    // [MODEL:DeepSeek-V4.1-Flash] On Soft UMA pressure, spill inactive
+    // (unleased) SharedPinned system/tool anchors to L2 NvmeKvTier before
+    // crossing into Hard reclaim.
+    if (respect_guaranteed_floor &&
+        spill_inactive_shared_pinned_on_soft_pressure_ && nvme_tier_active() &&
+        mid_freed < target_free_bytes) {
+      while (!entries_.empty()) {
+        const std::uint64_t freed_so_far =
+            (before_bytes > cached_bytes()) ? (before_bytes - cached_bytes())
+                                            : 0ULL;
+        if (freed_so_far >= target_free_bytes) {
+          break;
+        }
+        std::size_t victim_idx = entries_.size();
+        std::uint64_t oldest_tick = UINT64_MAX;
+        for (std::size_t i = 0; i < entries_.size(); ++i) {
+          const auto &e = entries_[i];
+          if (!e.pinned || e.waiting_leases > 0U) {
+            continue;
+          }
+          if (e.last_access_tick < oldest_tick) {
+            oldest_tick = e.last_access_tick;
+            victim_idx = i;
+          }
+        }
+        if (victim_idx >= entries_.size()) {
+          break;
+        }
+        try {
+          release_entry(victim_idx, program_at, true,
+                        /*allow_nvme_archive=*/true, sync_release,
+                        /*force_skip_ancestor_check=*/false, nullptr);
+          ++evicted;
+        } catch (...) {
+          break;
+        }
+      }
+    }
     if (!respect_guaranteed_floor && mid_freed < target_free_bytes) {
       trim_pass(0ULL, /*allow_pinned=*/false);
     }
@@ -3125,10 +3195,13 @@ private:
   // Tier 1 cap: anchor SharedPinned resident bytes <= guaranteed budget_bytes_ / 2
   // so elastic expansion never inflates non-reclaimable pinned memory.
   void enforce_pinned_budget_cap(std::uint64_t protect_entry_id) {
-    if (budget_bytes_ == 0ULL) {
+    if (budget_bytes_ == 0ULL && shared_pinned_max_bytes_ == 0ULL) {
       return;
     }
-    const std::uint64_t max_pinned = budget_bytes_ / 2ULL;
+    const std::uint64_t max_pinned =
+        (shared_pinned_max_bytes_ > 0ULL)
+            ? shared_pinned_max_bytes_
+            : (budget_bytes_ / 2ULL);
     while (pinned_resident_bytes() > max_pinned) {
       std::size_t victim = entries_.size();
       std::uint64_t oldest_tick = UINT64_MAX;
@@ -3850,6 +3923,8 @@ private:
 
   std::uint64_t budget_bytes_ = 0;
   std::uint64_t guaranteed_floor_bytes_ = 0;
+  std::uint64_t shared_pinned_max_bytes_ = 0;
+  bool spill_inactive_shared_pinned_on_soft_pressure_ = false;
   std::function<std::uint64_t()> elastic_headroom_fn_{};
   bool strict_budget_cap_ = false;
   std::size_t max_unpinned_entries_ = 0;

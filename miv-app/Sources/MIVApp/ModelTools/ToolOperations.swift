@@ -178,7 +178,9 @@ extension ModelToolsClient {
         closedLoop: Bool,
         preserveMtp: Bool = false,
         sensitivityModelPath: String = "",
-        dflash2Quant: String = "q8"
+        dflash2Quant: String = "q8",
+        engramFormat: String = "fp8",
+        resume: Bool = false
     ) async throws -> MIVFP4EstimateResponse {
         try await get(ModelToolsAPI.mivfp4Estimate, query: [
             URLQueryItem(name: "model_path", value: modelPath),
@@ -187,6 +189,8 @@ extension ModelToolsClient {
             URLQueryItem(name: "preserve_mtp", value: preserveMtp ? "true" : "false"),
             URLQueryItem(name: "sensitivity_model_path", value: sensitivityModelPath),
             URLQueryItem(name: "dflash2_quant", value: dflash2Quant),
+            URLQueryItem(name: "engram_format", value: engramFormat),
+            URLQueryItem(name: "resume", value: resume ? "true" : "false"),
         ])
     }
 

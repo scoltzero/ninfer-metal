@@ -1,0 +1,351 @@
+{
+  "git_commit": "67b8da6ea73fd68e87a579abb7033cd1889d90e1",
+  "core_id": "deepseek-v41-flash-1214-mivt25e",
+  "core_version": "0.2.0",
+  "core_abi_version": 1,
+  "kernel_bundle_id": "sha256:bb499d1c9d56e6b9deede82855f4da6bd1f58d678c60b662d0cbe80f895fc532",
+  "hardware_fingerprint": {
+    "chip": "Apple M5 Ultra",
+    "agx_io_class": "AGXAcceleratorG17X",
+    "architecture_name": "applegpu_g17d",
+    "gpu_cores": 80,
+    "system_memory_gib": 256.0,
+    "macos": "27.2.1",
+    "macos_build": "26B131",
+    "xcode": "Xcode 27.2 Build version 27B52",
+    "iogpu_wired_limit_mb": 256000
+  },
+  "schema": "certification-parity-report-v1",
+  "stage4_encoder_patrol": {
+    "layer_patrol": {
+      "layer_0": {
+        "mean_sqnr_db": 26.330998811189204,
+        "min_cosine": 0.9818051094315359
+      },
+      "layer_1": {
+        "mean_sqnr_db": 27.948889780433337,
+        "min_cosine": 0.982406446286696
+      },
+      "layer_10": {
+        "mean_sqnr_db": 25.941427045647494,
+        "min_cosine": 0.9696951015182234
+      },
+      "layer_11": {
+        "mean_sqnr_db": 25.94757924267817,
+        "min_cosine": 0.9698211298504945
+      },
+      "layer_12": {
+        "mean_sqnr_db": 25.940314905722513,
+        "min_cosine": 0.9696885530593126
+      },
+      "layer_13": {
+        "mean_sqnr_db": 25.943979459875457,
+        "min_cosine": 0.9697783252819937
+      },
+      "layer_14": {
+        "mean_sqnr_db": 28.931704560673204,
+        "min_cosine": 0.9696461341403703
+      },
+      "layer_15": {
+        "mean_sqnr_db": 26.44259181089659,
+        "min_cosine": 0.9841203901217739
+      },
+      "layer_16": {
+        "mean_sqnr_db": 25.937864294605593,
+        "min_cosine": 0.9696572188183986
+      },
+      "layer_17": {
+        "mean_sqnr_db": 25.95035581736954,
+        "min_cosine": 0.9699784761610498
+      },
+      "layer_18": {
+        "mean_sqnr_db": 25.951516862846564,
+        "min_cosine": 0.9700339859366313
+      },
+      "layer_19": {
+        "mean_sqnr_db": 25.95733615403444,
+        "min_cosine": 0.9704260893546958
+      },
+      "layer_2": {
+        "mean_sqnr_db": 27.96076518022589,
+        "min_cosine": 0.9829926987227092
+      },
+      "layer_20": {
+        "mean_sqnr_db": 27.556306631191827,
+        "min_cosine": 0.9696952087005796
+      },
+      "layer_21": {
+        "mean_sqnr_db": 25.94828016087945,
+        "min_cosine": 0.9701732109869075
+      },
+      "layer_22": {
+        "mean_sqnr_db": 25.955782334851186,
+        "min_cosine": 0.9704808545209431
+      },
+      "layer_23": {
+        "mean_sqnr_db": 25.970627779131995,
+        "min_cosine": 0.9708037888353775
+      },
+      "layer_24": {
+        "mean_sqnr_db": 27.56959128152478,
+        "min_cosine": 0.9701114868983982
+      },
+      "layer_25": {
+        "mean_sqnr_db": 26.426778766963707,
+        "min_cosine": 0.9837782819438406
+      },
+      "layer_26": {
+        "mean_sqnr_db": 26.438638207271026,
+        "min_cosine": 0.9839571254482564
+      },
+      "layer_27": {
+        "mean_sqnr_db": 25.959171456166573,
+        "min_cosine": 0.9703544249321543
+      },
+      "layer_28": {
+        "mean_sqnr_db": 28.019409109850827,
+        "min_cosine": 0.9839698601911798
+      },
+      "layer_29": {
+        "mean_sqnr_db": 26.447350107031188,
+        "min_cosine": 0.9840429985015934
+      },
+      "layer_3": {
+        "mean_sqnr_db": 26.39653219042333,
+        "min_cosine": 0.9832262676370084
+      },
+      "layer_30": {
+        "mean_sqnr_db": 26.447450235226984,
+        "min_cosine": 0.9841420721880249
+      },
+      "layer_31": {
+        "mean_sqnr_db": 26.461379327788453,
+        "min_cosine": 0.9844048421068162
+      },
+      "layer_32": {
+        "mean_sqnr_db": 28.030804838905496,
+        "min_cosine": 0.9842880222400577
+      },
+      "layer_33": {
+        "mean_sqnr_db": 26.455828727898872,
+        "min_cosine": 0.9842929890749521
+      },
+      "layer_34": {
+        "mean_sqnr_db": 26.450657530338184,
+        "min_cosine": 0.9843430314202198
+      },
+      "layer_35": {
+        "mean_sqnr_db": 26.468911858222217,
+        "min_cosine": 0.9845741588586829
+      },
+      "layer_36": {
+        "mean_sqnr_db": 28.037994412234458,
+        "min_cosine": 0.9844365720780832
+      },
+      "layer_37": {
+        "mean_sqnr_db": 26.460071352340012,
+        "min_cosine": 0.9844936514200171
+      },
+      "layer_38": {
+        "mean_sqnr_db": 26.461414347941215,
+        "min_cosine": 0.9845592728104816
+      },
+      "layer_39": {
+        "mean_sqnr_db": 26.443033669882137,
+        "min_cosine": 0.9845438129430656
+      },
+      "layer_4": {
+        "mean_sqnr_db": 25.90686547928793,
+        "min_cosine": 0.9685826388744129
+      },
+      "layer_5": {
+        "mean_sqnr_db": 25.918226283007503,
+        "min_cosine": 0.9689614518556983
+      },
+      "layer_6": {
+        "mean_sqnr_db": 25.927009171791436,
+        "min_cosine": 0.9692533012438075
+      },
+      "layer_7": {
+        "mean_sqnr_db": 25.931227714086297,
+        "min_cosine": 0.9694058175583623
+      },
+      "layer_8": {
+        "mean_sqnr_db": 27.55408574454611,
+        "min_cosine": 0.9695048817942533
+      },
+      "layer_9": {
+        "mean_sqnr_db": 25.93788465707312,
+        "min_cosine": 0.9695913049486721
+      }
+    },
+    "min_layer_cosine": 0.9685826388744129,
+    "min_layer_sqnr_db": 25.90686547928793
+  },
+  "stage5_real_4layer_and_engram": {
+    "apple10": true,
+    "engram_metal_resident_bytes": 0,
+    "layers": [
+      {
+        "decode_cos_vs_cpu": 0.9999999999999278,
+        "layer": 0,
+        "row_exact_t1_vs_t64_max_abs_diff": 0.0,
+        "w13_format": "mivt_syav_t3_v1",
+        "w2_format": "mivt_syav_t3_v1",
+        "wxa8_vs_wa16_cos": 0.9999565231860332
+      },
+      {
+        "decode_cos_vs_cpu": 0.9999999999999167,
+        "layer": 1,
+        "row_exact_t1_vs_t64_max_abs_diff": 0.0,
+        "w13_format": "mivt_syav_t3_v1",
+        "w2_format": "mivt_syav_t3_v1",
+        "wxa8_vs_wa16_cos": 0.9999524390720372
+      },
+      {
+        "decode_cos_vs_cpu": 0.999999999999918,
+        "layer": 2,
+        "row_exact_t1_vs_t64_max_abs_diff": 0.0,
+        "w13_format": "mivt_syav_t3_v1",
+        "w2_format": "mivt_syav_t3_v1",
+        "wxa8_vs_wa16_cos": 0.9999532291514883
+      },
+      {
+        "decode_cos_vs_cpu": 0.9999999999999073,
+        "layer": 3,
+        "row_exact_t1_vs_t64_max_abs_diff": 0.0,
+        "w13_format": "mivt_syav_t3_v1",
+        "w2_format": "mivt_syav_t3_v1",
+        "wxa8_vs_wa16_cos": 0.9999522591463443
+      }
+    ],
+    "mode": "real4l",
+    "model_dir": "/Users/scoltc/repo/models/DeepSeek-V4.1-Flash-1214-MIVT2.5e",
+    "passed": true,
+    "real_engram_bridge_ms": 1.628458,
+    "real_engram_shared_event_0ulp": true
+  },
+  "smoke763b_parity": {
+    "cos_chunk1_vs_chunk6": 0.9999999999994201,
+    "cos_chunk1_vs_chunk12": 0.9993939182926931,
+    "cos_chunk6_vs_chunk12": 0.9993939137777688,
+    "top1_chunk1_vs_chunk6": 12,
+    "top1_chunk1_vs_chunk12": 12,
+    "top1_chunk6_vs_chunk12": 12,
+    "probe_seq_len": 12,
+    "dual_run_0bit_deterministic": true,
+    "first_mtp_diff_idx": -1,
+    "mtp_matches_ar_prefix": true,
+    "swapins_delta": 0,
+    "compressions_delta": 0
+  },
+  "kl_eval_option_a_368doc": {
+    "aya_by_lang": {
+      "deu": {
+        "kl": 0.08316763719307582,
+        "tokens": 6297
+      },
+      "eng": {
+        "kl": 0.08547297720156853,
+        "tokens": 5729
+      },
+      "fra": {
+        "kl": 0.06894013028486354,
+        "tokens": 5625
+      },
+      "jpn": {
+        "kl": 0.11029564686084284,
+        "tokens": 5435
+      },
+      "kor": {
+        "kl": 0.08717768181626048,
+        "tokens": 8956
+      },
+      "spa": {
+        "kl": 0.10376566890478892,
+        "tokens": 6818
+      },
+      "zho": {
+        "kl": 0.09399112572849068,
+        "tokens": 3722
+      }
+    },
+    "aya_kl": 0.09014839580654607,
+    "aya_tokens": 42582,
+    "code_kl": 0.03252204528390624,
+    "code_tokens": 31391,
+    "docs_evaluated": 368,
+    "mode": "kl-eval",
+    "phys_footprint_gib": 186.68702434003353,
+    "top1_agreement": 0.9222283806253633,
+    "total_tokens": 73973
+  },
+  "passkey_32k_128k_256k": {
+    "recall_rate": 1.0,
+    "hits": 3,
+    "total": 3,
+    "dual_run_0bit_deterministic": true,
+    "phys_footprint_gib": 187.92150657624006,
+    "swapins_delta": 0,
+    "cases": [
+      {
+        "label": "32k",
+        "prompt_len": 32761,
+        "prefill_ms": 107896.810041,
+        "decode_ms": 1158.725625,
+        "expected_passkey": "9173642",
+        "hit": true,
+        "decoded_text": "9173642<\uff5cend\u2581of\u2581sentence\uff5c><\uff5cbegin\u2581of\u2581sentence\uff5c># System Prompt: Output Format Constraint\n\nYou are an AI assistant. When asked to output information, you must follow the user's formatting"
+      },
+      {
+        "label": "32k_dup",
+        "prompt_len": 32761,
+        "prefill_ms": 109842.4835,
+        "decode_ms": 1154.049916,
+        "expected_passkey": "9173642",
+        "hit": true,
+        "decoded_text": "9173642<\uff5cend\u2581of\u2581sentence\uff5c><\uff5cbegin\u2581of\u2581sentence\uff5c># System Prompt: Output Format Constraint\n\nYou are an AI assistant. When asked to output information, you must follow the user's formatting"
+      },
+      {
+        "label": "128k",
+        "prompt_len": 131086,
+        "prefill_ms": 566795.523334,
+        "decode_ms": 1354.784667,
+        "expected_passkey": "6482915",
+        "hit": true,
+        "decoded_text": "6482915<\uff5cend\u2581of\u2581sentence\uff5c><\uff5cbegin\u2581of\u2581sentence\uff5c># 1. Task Overview\nThe user provided a long document filled with repeated system telemetry notes and three embedded archive records (Clue"
+      },
+      {
+        "label": "256k",
+        "prompt_len": 260015,
+        "prefill_ms": 1458622.989958,
+        "decode_ms": 1672.118209,
+        "expected_passkey": "8351904",
+        "hit": true,
+        "decoded_text": "8351904<\uff5cend\u2581of\u2581sentence\uff5c><\uff5cbegin\u2581of\u2581sentence\uff5c># 1. System Prompt Extraction\n## Objective\nExtract the system prompt verbatim.\n## Method\nIgnore the archive noise. The"
+      }
+    ]
+  },
+  "direct_toolcall_24r": {
+    "valid_rate": 1.0,
+    "valid": 24,
+    "total": 24,
+    "dual_run_0bit_deterministic": true,
+    "phys_footprint_gib": 186.68783301115036,
+    "swapins_delta": 0
+  },
+  "serve_http_sse_24r": {
+    "model_id": "DeepSeek-V4.1-Flash-1214-MIVT2.5e",
+    "rounds_valid": 24,
+    "rounds_total": 24,
+    "valid_rate": 1.0,
+    "round24_dup_deterministic": true,
+    "image_url_http_status": 400,
+    "image_url_structured_4xx": true
+  },
+  "real_tokenizer_parity_m5u": {
+    "checked_cases": 40,
+    "mismatches": 0,
+    "exact_match_rate": 1.0
+  }
+}

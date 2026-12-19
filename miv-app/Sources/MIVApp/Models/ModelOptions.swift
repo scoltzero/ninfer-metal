@@ -1844,8 +1844,8 @@ struct ModelField: Identifiable {
                    .choice(MIVKVAccelMode.allCases.map { ($0.rawValue, $0.label) })),
         ModelField("kv_dtype",
                    String(localized: "settings.miv.kv_accel.field.kv_dtype.label", defaultValue: "KV 量化方式"),
-                   String(localized: "settings.miv.kv_accel.field.kv_dtype.detail", defaultValue: "BF16 保留原始精度；Affine4 (g128) 每 128 个值一组 4 位压缩。"),
-                   .choice([("bf16", "BF16"), ("affine4_g128", String(localized: "settings.miv.kv_accel.choice.affine4_g128", defaultValue: "Affine4 (g128)"))]))
+                   String(localized: "settings.miv.kv_accel.field.kv_dtype.detail", defaultValue: "BF16 保留原始精度；Affine4 (g128) 通用 4 位压缩；FP4 为 DeepSeek-V4.1 官方主 KV 格式。"),
+                   .choice([("bf16", "BF16"), ("affine4_g128", String(localized: "settings.miv.kv_accel.choice.affine4_g128", defaultValue: "Affine4 (g128)")), ("fp4", "FP4 (DeepSeek-V4.1)")]))
     ]
 
     static let kvActKVAdvanced = [

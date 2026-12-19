@@ -479,6 +479,33 @@ parse_reasoning_effort_capabilities(const std::string &source) {
     add_level(it->str(1));
   }
 
+  static const std::regex kNumericRangeRe(
+      R"((\d+)\s*<=\s*reasoning_effort\s*<=\s*(\d+))");
+  std::smatch range_match;
+  if (std::regex_search(source, range_match, kNumericRangeRe)) {
+    try {
+      caps.supports_numeric_range = true;
+      caps.numeric_min = std::stoi(range_match[1].str());
+      caps.numeric_max = std::stoi(range_match[2].str());
+    } catch (...) {
+      caps.supports_numeric_range = false;
+    }
+  }
+
+  static const std::regex kEffortMapRe(
+      R"(\bset\s+effort_map\s*=\s*\{([^\}]+)\})");
+  static const std::regex kMapKeyRe(R"(['"]([A-Za-z0-9_-]+)['"]\s*:)");
+  std::smatch map_match;
+  if (std::regex_search(source, map_match, kEffortMapRe)) {
+    const std::string map_body = map_match[1].str();
+    for (std::sregex_iterator key_it(map_body.begin(), map_body.end(),
+                                     kMapKeyRe),
+         end;
+         key_it != end; ++key_it) {
+      add_level(key_it->str(1));
+    }
+  }
+
   if (!caps.default_level.empty()) {
     add_level(caps.default_level);
   }
@@ -500,6 +527,14 @@ void detect_template_capabilities(ChatTemplateMetadata &metadata,
   caps.supported = false;
   caps.default_enabled = false;
   metadata.uses_qwen_xml_tools = source.find("<function=") != std::string::npos;
+  metadata.uses_deepseek_v41_dsml =
+      source.find("<｜DSML｜ calls>") != std::string::npos ||
+      source.find("｜DSML｜ calls>") != std::string::npos ||
+      source.find("<|DSML| calls>") != std::string::npos;
+  metadata.preserves_mid_conversation_system =
+      source.find("<｜System｜>") != std::string::npos &&
+      (metadata.uses_deepseek_v41_dsml ||
+       source.find("m.role == \"system\"") != std::string::npos);
   metadata.uses_native_reasoning_content =
       source.find("reasoning_content") != std::string::npos;
   static const std::regex kToolRoleRe(

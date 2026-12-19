@@ -264,6 +264,37 @@ add_test(
     "${CMAKE_SOURCE_DIR}/models"
     $<TARGET_FILE:omlx_m5_mock_spi_provider>)
 
+# [MODEL:DeepSeek-V4.1-Flash] Stage 6 1214 Jinja & Serve Test Suite
+add_executable(
+  omlx_m5_dsv41_stage6_serve_tests
+  tests/dsv41_stage6_serve_tests.cpp)
+target_include_directories(
+  omlx_m5_dsv41_stage6_serve_tests
+  PRIVATE
+  ${CMAKE_CURRENT_SOURCE_DIR}/src
+  ${_miv_root}/src)
+target_include_directories(
+  omlx_m5_dsv41_stage6_serve_tests
+  SYSTEM PRIVATE
+  ${_miv_third_party}
+  ${_miv_third_party}/llama-jinja
+  ${OMLX_M5_THIRD_PARTY_INCLUDE_DIR})
+target_compile_options(
+  omlx_m5_dsv41_stage6_serve_tests
+  PRIVATE
+  -Wall
+  -Wextra
+  -Wpedantic
+  -Werror)
+target_link_libraries(
+  omlx_m5_dsv41_stage6_serve_tests
+  PRIVATE
+  omlx_m5_serve_lib
+  omlx_m5_core_runtime)
+add_test(
+  NAME omlx_m5_dsv41_stage6_serve
+  COMMAND $<TARGET_FILE:omlx_m5_dsv41_stage6_serve_tests>)
+
 add_executable(
   omlx_m5_prefill_switches_spi_tests
   ${_miv_root}/tests/prefill_switches_spi_tests.cpp)

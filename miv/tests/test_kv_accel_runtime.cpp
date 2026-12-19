@@ -1889,8 +1889,9 @@ void test_mseries_backendd_uds_spi_contract_and_passthrough(
   }
   // Ensure existing architecture_capabilities.topologies contract is preserved!
   require(desc.at("architecture_capabilities").at("topologies") ==
-              Json::array({"gdn_hybrid_gqa", "pure_gqa_swiglu", "dflash2_draft"}),
-          "architecture_capabilities.topologies must remain unchanged");
+              Json::array({"gdn_hybrid_gqa", "pure_gqa_swiglu", "dflash2_draft",
+                           "deepseek_v41_ced_moe384_engram_v1"}),
+          "architecture_capabilities.topologies must match mseries_backendd contract");
 
   const auto &ld = desc.at("load_defaults");
   require(ld.at("kv_accel_mode") == "off" &&
