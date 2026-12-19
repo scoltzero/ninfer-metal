@@ -5,13 +5,15 @@ export PATH="$HOME/.cargo/bin:$PATH"
 
 project=$(cd "$(dirname "$0")" && pwd)
 repo=$(cd "$project/.." && pwd)
-build="$repo/build/miv-app"
+build="${MIV_BUILD_DIR:-$repo/build/miv-app}"
 dist="$repo/dist"
 runtime="${MIV_PYTHON_RUNTIME:-$repo/build/miv-python}"
 "$project/Packaging/runtime/prepare.sh" "$runtime"
-cmake -S "$repo" -B "$build" -G Ninja -DCMAKE_BUILD_TYPE=Release -DPython_EXECUTABLE="$runtime/cpython-3.11/bin/python3" \
-    -DOMLX_M5_BUILD_NAX_METALLIB=ON -DOMLX_M5_BUILD_MLX_LEGACY_SMOKE=OFF \
-    -DOMLX_M5_BUILD_PYTHON=OFF -DOMLX_M5_BUILD_MLX_FIXTURES=OFF
+if [[ -z "${MIV_BUILD_DIR:-}" || ! -f "$build/CMakeCache.txt" ]]; then
+    cmake -S "$repo" -B "$build" -G Ninja -DCMAKE_BUILD_TYPE=Release -DPython_EXECUTABLE="$runtime/cpython-3.11/bin/python3" \
+        -DOMLX_M5_BUILD_NAX_METALLIB=ON -DOMLX_M5_BUILD_MLX_LEGACY_SMOKE=OFF \
+        -DOMLX_M5_BUILD_PYTHON=OFF -DOMLX_M5_BUILD_MLX_FIXTURES=OFF
+fi
 cmake --build "$build" --target ninfer-metal-serve omlx_m5_mivfp4_encoder --parallel "${MIV_BUILD_JOBS:-6}"
 swift build --package-path "$project" --configuration release --product MIVApp
 swift_bin=$(swift build --package-path "$project" --configuration release --show-bin-path)

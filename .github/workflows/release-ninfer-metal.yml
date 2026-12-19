@@ -234,6 +234,31 @@ jobs:
           BUILT_AT: ${{ steps.meta.outputs.built_at }}
           GIT_COMMIT: ${{ steps.meta.outputs.git_commit }}
 
+      - name: Build MIV.app and package macOS DMG
+        id: app_dmg
+        shell: bash
+        run: |
+          set -euo pipefail
+          TAG="${{ steps.meta.outputs.tag }}"
+          MIV_BUILD_DIR="${PWD}/build/release" \
+            MIV_PYTHON_RUNTIME="${MIV_PYTHON_RUNTIME:-${HOME}/.cache/miv-python}" \
+            MIV_BUILD_JOBS="$(sysctl -n hw.ncpu)" \
+            ./miv-app/build-app.sh
+
+          DMG_NAME="MIV-${TAG}-macos-arm64.dmg"
+          DMG_PATH="dist/release-assets/${DMG_NAME}"
+          DMG_SHA256_FILE="${DMG_PATH}.sha256"
+          STAGE_DMG="$(mktemp -d "${TMPDIR:-/tmp}/miv-dmg.XXXXXX")"
+          trap 'rm -rf "${STAGE_DMG}"' EXIT
+          ditto dist/MIV.app "${STAGE_DMG}/MIV.app"
+          ln -s /Applications "${STAGE_DMG}/Applications"
+          rm -f "${DMG_PATH}"
+          hdiutil create -volname "MIV ${TAG}" -srcfolder "${STAGE_DMG}" -ov -format UDZO "${DMG_PATH}"
+          (cd dist/release-assets && shasum -a 256 "${DMG_NAME}" > "${DMG_NAME}.sha256")
+          echo "dmg=${DMG_PATH}" >> "$GITHUB_OUTPUT"
+          echo "dmg_sha256_file=${DMG_SHA256_FILE}" >> "$GITHUB_OUTPUT"
+          ls -lh "${DMG_PATH}" "${DMG_SHA256_FILE}"
+
       - name: Upload workflow build artifacts
         uses: actions/upload-artifact@v4
         with:
@@ -241,6 +266,7 @@ jobs:
           path: |
             ${{ steps.package.outputs.tarball }}
             ${{ steps.package.outputs.sha256_file }}
+            ${{ steps.app_dmg.outputs.dmg_sha256_file }}
             dist/release-assets/provider.json
             dist/release-assets/latest.json
           if-no-files-found: error
@@ -286,6 +312,8 @@ jobs:
             gh release upload "${TAG}" \
               "${{ steps.package.outputs.tarball }}" \
               "${{ steps.package.outputs.sha256_file }}" \
+              "${{ steps.app_dmg.outputs.dmg }}" \
+              "${{ steps.app_dmg.outputs.dmg_sha256_file }}" \
               dist/release-assets/provider.json \
               dist/release-assets/latest.json \
               --repo "${GITHUB_REPOSITORY}" --clobber
@@ -301,6 +329,8 @@ jobs:
             gh release create "${TAG}" \
               "${{ steps.package.outputs.tarball }}" \
               "${{ steps.package.outputs.sha256_file }}" \
+              "${{ steps.app_dmg.outputs.dmg }}" \
+              "${{ steps.app_dmg.outputs.dmg_sha256_file }}" \
               dist/release-assets/provider.json \
               dist/release-assets/latest.json \
               ${DRAFT_FLAG} \
