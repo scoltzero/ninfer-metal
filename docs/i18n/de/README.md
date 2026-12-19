@@ -9,7 +9,7 @@
 <p align="center">
   <a href="https://github.com/scoltzero/ninfer-metal/stargazers"><img src="https://img.shields.io/github/stars/scoltzero/ninfer-metal?style=flat-square&logo=github" alt="GitHub Stars" /></a>
   <a href="https://github.com/scoltzero/ninfer-metal/releases"><img src="https://img.shields.io/github/downloads/scoltzero/ninfer-metal/total?style=flat-square" alt="GitHub Downloads" /></a>
-  <a href="https://github.com/scoltzero/ninfer-metal/releases/tag/v0.2.0"><img src="https://img.shields.io/badge/release-v0.2.0-264742?style=flat-square" alt="Latest Release v0.2.0" /></a>
+  <a href="https://github.com/scoltzero/ninfer-metal/releases/tag/v0.2.1"><img src="https://img.shields.io/badge/release-v0.2.1-264742?style=flat-square" alt="Latest Release v0.2.1" /></a>
   <img src="https://img.shields.io/badge/platform-Apple%20M5%20Series%20%C2%B7%20macOS%2027%2B-18181b?style=flat-square" alt="Platform Apple M5 Series macOS 27+" />
   <img src="https://img.shields.io/badge/backend-Pure%20Metal%204%20%2F%20NAX%20%2B%20Dual--ANE-4b6268?style=flat-square" alt="Backend Pure Metal 4 / NAX + Dual-ANE" />
   <a href="../../../LICENSE"><img src="https://img.shields.io/badge/License-GPLv3-52525b.svg?style=flat-square" alt="License GPL-3.0" /></a>
@@ -187,13 +187,14 @@ Jedes Flaggschiff-Modell wird sauber auf demselben physischen **Apple M5 Ultra (
 
 *(Vollständiges Datei-für-Datei-Inventar aller 57 `.metal`-Shader und `miv/src/`-Module: [`docs/architecture.md`](../../architecture.md).)*
 
-### 2. Versionsevolution (`v0.0.1` → `v0.1.0` → `v0.2.0`)
+### 2. Versionsevolution (`v0.0.1` → `v0.1.0` → `v0.2.0` → `v0.2.1`)
 
 | Version | Architektonische Entwicklung |
 |---|---|
 | **`v0.0.1`** | Initialer Bare-Metal-Metal-4/NAX-Kern für **Arch-2 (3:1 GDN + GQA Dense & 256×8 MoE)** mit `MXFP4`/`oQ` QMV, `0-ULP` `W4A16` Verify, `< 2 GiB` Compute ICB, `affine4_g128` Split-KV, `MTP`/`DFlash2` und Provider-SPI-v2-Daemon-Unterstützung. |
 | **`v0.1.0`** | Vollständige eigenständige Produktlinie (`MIV.app` + `ninfer-metal-serve`); generalisierte **Arch-1 (Pure GQA Dense/MoE)** & **Arch-4 (MLA-Substrat)**; eigener **`MIVFP4/MIVFP4e`**-5-Stufen-Encoder; `174.9 TF` `W4A8` + `Sage2` + `MInference` + `CacheBlend` + Dual-ANE 2.0; `512K/1M` `ActKV-Lite + KVMem + Dynamic YaRN`; 4-Schicht-`<= 16 KiB` SRAM / `0 B` Spill CI-Audit. |
-| **`v0.2.0`** *(aktuelles Release)* | **Arch-3 (GDN + QSA + 4-Stream HC + N-gram PLE)** mit **strikter physischer Geometrie-Isolation** zwischen **`Arch-3a` (`Qwen3.8-Flash-Next`)** und **`Arch-3b` (`Qwen4-35B-A3B`)** hinzugefügt; duale upstream-abgeglichene `DFlash2`-Taps; paralleles `mmap`-PLE-Staging; eingebettetes Rust **Shepherd Model Gateway (`smg`)** mit 9-Harness-Kompatibilität & kanonischem L3-Tool-Turn-`PostDecode`-Caching. |
+| **`v0.2.0`** | **Arch-3 (GDN + QSA + 4-Stream HC + N-gram PLE)** mit **strikter physischer Geometrie-Isolation** zwischen **`Arch-3a` (`Qwen3.8-Flash-Next`)** und **`Arch-3b` (`Qwen4-35B-A3B`)** hinzugefügt; duale upstream-abgeglichene `DFlash2`-Taps; paralleles `mmap`-PLE-Staging; eingebettetes Rust **Shepherd Model Gateway (`smg`)** mit 9-Harness-Kompatibilität & kanonischem L3-Tool-Turn-`PostDecode`-Caching. |
+| **`v0.2.1`** *(aktuelles Release)* | **Qwen4-35B-A3B Stage 1–9**: `16-row`-Hybrid-Spekulationsbaum mit isotoner oberer Konkavenhüllen-Priorität, `DraftAhead`-GPU-Tail-Pipeline (`99.83%` Auslastung), `80-TG 62-GPR hc_read _r6` und Stage-6D dynamischem KV-Slab (`41.1–47.2 GiB` Single-Stream-UMA). **Stage 9C** selbst-destilliertes `DFlash2-Q8-v2` + lastabhängiges Dual-Draft-Routing **`--draft-policy {v1,v2,auto}`** (`v2` für `B=1` Thinking, `v1` für Code/No-Think/`T=0`/`B≥2`). **`MIV.app`**: Qwen4-Dreistufen-Draft-Auswahl & Download-Katalog der 3 Flaggschiff-Modelle. |
 
 ### 3. Zwei Mikrokernel-Erweiterungspfade, Autorenregeln & Cross-Agent-Skill
 

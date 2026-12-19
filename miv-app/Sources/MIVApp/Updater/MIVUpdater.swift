@@ -62,7 +62,7 @@ enum MIVReleasesChecker {
         if let v = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String, !v.isEmpty {
             return v
         }
-        return "0.2.0"
+        return "0.2.1"
     }
 
     static let minimumAppBaselineVersion = "0.1.0"

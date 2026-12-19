@@ -1218,6 +1218,8 @@ final class ModelLibraryTests: XCTestCase {
         let fromV020 = MIVReleasesChecker.selectLatestUpdate(from: [releaseV010, releaseV020, releaseV021], currentVersion: "0.2.0", channel: .stable)
         XCTAssertEqual(fromV020?.version, "0.2.1")
         XCTAssertEqual(fromV020?.tagName, "v0.2.1")
+
+        XCTAssertNil(MIVReleasesChecker.selectLatestUpdate(from: [releaseV010, releaseV020, releaseV021], currentVersion: "0.2.1", channel: .stable))
     }
 
     func testEngramSearchAliasesAndNativeMivTextClassification() throws {

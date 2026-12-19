@@ -6,7 +6,7 @@ struct MIVAboutScreen: View {
     @Environment(\.omlxTheme) private var theme
     static let repository = URL(string: "https://github.com/scoltzero/ninfer-metal")!
 
-    private var version: String { Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "0.2.0" }
+    private var version: String { Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "0.2.1" }
     private var build: String { Bundle.main.object(forInfoDictionaryKey: "CFBundleVersion") as? String ?? "—" }
 
     private struct Credit: Identifiable {
