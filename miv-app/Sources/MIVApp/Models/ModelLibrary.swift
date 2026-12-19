@@ -176,7 +176,10 @@ struct MIVLibraryModel: Codable, Equatable, Identifiable {
     /// unset/`auto`) injected for overlay emission without mutating persisted config.
     /// Explicit `spec_backend = none`/`mtp`, explicit `draft_dir`/`draft_artifact`, or draft
     /// models themselves are left untouched.
-    func resolvingCompanionDraft(preferredDraftDir: String?, isDraft: Bool) -> MIVLibraryModel {
+    func resolvingCompanionDraft(preferredDraftDir: String?,
+                                 preferredV1DraftDir: String? = nil,
+                                 preferredV2DraftDir: String? = nil,
+                                 isDraft: Bool) -> MIVLibraryModel {
         guard !isDraft else { return self }
         let rawSpec = (engine[MIVSpecBackend.key] ?? "")
             .trimmingCharacters(in: .whitespacesAndNewlines)
@@ -188,6 +191,48 @@ struct MIVLibraryModel: Codable, Equatable, Identifiable {
         let hasDraftArtifact = !(engine["draft_artifact"] ?? "").trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
         if hasDraftDir || hasDraftArtifact {
             return self
+        }
+        let isQwen4_35B = MIVPresetModelFamily.detect(modelID: apiID, directory: directory) == .qwen4_35b_a3b
+        if isQwen4_35B {
+            let v1 = preferredV1DraftDir?.trimmingCharacters(in: .whitespacesAndNewlines)
+            let v2 = preferredV2DraftDir?.trimmingCharacters(in: .whitespacesAndNewlines)
+            let cleanV1 = (v1?.isEmpty == false) ? v1 : nil
+            let cleanV2 = (v2?.isEmpty == false) ? v2 : nil
+            if cleanV1 != nil || cleanV2 != nil {
+                var copy = self
+                let policy = MIVQwen4DraftPolicy.resolved(from: engine[MIVQwen4DraftPolicy.key])
+                copy.engine[MIVQwen4DraftPolicy.key] = policy.rawValue
+                switch policy {
+                case .auto:
+                    if let cleanV1, let cleanV2 {
+                        copy.engine["draft_dir_v1"] = cleanV1
+                        copy.engine["draft_dir_v2"] = cleanV2
+                        copy.engine["draft_dir"] = cleanV1
+                    } else if let cleanV1 {
+                        copy.engine["draft_dir_v1"] = cleanV1
+                        copy.engine["draft_dir"] = cleanV1
+                    } else if let cleanV2 {
+                        copy.engine["draft_dir_v2"] = cleanV2
+                        copy.engine["draft_dir"] = cleanV2
+                    }
+                case .v1:
+                    if let chosen = cleanV1 ?? preferredDraftDir?.trimmingCharacters(in: .whitespacesAndNewlines),
+                       !chosen.isEmpty {
+                        copy.engine["draft_dir"] = chosen
+                        if let cleanV1 { copy.engine["draft_dir_v1"] = cleanV1 }
+                    }
+                case .v2:
+                    if let chosen = cleanV2 ?? preferredDraftDir?.trimmingCharacters(in: .whitespacesAndNewlines),
+                       !chosen.isEmpty {
+                        copy.engine["draft_dir"] = chosen
+                        if let cleanV2 { copy.engine["draft_dir_v2"] = cleanV2 }
+                    }
+                }
+                if rawSpec.isEmpty || rawSpec == "auto" {
+                    copy.engine[MIVSpecBackend.key] = MIVSpecBackend.dflash2.rawValue
+                }
+                return copy
+            }
         }
         guard let dir = preferredDraftDir?.trimmingCharacters(in: .whitespacesAndNewlines),
               !dir.isEmpty else {
@@ -1099,11 +1144,24 @@ extension CoreService {
         return MIVModelPreset.preferredDraftDirectory(forModelName: hint, candidates: candidates)
     }
 
+    func preferredQwen4CompanionDraftDirs(for model: MIVLibraryModel) -> (v1: String?, v2: String?) {
+        let dirName = URL(fileURLWithPath: model.directory).lastPathComponent
+        let hint = dirName.isEmpty ? model.apiID : dirName
+        let candidates = discoveredDraftModels
+            .filter { $0.directory != model.directory }
+            .map { ($0.title, $0.directory) }
+        return MIVModelPreset.preferredQwen4DraftDirectories(forModelName: hint, candidates: candidates)
+    }
+
     func resolvedOverlay(for model: MIVLibraryModel) throws -> [String: Any] {
         let meta = metadata(for: model)
         let preferred = preferredCompanionDraftDir(for: model)
+        let q4Pair = preferredQwen4CompanionDraftDirs(for: model)
         return try model
-            .resolvingCompanionDraft(preferredDraftDir: preferred, isDraft: meta.isDraft)
+            .resolvingCompanionDraft(preferredDraftDir: preferred,
+                                     preferredV1DraftDir: q4Pair.v1,
+                                     preferredV2DraftDir: q4Pair.v2,
+                                     isDraft: meta.isDraft)
             .overlay()
     }
 

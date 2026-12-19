@@ -98,6 +98,9 @@ NB_MODULE(omlx_m5_native, module) {
       .def(nb::init<>())
       .def_rw("model_dir", &LoadOptions::model_dir)
       .def_rw("draft_dir", &LoadOptions::draft_dir)
+      .def_rw("draft_policy", &LoadOptions::draft_policy)
+      .def_rw("draft_dir_v1", &LoadOptions::draft_dir_v1)
+      .def_rw("draft_dir_v2", &LoadOptions::draft_dir_v2)
       .def_rw("max_concurrency", &LoadOptions::max_concurrency)
       .def_rw("max_context", &LoadOptions::max_context)
       .def_rw("speculative", &LoadOptions::speculative)
@@ -214,6 +217,8 @@ NB_MODULE(omlx_m5_native, module) {
 
       .def_ro("spec_gpu_timed_rounds", &StatsReport::spec_gpu_timed_rounds)
       .def_ro("spec_rounds", &StatsReport::spec_rounds)
+      .def_ro("spec_draft_v1_rounds", &StatsReport::spec_draft_v1_rounds)
+      .def_ro("spec_draft_v2_rounds", &StatsReport::spec_draft_v2_rounds)
       .def_ro("spec_cost_completed_rounds",
               &StatsReport::spec_cost_completed_rounds)
       .def_ro("spec_cost_aborted_rounds",

@@ -1460,6 +1460,67 @@ void test_multi_model_config_and_aliases(
         native.path_overrides.at("batch_mode") == "off" && edited.memory_budget_bytes == (5ULL << 29),
         "a model page setting did not reach the native load plan");
 
+  // [MODEL:Qwen4-35B-A3B] Dual-draft CLI flags, JSON overlay propagation & validation.
+  {
+    std::vector<std::string> dp_args = {
+        "ninfer-metal-serve", "--no-default-config",
+        "--model-dir", "/tmp/models/qwen4",
+        "--spec-backend", "dflash2",
+        "--draft-policy", "auto",
+        "--draft-dir-v1", "/tmp/models/qwen4-dflash2-q8-v1",
+        "--draft-dir-v2", "/tmp/models/qwen4-dflash2-q8-v2"};
+    std::vector<char *> dp_argv;
+    for (auto &arg : dp_args) dp_argv.push_back(arg.data());
+    const auto dp_models = resolve_model_configs(parse_serve_config(
+        static_cast<int>(dp_argv.size()), dp_argv.data()));
+    check(dp_models.size() == 1 && dp_models[0].draft_policy == "auto" &&
+              dp_models[0].draft_dir_v1 == "/tmp/models/qwen4-dflash2-q8-v1" &&
+              dp_models[0].draft_dir_v2 == "/tmp/models/qwen4-dflash2-q8-v2",
+          "CLI dual-draft flags were not resolved");
+    const auto dp_opts = to_load_options(dp_models[0]);
+    check(dp_opts.draft_policy == "auto" &&
+              dp_opts.draft_dir == "/tmp/models/qwen4-dflash2-q8-v1" &&
+              dp_opts.draft_dir_v1 == "/tmp/models/qwen4-dflash2-q8-v1" &&
+              dp_opts.draft_dir_v2 == "/tmp/models/qwen4-dflash2-q8-v2",
+          "CLI dual-draft flags did not reach LoadOptions");
+
+    const auto dp_overlay_path = tmp_dir / "app-models-dual-draft.json";
+    std::ofstream(dp_overlay_path) << R"({
+      "models":[{
+        "directory":"/tmp/models/qwen",
+        "source_id":"qwen-main",
+        "engine":{"spec_backend":"dflash2","draft_policy":"v2",
+          "draft_dir_v1":"/tmp/v1","draft_dir_v2":"/tmp/v2"}
+      }]
+    })";
+    auto dp_ov_args = args;
+    dp_ov_args.insert(dp_ov_args.end(),
+                      {"--model-overrides", dp_overlay_path.string()});
+    std::vector<char *> dp_ov_argv;
+    for (auto &arg : dp_ov_args) dp_ov_argv.push_back(arg.data());
+    const auto dp_ov_models = resolve_model_configs(parse_serve_config(
+        static_cast<int>(dp_ov_argv.size()), dp_ov_argv.data()));
+    const auto dp_ov_opts = to_load_options(dp_ov_models[0]);
+    check(dp_ov_opts.draft_policy == "v2" &&
+              dp_ov_opts.draft_dir_v1 == "/tmp/v1" &&
+              dp_ov_opts.draft_dir_v2 == "/tmp/v2",
+          "JSON overlay dual-draft settings did not reach LoadOptions");
+
+    bool bad_policy_threw = false;
+    try {
+      std::vector<std::string> bad_args = {
+          "ninfer-metal-serve", "--no-default-config",
+          "--model-dir", "/tmp/models/qwen4", "--draft-policy", "invalid"};
+      std::vector<char *> bad_argv;
+      for (auto &arg : bad_args) bad_argv.push_back(arg.data());
+      static_cast<void>(parse_serve_config(
+          static_cast<int>(bad_argv.size()), bad_argv.data()));
+    } catch (const std::invalid_argument &) {
+      bad_policy_threw = true;
+    }
+    check(bad_policy_threw, "invalid --draft-policy did not throw");
+  }
+
   // Per-model SSD offload & companion engram_artifact isolation + ssd_offload alias.
   {
     const auto ple_overlay_path = tmp_dir / "app-models-ple.json";
@@ -2637,7 +2698,7 @@ void test_default_config_auto_discovery_tilde_and_auto_spec() {
             "to_load_options(--spec-backend dflash2) failed to auto-select causal Q8");
     }
 
-    // (c2) v2 BF16 companion beats v1 BF16 when Q8 is absent.
+    // (c2) v1 BF16 companion beats v2 BF16 when Q8 is absent (workload-selective default = v1).
     {
       const auto bf_root = spec_root / "qwen4-35b-a3b-bf16-v2";
       const auto bf_model = bf_root / "Qwen4-35B-A3B-MIVFP4e";
@@ -2651,23 +2712,23 @@ void test_default_config_auto_discovery_tilde_and_auto_spec() {
       std::ofstream(bf_v1 / "model.miv") << "dummy";
       std::ofstream(bf_v2 / "config.json") << R"({"is_causal": true})";
       std::ofstream(bf_v2 / "model.miv") << "dummy";
-      const auto r_bf_v2 = resolve_for(bf_model);
-      check(r_bf_v2.spec_backend == SpeculativeBackend::dflash2 &&
-                r_bf_v2.draft_dir == bf_v2.string() &&
-                r_bf_v2.draft_artifact == (bf_v2 / "model.miv").string(),
-            "v2 BF16 companion was not preferred over v1 BF16");
+      const auto r_bf_v1 = resolve_for(bf_model);
+      check(r_bf_v1.spec_backend == SpeculativeBackend::dflash2 &&
+                r_bf_v1.draft_dir == bf_v1.string() &&
+                r_bf_v1.draft_artifact == (bf_v1 / "model.miv").string(),
+            "v1 BF16 companion was not preferred over v2 BF16");
     }
 
-    // (c3) v2 causal Q8 companion beats v1 Q8 (both --spec-backend auto and dflash2).
+    // (c3) v1 causal Q8 companion remains primary over v2 Q8 (both --spec-backend auto and dflash2).
     const auto q4_q8_v2 = q4_root / "Qwen4-35B-A3B-MIVFP4e-DFlash2-Q8-v2";
     std::filesystem::create_directories(q4_q8_v2);
     std::ofstream(q4_q8_v2 / "config.json") << R"({"is_causal": true})";
     std::ofstream(q4_q8_v2 / "model.miv") << "dummy";
-    const auto r_causal_q8_v2 = resolve_for(q4_model);
-    check(r_causal_q8_v2.spec_backend == SpeculativeBackend::dflash2 &&
-              r_causal_q8_v2.draft_dir == q4_q8_v2.string() &&
-              r_causal_q8_v2.draft_artifact == (q4_q8_v2 / "model.miv").string(),
-          "causal Q8-v2 companion was not auto-selected over Q8 v1");
+    const auto r_causal_q8_v1 = resolve_for(q4_model);
+    check(r_causal_q8_v1.spec_backend == SpeculativeBackend::dflash2 &&
+              r_causal_q8_v1.draft_dir == q4_q8.string() &&
+              r_causal_q8_v1.draft_artifact == (q4_q8 / "model.miv").string(),
+          "causal Q8 v1 companion was not kept as primary over Q8-v2");
     {
       const auto explicit_df_cfg = parse_args(
           {"ninfer-metal-serve", "--no-default-config", "--model-dir",
@@ -2675,8 +2736,21 @@ void test_default_config_auto_discovery_tilde_and_auto_spec() {
       const auto explicit_df_models = resolve_model_configs(explicit_df_cfg);
       check(explicit_df_models.size() == 1, "expected 1 explicit dflash2 model");
       const auto lo = to_load_options(explicit_df_models.front());
-      check(lo.draft_dir == q4_q8_v2.string(),
-            "to_load_options(--spec-backend dflash2) failed to auto-select causal Q8-v2");
+      check(lo.draft_dir == q4_q8.string() &&
+                lo.draft_dir_v1 == q4_q8.string() &&
+                lo.draft_dir_v2 == q4_q8_v2.string(),
+            "to_load_options(--spec-backend dflash2) failed to populate dual Q8 v1/v2 with v1 primary");
+    }
+    {
+      const auto policy_v2_cfg = parse_args(
+          {"ninfer-metal-serve", "--no-default-config", "--model-dir",
+           q4_model.string(), "--spec-backend", "dflash2",
+           "--draft-policy", "v2"});
+      const auto policy_v2_models = resolve_model_configs(policy_v2_cfg);
+      check(policy_v2_models.size() == 1, "expected 1 policy v2 model");
+      const auto lo = to_load_options(policy_v2_models.front());
+      check(lo.draft_policy == "v2" && lo.draft_dir == q4_q8_v2.string(),
+            "to_load_options(--draft-policy v2) failed to select causal Q8-v2");
     }
 
     // (d) Explicit --draft-dir overrides unconditionally.

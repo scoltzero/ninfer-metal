@@ -191,6 +191,44 @@ enum MIVSpecBackend: String, CaseIterable, Identifiable {
     }
 }
 
+/// Qwen4-35B-A3B dual-draft policy (strictly scoped to `qwen4_35b_a3b`).
+enum MIVQwen4DraftPolicy: String, CaseIterable, Identifiable, Sendable {
+    static let key = "draft_policy"
+
+    case auto
+    case v1
+    case v2
+
+    var id: Self { self }
+
+    var label: String {
+        switch self {
+        case .auto:
+            String(localized: "settings.miv.spec.qwen4_policy.auto.label", defaultValue: "自动（按负载择优）")
+        case .v1:
+            String(localized: "settings.miv.spec.qwen4_policy.v1.label", defaultValue: "v1 · 代码与并发")
+        case .v2:
+            String(localized: "settings.miv.spec.qwen4_policy.v2.label", defaultValue: "v2 · Thinking")
+        }
+    }
+
+    var shortLabel: String {
+        switch self {
+        case .auto:
+            String(localized: "settings.miv.spec.qwen4_policy.auto.short", defaultValue: "自动")
+        case .v1:
+            String(localized: "settings.miv.spec.qwen4_policy.v1.short", defaultValue: "v1 · 代码/并发")
+        case .v2:
+            String(localized: "settings.miv.spec.qwen4_policy.v2.short", defaultValue: "v2 · Thinking")
+        }
+    }
+
+    static func resolved(from raw: String?) -> MIVQwen4DraftPolicy {
+        let trimmed = raw?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() ?? ""
+        return MIVQwen4DraftPolicy(rawValue: trimmed) ?? .auto
+    }
+}
+
 enum MIVPrefillPreset: String, CaseIterable, Identifiable {
     case routeA
     case routeB
@@ -792,9 +830,9 @@ enum MIVModelPreset: String, CaseIterable, Identifiable {
     }
 
     /// Picks the best companion DFlash2 draft directory when `draft_dir` is empty.
-    /// Requires matching model family and ranks draft format by target family
-    /// (preferring `v2` over `v1` within the same format):
-    /// - Qwen4-35B-A3B & Qwen3.8-Flash-Next: Q8 > BF16 > MIVFP4
+    /// Requires matching model family and ranks draft format by target family:
+    /// - Qwen4-35B-A3B: Q8 > BF16 > MIVFP4, preferring `v1` over `v2` in single-draft fallback
+    /// - Qwen3.8-Flash-Next: Q8 > BF16 > MIVFP4
     /// - Qwen3.8-27B & generic: MIVFP4 > Q8 > BF16
     static func preferredDraftDirectory(forModelName modelName: String,
                                         candidates: [(name: String, directory: String)]) -> String? {
@@ -835,16 +873,31 @@ enum MIVModelPreset: String, CaseIterable, Identifiable {
                     return 1 // BF16 (e.g. -DFlash2)
                 }
             }
-            func versionScore(_ text: String) -> Int {
-                guard let r = text.range(of: "dflash") else { return 0 }
+            func isV2(_ text: String) -> Bool {
+                if text.contains("thinkdistill") { return true }
+                guard let r = text.range(of: "dflash") else { return false }
                 let tail = String(text[r.upperBound...])
-                if tail.contains("-v2") || tail.contains("_v2") || tail.hasSuffix("v2") {
+                return tail.contains("-v2") || tail.contains("_v2") || tail.hasSuffix("v2")
+            }
+            func isV1(_ text: String) -> Bool {
+                guard let r = text.range(of: "dflash") else { return false }
+                let tail = String(text[r.upperBound...])
+                return tail.contains("-v1") || tail.contains("_v1") || tail.hasSuffix("v1")
+            }
+            func versionScore(_ text: String) -> Int {
+                if targetFamily == .qwen4_35b_a3b {
+                    // Single-draft fallback defaults to v1 (code/no-think/T=0/B>=2).
+                    if isV2(text) { return 0 }
+                    if isV1(text) { return 2 }
                     return 1
                 }
+                if isV2(text) { return 1 }
                 return 0
             }
             let format = max(formatScore(nameLower), formatScore(dirLower))
-            let version = max(versionScore(nameLower), versionScore(dirLower))
+            let version = (targetFamily == .qwen4_35b_a3b)
+                ? ((isV2(nameLower) || isV2(dirLower)) ? 0 : ((isV1(nameLower) || isV1(dirLower)) ? 2 : 1))
+                : max(versionScore(nameLower), versionScore(dirLower))
             return (family, format, version, prefixHit ? 1 : 0)
         }
 
@@ -859,6 +912,75 @@ enum MIVModelPreset: String, CaseIterable, Identifiable {
                 return lhs.item.name.localizedStandardCompare(rhs.item.name) == .orderedAscending
             }
         return ranked.first?.item.directory
+    }
+
+    /// Discovers `(v1, v2)` companion draft directories for `Qwen4-35B-A3B`.
+    static func preferredQwen4DraftDirectories(
+        forModelName modelName: String,
+        candidates: [(name: String, directory: String)]
+    ) -> (v1: String?, v2: String?) {
+        guard !candidates.isEmpty,
+              MIVPresetModelFamily.detect(modelID: modelName) == .qwen4_35b_a3b else {
+            return (nil, nil)
+        }
+        func isV2(_ item: (name: String, directory: String)) -> Bool {
+            for text in [item.name.lowercased(), URL(fileURLWithPath: item.directory).lastPathComponent.lowercased()] {
+                if text.contains("thinkdistill") { return true }
+                if let r = text.range(of: "dflash") {
+                    let tail = String(text[r.upperBound...])
+                    if tail.contains("-v2") || tail.contains("_v2") || tail.hasSuffix("v2") {
+                        return true
+                    }
+                }
+            }
+            return false
+        }
+        func isV1Explicit(_ item: (name: String, directory: String)) -> Bool {
+            for text in [item.name.lowercased(), URL(fileURLWithPath: item.directory).lastPathComponent.lowercased()] {
+                if let r = text.range(of: "dflash") {
+                    let tail = String(text[r.upperBound...])
+                    if tail.contains("-v1") || tail.contains("_v1") || tail.hasSuffix("v1") {
+                        return true
+                    }
+                }
+            }
+            return false
+        }
+        func formatScore(_ item: (name: String, directory: String)) -> Int {
+            var best = 0
+            for text in [item.name.lowercased(), URL(fileURLWithPath: item.directory).lastPathComponent.lowercased()] {
+                guard let r = text.range(of: "dflash") else { continue }
+                let tail = String(text[r.upperBound...])
+                if tail.contains("q8") { best = max(best, 3) }
+                else if tail.contains("mivfp4") { best = max(best, 1) }
+                else { best = max(best, 2) }
+            }
+            return best
+        }
+        let matching = candidates.filter {
+            MIVPresetModelFamily.detect(modelID: $0.name, directory: $0.directory) == .qwen4_35b_a3b &&
+                formatScore($0) > 0
+        }
+        let v2Picked = matching
+            .filter { isV2($0) }
+            .sorted { lhs, rhs in
+                let lf = formatScore(lhs), rf = formatScore(rhs)
+                if lf != rf { return lf > rf }
+                return lhs.name.localizedStandardCompare(rhs.name) == .orderedAscending
+            }
+            .first?.directory
+        let v1Picked = matching
+            .filter { !isV2($0) && $0.directory != v2Picked }
+            .sorted { lhs, rhs in
+                let lf = formatScore(lhs), rf = formatScore(rhs)
+                if lf != rf { return lf > rf }
+                let lv = isV1Explicit(lhs) ? 1 : 0
+                let rv = isV1Explicit(rhs) ? 1 : 0
+                if lv != rv { return lv > rv }
+                return lhs.name.localizedStandardCompare(rhs.name) == .orderedAscending
+            }
+            .first?.directory
+        return (v1Picked, v2Picked)
     }
 
     func apply(to engine: inout [String: String],
@@ -1889,6 +2011,24 @@ struct ModelField: Identifiable {
         String(localized: "settings.miv.spec.field.draft_dir.detail", defaultValue: "选择与主模型匹配的 DFlash2 草稿模型目录（支持 BF16 / Q8 / MIVFP4）。"),
         .directory
     )
+    static let draftPolicyField = ModelField(
+        MIVQwen4DraftPolicy.key,
+        String(localized: "settings.miv.spec.field.draft_policy.label", defaultValue: "Qwen4 草稿路由策略"),
+        String(localized: "settings.miv.spec.field.draft_policy.detail", defaultValue: "自动模式：B=1 思考用 v2，代码/非思考/T=0 与 B≥2 并发用 v1。"),
+        .choice(MIVQwen4DraftPolicy.allCases.map { ($0.rawValue, $0.label) })
+    )
+    static let draftDirV1Field = ModelField(
+        "draft_dir_v1",
+        String(localized: "settings.miv.spec.field.draft_dir_v1.label", defaultValue: "Qwen4 v1 草稿目录"),
+        String(localized: "settings.miv.spec.field.draft_dir_v1.detail", defaultValue: "用于代码/非思考/T=0/并发的 DFlash2-Q8 v1 目录。"),
+        .directory
+    )
+    static let draftDirV2Field = ModelField(
+        "draft_dir_v2",
+        String(localized: "settings.miv.spec.field.draft_dir_v2.label", defaultValue: "Qwen4 v2 草稿目录"),
+        String(localized: "settings.miv.spec.field.draft_dir_v2.detail", defaultValue: "用于 B=1 Thinking 的 DFlash2-Q8 v2 目录。"),
+        .directory
+    )
     static let draftArtifactField = ModelField(
         "draft_artifact",
         String(localized: "settings.miv.spec.field.draft_artifact.label", defaultValue: "DFlash2 权重文件（可选）"),
@@ -1905,6 +2045,9 @@ struct ModelField: Identifiable {
         specBackendField,
         draftTokensField,
         draftDirField,
+        draftPolicyField,
+        draftDirV1Field,
+        draftDirV2Field,
         draftArtifactField,
         mtpArtifactField
     ]
@@ -2132,10 +2275,16 @@ struct ModelField: Identifiable {
         if result["spec_backend"] as? String == "none" {
             result["draft_tokens"] = 0
             result.removeValue(forKey: "draft_dir")
+            result.removeValue(forKey: MIVQwen4DraftPolicy.key)
+            result.removeValue(forKey: "draft_dir_v1")
+            result.removeValue(forKey: "draft_dir_v2")
             result.removeValue(forKey: "draft_artifact")
             result.removeValue(forKey: "mtp_artifact")
         } else if result["spec_backend"] as? String == "mtp" {
             result.removeValue(forKey: "draft_dir")
+            result.removeValue(forKey: MIVQwen4DraftPolicy.key)
+            result.removeValue(forKey: "draft_dir_v1")
+            result.removeValue(forKey: "draft_dir_v2")
             result.removeValue(forKey: "draft_artifact")
             if let depth = result["draft_tokens"] as? Int, depth > 5 {
                 throw CoreFailure("MTP 每轮最多 5 个草稿 token。")

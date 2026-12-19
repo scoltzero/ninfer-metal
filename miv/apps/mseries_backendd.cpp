@@ -449,6 +449,9 @@ omlx::m5::LoadOptions load_options(const Json &value,
   const bool is_fake = value.value("fake", false);
   result.model_dir = expand_user_path(value.value("model_dir", ""));
   result.draft_dir = expand_user_path(value.value("draft_dir", ""));
+  result.draft_policy = value.value("draft_policy", std::string("auto"));
+  result.draft_dir_v1 = expand_user_path(value.value("draft_dir_v1", ""));
+  result.draft_dir_v2 = expand_user_path(value.value("draft_dir_v2", ""));
   result.max_concurrency = value.value("max_concurrency", is_fake ? 1 : 4);
   result.max_context = value.value("max_context", 32768);
   result.ple_residency = value.value("ple_residency", std::string("auto"));
@@ -989,6 +992,8 @@ Json stats_json(const omlx::m5::StatsReport &value) {
 
       {"spec_gpu_timed_rounds", value.spec_gpu_timed_rounds},
       {"spec_rounds", value.spec_rounds},
+      {"spec_draft_v1_rounds", value.spec_draft_v1_rounds},
+      {"spec_draft_v2_rounds", value.spec_draft_v2_rounds},
       {"spec_cost_completed_rounds", value.spec_cost_completed_rounds},
       {"spec_cost_aborted_rounds", value.spec_cost_aborted_rounds},
       {"spec_cost_committed_tokens", value.spec_cost_committed_tokens},

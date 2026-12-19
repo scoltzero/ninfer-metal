@@ -87,6 +87,9 @@ struct ModelServeConfig {
   std::string provider = "auto";
   std::string artifact;
   std::string draft_dir;
+  std::string draft_policy = "auto";
+  std::string draft_dir_v1;
+  std::string draft_dir_v2;
   std::string draft_artifact;
   std::string mtp_artifact;
   std::string engram_artifact;
@@ -185,6 +188,9 @@ struct ModelServeConfig {
 struct SidecarModelOverride {
   std::optional<std::string> artifact;
   std::optional<std::string> draft_dir;
+  std::optional<std::string> draft_policy;
+  std::optional<std::string> draft_dir_v1;
+  std::optional<std::string> draft_dir_v2;
   std::optional<std::string> draft_artifact;
   std::optional<std::string> mtp_artifact;
   std::optional<std::string> engram_artifact;
@@ -284,6 +290,9 @@ struct ServeConfig {
   std::string provider = "auto";
   std::string artifact;
   std::string draft_dir;
+  std::string draft_policy = "auto";
+  std::string draft_dir_v1;
+  std::string draft_dir_v2;
   std::string draft_artifact;
   std::string mtp_artifact;
   std::string engram_artifact;
@@ -309,6 +318,9 @@ struct ServeConfig {
   bool cli_sampling_contract_override = false;
   bool cli_artifact_override = false;
   bool cli_draft_dir_override = false;
+  bool cli_draft_policy_override = false;
+  bool cli_draft_dir_v1_override = false;
+  bool cli_draft_dir_v2_override = false;
   bool cli_draft_artifact_override = false;
   bool cli_mtp_artifact_override = false;
   bool cli_engram_artifact_override = false;

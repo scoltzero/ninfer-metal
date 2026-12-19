@@ -4019,6 +4019,10 @@ MivControlResponse MivControlPlane::handle_metrics() const {
     agg.engine_stats.packed_mtp_classifier_calls +=
         snap.engine_stats.packed_mtp_classifier_calls;
     agg.engine_stats.spec_rounds += snap.engine_stats.spec_rounds;
+    agg.engine_stats.spec_draft_v1_rounds +=
+        snap.engine_stats.spec_draft_v1_rounds;
+    agg.engine_stats.spec_draft_v2_rounds +=
+        snap.engine_stats.spec_draft_v2_rounds;
     agg.engine_stats.spec_proposal_tokens +=
         snap.engine_stats.spec_proposal_tokens;
     agg.engine_stats.spec_accepted_tokens +=
@@ -4182,6 +4186,14 @@ MivControlResponse MivControlPlane::handle_metrics() const {
       << "# TYPE ninfer_metal_spec_rounds_total counter\n"
       << "ninfer_metal_spec_rounds_total " << agg.engine_stats.spec_rounds
       << "\n"
+      << "# HELP ninfer_metal_spec_draft_v1_rounds_total Speculative rounds executed on DFlash2 v1 draft.\n"
+      << "# TYPE ninfer_metal_spec_draft_v1_rounds_total counter\n"
+      << "ninfer_metal_spec_draft_v1_rounds_total "
+      << agg.engine_stats.spec_draft_v1_rounds << "\n"
+      << "# HELP ninfer_metal_spec_draft_v2_rounds_total Speculative rounds executed on DFlash2 v2 draft.\n"
+      << "# TYPE ninfer_metal_spec_draft_v2_rounds_total counter\n"
+      << "ninfer_metal_spec_draft_v2_rounds_total "
+      << agg.engine_stats.spec_draft_v2_rounds << "\n"
       << "# HELP ninfer_metal_spec_proposal_tokens_total Speculative "
          "proposed tokens.\n"
       << "# TYPE ninfer_metal_spec_proposal_tokens_total counter\n"

@@ -372,6 +372,9 @@ using LoadProgressCallback = std::function<void(const LoadProgress &)>;
 struct LoadOptions {
   std::string model_dir;
   std::string draft_dir;
+  std::string draft_policy = "auto"; // "auto" | "v1" | "v2" ([MODEL:Qwen4-35B-A3B] only)
+  std::string draft_dir_v1;
+  std::string draft_dir_v2;
   std::int32_t max_concurrency = 1;
   std::int32_t max_context = 32768;
   SpeculativeOptions speculative;
@@ -776,6 +779,8 @@ struct StatsReport {
   double ar_prefill_gpu_ms = 0.0;
   double ar_decode_gpu_ms = 0.0;
   std::uint64_t spec_rounds = 0;
+  std::uint64_t spec_draft_v1_rounds = 0;
+  std::uint64_t spec_draft_v2_rounds = 0;
   // Wall phases: draft, verify, sampling, Replay/commit, publish, control/queue gap.
   std::uint64_t spec_cost_completed_rounds = 0;
   std::uint64_t spec_cost_aborted_rounds = 0;

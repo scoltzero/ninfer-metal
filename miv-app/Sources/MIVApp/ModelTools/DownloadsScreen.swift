@@ -103,14 +103,20 @@ struct MIVDownloadsScreen: View {
                 onShowCard: { repo in vm.showModelCard(repoId: repo) }
             )
 
-            SuggestedSection(
-                models: vm.sortedRecommended,
-                sort: $vm.recommendedSort,
-                format: vm.source == .hf ? $vm.hfModelFormat : nil,
-                isLoading: vm.recommendedLoading,
-                onGet: { repo in vm.requestDownload(repo: repo, client: client) },
-                onRefresh: { Task { await vm.loadRecommended(client: client) } },
-                onShowCard: { repo in vm.showModelCard(repoId: repo) }
+            SupportedModelsCatalogSection(
+                installedFolderNames: Set(
+                    service.libraryRows.map {
+                        URL(fileURLWithPath: $0.directory).lastPathComponent.lowercased()
+                    }
+                ),
+                onGet: { repo in
+                    vm.source = .hf
+                    vm.requestDownload(repo: repo, client: client)
+                },
+                onShowCard: { repo in
+                    vm.source = .hf
+                    vm.modelCardTarget = ModelCardTarget(repoId: repo, source: .huggingFace)
+                }
             )
 
             FooterBar(error: vm.lastError)
@@ -799,114 +805,251 @@ private struct CompletedTasksSection: View {
     }
 }
 
-// MARK: - Suggested
+// MARK: - Flagship Supported Models Catalog
 
-private struct SuggestedSection: View {
-    let models: [HFModelInfo]
-    @Binding var sort: SuggestedSort
-    /// HF repo format filter; nil hides the picker (ModelScope).
-    let format: Binding<HFModelFormat>?
-    let isLoading: Bool
+struct MIVSupportedDownloadItem: Identifiable, Equatable, Sendable {
+    enum Kind: String, Sendable {
+        case mivfp4e
+        case bf16
+        case draft
+    }
+    let id: String
+    let label: String
+    let repoId: String?
+    let badge: String
+    let detail: String
+    let kind: Kind
+
+    var folderNameLowercased: String? {
+        guard let repoId, let last = repoId.split(separator: "/").last else { return nil }
+        return String(last).lowercased()
+    }
+}
+
+struct MIVSupportedDownloadGroup: Identifiable, Equatable, Sendable {
+    let id: String
+    let title: String
+    let subtitle: String
+    let items: [MIVSupportedDownloadItem]
+}
+
+enum MIVSupportedDownloadCatalog {
+    static let models: [MIVSupportedDownloadGroup] = [
+        MIVSupportedDownloadGroup(
+            id: "qwen4-35b-a3b",
+            title: "Qwen4-35B-A3B",
+            subtitle: "35B-A3B · GDN + QSA + 4-Stream HC + PLE · 推荐并发 B=1–4",
+            items: [
+                MIVSupportedDownloadItem(
+                    id: "qwen4-35b-mivfp4e",
+                    label: "MIVFP4e",
+                    repoId: "scoltzero/Qwen4-35B-A3B-MIVFP4e",
+                    badge: "推荐",
+                    detail: "3 文件解耦（model 19.36 + mtp 0.46 + engram q6 16.69 GiB）",
+                    kind: .mivfp4e
+                ),
+                MIVSupportedDownloadItem(
+                    id: "qwen4-35b-bf16",
+                    label: "BF16",
+                    repoId: "Qwen/Qwen4-35B-A3B",
+                    badge: "原版",
+                    detail: "官方 BF16 权重（用于本地 encoder/ 编码）",
+                    kind: .bf16
+                ),
+                MIVSupportedDownloadItem(
+                    id: "qwen4-35b-draft-q8-v1",
+                    label: "DFlash2-Q8 v1",
+                    repoId: "scoltzero/Qwen4-35B-A3B-MIVFP4e-DFlash2-Q8-v1",
+                    badge: "推荐 · 代码/并发",
+                    detail: "incoai 源 · W1 AL +4.8% · W4 +37% · B=4 +4.7%",
+                    kind: .draft
+                ),
+                MIVSupportedDownloadItem(
+                    id: "qwen4-35b-draft-q8-v2",
+                    label: "DFlash2-Q8 v2",
+                    repoId: "scoltzero/Qwen4-35B-A3B-MIVFP4e-DFlash2-Q8-v2",
+                    badge: "推荐 · Thinking",
+                    detail: "ThinkDistill 自蒸馏 · W2_SEEDED AL +4.4%",
+                    kind: .draft
+                ),
+                MIVSupportedDownloadItem(
+                    id: "qwen4-35b-draft-bf16-v1",
+                    label: "DFlash2 BF16 v1",
+                    repoId: "incoai/Qwen4-35B-A3B-DFlash2",
+                    badge: "草稿原版",
+                    detail: "v1 对应 BF16 源权重",
+                    kind: .draft
+                ),
+                MIVSupportedDownloadItem(
+                    id: "qwen4-35b-draft-bf16-v2",
+                    label: "DFlash2 BF16 v2",
+                    repoId: "scoltzero/Qwen4-35B-A3B-DFlash2-v2",
+                    badge: "草稿母本",
+                    detail: "v2 自蒸馏 BF16 母本",
+                    kind: .draft
+                )
+            ]
+        ),
+        MIVSupportedDownloadGroup(
+            id: "qwen38-27b",
+            title: "Qwen3.8-27B",
+            subtitle: "27B Dense · 3:1 GDN + GQA · 512K/1M YaRN · 推荐并发 B=1–4",
+            items: [
+                MIVSupportedDownloadItem(
+                    id: "qwen38-27b-mivfp4e",
+                    label: "MIVFP4e",
+                    repoId: "scoltzero/Qwen3.8-27B-MIVFP4e",
+                    badge: "推荐",
+                    detail: "15.24 GiB · 含无损 VLM 视觉塔",
+                    kind: .mivfp4e
+                ),
+                MIVSupportedDownloadItem(
+                    id: "qwen38-27b-bf16",
+                    label: "BF16",
+                    repoId: "Qwen/Qwen3.8-27B",
+                    badge: "原版",
+                    detail: "官方 BF16 权重（用于本地 encoder/ 编码）",
+                    kind: .bf16
+                ),
+                MIVSupportedDownloadItem(
+                    id: "qwen38-27b-draft-mivfp4",
+                    label: "DFlash2-MIVFP4",
+                    repoId: "scoltzero/Qwen3.8-27B-MIVFP4e-DFlash2-MIVFP4",
+                    badge: "推荐",
+                    detail: "配套 4-bit 加速草稿",
+                    kind: .draft
+                ),
+                MIVSupportedDownloadItem(
+                    id: "qwen38-27b-draft-bf16",
+                    label: "DFlash2 BF16",
+                    repoId: "z-lab/Qwen3.8-27B-DFlash2",
+                    badge: "草稿原版",
+                    detail: "z-lab 上游 BF16 草稿源权重",
+                    kind: .draft
+                )
+            ]
+        ),
+        MIVSupportedDownloadGroup(
+            id: "qwen38-flash-next",
+            title: "Qwen3.8-Flash-Next",
+            subtitle: "180B-A6.04B · GDN + QSA + 4-Stream HC + PLE · 推荐并发 B=1–2",
+            items: [
+                MIVSupportedDownloadItem(
+                    id: "qwen38-fn-mivfp4e",
+                    label: "MIVFP4e",
+                    repoId: nil,
+                    badge: "即将上线",
+                    detail: "暂未发布公开 HF 镜像，请从 BF16 通过 encoder/ 本地编码",
+                    kind: .mivfp4e
+                ),
+                MIVSupportedDownloadItem(
+                    id: "qwen38-fn-bf16",
+                    label: "BF16",
+                    repoId: "Qwen/Qwen3.8-Flash-Next",
+                    badge: "原版",
+                    detail: "官方 BF16 权重（用于本地 P3v2 编码）",
+                    kind: .bf16
+                ),
+                MIVSupportedDownloadItem(
+                    id: "qwen38-fn-draft-bf16",
+                    label: "DFlash2 BF16",
+                    repoId: "incoai/Qwen3.8-Flash-Next-DFlash2",
+                    badge: "草稿原版",
+                    detail: "incoai 上游 BF16 草稿源权重",
+                    kind: .draft
+                )
+            ]
+        )
+    ]
+}
+
+private struct SupportedModelsCatalogSection: View {
+    let installedFolderNames: Set<String>
     let onGet: (String) -> Void
-    let onRefresh: () -> Void
-    /// Open the model-card sheet for a row. Same intent as the equivalent
-    /// callback on CompletedTasksSection.
     let onShowCard: (String) -> Void
 
     @Environment(\.omlxTheme) private var theme
 
     var body: some View {
-        SectionHeader(String(localized: "downloads.suggested.title",
-                              defaultValue: "Suggested Models",
-                              comment: "Section heading for the recommended-models section"),
-                      subtitle: hint) {
-            HStack(spacing: 6) {
-                if let format {
-                    Popup(
-                        "downloads.format.label",
-                        selection: format,
-                        width: .controlMedium,
-                        options: HFModelFormat.allCases.map { ($0, $0.label) }
-                    )
-                }
-                Popup(
-                    selection: $sort,
-                    width: .controlMedium,
-                    options: SuggestedSort.allCases.map { ($0, $0.label) }
-                )
-                Button {
-                    onRefresh()
-                } label: {
-                    Image(systemName: "arrow.clockwise")
-                }
-                .buttonStyle(.omlx(.normal, size: .small))
-                .disabled(isLoading)
-            }
-        }
+        SectionHeader(
+            String(localized: "downloads.supported.title",
+                   defaultValue: "支持模型下载"),
+            subtitle: String(localized: "downloads.supported.subtitle",
+                             defaultValue: "三款主力旗舰模型：MIVFP4e、BF16 与对应 DFlash2 草稿（均来自 Hugging Face）。")
+        )
 
-        ListGroup {
-            if isLoading && models.isEmpty {
-                FreeRow(isLast: true) {
-                    HStack(spacing: 6) {
-                        ProgressView().controlSize(.small)
-                        Text(String(localized: "downloads.suggested.loading",
-                                    defaultValue: "Loading recommendations…",
-                                    comment: "Placeholder shown while the recommended-models list is fetching"))
-                            .font(.omlxText(DesignTokens.FontSize.callout))
-                            .foregroundStyle(theme.textSecondary)
-                    }
-                    .frame(maxWidth: .infinity, alignment: .center)
-                    .padding(.vertical, 14)
+        ForEach(MIVSupportedDownloadCatalog.models) { group in
+            VStack(alignment: .leading, spacing: 6) {
+                HStack(alignment: .firstTextBaseline, spacing: 8) {
+                    Text(group.title)
+                        .font(.omlxText(DesignTokens.FontSize.body, weight: .semibold))
+                        .foregroundStyle(theme.text)
+                    Text(group.subtitle)
+                        .font(.omlxText(DesignTokens.FontSize.subheadline))
+                        .foregroundStyle(theme.textSecondary)
+                        .lineLimit(1)
+                        .truncationMode(.tail)
                 }
-            } else if models.isEmpty {
-                FreeRow(isLast: true) {
-                    Text(String(localized: "downloads.suggested.empty",
-                                defaultValue: "No suggestions available right now.",
-                                comment: "Empty-state message for the Suggested Models section"))
-                        .font(.omlxText(DesignTokens.FontSize.callout))
-                        .foregroundStyle(theme.textTertiary)
-                        .frame(maxWidth: .infinity, alignment: .center)
-                        .padding(.vertical, 14)
-                }
-            } else {
-                ForEach(Array(models.prefix(15).enumerated()), id: \.element.id) { idx, m in
-                    let isLast = idx == min(models.count, 15) - 1
-                    FreeRow(isLast: isLast) {
-                        HStack(spacing: 10) {
-                            ModelIconTile(systemSymbol: "cpu")
-                            VStack(alignment: .leading, spacing: 2) {
-                                Text(m.repoId)
-                                    .font(.omlxText(DesignTokens.FontSize.body, weight: .medium))
-                                    .foregroundStyle(theme.text)
-                                    .lineLimit(1)
-                                    .truncationMode(.tail)
-                                Text(secondaryLine(for: m))
-                                    .font(.omlxMono(DesignTokens.FontSize.subheadline))
-                                    .foregroundStyle(theme.textSecondary)
-                                    .lineLimit(1)
-                                    .truncationMode(.middle)
+                .padding(.horizontal, 14)
+                .padding(.top, 8)
+
+                ListGroup {
+                    ForEach(Array(group.items.enumerated()), id: \.element.id) { idx, item in
+                        let isLast = idx == group.items.count - 1
+                        let isInstalled = item.folderNameLowercased.map { installedFolderNames.contains($0) } ?? false
+                        FreeRow(isLast: isLast) {
+                            HStack(spacing: 10) {
+                                ModelIconTile(systemSymbol: symbol(for: item.kind))
+                                VStack(alignment: .leading, spacing: 2) {
+                                    HStack(spacing: 6) {
+                                        Text(item.label)
+                                            .font(.omlxText(DesignTokens.FontSize.body, weight: .medium))
+                                            .foregroundStyle(theme.text)
+                                        Text(item.badge)
+                                            .font(.omlxText(10.5, weight: .medium))
+                                            .foregroundStyle(item.repoId == nil ? theme.textTertiary : theme.textSecondary)
+                                            .padding(.horizontal, 6)
+                                            .padding(.vertical, 1.5)
+                                            .background(theme.groupBorder.opacity(0.6), in: Capsule())
+                                        if isInstalled {
+                                            Label(String(localized: "downloads.supported.installed", defaultValue: "已下载"),
+                                                  systemImage: "checkmark.circle.fill")
+                                                .font(.omlxText(10.5, weight: .medium))
+                                                .foregroundStyle(.green)
+                                        }
+                                    }
+                                    Text(item.repoId.map { "\($0) · \(item.detail)" } ?? item.detail)
+                                        .font(.omlxMono(DesignTokens.FontSize.subheadline))
+                                        .foregroundStyle(theme.textSecondary)
+                                        .lineLimit(1)
+                                        .truncationMode(.middle)
+                                }
+                                Spacer(minLength: 8)
+                                if let repoId = item.repoId {
+                                    Button {
+                                        onShowCard(repoId)
+                                    } label: {
+                                        Image(systemName: "info.circle")
+                                            .font(.system(size: 11))
+                                    }
+                                    .buttonStyle(.omlx(.plain, size: .small))
+                                    .help(String(localized: "downloads.button.show_card",
+                                                 defaultValue: "View model card"))
+                                    Button {
+                                        onGet(repoId)
+                                    } label: {
+                                        Label(String(localized: "downloads.suggested.get",
+                                                     defaultValue: "下载"),
+                                              systemImage: "icloud.and.arrow.down")
+                                            .labelStyle(.titleAndIcon)
+                                    }
+                                    .buttonStyle(.omlx(.normal, size: .small))
+                                } else {
+                                    Text(String(localized: "downloads.supported.coming_soon", defaultValue: "敬请期待"))
+                                        .font(.omlxText(DesignTokens.FontSize.subheadline))
+                                        .foregroundStyle(theme.textTertiary)
+                                }
                             }
-                            Spacer(minLength: 8)
-                            Button {
-                                onShowCard(m.repoId)
-                            } label: {
-                                Image(systemName: "info.circle")
-                                    .font(.system(size: 11))
-                            }
-                            .buttonStyle(.omlx(.plain, size: .small))
-                            .help(String(localized: "downloads.button.show_card",
-                                         defaultValue: "View model card",
-                                         comment: "Tooltip on the info button that opens a model's README sheet"))
-                            Button {
-                                onGet(m.repoId)
-                            } label: {
-                                Label(String(localized: "downloads.suggested.get",
-                                             defaultValue: "Get",
-                                             comment: "Compact button label that starts downloading a suggested model"),
-                                      systemImage: "icloud.and.arrow.down")
-                                    .labelStyle(.titleAndIcon)
-                            }
-                            .buttonStyle(.omlx(.normal, size: .small))
                         }
                     }
                 }
@@ -914,22 +1057,12 @@ private struct SuggestedSection: View {
         }
     }
 
-    private var hint: String? {
-        // GGUF repos are sized by the files picked, not filtered by RAM.
-        models.isEmpty || format?.wrappedValue == .gguf
-            ? nil
-            : String(localized: "downloads.suggested.hint.filtered_by_ram",
-                     defaultValue: "Filtered by free RAM",
-                     comment: "Subtitle hint on the Suggested Models header explaining the filter")
-    }
-
-    private func secondaryLine(for m: HFModelInfo) -> String {
-        var bits: [String] = []
-        if let p = m.paramsFormatted { bits.append(p) }
-        if let s = m.sizeFormatted, !s.isEmpty { bits.append(s) }
-        if let arch = m.architecture { bits.append("GGUF · \(arch)") }
-        if let dl = m.downloads { bits.append("\(CountFormat.count(dl)) ↓") }
-        return bits.isEmpty ? "—" : bits.joined(separator: " · ")
+    private func symbol(for kind: MIVSupportedDownloadItem.Kind) -> String {
+        switch kind {
+        case .mivfp4e: return "bolt.fill"
+        case .bf16: return "cpu"
+        case .draft: return "wand.and.stars"
+        }
     }
 }
 

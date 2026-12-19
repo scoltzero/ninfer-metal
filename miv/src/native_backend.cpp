@@ -414,6 +414,56 @@ void log_uma_top_buffers(const char *label, const QwenForwardMemoryPlan &plan,
          c.num_hidden_layers == 64 && c.intermediate_size == 17408;
 }
 
+// [MODEL:Qwen4-35B-A3B] Exact architecture+geometry predicate & dual-draft helpers.
+[[nodiscard]] bool is_qwen4_35b_a3b_config(const QwenModelConfig &c) noexcept {
+  return c.is_qwen4_exp && c.hidden_size == 2048 && c.num_experts == 256;
+}
+
+[[nodiscard]] std::string normalize_draft_policy(std::string_view raw) {
+  while (!raw.empty() &&
+         std::isspace(static_cast<unsigned char>(raw.front())) != 0) {
+    raw.remove_prefix(1);
+  }
+  while (!raw.empty() &&
+         std::isspace(static_cast<unsigned char>(raw.back())) != 0) {
+    raw.remove_suffix(1);
+  }
+  std::string out(raw);
+  for (char &ch : out) {
+    ch = static_cast<char>(std::tolower(static_cast<unsigned char>(ch)));
+  }
+  if (out.empty()) {
+    return "auto";
+  }
+  if (out == "auto" || out == "v1" || out == "v2") {
+    return out;
+  }
+  throw std::invalid_argument(
+      "Invalid draft_policy (expected auto, v1, or v2): " + std::string(raw));
+}
+
+[[nodiscard]] bool looks_like_qwen4_v2_draft_path(
+    const std::filesystem::path &p) {
+  std::string lower = p.filename().string();
+  if (lower.empty() && p.has_parent_path()) {
+    lower = p.parent_path().filename().string();
+  }
+  for (char &ch : lower) {
+    ch = static_cast<char>(std::tolower(static_cast<unsigned char>(ch)));
+  }
+  if (lower.find("thinkdistill") != std::string::npos) {
+    return true;
+  }
+  const auto pos = lower.find("dflash");
+  if (pos == std::string::npos) {
+    return false;
+  }
+  const std::string_view tail(lower.data() + pos, lower.size() - pos);
+  return tail.find("-v2") != std::string_view::npos ||
+         tail.find("_v2") != std::string_view::npos ||
+         tail.ends_with("v2");
+}
+
 [[nodiscard]] bool q27b_option_a_disabled() noexcept {
   const char *env = std::getenv("OMLX_M5_DISABLE_Q27B_OPTION_A");
   return env != nullptr && env[0] != '\0' && std::string_view(env) != "0";
@@ -1843,28 +1893,203 @@ public:
 
     const auto silicon_tuning = resolve_silicon_tuning(context);
     DFlash2ModelConfig draft_config;
+    DFlash2ModelConfig draft_config_v2;
     std::filesystem::path draft_path;
+    std::filesystem::path draft_path_v2;
     std::optional<ArtifactModel> draft_artifact;
+    std::optional<ArtifactModel> draft_artifact_v2;
     std::optional<ModelMaterializationPlan> draft_materialization;
     bool draft_is_q8 = false;
     bool draft_is_mivfp4 = false;
     std::uint32_t effective_dflash_draft_tokens =
         options.speculative.draft_tokens;
     std::filesystem::path effective_draft_dir(options.draft_dir);
+    std::filesystem::path effective_draft_dir_v2;
+    qwen4_draft_policy = is_qwen4_35b_a3b_config(config)
+                             ? normalize_draft_policy(options.draft_policy)
+                             : "auto";
+    primary_draft_is_v2 = false;
     if (speculative) {
       // Prefer sibling fused DFlash2 companion when `options.draft_dir` is omitted:
       // - [MODEL:Qwen4-35B-A3B] (`h == 2048, E == 256`) requires `"is_causal": true` (Q8 -> BF16).
       // - [MODEL:Qwen3.8-Flash-Next] (`h == 2560, E == 512`) requires `"is_causal": false` (Q8 -> BF16).
       // - [MODEL:Qwen3.8-27B] (`!is_qwen4_exp, E == 0, H == 5120, L == 64`) requires `"is_causal": false` (MIVFP4 -> Q8 -> BF16).
       const auto h = config.hidden_size;
-      const bool auto_comp_35b =
-          config.is_qwen4_exp && h == 2048 && config.num_experts == 256;
+      const bool auto_comp_35b = is_qwen4_35b_a3b_config(config);
       const bool auto_comp_fn =
           config.is_qwen4_exp && h == 2560 && config.num_experts == 512;
       const bool auto_comp_27b =
           is_qwen38_27b_dense_config(config) && !q27b_auto_dflash_disabled();
-      if (effective_draft_dir.empty() &&
-          (auto_comp_35b || auto_comp_fn || auto_comp_27b)) {
+      if (auto_comp_35b) {
+        // [MODEL:Qwen4-35B-A3B] Workload-selective dual-draft discovery & policy routing.
+        std::error_code df_ec;
+        std::filesystem::path norm_dir = model_dir.lexically_normal();
+        if (norm_dir.filename().empty() && norm_dir.has_parent_path()) {
+          norm_dir = norm_dir.parent_path();
+        }
+        const auto parent = norm_dir.parent_path();
+        const std::string base_name = norm_dir.filename().string();
+        const auto has_draft_files = [&](const std::filesystem::path &cand) {
+          return !cand.empty() &&
+                 std::filesystem::is_regular_file(cand / "config.json", df_ec) &&
+                 (std::filesystem::is_regular_file(cand / "model.miv", df_ec) ||
+                  std::filesystem::is_regular_file(cand / "model.omlxm5",
+                                                   df_ec));
+        };
+        const auto has_expected_causal = [&](const std::filesystem::path &cfg,
+                                             bool expected) {
+          std::ifstream in(cfg, std::ios::in | std::ios::binary);
+          if (!in.is_open()) {
+            return false;
+          }
+          const auto doc = nlohmann::json::parse(in, nullptr, false);
+          return doc.is_object() && doc.contains("is_causal") &&
+                 doc.at("is_causal").is_boolean() &&
+                 doc.at("is_causal").get<bool>() == expected;
+        };
+        const auto same_canonical_path = [&](const std::filesystem::path &a,
+                                             const std::filesystem::path &b) {
+          if (a.empty() || b.empty()) return false;
+          std::error_code ce;
+          const auto ca = std::filesystem::weakly_canonical(a, ce);
+          const auto cb = std::filesystem::weakly_canonical(b, ce);
+          return !ca.empty() && ca == cb;
+        };
+        const auto in_tree_df = norm_dir / "dflash2";
+        std::filesystem::path auto_v2;
+        std::filesystem::path auto_v1;
+        if (!parent.empty()) {
+          const std::array<std::filesystem::path, 5> q8_v2_cands = {
+              parent / (base_name + "-DFlash2-Q8-v2"),
+              parent / "Qwen4-35B-A3B-MIVFP4e-DFlash2-Q8-v2",
+              parent / "Qwen4-35B-A3B-DFlash2-Q8-v2",
+              parent / "Qwen4-35B-A3B-MIVFP4e-DFlash2-ThinkDistill-Q8",
+              parent / "Qwen4-35B-A3B-DFlash2-ThinkDistill-Q8",
+          };
+          for (const auto &cand : q8_v2_cands) {
+            if (has_draft_files(cand) &&
+                has_expected_causal(cand / "config.json", true)) {
+              auto_v2 = cand;
+              break;
+            }
+          }
+          if (auto_v2.empty()) {
+            const std::array<std::filesystem::path, 5> bf16_v2_cands = {
+                parent / (base_name + "-DFlash2-v2"),
+                parent / "Qwen4-35B-A3B-MIVFP4e-DFlash2-v2",
+                parent / "Qwen4-35B-A3B-DFlash2-v2",
+                parent / "Qwen4-35B-A3B-MIVFP4e-DFlash2-ThinkDistill",
+                parent / "Qwen4-35B-A3B-DFlash2-ThinkDistill",
+            };
+            for (const auto &cand : bf16_v2_cands) {
+              if (has_draft_files(cand)) {
+                auto_v2 = cand;
+                break;
+              }
+            }
+          }
+          const std::array<std::filesystem::path, 6> q8_v1_cands = {
+              parent / (base_name + "-DFlash2-Q8-v1"),
+              parent / "Qwen4-35B-A3B-MIVFP4e-DFlash2-Q8-v1",
+              parent / "Qwen4-35B-A3B-DFlash2-Q8-v1",
+              parent / (base_name + "-DFlash2-Q8"),
+              parent / "Qwen4-35B-A3B-MIVFP4e-DFlash2-Q8",
+              parent / "Qwen4-35B-A3B-DFlash2-Q8",
+          };
+          for (const auto &cand : q8_v1_cands) {
+            if (has_draft_files(cand) &&
+                has_expected_causal(cand / "config.json", true) &&
+                !same_canonical_path(cand, auto_v2)) {
+              auto_v1 = cand;
+              break;
+            }
+          }
+          if (auto_v1.empty()) {
+            const std::array<std::filesystem::path, 6> bf16_v1_cands = {
+                parent / (base_name + "-DFlash2-v1"),
+                parent / "Qwen4-35B-A3B-MIVFP4e-DFlash2-v1",
+                parent / "Qwen4-35B-A3B-DFlash2-v1",
+                parent / (base_name + "-DFlash2"),
+                parent / "Qwen4-35B-A3B-MIVFP4e-DFlash2",
+                parent / "Qwen4-35B-A3B-DFlash2",
+            };
+            for (const auto &cand : bf16_v1_cands) {
+              if (has_draft_files(cand) &&
+                  !same_canonical_path(cand, auto_v2)) {
+                auto_v1 = cand;
+                break;
+              }
+            }
+          }
+        }
+        const bool has_explicit_pair =
+            !options.draft_dir_v1.empty() || !options.draft_dir_v2.empty();
+        const bool has_explicit_single =
+            !options.draft_dir.empty() ||
+            options.path_overrides.contains("draft_artifact");
+        if (qwen4_draft_policy == "v1") {
+          if (!options.draft_dir_v1.empty()) {
+            effective_draft_dir = options.draft_dir_v1;
+          } else if (!options.draft_dir.empty()) {
+            effective_draft_dir = options.draft_dir;
+          } else if (!auto_v1.empty()) {
+            effective_draft_dir = auto_v1;
+          } else if (has_draft_files(in_tree_df)) {
+            effective_draft_dir = in_tree_df;
+          } else if (!auto_v2.empty()) {
+            effective_draft_dir = auto_v2;
+          }
+          primary_draft_is_v2 = false;
+          effective_draft_dir_v2.clear();
+        } else if (qwen4_draft_policy == "v2") {
+          if (!options.draft_dir_v2.empty()) {
+            effective_draft_dir = options.draft_dir_v2;
+          } else if (!options.draft_dir.empty()) {
+            effective_draft_dir = options.draft_dir;
+          } else if (!auto_v2.empty()) {
+            effective_draft_dir = auto_v2;
+          } else if (has_draft_files(in_tree_df)) {
+            effective_draft_dir = in_tree_df;
+          } else if (!auto_v1.empty()) {
+            effective_draft_dir = auto_v1;
+          }
+          primary_draft_is_v2 = true;
+          effective_draft_dir_v2.clear();
+        } else {
+          // draft_policy == "auto"
+          if (!has_explicit_pair && has_explicit_single) {
+            primary_draft_is_v2 =
+                looks_like_qwen4_v2_draft_path(effective_draft_dir);
+            effective_draft_dir_v2.clear();
+          } else {
+            const std::filesystem::path cand_v1 =
+                !options.draft_dir_v1.empty()
+                    ? std::filesystem::path(options.draft_dir_v1)
+                    : auto_v1;
+            const std::filesystem::path cand_v2 =
+                !options.draft_dir_v2.empty()
+                    ? std::filesystem::path(options.draft_dir_v2)
+                    : auto_v2;
+            if (!cand_v1.empty() && !cand_v2.empty() &&
+                !same_canonical_path(cand_v1, cand_v2)) {
+              effective_draft_dir = cand_v1;
+              effective_draft_dir_v2 = cand_v2;
+              primary_draft_is_v2 = false;
+            } else if (!cand_v1.empty()) {
+              effective_draft_dir = cand_v1;
+              primary_draft_is_v2 = false;
+            } else if (!cand_v2.empty()) {
+              effective_draft_dir = cand_v2;
+              primary_draft_is_v2 = true;
+            } else if (has_draft_files(in_tree_df)) {
+              effective_draft_dir = in_tree_df;
+              primary_draft_is_v2 =
+                  looks_like_qwen4_v2_draft_path(effective_draft_dir);
+            }
+          }
+        }
+      } else if (effective_draft_dir.empty() &&
+                 (auto_comp_fn || auto_comp_27b)) {
         std::error_code df_ec;
         std::filesystem::path norm_dir = model_dir.lexically_normal();
         if (norm_dir.filename().empty() && norm_dir.has_parent_path()) {
@@ -1892,39 +2117,6 @@ public:
         const auto in_tree_df = norm_dir / "dflash2";
         if (has_draft_files(in_tree_df)) {
           effective_draft_dir = in_tree_df;
-        } else if (auto_comp_35b) {
-          // [MODEL:Qwen4-35B-A3B] Prefer v2 ThinkDistill companion drafts over v1.
-          const std::array<std::filesystem::path, 6> q8_cands = {
-              parent / (base_name + "-DFlash2-Q8-v2"),
-              parent / "Qwen4-35B-A3B-MIVFP4e-DFlash2-Q8-v2",
-              parent / "Qwen4-35B-A3B-DFlash2-Q8-v2",
-              parent / (base_name + "-DFlash2-Q8"),
-              parent / "Qwen4-35B-A3B-MIVFP4e-DFlash2-Q8",
-              parent / "Qwen4-35B-A3B-DFlash2-Q8",
-          };
-          for (const auto &cand : q8_cands) {
-            if (has_draft_files(cand) &&
-                has_expected_causal(cand / "config.json", true)) {
-              effective_draft_dir = cand;
-              break;
-            }
-          }
-          if (effective_draft_dir.empty()) {
-            const std::array<std::filesystem::path, 6> bf16_cands = {
-                parent / (base_name + "-DFlash2-v2"),
-                parent / "Qwen4-35B-A3B-MIVFP4e-DFlash2-v2",
-                parent / "Qwen4-35B-A3B-DFlash2-v2",
-                parent / (base_name + "-DFlash2"),
-                parent / "Qwen4-35B-A3B-MIVFP4e-DFlash2",
-                parent / "Qwen4-35B-A3B-DFlash2",
-            };
-            for (const auto &cand : bf16_cands) {
-              if (has_draft_files(cand)) {
-                effective_draft_dir = cand;
-                break;
-              }
-            }
-          }
         } else if (auto_comp_fn) {
           // [MODEL:Qwen3.8-Flash-Next]
           const std::array<std::filesystem::path, 4> fn_q8_cands = {
@@ -2071,6 +2263,30 @@ public:
                 << ", q8=" << (draft_is_q8 ? "true" : "false")
                 << ", mivfp4=" << (draft_is_mivfp4 ? "true" : "false")
                 << ")\n";
+      if (is_qwen4_35b_a3b_config(config) && !effective_draft_dir_v2.empty()) {
+        // [MODEL:Qwen4-35B-A3B] Validate secondary v2 draft for slot-0 dual residency.
+        draft_config_v2 =
+            load_dflash2_model_config(effective_draft_dir_v2 / "config.json");
+        if (draft_config_v2.hidden_size != std::uint32_t(config.hidden_size) ||
+            draft_config_v2.vocabulary_size !=
+                std::uint32_t(config.vocab_size) ||
+            draft_config_v2.block_size != draft_config.block_size ||
+            draft_config_v2.target_layer_ids != draft_config.target_layer_ids) {
+          throw std::invalid_argument(
+              "DFlash2 v2 companion geometry mismatch with primary draft");
+        }
+        std::error_code draft_ec2;
+        draft_path_v2 =
+            std::filesystem::is_regular_file(
+                effective_draft_dir_v2 / "model.miv", draft_ec2) ||
+                    !std::filesystem::is_regular_file(
+                        effective_draft_dir_v2 / "model.omlxm5", draft_ec2)
+                ? effective_draft_dir_v2 / "model.miv"
+                : effective_draft_dir_v2 / "model.omlxm5";
+        draft_artifact_v2.emplace(ArtifactModel::open(draft_path_v2, false));
+        static_cast<void>(validate_dflash2_artifact(
+            *draft_artifact_v2, draft_config_v2, false));
+      }
     }
     slot_draft_config = draft_config;
     slot_short_routes = enable_m4_short_routes;
@@ -3506,6 +3722,33 @@ public:
           program->feature_history(), draft_libraries, enable_m4_short_routes,
           lin_policy, sampling_contract, slot_target_rotation_basis_path);
       sync_draft_target_ring(*draft, program->feature_ring_rows());
+      if (draft_artifact_v2.has_value()) {
+        // [MODEL:Qwen4-35B-A3B] Materialize secondary v2 draft for slot 0 only.
+        draft_artifact_v2->verify_payload();
+        draft_weights_v2 = materialize_model(
+            *draft_artifact_v2,
+            plan_model_materialization(
+                *draft_artifact_v2, context,
+                {.components = {ModelComponent::speculative},
+                 .require_verified_payload = true}),
+            context);
+        draft_artifact_v2.reset();
+        draft_v2 = std::make_unique<DFlashForward>(
+            context, draft_weights_v2, draft_config_v2, max_context,
+            program->embedding_weight(), program->head_weight(),
+            program->feature_history(), draft_libraries, enable_m4_short_routes,
+            lin_policy, sampling_contract, slot_target_rotation_basis_path);
+        sync_draft_target_ring(*draft_v2, program->feature_ring_rows());
+      }
+      if (is_qwen4_35b_a3b_config(config)) {
+        std::fprintf(stderr,
+                     "[miv] [MODEL:Qwen4-35B-A3B] draft_policy=%s dual_draft=%d "
+                     "primary=%s secondary_v2=%s\n",
+                     qwen4_draft_policy.c_str(), int(draft_v2 != nullptr),
+                     draft_path.string().c_str(),
+                     draft_v2 != nullptr ? draft_path_v2.string().c_str()
+                                         : "none");
+      }
       detail::log_uma_snap("draft_w+slot0", context, audit_prev_ctx,
                            audit_prev_dev, audit_prev_fp);
       route_table_id += apple9_or_newer
@@ -3656,6 +3899,9 @@ public:
         if (slot_initialized(s))
           init_slot_spec_bridge_locked(s);
       }
+      if (draft_v2 != nullptr) {
+        init_slot0_spec_bridge_v2_locked();
+      }
     }
 
     // [MODEL:Qwen3.8-27B] Phase 6B-2 (WI6.6): 16-row hybrid DFlash2 + PLD tree builder.
@@ -3667,6 +3913,9 @@ public:
       for (std::size_t s = 0; s < slot_tree_bridges.size(); ++s) {
         if (slot_initialized(s) && init_slot_tree_bridge_locked(s))
           ++tree_ready_slots;
+      }
+      if (draft_v2 != nullptr) {
+        static_cast<void>(init_slot0_tree_bridge_v2_locked());
       }
       if (tree_ready_slots > 0U) {
         std::fprintf(stderr,
@@ -4257,25 +4506,31 @@ public:
     tb.edge_energies = std::make_unique<MetalBuffer>(
         context.make_buffer(15ULL * 16ULL * 16ULL * 4ULL));
     tb.edge_energies->zero();
+    tb.edge_energies_ptr = tb.edge_energies.get();
 
     if (is_q4) {
       tb.tree_obs = std::make_unique<MetalBuffer>(
           context.make_buffer(16ULL * sizeof(Qwen4TreeNodeObs)));
       tb.tree_obs->zero();
+      tb.tree_obs_ptr = tb.tree_obs.get();
       tb.tree_cand_ids =
           std::make_unique<MetalBuffer>(context.make_buffer(320ULL * 4ULL));
       tb.tree_cand_ids->zero();
+      tb.tree_cand_ids_ptr = tb.tree_cand_ids.get();
       tb.tree_cand_q =
           std::make_unique<MetalBuffer>(context.make_buffer(320ULL * 4ULL));
       tb.tree_cand_q->zero();
+      tb.tree_cand_q_ptr = tb.tree_cand_q.get();
       tb.suffix_tokens =
           std::make_unique<MetalBuffer>(context.make_buffer(16ULL * 4ULL));
       tb.suffix_tokens->zero();
+      tb.suffix_tokens_ptr = tb.suffix_tokens.get();
       tb.suffix_scores =
           std::make_unique<MetalBuffer>(context.make_buffer(64ULL * 4ULL));
       tb.suffix_scores->zero();
-      vf->bind_q4_tree_inputs(q_hb.tokens, q_hb.tree_rows, tb.tree_obs.get(),
-                              tb.tree_cand_ids.get(), tb.tree_cand_q.get(),
+      tb.suffix_scores_ptr = tb.suffix_scores.get();
+      vf->bind_q4_tree_inputs(q_hb.tokens, q_hb.tree_rows, tb.tree_obs_ptr,
+                              tb.tree_cand_ids_ptr, tb.tree_cand_q_ptr,
                               q_hb.accepted_path);
       if (!vf->can_enqueue_q4_tree_select(true))
         return false;
@@ -4390,6 +4645,188 @@ public:
     tb.profile = e.finish(true);
     if (tb.profile.icb.has_value()) {
       slot_tree_bridges[s] = std::move(tb);
+      return true;
+    }
+    return false;
+  }
+  // [MODEL:Qwen4-35B-A3B] Secondary v2 draft bridges on slot 0.
+  void init_slot0_spec_bridge_v2_locked() {
+    if (slot0_spec_bridge_v2.has_value() || draft_v2 == nullptr ||
+        !slot_initialized(0U)) {
+      return;
+    }
+    auto *df = draft_v2.get();
+    auto *vf = verifier_at(0U);
+    if (vf == nullptr || !vf->can_enqueue_select(true))
+      return;
+    const auto df_hb = df->handoff_buffers();
+    const auto vf_hb = vf->handoff_buffers();
+    const auto &q_toks = program_at(0U).token_ids_buffer();
+    if (!df_hb.sel_tokens || !df_hb.sel_ids || !df_hb.sel_probs ||
+        !df_hb.sel_fallback || !vf_hb.proposal_tokens ||
+        !vf_hb.proposal_ids || !vf_hb.proposal_q)
+      return;
+    SpecBridgeProfile sb;
+    sb.selector_top_k = df_hb.selector_top_k;
+    sb.max_proposal_k = vf_hb.max_proposal_k;
+    detail::forward::Encoder e(
+        context, slot_draft_libraries, 1U,
+        "dflash.to.verify.handoff.s0.v2.v" +
+            std::to_string(config.vocab_size));
+    e.begin_stage("draft_to_verify_handoff");
+    const DraftToVerifyHandoffParamsHost init_p{
+        .vocab = std::uint32_t(config.vocab_size),
+        .selector_top_k = sb.selector_top_k,
+        .max_proposal_k = sb.max_proposal_k};
+    const auto init_raw = std::as_bytes(std::span(&init_p, 1));
+    auto &d = e.emit(
+        "dflash_forward", "omlx_m5_draft_to_verify_handoff",
+        {.width = 32U}, {.width = 32U},
+        {detail::forward::Ref{df_hb.sel_tokens, 0ULL, df_hb.sel_tokens->size()},
+         detail::forward::Ref{df_hb.sel_ids, 0ULL, df_hb.sel_ids->size()},
+         detail::forward::Ref{df_hb.sel_probs, 0ULL, df_hb.sel_probs->size()},
+         detail::forward::Ref{df_hb.sel_fallback, 0ULL,
+                              df_hb.sel_fallback->size()},
+         detail::forward::Ref{&q_toks, 0ULL, q_toks.size()},
+         detail::forward::Ref{vf_hb.proposal_tokens, 0ULL,
+                              vf_hb.proposal_tokens->size()},
+         detail::forward::Ref{vf_hb.proposal_ids, 0ULL,
+                              vf_hb.proposal_ids->size()},
+         detail::forward::Ref{vf_hb.proposal_q, 0ULL,
+                              vf_hb.proposal_q->size()}});
+    sb.params_offset = e.dynamic(
+        d, 8U, std::vector<std::byte>(init_raw.begin(), init_raw.end()));
+    sb.profile = e.finish(true);
+    if (sb.profile.icb.has_value()) {
+      slot0_spec_bridge_v2 = std::move(sb);
+    }
+  }
+  bool init_slot0_tree_bridge_v2_locked() {
+    if (slot0_tree_bridge_v2.has_value()) {
+      return true;
+    }
+    if (draft_v2 == nullptr || slot_tree_bridges.empty() ||
+        !slot_tree_bridges[0].has_value() || !slot_initialized(0U)) {
+      return false;
+    }
+    auto &primary_tb = *slot_tree_bridges[0];
+    if (!primary_tb.is_q4_tree || !primary_tb.edge_energies_ptr ||
+        !primary_tb.tree_obs_ptr || !primary_tb.tree_cand_ids_ptr ||
+        !primary_tb.tree_cand_q_ptr || !primary_tb.suffix_tokens_ptr ||
+        !primary_tb.suffix_scores_ptr) {
+      return false;
+    }
+    auto &qw = program_at(0U);
+    auto *df = draft_v2.get();
+    auto *vf = verifier_at(0U);
+    if (!qw.supports_tree_verify() || !df->supports_tree_draft() ||
+        vf == nullptr || !vf->can_enqueue_q4_tree_select(true)) {
+      return false;
+    }
+    const auto df_hb = df->handoff_buffers();
+    const auto q_hb = qw.tree_handoff_buffers();
+    const auto vf_hb = vf->tree_handoff_buffers();
+    if (!df_hb.sel_ids || !df_hb.sel_scores || !df_hb.sel_projected ||
+        !df_hb.predecessor_codebook || !df_hb.successor_codebook ||
+        !q_hb.tokens || !q_hb.tree_rows || !q_hb.accepted_path ||
+        !vf_hb.sample_rows || !vf_hb.tree_meta ||
+        df_hb.selector_rank == 0 || df_hb.selector_top_k == 0) {
+      return false;
+    }
+    SlotTreeBridge tb;
+    tb.is_q4_tree = true;
+    tb.selector_rank = df_hb.selector_rank;
+    tb.selector_top_k = df_hb.selector_top_k;
+    const std::uint32_t max_draft_rows = std::clamp<std::uint32_t>(
+        std::uint32_t(df_hb.sel_ids->size() /
+                      (std::max<std::uint64_t>(1ULL, tb.selector_top_k) *
+                       4ULL)),
+        8U, 16U);
+    tb.draft_width = max_draft_rows;
+    // Share scratch buffers owned by slot_tree_bridges[0] so TargetGpuVerifier never rebinds.
+    tb.edge_energies_ptr = primary_tb.edge_energies_ptr;
+    tb.tree_obs_ptr = primary_tb.tree_obs_ptr;
+    tb.tree_cand_ids_ptr = primary_tb.tree_cand_ids_ptr;
+    tb.tree_cand_q_ptr = primary_tb.tree_cand_q_ptr;
+    tb.suffix_tokens_ptr = primary_tb.suffix_tokens_ptr;
+    tb.suffix_scores_ptr = primary_tb.suffix_scores_ptr;
+
+    if (!q4_s10_r7_draft_ahead_disabled() && vf_hb.meta != nullptr &&
+        vf_hb.licensed != nullptr && q_hb.verify_features != nullptr &&
+        q_hb.accepted_path != nullptr) {
+      df->bind_q4_tree_draft_ahead(DFlashTreeAheadInputs{
+          .verifier_meta = vf_hb.meta,
+          .verifier_licensed = vf_hb.licensed,
+          .accepted_path_slots = q_hb.accepted_path,
+          .verify_features = q_hb.verify_features,
+          .verify_features_offset = q_hb.verify_features_offset,
+          .verify_features_bytes = q_hb.verify_features_bytes,
+          .verify_max_rows = 16U,
+      });
+    }
+
+    detail::forward::Encoder e(
+        context, slot_draft_libraries, 16U,
+        "dflash.q4.hybrid.tree16.s0.v2.w" + std::to_string(max_draft_rows) +
+            ".k" + std::to_string(tb.selector_top_k) + ".v" +
+            std::to_string(config.vocab_size));
+    e.begin_stage("selector_tree_edges");
+    const SelectorTreeEdgesParamsHost init_ep{
+        .vocab = std::uint32_t(config.vocab_size),
+        .rank = tb.selector_rank,
+        .top_k = tb.selector_top_k,
+        .width = max_draft_rows,
+    };
+    const auto ep_raw = std::as_bytes(std::span(&init_ep, 1));
+    auto &ed = e.emit(
+        "dflash_forward", "omlx_m5_selector_tree_edges",
+        {.width = 256ULL,
+         .height = std::uint64_t(max_draft_rows - 1U) * 16ULL},
+        {.width = 256ULL},
+        {detail::forward::Ref{df_hb.sel_ids, 0ULL, df_hb.sel_ids->size()},
+         detail::forward::Ref{df_hb.sel_scores, 0ULL, df_hb.sel_scores->size()},
+         detail::forward::Ref{df_hb.sel_projected, 0ULL,
+                              df_hb.sel_projected->size()},
+         detail::forward::Ref{df_hb.predecessor_codebook,
+                              df_hb.predecessor_offset,
+                              df_hb.predecessor_bytes},
+         detail::forward::Ref{df_hb.successor_codebook, df_hb.successor_offset,
+                              df_hb.successor_bytes},
+         detail::forward::Ref{tb.edge_energies_ptr, 0ULL,
+                              tb.edge_energies_ptr->size()}});
+    tb.edges_params_offset = e.dynamic(
+        ed, 6U, std::vector<std::byte>(ep_raw.begin(), ep_raw.end()));
+
+    e.begin_stage("q4_build_hybrid_tree16");
+    const Qwen4HybridTreeBuildParams init_bp{};
+    const auto bp_raw = std::as_bytes(std::span(&init_bp, 1));
+    auto &bt = e.emit(
+        "dflash_forward", "omlx_m5_q4_build_hybrid_tree16",
+        {.width = 32ULL, .height = 1ULL}, {.width = 32ULL},
+        {detail::forward::Ref{df_hb.sel_ids, 0ULL, df_hb.sel_ids->size()},
+         detail::forward::Ref{df_hb.sel_scores, 0ULL, df_hb.sel_scores->size()},
+         detail::forward::Ref{tb.edge_energies_ptr, 0ULL,
+                              tb.edge_energies_ptr->size()},
+         detail::forward::Ref{tb.suffix_tokens_ptr, 0ULL,
+                              tb.suffix_tokens_ptr->size()},
+         detail::forward::Ref{tb.suffix_scores_ptr, 0ULL,
+                              tb.suffix_scores_ptr->size()},
+         detail::forward::Ref{q_hb.tokens, 0ULL, q_hb.tokens->size()},
+         detail::forward::Ref{q_hb.tree_rows, 0ULL, q_hb.tree_rows->size()},
+         detail::forward::Ref{vf_hb.tree_meta, 0ULL, vf_hb.tree_meta->size()},
+         detail::forward::Ref{tb.tree_obs_ptr, 0ULL, tb.tree_obs_ptr->size()},
+         detail::forward::Ref{vf_hb.sample_rows, 0ULL,
+                              vf_hb.sample_rows->size()},
+         detail::forward::Ref{tb.tree_cand_ids_ptr, 0ULL,
+                              tb.tree_cand_ids_ptr->size()},
+         detail::forward::Ref{tb.tree_cand_q_ptr, 0ULL,
+                              tb.tree_cand_q_ptr->size()}});
+    tb.build_params_offset = e.dynamic(
+        bt, 12U, std::vector<std::byte>(bp_raw.begin(), bp_raw.end()));
+
+    tb.profile = e.finish(true);
+    if (tb.profile.icb.has_value()) {
+      slot0_tree_bridge_v2 = std::move(tb);
       return true;
     }
     return false;
@@ -4544,6 +4981,9 @@ public:
     }
     return &(*slot_spec_bridges[index]);
   }
+  SpecBridgeProfile *spec_bridge_v2() noexcept {
+    return slot0_spec_bridge_v2.has_value() ? &(*slot0_spec_bridge_v2) : nullptr;
+  }
   PackedSpecBridgeProfile *
   acquire_packed_spec_bridge(std::span<const std::size_t> slot_indices) {
     if (slot_indices.size() < 2U || slot_indices.size() > 8U ||
@@ -4667,6 +5107,12 @@ public:
     std::unique_ptr<MetalBuffer> tree_cand_q;
     std::unique_ptr<MetalBuffer> suffix_tokens;
     std::unique_ptr<MetalBuffer> suffix_scores;
+    MetalBuffer *edge_energies_ptr = nullptr;
+    MetalBuffer *tree_obs_ptr = nullptr;
+    MetalBuffer *tree_cand_ids_ptr = nullptr;
+    MetalBuffer *tree_cand_q_ptr = nullptr;
+    MetalBuffer *suffix_tokens_ptr = nullptr;
+    MetalBuffer *suffix_scores_ptr = nullptr;
     std::uint64_t edges_params_offset = 0;
     std::uint64_t build_params_offset = 0;
     std::uint32_t selector_rank = 0;
@@ -4679,6 +5125,14 @@ public:
       return nullptr;
     }
     return &(*slot_tree_bridges[index]);
+  }
+  SlotTreeBridge *tree_bridge_v2() noexcept {
+    return slot0_tree_bridge_v2.has_value() ? &(*slot0_tree_bridge_v2) : nullptr;
+  }
+  [[nodiscard]] bool qwen4_dual_draft_active() const noexcept {
+    // [MODEL:Qwen4-35B-A3B]
+    return is_qwen4_35b_a3b_config(config) && qwen4_draft_policy == "auto" &&
+           draft_v2 != nullptr;
   }
   RequestGpuSampler &request_sampler_at(std::size_t index, bool need_penalties) {
     auto &entry = slot_request_samplers.at(index);
@@ -5648,12 +6102,13 @@ public:
   std::string companion_id;
   MetalContext context;
   QwenModelConfig config;
-  MaterializedModel weights, draft_weights, mtp_external_weights,
-      engram_external_weights;
+  MaterializedModel weights, draft_weights, draft_weights_v2,
+      mtp_external_weights, engram_external_weights;
   std::string engram_artifact_filename = "embedded";
   QwenLayerCatalog layers;
   std::unique_ptr<QwenForward> program;
   std::unique_ptr<DFlashForward> draft;
+  std::unique_ptr<DFlashForward> draft_v2;
   std::unique_ptr<MtpForward> mtp;
 // [P2-4] Bounded host-side LRU cache of ViT + PatchMerger output embeddings
 // keyed by (image.sha256, grid_t, grid_h, grid_w) so repeated images in
@@ -5815,13 +6270,18 @@ private:
   std::uint64_t next_anon_rolling_session_seq = 0;
   std::vector<PromptLookupDrafter> slot_pld_drafters;
   std::vector<Qwen4VerifyBudget> slot_q4_verify_budgets;
+  Qwen4VerifyBudget slot0_q4_verify_budget_v2;
   std::optional<MetalBuffer> slot0_mtp_trunk_backup;
   std::optional<detail::forward::Profile> slot0_trunk_save_profile;
   std::optional<detail::forward::Profile> slot0_trunk_restore_profile;
   std::filesystem::path draft_libraries_dir;
   std::vector<std::optional<SpecBridgeProfile>> slot_spec_bridges;
+  std::optional<SpecBridgeProfile> slot0_spec_bridge_v2;
   std::list<PackedSpecBridgeProfile> packed_spec_bridges;
   std::vector<std::optional<SlotTreeBridge>> slot_tree_bridges;
+  std::optional<SlotTreeBridge> slot0_tree_bridge_v2;
+  std::string qwen4_draft_policy = "auto";
+  bool primary_draft_is_v2 = false;
   bool disable_spec_chain = false;
   bool disable_packed_spec_chain = false;
   bool disable_ple_async_chain = false;
@@ -5832,6 +6292,7 @@ private:
     std::vector<std::uint32_t> tokens;
     std::uint64_t feature_epoch = 0;
     std::uint64_t restored_entry_id = 0;
+    bool is_v2 = false;
   };
   std::vector<SlotDFlashPrefix> slot_dflash_prefix;
   std::vector<std::vector<std::uint32_t>> slot_committed_token_buffers;
@@ -6287,6 +6748,9 @@ public:
     if (slot_ < owner_.slot_q4_verify_budgets.size()) {
       owner_.slot_q4_verify_budgets[slot_].reset();
     }
+    if (slot_ == 0U) {
+      owner_.slot0_q4_verify_budget_v2.reset();
+    }
     owner_.update_arbiter_active();
     owner_.spec_controller.reset_slot(slot_, sampling_.temperature);
     if (slot_ < owner_.scheduler.bypass_skips.size())
@@ -6353,6 +6817,10 @@ public:
         }
       }
     }
+    // [MODEL:Qwen4-35B-A3B] Select v2 for solo thinking on slot 0 when dual-draft auto is active.
+    use_v2_draft_ = (slot_ == 0U) && owner_.qwen4_dual_draft_active() &&
+                    (in_thinking_phase_ || request_.sampling.start_in_thinking) &&
+                    (owner_.active_occupied_count() <= 1U);
     if (slot_ < owner_.slot_pld_drafters.size()) {
       owner_.pld_drafter_at(slot_).set_prompt_boundary(prompt_.size());
     }
@@ -6610,6 +7078,9 @@ public:
         }
         df->reset();
       }
+      if (slot_ == 0U && owner_.draft_v2 != nullptr) {
+        owner_.draft_v2->reset();
+      }
       if (offset_ >= vision_last_end_offset_) {
         program().set_mrope_position_delta(vision_mrope_.mrope_position_delta);
       } else {
@@ -6720,7 +7191,8 @@ public:
     if (draft()) {
       sync_draft_target_ring(*draft(), program().feature_ring_rows());
       auto &cached = owner_.slot_dflash_prefix.at(slot_);
-      if (prefix_same_slot && offset_ > 0U && restored_hot_entry_id_ != 0ULL &&
+      if (prefix_same_slot && cached.is_v2 == use_v2_draft_ && offset_ > 0U &&
+          restored_hot_entry_id_ != 0ULL &&
           (cached.restored_entry_id == restored_hot_entry_id_ ||
            (cached.feature_epoch != 0ULL &&
             cached.feature_epoch == restored_feature_epoch))) {
@@ -6830,7 +7302,7 @@ public:
     if (detail::dump_q4_tree_stats_enabled() && q4_tree_dump_.rounds > 0ULL &&
         slot_ < owner_.slot_q4_verify_budgets.size()) {
       try {
-        const auto &vb = owner_.slot_q4_verify_budgets[slot_];
+        const auto &vb = q4_verify_budget();
         const auto &st = vb.state_for(q4_tree_dump_.last_greedy);
         nlohmann::json j = {
             {"prompt_tokens", prompt_.size()},
@@ -6891,6 +7363,7 @@ public:
               committed_tokens_.begin() + std::ptrdiff_t(df_front));
           cached.feature_epoch = program().feature_epoch();
           cached.restored_entry_id = restored_hot_entry_id_;
+          cached.is_v2 = use_v2_draft_;
         } else {
           if (slot_ < owner_.slot_dflash_prefix.size())
             owner_.slot_dflash_prefix[slot_] = {};
@@ -9028,6 +9501,8 @@ public:
           if (slot_ < owner_.slot_dflash_prefix.size())
             owner_.slot_dflash_prefix[slot_] = {};
           owner_.draft_at(slot_)->reset();
+          if (slot_ == 0U && owner_.draft_v2 != nullptr)
+            owner_.draft_v2->reset();
         }
         if (draft()) {
             draft()->align_after_target_kv_update(program().position(),
@@ -9267,6 +9742,8 @@ public:
           if (slot_ < owner_.slot_dflash_prefix.size())
             owner_.slot_dflash_prefix[slot_] = {};
           owner_.draft_at(slot_)->reset();
+          if (slot_ == 0U && owner_.draft_v2 != nullptr)
+            owner_.draft_v2->reset();
         }
         if (draft()) {
               draft()->align_after_target_kv_update(program().position(),
@@ -9667,6 +10144,13 @@ public:
       std::scoped_lock lock(backend_.stats_mutex_);
       auto &stats = backend_.backend_stats_;
       ++stats.spec_rounds;
+      if (!pending_mtp_verify_ && draft() != nullptr) {
+        if (is_using_v2_draft()) {
+          ++stats.spec_draft_v2_rounds;
+        } else {
+          ++stats.spec_draft_v1_rounds;
+        }
+      }
       ++stats.spec_target_verify_calls;
       ++stats.batched_verify_rounds;
       stats.spec_proposal_tokens += pending_k_;
@@ -10747,15 +11231,56 @@ private:
   QwenForward &program() { return owner_.program_at(slot_); }
   const QwenForward &program() const { return owner_.program_at(slot_); }
   DFlashForward *draft() {
-    return (has_vision_input_ || request_.return_logprobs)
-               ? nullptr
-               : owner_.draft_at(slot_);
+    if (has_vision_input_ || request_.return_logprobs) {
+      return nullptr;
+    }
+    return use_v2_draft_ ? owner_.draft_v2.get() : owner_.draft_at(slot_);
   }
   const DFlashForward *draft() const {
-    return (has_vision_input_ || request_.return_logprobs)
-               ? nullptr
-               : owner_.draft_at(slot_);
+    if (has_vision_input_ || request_.return_logprobs) {
+      return nullptr;
+    }
+    return use_v2_draft_ ? owner_.draft_v2.get() : owner_.draft_at(slot_);
   }
+  NativeQwenState::SlotTreeBridge *tree_bridge() noexcept {
+    return use_v2_draft_ ? owner_.tree_bridge_v2()
+                         : owner_.tree_bridge_at(slot_);
+  }
+  NativeQwenState::SpecBridgeProfile *spec_bridge() noexcept {
+    return use_v2_draft_ ? owner_.spec_bridge_v2()
+                         : owner_.spec_bridge_at(slot_);
+  }
+  Qwen4VerifyBudget &q4_verify_budget() {
+    return use_v2_draft_ ? owner_.slot0_q4_verify_budget_v2
+                         : owner_.slot_q4_verify_budgets.at(slot_);
+  }
+  const Qwen4VerifyBudget &q4_verify_budget() const {
+    return use_v2_draft_ ? owner_.slot0_q4_verify_budget_v2
+                         : owner_.slot_q4_verify_budgets.at(slot_);
+  }
+  [[nodiscard]] bool is_using_v2_draft() const noexcept {
+    return owner_.qwen4_dual_draft_active() ? use_v2_draft_
+                                            : owner_.primary_draft_is_v2;
+  }
+  void fallback_v2_to_v1_for_batch() {
+    if (!use_v2_draft_) {
+      return;
+    }
+    drain_in_flight_draft_ahead(false);
+    flush_in_flight_commit();
+    if (auto *v2 = owner_.draft_v2.get()) {
+      v2->reset();
+    }
+    use_v2_draft_ = false;
+    pending_draft_common_end_ = 0U;
+    if (slot_ < owner_.slot_dflash_prefix.size()) {
+      owner_.slot_dflash_prefix[slot_] = {};
+    }
+    if (auto *df = owner_.draft_at(slot_)) {
+      df->reset();
+    }
+  }
+  bool use_v2_draft_ = false;
   MtpForward *mtp() { return owner_.mtp_at(slot_); }
   const MtpForward *mtp() const { return owner_.mtp_at(slot_); }
   MtpDepthController *mtp_controller() {
@@ -11802,7 +12327,7 @@ private:
         (program().kv_page_pool() != nullptr)
             ? program().kv_page_pool()->capacity_tokens()
             : max_context_u32;
-    auto *tree_bridge = owner_.tree_bridge_at(slot_);
+    auto *tree_bridge = this->tree_bridge();
     const bool is_q4_tree = (tree_bridge != nullptr && tree_bridge->is_q4_tree);
     const std::uint32_t max_pos_headroom =
         (program().position() <= max_context_u32)
@@ -11928,7 +12453,7 @@ private:
           max_q4_headroom, std::max<std::uint32_t>(4U, remaining_new_tokens));
       const std::uint32_t eff_tree_rows =
           is_q4_tree
-              ? owner_.slot_q4_verify_budgets.at(slot_).choose_width(
+              ? q4_verify_budget().choose_width(
                     is_greedy_tree, program().position(), max_w_budget,
                     pld_match_order, pld_count, sampling_.temperature)
               : 16U;
@@ -12065,8 +12590,10 @@ private:
         }
         std::array<float, 64> suf_rates{};
         suf_rates.fill(0.0F);
-        tree_bridge->suffix_tokens->write(std::as_bytes(std::span(suf_toks)));
-        tree_bridge->suffix_scores->write(std::as_bytes(std::span(suf_rates)));
+        tree_bridge->suffix_tokens_ptr->write(
+            std::as_bytes(std::span(suf_toks)));
+        tree_bridge->suffix_scores_ptr->write(
+            std::as_bytes(std::span(suf_rates)));
 
         Qwen4HybridTreeBuildParams q4_bp{};
         q4_bp.temp = sampling_.temperature;
@@ -12090,12 +12617,10 @@ private:
         q4_bp.base_pos = base_rope_pos;
         q4_bp.base_kv_pos = base_kv_pos;
         q4_bp.suffix_match_order = pld_match_order;
-        owner_.slot_q4_verify_budgets.at(slot_).fill_build_params(is_greedy_tree,
-                                                                  q4_bp);
+        q4_verify_budget().fill_build_params(is_greedy_tree, q4_bp);
         q4_bp.min_branch_prob = 0.02F;
-        q4_bp.suffix_prior_weight =
-            owner_.slot_q4_verify_budgets.at(slot_).suffix_prior_weight(
-                is_greedy_tree, sampling_.temperature, pld_match_order);
+        q4_bp.suffix_prior_weight = q4_verify_budget().suffix_prior_weight(
+            is_greedy_tree, sampling_.temperature, pld_match_order);
         q4_bp.suffix_prior_cap = 0.992F;
         q4_bp.max_tree_depth =
             std::min<std::uint32_t>(15U, remaining_new_tokens - 1U);
@@ -12377,6 +12902,13 @@ private:
         std::scoped_lock lock(backend_.stats_mutex_);
         auto &stats = backend_.backend_stats_;
         ++stats.spec_rounds;
+        if (owner_.slot_speculative && draft() != nullptr) {
+          if (is_using_v2_draft()) {
+            ++stats.spec_draft_v2_rounds;
+          } else {
+            ++stats.spec_draft_v1_rounds;
+          }
+        }
         ++stats.spec_target_verify_calls;
         stats.spec_proposal_tokens += eff_tree_proposals;
         stats.short_matrix_calls +=
@@ -12412,13 +12944,13 @@ private:
         std::array<SpecTreeRow, 16> rows_arr{};
         std::array<Qwen4TreeNodeObs, 16> obs_arr{};
         const auto q_hb = program().tree_handoff_buffers();
-        if (q_hb.tree_rows != nullptr && tree_bridge->tree_obs != nullptr) {
+        if (q_hb.tree_rows != nullptr && tree_bridge->tree_obs_ptr != nullptr) {
           auto rv = q_hb.tree_rows->view(0, 16ULL * sizeof(SpecTreeRow));
-          auto ov = tree_bridge->tree_obs->view(
+          auto ov = tree_bridge->tree_obs_ptr->view(
               0, 16ULL * sizeof(Qwen4TreeNodeObs));
           std::memcpy(rows_arr.data(), rv.data(), rv.size());
           std::memcpy(obs_arr.data(), ov.data(), ov.size());
-          owner_.slot_q4_verify_budgets.at(slot_).observe_round(
+          q4_verify_budget().observe_round(
               is_greedy_tree, eff_tree_rows, rows_arr, obs_arr,
               preselected.accepted_path);
           if (detail::dump_q4_tree_stats_enabled()) {
@@ -12782,7 +13314,7 @@ private:
         (request_.sampling.has_penalties() ||
          request_.grammar_constraint != nullptr ||
          controls_->needs_intervention_within(k + 1U));
-    auto *bridge = owner_.spec_bridge_at(slot_);
+    auto *bridge = this->spec_bridge();
     const bool ple_async_chain =
         ple_staging_needed && !owner_.disable_ple_async_chain;
     const bool can_chain_spec =
@@ -13094,6 +13626,13 @@ private:
       std::scoped_lock lock(backend_.stats_mutex_);
       auto &stats = backend_.backend_stats_;
       ++stats.spec_rounds;
+      if (owner_.slot_speculative && draft() != nullptr) {
+        if (is_using_v2_draft()) {
+          ++stats.spec_draft_v2_rounds;
+        } else {
+          ++stats.spec_draft_v1_rounds;
+        }
+      }
       ++stats.spec_target_verify_calls;
       stats.spec_proposal_tokens += k;
       stats.short_matrix_calls +=
@@ -13555,6 +14094,13 @@ private:
       std::scoped_lock lock(backend_.stats_mutex_);
       auto &stats = backend_.backend_stats_;
       ++stats.spec_rounds;
+      if (owner_.slot_speculative && draft() != nullptr) {
+        if (is_using_v2_draft()) {
+          ++stats.spec_draft_v2_rounds;
+        } else {
+          ++stats.spec_draft_v1_rounds;
+        }
+      }
       ++stats.spec_target_verify_calls;
       stats.spec_proposal_tokens += k;
       stats.short_matrix_calls +=
@@ -14218,7 +14764,7 @@ NativeBackend::start(SubmitRequest request,
         ((owner.config.hidden_size == 2048 && owner.config.num_experts == 256) ||
          (owner.config.hidden_size == 2560 && owner.config.num_experts == 512)) &&
         owner.active_occupied_count() == 0U &&
-        (request.session_id.empty() ||
+        (owner.qwen4_dual_draft_active() || request.session_id.empty() ||
          std::string_view(request.session_id).starts_with("auto_"));
     if (slot >= num_slots && num_slots > 0U && !owner.occupied[0U] &&
         (slot_hash_at(0U) == 0ULL ||
@@ -14501,6 +15047,16 @@ NativeBackend::advance_batch(std::span<BackendTask *const> tasks,
       }
     }
     if (tasks.size() >= 2) {
+      try {
+        // [MODEL:Qwen4-35B-A3B] Packed B>=2 batches must share v1 draft; drain v2 first.
+        task->fallback_v2_to_v1_for_batch();
+      } catch (const std::exception &error) {
+        task->drain_in_flight_commit();
+        outcomes[i] = ExecutionResult{.kind = EventKind::failed,
+                                      .finish_reason = "error",
+                                      .error = error.what()};
+        continue;
+      }
       if (task->in_flight_draft_ahead_.has_value()) {
         task->drain_in_flight_draft_ahead(true);
       }
@@ -17094,6 +17650,8 @@ void NativeBackend::populate_stats(StatsReport &stats) const {
   stats.ar_prefill_gpu_ms = backend_stats_.ar_prefill_gpu_ms;
   stats.ar_decode_gpu_ms = backend_stats_.ar_decode_gpu_ms;
   stats.spec_rounds = backend_stats_.spec_rounds;
+  stats.spec_draft_v1_rounds = backend_stats_.spec_draft_v1_rounds;
+  stats.spec_draft_v2_rounds = backend_stats_.spec_draft_v2_rounds;
   stats.spec_cost_completed_rounds = backend_stats_.spec_cost_completed_rounds;
   stats.spec_cost_aborted_rounds = backend_stats_.spec_cost_aborted_rounds;
   stats.spec_cost_committed_tokens = backend_stats_.spec_cost_committed_tokens;
@@ -17337,6 +17895,8 @@ TrimCacheReport NativeBackend::trim_cache(std::uint64_t target_free_bytes) {
       }
       if (auto *df = owner.draft_at(s))
         df->reset();
+      if (s == 0U && owner.draft_v2 != nullptr)
+        owner.draft_v2->reset();
       if (auto *mt = owner.mtp_at(s))
         mt->reset();
     }
@@ -17496,6 +18056,9 @@ TrimCacheReport NativeBackend::clear_hot_cache(bool include_pinned) {
       }
       if (auto *df = owner.draft_at(s)) {
         df->reset();
+      }
+      if (s == 0U && owner.draft_v2 != nullptr) {
+        owner.draft_v2->reset();
       }
       if (auto *mt = owner.mtp_at(s)) {
         mt->reset();
@@ -17827,6 +18390,11 @@ bool NativeBackend::reload_lora(const std::string &lora_adapter,
       if (auto *dr = owner.draft_at(s)) {
         dr->reset();
         sync_draft_target_ring(*dr, owner.program_at(s).feature_ring_rows());
+      }
+      if (s == 0U && owner.draft_v2 != nullptr) {
+        owner.draft_v2->reset();
+        sync_draft_target_ring(*owner.draft_v2,
+                               owner.program_at(0U).feature_ring_rows());
       }
       if (auto *mt = owner.mtp_at(s)) {
         mt->reset();

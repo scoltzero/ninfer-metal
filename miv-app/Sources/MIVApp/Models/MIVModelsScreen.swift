@@ -1959,6 +1959,45 @@ private struct MIVModelSettings: View {
                 .frame(width: 240)
             }
 
+            if mode == .dflash2,
+               MIVPresetModelFamily.detect(modelID: draft.apiID, directory: draft.directory) == .qwen4_35b_a3b {
+                let q4Pair = service.preferredQwen4CompanionDraftDirs(for: draft)
+                let policyBinding = Binding<MIVQwen4DraftPolicy>(
+                    get: { MIVQwen4DraftPolicy.resolved(from: draft.engine[MIVQwen4DraftPolicy.key]) },
+                    set: { newPolicy in
+                        draft.engine[MIVQwen4DraftPolicy.key] = newPolicy.rawValue
+                        draft.engine.removeValue(forKey: "draft_dir")
+                        draft.engine.removeValue(forKey: "draft_dir_v1")
+                        draft.engine.removeValue(forKey: "draft_dir_v2")
+                    }
+                )
+                let detectedText: String = {
+                    switch (q4Pair.v1 != nil, q4Pair.v2 != nil) {
+                    case (true, true):
+                        return String(localized: "settings.miv.spec.qwen4_policy.found_both",
+                                      defaultValue: "本地已发现：v1 + v2（自动双草稿约 +0.56 GiB UMA）")
+                    case (true, false):
+                        return String(localized: "settings.miv.spec.qwen4_policy.found_v1",
+                                      defaultValue: "本地仅发现 v1（思考与非思考均使用 v1）")
+                    case (false, true):
+                        return String(localized: "settings.miv.spec.qwen4_policy.found_v2",
+                                      defaultValue: "本地仅发现 v2（思考与非思考均使用 v2）")
+                    case (false, false):
+                        return String(localized: "settings.miv.spec.qwen4_policy.found_none",
+                                      defaultValue: "未发现本地草稿，可在「下载」页获取 DFlash2-Q8 v1 / v2")
+                    }
+                }()
+                Row(label: ModelField.draftPolicyField.label,
+                    sublabel: detectedText,
+                    mivSetting: true) {
+                    Segmented(
+                        selection: policyBinding,
+                        options: MIVQwen4DraftPolicy.allCases.map { ($0, $0.shortLabel) }
+                    )
+                    .frame(width: 280)
+                }
+            }
+
             if mode == .dflash2, !discoveredDraftModels.isEmpty {
                 let draftSelection = Binding<String>(
                     get: { draft.engine["draft_dir"] ?? "" },
@@ -1989,6 +2028,16 @@ private struct MIVModelSettings: View {
                                   defaultValue: "推测解码已关闭，模型将按原生自回归（AR）路径运行。"))
                 .padding(.horizontal, 28)
                 .padding(.top, 10)
+        }
+
+        if mode == .dflash2,
+           MIVPresetModelFamily.detect(modelID: draft.apiID, directory: draft.directory) == .qwen4_35b_a3b {
+            HintLine(text: String(
+                localized: "settings.miv.spec.qwen4_policy.hint",
+                defaultValue: "v2 · Thinking：思考链更强（W2 AL +4.4%）；v1 · 代码/并发：代码 / 非思考 / T=0 / 并发更强（W1 AL +4.8% · W4 +37% · B=4 +4.7%）；自动：B=1 思考用 v2，其余与 B≥2 并发用 v1。"
+            ))
+            .padding(.horizontal, 28)
+            .padding(.top, 10)
         }
     }
 

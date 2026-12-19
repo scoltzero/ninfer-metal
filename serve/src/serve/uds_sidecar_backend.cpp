@@ -766,6 +766,15 @@ struct UdsSidecarBackend::Impl {
     if (!lo.draft_dir.empty()) {
       params["draft_dir"] = lo.draft_dir;
     }
+    if (!lo.draft_policy.empty()) {
+      params["draft_policy"] = lo.draft_policy;
+    }
+    if (!lo.draft_dir_v1.empty()) {
+      params["draft_dir_v1"] = lo.draft_dir_v1;
+    }
+    if (!lo.draft_dir_v2.empty()) {
+      params["draft_dir_v2"] = lo.draft_dir_v2;
+    }
     if (!lo.kvmem_volumes.empty()) {
       Json vols = Json::array();
       for (const auto &v : lo.kvmem_volumes) {
@@ -1327,6 +1336,8 @@ StatsReport UdsSidecarBackend::stats() const {
       read_u64_field(res, "vision_feature_cache_entries");
   st.packed_mtp_classifier_calls = read_u64_field(res, "packed_mtp_classifier_calls");
   st.spec_rounds = read_u64_field(res, "spec_rounds");
+  st.spec_draft_v1_rounds = read_u64_field(res, "spec_draft_v1_rounds");
+  st.spec_draft_v2_rounds = read_u64_field(res, "spec_draft_v2_rounds");
   st.spec_proposal_tokens = read_u64_field(res, "spec_proposal_tokens");
   st.spec_accepted_tokens = read_u64_field(res, "spec_accepted_tokens");
   st.contended_prefill_chunks = read_u64_field(res, "contended_prefill_chunks");

@@ -807,6 +807,11 @@ void validate_sidecar_override(const SidecarModelOverride &ov,
       *ov.kv_dtype != "affine4_g128") {
     throw std::invalid_argument("--kv-dtype must be bf16 or affine4_g128");
   }
+  if (ov.draft_policy.has_value() && !ov.draft_policy->empty() &&
+      *ov.draft_policy != "auto" && *ov.draft_policy != "v1" &&
+      *ov.draft_policy != "v2") {
+    throw std::invalid_argument("--draft-policy must be auto, v1, or v2");
+  }
   if (ov.prefill_workspace_mode.has_value() &&
       !is_valid_prefill_workspace_mode(*ov.prefill_workspace_mode)) {
     throw std::invalid_argument(
@@ -885,6 +890,10 @@ void validate_model_config(const ModelServeConfig &model_cfg) {
   if (model_cfg.kv_dtype != "bf16" && model_cfg.kv_dtype != "affine4_g128") {
     throw std::invalid_argument("--kv-dtype must be bf16 or affine4_g128");
   }
+  if (!model_cfg.draft_policy.empty() && model_cfg.draft_policy != "auto" &&
+      model_cfg.draft_policy != "v1" && model_cfg.draft_policy != "v2") {
+    throw std::invalid_argument("--draft-policy must be auto, v1, or v2");
+  }
   if (!is_valid_prefill_workspace_mode(model_cfg.prefill_workspace_mode)) {
     throw std::invalid_argument(
         "--prefill-workspace-mode must be performance, balanced, or memory");
@@ -958,6 +967,10 @@ void validate_serve_config(const ServeConfig &config) {
     throw std::invalid_argument("ple_residency must be auto, resident or mmap");
   if (config.kv_dtype != "bf16" && config.kv_dtype != "affine4_g128") {
     throw std::invalid_argument("--kv-dtype must be bf16 or affine4_g128");
+  }
+  if (!config.draft_policy.empty() && config.draft_policy != "auto" &&
+      config.draft_policy != "v1" && config.draft_policy != "v2") {
+    throw std::invalid_argument("--draft-policy must be auto, v1, or v2");
   }
   if (config.lora_mode != "merge" && config.lora_mode != "bypass") {
     throw std::invalid_argument(
@@ -1118,6 +1131,18 @@ void apply_model_override(ModelServeConfig &m, const ServeConfig &config,
       !(respect_cli_overrides && config.cli_draft_dir_override)) {
     m.draft_dir = *ov->draft_dir;
   }
+  if (ov->draft_policy.has_value() &&
+      !(respect_cli_overrides && config.cli_draft_policy_override)) {
+    m.draft_policy = ov->draft_policy->empty() ? "auto" : *ov->draft_policy;
+  }
+  if (ov->draft_dir_v1.has_value() &&
+      !(respect_cli_overrides && config.cli_draft_dir_v1_override)) {
+    m.draft_dir_v1 = *ov->draft_dir_v1;
+  }
+  if (ov->draft_dir_v2.has_value() &&
+      !(respect_cli_overrides && config.cli_draft_dir_v2_override)) {
+    m.draft_dir_v2 = *ov->draft_dir_v2;
+  }
   if (ov->draft_artifact.has_value() &&
       !(respect_cli_overrides && config.cli_draft_artifact_override)) {
     m.draft_artifact = *ov->draft_artifact;
@@ -1248,6 +1273,12 @@ void apply_model_override(ModelServeConfig &m, const ServeConfig &config,
         if (!ov->draft_dir.has_value()) {
           m.draft_dir.clear();
         }
+        if (!ov->draft_dir_v1.has_value()) {
+          m.draft_dir_v1.clear();
+        }
+        if (!ov->draft_dir_v2.has_value()) {
+          m.draft_dir_v2.clear();
+        }
         if (!ov->draft_artifact.has_value()) {
           m.draft_artifact.clear();
         }
@@ -1257,6 +1288,12 @@ void apply_model_override(ModelServeConfig &m, const ServeConfig &config,
       } else if (m.spec_backend == SpeculativeBackend::mtp) {
         if (!ov->draft_dir.has_value()) {
           m.draft_dir.clear();
+        }
+        if (!ov->draft_dir_v1.has_value()) {
+          m.draft_dir_v1.clear();
+        }
+        if (!ov->draft_dir_v2.has_value()) {
+          m.draft_dir_v2.clear();
         }
         if (!ov->draft_artifact.has_value()) {
           m.draft_artifact.clear();
@@ -1390,6 +1427,9 @@ ModelServeConfig default_model_from_serve_config(const ServeConfig &config,
   m.provider = config.provider;
   m.artifact = config.artifact;
   m.draft_dir = config.draft_dir;
+  m.draft_policy = config.draft_policy.empty() ? "auto" : config.draft_policy;
+  m.draft_dir_v1 = config.draft_dir_v1;
+  m.draft_dir_v2 = config.draft_dir_v2;
   m.draft_artifact = config.draft_artifact;
   m.mtp_artifact = config.mtp_artifact;
   m.engram_artifact = config.engram_artifact;
@@ -1460,6 +1500,8 @@ void expand_model_paths(ModelServeConfig &m) {
   m.model_dir = expand_user_path(m.model_dir);
   m.artifact = expand_user_path(m.artifact);
   m.draft_dir = expand_user_path(m.draft_dir);
+  m.draft_dir_v1 = expand_user_path(m.draft_dir_v1);
+  m.draft_dir_v2 = expand_user_path(m.draft_dir_v2);
   m.draft_artifact = expand_user_path(m.draft_artifact);
   m.mtp_artifact = expand_user_path(m.mtp_artifact);
   m.engram_artifact = expand_user_path(m.engram_artifact);
@@ -1475,6 +1517,12 @@ void expand_sidecar_override_paths(SidecarModelOverride &ov) {
   }
   if (ov.draft_dir.has_value()) {
     ov.draft_dir = expand_user_path(*ov.draft_dir);
+  }
+  if (ov.draft_dir_v1.has_value()) {
+    ov.draft_dir_v1 = expand_user_path(*ov.draft_dir_v1);
+  }
+  if (ov.draft_dir_v2.has_value()) {
+    ov.draft_dir_v2 = expand_user_path(*ov.draft_dir_v2);
   }
   if (ov.draft_artifact.has_value()) {
     ov.draft_artifact = expand_user_path(*ov.draft_artifact);
@@ -1504,6 +1552,8 @@ void expand_serve_config_paths(ServeConfig &config) {
   config.model_dir = expand_user_path(config.model_dir);
   config.artifact = expand_user_path(config.artifact);
   config.draft_dir = expand_user_path(config.draft_dir);
+  config.draft_dir_v1 = expand_user_path(config.draft_dir_v1);
+  config.draft_dir_v2 = expand_user_path(config.draft_dir_v2);
   config.draft_artifact = expand_user_path(config.draft_artifact);
   config.mtp_artifact = expand_user_path(config.mtp_artifact);
   config.engram_artifact = expand_user_path(config.engram_artifact);
@@ -1641,6 +1691,136 @@ bool draft_config_json_has_is_causal(const std::filesystem::path &config_path,
          doc.at("is_causal").get<bool>() == expected;
 }
 
+// [MODEL:Qwen4-35B-A3B] Workload-selective dual discovery: v1 (code/no-think/T=0/B>=2), v2 (thinking).
+// Strictly gated on `config.is_qwen4_exp && hidden_size == 2048 && num_experts == 256`.
+std::pair<std::optional<std::filesystem::path>,
+          std::optional<std::filesystem::path>>
+find_qwen4_35b_a3b_dual_dflash2_dirs(
+    const std::filesystem::path &raw_model_dir) {
+  if (raw_model_dir.empty()) {
+    return {std::nullopt, std::nullopt};
+  }
+  std::error_code ec;
+  std::filesystem::path norm_dir = raw_model_dir.lexically_normal();
+  if (norm_dir.filename().empty() && norm_dir.has_parent_path()) {
+    norm_dir = norm_dir.parent_path();
+  }
+  const auto cfg_path = norm_dir / "config.json";
+  if (!std::filesystem::is_regular_file(cfg_path, ec)) {
+    return {std::nullopt, std::nullopt};
+  }
+  try {
+    const auto config = load_qwen_model_config(cfg_path);
+    const bool is_35b = config.is_qwen4_exp && config.hidden_size == 2048 &&
+                        config.num_experts == 256;
+    if (!is_35b) {
+      return {std::nullopt, std::nullopt};
+    }
+  } catch (...) {
+    return {std::nullopt, std::nullopt};
+  }
+  const auto parent = norm_dir.parent_path();
+  if (parent.empty()) {
+    return {std::nullopt, std::nullopt};
+  }
+  const std::string base_name = norm_dir.filename().string();
+  const auto same_canonical_path = [&](const std::filesystem::path &a,
+                                       const std::filesystem::path &b) {
+    if (a.empty() || b.empty()) return false;
+    std::error_code ce;
+    const auto ca = std::filesystem::weakly_canonical(a, ce);
+    const auto cb = std::filesystem::weakly_canonical(b, ce);
+    return !ca.empty() && ca == cb;
+  };
+  std::optional<std::filesystem::path> found_v2;
+  std::optional<std::filesystem::path> found_v1;
+  const std::array<std::filesystem::path, 5> q8_v2_candidates = {
+      parent / (base_name + "-DFlash2-Q8-v2"),
+      parent / "Qwen4-35B-A3B-MIVFP4e-DFlash2-Q8-v2",
+      parent / "Qwen4-35B-A3B-DFlash2-Q8-v2",
+      parent / "Qwen4-35B-A3B-MIVFP4e-DFlash2-ThinkDistill-Q8",
+      parent / "Qwen4-35B-A3B-DFlash2-ThinkDistill-Q8",
+  };
+  for (const auto &cand : q8_v2_candidates) {
+    if (!std::filesystem::is_directory(cand, ec) ||
+        !find_omlxm5_in_dir(cand).has_value()) {
+      continue;
+    }
+    const auto cfg_dir = resolve_draft_config_dir(cand);
+    if (draft_config_json_has_is_causal(cfg_dir / "config.json", true)) {
+      found_v2 = cand;
+      break;
+    }
+  }
+  if (!found_v2.has_value()) {
+    const std::array<std::filesystem::path, 5> bf16_v2_candidates = {
+        parent / (base_name + "-DFlash2-v2"),
+        parent / "Qwen4-35B-A3B-MIVFP4e-DFlash2-v2",
+        parent / "Qwen4-35B-A3B-DFlash2-v2",
+        parent / "Qwen4-35B-A3B-MIVFP4e-DFlash2-ThinkDistill",
+        parent / "Qwen4-35B-A3B-DFlash2-ThinkDistill",
+    };
+    for (const auto &cand : bf16_v2_candidates) {
+      if (!std::filesystem::is_directory(cand, ec) ||
+          !find_omlxm5_in_dir(cand).has_value()) {
+        continue;
+      }
+      const auto cfg_dir = resolve_draft_config_dir(cand);
+      if (std::filesystem::is_regular_file(cfg_dir / "config.json", ec)) {
+        found_v2 = cand;
+        break;
+      }
+    }
+  }
+  const std::array<std::filesystem::path, 6> q8_v1_candidates = {
+      parent / (base_name + "-DFlash2-Q8-v1"),
+      parent / "Qwen4-35B-A3B-MIVFP4e-DFlash2-Q8-v1",
+      parent / "Qwen4-35B-A3B-DFlash2-Q8-v1",
+      parent / (base_name + "-DFlash2-Q8"),
+      parent / "Qwen4-35B-A3B-MIVFP4e-DFlash2-Q8",
+      parent / "Qwen4-35B-A3B-DFlash2-Q8",
+  };
+  for (const auto &cand : q8_v1_candidates) {
+    if (!std::filesystem::is_directory(cand, ec) ||
+        !find_omlxm5_in_dir(cand).has_value()) {
+      continue;
+    }
+    if (found_v2.has_value() && same_canonical_path(cand, *found_v2)) {
+      continue;
+    }
+    const auto cfg_dir = resolve_draft_config_dir(cand);
+    if (draft_config_json_has_is_causal(cfg_dir / "config.json", true)) {
+      found_v1 = cand;
+      break;
+    }
+  }
+  if (!found_v1.has_value()) {
+    const std::array<std::filesystem::path, 6> bf16_v1_candidates = {
+        parent / (base_name + "-DFlash2-v1"),
+        parent / "Qwen4-35B-A3B-MIVFP4e-DFlash2-v1",
+        parent / "Qwen4-35B-A3B-DFlash2-v1",
+        parent / (base_name + "-DFlash2"),
+        parent / "Qwen4-35B-A3B-MIVFP4e-DFlash2",
+        parent / "Qwen4-35B-A3B-DFlash2",
+    };
+    for (const auto &cand : bf16_v1_candidates) {
+      if (!std::filesystem::is_directory(cand, ec) ||
+          !find_omlxm5_in_dir(cand).has_value()) {
+        continue;
+      }
+      if (found_v2.has_value() && same_canonical_path(cand, *found_v2)) {
+        continue;
+      }
+      const auto cfg_dir = resolve_draft_config_dir(cand);
+      if (std::filesystem::is_regular_file(cfg_dir / "config.json", ec)) {
+        found_v1 = cand;
+        break;
+      }
+    }
+  }
+  return {found_v1, found_v2};
+}
+
 // Prefer sibling fused DFlash2 companion with smooth fallback to BF16
 // when `--draft-dir` is not explicitly set:
 // - [MODEL:Qwen4-35B-A3B] (h==2048, E==256) requires `"is_causal": true` (Q8 -> BF16).
@@ -1688,44 +1868,9 @@ find_default_qwen4_35b_a3b_dflash2_dir(
   }
   const std::string base_name = norm_dir.filename().string();
   if (is_35b) {
-    // [MODEL:Qwen4-35B-A3B] Prefer v2 ThinkDistill companion drafts over v1.
-    const std::array<std::filesystem::path, 6> q8_candidates = {
-        parent / (base_name + "-DFlash2-Q8-v2"),
-        parent / "Qwen4-35B-A3B-MIVFP4e-DFlash2-Q8-v2",
-        parent / "Qwen4-35B-A3B-DFlash2-Q8-v2",
-        parent / (base_name + "-DFlash2-Q8"),
-        parent / "Qwen4-35B-A3B-MIVFP4e-DFlash2-Q8",
-        parent / "Qwen4-35B-A3B-DFlash2-Q8",
-    };
-    for (const auto &cand : q8_candidates) {
-      if (!std::filesystem::is_directory(cand, ec) ||
-          !find_omlxm5_in_dir(cand).has_value()) {
-        continue;
-      }
-      const auto cfg_dir = resolve_draft_config_dir(cand);
-      if (draft_config_json_has_is_causal(cfg_dir / "config.json", true)) {
-        return cand;
-      }
-    }
-    const std::array<std::filesystem::path, 6> bf16_candidates = {
-        parent / (base_name + "-DFlash2-v2"),
-        parent / "Qwen4-35B-A3B-MIVFP4e-DFlash2-v2",
-        parent / "Qwen4-35B-A3B-DFlash2-v2",
-        parent / (base_name + "-DFlash2"),
-        parent / "Qwen4-35B-A3B-MIVFP4e-DFlash2",
-        parent / "Qwen4-35B-A3B-DFlash2",
-    };
-    for (const auto &cand : bf16_candidates) {
-      if (!std::filesystem::is_directory(cand, ec) ||
-          !find_omlxm5_in_dir(cand).has_value()) {
-        continue;
-      }
-      const auto cfg_dir = resolve_draft_config_dir(cand);
-      if (std::filesystem::is_regular_file(cfg_dir / "config.json", ec)) {
-        return cand;
-      }
-    }
-    return std::nullopt;
+    const auto [found_v1, found_v2] =
+        find_qwen4_35b_a3b_dual_dflash2_dirs(raw_model_dir);
+    return found_v1.has_value() ? found_v1 : found_v2;
   }
 
   if (is_27b_dense) {
@@ -1877,6 +2022,15 @@ SidecarModelOverride parse_sidecar_model_override(const toml::table &entry,
   }
   if (const auto v = read_toml_optional_string(entry, "draft_dir")) {
     ov.draft_dir = *v;
+  }
+  if (const auto v = read_toml_optional_string(entry, "draft_policy")) {
+    ov.draft_policy = *v;
+  }
+  if (const auto v = read_toml_optional_string(entry, "draft_dir_v1")) {
+    ov.draft_dir_v1 = *v;
+  }
+  if (const auto v = read_toml_optional_string(entry, "draft_dir_v2")) {
+    ov.draft_dir_v2 = *v;
   }
   if (const auto v = read_toml_optional_string(entry, "draft_artifact")) {
     ov.draft_artifact = *v;
@@ -2179,6 +2333,8 @@ void apply_library_config(ServeConfig &config, const std::string &file) {
       if (config.model_dir.empty() || canonical(config.model_dir) != key) {
         model.artifact.clear();
         model.draft_dir.clear();
+        model.draft_dir_v1.clear();
+        model.draft_dir_v2.clear();
         model.draft_artifact.clear();
         model.mtp_artifact.clear();
         model.engram_artifact.clear();
@@ -2331,6 +2487,23 @@ void resolve_auto_speculative(ModelServeConfig &model_cfg) {
       return;
     }
   }
+  if (!model_cfg.draft_dir_v1.empty() || !model_cfg.draft_dir_v2.empty()) {
+    const std::string chosen =
+        (model_cfg.draft_policy == "v2")
+            ? (!model_cfg.draft_dir_v2.empty() ? model_cfg.draft_dir_v2
+                                               : model_cfg.draft_dir_v1)
+            : (!model_cfg.draft_dir_v1.empty() ? model_cfg.draft_dir_v1
+                                               : model_cfg.draft_dir_v2);
+    if (!chosen.empty()) {
+      if (const auto art = find_omlxm5_in_dir(chosen); art.has_value()) {
+        model_cfg.spec_backend = SpeculativeBackend::dflash2;
+        model_cfg.draft_artifact = art->string();
+        model_cfg.draft_dir = resolve_draft_config_dir(chosen).string();
+        model_cfg.spec_backend_auto = false;
+        return;
+      }
+    }
+  }
   if (!model_cfg.model_dir.empty()) {
     const std::filesystem::path model_dir(model_cfg.model_dir);
     const auto dflash_dir = model_dir / "dflash2";
@@ -2345,10 +2518,34 @@ void resolve_auto_speculative(ModelServeConfig &model_cfg) {
         return;
       }
     }
-    // [MODEL:Qwen4-35B-A3B] Default auto-speculative discovery to sibling fused DFlash2-Q8 (is_causal=true) with BF16 fallback.
-    if (const auto comp_dir =
-            find_default_qwen4_35b_a3b_dflash2_dir(model_dir);
-        comp_dir.has_value()) {
+    // [MODEL:Qwen4-35B-A3B] Populate dual v1/v2 draft dirs when auto-discovered and pick primary per draft_policy.
+    if (const auto [q4_v1, q4_v2] =
+            find_qwen4_35b_a3b_dual_dflash2_dirs(model_dir);
+        q4_v1.has_value() || q4_v2.has_value()) {
+      if (q4_v1.has_value() && model_cfg.draft_dir_v1.empty()) {
+        model_cfg.draft_dir_v1 = resolve_draft_config_dir(*q4_v1).string();
+      }
+      if (q4_v2.has_value() && model_cfg.draft_dir_v2.empty()) {
+        model_cfg.draft_dir_v2 = resolve_draft_config_dir(*q4_v2).string();
+      }
+      const std::string chosen =
+          (model_cfg.draft_policy == "v2")
+              ? (!model_cfg.draft_dir_v2.empty() ? model_cfg.draft_dir_v2
+                                                 : model_cfg.draft_dir_v1)
+              : (!model_cfg.draft_dir_v1.empty() ? model_cfg.draft_dir_v1
+                                                 : model_cfg.draft_dir_v2);
+      if (!chosen.empty()) {
+        if (const auto art = find_omlxm5_in_dir(chosen); art.has_value()) {
+          model_cfg.spec_backend = SpeculativeBackend::dflash2;
+          model_cfg.draft_artifact = art->string();
+          model_cfg.draft_dir = resolve_draft_config_dir(chosen).string();
+          model_cfg.spec_backend_auto = false;
+          return;
+        }
+      }
+    } else if (const auto comp_dir =
+                   find_default_qwen4_35b_a3b_dflash2_dir(model_dir);
+               comp_dir.has_value()) {
       if (const auto art = find_omlxm5_in_dir(*comp_dir); art.has_value()) {
         model_cfg.spec_backend = SpeculativeBackend::dflash2;
         model_cfg.draft_artifact = art->string();
@@ -2721,6 +2918,15 @@ void apply_serve_toml_table(const toml::table &tbl, ServeConfig &config,
     if (const auto v = (*model)["draft_dir"].value<std::string>()) {
       config.draft_dir = *v;
     }
+    if (const auto v = (*model)["draft_policy"].value<std::string>()) {
+      config.draft_policy = v->empty() ? "auto" : *v;
+    }
+    if (const auto v = (*model)["draft_dir_v1"].value<std::string>()) {
+      config.draft_dir_v1 = *v;
+    }
+    if (const auto v = (*model)["draft_dir_v2"].value<std::string>()) {
+      config.draft_dir_v2 = *v;
+    }
     if (const auto v = (*model)["draft_artifact"].value<std::string>()) {
       config.draft_artifact = *v;
     } else if (const auto v2 =
@@ -3023,6 +3229,15 @@ void apply_serve_toml_table(const toml::table &tbl, ServeConfig &config,
     if (const auto v = (*spec)["draft_dir"].value<std::string>()) {
       config.draft_dir = *v;
     }
+    if (const auto v = (*spec)["draft_policy"].value<std::string>()) {
+      config.draft_policy = v->empty() ? "auto" : *v;
+    }
+    if (const auto v = (*spec)["draft_dir_v1"].value<std::string>()) {
+      config.draft_dir_v1 = *v;
+    }
+    if (const auto v = (*spec)["draft_dir_v2"].value<std::string>()) {
+      config.draft_dir_v2 = *v;
+    }
     if (const auto v = (*spec)["draft_artifact"].value<std::string>()) {
       config.draft_artifact = *v;
     } else if (const auto v2 =
@@ -3194,6 +3409,8 @@ void apply_serve_toml_table(const toml::table &tbl, ServeConfig &config,
     m.model_dir.clear();
     m.artifact.clear();
     m.draft_dir.clear();
+    m.draft_dir_v1.clear();
+    m.draft_dir_v2.clear();
     m.draft_artifact.clear();
     m.mtp_artifact.clear();
     m.engram_artifact.clear();
@@ -3221,6 +3438,15 @@ void apply_serve_toml_table(const toml::table &tbl, ServeConfig &config,
     }
     if (const auto v = entry["draft_dir"].value<std::string>()) {
       m.draft_dir = *v;
+    }
+    if (const auto v = entry["draft_policy"].value<std::string>()) {
+      m.draft_policy = v->empty() ? "auto" : *v;
+    }
+    if (const auto v = entry["draft_dir_v1"].value<std::string>()) {
+      m.draft_dir_v1 = *v;
+    }
+    if (const auto v = entry["draft_dir_v2"].value<std::string>()) {
+      m.draft_dir_v2 = *v;
     }
     if (const auto v = entry["draft_artifact"].value<std::string>()) {
       m.draft_artifact = *v;
@@ -3491,6 +3717,10 @@ void apply_serve_toml_table(const toml::table &tbl, ServeConfig &config,
   if (!base_dir.empty()) {
     config.model_dir = resolve_relative_to_base(config.model_dir, base_dir);
     config.draft_dir = resolve_relative_to_base(config.draft_dir, base_dir);
+    config.draft_dir_v1 =
+        resolve_relative_to_base(config.draft_dir_v1, base_dir);
+    config.draft_dir_v2 =
+        resolve_relative_to_base(config.draft_dir_v2, base_dir);
     config.artifact = resolve_relative_to_base(config.artifact, base_dir);
     config.draft_artifact =
         resolve_relative_to_base(config.draft_artifact, base_dir);
@@ -3506,6 +3736,8 @@ void apply_serve_toml_table(const toml::table &tbl, ServeConfig &config,
     for (auto &m : config.models) {
       m.model_dir = resolve_relative_to_base(m.model_dir, base_dir);
       m.draft_dir = resolve_relative_to_base(m.draft_dir, base_dir);
+      m.draft_dir_v1 = resolve_relative_to_base(m.draft_dir_v1, base_dir);
+      m.draft_dir_v2 = resolve_relative_to_base(m.draft_dir_v2, base_dir);
       m.artifact = resolve_relative_to_base(m.artifact, base_dir);
       m.draft_artifact = resolve_relative_to_base(m.draft_artifact, base_dir);
       m.mtp_artifact = resolve_relative_to_base(m.mtp_artifact, base_dir);
@@ -3722,6 +3954,15 @@ std::string serialize_serve_config_to_toml(const ServeConfig &config) {
   if (!config.draft_dir.empty()) {
     out << "draft_dir = " << escape_toml_string(config.draft_dir) << "\n";
   }
+  if (!config.draft_policy.empty() && config.draft_policy != "auto") {
+    out << "draft_policy = " << escape_toml_string(config.draft_policy) << "\n";
+  }
+  if (!config.draft_dir_v1.empty()) {
+    out << "draft_dir_v1 = " << escape_toml_string(config.draft_dir_v1) << "\n";
+  }
+  if (!config.draft_dir_v2.empty()) {
+    out << "draft_dir_v2 = " << escape_toml_string(config.draft_dir_v2) << "\n";
+  }
   if (!config.draft_artifact.empty()) {
     out << "draft_artifact = " << escape_toml_string(config.draft_artifact)
         << "\n";
@@ -3905,6 +4146,9 @@ ServeConfig parse_serve_config(int argc, char **argv) {
     bool provider = false;
     bool artifact = false;
     bool draft_dir = false;
+    bool draft_policy = false;
+    bool draft_dir_v1 = false;
+    bool draft_dir_v2 = false;
     bool draft_artifact = false;
     bool mtp_artifact = false;
     bool engram_artifact = false;
@@ -4187,6 +4431,18 @@ ServeConfig parse_serve_config(int argc, char **argv) {
       config.draft_dir = std::string(next_val());
       cli_overrides.draft_dir = true;
       config.cli_draft_dir_override = true;
+    } else if (flag == "--draft-policy") {
+      config.draft_policy = std::string(next_val());
+      cli_overrides.draft_policy = true;
+      config.cli_draft_policy_override = true;
+    } else if (flag == "--draft-dir-v1") {
+      config.draft_dir_v1 = std::string(next_val());
+      cli_overrides.draft_dir_v1 = true;
+      config.cli_draft_dir_v1_override = true;
+    } else if (flag == "--draft-dir-v2") {
+      config.draft_dir_v2 = std::string(next_val());
+      cli_overrides.draft_dir_v2 = true;
+      config.cli_draft_dir_v2_override = true;
     } else if (flag == "--draft-artifact") {
       config.draft_artifact = std::string(next_val());
       cli_overrides.draft_artifact = true;
@@ -4605,6 +4861,15 @@ ServeConfig parse_serve_config(int argc, char **argv) {
       if (cli_overrides.draft_dir) {
         m.draft_dir = config.draft_dir;
       }
+      if (cli_overrides.draft_policy) {
+        m.draft_policy = config.draft_policy;
+      }
+      if (cli_overrides.draft_dir_v1) {
+        m.draft_dir_v1 = config.draft_dir_v1;
+      }
+      if (cli_overrides.draft_dir_v2) {
+        m.draft_dir_v2 = config.draft_dir_v2;
+      }
       if (cli_overrides.draft_artifact) {
         m.draft_artifact = config.draft_artifact;
       }
@@ -4946,6 +5211,8 @@ ModelServeConfig resolve_dynamic_model_config(
     if (base_config.model_dir.empty() || canonical(base_config.model_dir) != key) {
       model.artifact.clear();
       model.draft_dir.clear();
+      model.draft_dir_v1.clear();
+      model.draft_dir_v2.clear();
       model.draft_artifact.clear();
       model.mtp_artifact.clear();
       model.engram_artifact.clear();
@@ -5363,6 +5630,19 @@ LoadOptions to_load_options(const ModelServeConfig &model_cfg) {
   // when `--spec-backend dflash2` is explicitly selected without `--draft-dir`.
   if (resolved.spec_backend == SpeculativeBackend::dflash2 &&
       resolved.draft_dir.empty() && resolved.draft_artifact.empty() &&
+      (!resolved.draft_dir_v1.empty() || !resolved.draft_dir_v2.empty())) {
+    const std::string chosen =
+        (resolved.draft_policy == "v2")
+            ? (!resolved.draft_dir_v2.empty() ? resolved.draft_dir_v2
+                                              : resolved.draft_dir_v1)
+            : (!resolved.draft_dir_v1.empty() ? resolved.draft_dir_v1
+                                              : resolved.draft_dir_v2);
+    if (!chosen.empty()) {
+      resolved.draft_dir = resolve_draft_config_dir(chosen).string();
+    }
+  }
+  if (resolved.spec_backend == SpeculativeBackend::dflash2 &&
+      resolved.draft_dir.empty() && resolved.draft_artifact.empty() &&
       !resolved.model_dir.empty()) {
     std::error_code ec;
     const std::filesystem::path mdir(resolved.model_dir);
@@ -5370,6 +5650,24 @@ LoadOptions to_load_options(const ModelServeConfig &model_cfg) {
     if (std::filesystem::is_directory(in_tree_df, ec) &&
         find_omlxm5_in_dir(in_tree_df).has_value()) {
       resolved.draft_dir = resolve_draft_config_dir(in_tree_df).string();
+    } else if (const auto [q4_v1, q4_v2] =
+                   find_qwen4_35b_a3b_dual_dflash2_dirs(mdir);
+               q4_v1.has_value() || q4_v2.has_value()) {
+      if (q4_v1.has_value() && resolved.draft_dir_v1.empty()) {
+        resolved.draft_dir_v1 = resolve_draft_config_dir(*q4_v1).string();
+      }
+      if (q4_v2.has_value() && resolved.draft_dir_v2.empty()) {
+        resolved.draft_dir_v2 = resolve_draft_config_dir(*q4_v2).string();
+      }
+      const std::string chosen =
+          (resolved.draft_policy == "v2")
+              ? (!resolved.draft_dir_v2.empty() ? resolved.draft_dir_v2
+                                                : resolved.draft_dir_v1)
+              : (!resolved.draft_dir_v1.empty() ? resolved.draft_dir_v1
+                                                : resolved.draft_dir_v2);
+      if (!chosen.empty()) {
+        resolved.draft_dir = resolve_draft_config_dir(chosen).string();
+      }
     } else if (const auto comp_dir =
                    find_default_qwen4_35b_a3b_dflash2_dir(mdir);
                comp_dir.has_value()) {
@@ -5380,6 +5678,10 @@ LoadOptions to_load_options(const ModelServeConfig &model_cfg) {
   LoadOptions opts;
   opts.model_dir = resolved.model_dir;
   opts.draft_dir = resolved.draft_dir;
+  opts.draft_policy =
+      resolved.draft_policy.empty() ? "auto" : resolved.draft_policy;
+  opts.draft_dir_v1 = resolved.draft_dir_v1;
+  opts.draft_dir_v2 = resolved.draft_dir_v2;
   opts.max_concurrency = resolved.max_concurrency;
   opts.max_context = resolved.max_context;
   opts.kv_dtype = resolved.kv_dtype;
@@ -5585,6 +5887,12 @@ std::string format_help_string() {
          "provider) artifact override\n"
       << "  --draft-dir PATH                 Speculative draft model "
          "directory\n"
+      << "  --draft-policy auto|v1|v2        Qwen4-35B-A3B dual-draft policy "
+         "(default: auto)\n"
+      << "  --draft-dir-v1 PATH              Qwen4-35B-A3B v1 draft directory "
+         "(code/no-think/T=0/B>=2)\n"
+      << "  --draft-dir-v2 PATH              Qwen4-35B-A3B v2 draft directory "
+         "(solo thinking)\n"
       << "  --draft-artifact PATH            Explicit draft .miv artifact "
          "override\n"
       << "  --mtp-artifact PATH              External MTP head .miv "
