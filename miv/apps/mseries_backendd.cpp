@@ -1125,6 +1125,23 @@ Json stats_json(const omlx::m5::StatsReport &value) {
       {"vision_feature_cache_budget_bytes",
        value.vision_feature_cache_budget_bytes},
       {"vision_feature_cache_entries", value.vision_feature_cache_entries},
+      {"configured_max_concurrency", value.configured_max_concurrency},
+      {"ready_slots", value.ready_slots},
+      {"building_slots", value.building_slots},
+      {"slot_memory_capped", value.slot_memory_capped},
+      {"slot_shortfall_bytes", value.slot_shortfall_bytes},
+      {"per_extra_slot_bytes", value.per_extra_slot_bytes},
+      {"slot_capacity_warning", value.slot_capacity_warning},
+      {"slot_recommend_mmap_ple", value.slot_recommend_mmap_ple},
+      {"top_external_processes", [&value]() {
+         Json arr = Json::array();
+         for (const auto &p : value.top_external_processes) {
+           arr.push_back({{"pid", p.pid},
+                          {"name", p.name},
+                          {"phys_footprint_bytes", p.phys_footprint_bytes}});
+         }
+         return arr;
+       }()},
   };
 }
 
@@ -1162,7 +1179,8 @@ Json provider_contract() {
         "reap_kv_cache",
         "clear_cold_cache",
         "clear_hot_cache",
-        "clear_vision_cache"}},
+        "clear_vision_cache",
+        "slot_control"}},
       {"architecture_capabilities",
        {{"topologies",
          Json::array({"gdn_hybrid_gqa", "pure_gqa_swiglu", "dflash2_draft"})},
@@ -1934,6 +1952,40 @@ public:
           {"metal_resident_bytes", report.resident_bytes},
           {"phys_footprint_bytes", phys},
       };
+    }
+    auto slot_control_report_json =
+        [](const omlx::m5::SlotControlReport &r) -> Json {
+      Json procs = Json::array();
+      for (const auto &p : r.top_external_processes) {
+        procs.push_back({{"pid", p.pid},
+                         {"name", p.name},
+                         {"phys_footprint_bytes", p.phys_footprint_bytes}});
+      }
+      return {
+          {"action", r.action},
+          {"configured_max_concurrency", r.configured_max_concurrency},
+          {"ready_slots", r.ready_slots},
+          {"building_slots", r.building_slots},
+          {"slots_changed", r.slots_changed},
+          {"freed_bytes", r.freed_bytes},
+          {"resident_bytes", r.resident_bytes},
+          {"memory_capped", r.memory_capped},
+          {"shortfall_bytes", r.shortfall_bytes},
+          {"warning", r.warning},
+          {"recommend_mmap_ple", r.recommend_mmap_ple},
+          {"top_external_processes", std::move(procs)},
+      };
+    };
+    if (method == "shrink_idle_slots") {
+      const std::uint64_t target_free_bytes =
+          params.value("target_free_bytes", 0ULL);
+      return slot_control_report_json(
+          engine->shrink_idle_secondary_slots(target_free_bytes));
+    }
+    if (method == "expand_slots") {
+      const std::size_t target_slots = params.value("target_slots", 0U);
+      return slot_control_report_json(
+          engine->expand_slots_to_budget(target_slots));
     }
     if (method == "set_scheduler_hint") {
       bool gpu_contended = false;

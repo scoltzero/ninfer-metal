@@ -14304,6 +14304,64 @@ kvmem_disk_gb = 192.0
       check(clr_vis.has_value() && clr_vis->status == 200 && pre_entries == 0ULL &&
                 Json::parse(clr_vis->body).at("vision_evicted_entries").get<std::uint64_t>() == 2ULL,
             "cp scope=vision must clear vision_preprocess_cache");
+
+      // E) Slot telemetry fields on /health, /v1/models, POST /v1/models/{id}/slots,
+      //    and shrink_idle_slots flag on POST /v1/cache/clear
+      check(hj.contains("models") && hj.at("models").is_array() && !hj.at("models").empty(),
+            "/health models missing for slot telemetry check");
+      const auto &hm0 = hj.at("models").at(0);
+      const std::string mid = hm0.at("id").get<std::string>();
+      check(hm0.contains("configured_max_concurrency") &&
+                hm0.contains("ready_slots") &&
+                hm0.contains("building_slots") &&
+                hm0.contains("slot_memory_capped") &&
+                hm0.contains("slot_shortfall_bytes") &&
+                hm0.contains("top_external_processes"),
+            "/health model missing streaming slot telemetry fields: " + hm0.dump());
+
+      const auto m_res = cp.handle_route(MivControlRequest{.method = "GET", .path = "/v1/models"});
+      check(m_res.has_value() && m_res->status == 200, "cp /v1/models failed");
+      const Json mj = Json::parse(m_res->body);
+      check(mj.contains("data") && mj.at("data").is_array() && !mj.at("data").empty() &&
+                mj.at("data").at(0).contains("ready_slots") &&
+                mj.at("data").at(0).contains("configured_max_concurrency"),
+            "/v1/models missing slot telemetry fields: " + m_res->body);
+
+      const auto s_bad = cp.handle_route(MivControlRequest{
+          .method = "POST",
+          .path = "/v1/models/" + mid + "/slots",
+          .body = R"({"action":"bogus"})"});
+      check(s_bad.has_value() && s_bad->status == 400,
+            "POST /v1/models/{id}/slots invalid action must return 400");
+
+      const auto s_shrink = cp.handle_route(MivControlRequest{
+          .method = "POST",
+          .path = "/v1/models/" + mid + "/slots",
+          .body = R"({"action":"shrink_idle"})"});
+      check(s_shrink.has_value() && s_shrink->status == 200 &&
+                Json::parse(s_shrink->body).contains("ready_slots") &&
+                Json::parse(s_shrink->body).contains("slots_changed"),
+            "POST /v1/models/{id}/slots shrink_idle failed");
+
+      const auto s_expand = cp.handle_route(MivControlRequest{
+          .method = "POST",
+          .path = "/v1/models/" + mid + "/slots",
+          .body = R"({"action":"expand","target_slots":4})"});
+      check(s_expand.has_value() && s_expand->status == 200 &&
+                Json::parse(s_expand->body).contains("memory_capped") &&
+                Json::parse(s_expand->body).contains("top_external_processes"),
+            "POST /v1/models/{id}/slots expand failed");
+
+      const auto clr_slots = cp.handle_route(MivControlRequest{
+          .method = "POST",
+          .path = "/v1/cache/clear",
+          .body = R"({"scope":"hot","shrink_idle_slots":true})"});
+      check(clr_slots.has_value() && clr_slots->status == 200,
+            "POST /v1/cache/clear shrink_idle_slots failed");
+      const Json jcs = Json::parse(clr_slots->body);
+      check(jcs.contains("slots_shrunk") && jcs.contains("slots_freed_bytes") &&
+                jcs.at("shrink_idle_slots").get<bool>(),
+            "POST /v1/cache/clear shrink_idle_slots missing fields: " + clr_slots->body);
     }
 
     // C) memory_guard_loop invokes uma_arbiter->reclaim_warm on Soft/Hard pressure even for active models

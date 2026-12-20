@@ -109,6 +109,9 @@ struct QwenPrefillOptions {
   std::uint32_t feature_ring_rows = 0;
   // Optional dynamic shared KV slab upper bound in physical pages (0 => fixed at initial size).
   std::uint32_t max_kv_pool_pages = 0;
+  // Defer Tree16 verify buffer allocation & profile compilation until solo B=1
+  // straggler activation via QwenForward::ensure_tree_verify_ready().
+  bool defer_tree_verify_init = false;
 };
 
 struct QwenPrefillTelemetry {
@@ -603,6 +606,8 @@ public:
     std::uint64_t verify_features_bytes = 0;
   };
   [[nodiscard]] bool supports_tree_verify() const noexcept;
+  [[nodiscard]] bool tree_verify_eligible() const noexcept;
+  void ensure_tree_verify_ready();
   [[nodiscard]] bool supports_q4_deferred_tree() const noexcept;
   [[nodiscard]] std::uint32_t current_tree_write_slot() const noexcept;
   void flush_deferred_gdn_tree_state();

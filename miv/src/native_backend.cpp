@@ -3652,6 +3652,7 @@ public:
     secondary_prefill_opts.cache_blend = false;
     secondary_prefill_opts.ane_offload = false;
     secondary_prefill_opts.ane_mode = PrefillAneMode::Off;
+    secondary_prefill_opts.defer_tree_verify_init = true;
     program = std::make_unique<QwenForward>(
         context, weights, layers, config, max_context, libraries,
         draft_config.target_layer_ids, false, any_speculative,
@@ -3851,6 +3852,14 @@ public:
     };
     extra_slots.resize(
         std::size_t(options.max_concurrency > 1 ? options.max_concurrency - 1 : 0));
+    staged_extra_slots.resize(extra_slots.size());
+    slot_states.assign(std::size_t(std::max(1, options.max_concurrency)),
+                       SlotBuildState::Unbuilt);
+    slot_states[0] = SlotBuildState::Ready;
+    configured_memory_budget_bytes = options.memory_budget_bytes;
+    pso_primed = !lazy_secondary_slots || (options.max_concurrency <= 1);
+    desired_total_slots =
+        lazy_secondary_slots ? 1U : std::size_t(std::max(1, options.max_concurrency));
 
     std::int64_t extra_prog_ctx_delta = 0;
     std::int64_t extra_draft_ctx_delta = 0;
@@ -3858,6 +3867,9 @@ public:
       for (int index = 1; index < options.max_concurrency; ++index) {
         init_secondary_slot_core_locked(std::size_t(index), &extra_prog_ctx_delta,
                                         &extra_draft_ctx_delta);
+        if (std::size_t(index) < slot_states.size() && slot_initialized(std::size_t(index))) {
+          slot_states[std::size_t(index)] = SlotBuildState::Ready;
+        }
       }
     }
     log_uma_snap("extra_slots_1..N", context, audit_prev_ctx,
@@ -3910,9 +3922,8 @@ public:
             slot_draft_libraries / "omlx_m5_dflash_forward.metallib")) {
       slot_tree_bridges.resize(std::size_t(options.max_concurrency));
       std::size_t tree_ready_slots = 0U;
-      for (std::size_t s = 0; s < slot_tree_bridges.size(); ++s) {
-        if (slot_initialized(s) && init_slot_tree_bridge_locked(s))
-          ++tree_ready_slots;
+      if (slot_initialized(0U) && init_slot_tree_bridge_locked(0U)) {
+        ++tree_ready_slots;
       }
       if (draft_v2 != nullptr) {
         static_cast<void>(init_slot0_tree_bridge_v2_locked());
@@ -4342,14 +4353,49 @@ public:
     return (index - 1U) < extra_slots.size() &&
            extra_slots[index - 1U].program != nullptr;
   }
-  void init_secondary_slot_core_locked(
-      std::size_t index, std::int64_t *prog_ctx_delta = nullptr,
-      std::int64_t *draft_ctx_delta = nullptr) {
-    if (index == 0U || (index - 1U) >= extra_slots.size() ||
-        extra_slots[index - 1U].program != nullptr) {
-      return;
+  enum class SlotBuildState : std::uint8_t {
+    Unbuilt = 0,
+    Building = 1,
+    Staged = 2,
+    Ready = 3,
+  };
+  static std::uint64_t slot_safety_reserve_bytes() noexcept {
+    if (const char *env = std::getenv("OMLX_M5_SLOT_RESERVE_BYTES")) {
+      char *end = nullptr;
+      const unsigned long long v = std::strtoull(env, &end, 10);
+      if (end != env) {
+        return static_cast<std::uint64_t>(v);
+      }
     }
-    auto &slot = extra_slots[index - 1U];
+    return 1ULL << 30; // 1 GiB default UMA safety reserve.
+  }
+  [[nodiscard]] std::uint64_t estimate_extra_slot_bytes() const noexcept {
+    {
+      std::scoped_lock lk(slot_builder_mutex);
+      if (per_extra_slot_bytes > 0ULL) {
+        return per_extra_slot_bytes;
+      }
+    }
+    if (program != nullptr) {
+      const auto &mp = program->memory_plan();
+      const std::uint64_t kv_arena = program->current_kv_arena_bytes();
+      const std::uint64_t total_non_kv =
+          (mp.workspace_bytes + mp.state_bytes > kv_arena)
+              ? (mp.workspace_bytes + mp.state_bytes - kv_arena)
+              : 0ULL;
+      if (config.is_qwen4_exp && config.hidden_size == 2048 &&
+          config.num_experts == 256) {
+        return std::max<std::uint64_t>(total_non_kv, 2400ULL << 20);
+      }
+      return total_non_kv;
+    }
+    return 0ULL;
+  }
+  void build_extra_slot_into(
+      ExtraSlot &slot, std::size_t index,
+      std::int64_t *prog_ctx_delta = nullptr,
+      std::int64_t *draft_ctx_delta = nullptr) {
+    (void)index;
     const std::uint64_t c0 = context.context_allocated_bytes();
     slot.program = std::make_unique<QwenForward>(
         context, weights, layers, config, lazy_slot_cfg.max_context,
@@ -4419,6 +4465,16 @@ public:
           context, slot.program->verification_logits_buffer(),
           std::uint32_t(config.vocab_size), slot_libraries, sampling_contract);
     }
+  }
+  void init_secondary_slot_core_locked(
+      std::size_t index, std::int64_t *prog_ctx_delta = nullptr,
+      std::int64_t *draft_ctx_delta = nullptr) {
+    if (index == 0U || (index - 1U) >= extra_slots.size() ||
+        extra_slots[index - 1U].program != nullptr) {
+      return;
+    }
+    build_extra_slot_into(extra_slots[index - 1U], index, prog_ctx_delta,
+                          draft_ctx_delta);
   }
   void init_slot_spec_bridge_locked(std::size_t s) {
     if (s >= slot_spec_bridges.size() || slot_spec_bridges[s].has_value() ||
@@ -4855,6 +4911,532 @@ public:
           context, rows, slot_libraries, lazy_slot_cfg.max_context);
     }
   }
+  void ensure_slot_tree_ready_on_owner(std::size_t s) {
+    if (s == 0U || !slot_initialized(s) || !slot_speculative) {
+      return;
+    }
+    auto &prog = program_at(s);
+    if (!prog.tree_verify_eligible()) {
+      return;
+    }
+    bool changed = false;
+    if (!prog.supports_tree_verify()) {
+      prog.ensure_tree_verify_ready();
+      changed = true;
+    }
+    if (slot_tree_bridges.size() < occupied.size()) {
+      slot_tree_bridges.resize(occupied.size());
+    }
+    if (s < slot_tree_bridges.size() && !slot_tree_bridges[s].has_value() &&
+        context.capabilities().profile.compute_icb_eligible &&
+        std::filesystem::is_regular_file(
+            slot_draft_libraries / "omlx_m5_dflash_forward.metallib")) {
+      (void)init_slot_tree_bridge_locked(s);
+      changed = true;
+    }
+    if (changed) {
+      refresh_live_rigid_uma_bytes();
+      recompute_effective_uma_gauges();
+    }
+  }
+  bool check_headroom_for_extra_slot(std::uint64_t *out_shortfall = nullptr,
+                                     bool *out_recommend_mmap = nullptr,
+                                     std::vector<ExternalMemoryProcess> *out_procs = nullptr,
+                                     std::string *out_warning = nullptr) {
+    const std::uint64_t est_slot = estimate_extra_slot_bytes();
+    const std::uint64_t reserve = slot_safety_reserve_bytes();
+    const std::uint64_t need_bytes = est_slot + reserve;
+    auto available_headroom =
+        [&](const UmaMemorySnapshot &snap) -> std::optional<std::uint64_t> {
+      if (snap.host_guard_enabled) {
+        return std::min(snap.free_headroom_bytes,
+                        snap.host_free_headroom_bytes);
+      }
+      if (snap.effective_budget_bytes > 0ULL || snap.total_budget_bytes > 0ULL) {
+        return snap.free_headroom_bytes;
+      }
+      return std::nullopt;
+    };
+    auto has_pressure = [&](const UmaMemorySnapshot &snap) -> bool {
+      if (snap.pressure_level >= UmaPressureLevel::Soft) {
+        return true;
+      }
+      if (const auto avail = available_headroom(snap);
+          avail.has_value() && *avail < need_bytes) {
+        return true;
+      }
+      if (configured_memory_budget_bytes > 0ULL) {
+        const std::uint64_t cur_ctx = context.context_allocated_bytes();
+        if (cur_ctx + need_bytes > configured_memory_budget_bytes) {
+          return true;
+        }
+      }
+      return false;
+    };
+    if (uma_arbiter != nullptr) {
+      UmaMemorySnapshot snap = uma_arbiter->snapshot();
+      if (has_pressure(snap)) {
+        (void)uma_arbiter->reclaim_warm(need_bytes, /*async_allowed=*/false);
+        snap = uma_arbiter->snapshot();
+      }
+      if (has_pressure(snap)) {
+        std::uint64_t shortfall = 0ULL;
+        if (const auto avail = available_headroom(snap);
+            avail.has_value() && *avail < need_bytes) {
+          shortfall = need_bytes - *avail;
+        } else if (configured_memory_budget_bytes > 0ULL) {
+          const std::uint64_t cur_ctx = context.context_allocated_bytes();
+          const std::uint64_t req_tot = cur_ctx + need_bytes;
+          shortfall = (req_tot > configured_memory_budget_bytes)
+                          ? (req_tot - configured_memory_budget_bytes)
+                          : reserve;
+        } else {
+          shortfall = need_bytes;
+        }
+        bool ple_resident = false;
+        std::uint64_t ple_res_bytes = 0ULL;
+        if (config.is_qwen4_exp) {
+          for (const auto &layer : layers.layers()) {
+            if (!layer.ple) continue;
+            const auto &table = *layer.ple;
+            const MaterializedModel &ple_w =
+                table.from_external_engram ? engram_external_weights : weights;
+            if (ple_w.valid() &&
+                ple_w.has_object(table.shards.front().object_id)) {
+              ple_resident = true;
+              ple_res_bytes +=
+                  table.shards.back().end_row * table.row_bytes();
+            }
+          }
+        }
+        const bool rec_mmap = ple_resident && ple_res_bytes >= shortfall;
+        auto procs = sample_top_external_memory_processes(
+            3U, uma_arbiter->tracked_pids());
+        const double short_gib = double(shortfall) / double(1ULL << 30);
+        char buf[256];
+        std::snprintf(
+            buf, sizeof(buf),
+            "Insufficient UMA headroom to expand slot (shortfall %.2f GiB)%s",
+            short_gib,
+            rec_mmap ? "; consider switching PLE residency to mmap" : "");
+        if (out_shortfall) *out_shortfall = shortfall;
+        if (out_recommend_mmap) *out_recommend_mmap = rec_mmap;
+        if (out_procs) *out_procs = procs;
+        if (out_warning) *out_warning = buf;
+        {
+          std::scoped_lock lk(slot_builder_mutex);
+          slot_memory_capped = true;
+          slot_shortfall_bytes = shortfall;
+          slot_recommend_mmap_ple = rec_mmap;
+          top_external_processes = std::move(procs);
+          slot_capacity_warning = buf;
+          last_cap_probe_at = std::chrono::steady_clock::now();
+        }
+        return false;
+      }
+    }
+    {
+      std::scoped_lock lk(slot_builder_mutex);
+      slot_memory_capped = false;
+      slot_shortfall_bytes = 0ULL;
+      slot_recommend_mmap_ple = false;
+      slot_capacity_warning.clear();
+      top_external_processes.clear();
+    }
+    return true;
+  }
+  void slot_builder_worker_loop() {
+    for (;;) {
+      std::size_t pick = 0U;
+      {
+        std::unique_lock lk(slot_builder_mutex);
+        slot_builder_cv.wait(lk, [this] {
+          if (slot_builder_stop.load(std::memory_order_acquire)) {
+            return true;
+          }
+          if (slot_memory_capped) {
+            return false;
+          }
+          const std::size_t limit =
+              std::min(desired_total_slots, slot_states.size());
+          std::size_t inflight = 0U;
+          for (std::size_t s = 1U; s < slot_states.size(); ++s) {
+            if (slot_states[s] == SlotBuildState::Building) {
+              ++inflight;
+            }
+          }
+          if (!pso_primed && inflight >= 1U) {
+            return false;
+          }
+          for (std::size_t s = 1U; s < limit; ++s) {
+            if (slot_states[s] == SlotBuildState::Unbuilt) {
+              return true;
+            }
+          }
+          return false;
+        });
+        if (slot_builder_stop.load(std::memory_order_acquire)) {
+          return;
+        }
+        const std::size_t limit =
+            std::min(desired_total_slots, slot_states.size());
+        for (std::size_t s = 1U; s < limit; ++s) {
+          if (slot_states[s] == SlotBuildState::Unbuilt) {
+            pick = s;
+            slot_states[s] = SlotBuildState::Building;
+            break;
+          }
+        }
+      }
+      if (pick == 0U) {
+        continue;
+      }
+      if (!check_headroom_for_extra_slot()) {
+        std::function<void()> cb;
+        {
+          std::scoped_lock lk(slot_builder_mutex);
+          if (pick < slot_states.size() &&
+              slot_states[pick] == SlotBuildState::Building) {
+            slot_states[pick] = SlotBuildState::Unbuilt;
+          }
+          cb = slot_ready_cb;
+        }
+        if (cb) cb();
+        continue;
+      }
+      ExtraSlot local_slot;
+      const std::uint64_t before_ctx = context.context_allocated_bytes();
+      bool ok = false;
+      try {
+        build_extra_slot_into(local_slot, pick);
+        ok = (local_slot.program != nullptr);
+      } catch (const std::exception &ex) {
+        const std::uint64_t est = estimate_extra_slot_bytes();
+        std::fprintf(stderr,
+                     "[miv][slot_builder] slot %zu build exception: %s\n",
+                     pick, ex.what());
+        std::scoped_lock lk(slot_builder_mutex);
+        slot_memory_capped = true;
+        slot_shortfall_bytes = est;
+        slot_capacity_warning =
+            std::string("Secondary slot build failed: ") + ex.what();
+        last_cap_probe_at = std::chrono::steady_clock::now();
+      } catch (...) {
+        const std::uint64_t est = estimate_extra_slot_bytes();
+        std::fprintf(stderr,
+                     "[miv][slot_builder] slot %zu build unknown exception\n",
+                     pick);
+        std::scoped_lock lk(slot_builder_mutex);
+        slot_memory_capped = true;
+        slot_shortfall_bytes = est;
+        slot_capacity_warning = "Secondary slot build failed: unknown error";
+        last_cap_probe_at = std::chrono::steady_clock::now();
+      }
+      const std::uint64_t after_ctx = context.context_allocated_bytes();
+      std::function<void()> cb;
+      {
+        std::scoped_lock lk(slot_builder_mutex);
+        if (ok && (pick - 1U) < staged_extra_slots.size()) {
+          staged_extra_slots[pick - 1U] = std::move(local_slot);
+          slot_states[pick] = SlotBuildState::Staged;
+          if (after_ctx > before_ctx) {
+            per_extra_slot_bytes = after_ctx - before_ctx;
+          }
+          if (pick == 1U) {
+            pso_primed = true;
+          }
+          has_staged_slots.store(true, std::memory_order_release);
+          cb = slot_ready_cb;
+        } else {
+          if (pick < slot_states.size() &&
+              slot_states[pick] == SlotBuildState::Building) {
+            slot_states[pick] = SlotBuildState::Unbuilt;
+          }
+          cb = slot_ready_cb;
+        }
+      }
+      slot_builder_cv.notify_all();
+      if (cb) {
+        cb();
+      }
+    }
+  }
+  void ensure_slot_builder_threads_started_locked() {
+    if (slot_builder_stop.load(std::memory_order_acquire) ||
+        slot_states.size() <= 1U || !slot_builder_threads.empty()) {
+      return;
+    }
+    const std::size_t n_threads =
+        std::min<std::size_t>(2U, slot_states.size() - 1U);
+    slot_builder_threads.reserve(n_threads);
+    for (std::size_t i = 0; i < n_threads; ++i) {
+      slot_builder_threads.emplace_back([this] { slot_builder_worker_loop(); });
+    }
+  }
+  void stop_slot_builder() noexcept {
+    slot_builder_stop.store(true, std::memory_order_release);
+    slot_builder_cv.notify_all();
+    std::vector<std::thread> to_join;
+    {
+      std::scoped_lock lk(slot_builder_mutex);
+      to_join.swap(slot_builder_threads);
+    }
+    for (auto &t : to_join) {
+      if (t.joinable()) {
+        t.join();
+      }
+    }
+    std::vector<ExtraSlot> staged_discard;
+    {
+      std::scoped_lock lk(slot_builder_mutex);
+      staged_discard.swap(staged_extra_slots);
+    }
+    staged_discard.clear();
+  }
+  [[nodiscard]] std::size_t ready_slot_capacity() const noexcept {
+    std::scoped_lock lk(slot_builder_mutex);
+    std::size_t n = 0U;
+    for (const auto st : slot_states) {
+      if (st == SlotBuildState::Ready) {
+        ++n;
+      }
+    }
+    return std::max<std::size_t>(1U, n);
+  }
+  void request_slot_expansion(std::size_t target_slots,
+                              bool force_clear_cap = false) {
+    if (slot_states.size() <= 1U) {
+      return;
+    }
+    ensure_kv_awake_on_start();
+    const std::size_t clamped = std::clamp<std::size_t>(
+        target_slots == 0U ? slot_states.size() : target_slots, 1U,
+        slot_states.size());
+    {
+      std::scoped_lock lk(slot_builder_mutex);
+      if (clamped > desired_total_slots) {
+        desired_total_slots = clamped;
+      }
+      if (slot_memory_capped) {
+        const auto now = std::chrono::steady_clock::now();
+        if (force_clear_cap ||
+            now - last_cap_probe_at >= std::chrono::seconds(10)) {
+          slot_memory_capped = false;
+        }
+      }
+      ensure_slot_builder_threads_started_locked();
+    }
+    slot_builder_cv.notify_all();
+  }
+  std::size_t commit_staged_slots_on_owner() {
+    const std::uint64_t pending_shrink =
+        pending_off_owner_slot_shrink_bytes.exchange(0ULL,
+                                                     std::memory_order_acq_rel);
+    if (pending_shrink > 0ULL) {
+      (void)shrink_idle_secondary_slots_on_owner(pending_shrink);
+    }
+    if (!has_staged_slots.load(std::memory_order_acquire)) {
+      return 0U;
+    }
+    std::vector<std::pair<std::size_t, ExtraSlot>> committed;
+    {
+      std::scoped_lock lk(slot_builder_mutex);
+      for (std::size_t s = 1U; s < slot_states.size(); ++s) {
+        if (slot_states[s] == SlotBuildState::Staged &&
+            (s - 1U) < staged_extra_slots.size() &&
+            staged_extra_slots[s - 1U].program != nullptr) {
+          committed.emplace_back(s, std::move(staged_extra_slots[s - 1U]));
+          staged_extra_slots[s - 1U] = {};
+          slot_states[s] = SlotBuildState::Ready;
+        }
+      }
+      has_staged_slots.store(false, std::memory_order_release);
+    }
+    if (committed.empty()) {
+      return 0U;
+    }
+    std::scoped_lock init_lock(slot_init_mutex);
+    for (auto &[s, es] : committed) {
+      extra_slots.at(s - 1U) = std::move(es);
+      auto &slot = extra_slots.at(s - 1U);
+      if (slot.program) {
+        slot.program->bind_execution_identity(execution_identity);
+        if (lazy_slot_cfg.prime_prefix_leases) {
+          if (auto *pool = slot.program->kv_page_pool()) {
+            (void)pool->prime_prefix_lease_storage(
+                lazy_slot_cfg.prime_lease_count);
+          }
+        }
+        if (bypass_lora != nullptr) {
+          lora_buffer_bytes += slot.program->lora_scratch_bytes();
+        }
+      }
+      if (slot_speculative &&
+          context.capabilities().profile.compute_icb_eligible &&
+          std::filesystem::is_regular_file(
+              slot_draft_libraries / "omlx_m5_dflash_forward.metallib")) {
+        if (slot_spec_bridges.size() < occupied.size()) {
+          slot_spec_bridges.resize(occupied.size());
+        }
+        init_slot_spec_bridge_locked(s);
+      }
+    }
+    // Hoist batch sampler rebuild once per commit wave.
+    refresh_batch_samplers_locked();
+    refresh_live_rigid_uma_bytes();
+    recompute_effective_uma_gauges();
+    refresh_slot_kv_uma_accounting();
+    return committed.size();
+  }
+  SlotControlReport shrink_idle_secondary_slots_on_owner(
+      std::uint64_t target_free_bytes) {
+    SlotControlReport rep;
+    rep.action = "shrink_idle";
+    rep.configured_max_concurrency = std::int32_t(occupied.size());
+    const std::uint64_t before_alloc = context.context_allocated_bytes();
+    {
+      std::scoped_lock lk(slot_builder_mutex);
+      std::size_t active_n = 1U;
+      for (std::size_t s = 1U; s < occupied.size(); ++s) {
+        if (occupied[s]) {
+          ++active_n;
+        }
+      }
+      desired_total_slots = std::min(desired_total_slots, active_n);
+    }
+    std::int32_t shrunk = 0;
+    std::vector<ExtraSlot> to_destroy;
+    {
+      std::scoped_lock init_lock(slot_init_mutex);
+      std::scoped_lock occ_lock(uma_reclaim_mutex);
+      for (std::size_t s = occupied.size(); s > 1U; --s) {
+        const std::size_t idx = s - 1U;
+        if (occupied[idx] || !slot_initialized(idx)) {
+          continue;
+        }
+        if (idx < slot_actkv_managers.size() &&
+            slot_actkv_managers[idx] != nullptr) {
+          harvest_cold_page_writes(idx, /*wait_all=*/true);
+          std::scoped_lock cold_lock(kv_accel_cold_mutex);
+          slot_actkv_managers[idx]->reset();
+        }
+        program_at(idx).reset();
+        if (idx < slot_dflash_prefix.size()) {
+          slot_dflash_prefix[idx] = {};
+        }
+        if (idx < slot_mtp_post_frontier.size()) {
+          slot_mtp_think_frontier[idx].clear();
+          slot_mtp_post_frontier[idx].clear();
+        }
+        if (idx < slot_rolling_think_anchor_ids.size()) {
+          slot_rolling_think_anchor_ids[idx] = 0ULL;
+          slot_rolling_post_ids[idx] = 0ULL;
+        }
+        if (idx < slot_spec_bridges.size()) {
+          slot_spec_bridges[idx].reset();
+        }
+        if (idx < slot_tree_bridges.size()) {
+          slot_tree_bridges[idx].reset();
+        }
+        if (bypass_lora != nullptr && extra_slots[idx - 1U].program) {
+          const std::uint64_t sb =
+              extra_slots[idx - 1U].program->lora_scratch_bytes();
+          lora_buffer_bytes =
+              (lora_buffer_bytes > sb) ? (lora_buffer_bytes - sb) : 0ULL;
+        }
+        to_destroy.push_back(std::move(extra_slots[idx - 1U]));
+        extra_slots[idx - 1U] = {};
+        {
+          std::scoped_lock lk(slot_builder_mutex);
+          if (idx < slot_states.size()) {
+            slot_states[idx] = SlotBuildState::Unbuilt;
+          }
+        }
+        ++shrunk;
+        if (target_free_bytes > 0ULL) {
+          // Release current slot immediately to measure exact freed bytes.
+          to_destroy.clear();
+          const std::uint64_t now_alloc = context.context_allocated_bytes();
+          if (before_alloc > now_alloc &&
+              (before_alloc - now_alloc) >= target_free_bytes) {
+            break;
+          }
+        }
+      }
+      to_destroy.clear();
+      if (shrunk > 0) {
+        refresh_batch_samplers_locked();
+        refresh_live_rigid_uma_bytes();
+        recompute_effective_uma_gauges();
+        refresh_slot_kv_uma_accounting();
+      }
+    }
+    const std::uint64_t after_alloc = context.context_allocated_bytes();
+    rep.slots_changed = shrunk;
+    rep.freed_bytes = (before_alloc > after_alloc) ? (before_alloc - after_alloc) : 0ULL;
+    rep.resident_bytes = after_alloc;
+    if (rep.freed_bytes > 0ULL && uma_arbiter != nullptr) {
+      uma_arbiter->record_memory_release(rep.freed_bytes);
+    }
+    {
+      std::scoped_lock lk(slot_builder_mutex);
+      std::int32_t ready_n = 0;
+      std::int32_t building_n = 0;
+      for (const auto st : slot_states) {
+        if (st == SlotBuildState::Ready) ++ready_n;
+        else if (st == SlotBuildState::Building || st == SlotBuildState::Staged) ++building_n;
+      }
+      rep.ready_slots = std::max<std::int32_t>(1, ready_n);
+      rep.building_slots = building_n;
+      rep.memory_capped = slot_memory_capped;
+      rep.shortfall_bytes = slot_shortfall_bytes;
+      rep.warning = slot_capacity_warning;
+      rep.recommend_mmap_ple = slot_recommend_mmap_ple;
+      rep.top_external_processes = top_external_processes;
+    }
+    return rep;
+  }
+  SlotControlReport expand_slots_to_budget_on_owner(std::size_t target_slots) {
+    SlotControlReport rep;
+    rep.action = "expand";
+    rep.configured_max_concurrency = std::int32_t(occupied.size());
+    const std::size_t desired =
+        std::clamp<std::size_t>(
+            target_slots == 0U ? occupied.size() : target_slots, 1U,
+            std::max<std::size_t>(1U, occupied.size()));
+    const std::size_t cur_ready = ready_slot_capacity();
+    if (desired > cur_ready &&
+        check_headroom_for_extra_slot(&rep.shortfall_bytes,
+                                      &rep.recommend_mmap_ple,
+                                      &rep.top_external_processes,
+                                      &rep.warning)) {
+      request_slot_expansion(desired, /*force_clear_cap=*/true);
+    }
+    rep.resident_bytes = context.context_allocated_bytes();
+    {
+      std::scoped_lock lk(slot_builder_mutex);
+      std::int32_t ready_n = 0;
+      std::int32_t building_n = 0;
+      for (const auto st : slot_states) {
+        if (st == SlotBuildState::Ready) ++ready_n;
+        else if (st == SlotBuildState::Building || st == SlotBuildState::Staged) ++building_n;
+      }
+      if (!slot_memory_capped && desired > std::size_t(ready_n) &&
+          building_n == 0) {
+        building_n = std::int32_t(desired - std::size_t(ready_n));
+      }
+      rep.ready_slots = std::max<std::int32_t>(1, ready_n);
+      rep.building_slots = building_n;
+      rep.memory_capped = slot_memory_capped;
+      if (rep.shortfall_bytes == 0ULL) rep.shortfall_bytes = slot_shortfall_bytes;
+      if (rep.warning.empty()) rep.warning = slot_capacity_warning;
+      if (!rep.recommend_mmap_ple) rep.recommend_mmap_ple = slot_recommend_mmap_ple;
+      if (rep.top_external_processes.empty()) {
+        rep.top_external_processes = top_external_processes;
+      }
+    }
+    return rep;
+  }
   void ensure_slot_initialized(std::size_t index) {
     if (index == 0U || slot_initialized(index)) {
       return;
@@ -4865,6 +5447,7 @@ public:
     }
     try {
       ensure_kv_awake_on_start();
+      const std::uint64_t before_ctx = context.context_allocated_bytes();
       init_secondary_slot_core_locked(index);
       auto &slot = extra_slots.at(index - 1U);
       if (slot.program) {
@@ -4887,10 +5470,19 @@ public:
           slot_spec_bridges.resize(occupied.size());
         }
         init_slot_spec_bridge_locked(index);
-        if (slot_tree_bridges.size() < occupied.size()) {
-          slot_tree_bridges.resize(occupied.size());
+      }
+      const std::uint64_t after_ctx = context.context_allocated_bytes();
+      {
+        std::scoped_lock lk(slot_builder_mutex);
+        if (index < slot_states.size()) {
+          slot_states[index] = SlotBuildState::Ready;
         }
-        (void)init_slot_tree_bridge_locked(index);
+        if (after_ctx > before_ctx) {
+          per_extra_slot_bytes = after_ctx - before_ctx;
+        }
+        if (index == 1U) {
+          pso_primed = true;
+        }
       }
       refresh_batch_samplers_locked();
       refresh_live_rigid_uma_bytes();
@@ -5159,6 +5751,7 @@ public:
   }
 
   ~NativeQwenState() {
+    stop_slot_builder();
     if (dump_uma_breakdown_enabled()) {
       const double to_gib = 1.0 / double(1ULL << 30);
       const std::uint64_t ca = context.context_allocated_bytes();
@@ -5995,6 +6588,27 @@ public:
         recompute_effective_uma_gauges();
       }
     }
+    if (freed_total < target_bytes) {
+      const std::uint64_t rem_slots = target_bytes - freed_total;
+      if (is_on_owner_thread()) {
+        const auto rep = shrink_idle_secondary_slots_on_owner(rem_slots);
+        freed_total += rep.freed_bytes;
+      } else {
+        std::uint64_t cur =
+            pending_off_owner_slot_shrink_bytes.load(std::memory_order_relaxed);
+        while (cur < rem_slots &&
+               !pending_off_owner_slot_shrink_bytes.compare_exchange_weak(
+                   cur, rem_slots, std::memory_order_release,
+                   std::memory_order_relaxed)) {
+        }
+        std::function<void()> cb;
+        {
+          std::scoped_lock lk(slot_builder_mutex);
+          cb = slot_ready_cb;
+        }
+        if (cb) cb();
+      }
+    }
     if (freed_total >= target_bytes || !kv_accel_resolution.p1_actkv_enabled) {
       return freed_total;
     }
@@ -6252,6 +6866,25 @@ private:
   mutable std::mutex slot_init_mutex;
   std::atomic<bool> external_gpu_contended{false};
   std::vector<ExtraSlot> extra_slots;
+  mutable std::mutex slot_builder_mutex;
+  std::condition_variable slot_builder_cv;
+  std::atomic<bool> has_staged_slots{false};
+  std::atomic<bool> slot_builder_stop{false};
+  std::atomic<std::uint64_t> pending_off_owner_slot_shrink_bytes{0ULL};
+  std::vector<SlotBuildState> slot_states;
+  std::vector<ExtraSlot> staged_extra_slots;
+  std::size_t desired_total_slots = 1U;
+  bool pso_primed = false;
+  std::uint64_t configured_memory_budget_bytes = 0ULL;
+  bool slot_memory_capped = false;
+  std::uint64_t slot_shortfall_bytes = 0ULL;
+  std::uint64_t per_extra_slot_bytes = 0ULL;
+  std::string slot_capacity_warning;
+  bool slot_recommend_mmap_ple = false;
+  std::vector<ExternalMemoryProcess> top_external_processes;
+  std::chrono::steady_clock::time_point last_cap_probe_at{};
+  std::function<void()> slot_ready_cb;
+  std::vector<std::thread> slot_builder_threads;
   struct SlotMtpFrontierSnapshot {
     std::vector<std::uint32_t> tokens;
     std::vector<std::byte> pending_trunk;
@@ -12327,6 +12960,9 @@ private:
         (program().kv_page_pool() != nullptr)
             ? program().kv_page_pool()->capacity_tokens()
             : max_context_u32;
+    if (owner_.active_occupied_count() == 1U && slot_ >= 1U) {
+      owner_.ensure_slot_tree_ready_on_owner(slot_);
+    }
     auto *tree_bridge = this->tree_bridge();
     const bool is_q4_tree = (tree_bridge != nullptr && tree_bridge->is_q4_tree);
     const std::uint32_t max_pos_headroom =
@@ -14526,7 +15162,11 @@ NativeBackend::NativeBackend(const LoadOptions &options) : options_(options) {
   }
 }
 
-NativeBackend::~NativeBackend() = default;
+NativeBackend::~NativeBackend() {
+  if (ar_program_) {
+    ar_program_->stop_slot_builder();
+  }
+}
 
 void NativeBackend::bind_owner(std::thread::id owner) {
   if (owner_.has_value() && *owner_ != owner) {
@@ -14589,6 +15229,7 @@ ExecutionResult NativeBackend::execute(std::uint64_t /*request_id*/,
     return {.kind = EventKind::aborted, .finish_reason = "cancelled"};
 
   auto &owner = *ar_program_;
+  (void)owner.commit_staged_slots_on_owner();
   owner.ensure_kv_awake_on_start();
   {
     std::scoped_lock occ_lock(owner.uma_reclaim_mutex);
@@ -14741,7 +15382,7 @@ NativeBackend::start(SubmitRequest request,
       for (std::size_t s = 0; s < num_slots; ++s) {
         if (owner.occupied[s])
           continue;
-        if (slot_hash_at(s) == session_hash &&
+        if (owner.slot_initialized(s) && slot_hash_at(s) == session_hash &&
             slot_role_at(s) == SessionStreamRole::MainInteractive &&
             slot_tick_at(s) >= best_tick) {
           best_tick = slot_tick_at(s);
@@ -14751,6 +15392,7 @@ NativeBackend::start(SubmitRequest request,
     }
     if (slot >= num_slots && preferred_slot.has_value() &&
         *preferred_slot < num_slots && !owner.occupied[*preferred_slot] &&
+        owner.slot_initialized(*preferred_slot) &&
         (*preferred_slot == 0U ||
          slot_role_at(*preferred_slot) == SessionStreamRole::MainInteractive)) {
       slot = *preferred_slot;
@@ -14774,35 +15416,44 @@ NativeBackend::start(SubmitRequest request,
     }
     if (slot >= num_slots) {
       std::uint64_t oldest_aux_tick = UINT64_MAX;
-      std::size_t aux_slot = num_slots;
+      std::size_t init_aux_slot = num_slots;
       std::uint64_t oldest_cold_tick = UINT64_MAX;
-      std::size_t cold_slot = num_slots;
+      std::size_t init_cold_slot = num_slots;
       std::uint64_t oldest_any_tick = UINT64_MAX;
-      std::size_t any_slot = num_slots;
+      std::size_t init_any_slot = num_slots;
+      std::size_t uninit_slot = num_slots;
       for (std::size_t s = 0; s < num_slots; ++s) {
         if (owner.occupied[s])
           continue;
+        if (!owner.slot_initialized(s)) {
+          if (uninit_slot == num_slots) {
+            uninit_slot = s;
+          }
+          continue;
+        }
         const std::uint64_t tick = slot_tick_at(s);
         if (slot_role_at(s) != SessionStreamRole::MainInteractive &&
             tick < oldest_aux_tick) {
           oldest_aux_tick = tick;
-          aux_slot = s;
+          init_aux_slot = s;
         }
         if (slot_cold_frontier(s) && tick < oldest_cold_tick) {
           oldest_cold_tick = tick;
-          cold_slot = s;
+          init_cold_slot = s;
         }
         if (tick < oldest_any_tick) {
           oldest_any_tick = tick;
-          any_slot = s;
+          init_any_slot = s;
         }
       }
-      if (aux_slot < num_slots) {
-        slot = aux_slot;
-      } else if (cold_slot < num_slots) {
-        slot = cold_slot;
+      if (init_aux_slot < num_slots) {
+        slot = init_aux_slot;
+      } else if (init_cold_slot < num_slots) {
+        slot = init_cold_slot;
+      } else if (init_any_slot < num_slots) {
+        slot = init_any_slot;
       } else {
-        slot = any_slot;
+        slot = uninit_slot;
       }
     }
   } else {
@@ -14818,7 +15469,8 @@ NativeBackend::start(SubmitRequest request,
       for (std::size_t s = num_slots; s-- > 1U;) {
         if (owner.occupied[s])
           continue;
-        if (slot_hash_at(s) == session_hash && slot_role_at(s) == req_role &&
+        if (owner.slot_initialized(s) && slot_hash_at(s) == session_hash &&
+            slot_role_at(s) == req_role &&
             slot_tick_at(s) >= best_tick) {
           best_tick = slot_tick_at(s);
           slot = s;
@@ -14862,10 +15514,13 @@ NativeBackend::start(SubmitRequest request,
       }
       if (init_non_main_slot < num_slots) {
         slot = init_non_main_slot;
-      } else if (uninit_non_main_slot < num_slots) {
-        slot = uninit_non_main_slot;
       } else if (any_init_secondary_slot < num_slots) {
         slot = any_init_secondary_slot;
+      } else if (num_slots > 0U && !owner.occupied[0U] &&
+                 owner.slot_initialized(0U)) {
+        slot = 0U;
+      } else if (uninit_non_main_slot < num_slots) {
+        slot = uninit_non_main_slot;
       } else {
         slot = any_uninit_secondary_slot;
       }
@@ -17847,6 +18502,29 @@ void NativeBackend::populate_stats(StatsReport &stats) const {
     stats.vision_feature_cache_budget_bytes =
         ar_program_->vision_engine != nullptr ? vsnap.budget_bytes : 0ULL;
     stats.vision_feature_cache_entries = vsnap.entries;
+    {
+      std::scoped_lock slk(ar_program_->slot_builder_mutex);
+      stats.configured_max_concurrency =
+          std::int32_t(std::max<std::size_t>(1U, ar_program_->slot_states.size()));
+      std::int32_t ready_n = 0;
+      std::int32_t building_n = 0;
+      for (const auto st : ar_program_->slot_states) {
+        if (st == NativeQwenState::SlotBuildState::Ready) {
+          ++ready_n;
+        } else if (st == NativeQwenState::SlotBuildState::Building ||
+                   st == NativeQwenState::SlotBuildState::Staged) {
+          ++building_n;
+        }
+      }
+      stats.ready_slots = std::max<std::int32_t>(1, ready_n);
+      stats.building_slots = building_n;
+      stats.slot_memory_capped = ar_program_->slot_memory_capped;
+      stats.slot_shortfall_bytes = ar_program_->slot_shortfall_bytes;
+      stats.per_extra_slot_bytes = ar_program_->per_extra_slot_bytes;
+      stats.slot_capacity_warning = ar_program_->slot_capacity_warning;
+      stats.slot_recommend_mmap_ple = ar_program_->slot_recommend_mmap_ple;
+      stats.top_external_processes = ar_program_->top_external_processes;
+    }
   }
 }
 
@@ -17966,6 +18644,16 @@ TrimCacheReport NativeBackend::trim_cache(std::uint64_t target_free_bytes) {
       }
     }
 
+    // Shrink unoccupied idle secondary slots before hibernating primary slot 0 KV arena.
+    const std::uint64_t pre_hib_alloc = owner.context.context_allocated_bytes();
+    const std::uint64_t pre_hib_freed =
+        (before_alloc > pre_hib_alloc) ? (before_alloc - pre_hib_alloc) : 0ULL;
+    if (std::max(pre_hib_freed, freed_cached) < target_free_bytes) {
+      const std::uint64_t need_slots =
+          target_free_bytes - std::max(pre_hib_freed, freed_cached);
+      const auto slot_rep = owner.shrink_idle_secondary_slots_on_owner(need_slots);
+      freed_cached += slot_rep.freed_bytes;
+    }
     // Module F.3 Idle KV/UMA Hibernation: when all slots are idle and more UMA
     // must be reclaimed (e.g. UMA pressure or ?hibernate=true), spill remaining
     // leaf/pinned checkpoints to NVMe, reset idle slots, trim pooled GDN slabs,
@@ -18287,6 +18975,45 @@ void NativeBackend::set_scheduler_hint(const SchedulerHint &hint) {
         hint.gpu_contended || hint.active_models > 1U,
         std::memory_order_release);
   }
+}
+
+void NativeBackend::set_slot_ready_callback(std::function<void()> cb) {
+  if (ar_program_) {
+    std::scoped_lock lk(ar_program_->slot_builder_mutex);
+    ar_program_->slot_ready_cb = std::move(cb);
+  }
+}
+
+std::size_t NativeBackend::ready_slot_capacity() const {
+  return ar_program_ ? ar_program_->ready_slot_capacity() : 1U;
+}
+
+std::size_t NativeBackend::commit_staged_slots_on_owner() {
+  assert_owner();
+  return ar_program_ ? ar_program_->commit_staged_slots_on_owner() : 0U;
+}
+
+void NativeBackend::request_slot_expansion(std::size_t desired_total_slots) {
+  assert_owner();
+  if (ar_program_) {
+    ar_program_->request_slot_expansion(desired_total_slots);
+  }
+}
+
+SlotControlReport NativeBackend::shrink_idle_secondary_slots(
+    std::uint64_t target_free_bytes) {
+  assert_owner();
+  return ar_program_
+             ? ar_program_->shrink_idle_secondary_slots_on_owner(
+                   target_free_bytes)
+             : SlotControlReport{};
+}
+
+SlotControlReport NativeBackend::expand_slots_to_budget(
+    std::size_t target_slots) {
+  assert_owner();
+  return ar_program_ ? ar_program_->expand_slots_to_budget_on_owner(target_slots)
+                     : SlotControlReport{};
 }
 
 bool NativeBackend::reload_lora(const std::string &lora_adapter,

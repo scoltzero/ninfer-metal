@@ -134,6 +134,13 @@ public:
     check_kv_accel_config(load_options_kv_accel_config(load_options_));
     check_rope_scaling_config(load_options_rope_scaling_config(load_options_));
     static_cast<void>(detail::resolve_spec_search_mode(load_options_));
+    backend_->set_slot_ready_callback([this] {
+      {
+        std::lock_guard lock(request_mutex_);
+        ++slot_ready_seq_;
+      }
+      request_cv_.notify_all();
+    });
     worker_ = std::thread([this] { worker_loop(); });
   }
 
@@ -377,6 +384,10 @@ public:
     };
     result.max_context = load_options_.max_context;
     result.max_concurrency = load_options_.max_concurrency;
+    result.configured_max_concurrency = load_options_.max_concurrency;
+    result.ready_slots = static_cast<std::int32_t>(std::min<std::size_t>(
+        std::size_t(load_options_.max_concurrency),
+        std::max<std::size_t>(1U, backend_->ready_slot_capacity())));
     result.kv_dtype = load_options_.kv_dtype;
     result.sampling_contract_id = load_options_.sampling_contract;
     populate_prefill_config_stats(load_options_, result);
@@ -505,6 +516,44 @@ public:
     return future.get();
   }
 
+  SlotControlReport shrink_idle_secondary_slots(std::uint64_t target_free_bytes) {
+    if (worker_done_.load(std::memory_order_acquire)) {
+      return {};
+    }
+    std::future<SlotControlReport> future;
+    {
+      std::lock_guard lock(request_mutex_);
+      if (!accepting_ || stop_requested_ ||
+          worker_done_.load(std::memory_order_acquire)) {
+        return {};
+      }
+      PendingSlotShrink pending{.target_free_bytes = target_free_bytes};
+      future = pending.promise.get_future();
+      slot_shrink_queue_.push_back(std::move(pending));
+    }
+    request_cv_.notify_all();
+    return future.get();
+  }
+
+  SlotControlReport expand_slots_to_budget(std::size_t target_slots) {
+    if (worker_done_.load(std::memory_order_acquire)) {
+      return {};
+    }
+    std::future<SlotControlReport> future;
+    {
+      std::lock_guard lock(request_mutex_);
+      if (!accepting_ || stop_requested_ ||
+          worker_done_.load(std::memory_order_acquire)) {
+        return {};
+      }
+      PendingSlotExpand pending{.target_slots = target_slots};
+      future = pending.promise.get_future();
+      slot_expand_queue_.push_back(std::move(pending));
+    }
+    request_cv_.notify_all();
+    return future.get();
+  }
+
   TrimCacheReport clear_vision_cache() {
     if (worker_done_.load(std::memory_order_acquire)) {
       return {};
@@ -540,6 +589,9 @@ public:
     if (worker_.joinable()) {
       worker_.join();
     }
+    if (backend_ != nullptr) {
+      backend_->set_slot_ready_callback({});
+    }
   }
 
 private:
@@ -571,6 +623,16 @@ private:
     std::string lora_adapter;
     std::string lora_mode;
     std::promise<std::pair<bool, std::string>> promise;
+  };
+
+  struct PendingSlotShrink {
+    std::uint64_t target_free_bytes = 0;
+    std::promise<SlotControlReport> promise;
+  };
+
+  struct PendingSlotExpand {
+    std::size_t target_slots = 0;
+    std::promise<SlotControlReport> promise;
   };
 
   void process_pending_reaps() {
@@ -606,16 +668,21 @@ private:
     std::deque<PendingHotClear> local_hot_clears;
     std::deque<PendingVisionClear> local_vision_clears;
     std::deque<PendingLoraReload> local_reloads;
+    std::deque<PendingSlotShrink> local_slot_shrinks;
+    std::deque<PendingSlotExpand> local_slot_expands;
     {
       std::lock_guard lock(request_mutex_);
       if (trim_queue_.empty() && hot_clear_queue_.empty() &&
-          vision_clear_queue_.empty() && lora_reload_queue_.empty()) {
+          vision_clear_queue_.empty() && lora_reload_queue_.empty() &&
+          slot_shrink_queue_.empty() && slot_expand_queue_.empty()) {
         return;
       }
       local.swap(trim_queue_);
       local_hot_clears.swap(hot_clear_queue_);
       local_vision_clears.swap(vision_clear_queue_);
       local_reloads.swap(lora_reload_queue_);
+      local_slot_shrinks.swap(slot_shrink_queue_);
+      local_slot_expands.swap(slot_expand_queue_);
     }
     for (auto &item : local) {
       try {
@@ -650,6 +717,22 @@ private:
         item.promise.set_value({false, "unknown LoRA reload failure"});
       }
     }
+    for (auto &item : local_slot_shrinks) {
+      try {
+        item.promise.set_value(
+            backend_->shrink_idle_secondary_slots(item.target_free_bytes));
+      } catch (...) {
+        item.promise.set_value(SlotControlReport{});
+      }
+    }
+    for (auto &item : local_slot_expands) {
+      try {
+        item.promise.set_value(
+            backend_->expand_slots_to_budget(item.target_slots));
+      } catch (...) {
+        item.promise.set_value(SlotControlReport{});
+      }
+    }
   }
 
   void fail_pending_trims() {
@@ -659,6 +742,8 @@ private:
     std::deque<PendingReap> local_reaps;
     std::deque<PendingColdClear> local_clears;
     std::deque<PendingLoraReload> local_reloads;
+    std::deque<PendingSlotShrink> local_slot_shrinks;
+    std::deque<PendingSlotExpand> local_slot_expands;
     {
       std::lock_guard lock(request_mutex_);
       local.swap(trim_queue_);
@@ -667,6 +752,8 @@ private:
       local_reaps.swap(reap_queue_);
       local_clears.swap(cold_clear_queue_);
       local_reloads.swap(lora_reload_queue_);
+      local_slot_shrinks.swap(slot_shrink_queue_);
+      local_slot_expands.swap(slot_expand_queue_);
     }
     for (auto &item : local) {
       item.promise.set_value(TrimCacheReport{});
@@ -685,6 +772,12 @@ private:
     }
     for (auto &item : local_reloads) {
       item.promise.set_value({false, "engine is shut down"});
+    }
+    for (auto &item : local_slot_shrinks) {
+      item.promise.set_value(SlotControlReport{});
+    }
+    for (auto &item : local_slot_expands) {
+      item.promise.set_value(SlotControlReport{});
     }
   }
 
@@ -817,9 +910,15 @@ private:
                item.uncached_tokens < item.request.prompt_tokens.size();
       });
     };
+    std::uint64_t seen_slot_ready_seq = 0;
     for (;;) {
       process_pending_reaps();
       process_pending_trims();
+      {
+        std::lock_guard lock(request_mutex_);
+        seen_slot_ready_seq = slot_ready_seq_;
+      }
+      (void)backend_->commit_staged_slots_on_owner();
       // Step 0: Reap hard-aborted tasks in `ready` before admitting queued
       // requests so superseded/cancelled turns immediately free their physical
       // KV/GDN slot and concurrency budget instead of overlapping with their
@@ -840,17 +939,25 @@ private:
           ready.push_back(std::move(current));
         }
       }
-      while (ready.size() < std::size_t(load_options_.max_concurrency)) {
+      const std::size_t max_conc = std::size_t(load_options_.max_concurrency);
+      const std::size_t admit_cap =
+          std::min<std::size_t>(max_conc,
+                                std::max<std::size_t>(
+                                    1U, backend_->ready_slot_capacity()));
+      while (ready.size() < admit_cap) {
         RequestItem item;
         {
           std::unique_lock lock(request_mutex_);
-          if (ready.empty())
-            request_cv_.wait(lock, [this] {
+          if (ready.empty()) {
+            request_cv_.wait(lock, [this, &seen_slot_ready_seq] {
               return stop_requested_ || !request_queue_.empty() ||
                      !trim_queue_.empty() || !hot_clear_queue_.empty() ||
                      !vision_clear_queue_.empty() || !reap_queue_.empty() ||
-                     !cold_clear_queue_.empty() || !lora_reload_queue_.empty();
+                     !cold_clear_queue_.empty() || !lora_reload_queue_.empty() ||
+                     !slot_shrink_queue_.empty() || !slot_expand_queue_.empty() ||
+                     slot_ready_seq_ != seen_slot_ready_seq;
             });
+          }
           if (request_queue_.empty()) break;
           auto next = dequeue_next_request_locked([&ready](const RequestItem &pending) {
             return !pending.cold_classifier ||
@@ -896,6 +1003,19 @@ private:
           finish_request(item, {.kind = EventKind::failed,
                                 .finish_reason = "error",
                                 .error = "unknown backend failure"});
+        }
+      }
+      // Trigger non-blocking background expansion when queued + active demand
+      // exceeds currently ready slots, while immediately running ready slots.
+      if (admit_cap < max_conc) {
+        std::size_t qsize = 0;
+        {
+          std::lock_guard lock(request_mutex_);
+          qsize = request_queue_.size();
+        }
+        const std::size_t demand = ready.size() + qsize;
+        if (demand > admit_cap) {
+          backend_->request_slot_expansion(std::min<std::size_t>(max_conc, demand));
         }
       }
       if (ready.empty()) {
@@ -1004,6 +1124,9 @@ private:
   std::deque<PendingReap> reap_queue_;
   std::deque<PendingColdClear> cold_clear_queue_;
   std::deque<PendingLoraReload> lora_reload_queue_;
+  std::deque<PendingSlotShrink> slot_shrink_queue_;
+  std::deque<PendingSlotExpand> slot_expand_queue_;
+  std::uint64_t slot_ready_seq_ = 0;
   std::unordered_map<std::uint64_t, CancellationHandle> cancellations_;
   std::uint64_t next_request_id_ = 1;
   std::uint64_t next_arrival_seq_ = 1;
@@ -1112,6 +1235,15 @@ KvCacheReapReport Engine::clear_cold_cache(bool include_pinned) {
 
 void Engine::set_scheduler_hint(const SchedulerHint &hint) {
   impl_->set_scheduler_hint(hint);
+}
+
+SlotControlReport
+Engine::shrink_idle_secondary_slots(std::uint64_t target_free_bytes) {
+  return impl_->shrink_idle_secondary_slots(target_free_bytes);
+}
+
+SlotControlReport Engine::expand_slots_to_budget(std::size_t target_slots) {
+  return impl_->expand_slots_to_budget(target_slots);
 }
 
 bool Engine::reload_lora(const std::string &lora_adapter,

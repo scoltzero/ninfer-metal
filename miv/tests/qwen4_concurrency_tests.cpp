@@ -25,6 +25,7 @@
 #include "omlx_m5/target_verify_gpu.h"
 #include "../src/forward_plan.h"
 #include "../src/native_backend.h"
+#include "../src/silicon_tuning.h"
 #include "../src/spec_controller.h"
 
 using namespace omlx::m5;
@@ -446,6 +447,21 @@ void test_engine_concurrency_matrix(const std::filesystem::path &fixture_dir,
           "PLE resident_bytes must not duplicate with max_concurrency=4");
   require(conc_stats_init.ple_residency_effective == ple_mode,
           "unexpected PLE residency mode");
+
+  // Materialize all 4 slots before submitting the short synthetic matrix so
+  // the 4-way packed batch + MTP path is exercised deterministically.
+  (void)conc->expand_slots_to_budget(4);
+  {
+    const auto slot_deadline = std::chrono::steady_clock::now() + 30s;
+    while (std::chrono::steady_clock::now() < slot_deadline) {
+      if (conc->stats().ready_slots >= 4) {
+        break;
+      }
+      std::this_thread::sleep_for(10ms);
+    }
+    require(conc->stats().ready_slots >= 4,
+            "expected all 4 slots ready before concurrency matrix burst");
+  }
 
   std::vector<std::uint64_t> ids;
   for (const auto &r : reqs)
@@ -3376,9 +3392,11 @@ void test_stage6d_b_tiered_index_scores(
                                 std::uint64_t lazy_init_b,
                                 std::uint64_t eager_b) {
     prog.reset();
-    std::vector<std::uint32_t> chunk(4096U);
-    for (std::uint32_t base = 0U; base < 16384U; base += 4096U) {
-      for (std::uint32_t i = 0U; i < 4096U; ++i) {
+    const std::uint32_t chunk_sz =
+        (detail::resolve_silicon_tuning(ctx).gpu_cores >= 32U) ? 4096U : 1024U;
+    std::vector<std::uint32_t> chunk(chunk_sz);
+    for (std::uint32_t base = 0U; base < 16384U; base += chunk_sz) {
+      for (std::uint32_t i = 0U; i < chunk_sz; ++i) {
         chunk[i] = std::uint32_t(((base + i) * 17U + 3U) % 110U) + 8U;
       }
       static_cast<void>(prog.run_trunk(chunk, true));
@@ -3912,6 +3930,255 @@ void test_stage6d_d_dynamic_kv_slab_growth(
   }
 }
 
+void test_streaming_slot_expansion_no_slot0_barrier(
+    const std::filesystem::path &fixture_dir,
+    const std::filesystem::path &libraries) {
+  auto opts = make_options(fixture_dir, libraries, 4, /*use_mtp=*/false, "resident");
+  opts.path_overrides.erase("batch_mode");
+  opts.path_overrides["batch_mode"] = "on";
+  unsetenv("OMLX_M5_DISABLE_Q4_S10_6D_LAZY_SLOTS");
+  auto serial_opts = make_options(fixture_dir, libraries, 1, /*use_mtp=*/false, "resident");
+  auto serial = Engine::create(serial_opts);
+
+  std::vector<SubmitRequest> reqs;
+  std::vector<std::vector<std::int32_t>> oracle;
+  for (std::uint32_t i = 0; i < 4U; ++i) {
+    auto r = make_request(5000U + i, 48U + i * 8U, 12);
+    const auto id = serial->submit(r);
+    const auto res = collect(*serial, {id}).at(id);
+    require(res.terminal == EventKind::finished, "serial oracle failed");
+    oracle.push_back(res.tokens);
+    reqs.push_back(std::move(r));
+  }
+  serial.reset();
+
+  auto conc = Engine::create(opts);
+  const auto st0 = conc->stats();
+  require(st0.configured_max_concurrency == 4 && st0.ready_slots == 1,
+          "streaming slot engine must start with single ready slot 0");
+
+  std::vector<std::uint64_t> ids;
+  for (auto &r : reqs) {
+    ids.push_back(conc->submit(r));
+  }
+  const auto res = collect(*conc, ids);
+  for (std::size_t i = 0; i < ids.size(); ++i) {
+    const auto &row = res.at(ids[i]);
+    require(row.terminal == EventKind::finished,
+            "streaming slot request failed: " + row.error);
+    require(row.tokens == oracle[i],
+            "streaming slot output diverged from serial oracle on req " +
+                std::to_string(i));
+  }
+  const auto exp_deadline = std::chrono::steady_clock::now() + 15s;
+  while (std::chrono::steady_clock::now() < exp_deadline) {
+    if (conc->stats().ready_slots >= 2) {
+      break;
+    }
+    std::this_thread::sleep_for(10ms);
+  }
+  const auto st1 = conc->stats();
+  require(st1.ready_slots >= 2 && st1.ready_slots <= 4,
+          "streaming slot burst must progressively materialize secondary slots");
+}
+
+void test_lazy_tree_verify_on_secondary_solo_straggler(
+    const std::filesystem::path &fixture_dir,
+    const std::filesystem::path &libraries) {
+  const auto dflash_dir = fixture_dir / "dflash2";
+  if (!std::filesystem::is_directory(dflash_dir))
+    return;
+
+  auto ctx = MetalContext::create();
+  auto art = ArtifactModel::open(fixture_dir / "model.miv", true);
+  auto cfg = load_qwen_model_config(fixture_dir / "source/config.json");
+  reconcile_qwen_config_with_artifact(cfg, art);
+  auto df_cfg = load_dflash2_model_config(dflash_dir / "config.json");
+  constexpr std::uint32_t kCtx = 1024U;
+  auto catalog = build_qwen_layer_catalog(art, cfg, kCtx);
+  auto weights = materialize_model(
+      art,
+      plan_model_materialization(art, ctx, {.ple_residency = "resident"}),
+      ctx);
+
+  QwenPrefillOptions pri_opts{};
+  pri_opts.defer_tree_verify_init = false;
+  QwenPrefillOptions sec_opts{};
+  sec_opts.defer_tree_verify_init = true;
+
+  QwenForward pri(
+      ctx, weights, catalog, cfg, kCtx, libraries, df_cfg.target_layer_ids,
+      false, true, false, std::nullopt, true, true, std::nullopt,
+      LinearNumericPolicy::RowExactPortableV1,
+      SamplingContract::PositionCoupledV1, AttentionNumericPolicy::RowExactV1,
+      false, "bf16", nullptr, false, 0U, nullptr, nullptr, pri_opts);
+  QwenForward sec(
+      ctx, weights, catalog, cfg, kCtx, libraries, df_cfg.target_layer_ids,
+      false, true, false, std::nullopt, true, true, std::nullopt,
+      LinearNumericPolicy::RowExactPortableV1,
+      SamplingContract::PositionCoupledV1, AttentionNumericPolicy::RowExactV1,
+      false, "bf16", &pri, false, 0U, nullptr, nullptr, sec_opts);
+
+  if (pri.tree_verify_eligible()) {
+    require(sec.tree_verify_eligible(),
+            "secondary slot must preserve tree_verify_eligible()");
+    require(!sec.supports_tree_verify(),
+            "secondary slot with defer_tree_verify_init must start without tree verify compiled");
+    sec.ensure_tree_verify_ready();
+    require(sec.supports_tree_verify(),
+            "ensure_tree_verify_ready() must activate tree verify on secondary slot");
+  }
+
+  const GpuSamplingOptions samp{
+      .temperature = 0.0F,
+      .top_k = 1U,
+      .top_p = 1.0F,
+      .seed = 91ULL,
+      .contract = SamplingContract::PositionCoupledV1,
+  };
+  const auto req = make_request(777U, 48U, 1);
+  std::vector<std::uint32_t> prompt(req.prompt_tokens.begin(), req.prompt_tokens.end());
+  auto r_pri = pri.run(prompt, samp, false, true);
+  auto r_sec = sec.run(prompt, samp, false, true);
+  require(r_pri.token == r_sec.token,
+          "secondary slot after lazy tree init diverged from primary");
+}
+
+void test_secondary_slot_build_concurrent_with_dynamic_kv_slab_growth(
+    const std::filesystem::path &fixture_dir,
+    const std::filesystem::path &libraries) {
+  const auto dflash_dir = fixture_dir / "dflash2";
+  if (!std::filesystem::is_directory(dflash_dir))
+    return;
+
+  auto ctx = MetalContext::create();
+  auto art = ArtifactModel::open(fixture_dir / "model.miv", true);
+  auto cfg = load_qwen_model_config(fixture_dir / "source/config.json");
+  reconcile_qwen_config_with_artifact(cfg, art);
+  auto df_cfg = load_dflash2_model_config(dflash_dir / "config.json");
+  constexpr std::uint32_t kCtx = 1024U;
+  constexpr std::uint32_t kInitPages = 17U;
+  constexpr std::uint32_t kMaxPages = 136U;
+  auto catalog = build_qwen_layer_catalog(art, cfg, kCtx);
+  auto weights = materialize_model(
+      art,
+      plan_model_materialization(art, ctx, {.ple_residency = "resident"}),
+      ctx);
+
+  QwenPrefillOptions pf_opts{};
+  pf_opts.max_kv_pool_pages = kMaxPages;
+  pf_opts.defer_tree_verify_init = true;
+
+  QwenForward pri(
+      ctx, weights, catalog, cfg, kCtx, libraries, df_cfg.target_layer_ids,
+      false, true, false, std::nullopt, true, true, std::nullopt,
+      LinearNumericPolicy::RowExactPortableV1,
+      SamplingContract::PositionCoupledV1, AttentionNumericPolicy::RowExactV1,
+      false, "bf16", nullptr, false, kInitPages, nullptr, nullptr, pf_opts);
+
+  std::atomic<bool> build_done{false};
+  std::exception_ptr build_err;
+  std::vector<std::unique_ptr<QwenForward>> built;
+  built.resize(3);
+  std::thread builder([&] {
+    try {
+      for (std::size_t i = 0; i < 3; ++i) {
+        built[i] = std::make_unique<QwenForward>(
+            ctx, weights, catalog, cfg, kCtx, libraries, df_cfg.target_layer_ids,
+            false, true, false, std::nullopt, true, true, std::nullopt,
+            LinearNumericPolicy::RowExactPortableV1,
+            SamplingContract::PositionCoupledV1, AttentionNumericPolicy::RowExactV1,
+            false, "bf16", &pri, false, 0U, nullptr, nullptr, pf_opts);
+      }
+    } catch (...) {
+      build_err = std::current_exception();
+    }
+    build_done.store(true, std::memory_order_release);
+  });
+
+  // Trigger dynamic KV slab growth on primary concurrently while secondaries build.
+  const GpuSamplingOptions samp{
+      .temperature = 0.0F,
+      .top_k = 1U,
+      .top_p = 1.0F,
+      .seed = 109ULL,
+      .contract = SamplingContract::PositionCoupledV1,
+  };
+  const auto req = make_request(1234U, 48U, 1);
+  std::vector<std::uint32_t> prompt(req.prompt_tokens.begin(), req.prompt_tokens.end());
+  (void)pri.grow_kv_pool_for_free_pages(34U);
+  (void)pri.grow_kv_pool_for_free_pages(68U);
+  const auto r_pri = pri.run(prompt, samp, false, true);
+
+  builder.join();
+  if (build_err) {
+    std::rethrow_exception(build_err);
+  }
+  for (std::size_t i = 0; i < built.size(); ++i) {
+    require(built[i] != nullptr, "concurrent secondary build returned null");
+    require(built[i]->kv_physical_pool_pages() == pri.kv_physical_pool_pages(),
+            "secondary slot missed concurrent KV slab growth generation");
+    const auto r_sec = built[i]->run(prompt, samp, false, true);
+    require(r_sec.token == r_pri.token,
+            "secondary slot built concurrently with KV growth diverged from primary");
+  }
+}
+
+void test_uma_headroom_brake_and_idle_slot_shrink(
+    const std::filesystem::path &fixture_dir,
+    const std::filesystem::path &libraries) {
+  struct EnvGuard {
+    ~EnvGuard() {
+      unsetenv("OMLX_M5_SLOT_RESERVE_BYTES");
+      unsetenv("OMLX_M5_DISABLE_Q4_S10_6D_LAZY_SLOTS");
+    }
+  } guard;
+
+  unsetenv("OMLX_M5_DISABLE_Q4_S10_6D_LAZY_SLOTS");
+  // Set an absurdly huge reserve so UMA headroom brake deterministically engages.
+  setenv("OMLX_M5_SLOT_RESERVE_BYTES", "1099511627776", 1); // 1 TiB
+
+  auto opts = make_options(fixture_dir, libraries, 4, /*use_mtp=*/false, "resident");
+  opts.uma_arbiter = std::make_shared<UmaMemoryArbiter>(2ULL << 30);
+  auto eng = Engine::create(opts);
+
+  std::vector<std::uint64_t> ids;
+  for (std::uint32_t i = 0; i < 4U; ++i) {
+    ids.push_back(eng->submit(make_request(9000U + i, 32U, 6)));
+  }
+  const auto res = collect(*eng, ids);
+  for (auto id : ids) {
+    require(res.at(id).terminal == EventKind::finished,
+            "queued request under UMA brake must still complete without 503/failure");
+  }
+  const auto st_capped = eng->stats();
+  require(st_capped.slot_memory_capped && st_capped.slot_shortfall_bytes > 0ULL,
+          "tight UMA headroom must engage slot_memory_capped brake");
+  require(st_capped.ready_slots == 1,
+          "braked engine must stay at 1 ready slot");
+
+  // Release artificial pressure and explicitly trigger expand.
+  setenv("OMLX_M5_SLOT_RESERVE_BYTES", "0", 1);
+  const auto exp_rep = eng->expand_slots_to_budget(4);
+  require(!exp_rep.memory_capped,
+          "expand_slots_to_budget after pressure release must clear memory_capped");
+
+  const auto deadline = std::chrono::steady_clock::now() + 30s;
+  while (std::chrono::steady_clock::now() < deadline) {
+    if (eng->stats().ready_slots >= 4) break;
+    std::this_thread::sleep_for(25ms);
+  }
+  const auto st_exp = eng->stats();
+  require(st_exp.ready_slots == 4,
+          "expected ready_slots == 4 after expand_slots_to_budget");
+
+  const auto shrink_rep = eng->shrink_idle_secondary_slots(0);
+  require(shrink_rep.slots_changed == 3 && shrink_rep.ready_slots == 1,
+          "shrink_idle_secondary_slots(0) must release all 3 idle secondary slots");
+  require(eng->stats().ready_slots == 1,
+          "stats().ready_slots must report 1 after shrinking idle secondary slots");
+}
+
 } // namespace
 
 int main(int argc, char **argv) {
@@ -3951,6 +4218,11 @@ int main(int argc, char **argv) {
     test_stage6d_b_tiered_index_scores(fixture_dir, libraries);
     test_stage6d_c_trim_checkpoint_feature_history(fixture_dir, libraries);
     test_stage6d_d_dynamic_kv_slab_growth(fixture_dir, libraries);
+    test_streaming_slot_expansion_no_slot0_barrier(fixture_dir, libraries);
+    test_lazy_tree_verify_on_secondary_solo_straggler(fixture_dir, libraries);
+    test_secondary_slot_build_concurrent_with_dynamic_kv_slab_growth(
+        fixture_dir, libraries);
+    test_uma_headroom_brake_and_idle_slot_shrink(fixture_dir, libraries);
 
     std::cout << "qwen4_concurrency_tests: PASS\n";
     return 0;

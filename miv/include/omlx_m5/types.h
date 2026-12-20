@@ -17,6 +17,7 @@
 #include <vector>
 
 #include "omlx_m5/kv_accel.h"
+#include "omlx_m5/uma_memory_arbiter.h"
 #include "omlx_m5/vision.h"
 #include "../../kernels/spec_tree_shared.h"
 
@@ -433,6 +434,21 @@ struct TrimCacheReport {
   std::uint64_t freed_bytes = 0;
   std::uint64_t resident_bytes = 0;
   std::uint64_t evicted_entries = 0;
+};
+
+struct SlotControlReport {
+  std::string action; // "shrink_idle" | "expand"
+  std::int32_t configured_max_concurrency = 1;
+  std::int32_t ready_slots = 1;
+  std::int32_t building_slots = 0;
+  std::int32_t slots_changed = 0;
+  std::uint64_t freed_bytes = 0;
+  std::uint64_t resident_bytes = 0;
+  bool memory_capped = false;
+  std::uint64_t shortfall_bytes = 0;
+  std::string warning;
+  bool recommend_mmap_ple = false;
+  std::vector<ExternalMemoryProcess> top_external_processes;
 };
 
 struct KvCacheVolumeUsage {
@@ -918,6 +934,17 @@ struct StatsReport {
   std::int32_t image_token_id = -1;
   std::int32_t vision_start_token_id = -1;
   std::int32_t vision_end_token_id = -1;
+
+  // Streaming slot expansion & UMA headroom telemetry.
+  std::int32_t configured_max_concurrency = 1;
+  std::int32_t ready_slots = 1;
+  std::int32_t building_slots = 0;
+  bool slot_memory_capped = false;
+  std::uint64_t slot_shortfall_bytes = 0;
+  std::uint64_t per_extra_slot_bytes = 0;
+  std::string slot_capacity_warning;
+  bool slot_recommend_mmap_ple = false;
+  std::vector<ExternalMemoryProcess> top_external_processes;
 };
 
 using RuntimeStats = StatsReport;

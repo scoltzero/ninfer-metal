@@ -73,6 +73,11 @@ struct ModelInstance {
   bool vision_enabled = false;
   std::int64_t vision_max_pixels = 2073600;
   omlx::m5::QwenVisionConfig vision_config{};
+  // Load-time concurrency slot capacity preflight advisory.
+  std::string preflight_slot_warning;
+  std::uint64_t preflight_slot_shortfall_bytes = 0;
+  bool preflight_recommend_mmap_ple = false;
+  std::vector<omlx::m5::ExternalMemoryProcess> preflight_top_external_processes;
 };
 
 struct YieldedModelEntry {
@@ -213,6 +218,14 @@ public:
   // Trims cache on a specific loaded model.
   TrimCacheReport trim_model_cache(std::string_view model_id,
                                    std::uint64_t target_free_bytes = 0);
+
+  // Dynamic concurrency slot management (shrink idle secondary slots / reprobe & expand).
+  [[nodiscard]] SlotControlReport
+  shrink_model_idle_slots(std::string_view model_id,
+                          std::uint64_t target_free_bytes = 0);
+  [[nodiscard]] SlotControlReport
+  expand_model_slots(std::string_view model_id, std::size_t target_slots = 0);
+  [[nodiscard]] SlotControlReport shrink_all_idle_slots();
 
   [[nodiscard]] std::uint64_t total_memory_budget_bytes() const noexcept {
     return total_memory_budget_bytes_;

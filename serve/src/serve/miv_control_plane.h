@@ -442,6 +442,9 @@ private:
   [[nodiscard]] MivControlResponse
   handle_cache_clear(const MivControlRequest &req);
   [[nodiscard]] MivControlResponse
+  handle_model_slots(std::string_view model_id_raw,
+                     const MivControlRequest &req) const;
+  [[nodiscard]] MivControlResponse
   handle_cancel_request(std::string_view request_id) const;
   [[nodiscard]] MivControlResponse
   handle_cache_reap(const MivControlRequest &req) const;

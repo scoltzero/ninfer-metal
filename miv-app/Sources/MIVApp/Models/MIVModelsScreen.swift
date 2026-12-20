@@ -1762,6 +1762,16 @@ private struct MIVModelSettings: View {
                             .foregroundStyle(theme.textSecondary)
                             .lineLimit(2)
                             .fixedSize(horizontal: false, vertical: true)
+                        if (effectiveConcurrency ?? 1) > 1 {
+                            Text(String(localized: "models.concurrency.progressive_hint", defaultValue: "Idle keeps 1 slot to save UMA; bursts expand up to configured slots within available memory headroom."))
+                                .font(.omlxText(DesignTokens.FontSize.caption))
+                                .foregroundStyle(theme.textTertiary)
+                        }
+                        if let warn = running?.slotCapacityWarning, !warn.isEmpty {
+                            Text(warn)
+                                .font(.omlxText(DesignTokens.FontSize.caption, weight: .medium))
+                                .foregroundStyle(theme.amberDot)
+                        }
                     }
                     Spacer(minLength: 12)
                     control(ModelField.concurrency, generation: false)

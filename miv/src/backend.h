@@ -4,6 +4,7 @@
 #include <concepts>
 #include <cstdint>
 #include <functional>
+#include <limits>
 #include <memory>
 #include <optional>
 #include <span>
@@ -135,6 +136,24 @@ public:
     return {};
   }
   virtual void set_scheduler_hint(const SchedulerHint & /*hint*/) {}
+  virtual void set_slot_ready_callback(std::function<void()> cb) { (void)cb; }
+  [[nodiscard]] virtual std::size_t ready_slot_capacity() const {
+    return std::numeric_limits<std::size_t>::max();
+  }
+  virtual std::size_t commit_staged_slots_on_owner() { return 0; }
+  virtual void request_slot_expansion(std::size_t desired_total_slots) {
+    (void)desired_total_slots;
+  }
+  [[nodiscard]] virtual SlotControlReport shrink_idle_secondary_slots(
+      std::uint64_t target_free_bytes = 0) {
+    (void)target_free_bytes;
+    return {};
+  }
+  [[nodiscard]] virtual SlotControlReport expand_slots_to_budget(
+      std::size_t target_slots = 0) {
+    (void)target_slots;
+    return {};
+  }
   [[nodiscard]] virtual bool reload_lora(const std::string & /*lora_adapter*/,
                                          const std::string & /*lora_mode*/,
                                          std::string *error = nullptr) {

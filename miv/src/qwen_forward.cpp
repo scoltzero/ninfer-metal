@@ -1152,6 +1152,39 @@ public:
     const U32 logical_kv_pages_plan = (max_context + 63U) / 64U;
     const U64 kv_page_b_plan = kv_page_bytes(
         kv_format_, 64U, U32(c.num_key_value_heads), U32(c.head_dim));
+    std::vector<std::pair<Ref, Ref>> primary_kv_refs;
+    U64 start_kv_gen = 0ULL;
+    struct InflightSecondaryGuard {
+      Impl *primary = nullptr;
+      void disarm() noexcept { primary = nullptr; }
+      ~InflightSecondaryGuard() {
+        if (primary == nullptr)
+          return;
+        std::vector<std::unique_ptr<MetalBuffer>> to_free;
+        {
+          std::scoped_lock lock(primary->shared_secondaries_mu_);
+          if (primary->inflight_secondary_builds_ > 0U) {
+            --primary->inflight_secondary_builds_;
+          }
+          if (primary->inflight_secondary_builds_ == 0U &&
+              !primary->retired_kv_slabs_.empty()) {
+            to_free.swap(primary->retired_kv_slabs_);
+          }
+        }
+        to_free.clear();
+      }
+    } inflight_secondary_guard;
+    if (shared_primary_ != nullptr && shared_primary_->impl_) {
+      auto *pimpl = shared_primary_->impl_.get();
+      std::scoped_lock lock(pimpl->shared_secondaries_mu_);
+      ++pimpl->inflight_secondary_builds_;
+      inflight_secondary_guard.primary = pimpl;
+      start_kv_gen = pimpl->kv_slab_generation_;
+      primary_kv_refs.reserve(pimpl->blocks.size());
+      for (const auto &pb : pimpl->blocks) {
+        primary_kv_refs.emplace_back(pb.state0, pb.state1);
+      }
+    }
     for (const auto &layer : layers.layers()) {
       Block block{.type = layer.type, .moe = layer.moe, .layer_index = layer.layer};
       if (index_qk.buffer && layer.type == LayerType::full_attention) {
@@ -1177,16 +1210,16 @@ public:
         const std::string s0_name = "state." + std::to_string(layer.layer) + ".0";
         const std::string s1_name = "state." + std::to_string(layer.layer) + ".1";
         if (shared_primary_ != nullptr &&
-            blocks.size() < shared_primary_->impl_->blocks.size() &&
+            blocks.size() < primary_kv_refs.size() &&
             page_pool && shared_primary_->impl_->page_pool &&
             page_pool->shared_allocator() ==
                 shared_primary_->impl_->page_pool->shared_allocator()) {
           if (!allocation_names.insert(s0_name).second ||
               !allocation_names.insert(s1_name).second)
             throw std::logic_error("duplicate Qwen shared KV state");
-          const auto &pb = shared_primary_->impl_->blocks[blocks.size()];
-          block.state0 = pb.state0;
-          block.state1 = pb.state1;
+          const auto &[pb0, pb1] = primary_kv_refs[blocks.size()];
+          block.state0 = pb0;
+          block.state1 = pb1;
           const U64 orig_slab =
               mul(U64(logical_kv_pages_plan + 1U), kv_page_b_plan) * 2ULL;
           if (allocation_plan.state_bytes >= orig_slab)
@@ -1210,13 +1243,13 @@ public:
         if (mla_paged_active_ && page_pool) {
           const U64 mla_page_b = mul(mul(64ULL, U64(mla_latent)), 2ULL);
           if (shared_primary_ != nullptr &&
-              blocks.size() < shared_primary_->impl_->blocks.size() &&
+              blocks.size() < primary_kv_refs.size() &&
               shared_primary_->impl_->page_pool &&
               page_pool->shared_allocator() ==
                   shared_primary_->impl_->page_pool->shared_allocator()) {
             if (!allocation_names.insert(s0_name).second)
               throw std::logic_error("duplicate Qwen shared MLA KV state");
-            block.state0 = shared_primary_->impl_->blocks[blocks.size()].state0;
+            block.state0 = primary_kv_refs[blocks.size()].first;
           } else {
             const U64 mla_slab_b =
                 mul(U64(page_pool->physical_pages()), mla_page_b);
@@ -1249,6 +1282,26 @@ public:
         block.replay_deltas = allocate(prefix + ".deltas");
       }
       blocks.push_back(std::move(block));
+    }
+    if (page_pool) {
+      const U64 mla_page_b_init = mul(mul(64ULL, U64(mla_latent)), 2ULL);
+      for (const auto &blk : blocks) {
+        if (!block_uses_kv_page_pool(blk))
+          continue;
+        if (blk.type == LayerType::full_attention && kv_page_b_plan > 0ULL &&
+            blk.state0.bytes > 0ULL) {
+          kv_slab_bound_pages_ = U32(blk.state0.bytes / kv_page_b_plan);
+          break;
+        }
+        if (blk.type == LayerType::mla_attention && mla_paged_active_ &&
+            mla_page_b_init > 0ULL && blk.state0.bytes > 0ULL) {
+          kv_slab_bound_pages_ = U32(blk.state0.bytes / mla_page_b_init);
+          break;
+        }
+      }
+      if (kv_slab_bound_pages_ == 0U) {
+        kv_slab_bound_pages_ = page_pool->physical_pages();
+      }
     }
     if (embedding.name.empty() || final_norm.name.empty() || head.name.empty())
       throw std::invalid_argument("Qwen global parameters missing");
@@ -1844,96 +1897,26 @@ public:
         has_optional_kernel("qwen_forward",
                             "omlx_m5_forward_copy_tree_rows_ring_slot");
 
-    tree_verify_enabled_ = q27b_tree_verify || is_qwen4_tree_verify_;
+    tree_verify_eligible_ = q27b_tree_verify || is_qwen4_tree_verify_;
+    tree_verify_enabled_ =
+        tree_verify_eligible_ && !prefill_options_.defer_tree_verify_init;
 
     if (tree_verify_enabled_) {
-      auto tr_buf = std::make_unique<MetalBuffer>(context.make_buffer(128ULL));
-      tr_buf->zero();
-      tree_rows_buf_ = Ref{tr_buf.get(), 0, 128ULL};
-      track_extra_workspace("q27b_tree_rows", *tr_buf);
-      buffers.push_back(std::move(tr_buf));
-
-      const U64 ap_bytes = is_qwen4_tree_verify_ ? 128ULL : 64ULL;
-      auto ap_path_buf =
-          std::make_unique<MetalBuffer>(context.make_buffer(ap_bytes));
-      ap_path_buf->zero();
-      tree_accepted_path_buf_ = Ref{ap_path_buf.get(), 0, ap_bytes};
-      track_extra_workspace("q27b_tree_accepted_path", *ap_path_buf);
-      buffers.push_back(std::move(ap_path_buf));
-
-      if (c.linear_attention_layers() > 0 && c.linear_num_key_heads > 0 &&
-          c.linear_num_key_heads <= 16) {
-        constexpr U64 kGdnTree16PrepBytes = 89088ULL * 4ULL;
-        auto gprep_buf = std::make_unique<MetalBuffer>(
-            context.make_private_buffer(kGdnTree16PrepBytes));
-        gdn_tree16_prep_buf_ = Ref{gprep_buf.get(), 0, kGdnTree16PrepBytes};
-        track_extra_workspace("q27b_gdn_tree16_prep", *gprep_buf);
-        buffers.push_back(std::move(gprep_buf));
-      }
-
-      if (is_qwen4_tree_verify_) {
-        const U64 ple_rep_bytes = 16ULL * U64(h) * U64(config.hc_count) * 2ULL;
-        const U64 idx_k_bytes = 16ULL * U64(config.indexer_head_dim) * 2ULL;
-        const U64 r_qkv_bytes = 2ULL * 16ULL * U64(conv) * 2ULL;
-        const U64 r_key_bytes =
-            2ULL * 16ULL * U64(c.linear_num_key_heads) * 128ULL * 4ULL;
-        const U64 r_dec_bytes =
-            2ULL * 16ULL * U64(c.linear_num_value_heads) * 8ULL;
-        const U64 r_del_bytes = 2ULL * 16ULL * U64(gv) * 4ULL;
-        for (auto &block : blocks) {
-          if (block.conv_state.buffer != nullptr && ple_rep_bytes > 0ULL) {
-            auto pbuf = std::make_unique<MetalBuffer>(
-                context.make_private_buffer(ple_rep_bytes));
-            block.ple_tree_replay = Ref{pbuf.get(), 0, ple_rep_bytes};
-            track_extra_workspace("q4_tree_ple_replay", *pbuf);
-            buffers.push_back(std::move(pbuf));
-          }
-          if (block.index_raw.buffer != nullptr && idx_k_bytes > 0ULL) {
-            auto ibuf = std::make_unique<MetalBuffer>(
-                context.make_private_buffer(idx_k_bytes));
-            block.index_tree_k = Ref{ibuf.get(), 0, idx_k_bytes};
-            track_extra_workspace("q4_tree_index_k", *ibuf);
-            buffers.push_back(std::move(ibuf));
-          }
-          if (block.type == LayerType::linear_attention) {
-            auto b_qkv = std::make_unique<MetalBuffer>(
-                context.make_private_buffer(r_qkv_bytes));
-            block.q4_tree_replay_qkv = Ref{b_qkv.get(), 0, r_qkv_bytes};
-            track_extra_workspace("q4_tree_replay_qkv", *b_qkv);
-            buffers.push_back(std::move(b_qkv));
-
-            auto b_key = std::make_unique<MetalBuffer>(
-                context.make_private_buffer(r_key_bytes));
-            block.q4_tree_replay_keys = Ref{b_key.get(), 0, r_key_bytes};
-            track_extra_workspace("q4_tree_replay_keys", *b_key);
-            buffers.push_back(std::move(b_key));
-
-            auto b_dec = std::make_unique<MetalBuffer>(
-                context.make_private_buffer(r_dec_bytes));
-            block.q4_tree_replay_decays = Ref{b_dec.get(), 0, r_dec_bytes};
-            track_extra_workspace("q4_tree_replay_decays", *b_dec);
-            buffers.push_back(std::move(b_dec));
-
-            auto b_del = std::make_unique<MetalBuffer>(
-                context.make_private_buffer(r_del_bytes));
-            block.q4_tree_replay_deltas = Ref{b_del.get(), 0, r_del_bytes};
-            track_extra_workspace("q4_tree_replay_deltas", *b_del);
-            buffers.push_back(std::move(b_del));
-          }
-        }
-      }
+      materialize_tree_verify_buffers();
     }
 
     if (attention_positions.buffer == nullptr && c.full_attention_layers() > 0 &&
         (sage2_enabled_ || prefill_options_.cache_blend ||
-         kv_accel_decoupled_ || tree_verify_enabled_ || c.has_vision())) {
+         kv_accel_decoupled_ || tree_verify_enabled_ || tree_verify_eligible_ ||
+         c.has_vision())) {
       const U64 ap_bytes = mul(workspace_rows_, 4U);
       auto ap_buf = std::make_unique<MetalBuffer>(context.make_buffer(ap_bytes));
       attention_positions = Ref{ap_buf.get(), 0, ap_bytes};
       track_extra_workspace("prefill_attention_positions", *ap_buf);
       buffers.push_back(std::move(ap_buf));
     }
-    if ((kv_accel_decoupled_ || tree_verify_enabled_ || c.has_vision()) &&
+    if ((kv_accel_decoupled_ || tree_verify_enabled_ || tree_verify_eligible_ ||
+         c.has_vision()) &&
         c.full_attention_layers() > 0) {
       const U64 ap_bytes = mul(workspace_rows_, 4U);
       auto akv_buf = std::make_unique<MetalBuffer>(context.make_buffer(ap_bytes));
@@ -2526,8 +2509,47 @@ public:
     ensure_bypass_scratch();
     rebuild_profiles();
     if (shared_primary_ != nullptr && shared_primary_->impl_) {
-      std::scoped_lock lock(shared_primary_->impl_->shared_secondaries_mu_);
-      shared_primary_->impl_->shared_secondaries_.push_back(this);
+      auto *pimpl = shared_primary_->impl_.get();
+      std::vector<std::unique_ptr<MetalBuffer>> to_free;
+      {
+        std::scoped_lock lock(pimpl->shared_secondaries_mu_);
+        if (pimpl->kv_slab_generation_ != start_kv_gen) {
+          std::unordered_map<const MetalBuffer *, const MetalBuffer *> ptr_map;
+          const std::size_t n = std::min(blocks.size(), pimpl->blocks.size());
+          for (std::size_t l = 0; l < n; ++l) {
+            if (!block_uses_kv_page_pool(blocks[l]))
+              continue;
+            const auto &pblk = pimpl->blocks[l];
+            auto &sblk = blocks[l];
+            if (sblk.state0.buffer != nullptr &&
+                pblk.state0.buffer != nullptr &&
+                sblk.state0.buffer != pblk.state0.buffer) {
+              ptr_map.emplace(sblk.state0.buffer, pblk.state0.buffer);
+              sblk.state0 = pblk.state0;
+            }
+            if (sblk.state1.buffer != nullptr &&
+                pblk.state1.buffer != nullptr &&
+                sblk.state1.buffer != pblk.state1.buffer) {
+              ptr_map.emplace(sblk.state1.buffer, pblk.state1.buffer);
+              sblk.state1 = pblk.state1;
+            }
+          }
+          if (!ptr_map.empty()) {
+            rebind_all_profiles(ptr_map, /*rebuild_icbs=*/true);
+          }
+          kv_slab_bound_pages_ = pimpl->kv_slab_bound_pages_;
+        }
+        pimpl->shared_secondaries_.push_back(this);
+        inflight_secondary_guard.disarm();
+        if (pimpl->inflight_secondary_builds_ > 0U) {
+          --pimpl->inflight_secondary_builds_;
+        }
+        if (pimpl->inflight_secondary_builds_ == 0U &&
+            !pimpl->retired_kv_slabs_.empty()) {
+          to_free.swap(pimpl->retired_kv_slabs_);
+        }
+      }
+      to_free.clear();
     }
 
     ExecutionIdentityFields base_fields{
@@ -2937,7 +2959,7 @@ public:
         ensure_profile_icb(context, commit_profile);
         has_commit_profile = true;
       }
-      if (is_qwen4_tree_verify_) {
+      if (tree_verify_enabled_ && is_qwen4_tree_verify_) {
         if (!split_attention_enabled) {
           for (U32 capacity : {4U, 6U, 8U, 12U, 16U}) {
             if (capacity > workspace_rows_ || capacity > max_context)
@@ -2972,39 +2994,7 @@ public:
     }
     if (split_attention_enabled) {
       const U32 max_active_env = effective_kv_capacity_tokens();
-      std::vector<U32> envelopes{std::min(2048U, max_active_env),
-                                 std::min(8192U, max_active_env),
-                                 std::min(32768U, max_active_env),
-                                 std::min(65536U, max_active_env),
-                                 std::min(131072U, max_active_env),
-                                 std::min(262144U, max_active_env),
-                                 max_active_env};
-      // [MODEL:Qwen4-35B-A3B] Add 512 (enables 0-scratch t1_single_pass_hd256 under speculative_enabled)
-      // and 16384 (tightens 8K..16K QSA 2-pass indexer TGs on W2/W3/W4) split envelopes.
-      // [MODEL:Qwen3.8-Flash-Next] Unlock 512 & 16384 split envelopes (eliminates 8K->32K jump on Conc B=1/W1/W2/W3).
-      // [MODEL:Qwen3.8-27B] Unlock 512 & 16384 split envelopes for Dense 64L H=5120.
-      if ((config.is_qwen4_exp &&
-           ((h == 2048U && config.num_experts == 256) ||
-            (h == 2560U && config.num_experts == 512 &&
-             !detail::forward::env_flag_enabled(
-                 "OMLX_M5_DISABLE_FLASH_QSA_ENV_512_16K")))) ||
-          (is_qwen38_27b_dense() &&
-           !detail::forward::env_flag_enabled(
-               "OMLX_M5_DISABLE_Q27B_SPLIT_ENV_512_16K"))) {
-        envelopes.push_back(std::min(512U, max_active_env));
-        envelopes.push_back(std::min(16384U, max_active_env));
-        // [MODEL:Qwen3.8-27B] Prevent 4K->8K jump on W4_4K (5120), 8K->16K jump on W1 (10240), and 16K->32K jump on 16K prompts (20480).
-        if (is_qwen38_27b_dense() &&
-            !detail::forward::env_flag_enabled(
-                "OMLX_M5_DISABLE_Q27B_SPLIT_ENV_20K")) {
-          envelopes.push_back(std::min(5120U, max_active_env));
-          envelopes.push_back(std::min(10240U, max_active_env));
-          envelopes.push_back(std::min(20480U, max_active_env));
-        }
-      }
-      std::ranges::sort(envelopes);
-      envelopes.erase(std::unique(envelopes.begin(), envelopes.end()),
-                      envelopes.end());
+      const std::vector<U32> envelopes = build_split_envelopes();
       for (U32 capacity :
            {1U, 2U, 3U, 4U, 5U, 6U, 8U, 12U, 16U, 24U, 32U}) {
         if (capacity > workspace_rows_ || capacity > max_active_env)
@@ -3034,10 +3024,11 @@ public:
                 compile(capacity, true, true, envelope));
             ensure_profile_icb(context, split_verify_profiles.back());
             const bool compile_this_tree =
-                is_qwen4_tree_verify_
-                    ? (capacity == 4U || capacity == 6U || capacity == 8U ||
-                       capacity == 12U || capacity == 16U)
-                    : (tree_verify_enabled_ && capacity == 16U);
+                tree_verify_enabled_ &&
+                (is_qwen4_tree_verify_
+                     ? (capacity == 4U || capacity == 6U || capacity == 8U ||
+                        capacity == 12U || capacity == 16U)
+                     : (capacity == 16U));
             if (compile_this_tree) {
               split_tree_verify_profiles.push_back(compile(
                   capacity, true, true, envelope, false, {}, {}, {}, {}, false, {},
@@ -11850,7 +11841,12 @@ public:
         std::to_string(word(float(config.rope_theta))) + ".no" +
         std::to_string(word(normalization_weight_offset)) + ".ctx" +
         std::to_string(max_context) + ".kvp" +
-        std::to_string(page_pool ? kv_pool_key_pages_ : 0U) + ".wsr" +
+        std::to_string(page_pool ? kv_pool_key_pages_ : 0U) +
+        ((page_pool && kv_slab_bound_pages_ != 0U &&
+          kv_slab_bound_pages_ != kv_pool_key_pages_)
+             ? (".kvs" + std::to_string(kv_slab_bound_pages_))
+             : std::string{}) +
+        ".wsr" +
         std::to_string(workspace_rows_) + ".sp" +
         (speculative_enabled ? "1" : "0") +
         ".ring" + std::to_string(feature_ring_rows_) + ".kv-" +
@@ -12047,7 +12043,9 @@ public:
                                 "OMLX_M5_DISABLE_Q27B_M16_LAYER_FUSE")
                                 ? ".mf16_0"
                                 : ".mf16_1") +
-                std::string(tree_verify_enabled_ ? ".stree2" : ".stree0"))
+                std::string((tree_verify_enabled_ || tree_verify_eligible_)
+                                ? ".stree2"
+                                : ".stree0"))
              : std::string{}) +
         ".taps-" + taps_str + ".ws" +
         wsig.hex();
@@ -23463,7 +23461,185 @@ public:
   bool affine4_nax_eligible_ = false;
   Ref attention_positions;
   Ref active_kv_positions;
+  bool tree_verify_eligible_ = false;
   bool tree_verify_enabled_ = false;
+  bool tree_verify_buffers_materialized_ = false;
+
+  void materialize_tree_verify_buffers() {
+    if (tree_verify_buffers_materialized_) {
+      return;
+    }
+    tree_verify_buffers_materialized_ = true;
+    auto tr_buf = std::make_unique<MetalBuffer>(context.make_buffer(128ULL));
+    tr_buf->zero();
+    tree_rows_buf_ = Ref{tr_buf.get(), 0, 128ULL};
+    track_extra_workspace("q27b_tree_rows", *tr_buf);
+    buffers.push_back(std::move(tr_buf));
+
+    const U64 ap_bytes = is_qwen4_tree_verify_ ? 128ULL : 64ULL;
+    auto ap_path_buf =
+        std::make_unique<MetalBuffer>(context.make_buffer(ap_bytes));
+    ap_path_buf->zero();
+    tree_accepted_path_buf_ = Ref{ap_path_buf.get(), 0, ap_bytes};
+    track_extra_workspace("q27b_tree_accepted_path", *ap_path_buf);
+    buffers.push_back(std::move(ap_path_buf));
+
+    if (config.linear_attention_layers() > 0 &&
+        config.linear_num_key_heads > 0 && config.linear_num_key_heads <= 16) {
+      constexpr U64 kGdnTree16PrepBytes = 89088ULL * 4ULL;
+      auto gprep_buf = std::make_unique<MetalBuffer>(
+          context.make_private_buffer(kGdnTree16PrepBytes));
+      gdn_tree16_prep_buf_ = Ref{gprep_buf.get(), 0, kGdnTree16PrepBytes};
+      track_extra_workspace("q27b_gdn_tree16_prep", *gprep_buf);
+      buffers.push_back(std::move(gprep_buf));
+    }
+
+    if (is_qwen4_tree_verify_) {
+      const U64 ple_rep_bytes = 16ULL * U64(h) * U64(config.hc_count) * 2ULL;
+      const U64 idx_k_bytes = 16ULL * U64(config.indexer_head_dim) * 2ULL;
+      const U64 r_qkv_bytes = 2ULL * 16ULL * U64(conv) * 2ULL;
+      const U64 r_key_bytes =
+          2ULL * 16ULL * U64(config.linear_num_key_heads) * 128ULL * 4ULL;
+      const U64 r_dec_bytes =
+          2ULL * 16ULL * U64(config.linear_num_value_heads) * 8ULL;
+      const U64 r_del_bytes = 2ULL * 16ULL * U64(gv) * 4ULL;
+      for (auto &block : blocks) {
+        if (block.conv_state.buffer != nullptr && ple_rep_bytes > 0ULL) {
+          auto pbuf = std::make_unique<MetalBuffer>(
+              context.make_private_buffer(ple_rep_bytes));
+          block.ple_tree_replay = Ref{pbuf.get(), 0, ple_rep_bytes};
+          track_extra_workspace("q4_tree_ple_replay", *pbuf);
+          buffers.push_back(std::move(pbuf));
+        }
+        if (block.index_raw.buffer != nullptr && idx_k_bytes > 0ULL) {
+          auto ibuf = std::make_unique<MetalBuffer>(
+              context.make_private_buffer(idx_k_bytes));
+          block.index_tree_k = Ref{ibuf.get(), 0, idx_k_bytes};
+          track_extra_workspace("q4_tree_index_k", *ibuf);
+          buffers.push_back(std::move(ibuf));
+        }
+        if (block.type == LayerType::linear_attention) {
+          auto b_qkv = std::make_unique<MetalBuffer>(
+              context.make_private_buffer(r_qkv_bytes));
+          block.q4_tree_replay_qkv = Ref{b_qkv.get(), 0, r_qkv_bytes};
+          track_extra_workspace("q4_tree_replay_qkv", *b_qkv);
+          buffers.push_back(std::move(b_qkv));
+
+          auto b_key = std::make_unique<MetalBuffer>(
+              context.make_private_buffer(r_key_bytes));
+          block.q4_tree_replay_keys = Ref{b_key.get(), 0, r_key_bytes};
+          track_extra_workspace("q4_tree_replay_keys", *b_key);
+          buffers.push_back(std::move(b_key));
+
+          auto b_dec = std::make_unique<MetalBuffer>(
+              context.make_private_buffer(r_dec_bytes));
+          block.q4_tree_replay_decays = Ref{b_dec.get(), 0, r_dec_bytes};
+          track_extra_workspace("q4_tree_replay_decays", *b_dec);
+          buffers.push_back(std::move(b_dec));
+
+          auto b_del = std::make_unique<MetalBuffer>(
+              context.make_private_buffer(r_del_bytes));
+          block.q4_tree_replay_deltas = Ref{b_del.get(), 0, r_del_bytes};
+          track_extra_workspace("q4_tree_replay_deltas", *b_del);
+          buffers.push_back(std::move(b_del));
+        }
+      }
+    }
+  }
+
+  [[nodiscard]] std::vector<U32> build_split_envelopes() const {
+    const U32 max_active_env = effective_kv_capacity_tokens();
+    std::vector<U32> envelopes{std::min(2048U, max_active_env),
+                               std::min(8192U, max_active_env),
+                               std::min(32768U, max_active_env),
+                               std::min(65536U, max_active_env),
+                               std::min(131072U, max_active_env),
+                               std::min(262144U, max_active_env),
+                               max_active_env};
+    // [MODEL:Qwen4-35B-A3B] Add 512 (enables 0-scratch t1_single_pass_hd256 under speculative_enabled)
+    // and 16384 (tightens 8K..16K QSA 2-pass indexer TGs on W2/W3/W4) split envelopes.
+    // [MODEL:Qwen3.8-Flash-Next] Unlock 512 & 16384 split envelopes (eliminates 8K->32K jump on Conc B=1/W1/W2/W3).
+    // [MODEL:Qwen3.8-27B] Unlock 512 & 16384 split envelopes for Dense 64L H=5120.
+    if ((config.is_qwen4_exp &&
+         ((h == 2048U && config.num_experts == 256) ||
+          (h == 2560U && config.num_experts == 512 &&
+           !detail::forward::env_flag_enabled(
+               "OMLX_M5_DISABLE_FLASH_QSA_ENV_512_16K")))) ||
+        (is_qwen38_27b_dense() &&
+         !detail::forward::env_flag_enabled(
+             "OMLX_M5_DISABLE_Q27B_SPLIT_ENV_512_16K"))) {
+      envelopes.push_back(std::min(512U, max_active_env));
+      envelopes.push_back(std::min(16384U, max_active_env));
+      // [MODEL:Qwen3.8-27B] Prevent 4K->8K jump on W4_4K (5120), 8K->16K jump on W1 (10240), and 16K->32K jump on 16K prompts (20480).
+      if (is_qwen38_27b_dense() &&
+          !detail::forward::env_flag_enabled(
+              "OMLX_M5_DISABLE_Q27B_SPLIT_ENV_20K")) {
+        envelopes.push_back(std::min(5120U, max_active_env));
+        envelopes.push_back(std::min(10240U, max_active_env));
+        envelopes.push_back(std::min(20480U, max_active_env));
+      }
+    }
+    std::ranges::sort(envelopes);
+    envelopes.erase(std::unique(envelopes.begin(), envelopes.end()),
+                    envelopes.end());
+    return envelopes;
+  }
+
+  void compile_tree_verify_profiles() {
+    if (!speculative_enabled || !tree_verify_enabled_) {
+      return;
+    }
+    if (is_qwen4_tree_verify_) {
+      if (!split_attention_enabled && tree_verify_profiles.empty()) {
+        for (U32 capacity : {4U, 6U, 8U, 12U, 16U}) {
+          if (capacity > workspace_rows_ || capacity > max_context)
+            break;
+          tree_verify_profiles.push_back(compile(
+              capacity, true, false, 0, false, {}, {}, {}, {}, false, {},
+              std::nullopt, {}, nullptr, false, {}, {}, /*tree_verify=*/true));
+          ensure_profile_icb(context, tree_verify_profiles.back());
+        }
+      }
+      if (!has_q4_light_tree_commit_profile) {
+        q4_light_tree_commit_profile = compile_q4_light_tree_commit();
+        ensure_profile_icb(context, q4_light_tree_commit_profile);
+        has_q4_light_tree_commit_profile = true;
+      }
+      if (!has_q4_gdn_flush_profile) {
+        q4_gdn_flush_profile = compile_q4_gdn_flush();
+        ensure_profile_icb(context, q4_gdn_flush_profile);
+        has_q4_gdn_flush_profile = true;
+      }
+    } else if (!has_tree_commit_profile) {
+      tree_commit_profile = compile_tree_commit();
+      ensure_profile_icb(context, tree_commit_profile);
+      has_tree_commit_profile = true;
+    }
+    if (split_attention_enabled && split_tree_verify_profiles.empty()) {
+      const U32 max_active_env = effective_kv_capacity_tokens();
+      const std::vector<U32> envelopes = build_split_envelopes();
+      for (U32 capacity :
+           {1U, 2U, 3U, 4U, 5U, 6U, 8U, 12U, 16U, 24U, 32U}) {
+        if (capacity > workspace_rows_ || capacity > max_active_env)
+          break;
+        const bool want_cap =
+            is_qwen4_tree_verify_
+                ? (capacity == 4U || capacity == 6U || capacity == 8U ||
+                   capacity == 12U || capacity == 16U)
+                : (capacity == 16U);
+        if (!want_cap)
+          continue;
+        for (const U32 envelope : envelopes) {
+          if (envelope < capacity)
+            continue;
+          split_tree_verify_profiles.push_back(compile(
+              capacity, true, true, envelope, false, {}, {}, {}, {}, false, {},
+              std::nullopt, {}, nullptr, false, {}, {}, /*tree_verify=*/true));
+          ensure_profile_icb(context, split_tree_verify_profiles.back());
+        }
+      }
+    }
+  }
   Ref tree_rows_buf_{};
   Ref tree_accepted_path_buf_{};
   Ref gdn_tree16_prep_buf_{};
@@ -24029,6 +24205,7 @@ public:
   U32 hibernated_standby_pages_ = 0U;
   U32 max_kv_pool_pages_ = 0U;
   U32 kv_pool_key_pages_ = 0U;
+  U32 kv_slab_bound_pages_ = 0U;
   bool state_dirty_ = true;
   bool compiling_verify_ = false;
   bool compiling_verify_exact_t1_ = false;
@@ -24048,6 +24225,9 @@ public:
   mutable std::atomic<bool> kv_arena_bytes_valid_{false};
   std::mutex shared_secondaries_mu_;
   std::vector<Impl *> shared_secondaries_;
+  std::uint64_t kv_slab_generation_ = 0ULL;
+  std::size_t inflight_secondary_builds_ = 0U;
+  std::vector<std::unique_ptr<MetalBuffer>> retired_kv_slabs_;
 
   void rebind_all_profiles(
       const std::unordered_map<const MetalBuffer *, const MetalBuffer *> &ptr_map,
@@ -24241,14 +24421,16 @@ public:
       return;
     std::unordered_map<const MetalBuffer *, const MetalBuffer *> ptr_map;
     ptr_map.reserve(hibernated_kv_slabs_.size());
+    std::vector<std::unique_ptr<MetalBuffer>> old_bufs;
+    old_bufs.reserve(hibernated_kv_slabs_.size());
     for (const auto &rec : hibernated_kv_slabs_) {
       auto &slot_uptr = buffers.at(rec.buffers_vec_idx);
       const MetalBuffer *old_ptr = slot_uptr.get();
-      *slot_uptr = MetalBuffer{};
       auto restored =
           std::make_unique<MetalBuffer>(context.make_buffer(rec.full_bytes));
       const MetalBuffer *new_ptr = restored.get();
       ptr_map.emplace(old_ptr, new_ptr);
+      old_bufs.push_back(std::move(slot_uptr));
       slot_uptr = std::move(restored);
       auto &blk = blocks.at(rec.block_index);
       if (rec.is_state1) {
@@ -24260,6 +24442,7 @@ public:
     rebind_all_profiles(ptr_map, /*rebuild_icbs=*/true);
     {
       std::scoped_lock lock(shared_secondaries_mu_);
+      ++kv_slab_generation_;
       for (Impl *sec : shared_secondaries_) {
         if (!sec)
           continue;
@@ -24276,7 +24459,14 @@ public:
         }
         sec->rebind_all_profiles(ptr_map, /*rebuild_icbs=*/true);
       }
+      if (inflight_secondary_builds_ > 0U) {
+        for (auto &ob : old_bufs) {
+          retired_kv_slabs_.push_back(std::move(ob));
+        }
+        old_bufs.clear();
+      }
     }
+    old_bufs.clear();
     hibernated_kv_slabs_.clear();
     hibernated_standby_pages_ = 0U;
     state_dirty_ = true;
@@ -24468,10 +24658,13 @@ public:
     const auto rebind_start = std::chrono::steady_clock::now();
     {
       std::scoped_lock lock(shared_secondaries_mu_);
+      ++kv_slab_generation_;
+      kv_slab_bound_pages_ = target;
       for (Impl *sec : shared_secondaries_) {
         if (!sec) {
           continue;
         }
+        sec->kv_slab_bound_pages_ = target;
         for (const auto &pl : planes) {
           if (pl.block_index >= sec->blocks.size()) {
             continue;
@@ -24485,6 +24678,12 @@ public:
           }
         }
         sec->rebind_all_profiles(ptr_map, /*rebuild_icbs=*/true);
+      }
+      if (inflight_secondary_builds_ > 0U) {
+        for (auto &ob : old_bufs) {
+          retired_kv_slabs_.push_back(std::move(ob));
+        }
+        old_bufs.clear();
       }
     }
     rebind_all_profiles(ptr_map, /*rebuild_icbs=*/true);
@@ -26337,6 +26536,20 @@ bool QwenForward::supports_tree_verify() const noexcept {
          !p.split_tree_verify_profiles.empty();
 }
 
+bool QwenForward::tree_verify_eligible() const noexcept {
+  return impl_->tree_verify_eligible_;
+}
+
+void QwenForward::ensure_tree_verify_ready() {
+  auto &p = *impl_;
+  if (p.tree_verify_enabled_ || !p.tree_verify_eligible_) {
+    return;
+  }
+  p.materialize_tree_verify_buffers();
+  p.tree_verify_enabled_ = true;
+  p.compile_tree_verify_profiles();
+}
+
 bool QwenForward::supports_q4_deferred_tree() const noexcept {
   return impl_->is_qwen4_tree_verify_ && supports_tree_verify();
 }
@@ -27823,6 +28036,9 @@ QwenForward::shrink_kv_pool_when_idle(std::uint32_t standby_pages) {
   }
   {
     std::scoped_lock lock(p.shared_secondaries_mu_);
+    if (p.inflight_secondary_builds_ > 0U) {
+      return freed_bytes;
+    }
     for (const Impl *sec : p.shared_secondaries_) {
       if (!sec)
         continue;

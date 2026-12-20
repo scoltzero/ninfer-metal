@@ -13,8 +13,23 @@
 #include <thread>
 #include <unordered_map>
 #include <unordered_set>
+#include <vector>
 
 namespace omlx::m5 {
+
+struct ExternalMemoryProcess {
+  std::int32_t pid = 0;
+  std::string name;
+  std::uint64_t phys_footprint_bytes = 0;
+};
+
+// Read-only snapshot of top external high-memory processes via macOS libproc.
+// Never signals or modifies any process.
+[[nodiscard]] std::vector<ExternalMemoryProcess>
+sample_top_external_memory_processes(
+    std::size_t limit = 3,
+    const std::vector<std::int32_t> &exclude_pids = {},
+    std::uint64_t min_bytes = (256ULL << 20));
 
 // Queries total physical RAM via sysctl hw.memsize on Apple Silicon.
 [[nodiscard]] std::uint64_t detect_physical_memory_bytes() noexcept;
@@ -212,6 +227,7 @@ public:
   void configure_host_guard(UmaHostGuardConfig config);
   void register_child_pid(std::int32_t pid) noexcept;
   void unregister_child_pid(std::int32_t pid) noexcept;
+  [[nodiscard]] std::vector<std::int32_t> tracked_pids() const;
   [[nodiscard]] std::uint64_t child_processes_footprint_bytes() const noexcept;
   void record_memory_release(std::uint64_t freed_bytes) noexcept;
   void set_pressure_callback(std::function<void(UmaPressureLevel, int)> cb);

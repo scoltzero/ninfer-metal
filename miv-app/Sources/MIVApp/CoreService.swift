@@ -1415,12 +1415,30 @@ final class ManagedOutputTail {
 }
 
 extension CoreService {
-    func clearRuntimeCache(scope: String, includePinned: Bool = true) async throws -> CoreCacheClearResult {
+    func clearRuntimeCache(scope: String, includePinned: Bool = true, shrinkIdleSlots: Bool = false) async throws -> CoreCacheClearResult {
         if settings.mode == .managed {
-            return try await adminConnection().clearCache(scope: scope, includePinned: includePinned)
+            return try await adminConnection().clearCache(scope: scope, includePinned: includePinned, shrinkIdleSlots: shrinkIdleSlots)
         }
         guard let base = browserURL else { throw CoreFailure("服务地址无效。") }
-        return try await CoreConnection(base: base, key: apiKey).clearCache(scope: scope, includePinned: includePinned)
+        return try await CoreConnection(base: base, key: apiKey).clearCache(scope: scope, includePinned: includePinned, shrinkIdleSlots: shrinkIdleSlots)
+    }
+
+    func controlModelSlots(modelID: String, action: String, targetSlots: Int? = nil) async throws -> CoreSlotControlResult {
+        let result: CoreSlotControlResult
+        if settings.mode == .managed {
+            result = try await adminConnection().controlModelSlots(modelID: modelID, action: action, targetSlots: targetSlots)
+        } else {
+            guard let base = browserURL else { throw CoreFailure("服务地址无效。") }
+            result = try await CoreConnection(base: base, key: apiKey).controlModelSlots(modelID: modelID, action: action, targetSlots: targetSlots)
+        }
+        await refresh()
+        return result
+    }
+
+    func clearHotCacheAndShrinkIdleSlots(includePinned: Bool = true) async throws -> CoreCacheClearResult {
+        let result = try await clearRuntimeCache(scope: "hot", includePinned: includePinned, shrinkIdleSlots: true)
+        await refresh()
+        return result
     }
 
     func reapSsdCache() async throws -> CoreCacheReapResponse {

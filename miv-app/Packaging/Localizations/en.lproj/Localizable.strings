@@ -2312,3 +2312,15 @@
 "settings.miv.spec.field.draft_dir_v1.detail" = "DFlash2-Q8 v1 directory used for code, no-think, T=0, and concurrency.";
 "settings.miv.spec.field.draft_dir_v2.label" = "Qwen4 v2 draft directory";
 "settings.miv.spec.field.draft_dir_v2.detail" = "DFlash2-Q8 v2 directory used for B=1 thinking.";
+"status.slots.counter.help" = "Active / ready (configured) concurrency slots";
+"status.slots.expanding" = "Expanding…";
+"status.slots.memory_capped" = "Memory-capped";
+"status.slots.memory_capped_banner" = "Slot expansion paused to protect UMA headroom.";
+"status.slots.recommend_mmap_ple" = "Tip: switching PLE residency to mmap frees RAM for additional concurrency slots.";
+"status.slots.top_external_title" = "Top external memory consumers (read-only):";
+"status.slots.action.reprobe_expand" = "Recheck & Expand Slots";
+"status.slots.action.shrink_and_clear" = "Release Idle Slots & Cache";
+"status.slots.action.shrink_idle" = "Release Idle Slots";
+"status.slots.expand_started_fmt" = "Expanding slots (%lld ready, %lld building).";
+"status.slots.shrink_done_fmt" = "Released %lld idle slots & cache (%@ freed).";
+"models.concurrency.progressive_hint" = "Idle keeps 1 slot to save UMA; bursts expand up to configured slots within available memory headroom.";

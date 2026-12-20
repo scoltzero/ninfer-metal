@@ -719,6 +719,16 @@ TrimCacheReport EngineRouter::clear_vision_cache() {
   return backend_->clear_vision_cache();
 }
 
+SlotControlReport
+EngineRouter::shrink_idle_secondary_slots(std::uint64_t target_free_bytes) {
+  return backend_->shrink_idle_secondary_slots(target_free_bytes);
+}
+
+SlotControlReport
+EngineRouter::expand_slots_to_budget(std::size_t target_slots) {
+  return backend_->expand_slots_to_budget(target_slots);
+}
+
 KvCacheReapReport
 EngineRouter::reap_kv_cache(const KvCacheReapRequest &request) {
   return backend_->reap_kv_cache(request);

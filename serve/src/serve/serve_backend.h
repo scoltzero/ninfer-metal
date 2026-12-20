@@ -54,6 +54,16 @@ public:
     return trim_cache(0);
   }
   [[nodiscard]] virtual TrimCacheReport clear_vision_cache() { return {}; }
+  [[nodiscard]] virtual SlotControlReport
+  shrink_idle_secondary_slots(std::uint64_t target_free_bytes = 0) {
+    (void)target_free_bytes;
+    return {};
+  }
+  [[nodiscard]] virtual SlotControlReport
+  expand_slots_to_budget(std::size_t target_slots = 0) {
+    (void)target_slots;
+    return {};
+  }
   [[nodiscard]] virtual KvCacheReapReport
   reap_kv_cache(const KvCacheReapRequest &request) {
     (void)request;
@@ -158,6 +168,20 @@ public:
       resident_bytes_.store(report.resident_bytes, std::memory_order_relaxed);
     }
     return report;
+  }
+
+  [[nodiscard]] SlotControlReport
+  shrink_idle_secondary_slots(std::uint64_t target_free_bytes = 0) override {
+    auto report = engine_->shrink_idle_secondary_slots(target_free_bytes);
+    if (report.resident_bytes > 0) {
+      resident_bytes_.store(report.resident_bytes, std::memory_order_relaxed);
+    }
+    return report;
+  }
+
+  [[nodiscard]] SlotControlReport
+  expand_slots_to_budget(std::size_t target_slots = 0) override {
+    return engine_->expand_slots_to_budget(target_slots);
   }
 
   [[nodiscard]] KvCacheReapReport

@@ -2312,3 +2312,15 @@
 "settings.miv.spec.field.draft_dir_v1.detail" = "用于代码/非思考/T=0/并发的 DFlash2-Q8 v1 目录。";
 "settings.miv.spec.field.draft_dir_v2.label" = "Qwen4 v2 草稿目录";
 "settings.miv.spec.field.draft_dir_v2.detail" = "用于 B=1 Thinking 的 DFlash2-Q8 v2 目录。";
+"status.slots.counter.help" = "活跃请求 / 已就绪（已配置）并发槽位";
+"status.slots.expanding" = "扩展中…";
+"status.slots.memory_capped" = "受内存限制";
+"status.slots.memory_capped_banner" = "已暂停扩展并发槽位以保护统一内存余量。";
+"status.slots.recommend_mmap_ple" = "建议：将 PLE 常驻模式切换为 mmap 可释放内存以支持更多并发槽位。";
+"status.slots.top_external_title" = "外部高内存占用进程（仅只读提示）：";
+"status.slots.action.reprobe_expand" = "重检并补齐槽位";
+"status.slots.action.shrink_and_clear" = "释放空闲槽位与缓存";
+"status.slots.action.shrink_idle" = "释放空闲槽位";
+"status.slots.expand_started_fmt" = "正在补齐槽位（%lld 已就绪，%lld 构建中）。";
+"status.slots.shrink_done_fmt" = "已释放 %lld 个空闲槽位及缓存（回收 %@）。";
+"models.concurrency.progressive_hint" = "空闲时仅保留 1 个槽位以节省内存；并发突增时在可用内存余量内按需扩展。";

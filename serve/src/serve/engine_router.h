@@ -127,6 +127,10 @@ public:
   trim_cache(std::uint64_t target_free_bytes = 0);
   [[nodiscard]] TrimCacheReport clear_hot_cache(bool include_pinned = true);
   [[nodiscard]] TrimCacheReport clear_vision_cache();
+  [[nodiscard]] SlotControlReport
+  shrink_idle_secondary_slots(std::uint64_t target_free_bytes = 0);
+  [[nodiscard]] SlotControlReport
+  expand_slots_to_budget(std::size_t target_slots = 0);
   [[nodiscard]] KvCacheReapReport
   reap_kv_cache(const KvCacheReapRequest &request);
   [[nodiscard]] KvCacheReapReport

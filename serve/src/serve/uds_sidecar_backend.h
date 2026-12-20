@@ -43,6 +43,10 @@ public:
   [[nodiscard]] TrimCacheReport
   clear_hot_cache(bool include_pinned = true) override;
   [[nodiscard]] TrimCacheReport clear_vision_cache() override;
+  [[nodiscard]] SlotControlReport
+  shrink_idle_secondary_slots(std::uint64_t target_free_bytes = 0) override;
+  [[nodiscard]] SlotControlReport
+  expand_slots_to_budget(std::size_t target_slots = 0) override;
   [[nodiscard]] KvCacheReapReport
   reap_kv_cache(const KvCacheReapRequest &request) override;
   [[nodiscard]] KvCacheReapReport

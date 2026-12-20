@@ -1065,14 +1065,23 @@ public:
             std::min<std::uint32_t>(queries[i].max_k, dense_k_cap);
         if (auto_qwen4_ultra_bounded && qwen4_35b_a3b &&
             queries.size() >= 5U) {
-          // [MODEL:Qwen4-35B-A3B] At B=5..8 on M5 Ultra, cap per-slot verify K<=4
+          // [MODEL:Qwen4-35B-A3B] At B=5..7 on M5 Ultra, cap per-slot verify K<=4
           // (M<=40..48 Skinny NAX RF<=6) within max_batch_verify_tokens share.
+          // At B=8, K=4 yields total_m=40 > 32, falling off fused t<=32
+          // hc_nax_bm32 and concat4 kernels; cap B>=8 at K<=3 (total_m=32).
           const std::uint32_t share_cap =
               (cfg_.max_batch_verify_tokens > queries.size())
                   ? std::uint32_t(
                         (cfg_.max_batch_verify_tokens / queries.size()) - 1U)
                   : 0U;
-          limit = std::min<std::uint32_t>({limit, share_cap, 4U});
+          std::uint32_t b5_8_cap = 4U;
+          if (queries.size() >= 8U && ![]() noexcept {
+                const char *v = std::getenv("OMLX_M5_DISABLE_Q4_B8_K3_CAP");
+                return v != nullptr && std::string_view(v) == "1";
+              }()) {
+            b5_8_cap = 3U;
+          }
+          limit = std::min<std::uint32_t>({limit, share_cap, b5_8_cap});
         } else if (auto_qwen4_ultra_bounded && qwen4_35b_a3b &&
                    !q4_s9_spec_policy_disabled() && queries.size() == 4U &&
                    queries[i].context_tokens >= 4096U) {

@@ -420,6 +420,62 @@ void add_rope_scaling_request(Json &object, const ModelInstance &model) {
   }
 }
 
+Json external_processes_json(
+    const std::vector<omlx::m5::ExternalMemoryProcess> &procs) {
+  Json arr = Json::array();
+  for (const auto &p : procs) {
+    arr.push_back({{"pid", p.pid},
+                   {"name", p.name},
+                   {"phys_footprint_bytes", p.phys_footprint_bytes}});
+  }
+  return arr;
+}
+
+Json slot_control_report_json(const omlx::m5::SlotControlReport &r) {
+  return {
+      {"action", r.action},
+      {"configured_max_concurrency", r.configured_max_concurrency},
+      {"ready_slots", r.ready_slots},
+      {"building_slots", r.building_slots},
+      {"slots_changed", r.slots_changed},
+      {"freed_bytes", r.freed_bytes},
+      {"resident_bytes", r.resident_bytes},
+      {"memory_capped", r.memory_capped},
+      {"shortfall_bytes", r.shortfall_bytes},
+      {"warning", r.warning},
+      {"recommend_mmap_ple", r.recommend_mmap_ple},
+      {"top_external_processes",
+       external_processes_json(r.top_external_processes)},
+  };
+}
+
+void add_preflight_slot_advisory(Json &model, const ModelInstance &m) {
+  if (m.preflight_slot_warning.empty()) {
+    return;
+  }
+  const int ready = model.value("ready_slots", 1);
+  const int configured =
+      model.value("configured_max_concurrency", m.max_concurrency);
+  const std::string live_warn = model.value("slot_capacity_warning", "");
+  if (live_warn.empty() && ready < configured) {
+    model["slot_capacity_warning"] = m.preflight_slot_warning;
+    if (model.value("slot_shortfall_bytes", 0ULL) == 0ULL) {
+      model["slot_shortfall_bytes"] = m.preflight_slot_shortfall_bytes;
+    }
+    if (!model.value("slot_recommend_mmap_ple", false) &&
+        m.preflight_recommend_mmap_ple) {
+      model["slot_recommend_mmap_ple"] = true;
+    }
+    if ((!model.contains("top_external_processes") ||
+         !model["top_external_processes"].is_array() ||
+         model["top_external_processes"].empty()) &&
+        !m.preflight_top_external_processes.empty()) {
+      model["top_external_processes"] =
+          external_processes_json(m.preflight_top_external_processes);
+    }
+  }
+}
+
 void add_runtime_settings(Json &model, const StatsReport &stats) {
   if (stats.prefill_ane_effective_reported) {
     model["prefill_ane_mode_effective"] = stats.prefill_ane_mode_effective;
@@ -505,6 +561,20 @@ void add_runtime_settings(Json &model, const StatsReport &stats) {
   if (stats.vision_weight_bytes > 0) {
     model["vision_weight_bytes"] = stats.vision_weight_bytes;
   }
+  const std::int32_t cfg_conc =
+      std::max<std::int32_t>(stats.configured_max_concurrency,
+                             std::max<std::int32_t>(1, stats.max_concurrency));
+  const std::int32_t ready_n = std::max<std::int32_t>(1, stats.ready_slots);
+  model["configured_max_concurrency"] = cfg_conc;
+  model["ready_slots"] = ready_n;
+  model["building_slots"] = std::max<std::int32_t>(0, stats.building_slots);
+  model["slot_memory_capped"] = stats.slot_memory_capped;
+  model["slot_shortfall_bytes"] = stats.slot_shortfall_bytes;
+  model["per_extra_slot_bytes"] = stats.per_extra_slot_bytes;
+  model["slot_capacity_warning"] = stats.slot_capacity_warning;
+  model["slot_recommend_mmap_ple"] = stats.slot_recommend_mmap_ple;
+  model["top_external_processes"] =
+      external_processes_json(stats.top_external_processes);
 }
 
 Json transition_object(const ModelTransitionState &t) {
@@ -2023,10 +2093,15 @@ MivAuthDecision MivControlPlane::check_auth(
   const bool is_request_cancel =
       path.starts_with("/v1/requests/") && path.ends_with("/cancel") &&
       path.size() > std::string_view("/v1/requests//cancel").size();
+  const bool is_model_slots =
+      (path.starts_with("/v1/models/") && path.ends_with("/slots") &&
+       path.size() > std::string_view("/v1/models//slots").size()) ||
+      (path.starts_with("/v1/v1/models/") && path.ends_with("/slots") &&
+       path.size() > std::string_view("/v1/v1/models//slots").size());
   if (path == "/v1/models/load" || path == "/v1/models/unload" ||
       path == "/v1/models/pin" || path == "/v1/cache/clear" ||
       path == "/v1/cache/reap" || path == "/v1/storage/volumes" ||
-      path == "/v1/usage/requests" || is_request_cancel ||
+      path == "/v1/usage/requests" || is_request_cancel || is_model_slots ||
       path == "/v1/config/toml" || path == "/v1/config/validate-toml") {
     return authorize_admin(get_header);
   }
@@ -2506,6 +2581,7 @@ nlohmann::json MivControlPlane::build_model_object(const ModelInstance &m) const
     try {
       const auto st = m.router->stats();
       add_runtime_settings(result, st);
+      add_preflight_slot_advisory(result, m);
       if (st.max_concurrency > 0) {
         result["max_concurrency"] = st.max_concurrency;
       }
@@ -3019,6 +3095,7 @@ MivControlPlane::handle_cache_clear(const MivControlRequest &req) {
   bool hibernate = false;
   std::string scope = "hot";
   bool include_pinned = true;
+  bool shrink_idle_slots = false;
   Json body = Json::object();
   if (!req.body.empty()) {
     const Json parsed = Json::parse(req.body, nullptr, false);
@@ -3048,6 +3125,16 @@ MivControlPlane::handle_cache_clear(const MivControlRequest &req) {
   } else if (body.contains("include_pinned") &&
              body.at("include_pinned").is_boolean()) {
     include_pinned = body.at("include_pinned").get<bool>();
+  }
+  if (const auto sq = req.query_param("shrink_idle_slots"); sq.has_value()) {
+    const std::string sv = trim_and_lower_ascii(*sq);
+    shrink_idle_slots = (sv == "true" || sv == "1" || sv == "yes" || sv == "on");
+  } else if (body.contains("shrink_idle_slots") &&
+             body.at("shrink_idle_slots").is_boolean()) {
+    shrink_idle_slots = body.at("shrink_idle_slots").get<bool>();
+  }
+  if (hibernate) {
+    shrink_idle_slots = true;
   }
 
   std::uint64_t hot_freed = 0ULL;
@@ -3088,17 +3175,68 @@ MivControlPlane::handle_cache_clear(const MivControlRequest &req) {
     vision_evicted += feat_rep.evicted_entries;
   }
 
+  std::uint64_t slots_freed = 0ULL;
+  std::int32_t slots_shrunk = 0;
+  if (shrink_idle_slots) {
+    const auto srep = host_->shrink_all_idle_slots();
+    slots_freed = srep.freed_bytes;
+    slots_shrunk = srep.slots_changed;
+  }
+
   return make_json_response(
-      200, {{"freed_bytes", hot_freed + cold_freed + vision_freed},
+      200, {{"freed_bytes", hot_freed + cold_freed + vision_freed + slots_freed},
             {"hibernate", hibernate},
             {"scope", scope},
             {"include_pinned", include_pinned},
+            {"shrink_idle_slots", shrink_idle_slots},
+            {"slots_shrunk", slots_shrunk},
+            {"slots_freed_bytes", slots_freed},
             {"hot_freed_bytes", hot_freed},
             {"hot_evicted_entries", hot_evicted},
             {"cold_freed_bytes", cold_freed},
             {"cold_deleted_sessions", cold_deleted},
             {"vision_freed_bytes", vision_freed},
             {"vision_evicted_entries", vision_evicted}});
+}
+
+MivControlResponse
+MivControlPlane::handle_model_slots(std::string_view model_id_raw,
+                                    const MivControlRequest &req) const {
+  const std::string model_id = url_decode_component(model_id_raw, false);
+  auto model = host_->find_model(model_id);
+  if (model == nullptr) {
+    return make_openai_error_response(
+        404, "Model '" + model_id + "' not found",
+        "invalid_request_error", "model_not_found");
+  }
+  Json body = Json::object();
+  if (!req.body.empty()) {
+    const Json parsed = Json::parse(req.body, nullptr, false);
+    if (!parsed.is_object()) {
+      return make_openai_error_response(
+          400, "request body must be valid JSON object",
+          "invalid_request_error", "invalid_json");
+    }
+    body = parsed;
+  }
+  const std::string action =
+      trim_and_lower_ascii(body.value("action", std::string{}));
+  if (action == "shrink_idle") {
+    const std::uint64_t target_free_bytes =
+        body.value("target_free_bytes", 0ULL);
+    return make_json_response(
+        200, slot_control_report_json(
+                 host_->shrink_model_idle_slots(model->id, target_free_bytes)));
+  }
+  if (action == "expand") {
+    const std::size_t target_slots = body.value("target_slots", 0U);
+    return make_json_response(
+        200, slot_control_report_json(
+                 host_->expand_model_slots(model->id, target_slots)));
+  }
+  return make_openai_error_response(
+      400, "action must be 'shrink_idle' or 'expand'",
+      "invalid_request_error", "invalid_action");
 }
 
 MivControlResponse
@@ -3689,6 +3827,7 @@ MivControlResponse MivControlPlane::handle_health() const {
   std::uint64_t vision_feat_budget = 0;
   std::uint64_t vision_feat_entries = 0;
   bool any_has_vision = false;
+  bool any_slot_memory_capped = false;
   for (const auto &m : all_models) {
     try {
       const auto cap = m->router->capacity();
@@ -3754,6 +3893,10 @@ MivControlResponse MivControlPlane::handle_health() const {
           {"vision_feature_cache_entries", st.vision_feature_cache_entries},
       });
       add_runtime_settings(models_json.back(), st);
+      add_preflight_slot_advisory(models_json.back(), *m);
+      if (st.slot_memory_capped) {
+        any_slot_memory_capped = true;
+      }
     } catch (const std::exception &err) {
       ++unhealthy_count;
       std::uint64_t resident = 0;
@@ -3860,6 +4003,15 @@ MivControlResponse MivControlPlane::handle_health() const {
       {"free_headroom_bytes", uma_snap.free_headroom_bytes},
       {"release_credit_bytes", uma_snap.release_credit_bytes},
   };
+  if (uma_snap.pressure_level >= omlx::m5::UmaPressureLevel::Soft ||
+      any_slot_memory_capped) {
+    std::vector<std::int32_t> exclude_pids;
+    if (const auto uma_arb = host_->uma_arbiter(); uma_arb != nullptr) {
+      exclude_pids = uma_arb->tracked_pids();
+    }
+    memory_pressure_json["top_external_processes"] = external_processes_json(
+        omlx::m5::sample_top_external_memory_processes(3U, exclude_pids));
+  }
   const double cfg_hot_budget_gb = host_->shared_prefix_cache_budget_gb();
   const double cfg_hot_elastic_gb =
       host_->shared_prefix_cache_elastic_max_gb();
@@ -3973,6 +4125,10 @@ MivControlResponse MivControlPlane::handle_metrics() const {
   std::vector<PerModelSnapshot> per_model;
   per_model.reserve(all_models.size());
 
+  std::int32_t total_slots_configured = 0;
+  std::int32_t total_slots_ready = 0;
+  std::int32_t total_slots_building = 0;
+  std::int32_t any_slot_memory_capped_metric = 0;
   RouterMetricsSnapshot agg{};
   agg.capacity.max_concurrency = 0;
   for (const auto &m : all_models) {
@@ -4009,6 +4165,16 @@ MivControlResponse MivControlPlane::handle_metrics() const {
     agg.capacity.queued_requests += snap.capacity.queued_requests;
     agg.capacity.max_concurrency +=
         snap.backend_healthy ? snap.capacity.max_concurrency : m->max_concurrency;
+    total_slots_configured += std::max<std::int32_t>(
+        snap.engine_stats.configured_max_concurrency,
+        snap.backend_healthy ? snap.capacity.max_concurrency : m->max_concurrency);
+    total_slots_ready +=
+        std::max<std::int32_t>(1, snap.engine_stats.ready_slots);
+    total_slots_building +=
+        std::max<std::int32_t>(0, snap.engine_stats.building_slots);
+    if (snap.engine_stats.slot_memory_capped) {
+      any_slot_memory_capped_metric = 1;
+    }
     agg.engine_stats.emitted_tokens += snap.engine_stats.emitted_tokens;
     agg.engine_stats.prefix_hits += snap.engine_stats.prefix_hits;
     agg.engine_stats.prefix_partial_hits += snap.engine_stats.prefix_partial_hits;
@@ -4115,6 +4281,18 @@ MivControlResponse MivControlPlane::handle_metrics() const {
          "slots.\n"
       << "# TYPE ninfer_metal_max_concurrency gauge\n"
       << "ninfer_metal_max_concurrency " << agg.capacity.max_concurrency << "\n"
+      << "# HELP ninfer_metal_slots_configured Total configured concurrency slots.\n"
+      << "# TYPE ninfer_metal_slots_configured gauge\n"
+      << "ninfer_metal_slots_configured " << total_slots_configured << "\n"
+      << "# HELP ninfer_metal_slots_ready Total materialized ready concurrency slots.\n"
+      << "# TYPE ninfer_metal_slots_ready gauge\n"
+      << "ninfer_metal_slots_ready " << total_slots_ready << "\n"
+      << "# HELP ninfer_metal_slots_building Total concurrency slots currently building.\n"
+      << "# TYPE ninfer_metal_slots_building gauge\n"
+      << "ninfer_metal_slots_building " << total_slots_building << "\n"
+      << "# HELP ninfer_metal_slot_memory_capped Whether any model capped slot expansion due to UMA headroom.\n"
+      << "# TYPE ninfer_metal_slot_memory_capped gauge\n"
+      << "ninfer_metal_slot_memory_capped " << any_slot_memory_capped_metric << "\n"
       << "# HELP ninfer_metal_generated_tokens_total Total generated tokens "
          "delivered.\n"
       << "# TYPE ninfer_metal_generated_tokens_total counter\n"
@@ -4610,6 +4788,18 @@ MivControlPlane::handle_route(const MivControlRequest &req) {
     }
     if (path == "/v1/models/pin") {
       return handle_pin_model(req);
+    }
+    if (path.starts_with("/v1/models/") && path.ends_with("/slots") &&
+        path.size() > std::string_view("/v1/models//slots").size()) {
+      const auto id_sv = path.substr(
+          11U, path.size() - 11U - std::string_view("/slots").size());
+      return handle_model_slots(id_sv, req);
+    }
+    if (path.starts_with("/v1/v1/models/") && path.ends_with("/slots") &&
+        path.size() > std::string_view("/v1/v1/models//slots").size()) {
+      const auto id_sv = path.substr(
+          14U, path.size() - 14U - std::string_view("/slots").size());
+      return handle_model_slots(id_sv, req);
     }
     if (path == "/v1/cache/clear") {
       return handle_cache_clear(req);
