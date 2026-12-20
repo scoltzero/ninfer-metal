@@ -1235,7 +1235,7 @@ void exercise_wsc_mmap_packed_ple_and_uma_ledger(
     eng_mm->shutdown();
 
     // SharedPinned prefix admission yield under UmaMemoryArbiter ceiling (B=2, kv_accel=off):
-    auto arb_yield = std::make_shared<UmaMemoryArbiter>(512ULL << 20, 0.85, 0.75);
+    auto arb_yield = std::make_shared<UmaMemoryArbiter>(2ULL << 30, 0.85, 0.75);
     auto opts_yield = make_eng_opts("mmap", 2);
     opts_yield.uma_arbiter = arb_yield;
     opts_yield.prefix_cache_nvme_spill = false;
@@ -1243,6 +1243,21 @@ void exercise_wsc_mmap_packed_ple_and_uma_ledger(
     opts_yield.path_overrides["prefix_cache_bytes"] = std::to_string(64ULL << 20);
     opts_yield.path_overrides["pin_prefix_min_tokens"] = "64";
     auto eng_yield = Engine::create(opts_yield);
+
+    // Materialize slot 1 while the arbiter has headroom so the tight-watermark
+    // B=2 wave below exercises the 2-slot packed batch + SharedPinned yield path.
+    (void)eng_yield->expand_slots_to_budget(2U);
+    {
+      const auto slot_deadline = std::chrono::steady_clock::now() + 30s;
+      while (std::chrono::steady_clock::now() < slot_deadline) {
+        if (eng_yield->stats().ready_slots >= 2) {
+          break;
+        }
+        std::this_thread::sleep_for(10ms);
+      }
+      require(eng_yield->stats().ready_slots >= 2,
+              "expected 2 slots ready before B=2 SharedPinned yield wave");
+    }
 
     auto run_sync = [&](std::vector<SubmitRequest> reqs) {
       std::map<std::uint64_t, std::size_t> ids;
@@ -1284,7 +1299,7 @@ void exercise_wsc_mmap_packed_ple_and_uma_ledger(
     const std::uint64_t used_seeded =
         snap_seeded.pinned_bytes + snap_seeded.warm_reclaimable_bytes;
     require(snap_seeded.effective_budget_bytes > used_seeded + 1024ULL,
-            "expected headroom in 512 MiB test arbiter after seeding");
+            "expected headroom in 2 GiB test arbiter after seeding");
 
     // Reserve sibling pinned UMA so remaining budget is just 1 KiB — forcing
     // the next B=2 disjoint prefill wave to breach effective_budget_bytes unless
