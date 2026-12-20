@@ -23,6 +23,8 @@ struct AppearanceScreen: View {
     private var showGPUItem = false
     @AppStorage(MenubarMetricPrefs.memoryItemKey)
     private var showMemoryItem = false
+    @AppStorage(MenubarMetricPrefs.networkItemKey)
+    private var showNetworkItem = false
     @AppStorage(MenubarMetricPrefs.modelLibraryScopeKey)
     private var modelLibraryScope = MenuBarModelScope.all.rawValue
     @AppStorage(EnhancedReadability.enabledKey)
@@ -278,11 +280,26 @@ struct AppearanceScreen: View {
                         localized: "appearance.row.memory_item.sub",
                         defaultValue: "Memory usage as a vertical bar (MEM).",
                         comment: "Appearance row sublabel for the memory usage bar menubar item toggle"
-                    ),
-                    isLast: true
+                    )
                 ) {
                     RowSwitch(isOn: $showMemoryItem)
                         .accessibilityLabel(String(localized: "appearance.row.memory_item", defaultValue: "内存"))
+                }
+                Row(
+                    label: String(
+                        localized: "appearance.row.network_item",
+                        defaultValue: "Network Activity",
+                        comment: "Appearance row label for the network speed menubar item toggle"
+                    ),
+                    sublabel: String(
+                        localized: "appearance.row.network_item.sub",
+                        defaultValue: "Real-time upload and download speed (NET).",
+                        comment: "Appearance row sublabel for the network speed menubar item toggle"
+                    ),
+                    isLast: true
+                ) {
+                    RowSwitch(isOn: $showNetworkItem)
+                        .accessibilityLabel(String(localized: "appearance.row.network_item", defaultValue: "网络活动"))
                 }
             }
 

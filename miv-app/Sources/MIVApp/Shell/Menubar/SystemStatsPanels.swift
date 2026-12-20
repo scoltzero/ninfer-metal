@@ -214,6 +214,102 @@ struct MemoryStatsPanel: View {
     }
 }
 
+// MARK: - Network
+
+struct NetworkStatsPanel: View {
+    let snapshot: SystemStatsSnapshot
+    let refreshInterval: TimeInterval
+
+    @Environment(\.omlxTheme) private var theme
+
+    private var upColor: Color { Color(nsColor: .systemBlue) }
+    private var downColor: Color { Color(nsColor: .systemGreen) }
+
+    private var sharedDomain: ClosedRange<Double> {
+        let peak = max(snapshot.netUpHistory.max() ?? 0, snapshot.netDownHistory.max() ?? 0)
+        return 0...max(1024, peak * 1.05)
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 6) {
+            StatsPanelHeader(title: String(
+                localized: "menubar.system.network_title",
+                defaultValue: "Network",
+                comment: "Title of the Network panel in the menubar popover"
+            ))
+            speedRow(
+                label: String(
+                    localized: "menubar.system.network_upload",
+                    defaultValue: "Upload ↑",
+                    comment: "Network panel row label for upload speed"
+                ),
+                value: StatsFormat.networkSpeed(snapshot.network.upBytesPerSec),
+                color: upColor
+            )
+            speedRow(
+                label: String(
+                    localized: "menubar.system.network_download",
+                    defaultValue: "Download ↓",
+                    comment: "Network panel row label for download speed"
+                ),
+                value: StatsFormat.networkSpeed(snapshot.network.downBytesPerSec),
+                color: downColor
+            )
+            StatsPanelCaption(
+                text: String(
+                    localized: "menubar.system.network_caption",
+                    defaultValue: "Up (blue) / Down (green) speed",
+                    comment: "Network panel caption under the speed rows"
+                ),
+                window: StatsFormat.window(sampleCount: snapshot.netDownHistory.count,
+                                           interval: refreshInterval)
+            )
+            ZStack {
+                MetricSparkline(values: snapshot.netDownHistory, color: downColor,
+                                height: 26, domain: sharedDomain)
+                MetricSparkline(values: snapshot.netUpHistory, color: upColor,
+                                height: 26, domain: sharedDomain)
+            }
+            Divider()
+            StatsValueRow(
+                label: String(
+                    localized: "menubar.system.network_total_up",
+                    defaultValue: "Total sent",
+                    comment: "Network panel row label for cumulative sent bytes"
+                ),
+                value: SystemStatsSampler.formatBytes(snapshot.network.totalSentBytes)
+            )
+            StatsValueRow(
+                label: String(
+                    localized: "menubar.system.network_total_down",
+                    defaultValue: "Total received",
+                    comment: "Network panel row label for cumulative received bytes"
+                ),
+                value: SystemStatsSampler.formatBytes(snapshot.network.totalReceivedBytes)
+            )
+        }
+        .padding(.horizontal, 14)
+        .padding(.vertical, 8)
+        .frame(width: panelWidth)
+    }
+
+    private func speedRow(label: String, value: String, color: Color) -> some View {
+        HStack(spacing: 6) {
+            Circle()
+                .fill(color)
+                .frame(width: 6, height: 6)
+            Text(label)
+                .font(.omlxText(DesignTokens.FontSize.callout, weight: .medium))
+                .foregroundStyle(theme.text)
+            Spacer()
+            Text(value)
+                .font(.omlxMono(DesignTokens.FontSize.callout))
+                .foregroundStyle(theme.text)
+                .monospacedDigit()
+        }
+    }
+}
+
 // MARK: - Combined popover stack
 
 /// The enabled panels stacked into one popover for the combined CPU/GPU/MEM
@@ -391,6 +487,26 @@ enum StatsFormat {
     /// 51_539_607_552 → "48" (whole binary GiB for physical memory totals)
     static func wholeGiB(_ bytes: UInt64) -> String {
         "\(Int((Double(bytes) / 1_073_741_824).rounded()))"
+    }
+
+    /// Human-readable popover network speed with space ("0 B/s", "12.4 KB/s",
+    /// "98.6 MB/s", "1.25 GB/s"); nil / non-finite → "–".
+    static func networkSpeed(_ bytesPerSec: Double?) -> String {
+        guard let bytesPerSec, bytesPerSec.isFinite else { return "–" }
+        let clamped = max(0, bytesPerSec)
+        let gib = 1_073_741_824.0
+        let mib = 1_048_576.0
+        let kib = 1024.0
+        if clamped >= gib {
+            return String(format: "%.2f GB/s", clamped / gib)
+        }
+        if clamped >= mib {
+            return String(format: "%.1f MB/s", clamped / mib)
+        }
+        if clamped >= kib {
+            return String(format: "%.1f KB/s", clamped / kib)
+        }
+        return "\(Int(clamped.rounded())) B/s"
     }
 
     /// History window caption: 60 samples at 1 s → "60s"; at 0.5 s → "30s".

@@ -12,6 +12,7 @@
 // gap still yields a valid average over that window.
 
 import AppKit
+import Darwin
 import Darwin.Mach
 import IOKit
 
@@ -48,6 +49,15 @@ struct SystemStatsSnapshot: Sendable {
         }
     }
 
+    struct Network: Sendable {
+        /// Bytes per second; nil on the very first sample before a delta exists.
+        var upBytesPerSec: Double?
+        var downBytesPerSec: Double?
+        /// Cumulative bytes since boot across counted interfaces.
+        var totalSentBytes: UInt64 = 0
+        var totalReceivedBytes: UInt64 = 0
+    }
+
     /// Fractions 0...1; nil while a reading is unavailable.
     var eCoreUsage: Double?
     var pCoreUsage: Double?
@@ -56,6 +66,7 @@ struct SystemStatsSnapshot: Sendable {
     var gpuUsage: Double?
     var gpuMemoryInUseBytes: UInt64?
     var memory = Memory()
+    var network = Network()
     var loadAverages: [Double] = []
     var uptimeSeconds: TimeInterval = 0
     var thermalState: ProcessInfo.ThermalState = .nominal
@@ -63,6 +74,8 @@ struct SystemStatsSnapshot: Sendable {
     var eHistory: [Double] = []
     var pHistory: [Double] = []
     var gpuHistory: [Double] = []
+    var netUpHistory: [Double] = []
+    var netDownHistory: [Double] = []
 }
 
 @MainActor
@@ -73,10 +86,19 @@ final class SystemStatsSampler {
         var total: UInt64
     }
 
+    struct NetworkBytes: Equatable, Sendable {
+        var rxBytes: UInt64
+        var txBytes: UInt64
+    }
+
     private var previousTicks: [CPUTicks]?
+    private var previousNetworkCounters: [String: NetworkBytes]?
+    private var previousNetworkTimestamp: TimeInterval?
     private var eHistory: [Double] = []
     private var pHistory: [Double] = []
     private var gpuHistory: [Double] = []
+    private var netUpHistory: [Double] = []
+    private var netDownHistory: [Double] = []
     private let eCoreCount = SystemStatsSampler.readECoreCount()
 
     func sample() -> SystemStatsSnapshot {
@@ -105,6 +127,21 @@ final class SystemStatsSampler {
         }
 
         snapshot.memory = Self.readMemory()
+
+        let now = ProcessInfo.processInfo.systemUptime
+        let netCounters = Self.readNetworkCounters()
+        snapshot.network.totalReceivedBytes = netCounters.values.reduce(0) { $0 &+ $1.rxBytes }
+        snapshot.network.totalSentBytes = netCounters.values.reduce(0) { $0 &+ $1.txBytes }
+        if let prevNet = previousNetworkCounters, let prevTime = previousNetworkTimestamp,
+           let rates = Self.networkThroughput(previous: prevNet, current: netCounters, elapsed: now - prevTime) {
+            snapshot.network.downBytesPerSec = rates.downBytesPerSec
+            snapshot.network.upBytesPerSec = rates.upBytesPerSec
+            MenubarMetricsStore.append(&netUpHistory, rates.upBytesPerSec)
+            MenubarMetricsStore.append(&netDownHistory, rates.downBytesPerSec)
+        }
+        previousNetworkCounters = netCounters
+        previousNetworkTimestamp = now
+
         var loads = [Double](repeating: 0, count: 3)
         if getloadavg(&loads, 3) == 3 {
             snapshot.loadAverages = loads
@@ -115,6 +152,8 @@ final class SystemStatsSampler {
         snapshot.eHistory = eHistory
         snapshot.pHistory = pHistory
         snapshot.gpuHistory = gpuHistory
+        snapshot.netUpHistory = netUpHistory
+        snapshot.netDownHistory = netDownHistory
         return snapshot
     }
 
@@ -302,6 +341,92 @@ final class SystemStatsSampler {
             ? memory.totalBytes - memory.usedBytes
             : 0
         return memory
+    }
+
+    // MARK: - Network
+
+    /// Accepts active physical Ethernet/Wi-Fi/USB (`en*`), Thunderbolt Bridge
+    /// (`bridge*`), and cellular (`pdp_ip*`) interfaces while excluding loopback,
+    /// VPN tunnels (`utun*`, `ipsec*`, `ppp*`), and Apple internal links.
+    nonisolated static func isCountedNetworkInterface(name: String, flags: Int32) -> Bool {
+        guard (flags & IFF_UP) != 0, (flags & IFF_LOOPBACK) == 0 else {
+            return false
+        }
+        return name.hasPrefix("en") || name.hasPrefix("bridge") || name.hasPrefix("pdp_ip")
+    }
+
+    /// Reads 64-bit interface byte counters via `NET_RT_IFLIST2` (public BSD sysctl).
+    nonisolated private static func readNetworkCounters() -> [String: NetworkBytes] {
+        var mib: [Int32] = [CTL_NET, PF_ROUTE, 0, 0, NET_RT_IFLIST2, 0]
+        var length = 0
+        guard sysctl(&mib, UInt32(mib.count), nil, &length, nil, 0) == 0, length > 0 else {
+            return [:]
+        }
+        var buffer = [UInt8](repeating: 0, count: length)
+        guard sysctl(&mib, UInt32(mib.count), &buffer, &length, nil, 0) == 0, length > 0 else {
+            return [:]
+        }
+
+        var counters: [String: NetworkBytes] = [:]
+        var nameBuf = [CChar](repeating: 0, count: Int(IFNAMSIZ))
+        buffer.withUnsafeBytes { raw in
+            guard let base = raw.baseAddress else { return }
+            var offset = 0
+            let headerSize = MemoryLayout<if_msghdr>.size
+            let header2Size = MemoryLayout<if_msghdr2>.size
+            while offset + headerSize <= length {
+                let ifm = base.advanced(by: offset).loadUnaligned(as: if_msghdr.self)
+                let msgLen = Int(ifm.ifm_msglen)
+                guard msgLen > 0, offset + msgLen <= length else { break }
+                if Int32(ifm.ifm_type) == RTM_IFINFO2, offset + header2Size <= length {
+                    let ifm2 = base.advanced(by: offset).loadUnaligned(as: if_msghdr2.self)
+                    nameBuf.withUnsafeMutableBufferPointer { buf in
+                        guard let ptr = buf.baseAddress else { return }
+                        ptr.initialize(repeating: 0, count: buf.count)
+                        if if_indextoname(UInt32(ifm2.ifm_index), ptr) != nil {
+                            let name = String(cString: ptr)
+                            if isCountedNetworkInterface(name: name, flags: ifm2.ifm_flags) {
+                                let rx = ifm2.ifm_data.ifi_ibytes
+                                let tx = ifm2.ifm_data.ifi_obytes
+                                if var existing = counters[name] {
+                                    existing.rxBytes &+= rx
+                                    existing.txBytes &+= tx
+                                    counters[name] = existing
+                                } else {
+                                    counters[name] = NetworkBytes(rxBytes: rx, txBytes: tx)
+                                }
+                            }
+                        }
+                    }
+                }
+                offset += msgLen
+            }
+        }
+        return counters
+    }
+
+    /// Computes aggregate download/upload bytes-per-second across interfaces
+    /// present in both snapshots. Interfaces whose counters reset or dropped
+    /// contribute 0 rather than underflowing.
+    nonisolated static func networkThroughput(
+        previous: [String: NetworkBytes],
+        current: [String: NetworkBytes],
+        elapsed: TimeInterval
+    ) -> (downBytesPerSec: Double, upBytesPerSec: Double)? {
+        guard elapsed > 0.05, !previous.isEmpty, !current.isEmpty else {
+            return nil
+        }
+        var deltaRx: UInt64 = 0
+        var deltaTx: UInt64 = 0
+        for (iface, cur) in current {
+            guard let prev = previous[iface] else { continue }
+            if cur.rxBytes >= prev.rxBytes { deltaRx &+= cur.rxBytes - prev.rxBytes }
+            if cur.txBytes >= prev.txBytes { deltaTx &+= cur.txBytes - prev.txBytes }
+        }
+        return (
+            downBytesPerSec: Double(deltaRx) / elapsed,
+            upBytesPerSec: Double(deltaTx) / elapsed
+        )
     }
 
     // MARK: - Misc readings

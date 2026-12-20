@@ -52,7 +52,7 @@ enum SettingsSearch {
         .init(section: .appearance, label: "恢复菜单栏图标", aliases: "menu bar restore"),
         .init(section: .appearance, label: "数字显示", aliases: "number scale compact exact 万"),
         .init(section: .appearance, label: "增强可读性", aliases: "contrast readability 对比度"),
-        .init(section: .appearance, label: "菜单栏项目", aliases: "CPU GPU MEM LIV AVG ALL 速度 内存 菜单栏 模型收藏"),
+        .init(section: .appearance, label: "菜单栏项目", aliases: "CPU GPU MEM LIV AVG ALL NET 速度 内存 网络活动 网速 上行 下行 network upload download 菜单栏 模型收藏"),
         .init(section: .logs, label: "服务器日志", aliases: "level log server.log file 筛选 级别 表格 原始 复制"),
         .init(section: .models, label: "模型库", aliases: "活动模型 模型设置 加载 卸载 收藏 model settings profile"),
         .init(section: .models,

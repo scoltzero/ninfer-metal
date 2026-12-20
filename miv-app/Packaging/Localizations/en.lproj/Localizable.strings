@@ -48,6 +48,8 @@
 "appearance.row.menubar_icon" = "Menu Bar Icon";
 "appearance.row.menubar_icon.restore" = "Restore";
 "appearance.row.menubar_icon.sub" = "Bring the MIV icon back if it was removed from the menu bar. Separate from the Dock icon.";
+"appearance.row.network_item" = "Network Activity";
+"appearance.row.network_item.sub" = "Real-time upload and download speed (NET).";
 "appearance.row.number_scale" = "Number Scale";
 "appearance.row.number_scale.sub" = "Applies to counts in the window; the menu bar stays compact.";
 "appearance.row.refresh_interval" = "Refresh Interval";
@@ -716,6 +718,12 @@
 "menubar.system.in_use" = "%@ in use";
 "menubar.system.load_avg" = "Load avg";
 "menubar.system.memory_title" = "Memory";
+"menubar.system.network_caption" = "Up (blue) / Down (green) speed";
+"menubar.system.network_download" = "Download ↓";
+"menubar.system.network_title" = "Network";
+"menubar.system.network_total_down" = "Total received";
+"menubar.system.network_total_up" = "Total sent";
+"menubar.system.network_upload" = "Upload ↑";
 "menubar.system.p_cores" = "P-cores";
 "menubar.system.thermal" = "Thermal";
 "menubar.system.uptime" = "Uptime";

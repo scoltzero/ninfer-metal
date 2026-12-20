@@ -48,6 +48,8 @@
 "appearance.row.menubar_icon" = "菜单栏图标";
 "appearance.row.menubar_icon.restore" = "恢复";
 "appearance.row.menubar_icon.sub" = "如果 MIV 图标已从菜单栏移除，将其恢复。与 Dock 图标独立。";
+"appearance.row.network_item" = "网络活动";
+"appearance.row.network_item.sub" = "实时上行与下行网络速度（NET）。";
 "appearance.row.number_scale" = "数字显示";
 "appearance.row.number_scale.sub" = "适用于窗口中的计数；菜单栏保持紧凑显示。";
 "appearance.row.refresh_interval" = "刷新间隔";
@@ -716,6 +718,12 @@
 "menubar.system.in_use" = "%@ 使用中";
 "menubar.system.load_avg" = "平均负载";
 "menubar.system.memory_title" = "内存";
+"menubar.system.network_caption" = "上行（蓝色）/ 下行（绿色）速率";
+"menubar.system.network_download" = "下行 ↓";
+"menubar.system.network_title" = "网络";
+"menubar.system.network_total_down" = "累计接收";
+"menubar.system.network_total_up" = "累计发送";
+"menubar.system.network_upload" = "上行 ↑";
 "menubar.system.p_cores" = "P 核";
 "menubar.system.thermal" = "热量";
 "menubar.system.uptime" = "运行时间";
