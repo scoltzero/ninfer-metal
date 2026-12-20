@@ -9,7 +9,7 @@
 <p align="center">
   <a href="https://github.com/scoltzero/ninfer-metal/stargazers"><img src="https://img.shields.io/github/stars/scoltzero/ninfer-metal?style=flat-square&logo=github" alt="GitHub Stars" /></a>
   <a href="https://github.com/scoltzero/ninfer-metal/releases"><img src="https://img.shields.io/github/downloads/scoltzero/ninfer-metal/total?style=flat-square" alt="GitHub Downloads" /></a>
-  <a href="https://github.com/scoltzero/ninfer-metal/releases/tag/v0.2.1"><img src="https://img.shields.io/badge/release-v0.2.1-264742?style=flat-square" alt="Latest Release v0.2.1" /></a>
+  <a href="https://github.com/scoltzero/ninfer-metal/releases/tag/v0.2.2"><img src="https://img.shields.io/badge/release-v0.2.2-264742?style=flat-square" alt="Latest Release v0.2.2" /></a>
   <img src="https://img.shields.io/badge/platform-Apple%20M5%20Series%20%C2%B7%20macOS%2027%2B-18181b?style=flat-square" alt="Platform Apple M5 Series macOS 27+" />
   <img src="https://img.shields.io/badge/backend-Pure%20Metal%204%20%2F%20NAX%20%2B%20Dual--ANE-4b6268?style=flat-square" alt="Backend Pure Metal 4 / NAX + Dual-ANE" />
   <a href="../../../LICENSE"><img src="https://img.shields.io/badge/License-GPLv3-52525b.svg?style=flat-square" alt="License GPL-3.0" /></a>
@@ -187,14 +187,15 @@ python3 encoder/m5_mivfp4_quantize.py --source /path/to/bf16-or-fp8 --output-dir
 
 *（全部 57 個 `.metal` 著色器與 `miv/src/` 模組的逐檔清單：[`docs/architecture.md`](../../architecture.md)。）*
 
-### 2. 版本演進（`v0.0.1` → `v0.1.0` → `v0.2.0` → `v0.2.1`）
+### 2. 版本演進（`v0.0.1` → `v0.1.0` → `v0.2.0` → `v0.2.1` → `v0.2.2`）
 
 | 版本 | 架構演進 |
 |---|---|
 | **`v0.0.1`** | 初始裸金屬 Metal 4 / NAX 核心，支援 **Arch-2（3:1 GDN + GQA Dense 與 256×8 MoE）**，具備 `MXFP4`/`oQ` QMV、`0-ULP` `W4A16` Verify、`< 2 GiB` Compute ICB、`affine4_g128` Split-KV、`MTP`/`DFlash2` 與 Provider SPI v2 背景服務支援。 |
 | **`v0.1.0`** | 完整獨立產品線（`MIV.app` + `ninfer-metal-serve`）；泛化 **Arch-1（純 GQA Dense/MoE）** 與 **Arch-4（MLA 基底）**；自研 **`MIVFP4/MIVFP4e`** 5 階段編碼器；`174.9 TF` `W4A8` + `Sage2` + `MInference` + `CacheBlend` + Dual-ANE 2.0；`512K/1M` `ActKV-Lite + KVMem + Dynamic YaRN`；四層 `<= 16 KiB` SRAM / `0 B` 溢出 CI 審計。 |
 | **`v0.2.0`** | 新增 **Arch-3（GDN + QSA + 4-Stream HC + N-gram PLE）** 並對 **`Arch-3a`（`Qwen3.8-Flash-Next`）** 與 **`Arch-3b`（`Qwen4-35B-A3B`）** 實施**嚴格物理幾何隔離**；雙重對齊上游的 `DFlash2` 抽頭；並行 `mmap` PLE 暫存；內嵌 Rust **Shepherd Model Gateway（`smg`）**，支援 9-Harness 相容性與 L3 標準工具輪次 `PostDecode` 快取。 |
-| **`v0.2.1`** *（目前版本）* | **Qwen4-35B-A3B Stage 1–9**：`16-row` 混合推測樹與等調上凹包絡優先順序、`DraftAhead` GPU 尾流水（`99.83%` 佔空比）、`80-TG 62-GPR hc_read _r6` 與 Stage 6D 動態 KV Slab（單流 `41.1–47.2 GiB` UMA）。**Stage 9C** 自蒸餾 `DFlash2-Q8-v2` 與依負載擇優雙草稿 **`--draft-policy {v1,v2,auto}`**（`B=1` Thinking 用 `v2`，程式碼/非思考/`T=0`/`B≥2` 用 `v1`）。**`MIV.app`** 新增 Qwen4 三檔草稿選擇器與旗艦三模型下載中心。 |
+| **`v0.2.1`** | **Qwen4-35B-A3B Stage 1–9**：`16-row` 混合推測樹與等調上凹包絡優先順序、`DraftAhead` GPU 尾流水（`99.83%` 佔空比）、`80-TG 62-GPR hc_read _r6` 與 Stage 6D 動態 KV Slab（單流 `41.1–47.2 GiB` UMA）。**Stage 9C** 自蒸餾 `DFlash2-Q8-v2` 與依負載擇優雙草稿 **`--draft-policy {v1,v2,auto}`**（`B=1` Thinking 用 `v2`，程式碼/非思考/`T=0`/`B≥2` 用 `v1`）。**`MIV.app`** 新增 Qwen4 三檔草稿選擇器與旗艦三模型下載中心。 |
+| **`v0.2.2`** *（目前版本）* | **串流並行槽位擴展與 UMA 餘量制動**：消除冷啟動 `B=4`/`B=8` TTFT 屏障，工作執行緒外漸進擴容，保護 Stage 6D-D KV Slab 並行成長，新增 `libproc` Top-3 行程診斷、閒置槽位收縮與 `POST /v1/models/{id}/slots` 控制。**`MIV.app`**：遺失啟動模型改為告警跳過，下載中心升級為三級模型身分識別，新增選單列即時 **Network Activity (`NET`)** 網速監控。 |
 
 ### 3. 雙微核心擴展路徑、撰寫規範與跨 Agent 通用 Skill
 

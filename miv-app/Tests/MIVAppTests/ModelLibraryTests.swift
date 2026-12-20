@@ -1221,6 +1221,26 @@ final class ModelLibraryTests: XCTestCase {
         XCTAssertEqual(fromV020?.tagName, "v0.2.1")
 
         XCTAssertNil(MIVReleasesChecker.selectLatestUpdate(from: [releaseV010, releaseV020, releaseV021], currentVersion: "0.2.1", channel: .stable))
+
+        let releaseV022 = MIVReleasesChecker.GitHubRelease(
+            tag_name: "v0.2.2",
+            name: "MIV v0.2.2",
+            body: "",
+            html_url: "https://github.com/scoltzero/ninfer-metal/releases/tag/v0.2.2",
+            prerelease: false,
+            draft: false,
+            published_at: nil,
+            assets: [.init(name: "MIV-v0.2.2-macos-arm64.dmg", browser_download_url: "https://example.com/MIV-v0.2.2-macos-arm64.dmg", size: 720)]
+        )
+        let fromV021 = MIVReleasesChecker.selectLatestUpdate(from: [releaseV010, releaseV020, releaseV021, releaseV022], currentVersion: "0.2.1", channel: .stable)
+        XCTAssertEqual(fromV021?.version, "0.2.2")
+        XCTAssertEqual(fromV021?.tagName, "v0.2.2")
+
+        let fromV022Beta2 = MIVReleasesChecker.selectLatestUpdate(from: [releaseV010, releaseV020, releaseV021, releaseV022], currentVersion: "0.2.2-beta2", channel: .dev)
+        XCTAssertEqual(fromV022Beta2?.version, "0.2.2")
+        XCTAssertEqual(fromV022Beta2?.tagName, "v0.2.2")
+
+        XCTAssertNil(MIVReleasesChecker.selectLatestUpdate(from: [releaseV010, releaseV020, releaseV021, releaseV022], currentVersion: "0.2.2", channel: .stable))
     }
 
     func testEngramSearchAliasesAndNativeMivTextClassification() throws {

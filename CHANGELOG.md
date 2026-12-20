@@ -5,6 +5,32 @@ Official releases: [GitHub Releases](https://github.com/scoltzero/ninfer-metal/r
 
 ---
 
+## [v0.2.2] — 2026-12-20
+
+Concurrency latency, desktop resilience, catalog identity, and menubar monitoring release — eliminating cold `B=4`/`B=8` TTFT barriers with progressive streaming slot expansion & UMA headroom braking, hardening startup model resilience, upgrading the Flagship Downloads catalog to 3-tier identity matching, adding real-time **Network Activity (`NET`)** menubar monitoring, and shipping the official **`MIV-v0.2.2-macos-arm64.dmg`** alongside the standalone core bundle.
+
+> **System Requirements**: Apple Silicon Mac (`M5 / M5 Pro / M5 Max / M5 Ultra` with Apple10 NAX Metal 4 acceleration; `M1–M4` supported via portable paths), `macOS 27+` (`arm64`).
+
+### 1. Streaming Concurrent Slot Expansion & UMA Headroom Brake (`24c92a48`)
+- **Zero cold `B=4` / `B=8` TTFT barrier**: deferred secondary `Tree16` buffers/profiles until solo `B=1` straggler activation (zero `DFlash2` regression) and streamed secondary slot expansion progressively off the `Engine` worker thread — preserving single-slot startup UMA savings with zero-wait slot-0 admission and hoisted batch sampler refresh.
+- **Stage 6D-D concurrent KV slab safety**: guarded dynamic slab growth with `kv_slab_generation_`, `inflight_secondary_builds_`, `retired_kv_slabs_`, and `kv_slab_bound_pages_` plan keys.
+- **UMA headroom brake & diagnostics**: added `UmaMemoryArbiter` headroom braking, read-only macOS `libproc` Top-3 external process diagnostics, idle secondary slot shrinking, and Qwen4-35B-A3B `B≥8` `K≤3` cap (`OMLX_M5_DISABLE_Q4_B8_K3_CAP=1` rollback).
+- **Control plane & UI observability**: exposed slot telemetry, load-time preflight warning, `POST /v1/models/{id}/slots`, `shrink_idle_slots` on `/v1/cache/clear`, Prometheus slot gauges, and `MIV.app` slot status/controls with EN/ZH parity.
+
+### 2. `MIV.app` Desktop Reliability, Downloads Catalog & Menubar (`33114ed0`, `bc3b8681`, `cd552a36`, `f9c8ab67`)
+- **Missing startup model resilience** (`MIV.app` + `ninfer-metal-serve`): automatically skip vanished startup models with a user-visible warning instead of aborting core launch.
+- **3-tier Downloads catalog identity matching**: replaced exact folder-name equality with fast cached matching across source repo ID / `.miv` manifest & `.safetensors` header SHA-16, architecture/quantization/engram metadata (accepting either `q6` or `q4` engram), and normalized revision-suffix/alias fallbacks — while excluding unuploaded local derivatives (e.g. `heretic-mlx`) from official catalog matches without blocking local execution.
+- **Network Activity (`NET`) menubar item**: added real-time upload/download speed indicator and detail panel in the macOS menubar with EN/ZH localization and unit tests.
+- **Updater & library polish**: confirm before downloading app updates, fix modal restart beep, and cleanly partition draft / BF16 models in the Models library.
+
+### 3. QLoRA Loader (`3ff73e1d`)
+- Added support for colocated MoE gate/up layouts and `direct_i64_v1` tensors in `qlora/miv_loader.py`.
+
+### 4. CI & Packaging
+- Official **`MIV-v0.2.2-macos-arm64.dmg`** + `.dmg.sha256` built and published alongside `ninfer-metal-v0.2.2-macos27-arm64.tar.gz` + `.tar.gz.sha256`, `provider.json`, and `latest.json`.
+
+---
+
 ## [v0.2.1] — 2026-12-19
 
 Major **Qwen4-35B-A3B** performance, memory, and speculative-decoding release — keeping target output distribution **100% lossless (`KL == 0`, `Passkey 9/9`)**, converging single-stream live UMA to **`41.1–47.2 GiB`**, shipping workload-selective dual-draft **`DFlash2-Q8` (`v1 / v2 / auto`)**, and upgrading **`MIV.app`** with a Qwen4 3-way draft selector, flagship 3-model Downloads catalog, and complete English / Simplified Chinese localization.

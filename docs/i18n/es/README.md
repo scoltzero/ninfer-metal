@@ -9,7 +9,7 @@
 <p align="center">
   <a href="https://github.com/scoltzero/ninfer-metal/stargazers"><img src="https://img.shields.io/github/stars/scoltzero/ninfer-metal?style=flat-square&logo=github" alt="GitHub Stars" /></a>
   <a href="https://github.com/scoltzero/ninfer-metal/releases"><img src="https://img.shields.io/github/downloads/scoltzero/ninfer-metal/total?style=flat-square" alt="GitHub Downloads" /></a>
-  <a href="https://github.com/scoltzero/ninfer-metal/releases/tag/v0.2.1"><img src="https://img.shields.io/badge/release-v0.2.1-264742?style=flat-square" alt="Latest Release v0.2.1" /></a>
+  <a href="https://github.com/scoltzero/ninfer-metal/releases/tag/v0.2.2"><img src="https://img.shields.io/badge/release-v0.2.2-264742?style=flat-square" alt="Latest Release v0.2.2" /></a>
   <img src="https://img.shields.io/badge/platform-Apple%20M5%20Series%20%C2%B7%20macOS%2027%2B-18181b?style=flat-square" alt="Platform Apple M5 Series macOS 27+" />
   <img src="https://img.shields.io/badge/backend-Pure%20Metal%204%20%2F%20NAX%20%2B%20Dual--ANE-4b6268?style=flat-square" alt="Backend Pure Metal 4 / NAX + Dual-ANE" />
   <a href="../../../LICENSE"><img src="https://img.shields.io/badge/License-GPLv3-52525b.svg?style=flat-square" alt="License GPL-3.0" /></a>
@@ -187,14 +187,15 @@ Cada modelo insignia se evalúa limpiamente en el mismo **Apple M5 Ultra físico
 
 *(Inventario completo archivo por archivo de los 57 shaders `.metal` y módulos `miv/src/`: [`docs/architecture.md`](../../architecture.md).)*
 
-### 2. Evolución de Versiones (`v0.0.1` → `v0.1.0` → `v0.2.0` → `v0.2.1`)
+### 2. Evolución de Versiones (`v0.0.1` → `v0.1.0` → `v0.2.0` → `v0.2.1` → `v0.2.2`)
 
 | Versión | Evolución Arquitectónica |
 |---|---|
 | **`v0.0.1`** | Núcleo inicial bare-metal Metal 4 / NAX compatible con **Arch-2 (3:1 GDN + GQA Dense y 256×8 MoE)** con `MXFP4`/`oQ` QMV, Verify `0-ULP` `W4A16`, Compute ICB `< 2 GiB`, Split-KV `affine4_g128`, `MTP`/`DFlash2` y soporte daemon Provider SPI v2. |
 | **`v0.1.0`** | Línea de producto independiente completa (`MIV.app` + `ninfer-metal-serve`); **Arch-1 (Pure GQA Dense/MoE)** y **Arch-4 (sustrato MLA)** generalizados; codificador propio **`MIVFP4/MIVFP4e`** en 5 etapas; `174.9 TF` `W4A8` + `Sage2` + `MInference` + `CacheBlend` + Dual-ANE 2.0; `512K/1M` `ActKV-Lite + KVMem + Dynamic YaRN`; auditoría CI en 4 capas SRAM `<= 16 KiB` / `0 B` spill. |
 | **`v0.2.0`** | Añadido **Arch-3 (GDN + QSA + 4-Stream HC + N-gram PLE)** con **aislamiento físico estricto de geometría** entre **`Arch-3a` (`Qwen3.8-Flash-Next`)** y **`Arch-3b` (`Qwen4-35B-A3B`)**; doble extracción `DFlash2` alineada al upstream; staging PLE `mmap` paralelo; pasarela Rust integrada **Shepherd Model Gateway (`smg`)** con compatibilidad 9-harness y caché L3 de turnos canónicos de herramientas `PostDecode`. |
-| **`v0.2.1`** *(versión actual)* | **Qwen4-35B-A3B Stage 1–9**: árbol especulativo híbrido `16-row` con prioridad de envolvente cóncava isotónica, pipeline GPU `DraftAhead` (`99.83%` de ocupación), `80-TG 62-GPR hc_read _r6` y slab KV dinámico Stage 6D (`41.1–47.2 GiB` UMA en flujo único). **Stage 9C** `DFlash2-Q8-v2` autodestilado + enrutamiento dual **`--draft-policy {v1,v2,auto}`** (`v2` para `B=1` Thinking, `v1` para código/no-think/`T=0`/`B≥2`). **`MIV.app`**: selector de 3 opciones para Qwen4 y catálogo de descargas de los 3 modelos principales. |
+| **`v0.2.1`** | **Qwen4-35B-A3B Stage 1–9**: árbol especulativo híbrido `16-row` con prioridad de envolvente cóncava isotónica, pipeline GPU `DraftAhead` (`99.83%` de ocupación), `80-TG 62-GPR hc_read _r6` y slab KV dinámico Stage 6D (`41.1–47.2 GiB` UMA en flujo único). **Stage 9C** `DFlash2-Q8-v2` autodestilado + enrutamiento dual **`--draft-policy {v1,v2,auto}`** (`v2` para `B=1` Thinking, `v1` para código/no-think/`T=0`/`B≥2`). **`MIV.app`**: selector de 3 opciones para Qwen4 y catálogo de descargas de los 3 modelos principales. |
+| **`v0.2.2`** *(versión actual)* | **Expansión progresiva de slots y freno de margen UMA**: elimina la barrera TTFT en frío para `B=4`/`B=8`, asignación progresiva fuera del hilo worker, crecimiento seguro del slab KV Stage 6D-D, diagnóstico Top-3 `libproc`, reducción de slots inactivos y `POST /v1/models/{id}/slots`. **`MIV.app`**: omitir modelos de inicio faltantes con aviso, identificación de descargas en 3 niveles y monitor **Network Activity (`NET`)** en la barra de menú. |
 
 ### 3. Dos Rutas de Extensión de Microkernels, Reglas de Autoría y Skill Multi-Agente
 
