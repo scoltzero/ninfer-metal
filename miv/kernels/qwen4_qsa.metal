@@ -1601,6 +1601,21 @@ kernel void qwen4_sparse_attention_prefill_affine4_planar_hd256(
                                       sg, g);
 }
 
+__attribute__((always_inline)) inline void qsa_split_merge_write_gated(
+    device const bfloat *gate, device bfloat *out,
+    constant QfPagedAttentionParams &p, uint t, uint head, uint logical_head,
+    uint d, float val) {
+  device bfloat *o_row = out + ulong(logical_head) * 256ul;
+  if (p.gate_token_stride != 0u) {
+    device const bfloat *g_row = gate + ulong(t) * p.gate_token_stride +
+                                 ulong(head) * p.gate_head_stride;
+    const float sig = 1.0f / (1.0f + exp(-float(g_row[d])));
+    o_row[d] = bfloat(float(bfloat(val)) * float(bfloat(sig)));
+  } else {
+    o_row[d] = bfloat(val);
+  }
+}
+
 // 4-SG (128-thread) parallel Split-KV merge over normalized half4 partials
 // with exact Qwen4 output gating.
 // Launch: grid = {128, tokens * query_heads}, tptg = {128}.
@@ -1621,21 +1636,60 @@ kernel void qwen4_sparse_attention_split_merge_hd256(
   const uint splits = max(1u, qsa.split_count);
   const ulong base_rec = ulong(logical_head) * ulong(splits);
 
+  // Single-split fast path: 0 barriers, 0 exp(), 0 TG SRAM touched.
+  if (splits == 1u) {
+    const bool active = (partial_max[base_rec] > -INFINITY);
+    device const half *po_row = partial_output + base_rec * 256ul;
+    #pragma clang loop unroll(full)
+    for (uint k = 0u; k < 2u; ++k) {
+      const uint d = tid + k * 128u;
+      const float val = active ? float(po_row[d]) : 0.0f;
+      qsa_split_merge_write_gated(gate, out, p, t, head, logical_head, d, val);
+    }
+    return;
+  }
+
   threadgroup float sg_m[4];
   threadgroup float sg_l[4];
+  threadgroup uint sg_cnt[4];
+  threadgroup uint sg_only_s[4];
   threadgroup float tg_w[256];
   threadgroup float tg_o[4 * 256]; // 4 KiB
 
   float local_m = -INFINITY;
+  uint local_cnt = 0u;
+  uint local_only_s = 0u;
   for (uint s = tid; s < splits; s += 128u) {
     const float m_s = partial_max[base_rec + s];
-    if (m_s > -INFINITY)
+    if (m_s > -INFINITY) {
       local_m = max(local_m, m_s);
+      ++local_cnt;
+      local_only_s = s;
+    }
   }
   const float warp_m = simd_max(local_m);
-  if (lane == 0u)
+  const uint warp_cnt = simd_sum(local_cnt);
+  const uint warp_only_s = simd_max(local_only_s);
+  if (lane == 0u) {
     sg_m[sg] = warp_m;
+    sg_cnt[sg] = warp_cnt;
+    sg_only_s[sg] = warp_only_s;
+  }
   threadgroup_barrier(mem_flags::mem_threadgroup);
+
+  const uint total_active = (sg_cnt[0] + sg_cnt[1]) + (sg_cnt[2] + sg_cnt[3]);
+  if (total_active <= 1u) {
+    const uint only_s = max(max(sg_only_s[0], sg_only_s[1]),
+                            max(sg_only_s[2], sg_only_s[3]));
+    device const half *po_row = partial_output + (base_rec + only_s) * 256ul;
+    #pragma clang loop unroll(full)
+    for (uint k = 0u; k < 2u; ++k) {
+      const uint d = tid + k * 128u;
+      const float val = (total_active == 1u) ? float(po_row[d]) : 0.0f;
+      qsa_split_merge_write_gated(gate, out, p, t, head, logical_head, d, val);
+    }
+    return;
+  }
 
   const float global_m = max(max(sg_m[0], sg_m[1]), max(sg_m[2], sg_m[3]));
 
@@ -1714,21 +1768,64 @@ kernel void qwen4_sparse_attention_split_merge_f32_hd256(
   const uint splits = max(1u, qsa.split_count);
   const ulong base_rec = ulong(logical_head) * ulong(splits);
 
+  // Single-split fast path: 0 barriers, 0 exp(), 0 TG SRAM touched.
+  if (splits == 1u) {
+    const bool active = (partial_max[base_rec] > -INFINITY);
+    device const float *po_row =
+        reinterpret_cast<device const float *>(partial_output) +
+        base_rec * 256ul;
+    #pragma clang loop unroll(full)
+    for (uint k = 0u; k < 2u; ++k) {
+      const uint d = tid + k * 128u;
+      const float val = active ? po_row[d] : 0.0f;
+      qsa_split_merge_write_gated(gate, out, p, t, head, logical_head, d, val);
+    }
+    return;
+  }
+
   threadgroup float sg_m[4];
   threadgroup float sg_l[4];
+  threadgroup uint sg_cnt[4];
+  threadgroup uint sg_only_s[4];
   threadgroup float tg_w[256];
   threadgroup float tg_o[4 * 256]; // 4 KiB
 
   float local_m = -INFINITY;
+  uint local_cnt = 0u;
+  uint local_only_s = 0u;
   for (uint s = tid; s < splits; s += 128u) {
     const float m_s = partial_max[base_rec + s];
-    if (m_s > -INFINITY)
+    if (m_s > -INFINITY) {
       local_m = max(local_m, m_s);
+      ++local_cnt;
+      local_only_s = s;
+    }
   }
   const float warp_m = simd_max(local_m);
-  if (lane == 0u)
+  const uint warp_cnt = simd_sum(local_cnt);
+  const uint warp_only_s = simd_max(local_only_s);
+  if (lane == 0u) {
     sg_m[sg] = warp_m;
+    sg_cnt[sg] = warp_cnt;
+    sg_only_s[sg] = warp_only_s;
+  }
   threadgroup_barrier(mem_flags::mem_threadgroup);
+
+  const uint total_active = (sg_cnt[0] + sg_cnt[1]) + (sg_cnt[2] + sg_cnt[3]);
+  if (total_active <= 1u) {
+    const uint only_s = max(max(sg_only_s[0], sg_only_s[1]),
+                            max(sg_only_s[2], sg_only_s[3]));
+    device const float *po_row =
+        reinterpret_cast<device const float *>(partial_output) +
+        (base_rec + only_s) * 256ul;
+    #pragma clang loop unroll(full)
+    for (uint k = 0u; k < 2u; ++k) {
+      const uint d = tid + k * 128u;
+      const float val = (total_active == 1u) ? po_row[d] : 0.0f;
+      qsa_split_merge_write_gated(gate, out, p, t, head, logical_head, d, val);
+    }
+    return;
+  }
 
   const float global_m = max(max(sg_m[0], sg_m[1]), max(sg_m[2], sg_m[3]));
 
@@ -3694,24 +3791,17 @@ struct QsaShardSelectCfg {
 constant constexpr uint kQsaShardHistBins = 2048u;
 
 // Pass 1: Parallel sharded 2048-bin (top 11 bits) histogram with vectorized 0-skip.
-[[max_total_threads_per_threadgroup(256)]]
-kernel void qwen4_index_select_shard_hist(
+__attribute__((always_inline)) inline void qsa_index_select_shard_hist_impl(
     device atomic_uint *scores_u32, device uint *shard_hist,
-    constant QsaParams &p, constant QsaShardSelectCfg &sc,
-    uint tid [[thread_index_in_threadgroup]],
-    uint lane [[thread_index_in_simdgroup]],
-    uint3 g [[threadgroup_position_in_grid]]) {
-  const uint t = g.y;
-  const uint s = g.x;
+    constant QsaParams &p, constant QsaShardSelectCfg &sc, uint t, uint s,
+    uint count, threadgroup atomic_uint *tg_hist, uint tid, uint lane) {
   const uint S = max(1u, sc.num_shards);
-  const uint count = (p.start + t + 1u) / p.ratio;
-  if (t >= p.rows || s >= S || count <= p.topk)
+  if (s >= S || count <= p.topk)
     return;
 
   const uint max_blocks_clean = p.max_blocks & 0x7FFFFFFFu;
   device atomic_uint *row_u32 = scores_u32 + ulong(t) * max_blocks_clean;
 
-  threadgroup atomic_uint tg_hist[kQsaShardHistBins];
   for (uint i = tid; i < kQsaShardHistBins; i += 256u) {
     atomic_store_explicit(&tg_hist[i], 0u, memory_order_relaxed);
   }
@@ -3750,26 +3840,51 @@ kernel void qwen4_index_select_shard_hist(
   }
 }
 
-// Pass 2: Single-TG descending scan across 2048 bins to find thr_bin & overflow flag.
 [[max_total_threads_per_threadgroup(256)]]
-kernel void qwen4_index_select_shard_thresh(
-    device const uint *shard_hist, device uint *shard_meta,
-    device atomic_uint *shard_cand_cnt, constant QsaParams &p,
-    constant QsaShardSelectCfg &sc, uint tid [[thread_index_in_threadgroup]],
+kernel void qwen4_index_select_shard_hist(
+    device atomic_uint *scores_u32, device uint *shard_hist,
+    constant QsaParams &p, constant QsaShardSelectCfg &sc,
+    uint tid [[thread_index_in_threadgroup]],
     uint lane [[thread_index_in_simdgroup]],
-    uint sg [[simdgroup_index_in_threadgroup]],
     uint3 g [[threadgroup_position_in_grid]]) {
   const uint t = g.y;
+  if (t >= p.rows)
+    return;
   const uint count = (p.start + t + 1u) / p.ratio;
-  if (t >= p.rows || count <= p.topk)
+  threadgroup atomic_uint tg_hist[kQsaShardHistBins];
+  qsa_index_select_shard_hist_impl(scores_u32, shard_hist, p, sc, t, g.x, count,
+                                   tg_hist, tid, lane);
+}
+
+[[max_total_threads_per_threadgroup(256)]]
+kernel void qwen4_index_select_shard_hist_tree(
+    device atomic_uint *scores_u32, device uint *shard_hist,
+    device const SpecTreeRow *tree_rows, constant QsaParams &p,
+    constant QsaShardSelectCfg &sc, uint tid [[thread_index_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]],
+    uint3 g [[threadgroup_position_in_grid]]) {
+  const uint t = g.y;
+  if (t >= p.rows)
+    return;
+  const uint count = (p.start + uint(tree_rows[t].depth) + 1u) / p.ratio;
+  threadgroup atomic_uint tg_hist[kQsaShardHistBins];
+  qsa_index_select_shard_hist_impl(scores_u32, shard_hist, p, sc, t, g.x, count,
+                                   tg_hist, tid, lane);
+}
+
+// Pass 2: Single-TG descending scan across 2048 bins to find thr_bin & overflow flag.
+__attribute__((always_inline)) inline void qsa_index_select_shard_thresh_impl(
+    device const uint *shard_hist, device uint *shard_meta,
+    device atomic_uint *shard_cand_cnt, constant QsaParams &p,
+    constant QsaShardSelectCfg &sc, uint t, uint count,
+    threadgroup uint *sg_totals, threadgroup uint *sg_offsets,
+    threadgroup uint *tg_res, uint tid, uint lane, uint sg) {
+  if (count <= p.topk)
     return;
 
   const uint S = max(1u, sc.num_shards);
   const ulong row_hist_base = ulong(t) * ulong(S) * kQsaShardHistBins;
 
-  threadgroup uint sg_totals[8];
-  threadgroup uint sg_offsets[8];
-  threadgroup uint tg_res[4];
   if (tid < 4u)
     tg_res[tid] = 0u;
   threadgroup_barrier(mem_flags::mem_threadgroup);
@@ -3822,20 +3937,56 @@ kernel void qwen4_index_select_shard_thresh(
   }
 }
 
-// Pass 3: Parallel sharded SG-compacted candidate collection (`bin >= thr_bin`).
 [[max_total_threads_per_threadgroup(256)]]
-kernel void qwen4_index_select_shard_collect(
+kernel void qwen4_index_select_shard_thresh(
+    device const uint *shard_hist, device uint *shard_meta,
+    device atomic_uint *shard_cand_cnt, constant QsaParams &p,
+    constant QsaShardSelectCfg &sc, uint tid [[thread_index_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]],
+    uint sg [[simdgroup_index_in_threadgroup]],
+    uint3 g [[threadgroup_position_in_grid]]) {
+  const uint t = g.y;
+  if (t >= p.rows)
+    return;
+  const uint count = (p.start + t + 1u) / p.ratio;
+  threadgroup uint sg_totals[8];
+  threadgroup uint sg_offsets[8];
+  threadgroup uint tg_res[4];
+  qsa_index_select_shard_thresh_impl(shard_hist, shard_meta, shard_cand_cnt, p,
+                                     sc, t, count, sg_totals, sg_offsets,
+                                     tg_res, tid, lane, sg);
+}
+
+[[max_total_threads_per_threadgroup(256)]]
+kernel void qwen4_index_select_shard_thresh_tree(
+    device const uint *shard_hist, device uint *shard_meta,
+    device atomic_uint *shard_cand_cnt, device const SpecTreeRow *tree_rows,
+    constant QsaParams &p, constant QsaShardSelectCfg &sc,
+    uint tid [[thread_index_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]],
+    uint sg [[simdgroup_index_in_threadgroup]],
+    uint3 g [[threadgroup_position_in_grid]]) {
+  const uint t = g.y;
+  if (t >= p.rows)
+    return;
+  const uint count = (p.start + uint(tree_rows[t].depth) + 1u) / p.ratio;
+  threadgroup uint sg_totals[8];
+  threadgroup uint sg_offsets[8];
+  threadgroup uint tg_res[4];
+  qsa_index_select_shard_thresh_impl(shard_hist, shard_meta, shard_cand_cnt, p,
+                                     sc, t, count, sg_totals, sg_offsets,
+                                     tg_res, tid, lane, sg);
+}
+
+// Pass 3: Parallel sharded SG-compacted candidate collection (`bin >= thr_bin`).
+__attribute__((always_inline)) inline void qsa_index_select_shard_collect_impl(
     device atomic_uint *scores_u32, device const uint *shard_meta,
     device atomic_uint *shard_cand_cnt, device uint *cand_scores,
     device uint *cand_ids, constant QsaParams &p,
-    constant QsaShardSelectCfg &sc, uint tid [[thread_index_in_threadgroup]],
-    uint lane [[thread_index_in_simdgroup]],
-    uint3 g [[threadgroup_position_in_grid]]) {
-  const uint t = g.y;
-  const uint s = g.x;
+    constant QsaShardSelectCfg &sc, uint t, uint s, uint count, uint tid,
+    uint lane) {
   const uint S = max(1u, sc.num_shards);
-  const uint count = (p.start + t + 1u) / p.ratio;
-  if (t >= p.rows || s >= S || count <= p.topk)
+  if (s >= S || count <= p.topk)
     return;
 
   const uint thr_bin = shard_meta[ulong(t) * 4u + 0u];
@@ -3901,33 +4052,58 @@ kernel void qwen4_index_select_shard_collect(
   }
 }
 
-// Pass 4: Exact candidate radix select + descending-ID tie-break + 256-thr bitonic sort
-// (with exact overflow fallback to `qsa_index_select_from_atomic_u32`).
 [[max_total_threads_per_threadgroup(256)]]
-kernel void qwen4_index_select_shard_finalize(
-    device atomic_uint *scores_u32, device uint *selected,
-    device const uint *shard_meta, device atomic_uint *shard_cand_cnt,
-    device const uint *cand_scores, device const uint *cand_ids,
+kernel void qwen4_index_select_shard_collect(
+    device atomic_uint *scores_u32, device const uint *shard_meta,
+    device atomic_uint *shard_cand_cnt, device uint *cand_scores,
+    device uint *cand_ids, constant QsaParams &p,
+    constant QsaShardSelectCfg &sc, uint tid [[thread_index_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]],
+    uint3 g [[threadgroup_position_in_grid]]) {
+  const uint t = g.y;
+  if (t >= p.rows)
+    return;
+  const uint count = (p.start + t + 1u) / p.ratio;
+  qsa_index_select_shard_collect_impl(scores_u32, shard_meta, shard_cand_cnt,
+                                      cand_scores, cand_ids, p, sc, t, g.x,
+                                      count, tid, lane);
+}
+
+[[max_total_threads_per_threadgroup(256)]]
+kernel void qwen4_index_select_shard_collect_tree(
+    device atomic_uint *scores_u32, device const uint *shard_meta,
+    device atomic_uint *shard_cand_cnt, device uint *cand_scores,
+    device uint *cand_ids, device const SpecTreeRow *tree_rows,
     constant QsaParams &p, constant QsaShardSelectCfg &sc,
     uint tid [[thread_index_in_threadgroup]],
     uint lane [[thread_index_in_simdgroup]],
-    uint sg [[simdgroup_index_in_threadgroup]],
     uint3 g [[threadgroup_position_in_grid]]) {
   const uint t = g.y;
-  const uint count = (p.start + t + 1u) / p.ratio;
-  if (t >= p.rows || count <= p.topk)
+  if (t >= p.rows)
+    return;
+  const uint count = (p.start + uint(tree_rows[t].depth) + 1u) / p.ratio;
+  qsa_index_select_shard_collect_impl(scores_u32, shard_meta, shard_cand_cnt,
+                                      cand_scores, cand_ids, p, sc, t, g.x,
+                                      count, tid, lane);
+}
+
+// Pass 4: Exact candidate radix select + descending-ID tie-break + 256-thr bitonic sort
+// (with exact overflow fallback to `qsa_index_select_from_atomic_u32`).
+__attribute__((always_inline)) inline void qsa_index_select_shard_finalize_impl(
+    device atomic_uint *scores_u32, device uint *selected,
+    device const uint *shard_meta, device atomic_uint *shard_cand_cnt,
+    device const uint *cand_scores, device const uint *cand_ids,
+    constant QsaParams &p, constant QsaShardSelectCfg &sc, uint t, uint count,
+    threadgroup atomic_uint (&hist_banks)[4][256], threadgroup uint *tg_cand_val,
+    threadgroup atomic_uint &tg_cand_cnt,
+    threadgroup uint (&sg_totals)[2][8], threadgroup uint (&sg_offsets)[2][8],
+    threadgroup uint *tg_meta, uint tid, uint lane, uint sg) {
+  if (count <= p.topk)
     return;
 
   const uint max_blocks_clean = p.max_blocks & 0x7FFFFFFFu;
   device atomic_uint *row_u32 = scores_u32 + ulong(t) * max_blocks_clean;
   device uint *sel_out = selected + ulong(t) * p.topk;
-
-  threadgroup atomic_uint hist_banks[4][256];
-  threadgroup uint tg_cand_val[512];
-  threadgroup atomic_uint tg_cand_cnt;
-  threadgroup uint sg_totals[2][8];
-  threadgroup uint sg_offsets[2][8];
-  threadgroup uint tg_meta[6];
 
   const uint overflow = shard_meta[ulong(t) * 4u + 3u];
   const uint cand_n =
@@ -4055,6 +4231,58 @@ kernel void qwen4_index_select_shard_finalize(
   if (tid + 256u < p.topk) {
     sel_out[tid + 256u] = tg_cand_val[tid + 256u];
   }
+}
+
+[[max_total_threads_per_threadgroup(256)]]
+kernel void qwen4_index_select_shard_finalize(
+    device atomic_uint *scores_u32, device uint *selected,
+    device const uint *shard_meta, device atomic_uint *shard_cand_cnt,
+    device const uint *cand_scores, device const uint *cand_ids,
+    constant QsaParams &p, constant QsaShardSelectCfg &sc,
+    uint tid [[thread_index_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]],
+    uint sg [[simdgroup_index_in_threadgroup]],
+    uint3 g [[threadgroup_position_in_grid]]) {
+  const uint t = g.y;
+  if (t >= p.rows)
+    return;
+  const uint count = (p.start + t + 1u) / p.ratio;
+  threadgroup atomic_uint hist_banks[4][256];
+  threadgroup uint tg_cand_val[512];
+  threadgroup atomic_uint tg_cand_cnt;
+  threadgroup uint sg_totals[2][8];
+  threadgroup uint sg_offsets[2][8];
+  threadgroup uint tg_meta[6];
+  qsa_index_select_shard_finalize_impl(
+      scores_u32, selected, shard_meta, shard_cand_cnt, cand_scores, cand_ids,
+      p, sc, t, count, hist_banks, tg_cand_val, tg_cand_cnt, sg_totals,
+      sg_offsets, tg_meta, tid, lane, sg);
+}
+
+[[max_total_threads_per_threadgroup(256)]]
+kernel void qwen4_index_select_shard_finalize_tree(
+    device atomic_uint *scores_u32, device uint *selected,
+    device const uint *shard_meta, device atomic_uint *shard_cand_cnt,
+    device const uint *cand_scores, device const uint *cand_ids,
+    device const SpecTreeRow *tree_rows, constant QsaParams &p,
+    constant QsaShardSelectCfg &sc, uint tid [[thread_index_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]],
+    uint sg [[simdgroup_index_in_threadgroup]],
+    uint3 g [[threadgroup_position_in_grid]]) {
+  const uint t = g.y;
+  if (t >= p.rows)
+    return;
+  const uint count = (p.start + uint(tree_rows[t].depth) + 1u) / p.ratio;
+  threadgroup atomic_uint hist_banks[4][256];
+  threadgroup uint tg_cand_val[512];
+  threadgroup atomic_uint tg_cand_cnt;
+  threadgroup uint sg_totals[2][8];
+  threadgroup uint sg_offsets[2][8];
+  threadgroup uint tg_meta[6];
+  qsa_index_select_shard_finalize_impl(
+      scores_u32, selected, shard_meta, shard_cand_cnt, cand_scores, cand_ids,
+      p, sc, t, count, hist_banks, tg_cand_val, tg_cand_cnt, sg_totals,
+      sg_offsets, tg_meta, tid, lane, sg);
 }
 
 // 1-Dispatch Multi-TG Fused T=1 Indexer (ALL context lengths 2K..128K+):
@@ -8547,11 +8775,12 @@ struct QsaGqa8Ops<true> {
   }
 };
 
-template <bool IS_BF16_F32>
+template <bool IS_BF16_F32, bool DirectWrite = false>
 __attribute__((always_inline)) inline void qsa_gqa8_mma_split_partial_hd256_impl(
-    device const bfloat *q, device const uchar *kc, device const uchar *vc,
-    device float *partial_max_f, device float *partial_sum_f,
-    device half *partial_out_h, device const uint *pages,
+    device const bfloat *q, device const bfloat *gate, device const uchar *kc,
+    device const uchar *vc, device float *partial_max_f,
+    device float *partial_sum_f, device half *partial_out_h,
+    device bfloat *direct_out, device const uint *pages,
     device const uint *selected, constant QfPagedAttentionParams &p,
     constant QsaSplitParams &qsa,
     threadgroup QsaGqa8MmaTgShared<typename QsaGqa8Ops<IS_BF16_F32>::ElemT> &tg,
@@ -8560,8 +8789,8 @@ __attribute__((always_inline)) inline void qsa_gqa8_mma_split_partial_hd256_impl
   using ElemT = typename Ops::ElemT;
   using FragT = typename Ops::FragT;
 
-  const uint split = g.x;
-  const uint split_count = max(1u, qsa.split_count);
+  const uint split = DirectWrite ? 0u : g.x;
+  const uint split_count = DirectWrite ? 1u : max(1u, qsa.split_count);
   if (split >= split_count)
     return;
 
@@ -8581,7 +8810,7 @@ __attribute__((always_inline)) inline void qsa_gqa8_mma_split_partial_hd256_impl
   const uint total_tiles = max(1u, (total_valid_toks + 15u) >> 4u);
   const uint active_splits = min(split_count, total_tiles);
   if (split >= active_splits) {
-    if (tid < 8u) {
+    if (!DirectWrite && tid < 8u) {
       const ulong rec =
           (ulong(t) * p.query_heads + ulong(head0 + tid)) * ulong(split_count) +
           ulong(split);
@@ -8591,8 +8820,10 @@ __attribute__((always_inline)) inline void qsa_gqa8_mma_split_partial_hd256_impl
     return;
   }
 
-  const uint tile_start = (split * total_tiles) / active_splits;
-  const uint tile_end = ((split + 1u) * total_tiles) / active_splits;
+  const uint tile_start =
+      DirectWrite ? 0u : ((split * total_tiles) / active_splits);
+  const uint tile_end =
+      DirectWrite ? total_tiles : (((split + 1u) * total_tiles) / active_splits);
 
   if (tid < 64u)
     tg.diag[tid] = 0.0f;
@@ -8801,18 +9032,37 @@ __attribute__((always_inline)) inline void qsa_gqa8_mma_split_partial_hd256_impl
 
   const uint e_t = tg.meta[0];
   const uint head = tg.meta[2] + sg;
+  const float den = tg.row_l[sg];
+  const float inv_den = (den > 0.0f) ? (1.0f / den) : 0.0f;
+  threadgroup const float4 *o_src4 =
+      reinterpret_cast<threadgroup const float4 *>(tg.buf.out8 + sg * 256u);
+  if (DirectWrite) {
+    const float4 v0 = o_src4[lane] * inv_den;
+    const float4 v1 = o_src4[32u + lane] * inv_den;
+    device bfloat4 *o4 = reinterpret_cast<device bfloat4 *>(
+        direct_out + (ulong(e_t) * p.query_heads + ulong(head)) * 256ul);
+    if (p.gate_token_stride != 0u) {
+      device const bfloat4 *g4 = reinterpret_cast<device const bfloat4 *>(
+          gate + ulong(e_t) * p.gate_token_stride +
+          ulong(head) * p.gate_head_stride);
+      const float4 sig0 = 1.0f / (1.0f + exp(-float4(g4[lane])));
+      const float4 sig1 = 1.0f / (1.0f + exp(-float4(g4[32u + lane])));
+      o4[lane] = bfloat4(float4(bfloat4(v0)) * float4(bfloat4(sig0)));
+      o4[32u + lane] = bfloat4(float4(bfloat4(v1)) * float4(bfloat4(sig1)));
+    } else {
+      o4[lane] = bfloat4(v0);
+      o4[32u + lane] = bfloat4(v1);
+    }
+    return;
+  }
   const ulong rec =
       (ulong(e_t) * p.query_heads + ulong(head)) * ulong(split_count) +
       ulong(split);
   const float hm = tg.row_m[sg];
-  const float den = tg.row_l[sg];
   if (lane == 0u) {
     partial_max_f[rec] = hm;
     partial_sum_f[rec] = den;
   }
-  const float inv_den = (den > 0.0f) ? (1.0f / den) : 0.0f;
-  threadgroup const float4 *o_src4 =
-      reinterpret_cast<threadgroup const float4 *>(tg.buf.out8 + sg * 256u);
   Ops::store_partial(partial_out_h, rec, o_src4, inv_den, lane);
 }
 
@@ -8827,9 +9077,9 @@ kernel void qwen4_sparse_attention_gqa8_mma_split_partial_affine4_planar_hd256(
     uint sg [[simdgroup_index_in_threadgroup]],
     uint3 g [[threadgroup_position_in_grid]]) {
   threadgroup QsaGqa8MmaTgShared<half> tg;
-  qsa_gqa8_mma_split_partial_hd256_impl<false>(
-      q, kc, vc, partial_max_f, partial_sum_f, partial_out_h, pages, selected,
-      p, qsa, tg, tid, lane, sg, g);
+  qsa_gqa8_mma_split_partial_hd256_impl<false, false>(
+      q, nullptr, kc, vc, partial_max_f, partial_sum_f, partial_out_h, nullptr,
+      pages, selected, p, qsa, tg, tid, lane, sg, g);
 }
 
 [[max_total_threads_per_threadgroup(256)]]
@@ -8843,16 +9093,47 @@ kernel void qwen4_sparse_attention_gqa8_mma_split_partial_bf16_f32_hd256(
     uint sg [[simdgroup_index_in_threadgroup]],
     uint3 g [[threadgroup_position_in_grid]]) {
   threadgroup QsaGqa8MmaTgShared<bfloat> tg;
-  qsa_gqa8_mma_split_partial_hd256_impl<true>(
-      q, kc, vc, partial_max_f, partial_sum_f, partial_out_h, pages, selected,
-      p, qsa, tg, tid, lane, sg, g);
+  qsa_gqa8_mma_split_partial_hd256_impl<true, false>(
+      q, nullptr, kc, vc, partial_max_f, partial_sum_f, partial_out_h, nullptr,
+      pages, selected, p, qsa, tg, tid, lane, sg, g);
 }
 
-template <bool IS_BF16_F32>
+[[max_total_threads_per_threadgroup(256)]]
+kernel void qwen4_sparse_attention_gqa8_mma_direct_affine4_planar_hd256(
+    device const bfloat *q, device const bfloat *gate, device const uchar *kc,
+    device const uchar *vc, device bfloat *out, device const uint *pages,
+    device const uint *selected, constant QfPagedAttentionParams &p,
+    constant QsaSplitParams &qsa, uint tid [[thread_index_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]],
+    uint sg [[simdgroup_index_in_threadgroup]],
+    uint3 g [[threadgroup_position_in_grid]]) {
+  threadgroup QsaGqa8MmaTgShared<half> tg;
+  qsa_gqa8_mma_split_partial_hd256_impl<false, true>(
+      q, gate, kc, vc, nullptr, nullptr, nullptr, out, pages, selected, p, qsa,
+      tg, tid, lane, sg, g);
+}
+
+[[max_total_threads_per_threadgroup(256)]]
+kernel void qwen4_sparse_attention_gqa8_mma_direct_bf16_f32_hd256(
+    device const bfloat *q, device const bfloat *gate, device const uchar *kc,
+    device const uchar *vc, device bfloat *out, device const uint *pages,
+    device const uint *selected, constant QfPagedAttentionParams &p,
+    constant QsaSplitParams &qsa, uint tid [[thread_index_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]],
+    uint sg [[simdgroup_index_in_threadgroup]],
+    uint3 g [[threadgroup_position_in_grid]]) {
+  threadgroup QsaGqa8MmaTgShared<bfloat> tg;
+  qsa_gqa8_mma_split_partial_hd256_impl<true, true>(
+      q, gate, kc, vc, nullptr, nullptr, nullptr, out, pages, selected, p, qsa,
+      tg, tid, lane, sg, g);
+}
+
+template <bool IS_BF16_F32, bool DirectWrite = false>
 __attribute__((always_inline)) inline void qsa_gqa8_mma_split_partial_tree_hd256_impl(
-    device const bfloat *q, device const uchar *kc, device const uchar *vc,
-    device float *partial_max_f, device float *partial_sum_f,
-    device half *partial_out_h, device const uint *pages,
+    device const bfloat *q, device const bfloat *gate, device const uchar *kc,
+    device const uchar *vc, device float *partial_max_f,
+    device float *partial_sum_f, device half *partial_out_h,
+    device bfloat *direct_out, device const uint *pages,
     device const uint *selected, device const SpecTreeRow *tree_rows,
     constant QfPagedAttentionParams &p, constant QsaSplitParams &qsa,
     threadgroup QsaGqa8MmaTgShared<typename QsaGqa8Ops<IS_BF16_F32>::ElemT> &tg,
@@ -8861,8 +9142,8 @@ __attribute__((always_inline)) inline void qsa_gqa8_mma_split_partial_tree_hd256
   using ElemT = typename Ops::ElemT;
   using FragT = typename Ops::FragT;
 
-  const uint split = g.x;
-  const uint split_count = max(1u, qsa.split_count);
+  const uint split = DirectWrite ? 0u : g.x;
+  const uint split_count = DirectWrite ? 1u : max(1u, qsa.split_count);
   if (split >= split_count)
     return;
 
@@ -8883,7 +9164,7 @@ __attribute__((always_inline)) inline void qsa_gqa8_mma_split_partial_tree_hd256
   const uint total_tiles = max(1u, (total_valid_toks + 15u) >> 4u);
   const uint active_splits = min(split_count, total_tiles);
   if (split >= active_splits) {
-    if (tid < 8u) {
+    if (!DirectWrite && tid < 8u) {
       const ulong rec =
           (ulong(t) * p.query_heads + ulong(head0 + tid)) * ulong(split_count) +
           ulong(split);
@@ -8893,8 +9174,10 @@ __attribute__((always_inline)) inline void qsa_gqa8_mma_split_partial_tree_hd256
     return;
   }
 
-  const uint tile_start = (split * total_tiles) / active_splits;
-  const uint tile_end = ((split + 1u) * total_tiles) / active_splits;
+  const uint tile_start =
+      DirectWrite ? 0u : ((split * total_tiles) / active_splits);
+  const uint tile_end =
+      DirectWrite ? total_tiles : (((split + 1u) * total_tiles) / active_splits);
 
   if (tid < 64u)
     tg.diag[tid] = 0.0f;
@@ -9099,18 +9382,37 @@ __attribute__((always_inline)) inline void qsa_gqa8_mma_split_partial_tree_hd256
 
   const uint e_t = tg.meta[0];
   const uint head = tg.meta[2] + sg;
+  const float den = tg.row_l[sg];
+  const float inv_den = (den > 0.0f) ? (1.0f / den) : 0.0f;
+  threadgroup const float4 *o_src4 =
+      reinterpret_cast<threadgroup const float4 *>(tg.buf.out8 + sg * 256u);
+  if (DirectWrite) {
+    const float4 v0 = o_src4[lane] * inv_den;
+    const float4 v1 = o_src4[32u + lane] * inv_den;
+    device bfloat4 *o4 = reinterpret_cast<device bfloat4 *>(
+        direct_out + (ulong(e_t) * p.query_heads + ulong(head)) * 256ul);
+    if (p.gate_token_stride != 0u) {
+      device const bfloat4 *g4 = reinterpret_cast<device const bfloat4 *>(
+          gate + ulong(e_t) * p.gate_token_stride +
+          ulong(head) * p.gate_head_stride);
+      const float4 sig0 = 1.0f / (1.0f + exp(-float4(g4[lane])));
+      const float4 sig1 = 1.0f / (1.0f + exp(-float4(g4[32u + lane])));
+      o4[lane] = bfloat4(float4(bfloat4(v0)) * float4(bfloat4(sig0)));
+      o4[32u + lane] = bfloat4(float4(bfloat4(v1)) * float4(bfloat4(sig1)));
+    } else {
+      o4[lane] = bfloat4(v0);
+      o4[32u + lane] = bfloat4(v1);
+    }
+    return;
+  }
   const ulong rec =
       (ulong(e_t) * p.query_heads + ulong(head)) * ulong(split_count) +
       ulong(split);
   const float hm = tg.row_m[sg];
-  const float den = tg.row_l[sg];
   if (lane == 0u) {
     partial_max_f[rec] = hm;
     partial_sum_f[rec] = den;
   }
-  const float inv_den = (den > 0.0f) ? (1.0f / den) : 0.0f;
-  threadgroup const float4 *o_src4 =
-      reinterpret_cast<threadgroup const float4 *>(tg.buf.out8 + sg * 256u);
   Ops::store_partial(partial_out_h, rec, o_src4, inv_den, lane);
 }
 
@@ -9127,9 +9429,9 @@ kernel void qwen4_sparse_attention_gqa8_mma_split_partial_tree_affine4_planar_hd
     uint3 g [[threadgroup_position_in_grid]]) {
   threadgroup QsaGqa8MmaTgShared<half> tg;
   threadgroup uchar depth_to_row[16];
-  qsa_gqa8_mma_split_partial_tree_hd256_impl<false>(
-      q, kc, vc, partial_max_f, partial_sum_f, partial_out_h, pages, selected,
-      tree_rows, p, qsa, tg, depth_to_row, tid, lane, sg, g);
+  qsa_gqa8_mma_split_partial_tree_hd256_impl<false, false>(
+      q, nullptr, kc, vc, partial_max_f, partial_sum_f, partial_out_h, nullptr,
+      pages, selected, tree_rows, p, qsa, tg, depth_to_row, tid, lane, sg, g);
 }
 
 [[max_total_threads_per_threadgroup(256)]]
@@ -9145,8 +9447,42 @@ kernel void qwen4_sparse_attention_gqa8_mma_split_partial_tree_bf16_f32_hd256(
     uint3 g [[threadgroup_position_in_grid]]) {
   threadgroup QsaGqa8MmaTgShared<bfloat> tg;
   threadgroup uchar depth_to_row[16];
-  qsa_gqa8_mma_split_partial_tree_hd256_impl<true>(
-      q, kc, vc, partial_max_f, partial_sum_f, partial_out_h, pages, selected,
+  qsa_gqa8_mma_split_partial_tree_hd256_impl<true, false>(
+      q, nullptr, kc, vc, partial_max_f, partial_sum_f, partial_out_h, nullptr,
+      pages, selected, tree_rows, p, qsa, tg, depth_to_row, tid, lane, sg, g);
+}
+
+[[max_total_threads_per_threadgroup(256)]]
+kernel void qwen4_sparse_attention_gqa8_mma_direct_tree_affine4_planar_hd256(
+    device const bfloat *q, device const bfloat *gate, device const uchar *kc,
+    device const uchar *vc, device bfloat *out, device const uint *pages,
+    device const uint *selected, device const SpecTreeRow *tree_rows,
+    constant QfPagedAttentionParams &p, constant QsaSplitParams &qsa,
+    uint tid [[thread_index_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]],
+    uint sg [[simdgroup_index_in_threadgroup]],
+    uint3 g [[threadgroup_position_in_grid]]) {
+  threadgroup QsaGqa8MmaTgShared<half> tg;
+  threadgroup uchar depth_to_row[16];
+  qsa_gqa8_mma_split_partial_tree_hd256_impl<false, true>(
+      q, gate, kc, vc, nullptr, nullptr, nullptr, out, pages, selected,
+      tree_rows, p, qsa, tg, depth_to_row, tid, lane, sg, g);
+}
+
+[[max_total_threads_per_threadgroup(256)]]
+kernel void qwen4_sparse_attention_gqa8_mma_direct_tree_bf16_f32_hd256(
+    device const bfloat *q, device const bfloat *gate, device const uchar *kc,
+    device const uchar *vc, device bfloat *out, device const uint *pages,
+    device const uint *selected, device const SpecTreeRow *tree_rows,
+    constant QfPagedAttentionParams &p, constant QsaSplitParams &qsa,
+    uint tid [[thread_index_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]],
+    uint sg [[simdgroup_index_in_threadgroup]],
+    uint3 g [[threadgroup_position_in_grid]]) {
+  threadgroup QsaGqa8MmaTgShared<bfloat> tg;
+  threadgroup uchar depth_to_row[16];
+  qsa_gqa8_mma_split_partial_tree_hd256_impl<true, true>(
+      q, gate, kc, vc, nullptr, nullptr, nullptr, out, pages, selected,
       tree_rows, p, qsa, tg, depth_to_row, tid, lane, sg, g);
 }
 

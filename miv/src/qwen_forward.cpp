@@ -78,6 +78,7 @@ std::vector<std::byte> words_span(std::span<const U32> data) {
 
 inline constexpr U32 kRopeYarnTableStrideBytesLocal = 1040U;
 inline constexpr U32 kRopeYarnFlagActiveLocal = 1U << 0;
+inline constexpr U32 kRopeYarnFlagExact2PiLocal = 1U << 1;
 inline constexpr U32 kRopeYarnFlagPerSlotTablesLocal = 1U << 2;
 
 struct RopeYarnGpuHeaderLocal {
@@ -92,7 +93,8 @@ std::vector<std::byte>
 pack_rope_yarn_slot_bytes(const QwenModelConfig &cfg,
                           const RopeScalingConfig &rcfg,
                           const EffectiveRopeScaling &scaling,
-                          bool per_slot_flag = false) {
+                          bool per_slot_flag = false,
+                          bool exact_2pi_when_inactive = false) {
   std::vector<std::byte> out(kRopeYarnTableStrideBytesLocal, std::byte{0});
   const U32 rot_dim = resolve_model_rotary_dim(cfg);
   const U32 half_rot = std::min<U32>(128U, rot_dim / 2U);
@@ -101,13 +103,26 @@ pack_rope_yarn_slot_bytes(const QwenModelConfig &cfg,
   hdr.attn_scale_multiplier = static_cast<float>(scaling.attn_scale_multiplier);
   const bool scaling_applied =
       (scaling.effective_factor > 1.0F || scaling.tier_index > 0U);
-  hdr.flags = (scaling_applied ? kRopeYarnFlagActiveLocal : 0U) |
+  const bool use_exact_2pi = !scaling_applied && exact_2pi_when_inactive &&
+                             half_rot > 0U && std::isfinite(cfg.rope_theta) &&
+                             cfg.rope_theta > 1.0 && rot_dim >= 2U;
+  if (!scaling_applied) {
+    hdr.mscale = 1.0F;
+    hdr.attn_scale_multiplier = 1.0F;
+  }
+  hdr.flags = (scaling_applied
+                   ? kRopeYarnFlagActiveLocal
+                   : (use_exact_2pi ? kRopeYarnFlagExact2PiLocal : 0U)) |
               (per_slot_flag ? kRopeYarnFlagPerSlotTablesLocal : 0U);
   hdr.half_rotary_dim = half_rot;
   std::memcpy(out.data(), &hdr, sizeof(hdr));
-  if (scaling_applied && half_rot > 0U) {
+  if ((scaling_applied || use_exact_2pi) && half_rot > 0U) {
+    const RopeScalingConfig eff_rcfg =
+        scaling_applied ? rcfg : RopeScalingConfig{};
+    const EffectiveRopeScaling eff_scaling =
+        scaling_applied ? scaling : EffectiveRopeScaling{};
     const auto table =
-        build_yarn_rope_table(rot_dim, cfg.rope_theta, rcfg, scaling);
+        build_yarn_rope_table(rot_dim, cfg.rope_theta, eff_rcfg, eff_scaling);
     const std::size_t n = std::min<std::size_t>(
         half_rot, std::min(table.freq_over_2pi_hi.size(),
                            table.freq_over_2pi_lo.size()));
@@ -814,6 +829,12 @@ public:
     rope_scaling_config_ = prefill_options_.rope_scaling_config;
     check_rope_scaling_config(rope_scaling_config_);
     rope_yarn_enabled_ = (rope_scaling_config_.mode != RopeScalingMode::off);
+    const U32 init_rot_dim = resolve_model_rotary_dim(c);
+    qwen4_exact_rope_enabled_ =
+        c.is_qwen4_exp &&
+        !detail::forward::env_flag_enabled("OMLX_M5_DISABLE_Q4_S10_EXACT_ROPE") &&
+        std::isfinite(c.rope_theta) && c.rope_theta > 1.0 &&
+        init_rot_dim >= 2U && init_rot_dim <= 256U;
     const U32 model_orig_max =
         c.max_position_embeddings > 0 ? U32(c.max_position_embeddings) : max_context;
     active_rope_scaling_ = resolve_effective_rope_scaling(
@@ -1984,7 +2005,7 @@ public:
       }
     }
 
-    if (rope_yarn_enabled_) {
+    if (qwen4_rope_table_active()) {
       auto yt_buf = std::make_unique<MetalBuffer>(
           context.make_buffer(kRopeYarnTableStrideBytesLocal));
       rope_yarn_table_ref_ =
@@ -1993,7 +2014,7 @@ public:
       buffers.push_back(std::move(yt_buf));
       upload_rope_yarn_table_gpu();
 
-      if (batch_enabled && shared_primary_ == nullptr) {
+      if (rope_yarn_enabled_ && batch_enabled && shared_primary_ == nullptr) {
         const U64 batch_bytes = 8ULL * U64(kRopeYarnTableStrideBytesLocal);
         auto byt_buf =
             std::make_unique<MetalBuffer>(context.make_buffer(batch_bytes));
@@ -6573,7 +6594,9 @@ public:
                             active_kv_positions.buffer != nullptr));
     const Ref yarn_ref = custom_rope_yarn_table.buffer ? custom_rope_yarn_table
                                                        : rope_yarn_table_ref_;
-    const bool use_yarn = rope_yarn_enabled_ && (yarn_ref.buffer != nullptr);
+    const bool use_yarn =
+        (c.is_qwen4_exp ? qwen4_rope_table_active() : rope_yarn_enabled_) &&
+        (yarn_ref.buffer != nullptr);
     const Ref kv_pos_ref =
         decoupled_rope_kv
             ? (custom_active_kv_pos.buffer ? custom_active_kv_pos
@@ -8441,7 +8464,14 @@ public:
             ? std::max<U32>(1U, env / ratio)
             : std::max<U32>(1U, scores_max_ctx / ratio);
     const detail::forward::QsaShardSelectScratch *shard_ptr = nullptr;
-    if (!dense_k_tight && active_blocks > 32768U && t <= 32U &&
+    const bool is_tree_idx = (is_qwen4_tree_verify_ && compiling_tree_verify_);
+    const U32 shard_min_blocks =
+        (is_tree_idx &&
+         !detail::forward::qwen4_index_env_enabled(
+             "OMLX_M5_DISABLE_Q4_S10_TREE_SHARD_SELECT"))
+            ? 16384U
+            : 32768U;
+    if (!dense_k_tight && active_blocks > shard_min_blocks && t <= 32U &&
         !detail::forward::qwen4_index_env_enabled(
             "OMLX_M5_DISABLE_Q4_S10_QSA_SHARD_SELECT") &&
         !detail::forward::qwen4_index_env_enabled(
@@ -8489,7 +8519,8 @@ public:
         e, config, scores_max_ctx, t, index_qk, sb.index_raw, sb.index_pooled,
         direct(b.get("index_q_layernorm"), d),
         direct(b.get("index_k_layernorm"), d), index_query, index_scores,
-        index_selected, 0, 1, rope_yarn_enabled_ ? so.rope_yarn_table_ref_ : Ref{},
+        index_selected, 0, 1,
+        qwen4_rope_table_active() ? so.rope_yarn_table_ref_ : Ref{},
         Ref{}, qsa_pages_ref, page_scores_ref, 64U, use_route_b_nax,
         allow_q4_shared_bt8,
         compiling_multimodal_ ? mm_mrope_pos_placeholder_ : Ref{},
@@ -12109,6 +12140,9 @@ public:
     if (rope_yarn_enabled_) {
       key += ".yarn1";
     }
+    if (qwen4_exact_rope_enabled_) {
+      key += ".q4er1";
+    }
     if (config.is_mla || config.first_k_dense_replace > 0 ||
         config.moe_scoring_func != "softmax") {
       key += ".mla" + std::to_string(config.kv_lora_rank) + "_" +
@@ -12291,6 +12325,15 @@ public:
       key += ".fnupmix0";
     if (detail::forward::env_flag_enabled("OMLX_M5_DISABLE_QMV_BN16_R1"))
       key += ".qmvr10";
+    if (detail::forward::qwen4_index_env_enabled(
+            "OMLX_M5_DISABLE_Q4_S10_TREE_SHARD_SELECT"))
+      key += ".q4tss0";
+    if (detail::forward::qwen4_index_env_enabled(
+            "OMLX_M5_DISABLE_Q4_S10_ATTN_1SPLIT"))
+      key += ".q4a1s0";
+    if (const char *env_a1s = std::getenv("OMLX_M5_Q4_S10_ATTN_1SPLIT_MAX_ENV");
+        env_a1s != nullptr && env_a1s[0] != '\0')
+      key += ".q4a1se" + std::string(env_a1s);
     if (const char *env_qr = std::getenv("OMLX_M5_QMV_H2048_R"))
       key += ".qmvh2r" + std::string(env_qr);
     return key;
@@ -13275,7 +13318,7 @@ public:
     const U32 rot_dim =
         U32(std::llround(config.head_dim * config.partial_rotary_factor));
     const bool use_yarn =
-        rope_yarn_enabled_ && (rope_yarn_table_ref_.buffer != nullptr);
+        qwen4_rope_table_active() && (rope_yarn_table_ref_.buffer != nullptr);
 
     for (const auto &block : blocks) {
       if (block.type == LayerType::full_attention && has_page_table) {
@@ -14249,6 +14292,41 @@ public:
               const U32 mma_splits =
                   std::min({target_splits, max_fit, max_tiles});
 
+              U32 packed_1split_max_env = 512U;
+              if (const char *env_a1s =
+                      std::getenv("OMLX_M5_Q4_S10_ATTN_1SPLIT_MAX_ENV");
+                  env_a1s != nullptr && env_a1s[0] != '\0') {
+                char *endp = nullptr;
+                const unsigned long parsed = std::strtoul(env_a1s, &endp, 10);
+                if (endp != env_a1s) {
+                  packed_1split_max_env = U32(parsed);
+                }
+              }
+              const bool use_q4_35b_gqa8_direct =
+                  use_q4_35b_gqa8_mma &&
+                  !detail::forward::qwen4_index_env_enabled(
+                      "OMLX_M5_DISABLE_Q4_S10_ATTN_1SPLIT") &&
+                  (mma_splits == 1U ||
+                   (slot_env > 0U && slot_env <= packed_1split_max_env));
+              if (use_q4_35b_gqa8_direct) {
+                const char *direct_fn =
+                    (kv_mode == 0U)
+                        ? "qwen4_sparse_attention_gqa8_mma_direct_bf16_f32_hd256"
+                        : "qwen4_sparse_attention_gqa8_mma_direct_affine4_planar_hd256";
+                auto &direct_att = e.emit(
+                    "qwen_forward", direct_fn,
+                    {.width = 256U, .height = mma_base_tgs}, {.width = 256U},
+                    {su.q_s, su.gate_s, sb.state0, sb.state1, su.mix_s,
+                     su.qsa_table_ref, sel_ref},
+                    first_wave_b1);
+                first_wave_b1 = false;
+                const U64 off_p = e.dynamic(direct_att, 7, su.attn_params);
+                e.constant(direct_att, 8, words({ratio, topk, kv_mode, 1U}));
+                push_pos_patch(U32(b_idx), off_p, 4U, su.qsa_pos_kind);
+                e.profile.attention_kernel = direct_fn;
+                e.profile.attention_merge_kernel.clear();
+                continue;
+              }
               if (gqa12_use_2pass && mma_splits >= 2U) {
                 const char *partial_fn =
                     use_q4_flash_gqa12_mma16sg
@@ -17685,9 +17763,10 @@ public:
       all_affine4 &= (sp.kv_format_ == KvStorageFormat::Affine4Group128);
       all_bf16 &= (sp.kv_format_ == KvStorageFormat::BFloat16);
       if (config.is_qwen4_exp) {
-        if (sp.rope_yarn_enabled_ &&
-            (sp.active_rope_scaling_.effective_factor > 1.0F ||
-             sp.active_rope_scaling_.tier_index > 0U) &&
+        if (((sp.rope_yarn_enabled_ &&
+              (sp.active_rope_scaling_.effective_factor > 1.0F ||
+               sp.active_rope_scaling_.tier_index > 0U)) ||
+             sp.qwen4_exact_rope_enabled_) &&
             sp.rope_yarn_table_ref_.buffer != nullptr) {
           shape_key.slot_yarn_mask = static_cast<std::uint8_t>(
               shape_key.slot_yarn_mask | (1U << b_idx));
@@ -23704,6 +23783,10 @@ public:
   RopeScalingConfig rope_scaling_config_{};
   EffectiveRopeScaling active_rope_scaling_{};
   bool rope_yarn_enabled_ = false;
+  bool qwen4_exact_rope_enabled_ = false;
+  [[nodiscard]] bool qwen4_rope_table_active() const noexcept {
+    return rope_yarn_enabled_ || qwen4_exact_rope_enabled_;
+  }
   Ref rope_yarn_table_ref_{};
   Ref batched_rope_yarn_table_ref_{};
 
@@ -23716,11 +23799,12 @@ public:
   }
 
   void upload_rope_yarn_table_gpu() {
-    if (!rope_yarn_enabled_ || rope_yarn_table_ref_.buffer == nullptr) {
+    if (!qwen4_rope_table_active() || rope_yarn_table_ref_.buffer == nullptr) {
       return;
     }
     const auto packed = pack_rope_yarn_slot_bytes(
-        config, rope_scaling_config_, active_rope_scaling_, false);
+        config, rope_scaling_config_, active_rope_scaling_, false,
+        qwen4_exact_rope_enabled_);
     const_cast<MetalBuffer *>(rope_yarn_table_ref_.buffer)
         ->write(packed, rope_yarn_table_ref_.offset);
   }

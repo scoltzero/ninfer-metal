@@ -1,9 +1,12 @@
 #include "omlx_m5/artifact.h"
+#include "omlx_m5/attention.h"
+#include "omlx_m5/kv_accel.h"
 #include "omlx_m5/metal.h"
 #include "omlx_m5/qwen_forward.h"
 #include "omlx_m5/target_verify_gpu.h"
 #include "../kernels/spec_tree_shared.h"
 #include "../src/forward_plan.h"
+#include "../src/qwen4_index.h"
 #include "../src/qwen4_verify_budget.h"
 
 #include <algorithm>
@@ -957,6 +960,827 @@ void test_q4_build_hybrid_tree16_r6_envelope(const std::filesystem::path &libs) 
             << *inv_step << "\n";
 }
 
+void test_wi_d2a_exact_rope_table_and_long_pos(
+    const std::filesystem::path &libs) {
+  constexpr double kTwoPi = 6.283185307179586476925286766559;
+  for (double theta : {10000.0, 500000.0, 1000000.0, 10000000.0}) {
+    for (std::uint32_t rot_dim : {64U, 128U, 256U}) {
+      const YarnRopeTable tbl = build_yarn_rope_table(
+          rot_dim, theta, RopeScalingConfig{}, EffectiveRopeScaling{});
+      std::vector<std::byte> packed(kRopeYarnTableStrideBytes, std::byte{0});
+      pack_rope_yarn_gpu_table(tbl, packed, kRopeYarnFlagExact2Pi);
+      RopeYarnGpuHeader hdr{};
+      std::memcpy(&hdr, packed.data(), sizeof(hdr));
+      require(hdr.flags == kRopeYarnFlagExact2Pi &&
+                  hdr.half_rotary_dim == rot_dim / 2U && hdr.mscale == 1.0F &&
+                  hdr.attn_scale_multiplier == 1.0F,
+              "WI-D2a packed header mismatch");
+      for (std::uint32_t pair = 0U; pair < rot_dim / 2U; ++pair) {
+        const double ref =
+            (1.0 / std::pow(theta, double(2U * pair) / double(rot_dim))) /
+            kTwoPi;
+        RopeYarnFreqPair fp{};
+        std::memcpy(&fp,
+                    packed.data() + sizeof(hdr) +
+                        std::size_t(pair) * sizeof(RopeYarnFreqPair),
+                    sizeof(fp));
+        const double recon =
+            double(fp.freq_over_2pi_hi) + double(fp.freq_over_2pi_lo);
+        const double rel_err =
+            std::abs(recon - ref) / std::max(std::abs(ref), 1e-30);
+        require(rel_err < 1e-13,
+                "WI-D2a FP64-split freq_over_2pi relative error >= 1e-13");
+      }
+    }
+  }
+
+  auto ctx = MetalContext::create();
+
+  constexpr double kTheta = 500000.0;
+  constexpr std::uint32_t kDim = 128U;
+  constexpr std::uint32_t kHalf = kDim / 2U;
+  const YarnRopeTable tbl = build_yarn_rope_table(
+      kDim, kTheta, RopeScalingConfig{}, EffectiveRopeScaling{});
+  std::vector<std::byte> exact_bytes(kRopeYarnTableStrideBytes, std::byte{0});
+  pack_rope_yarn_gpu_table(tbl, exact_bytes, kRopeYarnFlagExact2Pi);
+  std::vector<std::byte> inactive_bytes(kRopeYarnTableStrideBytes, std::byte{0});
+  pack_rope_yarn_gpu_table_inactive(inactive_bytes, 0U);
+
+  auto exact_buf = ctx.make_buffer(kRopeYarnTableStrideBytes);
+  exact_buf.write(exact_bytes);
+  auto inactive_buf = ctx.make_buffer(kRopeYarnTableStrideBytes);
+  inactive_buf.write(inactive_bytes);
+
+  std::vector<std::uint16_t> w_ones(kDim, f32_to_bf16(1.0F));
+  std::vector<std::uint16_t> x_init(kDim);
+  for (std::uint32_t i = 0U; i < kDim; ++i) {
+    const float v = (float(int(i % 17U) - 8) * 0.25F) + 0.5F;
+    x_init[i] = f32_to_bf16(v);
+  }
+  auto w_buf = ctx.make_buffer(kDim * 2ULL);
+  w_buf.write(std::as_bytes(std::span(w_ones)));
+
+  auto bf16_to_f32 = [](std::uint16_t u) -> float {
+    return std::bit_cast<float>(std::uint32_t(u) << 16U);
+  };
+  auto check_rope_ref = [&](std::uint32_t pos, const MetalBuffer &out_buf,
+                            const char *label) {
+    auto raw = out_buf.read(0, kDim * 2ULL);
+    std::vector<std::uint16_t> got(kDim);
+    std::memcpy(got.data(), raw.data(), kDim * 2ULL);
+
+    double sq = 0.0;
+    for (std::uint32_t i = 0U; i < kDim; ++i) {
+      const double vf = double(bf16_to_f32(x_init[i]));
+      sq += vf * vf;
+    }
+    const double inv = 1.0 / std::sqrt(sq / double(kDim) + 1e-6);
+    std::uint32_t bad = 0U;
+    for (std::uint32_t pair = 0U; pair < kHalf; ++pair) {
+      const double left =
+          double(bf16_to_f32(f32_to_bf16(float(bf16_to_f32(x_init[pair]) * inv))));
+      const double right = double(bf16_to_f32(
+          f32_to_bf16(float(bf16_to_f32(x_init[kHalf + pair]) * inv))));
+      const double freq =
+          1.0 / std::pow(kTheta, double(2U * pair) / double(kDim));
+      const double turns =
+          double(pos) * (freq / kTwoPi);
+      const double frac = turns - std::rint(turns);
+      const double ang = frac * kTwoPi;
+      const double c = std::cos(ang);
+      const double s = std::sin(ang);
+      const float ref_l = float(left * c - right * s);
+      const float ref_r = float(left * s + right * c);
+      const float got_l = bf16_to_f32(got[pair]);
+      const float got_r = bf16_to_f32(got[kHalf + pair]);
+      if (std::abs(got_l - ref_l) > 2.0e-2F ||
+          std::abs(got_r - ref_r) > 2.0e-2F) {
+        ++bad;
+      }
+    }
+    if (bad > 0U) {
+      std::cerr << label << " pos=" << pos << " bad=" << bad << "\n";
+      require(false, "WI-D2a long-context RoPE mismatch vs FP64 reference");
+    }
+  };
+
+  for (std::uint32_t pos : {0U, 131072U, 1000000U}) {
+    // Qwen4 Target qwen4_qk_rope_yarn with Exact2Pi.
+    {
+      auto q_buf = ctx.make_buffer(kDim * 2ULL);
+      auto k_buf = ctx.make_buffer(kDim * 2ULL);
+      q_buf.write(std::as_bytes(std::span(x_init)));
+      k_buf.write(std::as_bytes(std::span(x_init)));
+      const std::array<std::uint32_t, 13> rp{
+          1U, 1U, kDim, kDim, 1U, kDim, kDim, kDim, kDim, pos,
+          detail::forward::word(1e-6F), detail::forward::word(float(kTheta)),
+          detail::forward::word(0.0F)};
+      detail::forward::Encoder enc(ctx, libs, 1U,
+                                   "test.wi_d2a.q4." + std::to_string(pos));
+      auto &d = enc.emit(
+          "qwen_forward", "qwen4_qk_rope_yarn",
+          {.width = 64ULL, .height = 2ULL}, {.width = 64ULL},
+          {detail::forward::Ref{&q_buf, 0, q_buf.size()},
+           detail::forward::Ref{&k_buf, 0, k_buf.size()},
+           detail::forward::Ref{&w_buf, 0, w_buf.size()},
+           detail::forward::Ref{&w_buf, 0, w_buf.size()},
+           detail::forward::Ref{&exact_buf, 0, exact_buf.size()}});
+      const auto rp_raw = std::as_bytes(std::span(rp));
+      enc.dynamic(d, 5U, std::vector<std::byte>(rp_raw.begin(), rp_raw.end()));
+      auto prof = enc.finish(true);
+      require(prof.icb.has_value(), "WI-D2a Qwen4 RoPE ICB failed");
+      (void)ctx.replay_icb(*prof.icb);
+      check_rope_ref(pos, q_buf, "qwen4_qk_rope_yarn.Q");
+      check_rope_ref(pos, k_buf, "qwen4_qk_rope_yarn.K");
+    }
+
+    // DFlash2 omlx_m5_draft_rope with Exact2Pi (and flags=0 rollback sanity).
+    {
+      auto x_buf = ctx.make_buffer(kDim * 2ULL);
+      x_buf.write(std::as_bytes(std::span(x_init)));
+      const std::array<std::uint32_t, 6> dp{
+          1U, 1U, kDim, pos, detail::forward::word(1e-6F),
+          detail::forward::word(float(kTheta))};
+      detail::forward::Encoder enc(ctx, libs, 1U,
+                                   "test.wi_d2a.df." + std::to_string(pos));
+      auto &d = enc.emit(
+          "dflash_forward", "omlx_m5_draft_rope",
+          {.width = 32ULL, .height = 1ULL}, {.width = 32ULL},
+          {detail::forward::Ref{&x_buf, 0, x_buf.size()},
+           detail::forward::Ref{&w_buf, 0, w_buf.size()},
+           detail::forward::Ref{&exact_buf, 0, exact_buf.size()}});
+      const auto dp_raw = std::as_bytes(std::span(dp));
+      enc.dynamic(d, 3U, std::vector<std::byte>(dp_raw.begin(), dp_raw.end()));
+      auto prof = enc.finish(true);
+      require(prof.icb.has_value(), "WI-D2a DFlash2 RoPE ICB failed");
+      (void)ctx.replay_icb(*prof.icb);
+      check_rope_ref(pos, x_buf, "omlx_m5_draft_rope");
+    }
+
+    // Confirm inactive table executes cleanly as rollback path.
+    {
+      auto x_buf = ctx.make_buffer(kDim * 2ULL);
+      x_buf.write(std::as_bytes(std::span(x_init)));
+      const std::array<std::uint32_t, 6> dp{
+          1U, 1U, kDim, pos, detail::forward::word(1e-6F),
+          detail::forward::word(float(kTheta))};
+      detail::forward::Encoder enc(ctx, libs, 1U,
+                                   "test.wi_d2a.df_rb." + std::to_string(pos));
+      auto &d = enc.emit(
+          "dflash_forward", "omlx_m5_draft_rope",
+          {.width = 32ULL, .height = 1ULL}, {.width = 32ULL},
+          {detail::forward::Ref{&x_buf, 0, x_buf.size()},
+           detail::forward::Ref{&w_buf, 0, w_buf.size()},
+           detail::forward::Ref{&inactive_buf, 0, inactive_buf.size()}});
+      const auto dp_raw = std::as_bytes(std::span(dp));
+      enc.dynamic(d, 3U, std::vector<std::byte>(dp_raw.begin(), dp_raw.end()));
+      auto prof = enc.finish(true);
+      require(prof.icb.has_value(), "WI-D2a DFlash2 rollback RoPE ICB failed");
+      (void)ctx.replay_icb(*prof.icb);
+    }
+  }
+  std::cout << "[PASS] test_wi_d2a_exact_rope_table_and_long_pos\n";
+}
+
+void test_wi_d2b_tree_shard_select_exact(const std::filesystem::path &libs) {
+  auto ctx = MetalContext::create();
+
+  constexpr std::uint32_t kRows = 16U;
+  constexpr std::uint32_t kTopk = 512U;
+  constexpr std::uint32_t kRatio = 4U;
+  constexpr std::uint32_t kMaxShards = 8U;
+  constexpr std::uint32_t kCandCap = 8192U;
+
+  std::vector<SpecTreeRow> tree_rows(kRows);
+  for (std::uint32_t r = 0U; r < kRows; ++r) {
+    tree_rows[r].parent = (r == 0U) ? 0U : std::uint16_t((r - 1U) / 2U);
+    tree_rows[r].depth = std::uint16_t(r & 7U);
+    tree_rows[r].anc_mask = (1U << r);
+  }
+  auto tree_buf = ctx.make_buffer(kRows * sizeof(SpecTreeRow));
+  tree_buf.write(std::as_bytes(std::span(tree_rows)));
+
+  auto hist_buf =
+      ctx.make_buffer(std::size_t(kRows) * kMaxShards * 2048ULL * 4ULL);
+  auto meta_buf = ctx.make_buffer(std::size_t(kRows) * 4ULL * 4ULL);
+  auto cnt_buf = ctx.make_buffer(std::size_t(kRows) * 4ULL);
+  auto csc_buf = ctx.make_buffer(std::size_t(kRows) * kCandCap * 4ULL);
+  auto cid_buf = ctx.make_buffer(std::size_t(kRows) * kCandCap * 4ULL);
+
+  for (std::uint32_t active_blocks : {20000U, 65536U}) {
+    const std::uint32_t start = active_blocks * kRatio - 1U;
+    const std::uint32_t num_shards =
+        std::clamp<std::uint32_t>((active_blocks + 4095U) / 4096U, 2U, kMaxShards);
+    const std::size_t total_scores = std::size_t(kRows) * active_blocks;
+    std::vector<std::uint32_t> scores(total_scores, 0U);
+    std::mt19937 rng(0xD2B000U + active_blocks);
+    for (std::uint32_t r = 0U; r < kRows; ++r) {
+      std::uint32_t *row = scores.data() + std::size_t(r) * active_blocks;
+      if (r == 14U) {
+        // Deliberate tie plateau spanning threshold to exercise tie-breaking.
+        for (std::uint32_t i = 0U; i < active_blocks; ++i) {
+          row[i] = (i % 3U == 0U) ? 0x55550000U : 0x10000000U;
+        }
+      } else if (r == 15U) {
+        // All-equal overflow fallback path -> must match select_u32_tree!
+        for (std::uint32_t i = 0U; i < active_blocks; ++i) {
+          row[i] = 0x42424242U;
+        }
+      } else {
+        for (std::uint32_t i = 0U; i < active_blocks; ++i) {
+          row[i] = (rng() & 0x7FFFFFFFU);
+        }
+      }
+    }
+    auto sc_buf = ctx.make_buffer(total_scores * 4ULL);
+    sc_buf.write(std::as_bytes(std::span(scores)));
+    auto out_ref = ctx.make_buffer(std::size_t(kRows) * kTopk * 4ULL);
+    auto out_sh = ctx.make_buffer(std::size_t(kRows) * kTopk * 4ULL);
+    out_ref.zero();
+    out_sh.zero();
+
+    const std::array<std::uint32_t, 10> qp{
+        kRows, start, 4U, 128U, kRatio, kTopk, active_blocks, 64U,
+        detail::forward::word(1e-6F), detail::forward::word(10000000.0F)};
+    const std::array<std::uint32_t, 4> scfg{num_shards, kCandCap, 0U, 0U};
+    const auto qp_raw = std::as_bytes(std::span(qp));
+    const auto scfg_raw = std::as_bytes(std::span(scfg));
+    const std::vector<std::byte> qp_vec(qp_raw.begin(), qp_raw.end());
+    const std::vector<std::byte> scfg_vec(scfg_raw.begin(), scfg_raw.end());
+
+    // Reference: single-TG tree selector.
+    {
+      detail::forward::Encoder enc(
+          ctx, libs, kRows, "test.wi_d2b.ref." + std::to_string(active_blocks));
+      auto &sel = enc.emit(
+          "qwen_forward", "qwen4_index_select_u32_tree",
+          {.width = 256ULL, .height = kRows}, {.width = 256ULL},
+          {detail::forward::Ref{&sc_buf, 0, sc_buf.size()},
+           detail::forward::Ref{&out_ref, 0, out_ref.size()},
+           detail::forward::Ref{&tree_buf, 0, tree_buf.size()}});
+      enc.dynamic(sel, 3U, qp_vec);
+      auto prof = enc.finish(true);
+      require(prof.icb.has_value(), "WI-D2b ref tree select ICB failed");
+      (void)ctx.replay_icb(*prof.icb);
+    }
+
+    // 4-pass sharded tree selector.
+    {
+      detail::forward::Encoder enc(
+          ctx, libs, kRows, "test.wi_d2b.sh." + std::to_string(active_blocks));
+      auto &p1 = enc.emit(
+          "qwen_forward", "qwen4_index_select_shard_hist_tree",
+          {.width = std::uint64_t(num_shards) * 256ULL, .height = kRows},
+          {.width = 256ULL},
+          {detail::forward::Ref{&sc_buf, 0, sc_buf.size()},
+           detail::forward::Ref{&hist_buf, 0, hist_buf.size()},
+           detail::forward::Ref{&tree_buf, 0, tree_buf.size()}});
+      enc.dynamic(p1, 3U, qp_vec);
+      enc.constant(p1, 4U, scfg_vec);
+
+      auto &p2 = enc.emit(
+          "qwen_forward", "qwen4_index_select_shard_thresh_tree",
+          {.width = 256ULL, .height = kRows}, {.width = 256ULL},
+          {detail::forward::Ref{&hist_buf, 0, hist_buf.size()},
+           detail::forward::Ref{&meta_buf, 0, meta_buf.size()},
+           detail::forward::Ref{&cnt_buf, 0, cnt_buf.size()},
+           detail::forward::Ref{&tree_buf, 0, tree_buf.size()}});
+      enc.dynamic(p2, 4U, qp_vec);
+      enc.constant(p2, 5U, scfg_vec);
+
+      auto &p3 = enc.emit(
+          "qwen_forward", "qwen4_index_select_shard_collect_tree",
+          {.width = std::uint64_t(num_shards) * 256ULL, .height = kRows},
+          {.width = 256ULL},
+          {detail::forward::Ref{&sc_buf, 0, sc_buf.size()},
+           detail::forward::Ref{&meta_buf, 0, meta_buf.size()},
+           detail::forward::Ref{&cnt_buf, 0, cnt_buf.size()},
+           detail::forward::Ref{&csc_buf, 0, csc_buf.size()},
+           detail::forward::Ref{&cid_buf, 0, cid_buf.size()},
+           detail::forward::Ref{&tree_buf, 0, tree_buf.size()}});
+      enc.dynamic(p3, 6U, qp_vec);
+      enc.constant(p3, 7U, scfg_vec);
+
+      auto &p4 = enc.emit(
+          "qwen_forward", "qwen4_index_select_shard_finalize_tree",
+          {.width = 256ULL, .height = kRows}, {.width = 256ULL},
+          {detail::forward::Ref{&sc_buf, 0, sc_buf.size()},
+           detail::forward::Ref{&out_sh, 0, out_sh.size()},
+           detail::forward::Ref{&meta_buf, 0, meta_buf.size()},
+           detail::forward::Ref{&cnt_buf, 0, cnt_buf.size()},
+           detail::forward::Ref{&csc_buf, 0, csc_buf.size()},
+           detail::forward::Ref{&cid_buf, 0, cid_buf.size()},
+           detail::forward::Ref{&tree_buf, 0, tree_buf.size()}});
+      enc.dynamic(p4, 7U, qp_vec);
+      enc.constant(p4, 8U, scfg_vec);
+
+      auto prof = enc.finish(true);
+      require(prof.icb.has_value(), "WI-D2b sharded tree select ICB failed");
+      (void)ctx.replay_icb(*prof.icb);
+    }
+
+    auto ref_bytes = out_ref.read(0, std::size_t(kRows) * kTopk * 4ULL);
+    auto sh_bytes = out_sh.read(0, std::size_t(kRows) * kTopk * 4ULL);
+    require(std::memcmp(ref_bytes.data(), sh_bytes.data(), ref_bytes.size()) == 0,
+            "WI-D2b sharded tree select must match qwen4_index_select_u32_tree bit-exactly");
+  }
+
+  // Routing & rollback check.
+  {
+    QwenModelConfig cfg{};
+    cfg.is_qwen4_exp = true;
+    cfg.hidden_size = 2048;
+    cfg.num_experts = 256;
+    cfg.num_attention_heads = 16;
+    cfg.num_key_value_heads = 2;
+    cfg.head_dim = 256;
+    cfg.indexer_n_heads = 4;
+    cfg.indexer_head_dim = 128;
+    cfg.indexer_compress_ratio = 4;
+    cfg.indexer_budget = 2048;
+    cfg.partial_rotary_factor = 0.25;
+    cfg.rms_norm_eps = 1e-6;
+    cfg.rope_theta = 10000000.0;
+
+    auto dummy = ctx.make_buffer(256ULL);
+    detail::forward::Ref dref{&dummy, 0, dummy.size()};
+    detail::forward::QsaShardSelectScratch scratch{};
+    scratch.hist = dref;
+    scratch.meta = dref;
+    scratch.cand_scores = dref;
+    scratch.cand_ids = dref;
+    scratch.cand_cnt = dref;
+    scratch.max_rows = 16U;
+    scratch.max_shards = 8U;
+    scratch.cand_cap = 8192U;
+
+    {
+      ScopedEnv rb("OMLX_M5_DISABLE_Q4_S10_TREE_SHARD_SELECT", nullptr);
+      detail::forward::Encoder enc(ctx, libs, 16U, "test.wi_d2b.route_on");
+      enc.profile.context_envelope = 80000U;
+      enc.begin_stage("qsa_index");
+      (void)detail::forward::emit_qwen4_index(
+          enc, cfg, 131072U, 16U, dref, dref, dref, dref, dref, dref, dref,
+          dref, 0U, 1U, {}, dref, dref, dref, 64U, false, true, {}, {}, false,
+          nullptr, true, false, &scratch, dref, dref);
+      auto prof = enc.finish(false);
+      // 1 score + 4 shard select dispatches = 5 total.
+      require(prof.stages.size() == 1U && prof.stages[0].length == 5U,
+              "WI-D2b emit_qwen4_index expected 5 dispatches (1 score + 4 tree shard)");
+    }
+    {
+      ScopedEnv rb("OMLX_M5_DISABLE_Q4_S10_TREE_SHARD_SELECT", "1");
+      detail::forward::Encoder enc(ctx, libs, 16U, "test.wi_d2b.route_off");
+      enc.profile.context_envelope = 80000U;
+      enc.begin_stage("qsa_index");
+      (void)detail::forward::emit_qwen4_index(
+          enc, cfg, 131072U, 16U, dref, dref, dref, dref, dref, dref, dref,
+          dref, 0U, 1U, {}, dref, dref, dref, 64U, false, true, {}, {}, false,
+          nullptr, true, false, &scratch, dref, dref);
+      auto prof = enc.finish(false);
+      // 1 score + 1 single-TG tree select = 2 total.
+      require(prof.stages.size() == 1U && prof.stages[0].length == 2U,
+              "WI-D2b rollback must emit 2 dispatches (1 score + 1 tree select)");
+    }
+  }
+  std::cout << "[PASS] test_wi_d2b_tree_shard_select_exact\n";
+}
+
+void test_wi_d2c_gqa8_direct_and_single_split_merge(
+    const std::filesystem::path &libs) {
+  auto ctx = MetalContext::create();
+
+  constexpr std::uint32_t QH = 16U, KVH = 2U, HD = 256U, PAGE = 64U;
+  constexpr std::uint32_t RATIO = 4U, TOPK = 512U, NP = 64U, MAX_CTX = NP * PAGE;
+  constexpr std::uint32_t MAX_T = 8U, MAX_SPLITS = 8U;
+
+  auto bf16_to_f32 = [](std::uint16_t u) -> float {
+    return std::bit_cast<float>(std::uint32_t(u) << 16U);
+  };
+  auto f32_to_f16_bits = [](float x) -> std::uint16_t {
+    const _Float16 h = static_cast<_Float16>(x);
+    return std::bit_cast<std::uint16_t>(h);
+  };
+
+  std::mt19937 rng(0xD2C1234U);
+  std::vector<std::uint16_t> q_h(std::size_t(MAX_T) * QH * HD);
+  std::vector<std::uint16_t> g_h(std::size_t(MAX_T) * QH * HD);
+  for (std::size_t i = 0; i < q_h.size(); ++i) {
+    q_h[i] = f32_to_bf16((float(int(rng() % 201U) - 100) / 100.0F) * 0.5F);
+    g_h[i] = f32_to_bf16((float(int(rng() % 201U) - 100) / 100.0F) * 2.0F);
+  }
+  auto q_buf = ctx.make_buffer(q_h.size() * 2ULL);
+  auto g_buf = ctx.make_buffer(g_h.size() * 2ULL);
+  q_buf.write(std::as_bytes(std::span(q_h)));
+  g_buf.write(std::as_bytes(std::span(g_h)));
+
+  // BF16 KV pages with deliberate HDR value (> 65504) on page 0.
+  const std::size_t bf_elems = std::size_t(NP) * PAGE * KVH * HD;
+  std::vector<std::uint16_t> kc_bf_h(bf_elems), vc_bf_h(bf_elems);
+  for (std::size_t i = 0; i < bf_elems; ++i) {
+    kc_bf_h[i] = f32_to_bf16((float(int(rng() % 201U) - 100) / 100.0F) * 0.4F);
+    vc_bf_h[i] = f32_to_bf16((float(int(rng() % 201U) - 100) / 100.0F) * 0.6F);
+  }
+  vc_bf_h[0] = f32_to_bf16(90000.0F);
+  auto kc_bf = ctx.make_buffer(bf_elems * 2ULL);
+  auto vc_bf = ctx.make_buffer(bf_elems * 2ULL);
+  kc_bf.write(std::as_bytes(std::span(kc_bf_h)));
+  vc_bf.write(std::as_bytes(std::span(vc_bf_h)));
+
+  // Affine4 planar KV pages (matching qsa_page_ptrs_hd256<2u>).
+  const std::size_t head_codes = PAGE * 128ULL;
+  const std::size_t head_meta_pad = PAGE * 16ULL + 32ULL;
+  const std::size_t page_bytes = KVH * (head_codes + head_meta_pad);
+  auto fill_aff4 = [&]() {
+    std::vector<std::byte> bytes(std::size_t(NP) * page_bytes, std::byte{0});
+    for (std::uint32_t p = 0U; p < NP; ++p) {
+      std::byte *pg = bytes.data() + std::size_t(p) * page_bytes;
+      for (std::uint32_t k = 0U; k < KVH; ++k) {
+        std::byte *cp = pg + std::size_t(k) * head_codes;
+        for (std::size_t i = 0; i < head_codes; ++i) {
+          cp[i] = std::byte(rng() & 0xFFU);
+        }
+        std::byte *mp = pg + KVH * head_codes + std::size_t(k) * PAGE * 16ULL;
+        for (std::uint32_t tok = 0U; tok < PAGE; ++tok) {
+          std::uint16_t meta_u16[8];
+          for (int g = 0; g < 4; ++g) {
+            meta_u16[g] = f32_to_f16_bits(0.05F + 0.01F * float((p + tok + g) & 3U));
+            meta_u16[4 + g] = f32_to_f16_bits(-0.35F - 0.02F * float((p + tok + g) & 3U));
+          }
+          std::memcpy(mp + std::size_t(tok) * 16ULL, meta_u16, 16ULL);
+        }
+      }
+    }
+    auto buf = ctx.make_buffer(bytes.size());
+    buf.write(bytes);
+    return buf;
+  };
+  auto kc_a4 = fill_aff4();
+  auto vc_a4 = fill_aff4();
+
+  std::vector<std::uint32_t> pages_h(NP);
+  std::iota(pages_h.begin(), pages_h.end(), 0U);
+  auto pages_buf = ctx.make_buffer(NP * 4ULL);
+  pages_buf.write(std::as_bytes(std::span(pages_h)));
+
+  std::vector<std::uint32_t> sel_h(std::size_t(MAX_T) * TOPK, 0U);
+  for (std::uint32_t t = 0U; t < MAX_T; ++t) {
+    for (std::uint32_t k = 0U; k < TOPK; ++k) {
+      sel_h[std::size_t(t) * TOPK + k] = k;
+    }
+  }
+  auto sel_buf = ctx.make_buffer(sel_h.size() * 4ULL);
+  sel_buf.write(std::as_bytes(std::span(sel_h)));
+
+  std::vector<SpecTreeRow> tree_rows(MAX_T);
+  for (std::uint32_t t = 0U; t < MAX_T; ++t) {
+    tree_rows[t].parent = (t == 0U) ? 0U : std::uint16_t((t - 1U) / 2U);
+    tree_rows[t].depth =
+        (t == 0U) ? 0U : std::uint16_t(tree_rows[tree_rows[t].parent].depth + 1U);
+    tree_rows[t].anc_mask =
+        (t == 0U) ? 1U : (tree_rows[tree_rows[t].parent].anc_mask | (1U << t));
+  }
+  auto tree_buf = ctx.make_buffer(MAX_T * sizeof(SpecTreeRow));
+  tree_buf.write(std::as_bytes(std::span(tree_rows)));
+
+  auto smax = ctx.make_buffer(std::size_t(MAX_T) * QH * MAX_SPLITS * 4ULL);
+  auto ssum = ctx.make_buffer(std::size_t(MAX_T) * QH * MAX_SPLITS * 4ULL);
+  auto sout = ctx.make_buffer(std::size_t(MAX_T) * QH * MAX_SPLITS * HD * 4ULL);
+  auto out_2p = ctx.make_buffer(std::size_t(MAX_T) * QH * HD * 2ULL);
+  auto out_1s = ctx.make_buffer(std::size_t(MAX_T) * QH * HD * 2ULL);
+
+  auto run_pair = [&](bool is_bf16, bool is_tree, bool gate_on,
+                      std::uint32_t T, std::uint32_t start) {
+    const std::uint32_t g_ts = gate_on ? (QH * HD) : 0U;
+    const std::uint32_t g_hs = gate_on ? HD : 0U;
+    const std::array<std::uint32_t, 14> ap{
+        QH, KVH, HD, T, start, MAX_CTX, PAGE, NP,
+        QH * HD, HD, KVH * HD, KVH * HD, g_ts, g_hs};
+    const auto ap_raw = std::as_bytes(std::span(ap));
+    const std::vector<std::byte> ap_vec(ap_raw.begin(), ap_raw.end());
+    const std::array<std::uint32_t, 4> qp1{RATIO, TOPK, is_bf16 ? 0U : 2U, 1U};
+    const auto qp1_raw = std::as_bytes(std::span(qp1));
+    const std::vector<std::byte> qp1_vec(qp1_raw.begin(), qp1_raw.end());
+
+    const char *p_fn = is_tree
+                           ? (is_bf16 ? "qwen4_sparse_attention_gqa8_mma_split_partial_tree_bf16_f32_hd256"
+                                      : "qwen4_sparse_attention_gqa8_mma_split_partial_tree_affine4_planar_hd256")
+                           : (is_bf16 ? "qwen4_sparse_attention_gqa8_mma_split_partial_bf16_f32_hd256"
+                                      : "qwen4_sparse_attention_gqa8_mma_split_partial_affine4_planar_hd256");
+    const char *m_fn = is_bf16 ? "qwen4_sparse_attention_split_merge_f32_hd256"
+                               : "qwen4_sparse_attention_split_merge_hd256";
+    const char *d_fn = is_tree
+                           ? (is_bf16 ? "qwen4_sparse_attention_gqa8_mma_direct_tree_bf16_f32_hd256"
+                                      : "qwen4_sparse_attention_gqa8_mma_direct_tree_affine4_planar_hd256")
+                           : (is_bf16 ? "qwen4_sparse_attention_gqa8_mma_direct_bf16_f32_hd256"
+                                      : "qwen4_sparse_attention_gqa8_mma_direct_affine4_planar_hd256");
+    auto &kc = is_bf16 ? kc_bf : kc_a4;
+    auto &vc = is_bf16 ? vc_bf : vc_a4;
+
+    out_2p.zero();
+    out_1s.zero();
+    const std::string tag =
+        ".b" + std::to_string(int(is_bf16)) + ".t" + std::to_string(int(is_tree)) +
+        ".g" + std::to_string(int(gate_on)) + ".T" + std::to_string(T) +
+        ".s" + std::to_string(start);
+    // 2-pass reference (splits=1).
+    {
+      detail::forward::Encoder enc(ctx, libs, T, "test.wi_d2c.2p" + tag);
+      if (is_tree) {
+        auto &pa = enc.emit(
+            "qwen_forward", p_fn,
+            {.width = 256ULL, .height = std::uint64_t(T) * KVH},
+            {.width = 256ULL},
+            {detail::forward::Ref{&q_buf, 0, q_buf.size()},
+             detail::forward::Ref{&kc, 0, kc.size()},
+             detail::forward::Ref{&vc, 0, vc.size()},
+             detail::forward::Ref{&smax, 0, smax.size()},
+             detail::forward::Ref{&ssum, 0, ssum.size()},
+             detail::forward::Ref{&sout, 0, sout.size()},
+             detail::forward::Ref{&pages_buf, 0, pages_buf.size()},
+             detail::forward::Ref{&sel_buf, 0, sel_buf.size()},
+             detail::forward::Ref{&tree_buf, 0, tree_buf.size()}});
+        enc.dynamic(pa, 9U, ap_vec);
+        enc.constant(pa, 10U, qp1_vec);
+      } else {
+        auto &pa = enc.emit(
+            "qwen_forward", p_fn,
+            {.width = 256ULL, .height = std::uint64_t(T) * KVH},
+            {.width = 256ULL},
+            {detail::forward::Ref{&q_buf, 0, q_buf.size()},
+             detail::forward::Ref{&kc, 0, kc.size()},
+             detail::forward::Ref{&vc, 0, vc.size()},
+             detail::forward::Ref{&smax, 0, smax.size()},
+             detail::forward::Ref{&ssum, 0, ssum.size()},
+             detail::forward::Ref{&sout, 0, sout.size()},
+             detail::forward::Ref{&pages_buf, 0, pages_buf.size()},
+             detail::forward::Ref{&sel_buf, 0, sel_buf.size()}});
+        enc.dynamic(pa, 8U, ap_vec);
+        enc.constant(pa, 9U, qp1_vec);
+      }
+      auto &mg = enc.emit(
+          "qwen_forward", m_fn,
+          {.width = 128ULL, .height = std::uint64_t(T) * QH},
+          {.width = 128ULL},
+          {detail::forward::Ref{&g_buf, 0, g_buf.size()},
+           detail::forward::Ref{&smax, 0, smax.size()},
+           detail::forward::Ref{&ssum, 0, ssum.size()},
+           detail::forward::Ref{&sout, 0, sout.size()},
+           detail::forward::Ref{&out_2p, 0, out_2p.size()}});
+      enc.dynamic(mg, 5U, ap_vec);
+      enc.constant(mg, 6U, qp1_vec);
+      auto prof = enc.finish(true);
+      require(prof.icb.has_value(), "WI-D2c 2-pass ICB failed");
+      (void)ctx.replay_icb(*prof.icb);
+    }
+
+    // 1-dispatch direct-write.
+    {
+      detail::forward::Encoder enc(ctx, libs, T, "test.wi_d2c.1s" + tag);
+      if (is_tree) {
+        auto &da = enc.emit(
+            "qwen_forward", d_fn,
+            {.width = 256ULL, .height = std::uint64_t(T) * KVH},
+            {.width = 256ULL},
+            {detail::forward::Ref{&q_buf, 0, q_buf.size()},
+             detail::forward::Ref{&g_buf, 0, g_buf.size()},
+             detail::forward::Ref{&kc, 0, kc.size()},
+             detail::forward::Ref{&vc, 0, vc.size()},
+             detail::forward::Ref{&out_1s, 0, out_1s.size()},
+             detail::forward::Ref{&pages_buf, 0, pages_buf.size()},
+             detail::forward::Ref{&sel_buf, 0, sel_buf.size()},
+             detail::forward::Ref{&tree_buf, 0, tree_buf.size()}});
+        enc.dynamic(da, 8U, ap_vec);
+        enc.constant(da, 9U, qp1_vec);
+      } else {
+        auto &da = enc.emit(
+            "qwen_forward", d_fn,
+            {.width = 256ULL, .height = std::uint64_t(T) * KVH},
+            {.width = 256ULL},
+            {detail::forward::Ref{&q_buf, 0, q_buf.size()},
+             detail::forward::Ref{&g_buf, 0, g_buf.size()},
+             detail::forward::Ref{&kc, 0, kc.size()},
+             detail::forward::Ref{&vc, 0, vc.size()},
+             detail::forward::Ref{&out_1s, 0, out_1s.size()},
+             detail::forward::Ref{&pages_buf, 0, pages_buf.size()},
+             detail::forward::Ref{&sel_buf, 0, sel_buf.size()}});
+        enc.dynamic(da, 7U, ap_vec);
+        enc.constant(da, 8U, qp1_vec);
+      }
+      auto prof = enc.finish(true);
+      require(prof.icb.has_value(), "WI-D2c direct-write ICB failed");
+      (void)ctx.replay_icb(*prof.icb);
+    }
+
+    const std::size_t n = std::size_t(T) * QH * HD;
+    auto b2p = out_2p.read(0, n * 2ULL);
+    auto b1s = out_1s.read(0, n * 2ULL);
+    if (is_bf16) {
+      require(std::memcmp(b2p.data(), b1s.data(), n * 2ULL) == 0,
+              "WI-D2c BF16 direct-write must be 0-ULP bit-exact vs 2-pass");
+    } else {
+      std::vector<std::uint16_t> u2(n), u1(n);
+      std::memcpy(u2.data(), b2p.data(), n * 2ULL);
+      std::memcpy(u1.data(), b1s.data(), n * 2ULL);
+      for (std::size_t i = 0; i < n; ++i) {
+        const float a = bf16_to_f32(u2[i]);
+        const float b = bf16_to_f32(u1[i]);
+        require(std::abs(a - b) <= 1.0e-2F * std::max(1.0F, std::abs(a)),
+                "WI-D2c Affine4 direct-write diverged from 2-pass");
+      }
+    }
+  };
+
+  for (bool is_bf16 : {true, false}) {
+    for (bool is_tree : {false, true}) {
+      for (bool gate_on : {true, false}) {
+        run_pair(is_bf16, is_tree, gate_on, 4U, 12U);
+        run_pair(is_bf16, is_tree, gate_on, 8U, 256U);
+      }
+    }
+  }
+
+  auto f32_to_bf16_rtne = [](float x) -> std::uint16_t {
+    std::uint32_t u = std::bit_cast<std::uint32_t>(x);
+    if ((u & 0x7F800000U) != 0x7F800000U) {
+      u += 0x7FFFU + ((u >> 16U) & 1U);
+    }
+    return static_cast<std::uint16_t>(u >> 16U);
+  };
+
+  // Test single-split (S=1) and single-active-split (S=8) fast paths in split_merge[_f32]_hd256.
+  for (bool is_bf16 : {true, false}) {
+    const std::uint32_t T = 1U;
+    const char *m_fn = is_bf16 ? "qwen4_sparse_attention_split_merge_f32_hd256"
+                               : "qwen4_sparse_attention_split_merge_hd256";
+    const std::array<std::uint32_t, 14> ap{
+        QH, KVH, HD, T, 0U, MAX_CTX, PAGE, NP,
+        QH * HD, HD, KVH * HD, KVH * HD, QH * HD, HD};
+    const auto ap_raw = std::as_bytes(std::span(ap));
+    const std::vector<std::byte> ap_vec(ap_raw.begin(), ap_raw.end());
+
+    struct MergeCase {
+      std::uint32_t S;
+      int active_idx;
+    };
+    const std::array<MergeCase, 5> mcases{{
+        {1U, -1}, {1U, 0}, {8U, -1}, {8U, 0}, {8U, 3},
+    }};
+    for (const auto &mc : mcases) {
+      const std::uint32_t S = mc.S;
+      const int active_idx = mc.active_idx;
+      const std::array<std::uint32_t, 4> qp{RATIO, TOPK, is_bf16 ? 0U : 2U, S};
+      const auto qp_raw = std::as_bytes(std::span(qp));
+      const std::vector<std::byte> qp_vec(qp_raw.begin(), qp_raw.end());
+
+      std::vector<float> pm(std::size_t(QH) * S, -INFINITY);
+      std::vector<float> ps(std::size_t(QH) * S, 0.0F);
+      std::vector<float> po_f(std::size_t(QH) * S * HD, 0.0F);
+      std::vector<std::uint16_t> po_h(std::size_t(QH) * S * HD, 0U);
+      if (active_idx >= 0) {
+        for (std::uint32_t h = 0U; h < QH; ++h) {
+          const std::size_t rec = std::size_t(h) * S + std::uint32_t(active_idx);
+          pm[rec] = 1.5F;
+          ps[rec] = 2.5F;
+          for (std::uint32_t d = 0U; d < HD; ++d) {
+            const float v = float(int(h) - 8) * 0.1F + float(int(d) - 128) * 0.01F;
+            po_f[rec * HD + d] = v;
+            po_h[rec * HD + d] = f32_to_f16_bits(v);
+          }
+        }
+      }
+      smax.write(std::as_bytes(std::span(pm)));
+      ssum.write(std::as_bytes(std::span(ps)));
+      if (is_bf16) {
+        sout.write(std::as_bytes(std::span(po_f)));
+      } else {
+        sout.write(std::as_bytes(std::span(po_h)));
+      }
+      out_1s.zero();
+      detail::forward::Encoder enc(
+          ctx, libs, T,
+          "test.wi_d2c.mrg1.b" + std::to_string(int(is_bf16)) + ".S" +
+              std::to_string(S) + ".a" + std::to_string(active_idx));
+      auto &mg = enc.emit(
+          "qwen_forward", m_fn, {.width = 128ULL, .height = QH},
+          {.width = 128ULL},
+          {detail::forward::Ref{&g_buf, 0, g_buf.size()},
+           detail::forward::Ref{&smax, 0, smax.size()},
+           detail::forward::Ref{&ssum, 0, ssum.size()},
+           detail::forward::Ref{&sout, 0, sout.size()},
+           detail::forward::Ref{&out_1s, 0, out_1s.size()}});
+      enc.dynamic(mg, 5U, ap_vec);
+      enc.constant(mg, 6U, qp_vec);
+      auto prof = enc.finish(true);
+      require(prof.icb.has_value(), "WI-D2c single-active-split merge ICB failed");
+      (void)ctx.replay_icb(*prof.icb);
+
+      auto out_raw = out_1s.read(0, std::size_t(QH) * HD * 2ULL);
+      std::vector<std::uint16_t> got(std::size_t(QH) * HD);
+      std::memcpy(got.data(), out_raw.data(), out_raw.size());
+      for (std::uint32_t h = 0U; h < QH; ++h) {
+        for (std::uint32_t d = 0U; d < HD; ++d) {
+          float exp_v = 0.0F;
+          if (active_idx >= 0) {
+            const float raw_v =
+                is_bf16
+                    ? po_f[(std::size_t(h) * S + std::uint32_t(active_idx)) * HD + d]
+                    : float(std::bit_cast<_Float16>(
+                          po_h[(std::size_t(h) * S + std::uint32_t(active_idx)) * HD + d]));
+            const float bv = bf16_to_f32(f32_to_bf16_rtne(raw_v));
+            const float gf = bf16_to_f32(g_h[std::size_t(h) * HD + d]);
+            const float sig = 1.0F / (1.0F + std::exp(-gf));
+            const float bsig = bf16_to_f32(f32_to_bf16_rtne(sig));
+            exp_v = bf16_to_f32(f32_to_bf16_rtne(bv * bsig));
+          }
+          const float gv = bf16_to_f32(got[std::size_t(h) * HD + d]);
+          if (std::abs(gv - exp_v) > 1.0e-2F * std::max(1.0F, std::abs(exp_v))) {
+            std::cerr << "mrg1 mismatch bf16=" << is_bf16
+                      << " S=" << S << " active=" << active_idx
+                      << " h=" << h << " d=" << d
+                      << " got=" << gv << " exp=" << exp_v << "\n";
+            require(false, "WI-D2c single-active-split merge value mismatch");
+          }
+        }
+      }
+    }
+  }
+
+  // Routing & Flash-Next isolation checks.
+  {
+    QwenModelConfig cfg35{};
+    cfg35.is_qwen4_exp = true;
+    cfg35.hidden_size = 2048;
+    cfg35.num_experts = 256;
+    cfg35.num_attention_heads = 16;
+    cfg35.num_key_value_heads = 2;
+    cfg35.head_dim = 256;
+    cfg35.indexer_n_heads = 4;
+    cfg35.indexer_head_dim = 128;
+    cfg35.indexer_compress_ratio = 4;
+    cfg35.indexer_budget = 2048;
+    cfg35.partial_rotary_factor = 0.25;
+    cfg35.rms_norm_eps = 1e-6;
+    cfg35.rope_theta = 10000000.0;
+
+    QwenModelConfig cfg_fn = cfg35;
+    cfg_fn.hidden_size = 2560;
+    cfg_fn.num_experts = 512;
+    cfg_fn.num_attention_heads = 24;
+
+    auto dummy = ctx.make_buffer(256ULL);
+    auto split_dummy = ctx.make_buffer(4ULL * 16ULL * 64ULL * 256ULL * 4ULL);
+    detail::forward::Ref dref{&dummy, 0, dummy.size()};
+    detail::forward::Ref sdref{&split_dummy, 0, split_dummy.size()};
+    std::uint32_t route_id = 0U;
+    auto route_attn = [&](const QwenModelConfig &cfg, std::uint32_t t,
+                          std::uint32_t env, std::uint32_t kv_mode,
+                          bool tree) {
+      detail::forward::Encoder enc(
+          ctx, libs, t, "test.wi_d2c.route." + std::to_string(++route_id));
+      enc.profile.context_envelope = env;
+      auto ap_b = detail::forward::words(
+          {std::uint32_t(cfg.num_attention_heads),
+           std::uint32_t(cfg.num_key_value_heads), 256U, t, 128U, env, 64U,
+           256U, std::uint32_t(cfg.num_attention_heads) * 256U, 256U,
+           std::uint32_t(cfg.num_key_value_heads) * 256U,
+           std::uint32_t(cfg.num_key_value_heads) * 256U,
+           std::uint32_t(cfg.num_attention_heads) * 256U, 256U});
+      (void)detail::forward::emit_qwen4_sparse_attention_hd256(
+          enc, cfg, t, kv_mode, dref, dref, dref, dref, dref, dref, dref, sdref,
+          sdref, sdref, std::move(ap_b), 3U, 4U, 80U, true, dref, false, false,
+          true, false, {}, {}, false, false, true, tree ? dref : detail::forward::Ref{});
+      return enc.finish(false);
+    };
+
+    {
+      ScopedEnv rb("OMLX_M5_DISABLE_Q4_S10_ATTN_1SPLIT", nullptr);
+      auto p_d = route_attn(cfg35, 4U, 512U, 0U, false);
+      require(p_d.attention_kernel ==
+                      "qwen4_sparse_attention_gqa8_mma_direct_bf16_f32_hd256" &&
+                  p_d.attention_merge_kernel.empty() && p_d.split_count == 1U,
+              "WI-D2c expected direct BF16 kernel at T=4 env=512");
+      auto p_dt = route_attn(cfg35, 4U, 512U, 2U, true);
+      require(p_dt.attention_kernel ==
+                      "qwen4_sparse_attention_gqa8_mma_direct_tree_affine4_planar_hd256" &&
+                  p_dt.attention_merge_kernel.empty(),
+              "WI-D2c expected direct tree Affine4 kernel at T=4 env=512");
+      auto p_fn = route_attn(cfg_fn, 4U, 512U, 2U, false);
+      require(p_fn.attention_kernel.find("gqa8_mma_direct") == std::string::npos,
+              "WI-D2c must isolate Flash-Next from gqa8_mma_direct");
+    }
+    {
+      ScopedEnv rb("OMLX_M5_DISABLE_Q4_S10_ATTN_1SPLIT", "1");
+      auto p_off = route_attn(cfg35, 4U, 512U, 0U, false);
+      require(p_off.attention_kernel ==
+                      "qwen4_sparse_attention_gqa8_mma_split_partial_bf16_f32_hd256" &&
+                  !p_off.attention_merge_kernel.empty(),
+              "WI-D2c rollback must restore 2-pass split_partial + split_merge");
+    }
+  }
+  std::cout << "[PASS] test_wi_d2c_gqa8_direct_and_single_split_merge\n";
+}
+
 int main(int argc, char **argv) {
   if (argc < 3) {
     std::cerr << "Usage: omlx_m5_qwen4_tree_tests <fixture_dir> <metallib_dir>\n";
@@ -968,6 +1792,9 @@ int main(int argc, char **argv) {
   test_q4_build_hybrid_tree16(libs);
   test_q4_build_hybrid_tree16_r6_envelope(libs);
   test_tree_option_a_sampling(libs);
+  test_wi_d2a_exact_rope_table_and_long_pos(libs);
+  test_wi_d2b_tree_shard_select_exact(libs);
+  test_wi_d2c_gqa8_direct_and_single_split_merge(libs);
   test_qwen4_tree_forward_and_deferred_gdn(fixture_dir, libs, "bf16", 2e-2F);
   test_qwen4_tree_forward_and_deferred_gdn(fixture_dir, libs, "affine4_g128",
                                            0.15F);

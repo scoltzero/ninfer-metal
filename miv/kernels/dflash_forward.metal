@@ -17,6 +17,25 @@ inline void draft_rope_sincos(uint pos, uint pair, uint half_dim, float theta,
   }
 }
 
+inline void draft_rope_sincos_exact(device const uchar *rope_table, uint pos,
+                                    uint pair, uint half_dim, float theta,
+                                    thread float &c, thread float &s) {
+  if (rope_table != nullptr) {
+    const RopeYarnGpuHeader hdr =
+        *reinterpret_cast<device const RopeYarnGpuHeader *>(rope_table);
+    if (((hdr.flags & (kRopeYarnFlagActive | kRopeYarnFlagExact2Pi)) != 0u) &&
+        pair < hdr.half_rotary_dim) {
+      device const RopeYarnFreqPair *entries =
+          reinterpret_cast<device const RopeYarnFreqPair *>(rope_table + 16ul);
+      const RopeYarnFreqPair fp = entries[pair];
+      rope_exact_sincos_from_turns_hilo(pos, fp.freq_over_2pi_hi,
+                                        fp.freq_over_2pi_lo, c, s);
+      return;
+    }
+  }
+  draft_rope_sincos(pos, pair, half_dim, theta, c, s);
+}
+
 struct Conv {
   uint tokens, hidden, group_size, output_half;
 };
@@ -420,7 +439,8 @@ struct Rope {
 };
 kernel void omlx_m5_draft_rope(device bfloat *x [[buffer(0)]],
                                device const bfloat *weight [[buffer(1)]],
-                               constant Rope &p [[buffer(2)]],
+                               device const uchar *rope_table [[buffer(2)]],
+                               constant Rope &p [[buffer(3)]],
                                uint lane [[thread_index_in_simdgroup]],
                                uint3 group [[threadgroup_position_in_grid]]) {
   uint t = group.y / p.heads;
@@ -441,7 +461,8 @@ kernel void omlx_m5_draft_rope(device bfloat *x [[buffer(0)]],
                                float(weight[half_dim + pair])));
     float c = 1.0f;
     float s = 0.0f;
-    draft_rope_sincos(rope_pos, pair, half_dim, p.theta, c, s);
+    draft_rope_sincos_exact(rope_table, rope_pos, pair, half_dim, p.theta, c,
+                            s);
     x[base + pair] = bfloat(left * c - right * s);
     x[base + half_dim + pair] = bfloat(left * s + right * c);
   }
@@ -465,7 +486,8 @@ kernel void omlx_m5_draft_qk_rope_strided(
     device bfloat *qkv [[buffer(0)]],
     device const bfloat *q_weight [[buffer(1)]],
     device const bfloat *k_weight [[buffer(2)]],
-    constant QkRopeStridedParams &p [[buffer(3)]],
+    device const uchar *rope_table [[buffer(3)]],
+    constant QkRopeStridedParams &p [[buffer(4)]],
     uint lane [[thread_index_in_simdgroup]],
     uint sg [[simdgroup_index_in_threadgroup]],
     uint3 tg [[threadgroup_position_in_grid]]) {
@@ -495,7 +517,8 @@ kernel void omlx_m5_draft_qk_rope_strided(
                                      inverse * float(weight[half_dim + pair])));
     float c = 1.0f;
     float s = 0.0f;
-    draft_rope_sincos(rope_pos, pair, half_dim, p.theta, c, s);
+    draft_rope_sincos_exact(rope_table, rope_pos, pair, half_dim, p.theta, c,
+                            s);
     qkv[base + pair] = bfloat(left * c - right * s);
     qkv[base + half_dim + pair] = bfloat(left * s + right * c);
   }
@@ -520,7 +543,8 @@ kernel void omlx_m5_draft_context_rope_cache_append(
     device const bfloat *k_weight [[buffer(1)]],
     device bfloat *cache_keys [[buffer(2)]],
     device bfloat *cache_values [[buffer(3)]],
-    constant ContextRopeAppendParams &p [[buffer(4)]],
+    device const uchar *rope_table [[buffer(4)]],
+    constant ContextRopeAppendParams &p [[buffer(5)]],
     uint lane [[thread_index_in_simdgroup]],
     uint3 group [[threadgroup_position_in_grid]]) {
   if (p.capacity == 0u)
@@ -553,7 +577,8 @@ kernel void omlx_m5_draft_context_rope_cache_append(
                      float(k_weight[half_dim + pair])));
     float c = 1.0f;
     float s = 0.0f;
-    draft_rope_sincos(rope_pos, pair, half_dim, p.theta, c, s);
+    draft_rope_sincos_exact(rope_table, rope_pos, pair, half_dim, p.theta, c,
+                            s);
     cache_keys[dst_off + pair] = bfloat(left * c - right * s);
     cache_keys[dst_off + half_dim + pair] = bfloat(left * s + right * c);
   }
@@ -583,7 +608,8 @@ kernel void omlx_m5_draft_context_rope_cache_append_5layer(
     device bfloat *cv3 [[buffer(13)]],
     device bfloat *ck4 [[buffer(14)]],
     device bfloat *cv4 [[buffer(15)]],
-    constant ContextRopeAppendParams &p [[buffer(16)]],
+    device const uchar *rope_table [[buffer(16)]],
+    constant ContextRopeAppendParams &p [[buffer(17)]],
     uint lane [[thread_index_in_simdgroup]],
     uint3 group [[threadgroup_position_in_grid]]) {
   if (p.capacity == 0u || p.kv_heads == 0u)
@@ -642,7 +668,8 @@ kernel void omlx_m5_draft_context_rope_cache_append_5layer(
                      float(k_weight[half_dim + pair])));
     float c = 1.0f;
     float s = 0.0f;
-    draft_rope_sincos(rope_pos, pair, half_dim, p.theta, c, s);
+    draft_rope_sincos_exact(rope_table, rope_pos, pair, half_dim, p.theta, c,
+                            s);
     cache_keys[dst_off + pair] = bfloat(left * c - right * s);
     cache_keys[dst_off + half_dim + pair] = bfloat(left * s + right * c);
   }
@@ -682,7 +709,8 @@ kernel void omlx_m5_draft_context_rope_cache_append_5layer_offset(
     device bfloat *cv3 [[buffer(13)]],
     device bfloat *ck4 [[buffer(14)]],
     device bfloat *cv4 [[buffer(15)]],
-    constant ContextRopeAppendOffsetParams &p [[buffer(16)]],
+    device const uchar *rope_table [[buffer(16)]],
+    constant ContextRopeAppendOffsetParams &p [[buffer(17)]],
     uint lane [[thread_index_in_simdgroup]],
     uint3 group [[threadgroup_position_in_grid]]) {
   if (p.capacity == 0u || p.kv_heads == 0u)
@@ -739,7 +767,8 @@ kernel void omlx_m5_draft_context_rope_cache_append_5layer_offset(
                      float(k_weight[half_dim + pair])));
     float c = 1.0f;
     float s = 0.0f;
-    draft_rope_sincos(rope_pos, pair, half_dim, p.theta, c, s);
+    draft_rope_sincos_exact(rope_table, rope_pos, pair, half_dim, p.theta, c,
+                            s);
     cache_keys[dst_off + pair] = bfloat(left * c - right * s);
     cache_keys[dst_off + half_dim + pair] = bfloat(left * s + right * c);
   }
@@ -2983,7 +3012,8 @@ kernel void omlx_m5_draft_context_rope_cache_append_offset(
     device const bfloat *k_weight [[buffer(1)]],
     device bfloat *cache_keys [[buffer(2)]],
     device bfloat *cache_values [[buffer(3)]],
-    constant ContextRopeAppendOffsetParams &p [[buffer(4)]],
+    device const uchar *rope_table [[buffer(4)]],
+    constant ContextRopeAppendOffsetParams &p [[buffer(5)]],
     uint lane [[thread_index_in_simdgroup]],
     uint3 group [[threadgroup_position_in_grid]]) {
   if (p.capacity == 0u)
@@ -3015,7 +3045,8 @@ kernel void omlx_m5_draft_context_rope_cache_append_offset(
                      float(k_weight[half_dim + pair])));
     float c = 1.0f;
     float s = 0.0f;
-    draft_rope_sincos(rope_pos, pair, half_dim, p.theta, c, s);
+    draft_rope_sincos_exact(rope_table, rope_pos, pair, half_dim, p.theta, c,
+                            s);
     cache_keys[dst_off + pair] = bfloat(left * c - right * s);
     cache_keys[dst_off + half_dim + pair] = bfloat(left * s + right * c);
   }
@@ -3031,7 +3062,8 @@ kernel void omlx_m5_draft_context_rope_cache_append_split_offset(
     device const bfloat *k_weight [[buffer(2)]],
     device bfloat *cache_keys [[buffer(3)]],
     device bfloat *cache_values [[buffer(4)]],
-    constant ContextRopeAppendOffsetParams &p [[buffer(5)]],
+    device const uchar *rope_table [[buffer(5)]],
+    constant ContextRopeAppendOffsetParams &p [[buffer(6)]],
     uint lane [[thread_index_in_simdgroup]],
     uint3 group [[threadgroup_position_in_grid]]) {
   if (p.capacity == 0u)
@@ -3062,7 +3094,8 @@ kernel void omlx_m5_draft_context_rope_cache_append_split_offset(
                      float(k_weight[half_dim + pair])));
     float c = 1.0f;
     float s = 0.0f;
-    draft_rope_sincos(rope_pos, pair, half_dim, p.theta, c, s);
+    draft_rope_sincos_exact(rope_table, rope_pos, pair, half_dim, p.theta, c,
+                            s);
     cache_keys[dst_off + pair] = bfloat(left * c - right * s);
     cache_keys[dst_off + half_dim + pair] = bfloat(left * s + right * c);
   }
@@ -3303,7 +3336,8 @@ kernel void omlx_m5_draft_qk_rope_strided_batched(
     device bfloat *qkv [[buffer(0)]],
     device const bfloat *q_weight [[buffer(1)]],
     device const bfloat *k_weight [[buffer(2)]],
-    constant BatchedQkRopeStridedParams &p [[buffer(3)]],
+    device const uchar *rope_table [[buffer(3)]],
+    constant BatchedQkRopeStridedParams &p [[buffer(4)]],
     uint lane [[thread_index_in_simdgroup]],
     uint sg [[simdgroup_index_in_threadgroup]],
     uint3 tg [[threadgroup_position_in_grid]]) {
@@ -3335,7 +3369,8 @@ kernel void omlx_m5_draft_qk_rope_strided_batched(
                                      inverse * float(weight[half_dim + pair])));
     float c = 1.0f;
     float s = 0.0f;
-    draft_rope_sincos(rope_pos, pair, half_dim, p.theta, c, s);
+    draft_rope_sincos_exact(rope_table, rope_pos, pair, half_dim, p.theta, c,
+                            s);
     qkv[base + pair] = bfloat(left * c - right * s);
     qkv[base + half_dim + pair] = bfloat(left * s + right * c);
   }
@@ -3352,7 +3387,8 @@ struct BatchedRopeParams {
 kernel void omlx_m5_draft_rope_batched(
     device bfloat *x [[buffer(0)]],
     device const bfloat *weight [[buffer(1)]],
-    constant BatchedRopeParams &p [[buffer(2)]],
+    device const uchar *rope_table [[buffer(2)]],
+    constant BatchedRopeParams &p [[buffer(3)]],
     uint lane [[thread_index_in_simdgroup]],
     uint3 group [[threadgroup_position_in_grid]]) {
   const uint row = group.y / p.heads;
@@ -3374,7 +3410,8 @@ kernel void omlx_m5_draft_rope_batched(
                                      inverse * float(weight[half_dim + pair])));
     float c = 1.0f;
     float s = 0.0f;
-    draft_rope_sincos(rope_pos, pair, half_dim, p.theta, c, s);
+    draft_rope_sincos_exact(rope_table, rope_pos, pair, half_dim, p.theta, c,
+                            s);
     x[base + pair] = bfloat(left * c - right * s);
     x[base + half_dim + pair] = bfloat(left * s + right * c);
   }

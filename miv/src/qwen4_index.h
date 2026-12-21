@@ -260,6 +260,56 @@ inline U64 emit_qwen4_index(Encoder &e, const QwenModelConfig &config,
         e.dynamic(sc, 8U, params, tw, pw);
       }
     }
+    const bool use_tree_shard_select =
+        !qwen4_index_env_enabled("OMLX_M5_DISABLE_Q4_S10_TREE_SHARD_SELECT") &&
+        !qwen4_index_env_enabled("OMLX_M5_DISABLE_Q4_S10_QSA_SHARD_SELECT") &&
+        !disable_fast_select && active_blocks > 16384U && topk <= 512U &&
+        t <= 32U && shard_scratch != nullptr &&
+        shard_scratch->hist.buffer != nullptr &&
+        shard_scratch->meta.buffer != nullptr &&
+        shard_scratch->cand_scores.buffer != nullptr &&
+        shard_scratch->cand_ids.buffer != nullptr &&
+        shard_scratch->cand_cnt.buffer != nullptr &&
+        shard_scratch->max_rows >= t && shard_scratch->cand_cap >= 8192U;
+    if (use_tree_shard_select) {
+      const U32 num_shards = std::clamp<U32>(
+          (active_blocks + 4095U) / 4096U, 2U,
+          std::min<U32>(8U, shard_scratch->max_shards));
+      const auto scfg = words({num_shards, shard_scratch->cand_cap, 0U, 0U});
+      auto &sh_hist = e.emit(
+          "qwen_forward", "qwen4_index_select_shard_hist_tree",
+          {.width = U64(num_shards) * 256U, .height = t}, {.width = 256U},
+          {index_scores, shard_scratch->hist, tree_rows_ref});
+      e.dynamic(sh_hist, 3U, params, tw, pw);
+      e.constant(sh_hist, 4U, scfg);
+
+      auto &sh_thr = e.emit(
+          "qwen_forward", "qwen4_index_select_shard_thresh_tree",
+          {.width = 256U, .height = t}, {.width = 256U},
+          {shard_scratch->hist, shard_scratch->meta, shard_scratch->cand_cnt,
+           tree_rows_ref});
+      e.dynamic(sh_thr, 4U, params, tw, pw);
+      e.constant(sh_thr, 5U, scfg);
+
+      auto &sh_col = e.emit(
+          "qwen_forward", "qwen4_index_select_shard_collect_tree",
+          {.width = U64(num_shards) * 256U, .height = t}, {.width = 256U},
+          {index_scores, shard_scratch->meta, shard_scratch->cand_cnt,
+           shard_scratch->cand_scores, shard_scratch->cand_ids,
+           tree_rows_ref});
+      e.dynamic(sh_col, 6U, params, tw, pw);
+      e.constant(sh_col, 7U, scfg);
+
+      auto &sh_fin = e.emit(
+          "qwen_forward", "qwen4_index_select_shard_finalize_tree",
+          {.width = 256U, .height = t}, {.width = 256U},
+          {index_scores, index_selected, shard_scratch->meta,
+           shard_scratch->cand_cnt, shard_scratch->cand_scores,
+           shard_scratch->cand_ids, tree_rows_ref});
+      const U64 off = e.dynamic(sh_fin, 7U, params, tw, pw);
+      e.constant(sh_fin, 8U, scfg);
+      return off;
+    }
     auto &sel = e.emit("qwen_forward", "qwen4_index_select_u32_tree",
                        {.width = 256U, .height = t}, {.width = 256U},
                        {index_scores, index_selected, tree_rows_ref});
@@ -955,16 +1005,19 @@ inline std::vector<U64> emit_qwen4_sparse_attention_hd256(
        use_q4_flash_gqa12_mma16sg || use_q4_flash_gqa12_mma4sg_hi) &&
       !disable_gqa12_mma && allow_split && gqa12_token_eligible &&
       gqa >= 6U && gqa <= 12U && ratio == 4U && page_tokens >= 4U &&
-      (page_tokens & 3U) == 0U && mma_base_tgs <= 128U &&
-      split_max.buffer != nullptr && split_sum.buffer != nullptr &&
-      split_output.buffer != nullptr) {
+      (page_tokens & 3U) == 0U && mma_base_tgs <= 128U) {
+    const bool has_split_bufs =
+        split_max.buffer != nullptr && split_sum.buffer != nullptr &&
+        split_output.buffer != nullptr;
     const U64 mma_elem_bytes = (kv_mode == 0U) ? 4ULL : 2ULL;
     const U64 meta_unit = U64(t) * U64(qh) * 4ULL;
     const U64 out_unit = U64(t) * U64(qh) * 256ULL * mma_elem_bytes;
-    const U64 max_meta =
-        std::min(split_max.bytes, split_sum.bytes) / meta_unit;
-    const U64 max_out = split_output.bytes / out_unit;
-    const U32 max_fit = U32(std::min<U64>({max_meta, max_out, 64ULL}));
+    const U32 max_fit =
+        has_split_bufs
+            ? U32(std::min<U64>(
+                  {std::min(split_max.bytes, split_sum.bytes) / meta_unit,
+                   split_output.bytes / out_unit, 64ULL}))
+            : 1U;
     const bool high_occ_mma = use_q4_35b_gqa8_mma ||
                               use_q4_flash_gqa12_mma16sg ||
                               use_q4_flash_gqa12_mma4sg_hi;
@@ -979,7 +1032,60 @@ inline std::vector<U64> emit_qwen4_sparse_attention_hd256(
     const U32 max_tiles = std::max<U32>(1U, (max_ctx_blocks + 3U) / 4U);
     const U32 mma_splits = std::min({target_splits, max_fit, max_tiles});
 
-    if (gqa12_use_2pass && mma_splits >= 2U &&
+    const bool disable_attn_1split =
+        qwen4_index_env_enabled("OMLX_M5_DISABLE_Q4_S10_ATTN_1SPLIT");
+    U32 max_1split_env = (t >= 4U) ? 512U : ((t >= 2U) ? 128U : 0U);
+    if (const char *env_a1s = std::getenv("OMLX_M5_Q4_S10_ATTN_1SPLIT_MAX_ENV");
+        env_a1s != nullptr && env_a1s[0] != '\0') {
+      char *endp = nullptr;
+      const unsigned long parsed = std::strtoul(env_a1s, &endp, 10);
+      if (endp != env_a1s) {
+        max_1split_env = U32(parsed);
+      }
+    }
+    const bool use_q4_35b_gqa8_direct =
+        use_q4_35b_gqa8_mma && !disable_attn_1split &&
+        (mma_splits == 1U ||
+         (env > 0U && env <= max_1split_env && t >= 2U));
+    if (use_q4_35b_gqa8_direct) {
+      const char *direct_fn =
+          (tree_rows_ref.buffer != nullptr)
+              ? ((kv_mode == 0U)
+                     ? "qwen4_sparse_attention_gqa8_mma_direct_tree_bf16_f32_hd256"
+                     : "qwen4_sparse_attention_gqa8_mma_direct_tree_affine4_planar_hd256")
+              : ((kv_mode == 0U)
+                     ? "qwen4_sparse_attention_gqa8_mma_direct_bf16_f32_hd256"
+                     : "qwen4_sparse_attention_gqa8_mma_direct_affine4_planar_hd256");
+      MetalDispatchDescriptor &direct_att =
+          (tree_rows_ref.buffer != nullptr)
+              ? e.emit("qwen_forward", direct_fn,
+                       {.width = 256U, .height = mma_base_tgs}, {.width = 256U},
+                       {q_ref, gate_ref, state_k, state_v, mix_ref, table_ref,
+                        selected_ref, tree_rows_ref})
+              : e.emit("qwen_forward", direct_fn,
+                       {.width = 256U, .height = mma_base_tgs}, {.width = 256U},
+                       {q_ref, gate_ref, state_k, state_v, mix_ref, table_ref,
+                        selected_ref});
+      const auto direct_grid = direct_att.grid;
+      if (tree_rows_ref.buffer != nullptr) {
+        param_offsets.push_back(
+            e.dynamic(direct_att, 8, std::move(params), tok_word, pos_word));
+        e.constant(direct_att, 9, words({ratio, topk, kv_mode, 1U}));
+      } else {
+        param_offsets.push_back(
+            e.dynamic(direct_att, 7, std::move(params), tok_word, pos_word));
+        e.constant(direct_att, 8, words({ratio, topk, kv_mode, 1U}));
+      }
+      e.profile.split_attention = (env > 0U);
+      e.profile.split_count = 1U;
+      e.profile.split_workspace_bytes = 0ULL;
+      e.profile.attention_kernel = direct_fn;
+      e.profile.attention_grid = direct_grid;
+      e.profile.attention_merge_kernel.clear();
+      return param_offsets;
+    }
+
+    if (has_split_bufs && gqa12_use_2pass && mma_splits >= 2U &&
         (tree_rows_ref.buffer == nullptr || use_q4_35b_gqa8_mma)) {
       const char *partial_fn =
           (tree_rows_ref.buffer != nullptr)

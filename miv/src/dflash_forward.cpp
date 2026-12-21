@@ -1,4 +1,6 @@
 #include "omlx_m5/dflash_forward.h"
+#include "omlx_m5/attention.h"
+#include "omlx_m5/kv_accel.h"
 #include "affine_nax_cache.h"
 #include "bf16_nax.h"
 #include "forward_plan.h"
@@ -576,6 +578,7 @@ QwenForwardMemoryPlan plan_dflash_forward_memory(const DFlash2ModelConfig &c,
           32,
       4);
   add("zero", 1, 256, 1);
+  add("rope_exact_table", 1, kRopeYarnTableStrideBytes, 1);
   return plan;
 }
 
@@ -643,6 +646,25 @@ public:
     succ_codebook_ref = data("candidate_selector.successor_codebook");
     const_cast<MetalBuffer *>(get("zero").buffer)
         ->write(std::vector<std::byte>(256));
+    {
+      exact_rope_enabled =
+          !detail::forward::env_flag_enabled(
+              "OMLX_M5_DISABLE_Q4_S10_EXACT_ROPE") &&
+          std::isfinite(config.rope_theta) && config.rope_theta > 1.0F &&
+          config.head_dim >= 2U && config.head_dim <= 256U &&
+          (config.head_dim % 2U) == 0U;
+      std::vector<std::byte> rope_tbl(kRopeYarnTableStrideBytes, std::byte{0});
+      if (exact_rope_enabled) {
+        const YarnRopeTable ytbl = build_yarn_rope_table(
+            config.head_dim, double(config.rope_theta), RopeScalingConfig{},
+            EffectiveRopeScaling{});
+        pack_rope_yarn_gpu_table(ytbl, rope_tbl, kRopeYarnFlagExact2Pi);
+      } else {
+        pack_rope_yarn_gpu_table_inactive(rope_tbl, 0U);
+      }
+      const_cast<MetalBuffer *>(get("rope_exact_table").buffer)
+          ->write(rope_tbl, get("rope_exact_table").offset);
+    }
     cached_slots.resize(std::min(max_context, cfg.sliding_window));
     const auto silicon_tuning = detail::resolve_silicon_tuning(context);
     gpu_cores = silicon_tuning.gpu_cores;
@@ -1268,6 +1290,7 @@ public:
            (dflash_packed_5l_kv_disabled() ? ".dfpk0" : "") +
            (affine_nax_mivfp4_zram_bm16_bn32_k4096_enabled() ? ".pbn32_1" : ".pbn32_0") +
            (affine_nax_mivfp4_zram_bm16_bn32_inline_fwht_enabled() ? ".ibf1" : ".ibf0") +
+           (exact_rope_enabled ? ".er1" : ".er0") +
            ".tl-" + taps + ".ws" +
            hex64(wsig) + ".v5";
   }
@@ -1753,8 +1776,8 @@ public:
   void rope(Encoder &e, Ref x, const std::string &name, U32 heads) {
     auto &d = e.emit("dflash_forward", "omlx_m5_draft_rope",
                      {.width = 32, .height = U64(e.profile.capacity) * heads},
-                     {.width = 32}, {x, data(name)});
-    e.dynamic(d, 2,
+                     {.width = 32}, {x, data(name), get("rope_exact_table")});
+    e.dynamic(d, 3,
               words({e.profile.capacity, heads, config.head_dim, 0,
                      word(config.epsilon), word(config.rope_theta)}),
               0, 3);
@@ -1997,8 +2020,9 @@ public:
            get("cache_key.3"),
            get("cache_value.3"),
            get("cache_key.4"),
-           get("cache_value.4")});
-      e.dynamic(rope_append5, 16,
+           get("cache_value.4"),
+           get("rope_exact_table")});
+      e.dynamic(rope_append5, 17,
                 words({capacity, config.key_value_heads, config.head_dim, 0,
                        ring_cap, word(config.epsilon), word(config.rope_theta),
                        0}),
@@ -2038,8 +2062,9 @@ public:
             {.width = 32},
             {ctx_kv, data(prefix + "self_attn.k_norm.weight"),
              get("cache_key." + std::to_string(layer)),
-             get("cache_value." + std::to_string(layer))});
-        e.dynamic(rope_append, 4,
+             get("cache_value." + std::to_string(layer)),
+             get("rope_exact_table")});
+        e.dynamic(rope_append, 5,
                   words({capacity, config.key_value_heads, config.head_dim, 0,
                          ring_cap, word(config.epsilon),
                          word(config.rope_theta), 0}),
@@ -2132,8 +2157,8 @@ public:
             "dflash_forward", "omlx_m5_draft_qk_rope_strided",
             {.width = 128, .height = qk_rope_tgs}, {.width = 128},
             {qkv_buf, data(p + "self_attn.q_norm.weight"),
-             data(p + "self_attn.k_norm.weight")});
-        e.dynamic(qk_rope, 3,
+             data(p + "self_attn.k_norm.weight"), get("rope_exact_table")});
+        e.dynamic(qk_rope, 4,
                   words({body_w, config.query_heads, config.key_value_heads,
                          config.head_dim, qkv_stride, 0, word(config.epsilon),
                          word(config.rope_theta)}),
@@ -2851,9 +2876,10 @@ public:
                sp.get("cache_key.3"),
                sp.get("cache_value.3"),
                sp.get("cache_key.4"),
-               sp.get("cache_value.4")},
+               sp.get("cache_value.4"),
+               get("rope_exact_table")},
               b == 0U);
-          out.ctx_append_5layer_offsets[b] = e.dynamic(ra, 16, pod_bytes(ap));
+          out.ctx_append_5layer_offsets[b] = e.dynamic(ra, 17, pod_bytes(ap));
         }
       } else {
         out.ctx_append_offsets.assign(config.layer_count,
@@ -2911,8 +2937,9 @@ public:
                   {.width = 32},
                   {ctx_kv, data(prefix + "self_attn.k_norm.weight"),
                    sp.get("cache_key." + std::to_string(layer)),
-                   sp.get("cache_value." + std::to_string(layer))});
-              out.ctx_append_offsets[layer][b] = e.dynamic(ra, 4, pod_bytes(ap));
+                   sp.get("cache_value." + std::to_string(layer)),
+                   get("rope_exact_table")});
+              out.ctx_append_offsets[layer][b] = e.dynamic(ra, 5, pod_bytes(ap));
             } else {
               auto &ra = e.emit(
                   "dflash_forward",
@@ -2922,8 +2949,9 @@ public:
                   {ctx_k_fallback, ctx_v_fallback,
                    data(prefix + "self_attn.k_norm.weight"),
                    sp.get("cache_key." + std::to_string(layer)),
-                   sp.get("cache_value." + std::to_string(layer))});
-              out.ctx_append_offsets[layer][b] = e.dynamic(ra, 5, pod_bytes(ap));
+                   sp.get("cache_value." + std::to_string(layer)),
+                   get("rope_exact_table")});
+              out.ctx_append_offsets[layer][b] = e.dynamic(ra, 6, pod_bytes(ap));
             }
           }
         }
@@ -3199,9 +3227,9 @@ public:
             "dflash_forward", "omlx_m5_draft_qk_rope_strided_batched",
             {.width = 128, .height = qk_rope_tgs}, {.width = 128},
             {qkv_buf, data(p + "self_attn.q_norm.weight"),
-             data(p + "self_attn.k_norm.weight")});
+             data(p + "self_attn.k_norm.weight"), get("rope_exact_table")});
         push_unique_offset(out.qk_rope_offsets,
-                           e.dynamic(qk_rope, 3, pod_bytes(qkr_init)));
+                           e.dynamic(qk_rope, 4, pod_bytes(qkr_init)));
         emit_pb_layer_attention(layer, qkv_stride, qkv_stride, [&](U32 b) {
           const Ref slot_q = df_row_slice_ref(qkv_buf, 8U * b, 8U, qkv_stride);
           return std::array<Ref, 3>{slot_q, sub(slot_q, mul(q, 2ULL)),
@@ -3226,17 +3254,21 @@ public:
         auto &rq = e.emit(
             "dflash_forward", "omlx_m5_draft_rope_batched",
             {.width = 32, .height = U64(total_rows) * config.query_heads},
-            {.width = 32}, {q_fallback, data(p + "self_attn.q_norm.weight")});
+            {.width = 32},
+            {q_fallback, data(p + "self_attn.q_norm.weight"),
+             get("rope_exact_table")});
         push_unique_offset(out.rope_q_offsets,
-                           e.dynamic(rq, 2, pod_bytes(rq_init)));
+                           e.dynamic(rq, 3, pod_bytes(rq_init)));
         BatchedRopeParamsHost rk_init = rq_init;
         rk_init.heads = config.key_value_heads;
         auto &rk = e.emit(
             "dflash_forward", "omlx_m5_draft_rope_batched",
             {.width = 32, .height = U64(total_rows) * config.key_value_heads},
-            {.width = 32}, {nk_fallback, data(p + "self_attn.k_norm.weight")});
+            {.width = 32},
+            {nk_fallback, data(p + "self_attn.k_norm.weight"),
+             get("rope_exact_table")});
         push_unique_offset(out.rope_k_offsets,
-                           e.dynamic(rk, 2, pod_bytes(rk_init)));
+                           e.dynamic(rk, 3, pod_bytes(rk_init)));
         emit_pb_layer_attention(layer, q, kv, [&](U32 b) {
           return std::array<Ref, 3>{
               df_row_slice_ref(q_fallback, 8U * b, 8U, q),
@@ -3867,6 +3899,7 @@ public:
     return affine_nax_draft_cache && affine_nax_draft_cache->active();
   }
   bool bf16_nax_enabled = false;
+  bool exact_rope_enabled = false;
   bool selector_nax_f32_enabled = false;
   U32 gpu_cores = 64u;
   U32 linear_split_k_target_slices = 8u;
