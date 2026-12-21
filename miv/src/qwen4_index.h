@@ -1469,6 +1469,95 @@ inline std::vector<U64> emit_qwen4_sparse_attention_hd256(
       !qwen4_index_env_enabled("OMLX_M5_DISABLE_Q4_PREFILL_RTB") &&
       !qwen4_index_env_enabled("OMLX_M5_DISABLE_Q4_PREFILL_G4");
   if (use_q4_prefill_g4 || use_q4_flash_prefill_g4) {
+    const Ref gate_safe = (gate_ref.buffer != nullptr) ? gate_ref : q_ref;
+    const Ref sel_safe =
+        (selected_ref.buffer != nullptr) ? selected_ref : table_ref;
+    // [MODEL:Qwen4-35B-A3B] Stage 3B (WI-P3b): Split-KV for shallow / tail G=4 chunks.
+    if (use_q4_prefill_g4 && !use_q4_flash_prefill_g4 &&
+        !qwen4_index_env_enabled("OMLX_M5_DISABLE_Q4_S10_QSA_CHUNK_SPLIT") &&
+        split_max.buffer != nullptr && split_sum.buffer != nullptr &&
+        split_output.buffer != nullptr) {
+      auto read_u32_env = [](const char *name, U32 defv) -> U32 {
+        const char *val = std::getenv(name);
+        if (!val || val[0] == '\0')
+          return defv;
+        char *endp = nullptr;
+        const unsigned long parsed = std::strtoul(val, &endp, 10);
+        return (endp != val) ? U32(parsed) : defv;
+      };
+      const U32 max_t =
+          read_u32_env("OMLX_M5_Q4_S10_QSA_CHUNK_SPLIT_MAX_T", 1024U);
+      const U32 min_entries = std::min<U32>(
+          65535U,
+          read_u32_env("OMLX_M5_Q4_S10_QSA_CHUNK_SPLIT_MIN_ENTRIES", 128U));
+      const U64 g4_base_tgs = U64(num_g4_groups) * U64(kvh);
+      const U64 target_tgs = std::max<U64>(64ULL, 2ULL * U64(gpu_cores));
+      if (t <= max_t && g4_base_tgs < target_tgs) {
+        const U64 elem_bytes = (kv_mode == 0U) ? 4ULL : 2ULL;
+        const U64 meta_unit = U64(t) * U64(qh) * 4ULL;
+        const U64 out_unit = U64(t) * U64(qh) * 256ULL * elem_bytes;
+        const U32 max_fit = U32(std::min<U64>(
+            {std::min(split_max.bytes, split_sum.bytes) / meta_unit,
+             split_output.bytes / out_unit, 16ULL}));
+        const U32 target_splits =
+            U32((target_tgs + g4_base_tgs - 1ULL) / g4_base_tgs);
+        const U32 chunk_splits = std::min<U32>(target_splits, max_fit);
+        if (chunk_splits >= 2U) {
+          const char *split_fn =
+              (kv_mode == 2U)
+                  ? "qwen4_sparse_attention_prefill_g4_nax_split_partial_affine4_planar_hd256"
+                  : "qwen4_sparse_attention_prefill_g4_nax_split_partial_bf16_hd256";
+          const char *merge_fn =
+              (kv_mode == 0U) ? "qwen4_sparse_attention_split_merge_f32_hd256"
+                              : "qwen4_sparse_attention_split_merge_hd256";
+          auto &un = e.emit(
+              "attention_sage2", "qwen4_qsa_prefill_union_g4",
+              {.width = 128U, .height = U64(num_g4_groups)}, {.width = 128U},
+              {sel_safe, qsa_union_packed, qsa_union_count});
+          param_offsets.push_back(e.dynamic(un, 3, params, tok_word, pos_word));
+          e.constant(un, 4, words({ratio, topk, kv_mode, 0U}));
+
+          auto &partial = e.emit(
+              "attention_sage2", split_fn,
+              {.width = U64(chunk_splits) * 256ULL, .height = g4_base_tgs},
+              {.width = 256U},
+              {q_ref, state_k, state_v, split_max, split_sum, split_output,
+               table_ref, qsa_union_packed, qsa_union_count});
+          const auto partial_grid = partial.grid;
+          param_offsets.push_back(
+              e.dynamic(partial, 9, params, tok_word, pos_word));
+          e.constant(partial, 10,
+                     words({ratio, topk, kv_mode,
+                            (min_entries << 16U) | chunk_splits}));
+
+          auto &merge = e.emit(
+              "qwen_forward", merge_fn,
+              {.width = 128U, .height = U64(t) * U64(qh)}, {.width = 128U},
+              {gate_safe, split_max, split_sum, split_output, mix_ref});
+          const auto merge_grid = merge.grid;
+          param_offsets.push_back(
+              e.dynamic(merge, 5, std::move(params), tok_word, pos_word));
+          e.constant(merge, 6, words({ratio, topk, kv_mode, chunk_splits}));
+
+          if (mark_used_sage2) {
+            e.profile.used_sage2 = true;
+          }
+          if (env > 0U) {
+            e.profile.split_attention = true;
+          }
+          e.profile.split_count = chunk_splits;
+          e.profile.split_workspace_bytes =
+              U64(t) * U64(qh) * U64(chunk_splits) *
+              (8ULL + 256ULL * elem_bytes);
+          e.profile.attention_kernel = split_fn;
+          e.profile.attention_grid = partial_grid;
+          e.profile.attention_merge_kernel = merge_fn;
+          e.profile.attention_merge_grid = merge_grid;
+          return param_offsets;
+        }
+      }
+    }
+
     const char *g4_fn =
         use_q4_flash_prefill_g4
             ? ((kv_mode == 2U)
@@ -1478,9 +1567,6 @@ inline std::vector<U64> emit_qwen4_sparse_attention_hd256(
                    ? "qwen4_sparse_attention_prefill_g4_nax_affine4_planar_hd256"
                    : "qwen4_sparse_attention_prefill_g4_nax_bf16_hd256");
     const U32 g4_thr = use_q4_flash_prefill_g4 ? 384U : 256U;
-    const Ref gate_safe = (gate_ref.buffer != nullptr) ? gate_ref : q_ref;
-    const Ref sel_safe =
-        (selected_ref.buffer != nullptr) ? selected_ref : table_ref;
     auto &un = e.emit(
         "attention_sage2", "qwen4_qsa_prefill_union_g4",
         {.width = 128U, .height = U64(num_g4_groups)}, {.width = 128U},

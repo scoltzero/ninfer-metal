@@ -3010,18 +3010,23 @@ static inline void qsa_g4_fill_blk_meta(
   dst.mask4[b] = m4;
 }
 
-template <uint KV_MODE>
+template <uint KV_MODE, bool SPLIT_MODE = false>
 SAGE2_ALWAYS_INLINE
 static inline void sparse_attention_prefill_g4_apple9_fallback(
     device const bfloat *q, device const bfloat *gate, device const uchar *kc,
     device const uchar *vc, device bfloat *out, device const uint *pages,
     device const uint *union_packed, device const uint *union_count,
     constant PagedAttentionParams &p, uint tid, uint lane, uint sg, uint grp,
-    uint t_base, uint kvh, uint g_valid) {
+    uint t_base, uint kvh, uint g_valid,
+    device float *partial_max = nullptr, device float *partial_sum = nullptr,
+    device half *partial_output = nullptr, uint split = 0u,
+    uint split_count = 1u, uint blk_begin = 0u, uint blk_end = 0u) {
   // Exact 0-SRAM scalar fallback for non-Apple10 hosts (DCE'd on Apple10).
   const uint uc_raw = union_count[grp];
   const bool is_dense = ((uc_raw & 0x80000000u) != 0u);
   const uint num_blocks = uc_raw & 0x7FFFFFFFu;
+  const uint bi_lo = SPLIT_MODE ? blk_begin : 0u;
+  const uint bi_hi = SPLIT_MODE ? min(num_blocks, blk_end) : num_blocks;
   const uint tok_r = sg >> 1u; // 0..3 (2 SGs per token -> 4 heads each? No: 8 SGs -> loop!)
   (void)tok_r;
   const ulong page_bytes =
@@ -3044,7 +3049,7 @@ static inline void sparse_attention_prefill_g4_apple9_fallback(
     float m_run = sage2::kNegInf;
     float l_run = 0.0f;
     float4 o0(0.0f), o1(0.0f);
-    for (uint bi = 0u; bi < num_blocks; ++bi) {
+    for (uint bi = bi_lo; bi < bi_hi; ++bi) {
       uint blk_id, m4;
       if (is_dense) {
         blk_id = bi;
@@ -3121,22 +3126,44 @@ static inline void sparse_attention_prefill_g4_apple9_fallback(
     const float inv_l = (l_run > 0.0f) ? (1.0f / l_run) : 0.0f;
     float4 r0 = o0 * inv_l;
     float4 r1 = o1 * inv_l;
-    if (has_gate) {
-      device const bfloat4 *g4 = reinterpret_cast<device const bfloat4 *>(
-          gate + ulong(tok) * ulong(p.gate_token_stride) +
-          ulong(head) * ulong(p.gate_head_stride));
-      r0 /= (float4(1.0f) + precise::exp(-float4(g4[lane])));
-      r1 /= (float4(1.0f) + precise::exp(-float4(g4[32u + lane])));
+    if constexpr (SPLIT_MODE) {
+      const ulong rec = (ulong(tok) * ulong(p.query_heads) + ulong(head)) *
+                            ulong(split_count) +
+                        ulong(split);
+      if (lane == 0u) {
+        const bool act = (l_run > 0.0f && m_run > sage2::kNegInfHalf);
+        partial_max[rec] = act ? m_run : -INFINITY;
+        partial_sum[rec] = act ? l_run : 0.0f;
+      }
+      if constexpr (KV_MODE == 2u) {
+        device half4 *po4 =
+            reinterpret_cast<device half4 *>(partial_output + rec * 256ul);
+        po4[lane] = half4(clamp(r0, float4(-65504.0f), float4(65504.0f)));
+        po4[32u + lane] = half4(clamp(r1, float4(-65504.0f), float4(65504.0f)));
+      } else {
+        device float4 *po4 =
+            reinterpret_cast<device float4 *>(partial_output) + rec * 64ul;
+        po4[lane] = r0;
+        po4[32u + lane] = r1;
+      }
+    } else {
+      if (has_gate) {
+        device const bfloat4 *g4 = reinterpret_cast<device const bfloat4 *>(
+            gate + ulong(tok) * ulong(p.gate_token_stride) +
+            ulong(head) * ulong(p.gate_head_stride));
+        r0 /= (float4(1.0f) + precise::exp(-float4(g4[lane])));
+        r1 /= (float4(1.0f) + precise::exp(-float4(g4[32u + lane])));
+      }
+      device bfloat4 *dst4 = reinterpret_cast<device bfloat4 *>(
+          out + (ulong(tok) * ulong(p.query_heads) + ulong(head)) * 256ul);
+      dst4[lane] = bfloat4(r0);
+      dst4[32u + lane] = bfloat4(r1);
     }
-    device bfloat4 *dst4 = reinterpret_cast<device bfloat4 *>(
-        out + (ulong(tok) * ulong(p.query_heads) + ulong(head)) * 256ul);
-    dst4[lane] = bfloat4(r0);
-    dst4[32u + lane] = bfloat4(r1);
   }
   (void)tid;
 }
 
-template <uint KV_MODE>
+template <uint KV_MODE, bool SPLIT_MODE = false>
 SAGE2_ALWAYS_INLINE
 static inline void sparse_attention_prefill_g4_nax_hd256_impl(
     device const bfloat *q, device const bfloat *gate, device const uchar *kc,
@@ -3144,7 +3171,9 @@ static inline void sparse_attention_prefill_g4_nax_hd256_impl(
     device const uint *union_packed, device const uint *union_count,
     constant PagedAttentionParams &p, constant QsaPrefillNaxParams &qsa,
     threadgroup QsaPrefillG4NaxTg<KV_MODE> &tg, uint tid, uint lane, uint sg,
-    uint3 g) {
+    uint3 g, device float *partial_max = nullptr,
+    device float *partial_sum = nullptr,
+    device half *partial_output = nullptr) {
   using Traits = QsaPrefillG4Traits<KV_MODE>;
   using ValT = typename Traits::ValT;
   using Val4 = typename Traits::Val4;
@@ -3154,6 +3183,14 @@ static inline void sparse_attention_prefill_g4_nax_hd256_impl(
   if (p.tokens == 0u || p.query_heads == 0u || p.key_value_heads == 0u ||
       qsa.ratio != 4u) {
     return;
+  }
+  const uint split_count = SPLIT_MODE ? max(1u, qsa.flags & 0xFFFFu) : 1u;
+  const uint min_entries = SPLIT_MODE ? ((qsa.flags >> 16u) & 0xFFFFu) : 0u;
+  const uint split = SPLIT_MODE ? g.x : 0u;
+  if constexpr (SPLIT_MODE) {
+    if (split >= split_count) {
+      return;
+    }
   }
   const uint base_id = g.y;
   const uint num_groups = (p.tokens + 3u) >> 2u;
@@ -3167,27 +3204,57 @@ static inline void sparse_attention_prefill_g4_nax_hd256_impl(
   const uint kvh = base_id - grp_rev * p.key_value_heads;
   const uint g_valid = min(4u, p.tokens - t_base);
 
-  if (!sage2::sage2_has_apple10_nax_layout()) {
-    sparse_attention_prefill_g4_apple9_fallback<KV_MODE>(
-        q, gate, kc, vc, out, pages, union_packed, union_count, p, tid, lane,
-        sg, grp, t_base, kvh, g_valid);
-    return;
-  }
-
   const uint uc_raw = union_count[grp];
   const bool is_dense = ((uc_raw & 0x80000000u) != 0u);
   const uint num_blocks = uc_raw & 0x7FFFFFFFu;
   const uint total_tiles = max(1u, (num_blocks + 7u) >> 3u);
+  uint tile_begin = 0u;
+  uint tile_end = total_tiles;
+  if constexpr (SPLIT_MODE) {
+    if (num_blocks < min_entries || split_count <= 1u) {
+      tile_begin = 0u;
+      tile_end = (split == 0u) ? total_tiles : 0u;
+    } else {
+      const uint tiles_per_split =
+          (total_tiles + split_count - 1u) / split_count;
+      tile_begin = split * tiles_per_split;
+      tile_end = min(total_tiles, tile_begin + tiles_per_split);
+    }
+    if (tile_begin >= tile_end) {
+      if (tid < 32u) {
+        const uint r = tid >> 3u;
+        const uint h = tid & 7u;
+        if (r < g_valid) {
+          const ulong rec =
+              (ulong(t_base + r) * ulong(p.query_heads) +
+               ulong(kvh * 8u + h)) *
+                  ulong(split_count) +
+              ulong(split);
+          partial_max[rec] = -INFINITY;
+          partial_sum[rec] = 0.0f;
+        }
+      }
+      return;
+    }
+  }
   const uint end_max = p.cache_start + t_base + g_valid;
+
+  if (!sage2::sage2_has_apple10_nax_layout()) {
+    sparse_attention_prefill_g4_apple9_fallback<KV_MODE, SPLIT_MODE>(
+        q, gate, kc, vc, out, pages, union_packed, union_count, p, tid, lane,
+        sg, grp, t_base, kvh, g_valid, partial_max, partial_sum, partial_output,
+        split, split_count, tile_begin << 3u, tile_end << 3u);
+    return;
+  }
 
   const bool pt_pow2 = (p.page_tokens & (p.page_tokens - 1u)) == 0u;
   const uint pt_shift = ctz(p.page_tokens);
   const uint pt_mask = p.page_tokens - 1u;
 
   if (tid < 8u) {
-    qsa_g4_fill_blk_meta(tg.blk[0], tid, 0u, grp, num_blocks, is_dense, end_max,
-                         pt_pow2, pt_shift, pt_mask, p.page_tokens, pages,
-                         union_packed);
+    qsa_g4_fill_blk_meta(tg.blk[0], tid, tile_begin, grp, num_blocks, is_dense,
+                         end_max, pt_pow2, pt_shift, pt_mask, p.page_tokens,
+                         pages, union_packed);
   }
   if (tid == 0u) {
     tg.meta[0] = grp;
@@ -3195,7 +3262,7 @@ static inline void sparse_attention_prefill_g4_nax_hd256_impl(
     tg.meta[2] = kvh;
     tg.meta[3] = num_blocks;
     tg.meta[4] = is_dense ? 1u : 0u;
-    tg.meta[5] = total_tiles;
+    tg.meta[5] = tile_end;
     tg.meta[6] = g_valid;
     tg.meta[7] = end_max;
   }
@@ -3288,8 +3355,8 @@ static inline void sparse_attention_prefill_g4_nax_hd256_impl(
   const uint b_lo = uint(sn) >> 2u; // 0..3
   const uint b_hi = 4u + b_lo;      // 4..7
 
-  for (uint ti = 0u; ti < m_total_tiles; ++ti) {
-    const uint cur_slot = ti & 1u;
+  for (uint ti = tile_begin; ti < m_total_tiles; ++ti) {
+    const uint cur_slot = (ti - tile_begin) & 1u;
     const threadgroup QsaG4BlkMeta &bm = tg.blk[cur_slot];
 
     // 1. Direct-L1 BK=32 (2x16) Apple10 NAX Q @ K^T (0 K SRAM, 0 K barriers!)
@@ -3558,6 +3625,87 @@ static inline void sparse_attention_prefill_g4_nax_hd256_impl(
     const float2 r = tg.xchg[rg][0][lane].bcast.fac;
     rcp0 = r.x;
     rcp1 = r.y;
+  }
+
+  if constexpr (SPLIT_MODE) {
+    constexpr float kLn2 = 0.6931471805599453f;
+    if (dp == 0u && sn == 0) {
+      if (qv0) {
+        const ulong rec0 =
+            (ulong(tok0) * ulong(p.query_heads) + ulong(qh)) *
+                ulong(split_count) +
+            ulong(split);
+        const bool a0 = (sum_s0 > 0.0f && max_s0 > sage2::kNegInfHalf);
+        partial_max[rec0] = a0 ? (max_s0 * kLn2) : -INFINITY;
+        partial_sum[rec0] = a0 ? sum_s0 : 0.0f;
+      }
+      if (qv1) {
+        const ulong rec1 =
+            (ulong(tok1) * ulong(p.query_heads) + ulong(qh)) *
+                ulong(split_count) +
+            ulong(split);
+        const bool a1 = (sum_s1 > 0.0f && max_s1 > sage2::kNegInfHalf);
+        partial_max[rec1] = a1 ? (max_s1 * kLn2) : -INFINITY;
+        partial_sum[rec1] = a1 ? sum_s1 : 0.0f;
+      }
+    }
+    if (qv0) {
+      const ulong rec0 =
+          (ulong(tok0) * ulong(p.query_heads) + ulong(qh)) *
+              ulong(split_count) +
+          ulong(split);
+      const float4 v0 = float4(O0[0], O0[1], O0[2], O0[3]) * rcp0;
+      const float4 v1 = float4(O1[0], O1[1], O1[2], O1[3]) * rcp0;
+      const float4 v2 = float4(O2[0], O2[1], O2[2], O2[3]) * rcp0;
+      const float4 v3 = float4(O3[0], O3[1], O3[2], O3[3]) * rcp0;
+      if constexpr (KV_MODE == 2u) {
+        device half *po = partial_output + rec0 * 256ul + d_offset + uint(sn);
+        *reinterpret_cast<device half4 *>(po + 0u) =
+            half4(clamp(v0, float4(-65504.0f), float4(65504.0f)));
+        *reinterpret_cast<device half4 *>(po + 16u) =
+            half4(clamp(v1, float4(-65504.0f), float4(65504.0f)));
+        *reinterpret_cast<device half4 *>(po + 32u) =
+            half4(clamp(v2, float4(-65504.0f), float4(65504.0f)));
+        *reinterpret_cast<device half4 *>(po + 48u) =
+            half4(clamp(v3, float4(-65504.0f), float4(65504.0f)));
+      } else {
+        device float *po = reinterpret_cast<device float *>(partial_output) +
+                           rec0 * 256ul + d_offset + uint(sn);
+        *reinterpret_cast<device float4 *>(po + 0u) = v0;
+        *reinterpret_cast<device float4 *>(po + 16u) = v1;
+        *reinterpret_cast<device float4 *>(po + 32u) = v2;
+        *reinterpret_cast<device float4 *>(po + 48u) = v3;
+      }
+    }
+    if (qv1) {
+      const ulong rec1 =
+          (ulong(tok1) * ulong(p.query_heads) + ulong(qh)) *
+              ulong(split_count) +
+          ulong(split);
+      const float4 v0 = float4(O0[4], O0[5], O0[6], O0[7]) * rcp1;
+      const float4 v1 = float4(O1[4], O1[5], O1[6], O1[7]) * rcp1;
+      const float4 v2 = float4(O2[4], O2[5], O2[6], O2[7]) * rcp1;
+      const float4 v3 = float4(O3[4], O3[5], O3[6], O3[7]) * rcp1;
+      if constexpr (KV_MODE == 2u) {
+        device half *po = partial_output + rec1 * 256ul + d_offset + uint(sn);
+        *reinterpret_cast<device half4 *>(po + 0u) =
+            half4(clamp(v0, float4(-65504.0f), float4(65504.0f)));
+        *reinterpret_cast<device half4 *>(po + 16u) =
+            half4(clamp(v1, float4(-65504.0f), float4(65504.0f)));
+        *reinterpret_cast<device half4 *>(po + 32u) =
+            half4(clamp(v2, float4(-65504.0f), float4(65504.0f)));
+        *reinterpret_cast<device half4 *>(po + 48u) =
+            half4(clamp(v3, float4(-65504.0f), float4(65504.0f)));
+      } else {
+        device float *po = reinterpret_cast<device float *>(partial_output) +
+                           rec1 * 256ul + d_offset + uint(sn);
+        *reinterpret_cast<device float4 *>(po + 0u) = v0;
+        *reinterpret_cast<device float4 *>(po + 16u) = v1;
+        *reinterpret_cast<device float4 *>(po + 32u) = v2;
+        *reinterpret_cast<device float4 *>(po + 48u) = v3;
+      }
+    }
+    return;
   }
 
   const bool has_gate = (p.gate_token_stride != 0u && p.gate_head_stride != 0u);
@@ -5115,6 +5263,56 @@ kernel void qwen4_sparse_attention_prefill_g4_nax_bf16_hd256(
   qsa_rtb::sparse_attention_prefill_g4_nax_hd256_impl<0u>(
       q, gate, kc, vc, out, pages, union_packed, union_count, p, qsa, tg, tid,
       lane, sg, g);
+}
+
+// ============================================================================
+// [MODEL:Qwen4-35B-A3B] Stage 3B (WI-P3b): G=4 Split-KV Entry Points
+//   qsa.flags = (min_entries << 16) | split_count
+// ============================================================================
+[[max_total_threads_per_threadgroup(256)]]
+kernel void qwen4_sparse_attention_prefill_g4_nax_split_partial_affine4_planar_hd256(
+    device const bfloat *q [[buffer(0)]],
+    device const uchar *kc [[buffer(1)]],
+    device const uchar *vc [[buffer(2)]],
+    device float *partial_max [[buffer(3)]],
+    device float *partial_sum [[buffer(4)]],
+    device half *partial_output [[buffer(5)]],
+    device const uint *pages [[buffer(6)]],
+    device const uint *union_packed [[buffer(7)]],
+    device const uint *union_count [[buffer(8)]],
+    constant PagedAttentionParams &p [[buffer(9)]],
+    constant QsaPrefillNaxParams &qsa [[buffer(10)]],
+    uint tid [[thread_index_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]],
+    uint sg [[simdgroup_index_in_threadgroup]],
+    uint3 g [[threadgroup_position_in_grid]]) {
+  threadgroup qsa_rtb::QsaPrefillG4NaxTg<2u> tg;
+  qsa_rtb::sparse_attention_prefill_g4_nax_hd256_impl<2u, true>(
+      q, nullptr, kc, vc, nullptr, pages, union_packed, union_count, p, qsa, tg,
+      tid, lane, sg, g, partial_max, partial_sum, partial_output);
+}
+
+[[max_total_threads_per_threadgroup(256)]]
+kernel void qwen4_sparse_attention_prefill_g4_nax_split_partial_bf16_hd256(
+    device const bfloat *q [[buffer(0)]],
+    device const uchar *kc [[buffer(1)]],
+    device const uchar *vc [[buffer(2)]],
+    device float *partial_max [[buffer(3)]],
+    device float *partial_sum [[buffer(4)]],
+    device half *partial_output [[buffer(5)]],
+    device const uint *pages [[buffer(6)]],
+    device const uint *union_packed [[buffer(7)]],
+    device const uint *union_count [[buffer(8)]],
+    constant PagedAttentionParams &p [[buffer(9)]],
+    constant QsaPrefillNaxParams &qsa [[buffer(10)]],
+    uint tid [[thread_index_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]],
+    uint sg [[simdgroup_index_in_threadgroup]],
+    uint3 g [[threadgroup_position_in_grid]]) {
+  threadgroup qsa_rtb::QsaPrefillG4NaxTg<0u> tg;
+  qsa_rtb::sparse_attention_prefill_g4_nax_hd256_impl<0u, true>(
+      q, nullptr, kc, vc, nullptr, pages, union_packed, union_count, p, qsa, tg,
+      tid, lane, sg, g, partial_max, partial_sum, partial_output);
 }
 
 // ============================================================================

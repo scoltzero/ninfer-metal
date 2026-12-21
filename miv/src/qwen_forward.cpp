@@ -12344,6 +12344,17 @@ public:
     if (detail::forward::qwen4_index_env_enabled(
             "OMLX_M5_DISABLE_Q4_S10_SELECT_BALLOT"))
       key += ".q4selb0";
+    if (detail::forward::qwen4_index_env_enabled(
+            "OMLX_M5_DISABLE_Q4_S10_QSA_CHUNK_SPLIT"))
+      key += ".q4cspl0";
+    if (const char *env_cst =
+            std::getenv("OMLX_M5_Q4_S10_QSA_CHUNK_SPLIT_MAX_T");
+        env_cst != nullptr && env_cst[0] != '\0')
+      key += ".q4csplt" + std::string(env_cst);
+    if (const char *env_cse =
+            std::getenv("OMLX_M5_Q4_S10_QSA_CHUNK_SPLIT_MIN_ENTRIES");
+        env_cse != nullptr && env_cse[0] != '\0')
+      key += ".q4csple" + std::string(env_cse);
     if (const char *env_a1s = std::getenv("OMLX_M5_Q4_S10_ATTN_1SPLIT_MAX_ENV");
         env_a1s != nullptr && env_a1s[0] != '\0')
       key += ".q4a1se" + std::string(env_a1s);

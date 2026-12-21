@@ -218,6 +218,8 @@ Json test_hardware_probes_and_sram(const MetalContext &ctx,
   for (const char *fn : {
            "qwen4_sparse_attention_prefill_g4_nax_affine4_planar_hd256",
            "qwen4_sparse_attention_prefill_g4_nax_bf16_hd256",
+           "qwen4_sparse_attention_prefill_g4_nax_split_partial_affine4_planar_hd256",
+           "qwen4_sparse_attention_prefill_g4_nax_split_partial_bf16_hd256",
        }) {
     const auto pi = ctx.warmup_pipeline(
         {.key = std::string("m2.qsa.") + fn,
@@ -2527,9 +2529,10 @@ Json test_qwen4_sparse_attention_prefill_g4_nax_hd256(
         exec_profile(ctx, prof_ref);
       }
 
-      // 2. Stage 8 WI2 G=4 exact-union NAX kernel.
+      // 2. Stage 8 WI2 G=4 exact-union NAX kernel (non-split).
       {
         ScopedEnv enable_g4("OMLX_M5_DISABLE_Q4_PREFILL_G4", nullptr);
+        ScopedEnv dis_cspl("OMLX_M5_DISABLE_Q4_S10_QSA_CHUNK_SPLIT", "1");
         Encoder enc_g4(ctx, libs, tokens,
                        std::string("m2.qsa.g4.cand.") + cs.name + "." +
                            std::to_string(kv_mode));
@@ -2569,6 +2572,269 @@ Json test_qwen4_sparse_attention_prefill_g4_nax_hd256(
                   " max_abs=" + std::to_string(m.max_abs));
     }
     out_json[cs.name] = std::move(case_json);
+  }
+
+  // Stage 3B (WI-P3b): G=4 Split-KV parity, gating, and M5U T-sweep micro-bench.
+  {
+    auto split_max_b = ctx.make_buffer(32ULL * qh * 64ULL * 4ULL);
+    auto split_sum_b = ctx.make_buffer(32ULL * qh * 64ULL * 4ULL);
+    auto split_out_b = ctx.make_buffer(32ULL * qh * 64ULL * 256ULL * 4ULL);
+
+    struct SpCase {
+      const char *name;
+      U32 tokens;
+      U32 start_pos;
+      bool evict;
+    };
+    const std::array<SpCase, 4> sp_cases = {{
+        {"dense_t19_s0", 19u, 0u, false},
+        {"mixed_boundary_t17_s2049", 17u, 2049u, false},
+        {"sparse_t128_s16384", 128u, 16384u, false},
+        {"evicted_tail_t5_s2112", 5u, 2112u, true},
+    }};
+    Json sp_json = Json::object();
+    for (const auto &sc : sp_cases) {
+      const U32 tokens = sc.tokens;
+      const U32 start_pos = sc.start_pos;
+      const U32 total_kv = start_pos + tokens;
+      const U32 pages = (total_kv + page_tokens - 1u) / page_tokens;
+      std::vector<U32> page_table(pages);
+      std::iota(page_table.begin(), page_table.end(), 0u);
+      if (sc.evict) {
+        for (U32 lp = 2u; lp + 2u < pages; lp += 5u) page_table[lp] = 0xFFFFFFFFu;
+      }
+      std::vector<U32> dense_pt(pages);
+      std::iota(dense_pt.begin(), dense_pt.end(), 0u);
+      std::vector<std::uint16_t> query(U64(tokens) * q_stride);
+      for (U64 i = 0; i < query.size(); ++i)
+        query[i] = float_to_bf16(float(int((i * 19u + 7u) % 251u) - 125) / 90.0f);
+      std::vector<std::uint16_t> raw_k(U64(total_kv) * kv_width);
+      std::vector<std::uint16_t> raw_v(U64(total_kv) * kv_width);
+      for (U64 i = 0; i < raw_k.size(); ++i) {
+        raw_k[i] = float_to_bf16(float(int((i * 23u + 13u) % 251u) - 125) / 100.0f);
+        raw_v[i] = float_to_bf16(float(int((i * 17u + 29u) % 251u) - 125) / 120.0f);
+      }
+      std::vector<U32> selected(U64(tokens) * topk, 0u);
+      for (U32 t = 0; t < tokens; ++t) {
+        const U32 comp = (start_pos + t + 1u) / ratio;
+        if (comp > topk) {
+          for (U32 i = 0; i < topk; ++i)
+            selected[U64(t) * topk + i] = (i * 3u + t) % comp;
+        }
+      }
+      const auto qb = ctx.upload(std::as_bytes(std::span(query)));
+      const auto ptb = ctx.upload(std::as_bytes(std::span(page_table)));
+      const auto dptb = ctx.upload(std::as_bytes(std::span(dense_pt)));
+      const auto selb = ctx.upload(std::as_bytes(std::span(selected)));
+      const U32 num_groups = (tokens + 3u) / 4u;
+      auto up_b = ctx.make_buffer(U64(num_groups) * kUnionStride * 4ULL);
+      auto uc_b = ctx.make_buffer(U64(num_groups) * 4ULL);
+      const U64 out_elems = U64(tokens) * qh * hd;
+      Json cj = Json::object();
+      for (const U32 kv_mode : {2u, 0u}) {
+        const bool is_aff4 = (kv_mode == 2u);
+        std::optional<MetalBuffer> kb, vb;
+        if (!is_aff4) {
+          std::vector<std::uint16_t> pk(U64(pages) * page_tokens * kv_width, 0u);
+          std::vector<std::uint16_t> pv(pk.size(), 0u);
+          for (U32 pos = 0; pos < total_kv; ++pos) {
+            const U32 lp = pos / page_tokens;
+            if (page_table[lp] == 0xFFFFFFFFu) continue;
+            const U64 ph = U64(page_table[lp]) * page_tokens + (pos % page_tokens);
+            std::copy_n(raw_k.begin() + U64(pos) * kv_width, kv_width, pk.begin() + ph * kv_width);
+            std::copy_n(raw_v.begin() + U64(pos) * kv_width, kv_width, pv.begin() + ph * kv_width);
+          }
+          kb.emplace(ctx.upload(std::as_bytes(std::span(pk))));
+          vb.emplace(ctx.upload(std::as_bytes(std::span(pv))));
+        } else {
+          const U64 pbytes = affine4_page_bytes(page_tokens, kvh, hd);
+          kb.emplace(ctx.make_buffer(U64(pages) * pbytes));
+          vb.emplace(ctx.make_buffer(U64(pages) * pbytes));
+          const auto k_in = ctx.upload(std::as_bytes(std::span(raw_k)));
+          const auto v_in = ctx.upload(std::as_bytes(std::span(raw_v)));
+          const auto app_p = words({qh, kvh, hd, total_kv, 0u, pages * page_tokens,
+                                    page_tokens, pages, q_stride, hd * 2u, kv_width,
+                                    kv_width, q_stride, hd * 2u});
+          Encoder ea(ctx, libs, total_kv, std::string("m2.s3b.app.") + sc.name);
+          emit_paged_kv_append_affine4_g128(ea, cfg, total_kv, ref_of(k_in),
+                                            ref_of(v_in), ref_of(*kb), ref_of(*vb),
+                                            ref_of(dptb), app_p);
+          auto pa = ea.finish();
+          exec_profile(ctx, pa);
+        }
+        const auto params = words({qh, kvh, hd, tokens, start_pos,
+                                   pages * page_tokens, page_tokens, pages,
+                                   q_stride, hd * 2u, kv_width, kv_width,
+                                   q_stride, hd * 2u});
+        auto out_old = ctx.make_buffer(out_elems * 2ULL);
+        auto out_sp = ctx.make_buffer(out_elems * 2ULL);
+        {
+          ScopedEnv en_g4("OMLX_M5_DISABLE_Q4_PREFILL_G4", nullptr);
+          ScopedEnv dis_sp("OMLX_M5_DISABLE_Q4_S10_QSA_CHUNK_SPLIT", "1");
+          Encoder e(ctx, libs, tokens, std::string("m2.s3b.old.") + sc.name);
+          emit_qwen4_sparse_attention_hd256(
+              e, cfg, tokens, kv_mode, ref_of(qb), sub(ref_of(qb), hd * 2u),
+              ref_of(*kb), ref_of(*vb), ref_of(out_old), ref_of(ptb),
+              ref_of(selb), ref_of(split_max_b), ref_of(split_sum_b),
+              ref_of(split_out_b), params, std::nullopt, std::nullopt, 80u,
+              false, Ref{}, true, false, false, true, ref_of(up_b),
+              ref_of(uc_b));
+          auto p = e.finish();
+          require(p.attention_kernel.find("_split_partial_") == std::string::npos,
+                  "OMLX_M5_DISABLE_Q4_S10_QSA_CHUNK_SPLIT=1 did not disable split");
+          exec_profile(ctx, p);
+        }
+        U32 used_splits = 1u;
+        {
+          ScopedEnv en_g4("OMLX_M5_DISABLE_Q4_PREFILL_G4", nullptr);
+          ScopedEnv en_sp("OMLX_M5_DISABLE_Q4_S10_QSA_CHUNK_SPLIT", nullptr);
+          Encoder e(ctx, libs, tokens, std::string("m2.s3b.sp.") + sc.name);
+          emit_qwen4_sparse_attention_hd256(
+              e, cfg, tokens, kv_mode, ref_of(qb), sub(ref_of(qb), hd * 2u),
+              ref_of(*kb), ref_of(*vb), ref_of(out_sp), ref_of(ptb),
+              ref_of(selb), ref_of(split_max_b), ref_of(split_sum_b),
+              ref_of(split_out_b), params, std::nullopt, std::nullopt, 80u,
+              false, Ref{}, true, false, false, true, ref_of(up_b),
+              ref_of(uc_b));
+          auto p = e.finish();
+          require(!p.split_attention,
+                  "Stage 3B must not set profile.split_attention when "
+                  "context_envelope == 0");
+          require(p.attention_kernel.find("_split_partial_") != std::string::npos,
+                  "Stage 3B did not route shallow chunk to split_partial: " +
+                      p.attention_kernel);
+          used_splits = p.split_count;
+          exec_profile(ctx, p);
+        }
+        const auto old_b = read_u16(out_old, out_elems);
+        const auto sp_b = read_u16(out_sp, out_elems);
+        std::vector<float> old_f(out_elems);
+        for (U64 i = 0; i < out_elems; ++i) old_f[i] = bf16_to_float(old_b[i]);
+        const auto mm = compare_bf16_vs_f32(sp_b, old_f);
+        cj[is_aff4 ? "affine4_planar" : "bf16"] = {
+            {"splits", used_splits},
+            {"cos_sim", mm.cos_sim},
+            {"max_abs", mm.max_abs},
+            {"non_finite", mm.non_finite}};
+        require(mm.non_finite == 0u && mm.cos_sim >= 0.9998 &&
+                    mm.max_abs <= 5e-3,
+                std::string("Stage 3B parity fail [") + sc.name + "]: cos=" +
+                    std::to_string(mm.cos_sim) +
+                    " max_abs=" + std::to_string(mm.max_abs));
+      }
+      sp_json[sc.name] = std::move(cj);
+    }
+
+    // Gating checks: MAX_T=64 disables at T=128; T=512 (256>=160 TGs) stays non-split.
+    {
+      auto dummy = ctx.make_buffer(65536ULL);
+      auto up = ctx.make_buffer(128ULL * kUnionStride * 4ULL);
+      auto uc = ctx.make_buffer(1024ULL);
+      {
+        ScopedEnv mt("OMLX_M5_Q4_S10_QSA_CHUNK_SPLIT_MAX_T", "64");
+        const auto ap = words({qh, kvh, hd, 128u, 16384u, 32768u, page_tokens,
+                               512u, q_stride, hd * 2u, kv_width, kv_width,
+                               q_stride, hd * 2u});
+        Encoder e(ctx, libs, 128u, "m2.s3b.gate.maxt64");
+        emit_qwen4_sparse_attention_hd256(
+            e, cfg, 128u, 2u, ref_of(dummy), ref_of(dummy), ref_of(dummy),
+            ref_of(dummy), ref_of(dummy), ref_of(dummy), ref_of(dummy),
+            ref_of(split_max_b), ref_of(split_sum_b), ref_of(split_out_b), ap,
+            std::nullopt, std::nullopt, 80u, false, Ref{}, true, false, false,
+            true, ref_of(up), ref_of(uc));
+        auto p = e.finish();
+        require(p.attention_kernel ==
+                    "qwen4_sparse_attention_prefill_g4_nax_affine4_planar_hd256",
+                "MAX_T=64 did not disable split at T=128");
+      }
+      {
+        ScopedEnv mt("OMLX_M5_Q4_S10_QSA_CHUNK_SPLIT_MAX_T", nullptr);
+        const auto ap = words({qh, kvh, hd, 512u, 16384u, 32768u, page_tokens,
+                               512u, q_stride, hd * 2u, kv_width, kv_width,
+                               q_stride, hd * 2u});
+        Encoder e(ctx, libs, 512u, "m2.s3b.gate.t512");
+        emit_qwen4_sparse_attention_hd256(
+            e, cfg, 512u, 2u, ref_of(dummy), ref_of(dummy), ref_of(dummy),
+            ref_of(dummy), ref_of(dummy), ref_of(dummy), ref_of(dummy),
+            ref_of(split_max_b), ref_of(split_sum_b), ref_of(split_out_b), ap,
+            std::nullopt, std::nullopt, 80u, false, Ref{}, true, false, false,
+            true, ref_of(up), ref_of(uc));
+        auto p = e.finish();
+        require(p.attention_kernel ==
+                    "qwen4_sparse_attention_prefill_g4_nax_affine4_planar_hd256",
+                "T=512 (256 TGs >= 160) unexpectedly split");
+      }
+    }
+
+    // Pure GPU micro-benchmark sweep: T in {16, 32, 64, 128, 256} at start_pos=16384.
+    {
+      const U32 start_pos = 16384u;
+      const U32 max_t = 256u;
+      const U32 total_kv = start_pos + max_t;
+      const U32 pages = (total_kv + page_tokens - 1u) / page_tokens;
+      std::vector<U32> pt(pages);
+      std::iota(pt.begin(), pt.end(), 0u);
+      const auto ptb = ctx.upload(std::as_bytes(std::span(pt)));
+      const U32 complete = start_pos / ratio;
+      std::vector<std::uint16_t> query(U64(max_t) * q_stride, float_to_bf16(0.05f));
+      std::vector<U32> selected(U64(max_t) * topk, 0u);
+      for (U32 t = 0; t < max_t; ++t) {
+        const U32 drop = (t * 2u) % (topk - 8u);
+        for (U32 i = 0; i < topk; ++i)
+          selected[U64(t) * topk + i] = (i < drop) ? i : (i + (complete - topk));
+      }
+      const auto qb = ctx.upload(std::as_bytes(std::span(query)));
+      const auto selb = ctx.upload(std::as_bytes(std::span(selected)));
+      auto up_b = ctx.make_buffer(U64(max_t / 4u) * kUnionStride * 4ULL);
+      auto uc_b = ctx.make_buffer(U64(max_t / 4u) * 4ULL);
+      auto out_b = ctx.make_buffer(U64(max_t) * qh * hd * 2ULL);
+      auto kb = ctx.make_buffer(U64(pages) * affine4_page_bytes(page_tokens, kvh, hd));
+      auto vb = ctx.make_buffer(U64(pages) * affine4_page_bytes(page_tokens, kvh, hd));
+      kb.zero();
+      vb.zero();
+      Json sweep = Json::object();
+      for (const U32 tokens : {16u, 32u, 64u, 128u, 256u}) {
+        const auto params = words({qh, kvh, hd, tokens, start_pos,
+                                   pages * page_tokens, page_tokens, pages,
+                                   q_stride, hd * 2u, kv_width, kv_width,
+                                   q_stride, hd * 2u});
+        auto run_one = [&](bool use_split) -> std::pair<double, U32> {
+          ScopedEnv en_g4("OMLX_M5_DISABLE_Q4_PREFILL_G4", nullptr);
+          ScopedEnv sp_env("OMLX_M5_DISABLE_Q4_S10_QSA_CHUNK_SPLIT",
+                           use_split ? nullptr : "1");
+          Encoder e(ctx, libs, tokens,
+                    std::string("m2.s3b.sw.") + std::to_string(tokens) + "." +
+                        (use_split ? "sp" : "old"));
+          emit_qwen4_sparse_attention_hd256(
+              e, cfg, tokens, 2u, ref_of(qb), sub(ref_of(qb), hd * 2u),
+              ref_of(kb), ref_of(vb), ref_of(out_b), ref_of(ptb), ref_of(selb),
+              ref_of(split_max_b), ref_of(split_sum_b), ref_of(split_out_b),
+              params, std::nullopt, std::nullopt, 80u, false, Ref{}, true,
+              false, false, true, ref_of(up_b), ref_of(uc_b));
+          auto p = e.finish();
+          const std::array calls{
+              MetalCommandInvocation{.plan = &p.plan,
+                                     .bindings = p.bindings,
+                                     .parameters = &p.parameters}};
+          for (int w = 0; w < 2; ++w) static_cast<void>(ctx.execute_batch(calls));
+          std::vector<double> ts;
+          for (int it = 0; it < 5; ++it)
+            ts.push_back(ctx.execute_batch(calls).timing.gpu_ms);
+          std::sort(ts.begin(), ts.end());
+          return {ts[2], p.split_count};
+        };
+        const auto [old_ms, old_sp] = run_one(false);
+        const auto [new_ms, new_sp] = run_one(true);
+        (void)old_sp;
+        sweep["t" + std::to_string(tokens)] = {
+            {"splits", new_sp},
+            {"old_ms", old_ms},
+            {"split_ms", new_ms},
+            {"speedup_x", old_ms / std::max(1e-6, new_ms)}};
+      }
+      sp_json["sweep_aff4_s16384"] = std::move(sweep);
+    }
+    out_json["stage3b_split_kv"] = std::move(sp_json);
   }
 
   // Verify gating: OMLX_M5_DISABLE_Q4_PREFILL_G4=1, Flash-Next (h=2560, E=512),
