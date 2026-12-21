@@ -2976,6 +2976,134 @@ Json test_qwen4_moe_opt(const MetalContext &ctx,
       }
       ++checks;
     }
+
+    // [MODEL:Qwen4-35B-A3B] Stage 4 (WI-P4): verify E=256 par64 bucketing allocation,
+    // dispatch gating, rollback env, non-Qwen4 isolation, and 0-bit exact W4A8 parity.
+    {
+      constexpr U32 kQ4E = 256u, kQ4K = 8u, kQ4H = 2048u, kQ4F = 512u;
+      const char *sv_env = std::getenv("MTL_SHADER_VALIDATION");
+      const bool sv_active =
+          (sv_env != nullptr && std::string_view(sv_env) == "1");
+      auto gw_q4 = make_mivfp4_3d_weight(ctx, 9401u, 2u, kQ4F, kQ4H, true, true, false, 401u);
+      auto uw_q4 = make_mivfp4_3d_weight(ctx, 9402u, 2u, kQ4F, kQ4H, true, true, false, 402u);
+      auto dw_q4 = make_mivfp4_3d_weight(ctx, 9403u, 2u, kQ4H, kQ4F, true, true, true, 403u);
+
+      // Non-Qwen4 E=256 geometry (F=768 != 512) must not allocate bucket_scratch or emit par64.
+      {
+        std::vector<std::unique_ptr<MetalBuffer>> other_bufs;
+        MoeNaxWorkspace other_ws;
+        other_ws.allocate(ctx, 512u, kQ4H, 768u, other_bufs, kQ4E, kQ4K);
+        require(other_ws.bucket_scratch.buffer == nullptr,
+                "s4 non-Qwen4 E=256 F=768 unexpectedly allocated bucket_scratch");
+      }
+
+      const std::array<std::pair<U32, U32>, 3> s4_cases{
+          {{128u, 128u}, {256u, 200u}, {1024u, 1024u}}};
+      for (const auto [cap, tok] : s4_cases) {
+        const U32 mp = ((cap + 63u) / 64u) * 64u;
+        std::vector<std::unique_ptr<MetalBuffer>> ws_bufs;
+        MoeNaxWorkspace s4_ws;
+        s4_ws.allocate(ctx, cap, kQ4H, kQ4F, ws_bufs, kQ4E, kQ4K);
+        require(s4_ws.bucket_scratch.buffer != nullptr &&
+                    s4_ws.bucket_scratch.bytes >= kBucket512ParScratchBytes,
+                "s4 Qwen4 E=256 did not allocate par64 bucket_scratch");
+        if (cap < kQ4S10Bucket256ParMinCap) {
+          auto dummy_b = ctx.make_buffer(4096ULL);
+          Ref dummy_r{&dummy_b, 0, dummy_b.size()};
+          Encoder e(ctx, libs, cap, "s4.par64.gate.cap128");
+          e.begin_stage("moe_w4a8");
+          require(emit_moe_w4a8_nax_ffn(e, s4_ws, gw_q4.view, uw_q4.view,
+                                        dw_q4.view, dummy_r, dummy_r, Ref{}, mp,
+                                        dummy_r, dummy_r, dummy_r, dummy_r, tok,
+                                        kQ4H, kQ4F, kQ4K, kQ4E, tok, Ref{},
+                                        false, false, true),
+                  "s4 cap=128 emit_moe_w4a8_nax_ffn failed");
+          require(e.finish(false).plan.dispatch_count() == 3u,
+                  "s4 cap=128 should stay on 1-TG bucketing (3 dispatches)");
+          ++checks;
+          continue;
+        }
+        std::vector<int8_t> h_qa(U64(mp) * kQ4H, 0);
+        std::vector<float> h_sa(U64(kQ4H / 64u) * mp, 0.02f);
+        for (U64 i = 0; i < h_qa.size(); ++i) {
+          h_qa[i] = int8_t(int(U32(q4_det_hash(980u + tok, U32(i))) % 241u) - 120);
+        }
+        std::vector<U32> h_ids(U64(tok) * kQ4K, 0u);
+        std::vector<std::uint16_t> h_sc(U64(tok) * kQ4K, float_to_bf16(0.1f));
+        for (U64 i = 0; i < h_ids.size(); ++i) {
+          h_ids[i] = U32(q4_det_hash(990u + tok, U32(i))) & 1u;
+        }
+        auto qa_b = ctx.upload(std::as_bytes(std::span(h_qa)));
+        auto sa_b = ctx.upload(std::as_bytes(std::span(h_sa)));
+        auto ids_b = ctx.upload(std::as_bytes(std::span(h_ids)));
+        auto sc_b = ctx.upload(std::as_bytes(std::span(h_sc)));
+        auto exp_out_b = ctx.make_buffer(U64(tok) * kQ4K * kQ4H * 2ULL);
+        auto routed_b = ctx.make_buffer(U64(tok) * kQ4H * 2ULL);
+        Ref qa_r{&qa_b, 0, qa_b.size()}, sa_r{&sa_b, 0, sa_b.size()};
+        Ref ids_r{&ids_b, 0, ids_b.size()}, sc_r{&sc_b, 0, sc_b.size()};
+        Ref exp_r{&exp_out_b, 0, exp_out_b.size()};
+        Ref routed_r{&routed_b, 0, routed_b.size()};
+
+        auto run_s4 = [&](bool disable_par) -> std::vector<std::byte> {
+          ScopedEnv env_dis("OMLX_M5_DISABLE_Q4_S10_MOE_PAR64",
+                            disable_par ? "1" : nullptr);
+          exp_out_b.zero();
+          Encoder e(ctx, libs, cap,
+                    std::string("s4.par64.") + (disable_par ? "off." : "on.") +
+                        std::to_string(cap));
+          e.begin_stage("moe_w4a8");
+          require(emit_moe_w4a8_nax_ffn(e, s4_ws, gw_q4.view, uw_q4.view,
+                                        dw_q4.view, qa_r, sa_r, Ref{}, mp,
+                                        ids_r, sc_r, exp_r, routed_r, tok, kQ4H,
+                                        kQ4F, kQ4K, kQ4E, tok, Ref{}, false,
+                                        false, true),
+                  "s4 emit_moe_w4a8_nax_ffn failed");
+          auto p = e.finish(false);
+          require(p.plan.dispatch_count() == (disable_par ? 3u : 5u),
+                  disable_par ? "s4 rollback expected 3 dispatches"
+                              : "s4 par64 expected 5 dispatches");
+          const std::array calls{MetalCommandInvocation{.plan = &p.plan,
+                                                        .bindings = p.bindings,
+                                                        .parameters =
+                                                            &p.parameters}};
+          (void)ctx.execute_batch(calls);
+          return exp_out_b.read(0, exp_out_b.size());
+        };
+        const auto off_b = run_s4(true);
+        const auto on_b = run_s4(false);
+        require(off_b.size() == on_b.size(), "s4 par64 output size mismatch");
+        if (!sv_active) {
+          require(std::memcmp(off_b.data(), on_b.data(), off_b.size()) == 0,
+                  "s4 E=256 par64 deviated from 0-bit exact parity!");
+        } else {
+          const std::size_t n16 = off_b.size() / 2ULL;
+          const auto *pa = reinterpret_cast<const std::uint16_t *>(off_b.data());
+          const auto *pb = reinterpret_cast<const std::uint16_t *>(on_b.data());
+          std::size_t diffs = 0u, nz_diffs = 0u;
+          double dot = 0.0, na = 0.0, nb = 0.0;
+          for (std::size_t i = 0; i < n16; ++i) {
+            const std::uint32_t ua = std::uint32_t(pa[i]) << 16u;
+            const std::uint32_t ub = std::uint32_t(pb[i]) << 16u;
+            float fa = 0.0f, fb = 0.0f;
+            std::memcpy(&fa, &ua, 4u);
+            std::memcpy(&fb, &ub, 4u);
+            dot += double(fa) * double(fb);
+            na += double(fa) * double(fa);
+            nb += double(fb) * double(fb);
+            if (pa[i] != pb[i]) {
+              ++diffs;
+              if (pa[i] != 0u && pb[i] != 0u) ++nz_diffs;
+            }
+          }
+          const double cos_sim =
+              (na > 0.0 && nb > 0.0) ? (dot / std::sqrt(na * nb)) : 0.0;
+          require(nz_diffs == 0u && double(diffs) < double(n16) * 1e-3 &&
+                      cos_sim >= 0.999,
+                  "s4 SV par64 parity check failed!");
+        }
+        ++checks;
+      }
+    }
   }
 
   // Active bytes for 48L Qwen4 512x10+1 MIVFP4e: 48 * 11 * 3 * (2560*640) * 0.5625 B = 1.460 GB

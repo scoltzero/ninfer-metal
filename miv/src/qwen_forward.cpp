@@ -11938,6 +11938,7 @@ public:
              "OMLX_M5_DISABLE_Q4_PREFILL_G4")
              ? ".q4g40"
              : "") +
+        (detail::forward::q4_s10_moe_par64_disabled() ? ".q4mp64b0" : "") +
         (mla_paged_active_ ? ".mlap1" : "") +
         (gdn_chunk_nax_enabled_
              ? ".gdnck2m" + std::to_string(gdn_chunk_nax_min_tokens())
@@ -12355,6 +12356,8 @@ public:
             std::getenv("OMLX_M5_Q4_S10_QSA_CHUNK_SPLIT_MIN_ENTRIES");
         env_cse != nullptr && env_cse[0] != '\0')
       key += ".q4csple" + std::string(env_cse);
+    if (detail::forward::q4_s10_moe_par64_disabled())
+      key += ".q4mp64b0";
     if (const char *env_a1s = std::getenv("OMLX_M5_Q4_S10_ATTN_1SPLIT_MAX_ENV");
         env_a1s != nullptr && env_a1s[0] != '\0')
       key += ".q4a1se" + std::string(env_a1s);

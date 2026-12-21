@@ -319,7 +319,9 @@ struct MoeNaxWorkspace {
       fused_sync = Ref{fbuf.get(), 0, fs_bytes};
       buffers.push_back(std::move(fbuf));
     }
-    if (num_experts > 256u) {
+    // [MODEL:Qwen4-35B-A3B] Stage 4 (WI-P4): allocate 130 KiB par64 bucket scratch for E=256 (H=2048, F=512, K=8).
+    if (num_experts > 256u ||
+        (num_experts == 256u && h == 2048u && f == 512u && top_k == 8u)) {
       auto bs = std::make_unique<MetalBuffer>(
           ctx.make_private_buffer(65ULL * 512ULL * 4ULL));
       bucket_scratch = Ref{bs.get(), 0, 65ULL * 512ULL * 4ULL};
@@ -339,6 +341,44 @@ inline constexpr U32 kBucket512ParMinCap = 768u;
     return true;
   }
   return false;
+}
+
+// [MODEL:Qwen4-35B-A3B] Stage 4 (WI-P4): 64-TG parallel BM=64 bucketing for E=256 (par64, E-class 0-bit exact).
+inline constexpr U32 kQ4S10Bucket256ParMinCap = 256u;
+
+[[nodiscard]] inline bool q4_s10_moe_par64_disabled() noexcept {
+  if (const char *env = std::getenv("OMLX_M5_DISABLE_Q4_S10_MOE_PAR64");
+      env != nullptr && std::string_view(env) == "1") {
+    return true;
+  }
+  return false;
+}
+
+inline bool emit_moe_bucket_256_par64_bm64(
+    Encoder &e, const MoeNaxWorkspace &ws, Ref route_ids, U32 t, U32 top_k,
+    U32 h, U32 f, U32 num_experts, U32 max_tiles,
+    std::optional<U32> tok_w0) {
+  if (num_experts != 256u || top_k != 8u || h != 2048u || f != 512u ||
+      e.profile.capacity < kQ4S10Bucket256ParMinCap ||
+      ws.bucket_scratch.buffer == nullptr ||
+      ws.bucket_scratch.bytes < kBucket512ParScratchBytes ||
+      q4_s10_moe_par64_disabled()) {
+    return false;
+  }
+  auto &p1 = e.emit("moe_nax", "omlx_m5_moe_bucket_512_par64_hist",
+                    {.width = 64u * 256u}, {.width = 256u},
+                    {route_ids, ws.bucket_scratch});
+  e.dynamic(p1, 2, words({t, top_k, h, max_tiles}), tok_w0);
+  auto &p2 = e.emit("moe_nax", "omlx_m5_moe_bucket_512_par64_scan_bm64",
+                    {.width = 512u}, {.width = 512u},
+                    {ws.bucket_scratch, ws.tile_expert, ws.tile_valid_rows,
+                     ws.tile_assign, ws.total_tiles});
+  e.dynamic(p2, 5, words({t, top_k, h, max_tiles}), tok_w0);
+  auto &p3 = e.emit("moe_nax", "omlx_m5_moe_bucket_512_par64_scatter",
+                    {.width = 64u * 256u}, {.width = 256u},
+                    {route_ids, ws.bucket_scratch, ws.tile_assign});
+  e.dynamic(p3, 3, words({t, top_k, h, max_tiles}), tok_w0);
+  return true;
 }
 
 inline void emit_moe_bucket_512_bm64(Encoder &e, const MoeNaxWorkspace &ws,
@@ -452,6 +492,9 @@ inline bool emit_moe_nax_ffn(Encoder &e, const MoeNaxWorkspace &ws,
     e.dynamic(sched, 7, words({t, top_k, h, max_tiles}), tok_w0);
   } else if (num_experts > 256u && use_wide && use_wide_bm64) {
     emit_moe_bucket_512_bm64(e, ws, route_ids, t, top_k, h, max_tiles, tok_w0);
+  } else if (use_wide && use_wide_bm64 &&
+             emit_moe_bucket_256_par64_bm64(e, ws, route_ids, t, top_k, h, f,
+                                            num_experts, max_tiles, tok_w0)) {
   } else {
     const char *sched_fn =
         num_experts > 256u
@@ -950,6 +993,9 @@ inline bool emit_moe_w4a8_nax_ffn(
     e.dynamic(sched, 7, words({t, top_k, h, max_tiles}), tok_w0);
   } else if (num_experts > 256u && wbm == 64u) {
     emit_moe_bucket_512_bm64(e, ws, route_ids, t, top_k, h, max_tiles, tok_w0);
+  } else if (wbm == 64u &&
+             emit_moe_bucket_256_par64_bm64(e, ws, route_ids, t, top_k, h, f,
+                                            num_experts, max_tiles, tok_w0)) {
   } else {
     const char *sched_fn =
         num_experts > 256u
