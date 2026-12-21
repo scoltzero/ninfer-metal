@@ -10867,7 +10867,10 @@ public:
           top_k <= 11U &&
           std::filesystem::exists(libraries / "omlx_m5_moe_nax.metallib")));
 
-    if (!moe_has_bypass && moe9_geom_ok && e.profile.capacity == 1U && t == 1U &&
+    if (!moe_has_bypass && moe9_geom_ok &&
+        (e.profile.capacity == 1U ||
+         (config.is_qwen4_exp && explicit_t.has_value())) &&
+        t == 1U &&
         ((config.is_qwen4_exp && allow_tdom_t1()) ||
          (!speculative_enabled && allow_tdom_t1() && t_domain_active())) &&
         !moe_override) {
@@ -12196,6 +12199,11 @@ public:
         dflash2_use_post_ple_l1_tap()) {
       key += ".dftapL1";
     }
+    if (config.is_qwen4_exp && prefill_options_.allow_qwen4_last_layer_prune &&
+        !detail::forward::env_flag_enabled(
+            "OMLX_M5_DISABLE_Q4_S10_LAST_LAYER_PRUNE")) {
+      key += ".q4llp1";
+    }
     if (!moe9_v3_enabled()) {
       key += ".m9v30";
     } else if (moe9_swiglu_v3_enabled()) {
@@ -12387,6 +12395,7 @@ public:
           const auto *tw = mxfp4_nax_cache->find(head.object_id);
           return tw && tw->n == v && tw->k == h;
         }();
+    bool qwen4_last_row_at_row0 = false;
     if (config.is_qwen4_exp) {
       struct ScopedRefSwap {
         Ref &slot;
@@ -12402,7 +12411,8 @@ public:
       pending_qsa_idx_proj_.reset();
       qwen4_layers(e, verify, split, context_envelope,
                    custom_token_ids.buffer ? custom_token_ids : token_ids,
-                   state_owner, trunk_only, extract_last_row_head);
+                   state_owner, trunk_only, extract_last_row_head,
+                   &qwen4_last_row_at_row0);
       flush_pending_qsa_idx_proj(&e);
     }
     const bool layer_w4a4 = !config.is_qwen4_exp && use_w4a4_prefill(e, verify);
@@ -12742,12 +12752,16 @@ public:
       Ref row0_logits{so.logits.buffer, 0, mul(v, 2)};
       if (config.is_qwen4_exp) {
         const U32 w_hc = h * U32(config.hc_count);
-        Ref last_hc{hc_up.buffer, 0, mul(w_hc, 2)};
+        Ref last_hc = qwen4_last_row_at_row0
+                          ? Ref{hc_hidden.buffer, hc_hidden.offset, mul(w_hc, 2)}
+                          : Ref{hc_up.buffer, hc_up.offset, mul(w_hc, 2)};
         Ref last_norm{norm.buffer, 0, mul(h, 2)};
-        auto &extract = e.emit("qwen_forward", "omlx_m5_forward_last_row",
-                               {.width = w_hc}, {.width = 256},
-                               {hc_hidden, last_hc});
-        e.dynamic(extract, 2, words({t, w_hc}), 0);
+        if (!qwen4_last_row_at_row0) {
+          auto &extract = e.emit("qwen_forward", "omlx_m5_forward_last_row",
+                                 {.width = w_hc}, {.width = 256},
+                                 {hc_hidden, last_hc});
+          e.dynamic(extract, 2, words({t, w_hc}), 0);
+        }
         hc_read(e, final_norm, final_hc_down, final_hc_up, nullptr,
                 /*deferred=*/false, /*use_w4a8=*/false, nullptr, nullptr, 1U,
                 last_hc);

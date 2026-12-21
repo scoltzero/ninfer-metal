@@ -3647,6 +3647,7 @@ public:
                 : 0U,
         .max_kv_pool_pages =
             dynamic_kv_slab_active ? max_shared_kv_pages : 0U,
+        .allow_qwen4_last_layer_prune = config.is_qwen4_exp && !mtp_enabled,
     };
     QwenPrefillOptions secondary_prefill_opts = primary_prefill_opts;
     secondary_prefill_opts.cache_blend = false;

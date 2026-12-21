@@ -136,6 +136,28 @@ kernel void qwen4_inject_out(device const bfloat *src,
                   float(bfloat(g * float(branch[t * p.h + i % p.h]))));
 }
 
+// Single-row last-token HC injection for Layer L-1 M=1 tail pruning (0 B SRAM, 0 B spill).
+// Bit-exact (0-ULP) with qwen4_inject_out followed by omlx_m5_forward_last_row:
+// reads row r = p.rows - 1 from src [rows, streams, h], branch [rows, h], and
+// raw_gate[p.inj_off + r * streams + s], writing row 0 into non-aliasing dst [streams, h].
+[[max_total_threads_per_threadgroup(256)]]
+kernel void qwen4_inject_last_row(device const bfloat *src,
+                                  device const bfloat *branch,
+                                  device const bfloat *raw_gate,
+                                  device bfloat *dst,
+                                  constant HcInjectOutParams &p,
+                                  uint i [[thread_position_in_grid]]) {
+  const uint w = p.h * p.streams;
+  if (i >= w || p.rows == 0u)
+    return;
+  const uint r = p.rows - 1u;
+  const uint s = i / p.h;
+  const uint c = i % p.h;
+  const float g = float(raw_gate[p.inj_off + r * p.streams + s]);
+  dst[i] = bfloat(float(src[r * w + i]) +
+                  float(bfloat(g * float(branch[r * p.h + c]))));
+}
+
 // DFlash2 auxiliary feature capture for completed 0-based Qwen4 hyper-connection
 // layers (`hidden_states.unflatten(-1, (hc_count, hidden_size)).mean(dim=-2)`):
 // averages `hc_hidden` [tokens, streams, hidden] over `streams` in FP32 and

@@ -112,6 +112,14 @@ struct QwenPrefillOptions {
   // Defer Tree16 verify buffer allocation & profile compilation until solo B=1
   // straggler activation via QwenForward::ensure_tree_verify_ready().
   bool defer_tree_verify_init = false;
+  // When true (and MTP is disabled so full-row trunk_hidden_buffer() is not
+  // consumed), prune Qwen4 Layer L-1 dead-row MLP work during prefill:
+  // - trunk_only chunks skip Layer L-1 mlp_hc_read + mlp + hc_write entirely.
+  // - final chunks with extract_last_row_head (capacity > 1) inject only the
+  //   last active row (p.rows - 1) into row 0 and execute Layer L-1 mlp at M=1.
+  // Default false keeps standalone QwenForward tests inspecting all rows of
+  // hc_hidden / trunk_hidden_buffer() 100% unchanged.
+  bool allow_qwen4_last_layer_prune = false;
 };
 
 struct QwenPrefillTelemetry {

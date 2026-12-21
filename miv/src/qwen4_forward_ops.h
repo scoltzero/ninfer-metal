@@ -2153,9 +2153,34 @@ std::optional<U32> flash_next_deferrable_mean_tap(std::size_t cur_bi, U32 rows,
 
 void qwen4_layers(Encoder &e, bool verify, bool split, U32 envelope,
                   Ref input_tokens, const Impl *state_owner = nullptr,
-                  bool trunk_only = false, bool skip_final_hc = false) {
+                  bool trunk_only = false, bool skip_final_hc = false,
+                  bool *last_row_at_row0_out = nullptr) {
+  if (last_row_at_row0_out != nullptr) {
+    *last_row_at_row0_out = false;
+  }
   const Impl &so = state_owner ? *state_owner : *this;
   const U32 t = e.profile.capacity, streams = config.hc_count;
+  const bool last_layer_has_feature_tap = [&]() -> bool {
+    if (feature_layers.empty() || blocks.empty()) {
+      return false;
+    }
+    const U32 last_idx = blocks.back().layer_index;
+    const U32 num_blocks = U32(blocks.size());
+    if (dflash2_use_post_ple_l1_tap()) {
+      return std::ranges::any_of(feature_layers, [&](U32 fl) {
+        return fl + 1U == num_blocks;
+      });
+    }
+    return std::ranges::any_of(feature_layers, [&](U32 fl) {
+      return fl == last_idx;
+    });
+  }();
+  const bool last_layer_prune_cfg =
+      config.is_qwen4_exp && prefill_options_.allow_qwen4_last_layer_prune &&
+      !detail::forward::env_flag_enabled(
+          "OMLX_M5_DISABLE_Q4_S10_LAST_LAYER_PRUNE") &&
+      !verify && !compiling_tree_verify_ && !inspect_tensors_workspace &&
+      !route_trace.buffer && !blocks.empty() && !last_layer_has_feature_tap;
   const bool q4_w4a4 = use_w4a4_prefill(e, verify);
   const bool q4_w4a8 = !q4_w4a4 && use_w4a8_prefill(e, verify);
   if (q4_w4a4)
@@ -2265,6 +2290,54 @@ void qwen4_layers(Encoder &e, bool verify, bool split, U32 envelope,
     } else
       gdn(e, b, verify, false, nullptr, std::nullopt, q4_w4a8, q4_w4a4,
           state_owner);
+    if (last_layer_prune_cfg && bi + 1U == blocks.size() &&
+        !deferred_mean_tap.has_value()) {
+      if (trunk_only) {
+        // Path A: non-final prefill chunk — all persistent states (KV, QSA, GDN,
+        // PLE, DFlash2 features) for Layer 0..L-1 are already committed.
+        // hc_hidden/hc_up/delta are chunk-local scratch overwritten by next chunk.
+        flush_pending_qsa_idx_proj(&e);
+        return;
+      }
+      if (skip_final_hc && t > 1U &&
+          has_optional_kernel("qwen_forward", "qwen4_inject_last_row")) {
+        // Path B: final prefill chunk — only row (actual_t - 1) feeds lm_head.
+        // Inject row (actual_t - 1) into row 0 of the non-aliasing HC buffer,
+        // run Layer L-1 mlp_hc_read + mlp + hc_write at M=1, leaving completed
+        // 4-stream HC vector in hc_hidden[0].
+        e.begin_stage("layer." + std::to_string(b.layer_index) + ".mlp");
+        const U32 w_hc = h * streams;
+        const Ref hc_src_last = hc_in_up ? hc_up : hc_hidden;
+        const Ref hc_dst_last = hc_in_up ? hc_hidden : hc_up;
+        auto &inj_last = e.emit("qwen_forward", "qwen4_inject_last_row",
+                                {.width = w_hc}, {.width = 256},
+                                {hc_src_last, delta, hc_inject, hc_dst_last});
+        // Word 0 (rows) is patched dynamically to actual_t at runtime; word 3
+        // (inj_off) stays at static capacity stride matching attn_hc_read's inj_out_off.
+        e.dynamic(inj_last, 4, words({t, h, streams, inj_slot * t * streams}),
+                  0U);
+        bool tail_hc_in_up = !hc_in_up;
+        U32 tail_inj_slot = 0U;
+        const Ref tail_hc_ref{hc_dst_last.buffer, hc_dst_last.offset,
+                              mul(U64(w_hc), 2ULL)};
+        e.mark_sublayer("hc_read", U16(b.layer_index));
+        hc_read(e, b.get("mlp_hc_norm"), b.get("mlp_input_mix_weight_down"),
+                b.get("mlp_input_mix_weight_up"),
+                &b.get("mlp_block_inject_weight"), /*deferred=*/false,
+                /*use_w4a8=*/false, &tail_hc_in_up, &tail_inj_slot,
+                /*explicit_t=*/1U, tail_hc_ref);
+        mlp(e, b, b.layer_index, /*use_hidden=*/false, /*explicit_t=*/1U,
+            /*io_sq_slot=*/nullptr, /*out_sq_slot=*/std::nullopt,
+            /*next_layer_needs_a8=*/false, /*use_w4a8=*/false, /*verify=*/false,
+            /*use_w4a4=*/false);
+        hc_write(e, tail_hc_in_up, tail_inj_slot, /*explicit_t=*/1U);
+        if (last_row_at_row0_out != nullptr) {
+          *last_row_at_row0_out = true;
+        }
+        flush_pending_qsa_idx_proj(&e);
+        return;
+      }
+    }
     e.begin_stage("layer." + std::to_string(b.layer_index) + ".mlp");
     // Dual-model zero-requant MLP mix_a8 fusion:
     // - Qwen4-35B-A3B     (h=2048, f=512, shared_f=512, hc_count=4, hc_lowrank=256, 256x8 MoE, 30L GDN + 10L QSA)
