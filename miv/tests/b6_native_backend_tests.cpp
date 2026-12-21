@@ -11,6 +11,7 @@
 #include "omlx_m5/engine.h"
 #include "omlx_m5/metal.h"
 #include "../src/native_request_controls.h"
+#include "../src/prefill_command_cost.h"
 #include "../src/spec_controller.h"
 
 #include <bit>
@@ -656,6 +657,149 @@ void test_request_sampler_vocab_padding_masked(
   }
 }
 
+void test_prefill_command_cost_stage6a() {
+  using omlx::m5::CommandAttentionReach;
+  using omlx::m5::PrefillCommandCost;
+  using CutCause = PrefillCommandCost::CutCause;
+
+  const CommandAttentionReach q4_reach{
+      .full_attention_layers = 10U,
+      .window_tokens = 0U,
+      .dense_history_tokens = 2048U,
+      .selected_tokens = 2048U,
+      .block_tokens = 4U,
+      .include_indexer_pairs = true,
+  };
+  expect(PrefillCommandCost::kDefaultDecodeGapMs == 250.0 &&
+             PrefillCommandCost::kDefaultDecodeShare == 0.90,
+         "Stage 6A default decode gap/share mismatch");
+
+  // 1. Unmeasured cold start returns floor=512.
+  {
+    PrefillCommandCost model(q4_reach);
+    expect(!model.has_observations(), "fresh model must have no observations");
+    const auto cold = model.cut_rows(0U, 16384U, 4096U, 300.0, 512U);
+    expect(cold.rows == 512U && cold.cause == CutCause::UnmeasuredFloor,
+           "unmeasured cold start should return 512 UnmeasuredFloor, got " +
+               std::to_string(cold.rows));
+
+    // Sub-64 observations must be ignored.
+    model.observe(0U, 32U, 50.0);
+    expect(!model.has_observations(), "sub-64 observation must be ignored");
+  }
+
+  // 2. Online linear fit & 64-tok alignment (synthetic M5U-like Qwen4).
+  {
+    PrefillCommandCost model(q4_reach);
+    for (int i = 0; i < 12; ++i) {
+      const std::uint32_t rows = (i % 2 == 0) ? 512U : 4096U;
+      const double ms = 30.0 + 0.072 * double(rows);
+      model.observe(0U, rows, ms);
+    }
+    const auto c250 = model.cut_rows(0U, 16384U, 4096U, 250.0, 512U);
+    expect(c250.rows % 64U == 0U && c250.rows >= 2560U && c250.rows <= 3200U,
+           "expected 64-aligned cut in [2560, 3200] for gap=250ms, got " +
+               std::to_string(c250.rows));
+    const auto c300 = model.cut_rows(0U, 16384U, 4096U, 300.0, 512U);
+    expect(c300.rows % 64U == 0U && c300.rows > c250.rows && c300.rows <= 4096U,
+           "expected gap=300ms cut > gap=250ms cut and <= 4096, got " +
+               std::to_string(c300.rows));
+  }
+
+  // 2b. Slow hardware clamps to floor=512 (CutCause::Floor).
+  {
+    PrefillCommandCost slow(q4_reach);
+    for (int i = 0; i < 10; ++i) {
+      const std::uint32_t rows = (i % 2 == 0) ? 512U : 2048U;
+      slow.observe(0U, rows, 100.0 + 0.8 * double(rows));
+    }
+    const auto cslow = slow.cut_rows(0U, 16384U, 4096U, 300.0, 512U);
+    expect(cslow.rows == 512U && cslow.cause == CutCause::Floor,
+           "slow hardware should clamp to 512 Floor, got " +
+               std::to_string(cslow.rows));
+  }
+
+  // 3. Deep-context shrinking tracks indexer pairs across 0..200K.
+  {
+    PrefillCommandCost deep(q4_reach);
+    for (int i = 0; i < 20; ++i) {
+      const std::uint64_t pos = std::uint64_t(i % 4) * 65536ULL;
+      const std::uint32_t rows = (i % 2 == 0) ? 1024U : 3072U;
+      const std::uint64_t pairs =
+          omlx::m5::compute_prefill_attention_pairs(q4_reach, pos, rows);
+      const double ms = 25.0 + 0.065 * double(rows) + 1.2e-7 * double(pairs);
+      deep.observe(pos, rows, ms);
+    }
+    const auto near_cut = deep.cut_rows(0U, 16384U, 4096U, 250.0, 512U);
+    const auto far_cut = deep.cut_rows(196608U, 16384U, 4096U, 250.0, 512U);
+    expect(near_cut.rows % 64U == 0U && far_cut.rows % 64U == 0U &&
+               far_cut.rows >= 512U && far_cut.rows < near_cut.rows,
+           "deep-context cut should shrink below pos=0 cut: near=" +
+               std::to_string(near_cut.rows) +
+               " far=" + std::to_string(far_cut.rows));
+  }
+
+  // 4. Tail smoothing, <64 sliver avoidance, natural <64 prompt, unaligned pos.
+  {
+    PrefillCommandCost model(q4_reach);
+    for (int i = 0; i < 12; ++i) {
+      const std::uint32_t rows = (i % 2 == 0) ? 512U : 4096U;
+      model.observe(0U, rows, 30.0 + 0.072 * double(rows));
+    }
+    const auto base = model.cut_rows(0U, 16384U, 4096U, 250.0, 512U);
+    // Whole rest: 5% over unit and <= most.
+    const std::uint32_t rem_whole =
+        std::min<std::uint32_t>(4096U, base.rows + 128U);
+    const auto whole = model.cut_rows(0U, rem_whole, 4096U, 250.0, 512U);
+    expect(whole.rows == rem_whole && whole.cause == CutCause::Rest,
+           "expected whole rest within kWholeRest, got " +
+               std::to_string(whole.rows));
+
+    // Balanced half split: remaining = 3200 with fits ~3008 -> ~1600.
+    const auto half = model.cut_rows(0U, 3200U, 2048U, 250.0, 512U);
+    expect(half.cause == CutCause::HalfRest && half.rows == 1600U,
+           "expected balanced HalfRest=1600, got " +
+               std::to_string(half.rows));
+
+    // Avoid <64 trailing sliver when remaining > most.
+    const auto base_capped = model.cut_rows(0U, 16384U, 2048U, 250.0, 512U);
+    const std::uint32_t rem_sliver = base_capped.rows + 32U;
+    const auto nosliver =
+        model.cut_rows(0U, rem_sliver, base_capped.rows, 250.0, 512U);
+    expect(nosliver.rows % 64U == 0U && rem_sliver - nosliver.rows >= 64U,
+           "expected sliver trim leaving >=64 tail, got cut=" +
+               std::to_string(nosliver.rows) +
+               " rem=" + std::to_string(rem_sliver));
+
+    // Natural <64 prompt runs whole without inflating.
+    const auto tiny = model.cut_rows(0U, 40U, 4096U, 250.0, 512U);
+    expect(tiny.rows == 40U && tiny.cause == CutCause::Rest,
+           "natural <64 prompt must run whole");
+
+    // Unaligned pos=100 snaps non-final cut to 64-tok KV boundary.
+    const auto unal = model.cut_rows(100U, 16384U, 4096U, 250.0, 512U);
+    expect((100U + unal.rows) % 64U == 0U && unal.rows >= 64U,
+           "unaligned cut must land on 64-tok boundary, got " +
+               std::to_string(unal.rows));
+  }
+
+  // 5. Outlier spike resistance via kMostOverPrice=2.0.
+  {
+    PrefillCommandCost model(q4_reach);
+    for (int i = 0; i < 12; ++i) {
+      const std::uint32_t rows = (i % 2 == 0) ? 512U : 4096U;
+      model.observe(0U, rows, 30.0 + 0.072 * double(rows));
+    }
+    const auto before = model.cut_rows(0U, 16384U, 4096U, 250.0, 512U);
+    model.observe(0U, 3072U, 2500.0); // 10x stall spike
+    const auto after = model.cut_rows(0U, 16384U, 4096U, 250.0, 512U);
+    expect(after.rows >= 1536U && after.rows <= before.rows,
+           "outlier spike should be damped without collapsing to 512: before=" +
+               std::to_string(before.rows) +
+               " after=" + std::to_string(after.rows));
+  }
+}
+
 } // namespace
 
 int main(int argc, char **argv) {
@@ -665,6 +809,7 @@ int main(int argc, char **argv) {
           "usage: omlx_m5_b6_native_backend_tests TARGET_FIXTURES "
           "QWEN_METALLIB DRAFT_ARTIFACT DRAFT_CONFIG DFLASH_METALLIB");
     }
+    test_prefill_command_cost_stage6a();
     test_prompt_lookup_tree_fork();
     test_ar_native(argv[1], argv[2]);
     test_real_dflash(argv[1], argv[2]);

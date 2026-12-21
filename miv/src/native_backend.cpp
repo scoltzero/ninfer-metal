@@ -2,6 +2,7 @@
 #include "chunk_blend_cache.h"
 #include "native_backend.h"
 #include "nvme_kv_tier.h"
+#include "prefill_command_cost.h"
 #include "qwen4_verify_budget.h"
 #include "qwen_vision.h"
 #include "round_cost.h"
@@ -520,6 +521,57 @@ void log_uma_top_buffers(const char *label, const QwenForwardMemoryPlan &plan,
 [[nodiscard]] bool q4_s10_6d_dynamic_kv_slab_disabled() noexcept {
   const char *env = std::getenv("OMLX_M5_DISABLE_Q4_S10_6D_DYNAMIC_KV_SLAB");
   return env != nullptr && std::string_view(env) == "1";
+}
+
+// [MODEL:Qwen4-35B-A3B] Stage 6A (WI-S1) rollback & tuning toggles for
+// cost-model dynamic contended prefill chunking + 64-tok alignment.
+[[nodiscard]] bool q4_s10_cost_model_chunk_disabled() noexcept {
+  const char *env = std::getenv("OMLX_M5_DISABLE_Q4_S10_COST_MODEL_CHUNK");
+  return env != nullptr && std::string_view(env) == "1";
+}
+
+[[nodiscard]] double q4_s10_cost_chunk_gap_ms() noexcept {
+  const char *env = std::getenv("OMLX_M5_Q4_S10_COST_CHUNK_GAP_MS");
+  if (!env || env[0] == '\0') {
+    return PrefillCommandCost::kDefaultDecodeGapMs;
+  }
+  char *endp = nullptr;
+  const double parsed = std::strtod(env, &endp);
+  if (endp == env || !std::isfinite(parsed)) {
+    return PrefillCommandCost::kDefaultDecodeGapMs;
+  }
+  return std::clamp(parsed, 50.0, 2000.0);
+}
+
+[[nodiscard]] std::uint32_t q4_s10_cost_chunk_min_rows() noexcept {
+  const char *env = std::getenv("OMLX_M5_Q4_S10_COST_CHUNK_MIN_ROWS");
+  if (!env || env[0] == '\0') {
+    return PrefillCommandCost::kDefaultFloorRows;
+  }
+  char *endp = nullptr;
+  const unsigned long parsed = std::strtoul(env, &endp, 10);
+  if (endp == env || parsed == 0UL) {
+    return PrefillCommandCost::kDefaultFloorRows;
+  }
+  const std::uint32_t clamped = std::clamp<std::uint32_t>(
+      static_cast<std::uint32_t>(std::min<unsigned long>(parsed, 4096UL)),
+      PrefillCommandCost::kTileRows, 4096U);
+  return ((clamped + PrefillCommandCost::kTileRows - 1U) /
+          PrefillCommandCost::kTileRows) *
+         PrefillCommandCost::kTileRows;
+}
+
+[[nodiscard]] double q4_s10_cost_decode_share() noexcept {
+  const char *env = std::getenv("OMLX_M5_Q4_S10_COST_DECODE_SHARE");
+  if (!env || env[0] == '\0') {
+    return PrefillCommandCost::kDefaultDecodeShare;
+  }
+  char *endp = nullptr;
+  const double parsed = std::strtod(env, &endp);
+  if (endp == env || !std::isfinite(parsed)) {
+    return PrefillCommandCost::kDefaultDecodeShare;
+  }
+  return std::clamp(parsed, 0.0, 2.0);
 }
 
 bool trace_native_requests() noexcept {
@@ -1316,22 +1368,35 @@ struct ContendedPrefillScheduler {
   static constexpr double kTargetPrefillPauseMs = 45.0;
   static constexpr double kDecodeFloorTokPerMs = 0.010; // 10 tok/s/stream
   static constexpr std::uint32_t kMaxBypassSkips = 8;
+  static constexpr std::uint32_t kMaxCostBypassSkips = 32U;
 
   PriorityMode priority_mode = PriorityMode::Balanced;
   ModelChunkPolicy chunk_policy{};
+  bool cost_model_chunk_enabled = false;
+  double cost_target_gap_ms = PrefillCommandCost::kDefaultDecodeGapMs;
+  std::uint32_t cost_min_rows = PrefillCommandCost::kDefaultFloorRows;
+  double cost_decode_share = PrefillCommandCost::kDefaultDecodeShare;
+  PrefillCommandCost command_cost{};
   double ema_prefill_ms_per_tok = 0.045;
   double ema_decode_round_ms = 14.0;
   double ema_decode_tokens_per_step = 1.0;
   std::uint32_t decode_debt_rounds = 0;
+  double decode_debt_ms = 0.0;
   std::uint64_t prefill_round_cursor = 0;
   std::vector<std::uint32_t> bypass_skips;
   std::optional<std::size_t> progress_owner_slot;
 
-  explicit ContendedPrefillScheduler(std::size_t max_slots = 1,
-                                     std::uint32_t hidden_size = 5120,
-                                     PriorityMode mode = PriorityMode::Balanced,
-                                     ModelChunkPolicy policy = {})
+  explicit ContendedPrefillScheduler(
+      std::size_t max_slots = 1, std::uint32_t hidden_size = 5120,
+      PriorityMode mode = PriorityMode::Balanced, ModelChunkPolicy policy = {},
+      bool enable_cost_model = false, CommandAttentionReach reach = {},
+      double target_gap_ms = PrefillCommandCost::kDefaultDecodeGapMs,
+      std::uint32_t min_rows = PrefillCommandCost::kDefaultFloorRows,
+      double decode_share = PrefillCommandCost::kDefaultDecodeShare)
       : priority_mode(mode), chunk_policy(policy),
+        cost_model_chunk_enabled(enable_cost_model),
+        cost_target_gap_ms(target_gap_ms), cost_min_rows(min_rows),
+        cost_decode_share(decode_share), command_cost(reach),
         bypass_skips(std::max<std::size_t>(1, max_slots), 0u) {
     if (hidden_size < 1024) {
       ema_prefill_ms_per_tok = 0.01;
@@ -1339,12 +1404,42 @@ struct ContendedPrefillScheduler {
     }
   }
 
+  [[nodiscard]] bool cost_model_enabled() const noexcept {
+    return cost_model_chunk_enabled && priority_mode != PriorityMode::Prefill;
+  }
+
   [[nodiscard]] std::size_t calibrated_contended_budget(
       RequestPriority prio = RequestPriority::Normal,
-      std::size_t remaining_prefill = 0,
-      const SchedulerHint &hint = {}) const noexcept {
+      std::size_t remaining_prefill = 0, const SchedulerHint &hint = {},
+      std::size_t position = 0, std::size_t max_chunk_rows = 0) const noexcept {
     if (priority_mode == PriorityMode::Prefill) {
       return 0; // Prefill-first: no contended chunk cap.
+    }
+    if (cost_model_chunk_enabled && remaining_prefill > 0U) {
+      double gap = cost_target_gap_ms;
+      if (priority_mode == PriorityMode::Decode) {
+        gap *= 0.70;
+      }
+      if (prio == RequestPriority::Background) {
+        gap *= 0.80;
+      }
+      std::size_t most =
+          max_chunk_rows > 0U
+              ? std::min<std::size_t>(max_chunk_rows,
+                                      std::size_t(chunk_policy.uncontended_max))
+              : std::size_t(chunk_policy.uncontended_max);
+      if (hint.active_models > 1U && hint.max_prefill_chunk_tokens > 0U) {
+        most = std::min<std::size_t>(
+            most, std::max<std::size_t>(hint.max_prefill_chunk_tokens,
+                                         cost_min_rows));
+      }
+      const auto dec = command_cost.cut_rows(
+          static_cast<std::uint64_t>(position),
+          static_cast<std::uint32_t>(
+              std::min<std::size_t>(remaining_prefill, UINT32_MAX)),
+          static_cast<std::uint32_t>(std::max<std::size_t>(64U, most)), gap,
+          cost_min_rows);
+      return std::size_t(dec.rows);
     }
     std::uint32_t budget =
         (prio == RequestPriority::Interactive && remaining_prefill > 0 &&
@@ -1366,13 +1461,37 @@ struct ContendedPrefillScheduler {
 
   void observe_prefill_chunk(
       std::size_t tokens, double ms, bool had_active_decodes,
-      RequestPriority prio = RequestPriority::Normal) noexcept {
+      RequestPriority prio = RequestPriority::Normal,
+      std::size_t start_position = 0) noexcept {
     if (tokens > 0 && ms > 0.01 && std::isfinite(ms)) {
       const double per_tok = ms / double(tokens);
       ema_prefill_ms_per_tok = 0.75 * ema_prefill_ms_per_tok + 0.25 * per_tok;
+      if (cost_model_chunk_enabled && tokens >= PrefillCommandCost::kTileRows) {
+        command_cost.observe(static_cast<std::uint64_t>(start_position),
+                             static_cast<std::uint32_t>(tokens), ms);
+      }
     }
     if (priority_mode == PriorityMode::Prefill) {
       decode_debt_rounds = 0;
+      decode_debt_ms = 0.0;
+      return;
+    }
+    if (cost_model_chunk_enabled) {
+      if (had_active_decodes && ms > 0.01 && std::isfinite(ms)) {
+        double share = cost_decode_share;
+        if (prio == RequestPriority::Background) {
+          share *= 1.35;
+        } else if (prio == RequestPriority::Interactive) {
+          share *= 0.65;
+        }
+        if (priority_mode == PriorityMode::Decode) {
+          share *= 1.35;
+        }
+        const double credit_ms = std::min(ms, 2.0 * cost_target_gap_ms);
+        const double max_debt_ms =
+            std::max(cost_target_gap_ms, 2.5 * cost_target_gap_ms * share);
+        decode_debt_ms = std::min(max_debt_ms, decode_debt_ms + credit_ms * share);
+      }
       return;
     }
     if (had_active_decodes && ms > 0.01 && std::isfinite(ms)) {
@@ -1393,7 +1512,8 @@ struct ContendedPrefillScheduler {
   }
 
   void observe_decode_round(double avg_tokens_per_stream,
-                            double decode_round_ms = 0.0) noexcept {
+                            double decode_round_ms = 0.0,
+                            double decode_wall_ms = 0.0) noexcept {
     if (avg_tokens_per_step_valid(avg_tokens_per_stream)) {
       ema_decode_tokens_per_step =
           0.80 * ema_decode_tokens_per_step + 0.20 * avg_tokens_per_stream;
@@ -1404,10 +1524,40 @@ struct ContendedPrefillScheduler {
     }
     if (decode_debt_rounds > 0)
       --decode_debt_rounds;
+    if (cost_model_chunk_enabled) {
+      const double wall =
+          (decode_wall_ms > 0.05 && std::isfinite(decode_wall_ms))
+              ? decode_wall_ms
+              : ((decode_round_ms > 0.05 && std::isfinite(decode_round_ms))
+                     ? decode_round_ms
+                     : ema_decode_round_ms);
+      decode_debt_ms = std::max(0.0, decode_debt_ms - wall);
+    }
   }
 
   [[nodiscard]] bool should_defer_prefill(std::size_t slot) noexcept {
     if (priority_mode == PriorityMode::Prefill) {
+      if (slot < bypass_skips.size())
+        bypass_skips[slot] = 0;
+      return false;
+    }
+    if (cost_model_chunk_enabled) {
+      if (slot < bypass_skips.size() &&
+          bypass_skips[slot] >= kMaxCostBypassSkips) {
+        bypass_skips[slot] = 0;
+        decode_debt_ms = 0.0;
+        return false; // Starvation cap reached: service prefill now.
+      }
+      if (progress_owner_slot.has_value() && *progress_owner_slot != slot) {
+        if (slot < bypass_skips.size())
+          ++bypass_skips[slot];
+        return true;
+      }
+      if (decode_debt_ms > 0.0) {
+        if (slot < bypass_skips.size())
+          ++bypass_skips[slot];
+        return true;
+      }
       if (slot < bypass_skips.size())
         bypass_skips[slot] = 0;
       return false;
@@ -4260,9 +4410,37 @@ public:
             ? std::min<std::uint32_t>(primary_ws_rows,
                                       configured_prefill_chunk_size)
             : primary_ws_rows);
+    // [MODEL:Qwen4-35B-A3B] Stage 6A (WI-S1): Cost-model dynamic contended
+    // prefill chunking + 64-tok alignment.
+    const bool is_q4_35b_cost = config.is_qwen4_exp &&
+                                config.hidden_size == 2048 &&
+                                config.num_experts == 256;
+    const bool enable_cost_chunk =
+        is_q4_35b_cost && !q4_s10_cost_model_chunk_disabled();
+    const CommandAttentionReach cost_reach{
+        .full_attention_layers =
+            static_cast<std::uint32_t>(config.full_attention_layers()),
+        .window_tokens = 0U,
+        .dense_history_tokens =
+            (config.is_qwen4_exp && config.indexer_budget > 0)
+                ? static_cast<std::uint32_t>(config.indexer_budget)
+                : 0U,
+        .selected_tokens =
+            (config.is_qwen4_exp && config.indexer_budget > 0)
+                ? static_cast<std::uint32_t>(config.indexer_budget)
+                : 0U,
+        .block_tokens =
+            (config.is_qwen4_exp && config.indexer_compress_ratio > 0)
+                ? static_cast<std::uint32_t>(config.indexer_compress_ratio)
+                : 4U,
+        .include_indexer_pairs =
+            (config.is_qwen4_exp && config.indexer_budget > 0),
+    };
     scheduler = ContendedPrefillScheduler(
         std::size_t(options.max_concurrency),
-        std::uint32_t(config.hidden_size), priority_mode, chunk_policy);
+        std::uint32_t(config.hidden_size), priority_mode, chunk_policy,
+        enable_cost_chunk, cost_reach, q4_s10_cost_chunk_gap_ms(),
+        q4_s10_cost_chunk_min_rows(), q4_s10_cost_decode_share());
 
     if (gpu_arbiter != nullptr) {
       const std::uint64_t resident_w =
@@ -11208,7 +11386,7 @@ public:
         arb_lease.record_gpu_ms(pf_ms);
         owner_.scheduler.observe_prefill_chunk(consumed, pf_ms,
                                                had_active_decodes,
-                                               request_.priority);
+                                               request_.priority, offset_);
         const std::size_t prev_offset = offset_;
         offset_ = prompt_.size();
         on_prefill_chunk(
@@ -11246,13 +11424,23 @@ public:
               ? std::size_t(uncontended_cap)
               : std::min<std::size_t>(contended_cap,
                                       std::size_t(uncontended_cap));
+      const bool cost_model_contended_active =
+          use_contended && owner_.scheduler.cost_model_enabled() &&
+          contended_cap > 0U;
       auto count =
           !use_contended
               ? prefill_next_uncontended_chunk(offset_, prompt_.size(),
                                                pf_contract, uncontended_cap)
-              : prefill_next_contended_chunk(offset_, prompt_.size(),
-                                             pf_contract,
-                                             effective_contended_cap);
+              : (cost_model_contended_active
+                     ? std::min<std::size_t>(prompt_.size() - offset_,
+                                             effective_contended_cap)
+                     : prefill_next_contended_chunk(offset_, prompt_.size(),
+                                                    pf_contract,
+                                                    effective_contended_cap));
+      if (cost_model_contended_active && offset_ + count < prompt_.size() &&
+          count > 64U && (count % 64U) != 0U) {
+        count = (count / 64U) * 64U;
+      }
       if (count > std::size_t(primary_ws_rows)) {
         count = std::size_t(primary_ws_rows);
       }
@@ -11286,6 +11474,7 @@ public:
       // uncached benchmarks / runs do not split >=2048 prompts into 512 chunks
       // (applies identically to Qwen4-35B-A3B and Qwen3.8-Flash-Next).
       if (owner_.prefix_cache.enabled() && !skip_initial_512_split &&
+          !cost_model_contended_active &&
           offset_ < matched_tokens_ + 1024U &&
           prompt_.size() > matched_tokens_ &&
           prompt_.size() - matched_tokens_ >= 2048U && count > 512U) {
@@ -11705,7 +11894,7 @@ public:
               : pf_wall;
       arb_lease.record_gpu_ms(pf_ms);
       owner_.scheduler.observe_prefill_chunk(count, pf_ms, had_active_decodes,
-                                             request_.priority);
+                                             request_.priority, offset_);
       offset_ += count;
       on_prefill_chunk(chunk_span,
                        /*is_last_chunk=*/(offset_ == prompt_.size()),
@@ -11714,7 +11903,10 @@ public:
       std::scoped_lock lock(backend_.stats_mutex_);
       auto &stats = backend_.backend_stats_;
       ++stats.ar_steps;
-      if (count < canonical)
+      if (count < canonical ||
+          (cost_model_contended_active &&
+           count < std::min<std::size_t>(prompt_.size() - (offset_ - count),
+                                         std::size_t(uncontended_cap))))
         ++stats.contended_prefill_chunks;
       stats.actual_t = stats.actual_m = step_.tokens;
       stats.actual_k = 0;
@@ -11789,7 +11981,8 @@ public:
         offset_ < prompt_.size() ? (prompt_.size() - offset_) : 0U;
     const std::size_t cap =
         ext_contended ? owner_.scheduler.calibrated_contended_budget(
-                            request_.priority, rem, hint)
+                            request_.priority, rem, hint, offset_,
+                            effective_uncontended_prefill_cap())
                       : 0U;
     if (!phase_timing::enabled())
       return advance_contended(cap, ext_contended);
@@ -12047,9 +12240,9 @@ private:
         done.submission.timing.gpu_ms > 0.0
             ? (done.submission.timing.gpu_ms + mtp_done.timing.gpu_ms)
             : (done.submission.timing.wall_ms + mtp_done.timing.wall_ms);
-    owner_.scheduler.observe_prefill_chunk(done.tokens, pf_ms,
-                                           had_active_decodes,
-                                           request_.priority);
+    owner_.scheduler.observe_prefill_chunk(
+        done.tokens, pf_ms, had_active_decodes, request_.priority,
+        offset_ >= done.tokens ? (offset_ - done.tokens) : 0U);
     std::scoped_lock lock(backend_.stats_mutex_);
     auto &stats = backend_.backend_stats_;
     stats.short_matrix_calls += done.short_matrix_calls;
@@ -16390,7 +16583,8 @@ NativeBackend::advance_batch(std::span<BackendTask *const> tasks,
               fwd_gpu_share > 0.0 ? (fwd_gpu_share + mtp_prime_ms[k])
                                   : pf_wall_share;
           owner.scheduler.observe_prefill_chunk(g.rem, pf_ms, false,
-                                                g.task->request_.priority);
+                                                g.task->request_.priority,
+                                                g.old_offset);
         }
 
         {
@@ -16703,7 +16897,8 @@ NativeBackend::advance_batch(std::span<BackendTask *const> tasks,
         std::size_t pf_cap =
             prefill_contended
                 ? owner.scheduler.calibrated_contended_budget(
-                      task->request_.priority, rem, sched_hint)
+                      task->request_.priority, rem, sched_hint, task->offset_,
+                      task->effective_uncontended_prefill_cap())
                 : 0U;
         bool task_contended = prefill_contended;
         if (!cancelled && !was_decode &&
@@ -18219,7 +18414,8 @@ NativeBackend::advance_batch(std::span<BackendTask *const> tasks,
               double(decode_streams_in_batch);
           owner.scheduler.observe_decode_round(
               avg_tok_per_stream,
-              batch_gpu_ms_total > 0.0 ? batch_gpu_ms_total : batch_wall_ms);
+              batch_gpu_ms_total > 0.0 ? batch_gpu_ms_total : batch_wall_ms,
+              batch_wall_ms);
         }
 
         std::scoped_lock lock(stats_mutex_);
@@ -18322,7 +18518,8 @@ NativeBackend::advance_batch(std::span<BackendTask *const> tasks,
     std::size_t pf_cap =
         prefill_contended
             ? owner.scheduler.calibrated_contended_budget(
-                  task->request_.priority, rem, sched_hint)
+                  task->request_.priority, rem, sched_hint, task->offset_,
+                  task->effective_uncontended_prefill_cap())
             : 0U;
     bool task_contended = prefill_contended;
     if (!cancelled && !was_decode &&
