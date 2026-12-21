@@ -138,6 +138,35 @@ public:
     return grammar_ != nullptr && grammar_->is_terminated();
   }
 
+  // [MODEL:Qwen4-35B-A3B] Stage 5B (WI-D4): Collect up to `max_tokens`
+  // consecutive deterministic tokens locked by ThinkingBudget or GrammarConstraint.
+  std::size_t collect_forced_chain(
+      std::size_t max_tokens, std::uint32_t vocab_size,
+      std::vector<std::uint32_t> &out_tokens) const {
+    out_tokens.clear();
+    if (max_tokens == 0U) {
+      return 0U;
+    }
+    if (forced_token().has_value()) {
+      out_tokens.reserve(max_tokens);
+      auto trial = *this;
+      for (std::size_t i = 0U; i < max_tokens; ++i) {
+        const auto ft = trial.forced_token();
+        if (!ft.has_value() || (vocab_size > 0U && *ft >= vocab_size)) {
+          break;
+        }
+        out_tokens.push_back(*ft);
+        trial.accept(static_cast<std::int32_t>(*ft));
+      }
+      return out_tokens.size();
+    }
+    if (grammar_ != nullptr && !grammar_->is_terminated() &&
+        grammar_->is_active()) {
+      return grammar_->compute_forced_tokens(max_tokens, vocab_size, out_tokens);
+    }
+    return 0U;
+  }
+
   [[nodiscard]] std::uint32_t prepare_grammar_bitmasks(
       std::span<const std::int32_t> draft_tokens,
       std::vector<std::uint32_t> &out_words,
@@ -327,7 +356,7 @@ public:
             bitmask_words.first(std::size_t(width) * mask_words_per_row)));
       } else {
         std::vector<std::uint32_t> padded(
-            std::size_t(width) * mask_words_per_row_, 0xFFFFFFFFU);
+            std::size_t(width) * mask_words_per_row_, 0U);
         for (std::uint32_t r = 0; r < width; ++r) {
           std::memcpy(padded.data() + std::size_t(r) * mask_words_per_row_,
                       bitmask_words.data() + std::size_t(r) * mask_words_per_row,
@@ -385,8 +414,15 @@ public:
           mask_words_per_row * sizeof(std::uint32_t) > bitmasks_->size()) {
         throw std::logic_error("cached request grammar bitmask staging invalid");
       }
-      bitmasks_->write(
-          std::as_bytes(bitmask_words.first(mask_words_per_row)));
+      if (mask_words_per_row == mask_words_per_row_) {
+        bitmasks_->write(
+            std::as_bytes(bitmask_words.first(mask_words_per_row)));
+      } else {
+        std::vector<std::uint32_t> padded(mask_words_per_row_, 0U);
+        std::memcpy(padded.data(), bitmask_words.data(),
+                    mask_words_per_row * sizeof(std::uint32_t));
+        bitmasks_->write(std::as_bytes(std::span<const std::uint32_t>(padded)));
+      }
       auto &mask_k = bitmask_kernels_.front();
       if (!mask_k)
         mask_k.emplace(make_bitmask(1));

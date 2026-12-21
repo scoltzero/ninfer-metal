@@ -494,6 +494,13 @@ void log_uma_top_buffers(const char *label, const QwenForwardMemoryPlan &plan,
   return env != nullptr && std::string_view(env) == "1";
 }
 
+// [MODEL:Qwen4-35B-A3B] Stage 5B (WI-D4) rollback toggle: disable skipping
+// DFlash2 draft scoring and grammar forced-token injection on deterministic chains.
+[[nodiscard]] bool q4_s10_grammar_skip_draft_disabled() noexcept {
+  const char *env = std::getenv("OMLX_M5_DISABLE_Q4_S10_GRAMMAR_SKIP_DRAFT");
+  return env != nullptr && std::string_view(env) == "1";
+}
+
 // [MODEL:Qwen4-35B-A3B] Stage 6D-A rollback toggle: disable lazy initialization
 // of secondary slots 1..N-1 (eagerly materialize all slots at model load).
 [[nodiscard]] bool q4_s10_6d_lazy_slots_disabled() noexcept {
@@ -10499,6 +10506,7 @@ public:
       return handle_soft_stop();
     pending_input_.clear();
     pending_mtp_probe_ = false;
+    pending_forced_draft_skip_ = false;
     pending_mtp_heterogeneous_ = heterogeneous_mtp;
     pending_prefill_ = offset_ < prompt_.size();
     pending_was_first_chunk_ = pending_prefill_ && (offset_ == 0);
@@ -10620,6 +10628,51 @@ public:
                             pending_proposal_.selection.tokens.end());
     } else if (pending_verify_) {
       const auto query = make_spec_query();
+      // [MODEL:Qwen4-35B-A3B] Stage 5B (WI-D4): Skip DFlash2 draft on deterministic
+      // grammar / ThinkingBudget forced chains when cost-aware gate approves
+      // (length >= 2, clamped to 7 for sampler).
+      std::vector<std::uint32_t> forced_chain;
+      bool grammar_forced_queried = false;
+      bool is_thinking_forced = false;
+      if (!q4_s10_grammar_skip_draft_disabled() &&
+          owner_.sampling_contract == SamplingContract::PositionCoupledV1 &&
+          controls_.has_value() && query.max_k >= 2U) {
+        is_thinking_forced = controls_->forced_token().has_value();
+        if (is_thinking_forced || controls_->is_grammar_active()) {
+          grammar_forced_queried = !is_thinking_forced;
+          controls_->collect_forced_chain(
+              std::min<std::uint32_t>(query.max_k, 7U),
+              std::uint32_t(owner_.config.vocab_size), forced_chain);
+        }
+      }
+      if (forced_chain.size() >= 2U &&
+          owner_.spec_controller.should_skip_draft_for_forced_chain(
+              query, static_cast<std::uint32_t>(forced_chain.size()),
+              is_thinking_forced)) {
+        pending_forced_draft_skip_ = true;
+        pending_max_k_ = query.max_k;
+        pending_k_ = static_cast<std::uint32_t>(forced_chain.size());
+        pending_cost_ = std::make_unique<RoundCostRecorder>(
+            backend_.backend_stats_, backend_.stats_mutex_, pending_k_);
+        pending_proposal_ = {};
+        pending_proposal_.selection.tokens.reserve(forced_chain.size());
+        pending_proposal_.selection.steps.reserve(forced_chain.size());
+        for (const auto ft : forced_chain) {
+          pending_proposal_.selection.tokens.push_back(std::int32_t(ft));
+          pending_proposal_.selection.steps.push_back(
+              SelectorStep{.token = std::int32_t(ft)});
+        }
+        {
+          std::scoped_lock lock(backend_.stats_mutex_);
+          ++backend_.backend_stats_.spec_forced_draft_skip_rounds;
+          backend_.backend_stats_.spec_forced_draft_skip_tokens += pending_k_;
+        }
+        pending_input_.push_back(anchor_);
+        pending_input_.insert(pending_input_.end(),
+                              pending_proposal_.selection.tokens.begin(),
+                              pending_proposal_.selection.tokens.end());
+        return std::nullopt;
+      }
       const SpecSlotDecision decision =
           use_verify_parity_t1()
               ? SpecSlotDecision{.k = query.max_k}
@@ -10657,7 +10710,8 @@ public:
                   dflash_vocab_tier());
             });
       }
-      inject_forced_draft_tokens(pending_proposal_);
+      inject_forced_draft_tokens(pending_proposal_, forced_chain,
+                                 grammar_forced_queried);
       pending_input_.push_back(anchor_);
       pending_input_.insert(pending_input_.end(),
                             pending_proposal_.selection.tokens.begin(),
@@ -10666,31 +10720,65 @@ public:
     return std::nullopt;
   }
 
-  void inject_forced_draft_tokens(DFlash2DraftResult &proposal) const {
+  void inject_forced_draft_tokens(
+      DFlash2DraftResult &proposal,
+      std::span<const std::uint32_t> precollected_grammar_forced = {},
+      bool grammar_already_queried = false) const {
     static const bool disabled = []() noexcept {
       const char *v = std::getenv("OMLX_M5_DISABLE_Q27B_S9_FORCED_DRAFT");
       return v != nullptr && std::string_view(v) == "1";
     }();
-    if (disabled || !controls_ || proposal.selection.tokens.empty() ||
-        !controls_->needs_intervention_within(
-            proposal.selection.tokens.size() + 1U)) {
+    if (!controls_ || proposal.selection.tokens.empty()) {
       return;
     }
-    auto trial = *controls_;
-    for (std::size_t i = 0; i < proposal.selection.tokens.size(); ++i) {
-      if (const auto forced = trial.forced_token()) {
-        proposal.selection.tokens[i] = *forced;
+    bool thinking_forced = false;
+    if (!disabled &&
+        controls_->needs_intervention_within(
+            proposal.selection.tokens.size() + 1U)) {
+      auto trial = *controls_;
+      for (std::size_t i = 0; i < proposal.selection.tokens.size(); ++i) {
+        if (const auto forced = trial.forced_token()) {
+          thinking_forced = true;
+          proposal.selection.tokens[i] = *forced;
+          if (i < proposal.selection.steps.size()) {
+            proposal.selection.steps[i].token = std::int32_t(*forced);
+            if (!proposal.selection.steps[i].candidate_ids.empty()) {
+              proposal.selection.steps[i].candidate_ids = {
+                  std::int32_t(*forced)};
+              proposal.selection.steps[i].probabilities = {1.0F};
+            }
+          }
+          trial.accept(std::int32_t(*forced));
+        } else {
+          trial.accept(std::int32_t(proposal.selection.tokens[i]));
+        }
+      }
+    }
+    // [MODEL:Qwen4-35B-A3B] Stage 5B (WI-D4): Inject deterministic grammar
+    // forced-token prefix on non-skip rounds (e.g., m == 1 or below skip gate).
+    if (!thinking_forced && !q4_s10_grammar_skip_draft_disabled() &&
+        owner_.sampling_contract == SamplingContract::PositionCoupledV1 &&
+        controls_->is_grammar_active() && !controls_->is_grammar_terminated()) {
+      std::vector<std::uint32_t> gforced;
+      std::span<const std::uint32_t> src = precollected_grammar_forced;
+      if (!grammar_already_queried) {
+        controls_->collect_forced_chain(
+            proposal.selection.tokens.size(),
+            std::uint32_t(owner_.config.vocab_size), gforced);
+        src = gforced;
+      }
+      const std::size_t n =
+          std::min(src.size(), proposal.selection.tokens.size());
+      for (std::size_t i = 0U; i < n; ++i) {
+        const auto ft = src[i];
+        proposal.selection.tokens[i] = ft;
         if (i < proposal.selection.steps.size()) {
-          proposal.selection.steps[i].token = std::int32_t(*forced);
+          proposal.selection.steps[i].token = std::int32_t(ft);
           if (!proposal.selection.steps[i].candidate_ids.empty()) {
-            proposal.selection.steps[i].candidate_ids = {
-                std::int32_t(*forced)};
+            proposal.selection.steps[i].candidate_ids = {std::int32_t(ft)};
             proposal.selection.steps[i].probabilities = {1.0F};
           }
         }
-        trial.accept(std::int32_t(*forced));
-      } else {
-        trial.accept(std::int32_t(proposal.selection.tokens[i]));
       }
     }
   }
@@ -10778,7 +10866,8 @@ public:
       std::scoped_lock lock(backend_.stats_mutex_);
       auto &stats = backend_.backend_stats_;
       ++stats.spec_rounds;
-      if (!pending_mtp_verify_ && draft() != nullptr) {
+      if (!pending_mtp_verify_ && !pending_forced_draft_skip_ &&
+          draft() != nullptr) {
         if (is_using_v2_draft()) {
           ++stats.spec_draft_v2_rounds;
         } else {
@@ -10913,7 +11002,8 @@ public:
     }
     const bool other_timed =
         pc.verify_gpu_ms > 0.0 && pc.selector_timed &&
-        (!pending_k_ || pending_proposal_.submission.timing.gpu_ms > 0.0);
+        (!pending_k_ || pending_forced_draft_skip_ ||
+         pending_proposal_.submission.timing.gpu_ms > 0.0);
     double commit_est_gpu_ms = 0.0;
     if (async_committed) {
       in_flight_commit_ = InFlightCommit{
@@ -10966,7 +11056,7 @@ public:
                       cycle_gpu_ms > 0.0 ? cycle_gpu_ms : cycle_wall_ms,
                       unclipped, batch_slots, pending_mtp_heterogeneous_);
       }
-    } else {
+    } else if (!pending_forced_draft_skip_) {
       // [MODEL:Qwen3.8-Flash-Next] Align packed DFlash2 draft slot slope (0.15) with SpecController.
       const double draft_slope =
           (is_qwen38_flash_next() && draft() != nullptr) ? 0.15 : 0.35;
@@ -13916,10 +14006,38 @@ private:
     }
     const double pt_ctl0 = pt_on ? phase_timing::now_us() : 0.0;
     const auto spec_query = make_spec_query();
-    const auto decision =
-        use_verify_parity_t1()
-            ? SpecSlotDecision{.k = spec_query.max_k}
-            : owner_.spec_controller.select_single_depth(spec_query);
+    // [MODEL:Qwen4-35B-A3B] Stage 5B (WI-D4): Skip 5L DFlash2 + lm_head when
+    // GrammarConstraint or ThinkingBudget locks a deterministic chain (m >= 2)
+    // and the cost-aware gate approves.
+    bool forced_chain_skipped_draft = false;
+    bool grammar_forced_queried = false;
+    std::vector<std::uint32_t> forced_chain;
+    if (!q4_s10_grammar_skip_draft_disabled() &&
+        owner_.sampling_contract == SamplingContract::PositionCoupledV1 &&
+        controls_.has_value() && spec_query.max_k >= 2U) {
+      const bool is_thinking_forced = controls_->forced_token().has_value();
+      if (is_thinking_forced || controls_->is_grammar_active()) {
+        grammar_forced_queried = !is_thinking_forced;
+        controls_->collect_forced_chain(
+            std::min<std::uint32_t>(spec_query.max_k, 7U),
+            std::uint32_t(owner_.config.vocab_size), forced_chain);
+        if (forced_chain.size() >= 2U &&
+            owner_.spec_controller.should_skip_draft_for_forced_chain(
+                spec_query, static_cast<std::uint32_t>(forced_chain.size()),
+                is_thinking_forced)) {
+          forced_chain_skipped_draft = true;
+        }
+      }
+    }
+    SpecSlotDecision decision{};
+    if (forced_chain_skipped_draft) {
+      decision.k = static_cast<std::uint32_t>(forced_chain.size());
+    } else {
+      decision =
+          use_verify_parity_t1()
+              ? SpecSlotDecision{.k = spec_query.max_k}
+              : owner_.spec_controller.select_single_depth(spec_query);
+    }
     const auto k = decision.k;
     if (pt_on) {
       pt_.add(phase_timing::sp_controller, phase_timing::now_us() - pt_ctl0);
@@ -13944,6 +14062,19 @@ private:
     bool chained_done = false;
     bool pipelined_vs = false;
     double chained_total_batch_ms = 0.0;
+    if (forced_chain_skipped_draft) {
+      proposal.selection.tokens.reserve(forced_chain.size());
+      proposal.selection.steps.reserve(forced_chain.size());
+      for (const auto ft : forced_chain) {
+        proposal.selection.tokens.push_back(std::int32_t(ft));
+        proposal.selection.steps.push_back(
+            SelectorStep{.token = std::int32_t(ft)});
+      }
+      have_proposal = true;
+      std::scoped_lock lock(backend_.stats_mutex_);
+      ++backend_.backend_stats_.spec_forced_draft_skip_rounds;
+      backend_.backend_stats_.spec_forced_draft_skip_tokens += k;
+    }
 
     const bool tokens_only = k ? dflash_tokens_only() : false;
     const bool has_controls =
@@ -13955,6 +14086,7 @@ private:
     const bool ple_async_chain =
         ple_staging_needed && !owner_.disable_ple_async_chain;
     const bool can_chain_spec =
+        !forced_chain_skipped_draft &&
         owner_.active_occupied_count() == 1U && k > 0U && !cpu_sel &&
         !has_controls && (!ple_staging_needed || ple_async_chain) &&
         verifier() != nullptr && verifier()->can_enqueue_select(true) &&
@@ -14226,12 +14358,15 @@ private:
                 phase_timing::now_us() - pt_flush0);
       }
     }
-    inject_forced_draft_tokens(proposal);
+    if (!forced_chain_skipped_draft) {
+      inject_forced_draft_tokens(proposal, forced_chain,
+                                 grammar_forced_queried);
+    }
     std::vector<std::uint32_t> input{anchor_};
     input.insert(input.end(), proposal.selection.tokens.begin(),
                  proposal.selection.tokens.end());
     if (!chained_done) {
-      if (deferred_commit_icb_ != nullptr) {
+      if (deferred_commit_icb_ != nullptr || forced_chain_skipped_draft) {
         flush_in_flight_commit();
       }
       const double pt_ver0 = pt_on ? phase_timing::now_us() : 0.0;
@@ -14263,7 +14398,8 @@ private:
       std::scoped_lock lock(backend_.stats_mutex_);
       auto &stats = backend_.backend_stats_;
       ++stats.spec_rounds;
-      if (owner_.slot_speculative && draft() != nullptr) {
+      if (!forced_chain_skipped_draft && owner_.slot_speculative &&
+          draft() != nullptr) {
         if (is_using_v2_draft()) {
           ++stats.spec_draft_v2_rounds;
         } else {
@@ -14354,7 +14490,8 @@ private:
         (produced_ + count >= std::uint32_t(request_.max_new_tokens));
     const bool other_timed =
         step_.submission.timing.gpu_ms > 0 && selector_timed &&
-        (!k || proposal.submission.timing.gpu_ms > 0);
+        (!k || forced_chain_skipped_draft ||
+         proposal.submission.timing.gpu_ms > 0);
     const bool need_kv_evict_sync =
         owner_.kv_accel_resolution.p1_actkv_enabled &&
         program().kv_page_pool() != nullptr &&
@@ -14441,12 +14578,14 @@ private:
         chained_done
             ? std::max(0.1, chained_total_batch_ms - obs_draft_ms)
             : cost.phase_ms(RoundCostRecorder::verify);
-    owner_.spec_controller.observe_round(
-        slot_, k, std::uint32_t(verified.accepted_proposals), unclipped,
-        obs_draft_ms, obs_verify_ms,
-        cost.phase_ms(RoundCostRecorder::sampling) +
-            cost.phase_ms(RoundCostRecorder::replay),
-        std::uint32_t(input.size()), proposal.context_rows_projected > 16U);
+    if (!forced_chain_skipped_draft) {
+      owner_.spec_controller.observe_round(
+          slot_, k, std::uint32_t(verified.accepted_proposals), unclipped,
+          obs_draft_ms, obs_verify_ms,
+          cost.phase_ms(RoundCostRecorder::sampling) +
+              cost.phase_ms(RoundCostRecorder::replay),
+          std::uint32_t(input.size()), proposal.context_rows_projected > 16U);
+    }
 
     if (is_hard_aborted()) {
       drain_in_flight_commit();
@@ -14990,6 +15129,7 @@ private:
   bool pending_prefill_ = false, pending_was_first_chunk_ = false,
        pending_verify_ = false, pending_mtp_verify_ = false,
        pending_mtp_probe_ = false, pending_mtp_heterogeneous_ = false,
+       pending_forced_draft_skip_ = false,
        needs_anchor_resample_ = false,
        mtp_primed_ = false, mtp_exited_ = false, matched_pinned_prefix_ = false,
        restored_pinned_prefix_ = false,
@@ -18354,6 +18494,10 @@ void NativeBackend::populate_stats(StatsReport &stats) const {
   stats.spec_search_probe_rounds = backend_stats_.spec_search_probe_rounds;
   stats.spec_ple_async_chain_rounds =
       backend_stats_.spec_ple_async_chain_rounds;
+  stats.spec_forced_draft_skip_rounds =
+      backend_stats_.spec_forced_draft_skip_rounds;
+  stats.spec_forced_draft_skip_tokens =
+      backend_stats_.spec_forced_draft_skip_tokens;
   stats.prefix_shared_hits = backend_stats_.prefix_shared_hits;
   stats.prefix_pinned_entries = backend_stats_.prefix_pinned_entries;
   stats.contended_prefill_chunks = backend_stats_.contended_prefill_chunks;

@@ -13,7 +13,10 @@ use std::{
 
 use base64::Engine as _;
 use smg::{
-    constrained_decoding::{build_parser_factory_from_token_bytes, new_sglang_constraint_matcher, Matcher, ParserFactory},
+    constrained_decoding::{
+        build_parser_factory_from_token_bytes, new_sglang_constraint_matcher,
+        toktrie::TokTrie, Matcher, ParserFactory,
+    },
     smg_grpc_client::sglang_proto::sampling_params::Constraint,
 };
 
@@ -22,9 +25,12 @@ use crate::{
     inference::MESSAGES_PATH,
 };
 
+type BpeEncoder = Arc<dyn Fn(&str) -> Option<Vec<i32>> + Send + Sync>;
+
 /// Per-model llguidance tokenizer environment, built once from the C++ vocab.
 pub struct GrammarEnv {
     factory: ParserFactory,
+    encoder: Option<BpeEncoder>,
     mask_words: usize,
     eos_ids: Vec<u32>,
     think_starts: Vec<u32>,
@@ -38,7 +44,7 @@ fn is_ascii_ws_only(bytes: &[u8]) -> bool {
 }
 
 impl GrammarEnv {
-    fn build(bridge: &Bridge, model_id: &str) -> Result<Self, String> {
+    fn build(bridge: &Arc<Bridge>, model_id: &str) -> Result<Self, String> {
         let vocab = bridge
             .export_model_vocab(model_id)
             .ok_or_else(|| format!("cannot export vocabulary for model '{model_id}'"))?;
@@ -97,8 +103,13 @@ impl GrammarEnv {
         let primary_eos = eos_ids.first().copied().unwrap_or(n.saturating_sub(1));
         let factory = build_parser_factory_from_token_bytes(words, n, primary_eos)
             .map_err(|e| format!("llguidance init failed for '{model_id}': {e}"))?;
+        let enc_bridge = bridge.clone();
+        let enc_model = model_id.to_string();
+        let encoder: BpeEncoder =
+            Arc::new(move |text: &str| enc_bridge.encode_text(&enc_model, text, false));
         Ok(Self {
             factory,
+            encoder: Some(encoder),
             mask_words,
             eos_ids,
             think_starts,
@@ -131,7 +142,7 @@ pub struct GrammarEnvCache {
 }
 
 impl GrammarEnvCache {
-    pub fn get_or_build(&self, bridge: &Bridge, model_id: &str) -> Result<Arc<GrammarEnv>, String> {
+    pub fn get_or_build(&self, bridge: &Arc<Bridge>, model_id: &str) -> Result<Arc<GrammarEnv>, String> {
         if let Some(env) = self.envs.read().ok().and_then(|g| g.get(model_id).cloned()) {
             return Ok(env);
         }
@@ -215,6 +226,7 @@ impl LlgConstraint {
             fill_lookahead_bitmasks: Some(cb_fill_lookahead_bitmasks),
             accept_committed: Some(cb_accept_committed),
             destroy: Some(cb_destroy),
+            compute_forced_tokens: Some(cb_compute_forced_tokens),
         }
     }
 
@@ -427,6 +439,100 @@ unsafe extern "C" fn cb_accept_committed(ctx: *mut c_void, toks: *const i32, len
     st.seen_any_token = cur.seen_any_token;
     st.started_grammar = cur.started_grammar;
     st.ws_count = cur.ws_count;
+}
+
+unsafe extern "C" fn cb_compute_forced_tokens(
+    ctx: *mut c_void,
+    out_tokens: *mut u32,
+    max_tokens: usize,
+) -> usize {
+    if out_tokens.is_null() || max_tokens == 0 {
+        return 0;
+    }
+    let Some(c) = this(ctx) else { return 0 };
+    let Ok(mut st) = c.state.lock() else { return 0 };
+    if st.terminated || c.thinking(&mut st) || st.matcher.is_stopped() || st.matcher.is_error() {
+        return 0;
+    }
+    // Row 0 still allows `<think>` before any token or leading whitespace before
+    // the grammar root; do not skip draft until the grammar itself owns row 0.
+    if !st.started_grammar && (!st.seen_any_token || c.allow_leading_ws) {
+        return 0;
+    }
+    // Do NOT call compute_ff_bytes() on committed st.matcher (mutates parser cache).
+    // Clone first, extract forced bytes, tokenize with marker support, and validate
+    // every candidate token with try_consume_tokens() against the grammar state.
+    let mut m = st.matcher.deep_clone();
+    drop(st);
+    let ff_bytes = m.compute_ff_bytes();
+    if ff_bytes.is_empty() {
+        return 0;
+    }
+    let Ok(tok_env) = m.tok_env() else { return 0 };
+    let trie = tok_env.tok_trie();
+    let toks: Vec<u32> = if let Some(encode) = &c.env.encoder {
+        if !ff_bytes.contains(&TokTrie::SPECIAL_TOKEN_MARKER) {
+            if let Ok(text) = std::str::from_utf8(&ff_bytes) {
+                let bpe = encode(text).and_then(|ids| {
+                    let vocab_n = trie.vocab_size() as u32;
+                    let converted: Vec<u32> = ids
+                        .into_iter()
+                        .map(|id| u32::try_from(id).ok().filter(|&u| u < vocab_n))
+                        .collect::<Option<Vec<_>>>()?;
+                    (trie.decode_raw(&converted) == ff_bytes).then_some(converted)
+                });
+                bpe.unwrap_or_else(|| tok_env.tokenize_bytes_marker(&ff_bytes).0)
+            } else {
+                tok_env.tokenize_bytes_marker(&ff_bytes).0
+            }
+        } else {
+            tok_env.tokenize_bytes_marker(&ff_bytes).0
+        }
+    } else {
+        tok_env.tokenize_bytes_marker(&ff_bytes).0
+    };
+    if toks.is_empty() {
+        return 0;
+    }
+    let mut candidate = Vec::with_capacity(toks.len().min(max_tokens));
+    let mut truncated_by_max = false;
+    let mut stopped_at_eos = false;
+    for &tok in &toks {
+        if c.env.eos_ids.contains(&tok) {
+            stopped_at_eos = true;
+            break;
+        }
+        if candidate.len() >= max_tokens {
+            truncated_by_max = true;
+            break;
+        }
+        candidate.push(tok);
+    }
+    if candidate.is_empty() {
+        return 0;
+    }
+    let mut valid_n = m.try_consume_tokens(&candidate).unwrap_or(0);
+    if valid_n == 0 {
+        return 0;
+    }
+    // Avoid emitting a trailing forced token whose bytes are a proper prefix of
+    // a longer vocab token (e.g., `"` when the model's BPE prefers `":` or `",`).
+    if !truncated_by_max && !stopped_at_eos && valid_n == candidate.len() && !m.is_stopped() {
+        let last_bytes = trie.token(candidate[valid_n - 1]);
+        if !last_bytes.is_empty()
+            && trie
+                .child_at_bytes(trie.root(), last_bytes)
+                .is_some_and(|node| node.subtree_size() > 1)
+        {
+            valid_n -= 1;
+        }
+    }
+    if valid_n == 0 {
+        return 0;
+    }
+    let out = unsafe { std::slice::from_raw_parts_mut(out_tokens, max_tokens) };
+    out[..valid_n].copy_from_slice(&candidate[..valid_n]);
+    valid_n
 }
 
 unsafe extern "C" fn cb_destroy(ctx: *mut c_void) {
@@ -729,5 +835,156 @@ mod tests {
         });
         assert!(build_tool_choice_constraint(MESSAGES_PATH, &anth_any, Some("qwen25")).is_some());
         assert!(build_tool_choice_constraint(CHAT_PATH, &body_req, Some("mistral")).is_none());
+    }
+
+    #[test]
+    fn compute_forced_tokens_extracts_structural_runs_without_mutation() {
+        let factory = test_factory();
+        let env = Arc::new(GrammarEnv {
+            factory,
+            encoder: None,
+            mask_words: 129usize.div_ceil(32),
+            eos_ids: vec![128],
+            think_starts: Vec::new(),
+            think_ends: Vec::new(),
+            ws_mask: vec![0; 129usize.div_ceil(32)],
+            ws_tokens: vec![false; 129],
+        });
+
+        let schema = serde_json::json!({
+            "type": "object",
+            "properties": {"status": {"type": "string"}},
+            "required": ["status"],
+            "additionalProperties": false
+        })
+        .to_string();
+        let prompt_think = Arc::new(AtomicU8::new(2));
+        let c = LlgConstraint::compile(env.clone(), &Constraint::JsonSchema(schema), prompt_think)
+            .expect("compile json schema");
+        let cb = c.into_callbacks();
+        let query_ff = |cb: &MivGrammarCallbacks| -> Vec<u32> {
+            let mut buf = [0u32; 16];
+            let n = unsafe { (cb.compute_forced_tokens.unwrap())(cb.ctx, buf.as_mut_ptr(), buf.len()) };
+            buf[..n].to_vec()
+        };
+
+        let query_row0_mask = |cb: &MivGrammarCallbacks| -> (Vec<u32>, u32) {
+            let words = 129usize.div_ceil(32);
+            let mut row = vec![0u32; words];
+            let mut active = 0u32;
+            unsafe {
+                (cb.fill_lookahead_bitmasks.unwrap())(
+                    cb.ctx,
+                    std::ptr::null(),
+                    0,
+                    row.as_mut_ptr(),
+                    row.len(),
+                    &mut active,
+                );
+            }
+            (row, active)
+        };
+
+        // Before `started_grammar` (allow_leading_ws=true), must return empty.
+        assert!(query_ff(&cb).is_empty());
+
+        // Commit `{"` -> grammar forces `status"` (multi-token run), non-mutating.
+        let open = [i32::from(b'{'), i32::from(b'"')];
+        unsafe { (cb.accept_committed.unwrap())(cb.ctx, open.as_ptr(), open.len()) };
+        let (mask_before, active_before) = query_row0_mask(&cb);
+        let ff1 = query_ff(&cb);
+        let ff2 = query_ff(&cb);
+        let (mask_after, active_after) = query_row0_mask(&cb);
+        assert_eq!(active_before, active_after);
+        assert_eq!(mask_before, mask_after);
+        assert_eq!(ff1, ff2);
+        assert!(ff1.len() >= 2, "expected forced chain len >= 2, got {ff1:?}");
+        let forced_str: String = ff1.iter().map(|&t| t as u8 as char).collect();
+        assert!(forced_str.contains("status\""), "unexpected forced bytes: {forced_str:?}");
+
+        // While inside `<think>`, must return empty.
+        let body_req = serde_json::json!({
+            "tools": [{"type":"function","function":{"name":"edit_file","parameters":{"type":"object","properties":{"path":{"type":"string"}},"required":["path"],"additionalProperties":false}}}],
+            "tool_choice": {"type": "function", "function": {"name": "edit_file"}}
+        });
+        let tc = build_tool_choice_constraint(CHAT_PATH, &body_req, Some("qwen25")).expect("tool_choice");
+        let think_on = Arc::new(AtomicU8::new(1));
+        let c2 = LlgConstraint::compile(env.clone(), &tc, think_on).expect("compile tool_choice");
+        let cb2 = c2.into_callbacks();
+        assert!(query_ff(&cb2).is_empty());
+
+        // After `<tool_call>\n{"` on pinned tool_choice, forces `name`/`edit_file`.
+        let think_off = Arc::new(AtomicU8::new(2));
+        let c3 = LlgConstraint::compile(env, &tc, think_off).expect("compile tool_choice 2");
+        let cb3 = c3.into_callbacks();
+        let prefix: Vec<i32> = b"<tool_call>\n{\"".iter().map(|&b| i32::from(b)).collect();
+        unsafe { (cb3.accept_committed.unwrap())(cb3.ctx, prefix.as_ptr(), prefix.len()) };
+        let (tc_mask_before, tc_active_before) = query_row0_mask(&cb3);
+        let tc_ff = query_ff(&cb3);
+        let (tc_mask_after, tc_active_after) = query_row0_mask(&cb3);
+        assert_eq!(tc_active_before, tc_active_after);
+        assert_eq!(tc_mask_before, tc_mask_after);
+        assert!(tc_ff.len() >= 2, "expected tool_choice forced chain len >= 2, got {tc_ff:?}");
+        let tc_str: String = tc_ff.iter().map(|&t| t as u8 as char).collect();
+        assert!(tc_str.contains("name"), "unexpected tool_choice forced bytes: {tc_str:?}");
+
+        unsafe {
+            (cb.destroy.unwrap())(cb.ctx);
+            (cb2.destroy.unwrap())(cb2.ctx);
+            (cb3.destroy.unwrap())(cb3.ctx);
+        }
+    }
+
+    #[test]
+    fn compute_forced_tokens_chops_extendable_trailing_boundary_token() {
+        // ASCII single bytes + `":` so `"` is extendable (subtree_size > 1) while
+        // `s/t/a/u` are leaves.
+        let mut words: Vec<Vec<u8>> = (0u8..=127u8).map(|b| vec![b]).collect();
+        let eos_id = words.len() as u32;
+        words.push(b"<|im_end|>".to_vec());
+        words.push(b"\":".to_vec());
+        let vocab_size = words.len() as u32;
+        let mask_words = (vocab_size as usize).div_ceil(32);
+        let factory = build_parser_factory_from_token_bytes(words, vocab_size, eos_id).expect("factory");
+        let env = Arc::new(GrammarEnv {
+            factory,
+            encoder: None,
+            mask_words,
+            eos_ids: vec![eos_id],
+            think_starts: Vec::new(),
+            think_ends: Vec::new(),
+            ws_mask: vec![0; mask_words],
+            ws_tokens: vec![false; vocab_size as usize],
+        });
+        let schema = serde_json::json!({
+            "type": "object",
+            "properties": {"status": {"type": "string"}},
+            "required": ["status"],
+            "additionalProperties": false
+        })
+        .to_string();
+        let c = LlgConstraint::compile(env, &Constraint::JsonSchema(schema), Arc::new(AtomicU8::new(2)))
+            .expect("compile schema");
+        let cb = c.into_callbacks();
+        let open = [i32::from(b'{'), i32::from(b'"')];
+        unsafe { (cb.accept_committed.unwrap())(cb.ctx, open.as_ptr(), open.len()) };
+
+        // Full forced chain ends in `"`, which is extendable by `":` -> chopped.
+        let mut full_buf = [0u32; 16];
+        let full_n = unsafe {
+            (cb.compute_forced_tokens.unwrap())(cb.ctx, full_buf.as_mut_ptr(), full_buf.len())
+        };
+        let full_str: String = full_buf[..full_n].iter().map(|&t| t as u8 as char).collect();
+        assert_eq!(full_str, "status", "expected trailing extendable '\"' to be chopped");
+
+        // When truncated by max_tokens, the trailing token is interior and must be kept.
+        let mut trunc_buf = [0u32; 4];
+        let trunc_n = unsafe {
+            (cb.compute_forced_tokens.unwrap())(cb.ctx, trunc_buf.as_mut_ptr(), trunc_buf.len())
+        };
+        let trunc_str: String = trunc_buf[..trunc_n].iter().map(|&t| t as u8 as char).collect();
+        assert_eq!(trunc_str, "stat", "expected truncated chain not to be chopped");
+
+        unsafe { (cb.destroy.unwrap())(cb.ctx) };
     }
 }

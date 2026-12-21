@@ -10,6 +10,11 @@
 
 #include "omlx_m5/engine.h"
 #include "omlx_m5/metal.h"
+#include "../src/native_request_controls.h"
+#include "../src/spec_controller.h"
+
+#include <bit>
+#include <cstring>
 
 namespace {
 
@@ -364,6 +369,293 @@ void test_prompt_lookup_tree_fork() {
          "SAM empirical observation packing mismatch");
 }
 
+// [MODEL:Qwen4-35B-A3B] Stage 5B (WI-D4): Synthetic GrammarConstraint forcing
+// deterministic multi-token chains across committed positions.
+class ScriptedForcedGrammar final : public omlx::m5::GrammarConstraint {
+public:
+  struct Segment {
+    std::size_t start_pos = 0U;
+    std::vector<std::uint32_t> tokens;
+  };
+
+  ScriptedForcedGrammar(std::uint32_t vocab_size, std::vector<Segment> segments)
+      : vocab_size_(vocab_size),
+        words_((static_cast<std::size_t>(vocab_size) + 31U) / 32U),
+        segments_(std::move(segments)) {}
+
+  [[nodiscard]] std::size_t mask_words() const noexcept override {
+    return words_;
+  }
+  [[nodiscard]] bool is_active() const noexcept override { return true; }
+  [[nodiscard]] bool is_terminated() const noexcept override { return false; }
+
+  void fill_lookahead_bitmasks(
+      std::span<const std::int32_t> draft_tokens,
+      std::span<std::uint32_t> out_words,
+      std::uint32_t &out_active_rows_bitmask) override {
+    out_active_rows_bitmask = 0U;
+    const std::size_t rows = std::min<std::size_t>(1U + draft_tokens.size(), 32U);
+    std::size_t pos = committed_pos_;
+    for (std::size_t r = 0U; r < rows; ++r) {
+      const auto forced = forced_at(pos);
+      if (forced.has_value()) {
+        auto *row = out_words.data() + r * words_;
+        std::fill_n(row, words_, 0U);
+        const std::uint32_t tok = *forced;
+        row[tok >> 5U] = std::uint32_t{1U} << (tok & 31U);
+        out_active_rows_bitmask |= (std::uint32_t{1U} << r);
+      }
+      if (r < draft_tokens.size()) {
+        if (forced.has_value() &&
+            std::uint32_t(draft_tokens[r]) != *forced) {
+          break;
+        }
+        ++pos;
+      }
+    }
+  }
+
+  void accept_committed(
+      std::span<const std::int32_t> committed_tokens) override {
+    committed_pos_ += committed_tokens.size();
+  }
+
+private:
+  [[nodiscard]] std::optional<std::uint32_t> forced_at(std::size_t pos) const {
+    for (const auto &seg : segments_) {
+      if (pos >= seg.start_pos && pos < seg.start_pos + seg.tokens.size()) {
+        return seg.tokens[pos - seg.start_pos];
+      }
+    }
+    return std::nullopt;
+  }
+
+  std::uint32_t vocab_size_ = 0U;
+  std::size_t words_ = 0U;
+  std::size_t committed_pos_ = 0U;
+  std::vector<Segment> segments_;
+};
+
+void test_dflash_forced_grammar_skip(const std::filesystem::path &fixtures,
+                                     const std::filesystem::path &library) {
+  using omlx::m5::GrammarConstraint;
+  using omlx::m5::SamplingSpec;
+  using omlx::m5::StatsReport;
+  using omlx::m5::ThinkingBudget;
+  auto base_opts = ar_options(fixtures, library);
+  base_opts.sampling_contract = "position_coupled_v1";
+  auto draft = fixtures.parent_path() / "dflash-execution";
+  auto df_opts = base_opts;
+  df_opts.draft_dir = (draft / "source").string();
+  df_opts.path_overrides["draft_artifact"] = (draft / "model.omlxm5").string();
+  df_opts.speculative = {.backend = SpeculativeBackend::dflash2,
+                         .draft_tokens = 7};
+
+  const std::vector<ScriptedForcedGrammar::Segment> segs{
+      {.start_pos = 1U, .tokens = {11U, 12U, 13U, 14U}},
+      {.start_pos = 7U, .tokens = {21U, 22U, 23U}},
+  };
+  const std::vector<ScriptedForcedGrammar::Segment> single_seg{
+      {.start_pos = 1U, .tokens = {11U}},
+  };
+
+  std::vector<std::int32_t> prompt;
+  for (int i = 0; i < 33; ++i) {
+    prompt.push_back((71 * i + 256) % 257);
+  }
+
+  auto run_once = [&](const LoadOptions &opts, bool disable_skip,
+                      const SubmitRequest &req_tmpl,
+                      std::shared_ptr<GrammarConstraint> gc)
+      -> std::pair<std::vector<std::int32_t>, StatsReport> {
+    if (disable_skip) {
+      setenv("OMLX_M5_DISABLE_Q4_S10_GRAMMAR_SKIP_DRAFT", "1", 1);
+    } else {
+      unsetenv("OMLX_M5_DISABLE_Q4_S10_GRAMMAR_SKIP_DRAFT");
+    }
+    auto eng = Engine::create(opts);
+    SubmitRequest req = req_tmpl;
+    req.grammar_constraint = std::move(gc);
+    auto ev = collect(*eng, eng->submit(req));
+    expect(ev.back().kind == EventKind::finished,
+           "forced grammar test failed: " + ev.back().error);
+    auto st = eng->stats();
+    eng->shutdown();
+    unsetenv("OMLX_M5_DISABLE_Q4_S10_GRAMMAR_SKIP_DRAFT");
+    return {emitted(ev), st};
+  };
+
+  // 1) Multi-token forced grammar chains: greedy (T=0) and sampled (T=0.6, seed=42).
+  for (const float temp : {0.0F, 0.6F}) {
+    SubmitRequest req;
+    req.prompt_tokens = prompt;
+    req.max_new_tokens = 18;
+    req.sampling = (temp == 0.0F)
+                       ? SamplingSpec{}
+                       : SamplingSpec{.temperature = 0.6F,
+                                      .top_p = 0.95F,
+                                      .top_k = 16,
+                                      .seed = 42};
+    const auto [ar_toks, ar_st] = run_once(
+        base_opts, false, req,
+        std::make_shared<ScriptedForcedGrammar>(257U, segs));
+    (void)ar_st;
+    const auto [on_toks, on_st] = run_once(
+        df_opts, false, req,
+        std::make_shared<ScriptedForcedGrammar>(257U, segs));
+    const auto [off_toks, off_st] = run_once(
+        df_opts, true, req,
+        std::make_shared<ScriptedForcedGrammar>(257U, segs));
+    expect(on_toks == off_toks && on_toks == ar_toks,
+           "Stage 5B forced grammar E-class output mismatch at T=" +
+               std::to_string(temp));
+    expect(on_toks[1] == 11 && on_toks[2] == 12 && on_toks[3] == 13 &&
+               on_toks[4] == 14 && on_toks[7] == 21 && on_toks[8] == 22 &&
+               on_toks[9] == 23,
+           "Stage 5B forced grammar tokens not emitted at expected positions");
+    expect(on_st.spec_forced_draft_skip_rounds >= 2U &&
+               on_st.spec_forced_draft_skip_tokens >= 7U &&
+               off_st.spec_forced_draft_skip_rounds == 0U &&
+               (on_st.spec_draft_v1_rounds + on_st.spec_draft_v2_rounds) <
+                   (off_st.spec_draft_v1_rounds + off_st.spec_draft_v2_rounds),
+           "Stage 5B did not skip expected DFlash2 rounds at T=" +
+               std::to_string(temp));
+  }
+
+  // 2) Single forced token (m == 1) must NOT skip draft (no skip counter bump).
+  {
+    SubmitRequest req;
+    req.prompt_tokens = prompt;
+    req.max_new_tokens = 12;
+    const auto [on_toks, on_st] = run_once(
+        df_opts, false, req,
+        std::make_shared<ScriptedForcedGrammar>(257U, single_seg));
+    const auto [off_toks, off_st] = run_once(
+        df_opts, true, req,
+        std::make_shared<ScriptedForcedGrammar>(257U, single_seg));
+    expect(on_toks == off_toks && on_toks[1] == 11 &&
+               on_st.spec_forced_draft_skip_rounds == 0U &&
+               off_st.spec_forced_draft_skip_rounds == 0U,
+           "Stage 5B m==1 forced token mismatch or unexpected draft skip");
+  }
+
+  // 3) ThinkingBudget forced close sequence of length 3 skips draft cleanly.
+  {
+    SubmitRequest req;
+    req.prompt_tokens = prompt;
+    req.max_new_tokens = 12;
+    req.thinking_budget = ThinkingBudget{
+        .budget = 2,
+        .start_in_thinking = true,
+        .start_token_ids = {30},
+        .end_token_ids = {32},
+        .force_token_ids = {31, 32, 33},
+    };
+    const auto [on_toks, on_st] = run_once(df_opts, false, req, nullptr);
+    const auto [off_toks, off_st] = run_once(df_opts, true, req, nullptr);
+    expect(on_toks == off_toks &&
+               on_st.spec_forced_draft_skip_rounds >= 1U &&
+               on_st.spec_forced_draft_skip_tokens >= 3U &&
+               off_st.spec_forced_draft_skip_rounds == 0U,
+           "Stage 5B ThinkingBudget forced chain skip mismatch");
+  }
+
+  // 4) Cost-aware skip gate on realistic Qwen4-35B-A3B geometry.
+  {
+    using omlx::m5::detail::AdaptiveSpecController;
+    using omlx::m5::detail::SpecControllerConfig;
+    using omlx::m5::detail::SpecSlotQuery;
+    SpecControllerConfig cfg;
+    cfg.is_qwen4_exp = true;
+    cfg.hidden_size = 2048U;
+    cfg.num_layers = 40U;
+    cfg.full_attn_layers = 10U;
+    cfg.num_experts = 256U;
+    cfg.experts_per_token = 8U;
+    cfg.draft_is_dflash2 = true;
+    cfg.draft_is_q8 = true;
+    cfg.gpu_cores = 80U;
+    cfg.max_draft_tokens = 7U;
+    AdaptiveSpecController ctl(cfg);
+    ctl.reset_slot(0U, 0.0F);
+    const SpecSlotQuery q{.slot = 0U,
+                          .max_k = 7U,
+                          .context_tokens = 1024U,
+                          .temperature = 0.0F};
+    expect(!ctl.should_skip_draft_for_forced_chain(q, 1U, false),
+           "skip gate must not skip m=1");
+    expect(!ctl.should_skip_draft_for_forced_chain(q, 2U, false),
+           "skip gate must not skip m=2 at T=0 warmup");
+    expect(ctl.should_skip_draft_for_forced_chain(q, 4U, false),
+           "skip gate should skip m=4 at T=0 warmup");
+    expect(ctl.should_skip_draft_for_forced_chain(q, 5U, false),
+           "skip gate should skip m=5 at T=0 warmup");
+    expect(ctl.should_skip_draft_for_forced_chain(q, 7U, false),
+           "skip gate should skip m=7 at T=0 warmup");
+    expect(ctl.should_skip_draft_for_forced_chain(q, 2U, true),
+           "skip gate must skip m=2 for ThinkingBudget");
+  }
+}
+
+void test_request_sampler_vocab_padding_masked(
+    const std::filesystem::path &library) {
+  using omlx::m5::GpuSamplingOptions;
+  using omlx::m5::MetalContext;
+  using omlx::m5::SamplingContract;
+  using omlx::m5::detail::RequestGpuSampler;
+  auto ctx = MetalContext::create();
+  constexpr std::uint32_t kVocab = 257U;  // > 32 -> mask_words_per_row_ = 9
+  constexpr std::size_t kShortWords = 1U; // tokens 0..31 valid, 32..256 padding
+  constexpr std::uint32_t kAllowedTok = 5U;
+
+  auto float_to_bf16 = [](float v) -> std::uint16_t {
+    const std::uint32_t bits = std::bit_cast<std::uint32_t>(v);
+    return static_cast<std::uint16_t>(bits >> 16U);
+  };
+  std::vector<std::uint16_t> host_logits(kVocab, float_to_bf16(0.0F));
+  host_logits[kAllowedTok] = float_to_bf16(1.0F);
+  // Simulate unmasked padding tokens >= kShortWords*32 with huge logits.
+  for (std::uint32_t t = 32U; t < kVocab; ++t) {
+    host_logits[t] = float_to_bf16(20.0F);
+  }
+  auto raw_buf = ctx.make_buffer(std::uint64_t(kVocab) * 2ULL);
+  raw_buf.write(std::as_bytes(std::span<const std::uint16_t>(host_logits)));
+
+  const auto lib_dir = library.parent_path();
+  RequestGpuSampler sampler(ctx, lib_dir, raw_buf, kVocab, 0U);
+  const std::vector<std::uint32_t> short_mask{1U << kAllowedTok};
+  const std::array<std::array<std::uint32_t, 2>, 1> ranges{{{0U, 0U}}};
+
+  for (const float temp : {0.0F, 0.6F}) {
+    GpuSamplingOptions opts;
+    opts.temperature = temp;
+    opts.top_k = (temp > 0.0F) ? 20U : 1U;
+    opts.top_p = 1.0F;
+    opts.seed = (temp > 0.0F) ? 42ULL : 0ULL;
+    opts.contract = SamplingContract::PositionCoupledV1;
+    const auto row = omlx::m5::make_position_sampling_row(
+        omlx::m5::make_target_coupling_key(opts,
+                                           SamplingContract::PositionCoupledV1),
+        1ULL, true);
+
+    const auto r_sample = sampler.sample(std::span(&row, 1), ranges, {}, 0U,
+                                         short_mask, kShortWords, 1U);
+    expect(r_sample.tokens.size() == 1U && r_sample.tokens[0] == kAllowedTok,
+           "RequestGpuSampler::sample leaked out-of-vocab padding token at T=" +
+               std::to_string(temp) +
+               " got=" + std::to_string(r_sample.tokens[0]));
+
+    const auto r_cached = sampler.sample_cached(
+        row, std::as_bytes(std::span<const std::uint16_t>(host_logits)), {},
+        short_mask, kShortWords, 1U);
+    expect(r_cached.tokens.size() == 1U && r_cached.tokens[0] == kAllowedTok,
+           "RequestGpuSampler::sample_cached leaked out-of-vocab padding token "
+           "at T=" +
+               std::to_string(temp) +
+               " got=" + std::to_string(r_cached.tokens[0]));
+  }
+}
+
 } // namespace
 
 int main(int argc, char **argv) {
@@ -376,6 +668,8 @@ int main(int argc, char **argv) {
     test_prompt_lookup_tree_fork();
     test_ar_native(argv[1], argv[2]);
     test_real_dflash(argv[1], argv[2]);
+    test_dflash_forced_grammar_skip(argv[1], argv[2]);
+    test_request_sampler_vocab_padding_masked(argv[2]);
     test_dflash_native(argv[1], argv[2], argv[3], argv[4], argv[5]);
     std::cout << "B6 native backend tests passed\n";
     return 0;

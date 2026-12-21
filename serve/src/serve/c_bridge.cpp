@@ -2633,6 +2633,33 @@ public:
                          committed_tokens.size());
   }
 
+  std::size_t compute_forced_tokens(
+      std::size_t max_tokens, std::uint32_t vocab_size,
+      std::vector<std::uint32_t> &out_tokens) override {
+    if (cb_.compute_forced_tokens == nullptr) {
+      return GrammarConstraint::compute_forced_tokens(max_tokens, vocab_size,
+                                                      out_tokens);
+    }
+    out_tokens.clear();
+    if (max_tokens == 0U) {
+      return 0U;
+    }
+    out_tokens.resize(max_tokens);
+    const std::size_t n =
+        cb_.compute_forced_tokens(cb_.ctx, out_tokens.data(), max_tokens);
+    std::size_t keep = std::min(n, max_tokens);
+    if (vocab_size > 0U) {
+      for (std::size_t i = 0U; i < keep; ++i) {
+        if (out_tokens[i] >= vocab_size) {
+          keep = i;
+          break;
+        }
+      }
+    }
+    out_tokens.resize(keep);
+    return keep;
+  }
+
 private:
   MivGrammarCallbacks cb_{};
 };

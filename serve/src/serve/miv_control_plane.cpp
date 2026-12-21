@@ -4189,6 +4189,10 @@ MivControlResponse MivControlPlane::handle_metrics() const {
         snap.engine_stats.spec_draft_v1_rounds;
     agg.engine_stats.spec_draft_v2_rounds +=
         snap.engine_stats.spec_draft_v2_rounds;
+    agg.engine_stats.spec_forced_draft_skip_rounds +=
+        snap.engine_stats.spec_forced_draft_skip_rounds;
+    agg.engine_stats.spec_forced_draft_skip_tokens +=
+        snap.engine_stats.spec_forced_draft_skip_tokens;
     agg.engine_stats.spec_proposal_tokens +=
         snap.engine_stats.spec_proposal_tokens;
     agg.engine_stats.spec_accepted_tokens +=
@@ -4372,6 +4376,14 @@ MivControlResponse MivControlPlane::handle_metrics() const {
       << "# TYPE ninfer_metal_spec_draft_v2_rounds_total counter\n"
       << "ninfer_metal_spec_draft_v2_rounds_total "
       << agg.engine_stats.spec_draft_v2_rounds << "\n"
+      << "# HELP ninfer_metal_spec_forced_draft_skip_rounds_total Speculative rounds that skipped draft model on deterministic forced chains.\n"
+      << "# TYPE ninfer_metal_spec_forced_draft_skip_rounds_total counter\n"
+      << "ninfer_metal_spec_forced_draft_skip_rounds_total "
+      << agg.engine_stats.spec_forced_draft_skip_rounds << "\n"
+      << "# HELP ninfer_metal_spec_forced_draft_skip_tokens_total Forced tokens proposed while skipping draft model.\n"
+      << "# TYPE ninfer_metal_spec_forced_draft_skip_tokens_total counter\n"
+      << "ninfer_metal_spec_forced_draft_skip_tokens_total "
+      << agg.engine_stats.spec_forced_draft_skip_tokens << "\n"
       << "# HELP ninfer_metal_spec_proposal_tokens_total Speculative "
          "proposed tokens.\n"
       << "# TYPE ninfer_metal_spec_proposal_tokens_total counter\n"

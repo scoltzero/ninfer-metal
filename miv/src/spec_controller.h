@@ -540,6 +540,70 @@ public:
     return ema_draft_base_ms_;
   }
 
+  // [MODEL:Qwen4-35B-A3B] Stage 5B (WI-D4): Decide whether skipping DFlash2
+  // draft scoring for a deterministic forced chain of length `forced_len` beats
+  // running a full-width DFlash2 speculative round on expected goodput.
+  [[nodiscard]] bool should_skip_draft_for_forced_chain(
+      const SpecSlotQuery &query, std::uint32_t forced_len,
+      bool is_thinking_budget) const noexcept {
+    if (forced_len < 2U) {
+      return false;
+    }
+    if (is_thinking_budget) {
+      return true;
+    }
+    if (const char *env = std::getenv("OMLX_M5_Q4_S10_GRAMMAR_SKIP_MIN_M");
+        env != nullptr && env[0] != '\0') {
+      std::uint32_t parsed = 0U;
+      const std::string_view raw(env);
+      const auto [end, err] =
+          std::from_chars(raw.data(), raw.data() + raw.size(), parsed);
+      if (err == std::errc{} && end == raw.data() + raw.size() &&
+          parsed >= 2U) {
+        return forced_len >= parsed;
+      }
+    }
+    if (cfg_.hidden_size < 512U) {
+      return true;
+    }
+    const auto &st = slots_[std::min(query.slot, slots_.size() - 1U)];
+    const std::uint32_t limit =
+        std::min<std::uint32_t>(query.max_k, std::uint32_t(kMaxDepth));
+    const std::uint32_t ref_k =
+        std::min<std::uint32_t>(limit, st.last_b1_k > 0U ? st.last_b1_k : limit);
+    if (ref_k == 0U || forced_len >= ref_k) {
+      return true;
+    }
+    const std::uint32_t w = forced_len + 1U;
+    const std::uint32_t skip_eff_m =
+        (forced_len == 6U && is_qwen4_35b_a3b()) ? 8U : w;
+    const double kv_unit_ms =
+        (double(cfg_.full_attn_layers) / 16.0) * kv_unit_base_ms_;
+    const double row_tiles = double((w + 15U) / 16U);
+    const std::uint32_t eff_ctx =
+        (cfg_.qsa_kv_budget > 0U)
+            ? std::min(query.context_tokens, cfg_.qsa_kv_budget)
+            : query.context_tokens;
+    const double skip_kv_ms =
+        (double(eff_ctx) / 1024.0) * kv_unit_ms * row_tiles;
+    const double skip_ms = std::max(
+        0.05, ema_ar_base_ms_ * verify_cost_multiplier(skip_eff_m, 1U) +
+                  skip_kv_ms + ema_commit_ms_);
+    const double skip_goodput = double(w) / skip_ms;
+
+    const std::array<SpecSlotQuery, 1> q_one{query};
+    const std::array<std::uint32_t, 1> k_one{ref_k};
+    const double dflash_ms = predict_batch_ms(q_one, k_one);
+    double dflash_exp = std::max(expected_tokens(query.slot, ref_k),
+                                 expected_tokens_smooth(query.slot, ref_k));
+    if (st.observed_rounds < cfg_.warmup_rounds && query.temperature >= 0.0F &&
+        query.temperature <= 0.25F) {
+      dflash_exp = std::max(dflash_exp, std::min(double(ref_k + 1U), 5.8));
+    }
+    const double dflash_goodput = dflash_exp / dflash_ms;
+    return skip_goodput >= dflash_goodput * 1.03;
+  }
+
   void reset_slot(std::size_t slot_idx, float temperature = -1.0F) {
     if (slot_idx < slots_.size()) {
       const bool dflash_dyn =

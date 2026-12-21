@@ -355,6 +355,64 @@ public:
       std::uint32_t &out_active_rows_bitmask) = 0;
   virtual void accept_committed(
       std::span<const std::int32_t> committed_tokens) = 0;
+  // [MODEL:Qwen4-35B-A3B] Stage 5B (WI-D4): Non-mutating deterministic
+  // forced-token chain query (fast-forward tokens or singleton bitmask rows).
+  virtual std::size_t compute_forced_tokens(
+      std::size_t max_tokens, std::uint32_t vocab_size,
+      std::vector<std::uint32_t> &out_tokens) {
+    out_tokens.clear();
+    if (max_tokens == 0U || is_terminated() || !is_active()) {
+      return 0U;
+    }
+    const std::size_t words = mask_words();
+    if (words == 0U) {
+      return 0U;
+    }
+    const std::size_t cap = std::min<std::size_t>(max_tokens, 31U);
+    std::vector<std::int32_t> draft;
+    draft.reserve(cap);
+    std::vector<std::uint32_t> buf;
+    for (std::size_t step = 0U; step < cap; ++step) {
+      const std::size_t rows = step + 1U;
+      buf.assign(rows * words, 0xFFFFFFFFU);
+      std::uint32_t active = 0U;
+      fill_lookahead_bitmasks(draft, buf, active);
+      if ((active & (1U << step)) == 0U) {
+        break;
+      }
+      const std::size_t row_off = step * words;
+      std::uint32_t found_tok = 0U;
+      std::size_t bit_count = 0U;
+      for (std::size_t w = 0U; w < words; ++w) {
+        std::uint32_t word = buf[row_off + w];
+        if (vocab_size > 0U) {
+          const std::uint64_t base = static_cast<std::uint64_t>(w) * 32ULL;
+          if (base >= vocab_size) {
+            word = 0U;
+          } else if (base + 32ULL > vocab_size) {
+            const std::uint32_t rem = static_cast<std::uint32_t>(vocab_size - base);
+            word &= (std::uint32_t{1U} << rem) - 1U;
+          }
+        }
+        const auto pop = static_cast<std::size_t>(std::popcount(word));
+        if (pop == 0U) {
+          continue;
+        }
+        bit_count += pop;
+        if (bit_count > 1U) {
+          break;
+        }
+        found_tok = static_cast<std::uint32_t>(w * 32U) +
+                    static_cast<std::uint32_t>(std::countr_zero(word));
+      }
+      if (bit_count != 1U) {
+        break;
+      }
+      out_tokens.push_back(found_tok);
+      draft.push_back(static_cast<std::int32_t>(found_tok));
+    }
+    return out_tokens.size();
+  }
 };
 
 class GpuExecutionArbiter;
@@ -833,6 +891,8 @@ struct StatsReport {
   std::uint64_t spec_search_gated_rounds = 0;
   std::uint64_t spec_search_probe_rounds = 0;
   std::uint64_t spec_ple_async_chain_rounds = 0;
+  std::uint64_t spec_forced_draft_skip_rounds = 0;
+  std::uint64_t spec_forced_draft_skip_tokens = 0;
   std::uint64_t prefix_shared_hits = 0;
   std::uint64_t prefix_pinned_entries = 0;
   std::uint64_t prefix_cache_used_bytes = 0;
