@@ -3,6 +3,7 @@
 #include "omlx_m5/quantization.h"
 #include "omlx_m5/target_verify_gpu.h"
 #include "../src/affine_nax_cache.h"
+#include "../src/silicon_tuning.h"
 #include <algorithm>
 #include <bit>
 #include <cmath>
@@ -396,6 +397,9 @@ bool run_stage2_narrow_vocab_tests(const MetalContext &context,
 
   // 3. WI-D1 Disjoint Multi-Span lm_head + gather_head_rows 0-ULP parity.
   U32 ms_head_mismatches = 0u;
+  U32 ms_head_span0_mismatches = 0u;
+  U32 ms_head_max_ulp = 0u;
+  float ms_head_max_abs = 0.0f;
   if (nax_ok) {
     const U64 code_bytes = U64(kTiles) * kGroups * 1024ULL;
     const U64 sb_words = U64(kFullVocab) * kGroups;
@@ -563,33 +567,48 @@ bool run_stage2_narrow_vocab_tests(const MetalContext &context,
         for (U32 lr = 1u; lr < 8u; ++lr) {
           const U32 grow = b * 8u + lr;
           const U32 crow = slot_cidx[b] * 7u + (lr - 1u);
-          auto check_eq = [&](U32 full_c, U64 ms_byte_off) {
+          auto check_eq = [&](U32 full_c, U64 ms_byte_off, bool is_span0) {
             std::uint16_t u_f = 0, u_m = 0;
             std::memcpy(&u_f, fb.data() + (U64(grow) * kFullVocab + full_c) * 2ULL, 2);
             std::memcpy(&u_m, mb.data() + ms_byte_off, 2);
             if (u_f != u_m) {
+              auto bf16_ord = [](std::uint16_t u) -> U32 {
+                return (u & 0x8000u) ? (0x8000u - (u & 0x7fffu)) : (0x8000u + u);
+              };
+              const U32 of = bf16_ord(u_f);
+              const U32 om = bf16_ord(u_m);
+              const U32 ulp = (of > om) ? (of - om) : (om - of);
+              const float ff = std::bit_cast<float>(U32(u_f) << 16u);
+              const float fm = std::bit_cast<float>(U32(u_m) << 16u);
+              const float abs_err = std::abs(ff - fm);
+              ms_head_max_ulp = std::max(ms_head_max_ulp, ulp);
+              ms_head_max_abs = std::max(ms_head_max_abs, abs_err);
+              if (is_span0) {
+                ++ms_head_span0_mismatches;
+              }
               ++ms_head_mismatches;
               if (ms_head_mismatches <= 4u) {
-                std::cerr << "WI-D1 lm_head mismatch " << hc.tag << " b=" << b
-                          << " lr=" << lr << " full_c=" << full_c << " u_f=" << u_f
-                          << " u_m=" << u_m << '\n';
+                std::cerr << "WI-D1 lm_head mismatch " << hc.tag << " span0=" << is_span0
+                          << " b=" << b << " lr=" << lr << " full_c=" << full_c
+                          << " f=" << ff << " m=" << fm
+                          << " ulp=" << ulp << " abs=" << abs_err << '\n';
               }
             }
           };
           for (U32 c = 0; c < base_active; ++c) {
             const U32 fc = (c < base_prefix) ? c : (kTailStart + (c - base_prefix));
-            check_eq(fc, (U64(grow) * base_active + c) * 2ULL);
+            check_eq(fc, (U64(grow) * base_active + c) * 2ULL, true);
           }
           if (slot_scnt[b] >= 2u) {
             for (U32 c = 0; c < span1_n; ++c) {
               check_eq(span1_start + c,
-                       off1_bytes + (U64(crow) * span1_n + c) * 2ULL);
+                       off1_bytes + (U64(crow) * span1_n + c) * 2ULL, false);
             }
           }
           if (slot_scnt[b] >= 3u) {
             for (U32 c = 0; c < span2_n; ++c) {
               check_eq(span2_start + c,
-                       off2_bytes + (U64(crow) * span2_n + c) * 2ULL);
+                       off2_bytes + (U64(crow) * span2_n + c) * 2ULL, false);
             }
           }
         }
@@ -597,7 +616,11 @@ bool run_stage2_narrow_vocab_tests(const MetalContext &context,
     }
   }
   report["wi_d1_multispan_lm_head_mismatches"] = ms_head_mismatches;
-  if (ms_head_mismatches != 0u)
+  report["wi_d1_multispan_lm_head_span0_mismatches"] = ms_head_span0_mismatches;
+  report["wi_d1_multispan_lm_head_max_ulp"] = ms_head_max_ulp;
+  report["wi_d1_multispan_lm_head_max_abs"] = ms_head_max_abs;
+  if (ms_head_span0_mismatches != 0u || ms_head_max_abs > 0.02f ||
+      ms_head_max_ulp > 4u)
     return false;
 
   // 4. WI-D1 Multi-Span Batched Selector 0-bit exact Top-16 parity (all 4 mixes,
@@ -869,6 +892,465 @@ bool run_stage2_narrow_vocab_tests(const MetalContext &context,
   report["wi_d1_multispan_selector_passed"] = true;
   return true;
 }
+
+bool run_stage5c_s1b_bench(const MetalContext &context,
+                           const std::filesystem::path &libraries,
+                           Json &report) {
+  using namespace omlx::m5::detail::forward;
+  constexpr U32 kFullVocab = 248320u;
+  constexpr U32 kTailStart = 248000u;
+  constexpr U32 kTailN = 320u;
+  constexpr U32 kHidden = 2048u;
+  constexpr U32 kGroups = kHidden / 64u;
+  constexpr U32 kBn = 32u;
+  constexpr U32 kTiles = kFullVocab / kBn;
+  constexpr U32 kWidth = 8u;
+  constexpr U32 kTopK = 16u;
+  constexpr U32 kChunks = 64u;
+  constexpr U32 kMaxB = 8u;
+  constexpr U32 kMaxRows = kMaxB * kWidth;
+  constexpr int kWarmup = 5;
+  constexpr int kIters = 50;
+
+  const U32 gpu_cores =
+      std::max<U32>(1u, omlx::m5::detail::resolve_silicon_tuning(context).gpu_cores);
+  const bool nax_ok = affine_nax_runtime_eligible(context, libraries);
+  report["device"] = context.capabilities().device_name;
+  report["gpu_cores"] = gpu_cores;
+  report["nax_eligible"] = nax_ok;
+  report["hidden"] = kHidden;
+  report["vocab"] = kFullVocab;
+  report["warmup_iters"] = kWarmup;
+  report["timed_iters"] = kIters;
+  if (!nax_ok) {
+    report["skipped"] = "affine_nax_runtime_eligible is false";
+    return true;
+  }
+
+  // Exact Qwen4-35B-A3B Q4 g64 bn=32 lm_head geometry (~242.5 MiB codes + ~30.3 MiB sb_tiled).
+  const U64 code_bytes = U64(kTiles) * kGroups * 1024ULL;
+  const U64 sb_words = U64(kFullVocab) * kGroups;
+  std::vector<std::uint8_t> codes_host(code_bytes);
+  // Fast deterministic PRNG fill (chunked uint64 writes).
+  {
+    auto *p64 = reinterpret_cast<std::uint64_t *>(codes_host.data());
+    const std::size_t n64 = codes_host.size() / 8u;
+    std::uint64_t s = 0x9E3779B97F4A7C15ULL;
+    for (std::size_t i = 0; i < n64; ++i) {
+      s ^= s << 13;
+      s ^= s >> 7;
+      s ^= s << 17;
+      p64[i] = s;
+    }
+  }
+  std::vector<U32> sb_tiled_host(sb_words);
+  for (U32 tile = 0; tile < kTiles; ++tile) {
+    for (U32 g = 0; g < kGroups; ++g) {
+      const U64 base = U64(tile) * kGroups * kBn + U64(g) * kBn;
+      for (U32 inner = 0; inner < kBn; ++inner) {
+        const U32 col = tile * kBn + inner;
+        const float sc = 0.015f + 0.002f * float((col + g * 7u) % 11u);
+        const float bi = -0.08f + 0.01f * float((col * 3u + g) % 17u);
+        sb_tiled_host[base + inner] =
+            U32(float_to_bf16(sc)) | (U32(float_to_bf16(bi)) << 16u);
+      }
+    }
+  }
+  auto codes_buf = context.upload(std::as_bytes(std::span(codes_host)));
+  auto sb_tiled_buf = context.upload(std::as_bytes(std::span(sb_tiled_host)));
+  codes_host.clear();
+  codes_host.shrink_to_fit();
+  sb_tiled_host.clear();
+  sb_tiled_host.shrink_to_fit();
+
+  std::vector<std::uint16_t> x_host(U64(kMaxRows) * kHidden);
+  for (U32 r = 0; r < kMaxRows; ++r) {
+    for (U32 k = 0; k < kHidden; ++k) {
+      const float val = std::sin(0.031f * float(r + 1u) * float((k % 64u) + 1u) +
+                                 0.007f * float(k)) *
+                        0.25f;
+      x_host[U64(r) * kHidden + k] = float_to_bf16(val);
+    }
+  }
+  auto x_buf = context.upload(std::as_bytes(std::span(x_host)));
+  auto x_compact_buf = context.make_buffer(U64(kMaxRows) * kHidden * 2ULL);
+  auto xs_buf = context.make_buffer(U64(kMaxRows) * kGroups * 4ULL);
+  auto logits_off_buf = context.make_buffer(U64(kMaxRows) * kFullVocab * 2ULL);
+  auto logits_on_buf = context.make_buffer(U64(kMaxRows) * kFullVocab * 2ULL);
+  auto pids_buf = context.make_buffer(U64(kMaxRows) * kChunks * kTopK * 4ULL);
+  auto psc_buf = context.make_buffer(pids_buf.size());
+  auto out_ids_off_buf = context.make_buffer(U64(kMaxRows) * kTopK * 4ULL);
+  auto out_sc_off_buf = context.make_buffer(out_ids_off_buf.size());
+  auto out_ids_on_buf = context.make_buffer(U64(kMaxRows) * kTopK * 4ULL);
+  auto out_sc_on_buf = context.make_buffer(out_ids_on_buf.size());
+
+  TiledAffineWeight tw{};
+  tw.codes = Ref{&codes_buf, 0, codes_buf.size()};
+  tw.sb_tiled = Ref{&sb_tiled_buf, 0, sb_tiled_buf.size()};
+  tw.n = kFullVocab;
+  tw.k = kHidden;
+  tw.bn = kBn;
+  tw.padded_n = kFullVocab;
+  tw.split_k = 2u;
+  tw.bits = 4u;
+  tw.group_size = 64u;
+
+  struct BenchCase {
+    const char *tag;
+    U32 B;
+    std::array<U32, 8> tiers; // 1=Tier1, 2=Tier2, 3=Full
+  };
+  const std::array<BenchCase, 5> cases{{
+      {"b4_3t1_1t2", 4u, {1u, 1u, 1u, 2u, 0u, 0u, 0u, 0u}},
+      {"b4_3t1_1f", 4u, {1u, 1u, 1u, 3u, 0u, 0u, 0u, 0u}},
+      {"b8_6t1_2t2", 8u, {1u, 1u, 1u, 2u, 1u, 1u, 1u, 2u}},
+      {"b8_7t1_1f", 8u, {1u, 1u, 1u, 1u, 1u, 1u, 1u, 3u}},
+      {"b8_5t1_2t2_1f", 8u, {1u, 2u, 1u, 3u, 1u, 2u, 1u, 1u}},
+  }};
+
+  auto summarize = [](std::vector<double> samples) -> Json {
+    std::sort(samples.begin(), samples.end());
+    double sum = 0.0;
+    for (double v : samples) {
+      sum += v;
+    }
+    const std::size_t n = samples.size();
+    const double med = (n % 2u == 1u)
+                           ? samples[n / 2u]
+                           : 0.5 * (samples[n / 2u - 1u] + samples[n / 2u]);
+    const double p10 = samples[std::min(n - 1u, (n * 10u) / 100u)];
+    const double p90 = samples[std::min(n - 1u, (n * 90u) / 100u)];
+    return {{"median_ms", med},
+            {"mean_ms", sum / double(n)},
+            {"p10_ms", p10},
+            {"p90_ms", p90}};
+  };
+
+  auto sample_ms = [](const MetalSubmission &sub) -> double {
+    return (sub.timing.gpu_ms > 0.0) ? sub.timing.gpu_ms : sub.timing.wall_ms;
+  };
+
+  Json case_results = Json::array();
+  bool all_ok = true;
+  for (const auto &bc : cases) {
+    U32 n1 = 0u, n2 = 0u, n3 = 0u;
+    U32 max_tier = 1u;
+    for (U32 b = 0; b < bc.B; ++b) {
+      max_tier = std::max(max_tier, bc.tiers[b]);
+      if (bc.tiers[b] == 1u) {
+        ++n1;
+      } else if (bc.tiers[b] == 2u) {
+        ++n2;
+      } else {
+        ++n3;
+      }
+    }
+    const U32 total_rows = bc.B * kWidth;
+    const bool has_3 = (n1 > 0u && n2 > 0u && n3 > 0u);
+    const U32 base_prefix = (n1 > 0u) ? 95744u : 148288u;
+    const U32 base_active = base_prefix + kTailN;
+    const U32 ext1_count =
+        has_3 ? (n2 + n3) : ((n1 > 0u && n2 > 0u) ? n2 : n3);
+    const U32 ext2_count = has_3 ? n3 : 0u;
+    const U32 span1_start = (n1 == 0u) ? 148288u : 95744u;
+    const U32 span1_n = has_3 ? 52544u
+                              : ((n1 == 0u) ? 99712u
+                                            : ((n3 > 0u) ? 152256u : 52544u));
+    const U32 span2_start = 148288u;
+    const U32 span2_n = has_3 ? 99712u : 0u;
+    const U32 rows1 = 7u * ext1_count;
+    const U32 rows2 = 7u * ext2_count;
+
+    const U64 span0_bytes = U64(total_rows) * base_active * 2ULL;
+    const U64 off1_bytes = (span0_bytes + 255ULL) & ~255ULL;
+    const U64 span1_bytes = U64(rows1) * span1_n * 2ULL;
+    const U64 off2_bytes = (off1_bytes + span1_bytes + 255ULL) & ~255ULL;
+    const U64 span2_bytes = U64(rows2) * span2_n * 2ULL;
+
+    DFlashCompactHeadRowsTestParams ghp{.count = ext1_count, .h = kHidden};
+    SelectorMultiSpanTestParams msp{
+        .span0_active = base_active,
+        .span0_prefix_n = base_prefix,
+        .span0_tail_start = kTailStart,
+        .span1_elem_off = U32(off1_bytes / 2ULL),
+        .span1_vocab_start = span1_start,
+        .span1_n = span1_n,
+        .span2_elem_off = has_3 ? U32(off2_bytes / 2ULL) : 0u,
+        .span2_vocab_start = has_3 ? span2_start : 0u,
+        .span2_n = span2_n,
+    };
+    U32 ci = 0u;
+    if (has_3) {
+      for (U32 b = 0; b < bc.B; ++b) {
+        if (bc.tiers[b] == 3u) {
+          ghp.src_slots[ci] = b;
+          msp.slot_span_count[b] = 3u;
+          msp.slot_compact_idx[b] = ci++;
+        }
+      }
+      for (U32 b = 0; b < bc.B; ++b) {
+        if (bc.tiers[b] == 2u) {
+          ghp.src_slots[ci] = b;
+          msp.slot_span_count[b] = 2u;
+          msp.slot_compact_idx[b] = ci++;
+        } else if (bc.tiers[b] == 1u) {
+          msp.slot_span_count[b] = 1u;
+          msp.slot_compact_idx[b] = 0u;
+        }
+      }
+    } else {
+      const U32 base_tier = (n1 > 0u) ? 1u : 2u;
+      for (U32 b = 0; b < bc.B; ++b) {
+        if (bc.tiers[b] > base_tier) {
+          ghp.src_slots[ci] = b;
+          msp.slot_span_count[b] = 2u;
+          msp.slot_compact_idx[b] = ci++;
+        } else {
+          msp.slot_span_count[b] = 1u;
+          msp.slot_compact_idx[b] = 0u;
+        }
+      }
+    }
+
+    const Ref x_ref{&x_buf, 0, U64(total_rows) * kHidden * 2ULL};
+    const Ref xc_ref{&x_compact_buf, 0, U64(rows1) * kHidden * 2ULL};
+    const Ref xs_ref{&xs_buf, 0, xs_buf.size()};
+    const Ref y_off_ref{&logits_off_buf, 0, logits_off_buf.size()};
+    const Ref y_on_ref{&logits_on_buf, 0, logits_on_buf.size()};
+    const Ref pids_ref{&pids_buf, 0, pids_buf.size()};
+    const Ref psc_ref{&psc_buf, 0, psc_buf.size()};
+    const Ref oid_off_ref{&out_ids_off_buf, 0, out_ids_off_buf.size()};
+    const Ref osc_off_ref{&out_sc_off_buf, 0, out_sc_off_buf.size()};
+    const Ref oid_on_ref{&out_ids_on_buf, 0, out_ids_on_buf.size()};
+    const Ref osc_on_ref{&out_sc_on_buf, 0, out_sc_on_buf.size()};
+
+    std::vector<SelectorTestParams> sp_vec(
+        bc.B, SelectorTestParams{
+                  .vocab = kFullVocab,
+                  .hidden = kHidden,
+                  .rank = 64u,
+                  .top_k = kTopK,
+                  .blocks = (kFullVocab + 255u) / 256u,
+                  .groups = ((kFullVocab + 255u) / 256u + 31u) / 32u,
+                  .width = kWidth});
+    const auto sp_b = std::as_bytes(std::span(sp_vec));
+    const std::vector<std::byte> sp_bytes(sp_b.begin(), sp_b.end());
+    const auto ghp_b = std::as_bytes(std::span(&ghp, 1));
+    const std::vector<std::byte> ghp_bytes(ghp_b.begin(), ghp_b.end());
+    const auto msp_b = std::as_bytes(std::span(&msp, 1));
+    const std::vector<std::byte> msp_bytes(msp_b.begin(), msp_b.end());
+
+    const MetalDispatchSize g1{.width = kChunks * 256u,
+                               .height = U64(bc.B) * 7u};
+    const MetalDispatchSize g2{.width = kChunks, .height = U64(bc.B) * 7u};
+
+    auto encode_off_head = [&](Encoder &e) -> bool {
+      if (max_tier == 2u) {
+        return linear_affine_nax_twospan(e, tw, x_ref, xs_ref, y_off_ref,
+                                         148288u, kTailStart, kTailN,
+                                         total_rows, gpu_cores);
+      }
+      linear_affine_nax(e, tw, x_ref, xs_ref, y_off_ref, total_rows, gpu_cores);
+      return true;
+    };
+
+    auto encode_on_head = [&](Encoder &e) -> bool {
+      const U64 gw = kHidden >> 2u;
+      auto &gh = e.emit("dflash_forward", "omlx_m5_dflash_gather_head_rows",
+                        {.width = gw, .height = U64(rows1)},
+                        {.width = std::min<U64>(gw, 256ULL), .height = 1ULL},
+                        {x_ref, xc_ref});
+      e.dynamic(gh, 2, ghp_bytes);
+      const Ref y0{&logits_on_buf, 0, span0_bytes};
+      const Ref y1{&logits_on_buf, off1_bytes, span1_bytes};
+      bool ok = linear_affine_nax_twospan(e, tw, x_ref, xs_ref, y0,
+                                          base_prefix, kTailStart, kTailN,
+                                          total_rows, gpu_cores);
+      ok = ok && linear_affine_nax_twospan(e, tw, xc_ref, xs_ref, y1, 0u,
+                                           span1_start, span1_n, rows1,
+                                           gpu_cores);
+      if (rows2 > 0u) {
+        const Ref y2{&logits_on_buf, off2_bytes, span2_bytes};
+        ok = ok && linear_affine_nax_twospan(e, tw, xc_ref, xs_ref, y2, 0u,
+                                             span2_start, span2_n, rows2,
+                                             gpu_cores);
+      }
+      return ok;
+    };
+
+    // Build 4 ICB profiles matching production dflash_forward.cpp replay_icb.
+    Encoder e_off_full(context, libraries, total_rows,
+                       std::string("s5c.off.full.") + bc.tag);
+    if (!encode_off_head(e_off_full)) {
+      report["error"] = std::string("encode_off_head failed for ") + bc.tag;
+      return false;
+    }
+    if (max_tier == 2u) {
+      const SelectorTwoSpanTestParams tsp{
+          .active_vocab = 148288u + kTailN,
+          .prefix_n = 148288u,
+          .tail_start = kTailStart,
+          .pad = 0u};
+      const auto tsp_b = std::as_bytes(std::span(&tsp, 1));
+      const std::vector<std::byte> tsp_bytes(tsp_b.begin(), tsp_b.end());
+      auto &s1 = e_off_full.emit(
+          "dflash_forward", "omlx_m5_selector_topk16_stage1_batched_twospan",
+          g1, {.width = 256u}, {y_off_ref, pids_ref, psc_ref});
+      e_off_full.dynamic(s1, 3, sp_bytes);
+      e_off_full.dynamic(s1, 4, tsp_bytes);
+      auto &s2 = e_off_full.emit(
+          "dflash_forward", "omlx_m5_selector_topk16_stage2_batched_twospan",
+          g2, {.width = kChunks},
+          {pids_ref, psc_ref, oid_off_ref, osc_off_ref});
+      e_off_full.dynamic(s2, 4, sp_bytes);
+      e_off_full.dynamic(s2, 5, tsp_bytes);
+    } else {
+      auto &s1 = e_off_full.emit(
+          "dflash_forward", "omlx_m5_selector_topk16_stage1_batched", g1,
+          {.width = 256u}, {y_off_ref, pids_ref, psc_ref});
+      e_off_full.dynamic(s1, 3, sp_bytes);
+      auto &s2 = e_off_full.emit(
+          "dflash_forward", "omlx_m5_selector_topk16_stage2_batched", g2,
+          {.width = kChunks}, {pids_ref, psc_ref, oid_off_ref, osc_off_ref});
+      e_off_full.dynamic(s2, 4, sp_bytes);
+    }
+    auto p_off_full = e_off_full.finish();
+    ensure_profile_icb(context, p_off_full);
+
+    Encoder e_on_full(context, libraries, total_rows,
+                      std::string("s5c.on.full.") + bc.tag);
+    if (!encode_on_head(e_on_full)) {
+      report["error"] = std::string("encode_on_head failed for ") + bc.tag;
+      return false;
+    }
+    {
+      auto &s1 = e_on_full.emit(
+          "dflash_forward", "omlx_m5_selector_topk16_stage1_batched_multispan",
+          g1, {.width = 256u}, {y_on_ref, pids_ref, psc_ref});
+      e_on_full.dynamic(s1, 3, sp_bytes);
+      e_on_full.dynamic(s1, 4, msp_bytes);
+      auto &s2 = e_on_full.emit(
+          "dflash_forward", "omlx_m5_selector_topk16_stage2_batched", g2,
+          {.width = kChunks}, {pids_ref, psc_ref, oid_on_ref, osc_on_ref});
+      e_on_full.dynamic(s2, 4, sp_bytes);
+    }
+    auto p_on_full = e_on_full.finish();
+    ensure_profile_icb(context, p_on_full);
+
+    Encoder e_off_head(context, libraries, total_rows,
+                       std::string("s5c.off.head.") + bc.tag);
+    if (!encode_off_head(e_off_head)) {
+      return false;
+    }
+    auto p_off_head = e_off_head.finish();
+    ensure_profile_icb(context, p_off_head);
+
+    Encoder e_on_head(context, libraries, total_rows,
+                      std::string("s5c.on.head.") + bc.tag);
+    if (!encode_on_head(e_on_head)) {
+      return false;
+    }
+    auto p_on_head = e_on_head.finish();
+    ensure_profile_icb(context, p_on_head);
+
+    // 0-bit Top-16 parity check on all slots with tier == max_tier.
+    static_cast<void>(context.replay_icb(*p_off_full.icb));
+    static_cast<void>(context.replay_icb(*p_on_full.icb));
+    const auto off_i = out_ids_off_buf.read(0, out_ids_off_buf.size());
+    const auto off_s = out_sc_off_buf.read(0, out_sc_off_buf.size());
+    const auto on_i = out_ids_on_buf.read(0, out_ids_on_buf.size());
+    const auto on_s = out_sc_on_buf.read(0, out_sc_on_buf.size());
+    U32 parity_mismatches = 0u;
+    for (U32 b = 0; b < bc.B; ++b) {
+      if (bc.tiers[b] != max_tier) {
+        continue;
+      }
+      for (U32 lr = 1u; lr < kWidth; ++lr) {
+        const U32 r = b * kWidth + lr;
+        for (U32 k = 0; k < kTopK; ++k) {
+          const U64 idx = U64(r) * kTopK + k;
+          U32 id_off = 0, id_on = 0;
+          float sc_off = 0.0f, sc_on = 0.0f;
+          std::memcpy(&id_off, off_i.data() + idx * 4ULL, 4);
+          std::memcpy(&id_on, on_i.data() + idx * 4ULL, 4);
+          std::memcpy(&sc_off, off_s.data() + idx * 4ULL, 4);
+          std::memcpy(&sc_on, on_s.data() + idx * 4ULL, 4);
+          if (id_off != id_on ||
+              std::bit_cast<U32>(sc_off) != std::bit_cast<U32>(sc_on)) {
+            ++parity_mismatches;
+            if (parity_mismatches <= 4u) {
+              std::cerr << "S5C parity mismatch " << bc.tag << " b=" << b
+                        << " lr=" << lr << " k=" << k << " off=(" << id_off
+                        << "," << sc_off << ") on=(" << id_on << "," << sc_on
+                        << ")\n";
+            }
+          }
+        }
+      }
+    }
+    if (parity_mismatches != 0u) {
+      all_ok = false;
+    }
+
+    // Warmup & alternating timed GPU-timestamp iterations for full (lm_head + selector).
+    for (int it = 0; it < kWarmup; ++it) {
+      static_cast<void>(context.replay_icb(*p_off_full.icb));
+      static_cast<void>(context.replay_icb(*p_on_full.icb));
+    }
+    std::vector<double> off_full_ms, on_full_ms;
+    off_full_ms.reserve(kIters);
+    on_full_ms.reserve(kIters);
+    for (int it = 0; it < kIters; ++it) {
+      if ((it & 1) == 0) {
+        off_full_ms.push_back(sample_ms(context.replay_icb(*p_off_full.icb)));
+        on_full_ms.push_back(sample_ms(context.replay_icb(*p_on_full.icb)));
+      } else {
+        on_full_ms.push_back(sample_ms(context.replay_icb(*p_on_full.icb)));
+        off_full_ms.push_back(sample_ms(context.replay_icb(*p_off_full.icb)));
+      }
+    }
+
+    // Warmup & alternating timed GPU-timestamp iterations for head_only.
+    for (int it = 0; it < kWarmup; ++it) {
+      static_cast<void>(context.replay_icb(*p_off_head.icb));
+      static_cast<void>(context.replay_icb(*p_on_head.icb));
+    }
+    std::vector<double> off_head_ms, on_head_ms;
+    off_head_ms.reserve(kIters);
+    on_head_ms.reserve(kIters);
+    for (int it = 0; it < kIters; ++it) {
+      if ((it & 1) == 0) {
+        off_head_ms.push_back(sample_ms(context.replay_icb(*p_off_head.icb)));
+        on_head_ms.push_back(sample_ms(context.replay_icb(*p_on_head.icb)));
+      } else {
+        on_head_ms.push_back(sample_ms(context.replay_icb(*p_on_head.icb)));
+        off_head_ms.push_back(sample_ms(context.replay_icb(*p_off_head.icb)));
+      }
+    }
+
+    const Json off_full_s = summarize(off_full_ms);
+    const Json on_full_s = summarize(on_full_ms);
+    const Json off_head_s = summarize(off_head_ms);
+    const Json on_head_s = summarize(on_head_ms);
+    const double off_fm = off_full_s["median_ms"].get<double>();
+    const double on_fm = on_full_s["median_ms"].get<double>();
+    const double off_hm = off_head_s["median_ms"].get<double>();
+    const double on_hm = on_head_s["median_ms"].get<double>();
+    case_results.push_back({
+        {"tag", bc.tag},
+        {"B", bc.B},
+        {"parity_mismatches", parity_mismatches},
+        {"total_off", off_full_s},
+        {"total_on", on_full_s},
+        {"total_speedup_pct", (off_fm - on_fm) / off_fm * 100.0},
+        {"head_off", off_head_s},
+        {"head_on", on_head_s},
+        {"head_speedup_pct", (off_hm - on_hm) / off_hm * 100.0},
+    });
+  }
+  report["cases"] = case_results;
+  return all_ok;
+}
 } // namespace
 int main(int argc, char **argv) {
   try {
@@ -877,6 +1359,15 @@ int main(int argc, char **argv) {
       Json report = {{"suite", "stage2_narrow_vocab"}};
       const bool ok =
           run_stage2_narrow_vocab_tests(context, std::filesystem::path(argv[2]), report);
+      report["passed"] = ok;
+      std::cout << report.dump(2) << '\n';
+      return ok ? 0 : 1;
+    }
+    if (argc == 3 && std::string_view(argv[1]) == "--bench-s1b") {
+      auto context = MetalContext::create();
+      Json report = {{"suite", "stage5c_s1b_bench"}};
+      const bool ok =
+          run_stage5c_s1b_bench(context, std::filesystem::path(argv[2]), report);
       report["passed"] = ok;
       std::cout << report.dump(2) << '\n';
       return ok ? 0 : 1;

@@ -159,7 +159,10 @@ constexpr U32 kDFlashConcatLayerQkvBaseId = 0xF0000200u;
   }
   const char *en =
       std::getenv("OMLX_M5_ENABLE_Q4_S10_PACKED_INCREMENTAL_VOCAB");
-  return en != nullptr && std::string_view(en) == "1";
+  if (en != nullptr && std::string_view(en) == "0") {
+    return false;
+  }
+  return true;
 }
 [[nodiscard]] DFlashVocabSpan
 resolve_dflash_vocab_span(DFlashVocabTier tier, U32 full_vocab) noexcept {
@@ -4862,11 +4865,11 @@ DFlashPackedPreparedBatch DFlashForward::prepare_propose_packed_batch(
   }
 
   skey.has_ctx = (total_ctx > 0U);
-  // [MODEL:Qwen4-35B-A3B] M5 Ultra falsification (S1B / WI-D1): 4-bit NAX
-  // lm_head at B=2..8 is weight-bandwidth bound; disjoint column splitting
-  // reads identical weight DRAM bytes while adding +2 dispatches/barriers and
-  // PackedBatchKey churn (B=4 agg med regressed 358.88 -> 287.69 tok/s).
-  // Default OFF; opt in via OMLX_M5_ENABLE_Q4_S10_PACKED_INCREMENTAL_VOCAB=1.
+  // [MODEL:Qwen4-35B-A3B] Stage 5C verified (S1B / WI-D1): disjoint incremental
+  // vocab slicing beats full-tier fallback on M5 Ultra GPU microbenchmarks
+  // (+8.42%..+38.77% total, 0 Top-16 mismatches) and clean warm serve batches
+  // (B=4 3xT1+1xT2: +3.48% mean / +4.80% med; B=8 7xT1+1xF: +5.56% mean / +10.73% med).
+  // Default ON; rollback via OMLX_M5_DISABLE_Q4_S10_PACKED_INCREMENTAL_VOCAB=1.
   if (!cpu_selector && p.narrow_vocab_eligible &&
       c.vocabulary_size == 248320U &&
       dflash_packed_incremental_vocab_enabled()) {
