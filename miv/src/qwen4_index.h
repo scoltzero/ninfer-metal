@@ -544,8 +544,17 @@ inline U64 emit_qwen4_index(Encoder &e, const QwenModelConfig &config,
         e.profile.used_sage2 = true;
       }
 
+      // [MODEL:Qwen4-35B-A3B] Stage 2B (WI-P2b): single-pass Ballot Top-512
+      // candidate-compaction select for prefill (t >= 16), bit-exact to
+      // qwen4_index_select_kv_accel with identical page_scores semantics.
+      const bool use_q4_select_ballot =
+          config.is_qwen4_exp && config.hidden_size == 2048 &&
+          config.num_experts == 256 && t >= 16U &&
+          !qwen4_index_env_enabled("OMLX_M5_DISABLE_Q4_S10_SELECT_BALLOT");
       auto &select = e.emit(
-          "qwen_forward", "qwen4_index_select_kv_accel",
+          "qwen_forward",
+          use_q4_select_ballot ? "qwen4_index_select_ballot_kv_accel"
+                               : "qwen4_index_select_kv_accel",
           {.width = 256, .height = t}, {.width = 256},
           {index_scores, index_selected, qsa_pages, page_scores_ref});
       const U64 off = e.dynamic(select, 4, params, tw, pw);
@@ -666,8 +675,15 @@ inline U64 emit_qwen4_index(Encoder &e, const QwenModelConfig &config,
     e.dynamic(scores, 3, params, tw, pw);
     e.constant(scores, 4, kv_cfg);
 
+    // [MODEL:Qwen4-35B-A3B] Stage 2B (WI-P2b): single-pass Ballot Top-512.
+    const bool use_q4_select_ballot =
+        config.is_qwen4_exp && config.hidden_size == 2048 &&
+        config.num_experts == 256 && t >= 16U &&
+        !qwen4_index_env_enabled("OMLX_M5_DISABLE_Q4_S10_SELECT_BALLOT");
     auto &select = e.emit(
-        "qwen_forward", "qwen4_index_select_kv_accel",
+        "qwen_forward",
+        use_q4_select_ballot ? "qwen4_index_select_ballot_kv_accel"
+                             : "qwen4_index_select_kv_accel",
         {.width = 256, .height = t}, {.width = 256},
         {index_scores, index_selected, qsa_pages, page_scores_ref});
     const U64 off = e.dynamic(select, 4, params, tw, pw);
@@ -892,9 +908,17 @@ inline U64 emit_qwen4_index(Encoder &e, const QwenModelConfig &config,
     e.dynamic(scores, 3, params, tw, pw);
   }
 
+  // [MODEL:Qwen4-35B-A3B] Stage 2B (WI-P2b): single-pass Ballot Top-512.
+  const bool use_q4_select_ballot =
+      config.is_qwen4_exp && config.hidden_size == 2048 &&
+      config.num_experts == 256 && t >= 16U &&
+      !qwen4_index_env_enabled("OMLX_M5_DISABLE_Q4_S10_SELECT_BALLOT");
   auto &select =
-      e.emit("qwen_forward", "qwen4_index_select", {.width = 256, .height = t},
-             {.width = 256}, {index_scores, index_selected});
+      e.emit("qwen_forward",
+             use_q4_select_ballot ? "qwen4_index_select_ballot"
+                                  : "qwen4_index_select",
+             {.width = 256, .height = t}, {.width = 256},
+             {index_scores, index_selected});
   return e.dynamic(select, 2, params, tw, pw);
 }
 

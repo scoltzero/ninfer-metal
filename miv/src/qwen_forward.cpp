@@ -12341,6 +12341,9 @@ public:
     if (detail::forward::qwen4_index_env_enabled(
             "OMLX_M5_DISABLE_Q4_S10_INDEXER_BM64"))
       key += ".q4idx64_0";
+    if (detail::forward::qwen4_index_env_enabled(
+            "OMLX_M5_DISABLE_Q4_S10_SELECT_BALLOT"))
+      key += ".q4selb0";
     if (const char *env_a1s = std::getenv("OMLX_M5_Q4_S10_ATTN_1SPLIT_MAX_ENV");
         env_a1s != nullptr && env_a1s[0] != '\0')
       key += ".q4a1se" + std::string(env_a1s);

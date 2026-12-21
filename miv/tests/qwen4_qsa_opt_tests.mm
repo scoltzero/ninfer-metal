@@ -7397,6 +7397,271 @@ void test_stage4c_sharded_select(MetalEnv &m) {
                "32769..262144, KvAccel+ties+overflow, <=8.1 KiB SRAM, gating)\n";
 }
 
+void test_qwen4_select_ballot_parity(MetalEnv &m) {
+  auto p_old_kv =
+      m.pipe("omlx_m5_qwen_forward.metallib", @"qwen4_index_select_kv_accel");
+  auto p_new_kv = m.pipe("omlx_m5_qwen_forward.metallib",
+                         @"qwen4_index_select_ballot_kv_accel");
+  auto p_old = m.pipe("omlx_m5_qwen_forward.metallib", @"qwen4_index_select");
+  auto p_new =
+      m.pipe("omlx_m5_qwen_forward.metallib", @"qwen4_index_select_ballot");
+
+  constexpr uint32_t TOPK = 512u;
+  constexpr uint32_t RATIO = 4u;
+  constexpr uint32_t PAGE_TOKENS = 64u;
+  constexpr uint32_t BPP = PAGE_TOKENS / RATIO;
+
+  auto run_case = [&](const char *tag, uint32_t rows, uint32_t count,
+                      int regime, bool kv_accel) {
+    const uint32_t start =
+        (count * RATIO >= rows) ? (count * RATIO - rows) : 0u;
+    const uint32_t num_pages = (count + BPP - 1u) / BPP + 1u;
+    auto scores_b = m.buf(size_t(rows) * size_t(count) * 4u);
+    auto pages_b = m.buf(size_t(num_pages) * 4u);
+    auto sel_old = m.buf(size_t(rows) * TOPK * 4u);
+    auto sel_new = m.buf(size_t(rows) * TOPK * 4u);
+    auto ps_old = m.buf(size_t(num_pages) * 4u);
+    auto ps_new = m.buf(size_t(num_pages) * 4u);
+
+    float *sc = static_cast<float *>(scores_b.contents);
+    uint32_t *pg = static_cast<uint32_t *>(pages_b.contents);
+    std::mt19937 rng(0x2B00u + count * 17u + rows * 31u + uint32_t(regime));
+    std::uniform_real_distribution<float> u01(0.0f, 1.0f);
+
+    for (uint32_t lp = 0; lp < num_pages; ++lp) {
+      if (regime == 2 && lp < num_pages && (lp % 5u) != 0u) {
+        pg[lp] = 0xFFFFFFFFu; // mostly evicted (Fast Path B)
+      } else if (regime == 5 && (lp % 4u) == 1u) {
+        pg[lp] = 0xFFFFFFFFu; // 25% evicted + page_scores
+      } else {
+        pg[lp] = lp;
+      }
+    }
+
+    for (uint32_t r = 0; r < rows; ++r) {
+      float *row = sc + size_t(r) * count;
+      if (regime == 0) { // random (Fast Path C)
+        for (uint32_t b = 0; b < count; ++b) {
+          row[b] = (u01(rng) < 0.02f) ? (15.0f + u01(rng) * 25.0f)
+                                      : (0.01f + u01(rng) * 11.99f);
+        }
+      } else if (regime == 1) { // exact bin boundary (Fast Path A, disjoint)
+        const uint32_t r_cnt = (start + r + 1u) / RATIO;
+        for (uint32_t b = 0; b < count; ++b)
+          row[b] = 1.0f + 0.00001f * float(b & 255u);
+        if (r_cnt > TOPK) {
+          // Place 200 disjoint 100.0f blocks and (TOPK - 200) disjoint 16.0f+ blocks
+          // in [0, TOPK) (shuffled stride via permutation) so Fast Path A fires.
+          for (uint32_t k = 0; k < 200u; ++k)
+            row[k * 2u] = 100.0f;
+          for (uint32_t k = 0; k < (TOPK - 200u); ++k) {
+            const uint32_t idx = (k < 200u) ? (k * 2u + 1u) : (400u + (k - 200u));
+            row[idx] = 16.0f + 0.00001f * float(k & 7u);
+          }
+        }
+      } else if (regime == 2) { // mostly evicted (Fast Path B)
+        for (uint32_t b = 0; b < count; ++b)
+          row[b] = 0.5f + u01(rng) * 10.0f;
+      } else if (regime == 3) { // heavy ties overflow (Fallback D >1024 ties)
+        for (uint32_t b = 0; b < count; ++b)
+          row[b] = float((b * 3u + r) % 4u);
+      } else if (regime == 4) { // in-bin ties (<=1024 cands with exact ties)
+        const uint32_t r_cnt = (start + r + 1u) / RATIO;
+        for (uint32_t b = 0; b < count; ++b)
+          row[b] = 1.0f;
+        const uint32_t hi_n = std::min<uint32_t>(300u, r_cnt / 2u);
+        const uint32_t tie_n = std::min<uint32_t>(400u, r_cnt - hi_n);
+        for (uint32_t k = 0; k < hi_n; ++k)
+          row[(k * 13u) % r_cnt] = 50.0f + float(k & 3u);
+        for (uint32_t k = 0; k < tie_n; ++k) {
+          const uint32_t idx = (hi_n * 13u + k * 11u) % r_cnt;
+          if (row[idx] < 10.0f)
+            row[idx] = 16.0f;
+        }
+      } else if (regime == 5) { // evicted 25% + track page_scores
+        for (uint32_t b = 0; b < count; ++b)
+          row[b] = (u01(rng) < 0.02f) ? (15.0f + u01(rng) * 25.0f)
+                                      : (0.01f + u01(rng) * 11.99f);
+      } else { // ovf_multibit (Fallback D >1024 cands with varying low bits)
+        const uint32_t r_cnt = (start + r + 1u) / RATIO;
+        for (uint32_t b = 0; b < count; ++b)
+          row[b] = 1.0f + 0.00001f * float(b & 255u);
+        if (r_cnt > TOPK) {
+          for (uint32_t k = 0; k < 200u && k < r_cnt; ++k)
+            row[(k * 7u) % r_cnt] = 100.0f;
+          for (uint32_t k = 0; k < (TOPK - 200u) && (k * 5u + 1u) < r_cnt; ++k)
+            row[(k * 5u + 1u) % r_cnt] = 16.0f + 0.00001f * float(k & 7u);
+        }
+      }
+      // Inject occasional negative and -0.0f values (keep exact_bin top-512 intact)
+      if (regime == 1) {
+        if (count > TOPK + 16u) {
+          row[TOPK + 3u] = -INFINITY;
+          row[TOPK + 7u] = -0.0f;
+        }
+      } else if (count > 32u) {
+        row[3] = -INFINITY;
+        row[7] = -0.0f;
+      }
+    }
+
+    const std::array<uint32_t, 10> params = {
+        rows, start, 4u, 128u, RATIO, TOPK, count, 64u, f32_bits(1e-6f),
+        f32_bits(1e7f)};
+    const std::array<uint32_t, 2> kv_cfg = {PAGE_TOKENS, 1u};
+    std::memset(sel_old.contents, 0xAA, sel_old.length);
+    std::memset(sel_new.contents, 0xAA, sel_new.length);
+    std::memset(ps_old.contents, 0, ps_old.length);
+    std::memset(ps_new.contents, 0, ps_new.length);
+
+    (void)m.run_timed(^(id<MTLComputeCommandEncoder> enc) {
+      if (kv_accel) {
+        [enc setComputePipelineState:p_old_kv];
+        [enc setBuffer:scores_b offset:0 atIndex:0];
+        [enc setBuffer:sel_old offset:0 atIndex:1];
+        [enc setBuffer:pages_b offset:0 atIndex:2];
+        [enc setBuffer:ps_old offset:0 atIndex:3];
+        [enc setBytes:params.data() length:sizeof(params) atIndex:4];
+        [enc setBytes:kv_cfg.data() length:sizeof(kv_cfg) atIndex:5];
+      } else {
+        [enc setComputePipelineState:p_old];
+        [enc setBuffer:scores_b offset:0 atIndex:0];
+        [enc setBuffer:sel_old offset:0 atIndex:1];
+        [enc setBytes:params.data() length:sizeof(params) atIndex:2];
+      }
+      [enc dispatchThreadgroups:MTLSizeMake(1, rows, 1)
+          threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+    });
+
+    (void)m.run_timed(^(id<MTLComputeCommandEncoder> enc) {
+      if (kv_accel) {
+        [enc setComputePipelineState:p_new_kv];
+        [enc setBuffer:scores_b offset:0 atIndex:0];
+        [enc setBuffer:sel_new offset:0 atIndex:1];
+        [enc setBuffer:pages_b offset:0 atIndex:2];
+        [enc setBuffer:ps_new offset:0 atIndex:3];
+        [enc setBytes:params.data() length:sizeof(params) atIndex:4];
+        [enc setBytes:kv_cfg.data() length:sizeof(kv_cfg) atIndex:5];
+      } else {
+        [enc setComputePipelineState:p_new];
+        [enc setBuffer:scores_b offset:0 atIndex:0];
+        [enc setBuffer:sel_new offset:0 atIndex:1];
+        [enc setBytes:params.data() length:sizeof(params) atIndex:2];
+      }
+      [enc dispatchThreadgroups:MTLSizeMake(1, rows, 1)
+          threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+    });
+
+    const uint32_t *o = static_cast<const uint32_t *>(sel_old.contents);
+    const uint32_t *n = static_cast<const uint32_t *>(sel_new.contents);
+    for (uint32_t r = 0; r < rows; ++r) {
+      const uint32_t r_cnt = (start + r + 1u) / RATIO;
+      if (r_cnt <= TOPK)
+        continue;
+      for (uint32_t k = 0; k < TOPK; ++k) {
+        if (o[size_t(r) * TOPK + k] != n[size_t(r) * TOPK + k]) {
+          std::ostringstream oss;
+          oss << "Stage 2B mismatch [" << tag << "] kv=" << kv_accel
+              << " rows=" << rows << " count=" << count << " r=" << r
+              << " k=" << k << " old=" << o[size_t(r) * TOPK + k]
+              << " new=" << n[size_t(r) * TOPK + k];
+          throw std::runtime_error(oss.str());
+        }
+      }
+    }
+    if (kv_accel) {
+      const uint32_t *po = static_cast<const uint32_t *>(ps_old.contents);
+      const uint32_t *pn = static_cast<const uint32_t *>(ps_new.contents);
+      for (uint32_t lp = 0; lp < num_pages; ++lp) {
+        if (po[lp] != pn[lp]) {
+          std::ostringstream oss;
+          oss << "Stage 2B page_scores mismatch [" << tag << "] lp=" << lp
+              << " old=" << po[lp] << " new=" << pn[lp];
+          throw std::runtime_error(oss.str());
+        }
+      }
+    }
+  };
+
+  for (const uint32_t count : {300u, 600u, 2048u, 16384u, 65536u}) {
+    const std::vector<uint32_t> row_list =
+        (count >= 16384u) ? std::vector<uint32_t>{1u, 17u}
+                          : std::vector<uint32_t>{1u, 17u, 64u};
+    for (const uint32_t rows : row_list) {
+      for (int reg = 0; reg < 7; ++reg) {
+        const char *rname = (reg == 0)   ? "random"
+                            : (reg == 1) ? "exact_bin"
+                            : (reg == 2) ? "mostly_evicted"
+                            : (reg == 3) ? "heavy_ties_ovf"
+                            : (reg == 4) ? "in_bin_ties"
+                            : (reg == 5) ? "evicted25_ps"
+                                         : "ovf_multibit";
+        run_case(rname, rows, count, reg, true);
+        if (reg != 2 && reg != 5) {
+          run_case(rname, rows, count, reg, false);
+        }
+      }
+    }
+  }
+
+  // Verify emit_qwen4_index routing, rollback switch, and Flash-Next isolation.
+  {
+    auto ctx = MetalContext::create();
+    const std::filesystem::path libs(m.dir);
+    auto d_buf = ctx.make_buffer(4096);
+    detail::forward::Ref dref{&d_buf, 0, d_buf.size()};
+    auto make_cfg = [](int h, int e) {
+      QwenModelConfig c{};
+      c.is_qwen4_exp = true;
+      c.hidden_size = h;
+      c.num_experts = e;
+      c.num_attention_heads = 16;
+      c.num_key_value_heads = 2;
+      c.head_dim = 256;
+      c.partial_rotary_factor = 0.25;
+      c.rms_norm_eps = 1e-6;
+      c.rope_theta = 10000000.0;
+      c.indexer_n_heads = 4;
+      c.indexer_head_dim = 128;
+      c.indexer_compress_ratio = 4;
+      c.indexer_budget = 2048;
+      return c;
+    };
+    auto last_kernel = [&](const QwenModelConfig &cfg, bool kv_accel,
+                           uint32_t t) -> std::string {
+      detail::forward::Encoder enc(ctx, libs, t, "s2b.route");
+      enc.begin_stage("s2b");
+      (void)detail::forward::emit_qwen4_index(
+          enc, cfg, 16384u, t, dref, dref, dref, dref, dref, dref, dref, dref,
+          0u, 1u, {}, {}, kv_accel ? dref : detail::forward::Ref{},
+          kv_accel ? dref : detail::forward::Ref{}, 64u, true, false, {}, {},
+          false, nullptr, false);
+      MaterializedWeightView probe_w{};
+      enc.record_weight(probe_w, 1u, 1u, "probe", "test", "");
+      return enc.profile.weight_routes.back().function;
+    };
+    const auto cfg35 = make_cfg(2048, 256);
+    const auto cfg_fn = make_cfg(2560, 512);
+    ::unsetenv("OMLX_M5_DISABLE_Q4_S10_SELECT_BALLOT");
+    require(last_kernel(cfg35, true, 64u) ==
+                "qwen4_index_select_ballot_kv_accel",
+            "Stage 2B must route Qwen4-35B kv_accel prefill to ballot");
+    require(last_kernel(cfg35, false, 64u) == "qwen4_index_select_ballot",
+            "Stage 2B must route Qwen4-35B non-kv_accel prefill to ballot");
+    require(last_kernel(cfg_fn, true, 64u) == "qwen4_index_select_kv_accel",
+            "Stage 2B must isolate Flash-Next from ballot select");
+    ::setenv("OMLX_M5_DISABLE_Q4_S10_SELECT_BALLOT", "1", 1);
+    require(last_kernel(cfg35, true, 64u) == "qwen4_index_select_kv_accel",
+            "Stage 2B rollback must restore qwen4_index_select_kv_accel");
+    require(last_kernel(cfg35, false, 64u) == "qwen4_index_select",
+            "Stage 2B rollback must restore qwen4_index_select");
+    ::unsetenv("OMLX_M5_DISABLE_Q4_S10_SELECT_BALLOT");
+  }
+
+  std::cout << "[PASS] Stage-2B Ballot Top-512 select (0-bit byte-exact "
+               "selected + page_scores across 300..65536, 6 regimes, <=11.4 KiB SRAM)\n";
+}
+
 } // namespace
 
 int main(int argc, char **argv) {
@@ -7418,6 +7683,7 @@ int main(int argc, char **argv) {
     test_stage3_flash_next_gqa12_mma16sg(m);
     test_stage4b_dense_k_only(m);
     test_stage4c_sharded_select(m);
+    test_qwen4_select_ballot_parity(m);
     std::cout << "ALL QSA OPT TESTS PASSED\n";
     return 0;
   } catch (const std::exception &e) {

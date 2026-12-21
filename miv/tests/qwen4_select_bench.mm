@@ -231,7 +231,7 @@ int main(int argc, char **argv) {
     if (argc < 2) {
       std::cerr << "usage: omlx_m5_qwen4_select_bench <metallib_dir> "
                    "[--rows N] [--counts C1,C2,...] [--warmups W] [--iters I] "
-                   "[--track-page-scores 0|1] [--smoke]\n";
+                   "[--track-page-scores 0|1] [--compare-ballot] [--smoke]\n";
       return 2;
     }
     const std::filesystem::path lib_dir(argv[1]);
@@ -243,6 +243,7 @@ int main(int argc, char **argv) {
     uint32_t warmups = 3u;
     uint32_t iters = 10u;
     uint32_t track_page_scores = 1u;
+    bool compare_ballot = false;
 
     for (int i = 2; i < argc; ++i) {
       const std::string_view arg(argv[i]);
@@ -255,6 +256,8 @@ int main(int argc, char **argv) {
         counts = {2048u, 8192u};
         warmups = 1u;
         iters = 2u;
+      } else if (arg == "--compare-ballot") {
+        compare_ballot = true;
       } else if (arg == "--rows") {
         rows = uint32_t(std::stoul(std::string(next_arg())));
       } else if (arg == "--counts") {
@@ -296,6 +299,16 @@ int main(int argc, char **argv) {
       id<MTLComputePipelineState> pso =
           [device newComputePipelineStateWithFunction:fn error:&err];
       require(pso != nil, "Failed to build PSO for qwen4_index_select_kv_accel");
+      id<MTLComputePipelineState> pso_ballot = nil;
+      if (compare_ballot) {
+        id<MTLFunction> fn_b =
+            [lib newFunctionWithName:@"qwen4_index_select_ballot_kv_accel"];
+        require(fn_b != nil, "Missing qwen4_index_select_ballot_kv_accel");
+        pso_ballot =
+            [device newComputePipelineStateWithFunction:fn_b error:&err];
+        require(pso_ballot != nil,
+                "Failed to build PSO for qwen4_index_select_ballot_kv_accel");
+      }
 
       const uint32_t blocks_per_page = page_tokens / ratio;
       const uint32_t max_pages = (max_count + blocks_per_page - 1u) / blocks_per_page + 1u;
@@ -312,14 +325,27 @@ int main(int argc, char **argv) {
       id<MTLBuffer> selected_buf =
           [device newBufferWithLength:size_t(rows) * size_t(topk) * sizeof(uint32_t)
                               options:MTLResourceStorageModeShared];
+      id<MTLBuffer> selected_ballot_buf =
+          compare_ballot
+              ? [device newBufferWithLength:size_t(rows) * size_t(topk) *
+                                             sizeof(uint32_t)
+                                     options:MTLResourceStorageModeShared]
+              : nil;
       id<MTLBuffer> pages_buf =
           [device newBufferWithLength:size_t(max_pages) * sizeof(uint32_t)
                               options:MTLResourceStorageModeShared];
       id<MTLBuffer> page_scores_buf =
           [device newBufferWithLength:size_t(max_pages) * sizeof(uint32_t)
                               options:MTLResourceStorageModeShared];
+      id<MTLBuffer> page_scores_ballot_buf =
+          compare_ballot
+              ? [device newBufferWithLength:size_t(max_pages) * sizeof(uint32_t)
+                                     options:MTLResourceStorageModeShared]
+              : nil;
       require(scores_priv && staging && selected_buf && pages_buf &&
-                  page_scores_buf,
+                  page_scores_buf &&
+                  (!compare_ballot ||
+                   (selected_ballot_buf && page_scores_ballot_buf)),
               "Metal buffer allocation failed");
 
       Json results = Json::array();
@@ -358,15 +384,17 @@ int main(int argc, char **argv) {
           fill_scores_private(queue, staging, scores_priv, rows, count,
                               chunk_rows, dist);
 
-          auto dispatch_once = [&]() -> double {
+          auto dispatch_pso = [&](id<MTLComputePipelineState> p_cur,
+                                  id<MTLBuffer> sel_out_buf,
+                                  id<MTLBuffer> ps_out_buf) -> double {
             @autoreleasepool {
               id<MTLCommandBuffer> cb = [queue commandBuffer];
               id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
-              [enc setComputePipelineState:pso];
+              [enc setComputePipelineState:p_cur];
               [enc setBuffer:scores_priv offset:0 atIndex:0];
-              [enc setBuffer:selected_buf offset:0 atIndex:1];
+              [enc setBuffer:sel_out_buf offset:0 atIndex:1];
               [enc setBuffer:pages_buf offset:0 atIndex:2];
-              [enc setBuffer:page_scores_buf offset:0 atIndex:3];
+              [enc setBuffer:ps_out_buf offset:0 atIndex:3];
               [enc setBytes:&params length:sizeof(params) atIndex:4];
               [enc setBytes:&kv_cfg length:sizeof(kv_cfg) atIndex:5];
               [enc dispatchThreadgroups:MTLSizeMake(1, rows, 1)
@@ -375,9 +403,12 @@ int main(int argc, char **argv) {
               [cb commit];
               [cb waitUntilCompleted];
               require(cb.status == MTLCommandBufferStatusCompleted,
-                      "qwen4_index_select_kv_accel dispatch failed");
+                      "select kernel dispatch failed");
               return (cb.GPUEndTime - cb.GPUStartTime) * 1e3; // ms
             }
+          };
+          auto dispatch_once = [&]() -> double {
+            return dispatch_pso(pso, selected_buf, page_scores_buf);
           };
 
           // 1. Functional bit-exact verification against CPU reference.
@@ -455,7 +486,7 @@ int main(int argc, char **argv) {
           const double eff_gbs_5pass =
               med_ms > 0.0 ? (dram_bytes_5pass / (med_ms * 1e-3)) / 1e9 : 0.0;
 
-          results.push_back({
+          Json row_json = {
               {"count", count},
               {"ctx_tokens", count * ratio},
               {"dist", dist_name(dist)},
@@ -468,7 +499,78 @@ int main(int argc, char **argv) {
               {"select_10L_ms", med_ms * 10.0},
               {"eff_gbs_5pass_nom", eff_gbs_5pass},
               {"samples_ms", samples},
-          });
+          };
+
+          if (compare_ballot) {
+            zero_buffer(queue, page_scores_ballot_buf,
+                        size_t(num_pages) * sizeof(uint32_t));
+            std::memset(selected_ballot_buf.contents, 0xCC,
+                        size_t(rows) * size_t(topk) * sizeof(uint32_t));
+            (void)dispatch_pso(pso_ballot, selected_ballot_buf,
+                               page_scores_ballot_buf);
+            const uint32_t *so =
+                static_cast<const uint32_t *>(selected_buf.contents);
+            const uint32_t *sb =
+                static_cast<const uint32_t *>(selected_ballot_buf.contents);
+            for (uint32_t r = 0; r < rows; ++r) {
+              const uint32_t r_cnt = (start + r + 1u) / ratio;
+              if (r_cnt <= topk)
+                continue;
+              for (uint32_t k = 0; k < topk; ++k) {
+                if (so[size_t(r) * topk + k] != sb[size_t(r) * topk + k]) {
+                  throw std::runtime_error(
+                      std::string("Ballot byte mismatch in ") +
+                      dist_name(dist) + " count=" + std::to_string(count) +
+                      " row=" + std::to_string(r) + " k=" + std::to_string(k) +
+                      " old=" + std::to_string(so[size_t(r) * topk + k]) +
+                      " ballot=" + std::to_string(sb[size_t(r) * topk + k]));
+                }
+              }
+            }
+            if (track_page_scores != 0u) {
+              const uint32_t *po =
+                  static_cast<const uint32_t *>(page_scores_buf.contents);
+              const uint32_t *pb =
+                  static_cast<const uint32_t *>(page_scores_ballot_buf.contents);
+              for (uint32_t lp = 0; lp < num_pages; ++lp) {
+                require(po[lp] == pb[lp],
+                        "Ballot page_scores mismatch lp=" + std::to_string(lp));
+              }
+            }
+            for (uint32_t w = 0; w < warmups; ++w) {
+              if (track_page_scores != 0u) {
+                zero_buffer(queue, page_scores_ballot_buf,
+                            size_t(num_pages) * sizeof(uint32_t));
+              }
+              (void)dispatch_pso(pso_ballot, selected_ballot_buf,
+                                 page_scores_ballot_buf);
+            }
+            std::vector<double> bsamples;
+            bsamples.reserve(iters);
+            for (uint32_t it = 0; it < iters; ++it) {
+              if (track_page_scores != 0u) {
+                zero_buffer(queue, page_scores_ballot_buf,
+                            size_t(num_pages) * sizeof(uint32_t));
+              }
+              bsamples.push_back(dispatch_pso(pso_ballot, selected_ballot_buf,
+                                              page_scores_ballot_buf));
+            }
+            std::sort(bsamples.begin(), bsamples.end());
+            const double bmed =
+                (bsamples.size() % 2 == 1)
+                    ? bsamples[bsamples.size() / 2]
+                    : 0.5 * (bsamples[bsamples.size() / 2 - 1] +
+                             bsamples[bsamples.size() / 2]);
+            row_json["ballot_byte_exact"] = true;
+            row_json["ballot_min_ms"] = bsamples.front();
+            row_json["ballot_median_ms"] = bmed;
+            row_json["ballot_max_ms"] = bsamples.back();
+            row_json["ballot_10L_ms"] = bmed * 10.0;
+            row_json["speedup_x"] = (bmed > 0.0) ? (med_ms / bmed) : 0.0;
+            row_json["saved_10L_ms"] = (med_ms - bmed) * 10.0;
+            row_json["ballot_samples_ms"] = bsamples;
+          }
+          results.push_back(std::move(row_json));
         }
       }
 
