@@ -77,8 +77,22 @@ struct SelectorTestParams {
 struct SelectorTwoSpanTestParams {
   std::uint32_t active_vocab, prefix_n, tail_start, pad;
 };
+struct DFlashCompactHeadRowsTestParams {
+  std::uint32_t count = 0, h = 0, pad0 = 0, pad1 = 0;
+  std::array<std::uint32_t, 8> src_slots{};
+};
+struct SelectorMultiSpanTestParams {
+  std::uint32_t span0_active = 0, span0_prefix_n = 0, span0_tail_start = 0;
+  std::uint32_t span1_elem_off = 0, span1_vocab_start = 0, span1_n = 0;
+  std::uint32_t span2_elem_off = 0, span2_vocab_start = 0, span2_n = 0;
+  std::uint32_t pad0 = 0;
+  std::array<std::uint32_t, 8> slot_span_count{};
+  std::array<std::uint32_t, 8> slot_compact_idx{};
+};
 static_assert(sizeof(SelectorTestParams) == 100);
 static_assert(sizeof(SelectorTwoSpanTestParams) == 16);
+static_assert(sizeof(DFlashCompactHeadRowsTestParams) == 48);
+static_assert(sizeof(SelectorMultiSpanTestParams) == 104);
 
 bool run_stage2_narrow_vocab_tests(const MetalContext &context,
                                    const std::filesystem::path &libraries,
@@ -379,6 +393,480 @@ bool run_stage2_narrow_vocab_tests(const MetalContext &context,
   if (!run_sel_check(4u, 148288u, "b4_t2"))
     return false;
   report["stage2_selector_twospan_passed"] = true;
+
+  // 3. WI-D1 Disjoint Multi-Span lm_head + gather_head_rows 0-ULP parity.
+  U32 ms_head_mismatches = 0u;
+  if (nax_ok) {
+    const U64 code_bytes = U64(kTiles) * kGroups * 1024ULL;
+    const U64 sb_words = U64(kFullVocab) * kGroups;
+    std::vector<std::uint8_t> codes_host(code_bytes);
+    for (U64 i = 0; i < code_bytes; ++i) {
+      const U64 x = i * 6364136223846793005ULL + 1442695040888963407ULL;
+      codes_host[i] = std::uint8_t((x >> 24) & 0xffu);
+    }
+    std::vector<U32> sb_tiled_host(sb_words);
+    for (U32 g = 0; g < kGroups; ++g) {
+      for (U32 col = 0; col < kFullVocab; ++col) {
+        const float sc = 0.02f + 0.005f * float((col + g * 7u) % 13u);
+        const float bi = -0.15f + 0.02f * float((col * 3u + g) % 17u);
+        const U32 packed = U32(float_to_bf16(sc)) |
+                           (U32(float_to_bf16(bi)) << 16u);
+        const U32 tile = col / kBn;
+        const U32 inner = col % kBn;
+        sb_tiled_host[U64(tile) * kGroups * kBn + U64(g) * kBn + inner] =
+            packed;
+      }
+    }
+    auto codes_buf = context.upload(std::as_bytes(std::span(codes_host)));
+    auto sb_tiled_buf = context.upload(std::as_bytes(std::span(sb_tiled_host)));
+
+    constexpr U32 kMaxB = 8u;
+    constexpr U32 kMaxRows = kMaxB * 8u;
+    std::vector<std::uint16_t> x_host(U64(kMaxRows) * kHidden);
+    for (U32 r = 0; r < kMaxRows; ++r) {
+      for (U32 k = 0; k < kHidden; ++k) {
+        const float val =
+            std::sin(0.05f * float(r + 1u) * float(k + 1u)) * 0.5f;
+        x_host[U64(r) * kHidden + k] = float_to_bf16(val);
+      }
+    }
+    auto x_buf = context.upload(std::as_bytes(std::span(x_host)));
+    auto x_compact_buf = context.make_buffer(U64(kMaxRows) * kHidden * 2ULL);
+    auto xs_buf = context.make_buffer(U64(kMaxRows) * kGroups * 4ULL);
+    auto y_full_buf = context.make_buffer(U64(kMaxRows) * kFullVocab * 2ULL);
+    auto y_ms_buf = context.make_buffer(U64(kMaxRows) * kFullVocab * 2ULL);
+
+    TiledAffineWeight tw{};
+    tw.codes = Ref{&codes_buf, 0, codes_buf.size()};
+    tw.sb_tiled = Ref{&sb_tiled_buf, 0, sb_tiled_buf.size()};
+    tw.n = kFullVocab;
+    tw.k = kHidden;
+    tw.bn = kBn;
+    tw.padded_n = kFullVocab;
+    tw.split_k = 2u;
+    tw.bits = 4u;
+    tw.group_size = 64u;
+
+    struct MsHeadCase {
+      const char *tag;
+      U32 B;
+      std::array<U32, 8> tiers; // 1=T1, 2=T2, 3=Full
+    };
+    const std::array<MsHeadCase, 3> head_cases{{
+        {"b4_t1_f_t2_t1", 4u, {1u, 3u, 2u, 1u, 0u, 0u, 0u, 0u}},
+        {"b8_7t1_1f", 8u, {1u, 1u, 3u, 1u, 1u, 1u, 1u, 1u}},
+        {"b8_mixed3", 8u, {1u, 2u, 3u, 2u, 1u, 3u, 2u, 3u}},
+    }};
+
+    for (const auto &hc : head_cases) {
+      U32 n1 = 0u, n2 = 0u, n3 = 0u;
+      for (U32 b = 0; b < hc.B; ++b) {
+        if (hc.tiers[b] == 1u) ++n1;
+        else if (hc.tiers[b] == 2u) ++n2;
+        else ++n3;
+      }
+      const U32 total_rows = hc.B * 8u;
+      const U32 base_prefix = (n1 > 0u) ? 95744u : 148288u;
+      const U32 base_active = base_prefix + kTailN;
+      const bool has_3 = (n1 > 0u && n2 > 0u && n3 > 0u);
+      const U32 ext1_count = has_3 ? (n2 + n3) : n3;
+      const U32 ext2_count = has_3 ? n3 : 0u;
+      const U32 span1_start = (n1 == 0u) ? 148288u : 95744u;
+      const U32 span1_n = has_3 ? 52544u : ((n1 == 0u) ? 99712u : 152256u);
+      const U32 span2_start = 148288u;
+      const U32 span2_n = has_3 ? 99712u : 0u;
+      const U32 rows1 = 7u * ext1_count;
+      const U32 rows2 = 7u * ext2_count;
+
+      const U64 span0_bytes = U64(total_rows) * base_active * 2ULL;
+      const U64 off1_bytes = (span0_bytes + 255ULL) & ~255ULL;
+      const U64 span1_bytes = U64(rows1) * span1_n * 2ULL;
+      const U64 off2_bytes = (off1_bytes + span1_bytes + 255ULL) & ~255ULL;
+      const U64 span2_bytes = U64(rows2) * span2_n * 2ULL;
+
+      DFlashCompactHeadRowsTestParams ghp{.count = ext1_count, .h = kHidden};
+      std::array<U32, 8> slot_cidx{};
+      std::array<U32, 8> slot_scnt{};
+      U32 ci = 0u;
+      for (U32 b = 0; b < hc.B; ++b) {
+        if (hc.tiers[b] == 3u) {
+          ghp.src_slots[ci] = b;
+          slot_cidx[b] = ci;
+          slot_scnt[b] = has_3 ? 3u : 2u;
+          ++ci;
+        }
+      }
+      if (has_3) {
+        for (U32 b = 0; b < hc.B; ++b) {
+          if (hc.tiers[b] == 2u) {
+            ghp.src_slots[ci] = b;
+            slot_cidx[b] = ci;
+            slot_scnt[b] = 2u;
+            ++ci;
+          }
+        }
+      }
+      for (U32 b = 0; b < hc.B; ++b) {
+        if (slot_scnt[b] == 0u) slot_scnt[b] = 1u;
+      }
+
+      const Ref x_ref{&x_buf, 0, U64(total_rows) * kHidden * 2ULL};
+      const Ref xc_ref{&x_compact_buf, 0, U64(rows1) * kHidden * 2ULL};
+      const Ref xs_ref{&xs_buf, 0, xs_buf.size()};
+      const Ref yf_ref{&y_full_buf, 0, U64(total_rows) * kFullVocab * 2ULL};
+
+      Encoder e_full(context, libraries, total_rows,
+                     std::string("wid1.head.full.") + hc.tag);
+      linear_affine_nax(e_full, tw, x_ref, xs_ref, yf_ref, total_rows, 80u);
+      auto p_full = e_full.finish();
+
+      Encoder e_ms(context, libraries, total_rows,
+                   std::string("wid1.head.ms.") + hc.tag);
+      const U64 gw = kHidden >> 2u;
+      auto &gh = e_ms.emit("dflash_forward", "omlx_m5_dflash_gather_head_rows",
+                           {.width = gw, .height = U64(rows1)},
+                           {.width = std::min<U64>(gw, 256ULL), .height = 1ULL},
+                           {x_ref, xc_ref});
+      const auto ghp_b = std::as_bytes(std::span(&ghp, 1));
+      e_ms.dynamic(gh, 2, std::vector<std::byte>(ghp_b.begin(), ghp_b.end()));
+      const Ref y0{&y_ms_buf, 0, span0_bytes};
+      const Ref y1{&y_ms_buf, off1_bytes, span1_bytes};
+      bool ok_ms = linear_affine_nax_twospan(e_ms, tw, x_ref, xs_ref, y0,
+                                             base_prefix, kTailStart, kTailN,
+                                             total_rows, 80u);
+      ok_ms = ok_ms && linear_affine_nax_twospan(e_ms, tw, xc_ref, xs_ref, y1,
+                                                 0u, span1_start, span1_n,
+                                                 rows1, 80u);
+      if (rows2 > 0u) {
+        const Ref y2{&y_ms_buf, off2_bytes, span2_bytes};
+        ok_ms = ok_ms && linear_affine_nax_twospan(e_ms, tw, xc_ref, xs_ref, y2,
+                                                   0u, span2_start, span2_n,
+                                                   rows2, 80u);
+      }
+      if (!ok_ms) {
+        std::cerr << "WI-D1 multispan lm_head emitted false for " << hc.tag
+                  << '\n';
+        return false;
+      }
+      auto p_ms = e_ms.finish();
+
+      const std::array c1 = {MetalCommandInvocation{
+          .plan = &p_full.plan, .bindings = p_full.bindings, .parameters = &p_full.parameters}};
+      const std::array c2 = {MetalCommandInvocation{
+          .plan = &p_ms.plan, .bindings = p_ms.bindings, .parameters = &p_ms.parameters}};
+      static_cast<void>(context.execute_batch(c1));
+      static_cast<void>(context.execute_batch(c2));
+
+      const auto fb = y_full_buf.read(0, U64(total_rows) * kFullVocab * 2ULL);
+      const auto mb = y_ms_buf.read(0, off2_bytes + span2_bytes);
+      for (U32 b = 0; b < hc.B; ++b) {
+        for (U32 lr = 1u; lr < 8u; ++lr) {
+          const U32 grow = b * 8u + lr;
+          const U32 crow = slot_cidx[b] * 7u + (lr - 1u);
+          auto check_eq = [&](U32 full_c, U64 ms_byte_off) {
+            std::uint16_t u_f = 0, u_m = 0;
+            std::memcpy(&u_f, fb.data() + (U64(grow) * kFullVocab + full_c) * 2ULL, 2);
+            std::memcpy(&u_m, mb.data() + ms_byte_off, 2);
+            if (u_f != u_m) {
+              ++ms_head_mismatches;
+              if (ms_head_mismatches <= 4u) {
+                std::cerr << "WI-D1 lm_head mismatch " << hc.tag << " b=" << b
+                          << " lr=" << lr << " full_c=" << full_c << " u_f=" << u_f
+                          << " u_m=" << u_m << '\n';
+              }
+            }
+          };
+          for (U32 c = 0; c < base_active; ++c) {
+            const U32 fc = (c < base_prefix) ? c : (kTailStart + (c - base_prefix));
+            check_eq(fc, (U64(grow) * base_active + c) * 2ULL);
+          }
+          if (slot_scnt[b] >= 2u) {
+            for (U32 c = 0; c < span1_n; ++c) {
+              check_eq(span1_start + c,
+                       off1_bytes + (U64(crow) * span1_n + c) * 2ULL);
+            }
+          }
+          if (slot_scnt[b] >= 3u) {
+            for (U32 c = 0; c < span2_n; ++c) {
+              check_eq(span2_start + c,
+                       off2_bytes + (U64(crow) * span2_n + c) * 2ULL);
+            }
+          }
+        }
+      }
+    }
+  }
+  report["wi_d1_multispan_lm_head_mismatches"] = ms_head_mismatches;
+  if (ms_head_mismatches != 0u)
+    return false;
+
+  // 4. WI-D1 Multi-Span Batched Selector 0-bit exact Top-16 parity (all 4 mixes,
+  // B=4 and B=8, cross-span exact ties, >4 single-thread refill, permutation reuse).
+  auto run_ms_sel_case = [&](const char *tag, U32 batch_size,
+                             const std::array<U32, 8> &tiers,
+                             const std::array<U32, 8> *perm_tiers = nullptr) -> bool {
+    constexpr U32 kWidth = 8u;
+    constexpr U32 kTopK = 16u;
+    constexpr U32 kChunks = 64u;
+    const U32 rows = batch_size * kWidth;
+
+    auto ms_buf = context.make_buffer(U64(rows) * kFullVocab * 2ULL);
+    auto pids = context.make_buffer(U64(rows) * kChunks * kTopK * 4ULL);
+    auto psc = context.make_buffer(pids.size());
+    auto out_ids = context.make_buffer(U64(rows) * kTopK * 4ULL);
+    auto out_sc = context.make_buffer(out_ids.size());
+
+    Profile local_prof;
+    U64 cached_msp_off = 0ULL;
+    const int num_phases = (perm_tiers != nullptr) ? 2 : 1;
+
+    for (int phase = 0; phase < num_phases; ++phase) {
+      const auto &cur_tiers = (phase == 0) ? tiers : *perm_tiers;
+      const char *subtag = (phase == 0) ? "base" : "perm";
+
+      U32 n1 = 0u, n2 = 0u, n3 = 0u;
+      for (U32 b = 0; b < batch_size; ++b) {
+        if (cur_tiers[b] == 1u) ++n1;
+        else if (cur_tiers[b] == 2u) ++n2;
+        else ++n3;
+      }
+      const U32 base_prefix = (n1 > 0u) ? 95744u : 148288u;
+      const U32 base_active = base_prefix + kTailN;
+      const bool has_3 = (n1 > 0u && n2 > 0u && n3 > 0u);
+      const U32 ext1_count = has_3 ? (n2 + n3) : ((n1 > 0u && n2 > 0u) ? n2 : n3);
+      const U32 ext2_count = has_3 ? n3 : 0u;
+      const U32 span1_start = (n1 == 0u) ? 148288u : 95744u;
+      const U32 span1_n = has_3 ? 52544u
+                                : ((n1 == 0u) ? 99712u
+                                              : ((n3 > 0u) ? 152256u : 52544u));
+      const U32 span2_start = 148288u;
+      const U32 span2_n = has_3 ? 99712u : 0u;
+      const U32 rows1 = 7u * ext1_count;
+      const U32 rows2 = 7u * ext2_count;
+
+      const U64 span0_bytes = U64(rows) * base_active * 2ULL;
+      const U64 off1_bytes = (span0_bytes + 255ULL) & ~255ULL;
+      const U64 span1_bytes = U64(rows1) * span1_n * 2ULL;
+      const U64 off2_bytes = (off1_bytes + span1_bytes + 255ULL) & ~255ULL;
+      const U64 span2_bytes = U64(rows2) * span2_n * 2ULL;
+
+      std::vector<std::uint16_t> full_logits(U64(rows) * kFullVocab,
+                                             float_to_bf16(-8.0F));
+      std::vector<std::uint16_t> ms_logits((off2_bytes + span2_bytes) / 2ULL,
+                                           float_to_bf16(-8.0F));
+
+      SelectorMultiSpanTestParams msp{
+          .span0_active = base_active,
+          .span0_prefix_n = base_prefix,
+          .span0_tail_start = kTailStart,
+          .span1_elem_off = U32(off1_bytes / 2ULL),
+          .span1_vocab_start = span1_start,
+          .span1_n = span1_n,
+          .span2_elem_off = has_3 ? U32(off2_bytes / 2ULL) : 0u,
+          .span2_vocab_start = has_3 ? span2_start : 0u,
+          .span2_n = span2_n,
+      };
+      U32 ci = 0u;
+      if (has_3) {
+        for (U32 b = 0; b < batch_size; ++b) {
+          if (cur_tiers[b] == 3u) {
+            msp.slot_span_count[b] = 3u;
+            msp.slot_compact_idx[b] = ci++;
+          }
+        }
+        for (U32 b = 0; b < batch_size; ++b) {
+          if (cur_tiers[b] == 2u) {
+            msp.slot_span_count[b] = 2u;
+            msp.slot_compact_idx[b] = ci++;
+          } else if (cur_tiers[b] == 1u) {
+            msp.slot_span_count[b] = 1u;
+            msp.slot_compact_idx[b] = 0u;
+          }
+        }
+      } else {
+        const U32 base_tier = (n1 > 0u) ? 1u : 2u;
+        for (U32 b = 0; b < batch_size; ++b) {
+          if (cur_tiers[b] > base_tier) {
+            msp.slot_span_count[b] = 2u;
+            msp.slot_compact_idx[b] = ci++;
+          } else {
+            msp.slot_span_count[b] = 1u;
+            msp.slot_compact_idx[b] = 0u;
+          }
+        }
+      }
+
+      auto set_tok = [&](U32 b, U32 lr, U32 real_id, float val) {
+        const U32 grow = b * kWidth + lr;
+        const U32 crow = msp.slot_compact_idx[b] * 7u + (lr - 1u);
+        const std::uint16_t bf = float_to_bf16(val);
+        full_logits[U64(grow) * kFullVocab + real_id] = bf;
+        if (real_id < base_prefix) {
+          ms_logits[U64(grow) * base_active + real_id] = bf;
+        } else if (real_id >= kTailStart && real_id < kFullVocab) {
+          ms_logits[U64(grow) * base_active + base_prefix +
+                    (real_id - kTailStart)] = bf;
+        } else if (msp.slot_span_count[b] >= 2u && real_id >= span1_start &&
+                   real_id < span1_start + span1_n) {
+          ms_logits[U64(msp.span1_elem_off) + U64(crow) * span1_n +
+                    (real_id - span1_start)] = bf;
+        } else if (msp.slot_span_count[b] >= 3u && real_id >= span2_start &&
+                   real_id < span2_start + span2_n) {
+          ms_logits[U64(msp.span2_elem_off) + U64(crow) * span2_n +
+                    (real_id - span2_start)] = bf;
+        }
+      };
+
+      for (U32 b = 0; b < batch_size; ++b) {
+        for (U32 lr = 1u; lr < kWidth; ++lr) {
+          const U32 seed = b * 97u + lr * 31u + U32(phase) * 7u;
+          for (U32 t = 0; t < 64u; ++t) {
+            set_tok(b, lr, ((t * 521u + seed * 13u) % 95000u) + 8u,
+                    -1.0F + 0.125F * float((t + seed) % 12u));
+          }
+          // Cross-span exact score ties across Span 1, Span 2, and Span 0 tail.
+          set_tok(b, lr, 95744u, 7.25F);
+          set_tok(b, lr, 108705u, 6.5F);
+          set_tok(b, lr, 148288u, 7.25F);
+          set_tok(b, lr, 200000u, 6.5F);
+          set_tok(b, lr, 248010u, 7.25F);
+          set_tok(b, lr, 248046u, 6.5F);
+          // >4 winners mapped to the same (chunk=0, tid=0) across spans.
+          if (lr == 1u) {
+            for (U32 j = 0; j < 4u; ++j) {
+              set_tok(b, lr, j, 9.5F - 0.125F * float(j));
+              set_tok(b, lr, 65536u + j, 8.75F - 0.125F * float(j));
+              set_tok(b, lr, 95744u + j, 9.25F - 0.125F * float(j));
+              set_tok(b, lr, 148288u + j, 9.0F - 0.125F * float(j));
+            }
+          }
+        }
+      }
+
+      // Compute exact per-slot CPU oracle respecting each slot's tier mask & tie-break.
+      auto in_slot_tier = [&](U32 tier, U32 id) -> bool {
+        if (tier == 1u) return id < 95744u || id >= kTailStart;
+        if (tier == 2u) return id < 148288u || id >= kTailStart;
+        return true;
+      };
+      auto better = [](float sa, U32 ia, float sb, U32 ib) -> bool {
+        return sa > sb || (sa == sb && ia < ib);
+      };
+
+      ms_buf.write(std::as_bytes(std::span(ms_logits)));
+
+      if (phase == 0) {
+        std::vector<SelectorTestParams> sp_vec(
+            batch_size, SelectorTestParams{
+                            .vocab = kFullVocab,
+                            .hidden = kHidden,
+                            .rank = 64u,
+                            .top_k = kTopK,
+                            .blocks = (kFullVocab + 255u) / 256u,
+                            .groups = ((kFullVocab + 255u) / 256u + 31u) / 32u,
+                            .width = kWidth});
+        const auto sp_b = std::as_bytes(std::span(sp_vec));
+        const auto msp_b = std::as_bytes(std::span(&msp, 1));
+        std::vector<std::byte> sp_bytes(sp_b.begin(), sp_b.end());
+        std::vector<std::byte> msp_bytes(msp_b.begin(), msp_b.end());
+
+        const MetalDispatchSize g1{.width = kChunks * 256u,
+                                   .height = U64(batch_size) * 7u};
+        const MetalDispatchSize g2{.width = kChunks,
+                                   .height = U64(batch_size) * 7u};
+
+        Encoder em(context, libraries, rows,
+                   std::string("wid1.sel.ms.") + tag);
+        auto &s1 = em.emit(
+            "dflash_forward",
+            "omlx_m5_selector_topk16_stage1_batched_multispan", g1,
+            {.width = 256u},
+            {Ref{&ms_buf, 0, ms_buf.size()}, Ref{&pids, 0, pids.size()},
+             Ref{&psc, 0, psc.size()}});
+        em.dynamic(s1, 3, sp_bytes);
+        cached_msp_off = em.dynamic(s1, 4, msp_bytes);
+        auto &s2 = em.emit(
+            "dflash_forward", "omlx_m5_selector_topk16_stage2_batched", g2,
+            {.width = kChunks},
+            {Ref{&pids, 0, pids.size()}, Ref{&psc, 0, psc.size()},
+             Ref{&out_ids, 0, out_ids.size()}, Ref{&out_sc, 0, out_sc.size()}});
+        em.dynamic(s2, 4, sp_bytes);
+        local_prof = em.finish();
+      } else {
+        std::memcpy(local_prof.parameter_data.data() + cached_msp_off, &msp,
+                    sizeof(msp));
+        local_prof.parameters.write("step", local_prof.parameter_data);
+      }
+
+      const std::array calls = {MetalCommandInvocation{
+          .plan = &local_prof.plan,
+          .bindings = local_prof.bindings,
+          .parameters = &local_prof.parameters}};
+      static_cast<void>(context.execute_batch(calls));
+
+      const auto got_i = out_ids.read(0, out_ids.size());
+      const auto got_s = out_sc.read(0, out_sc.size());
+      for (U32 b = 0; b < batch_size; ++b) {
+        for (U32 lr = 1u; lr < kWidth; ++lr) {
+          const U32 r = b * kWidth + lr;
+          std::array<float, kTopK> best_s{};
+          std::array<U32, kTopK> best_i{};
+          best_s.fill(-INFINITY);
+          best_i.fill(0xffffffffu);
+          for (U32 id = 0; id < kFullVocab; ++id) {
+            if (!in_slot_tier(cur_tiers[b], id)) continue;
+            const std::uint16_t raw = full_logits[U64(r) * kFullVocab + id];
+            const float val = std::bit_cast<float>(U32(raw) << 16u);
+            if (!better(val, id, best_s[kTopK - 1u], best_i[kTopK - 1u]))
+              continue;
+            U32 pos = kTopK - 1u;
+            while (pos > 0u && better(val, id, best_s[pos - 1u], best_i[pos - 1u])) {
+              best_s[pos] = best_s[pos - 1u];
+              best_i[pos] = best_i[pos - 1u];
+              --pos;
+            }
+            best_s[pos] = val;
+            best_i[pos] = id;
+          }
+          for (U32 k = 0; k < kTopK; ++k) {
+            const U64 idx = U64(r) * kTopK + k;
+            U32 id_g = 0;
+            float sc_g = 0.0f;
+            std::memcpy(&id_g, got_i.data() + idx * 4ULL, 4);
+            std::memcpy(&sc_g, got_s.data() + idx * 4ULL, 4);
+            if (id_g != best_i[k] || sc_g != best_s[k]) {
+              std::cerr << "WI-D1 selector mismatch " << tag << "." << subtag
+                        << " b=" << b << " tier=" << cur_tiers[b] << " lr=" << lr
+                        << " k=" << k << " exp=(" << best_i[k] << "," << best_s[k]
+                        << ") got=(" << id_g << "," << sc_g << ")\n";
+              return false;
+            }
+          }
+        }
+      }
+    }
+    return true;
+  };
+
+  const std::array<U32, 8> perm_b4{3u, 1u, 1u, 2u, 0u, 0u, 0u, 0u};
+  if (!run_ms_sel_case("b4_t1_t2", 4u, {1u, 2u, 1u, 2u, 0u, 0u, 0u, 0u}))
+    return false;
+  if (!run_ms_sel_case("b4_t1_f", 4u, {1u, 3u, 1u, 1u, 0u, 0u, 0u, 0u}))
+    return false;
+  if (!run_ms_sel_case("b4_t2_f", 4u, {2u, 3u, 2u, 2u, 0u, 0u, 0u, 0u}))
+    return false;
+  if (!run_ms_sel_case("b4_all3_perm", 4u, {1u, 3u, 2u, 1u, 0u, 0u, 0u, 0u},
+                       &perm_b4))
+    return false;
+  if (!run_ms_sel_case("b8_t1_t2", 8u, {1u, 2u, 1u, 1u, 2u, 1u, 2u, 1u}))
+    return false;
+  if (!run_ms_sel_case("b8_t1_f", 8u, {1u, 1u, 3u, 1u, 1u, 1u, 1u, 1u}))
+    return false;
+  if (!run_ms_sel_case("b8_t2_f", 8u, {2u, 3u, 2u, 2u, 3u, 2u, 2u, 2u}))
+    return false;
+  if (!run_ms_sel_case("b8_all3", 8u, {1u, 2u, 3u, 2u, 1u, 3u, 2u, 3u}))
+    return false;
+  report["wi_d1_multispan_selector_passed"] = true;
   return true;
 }
 } // namespace

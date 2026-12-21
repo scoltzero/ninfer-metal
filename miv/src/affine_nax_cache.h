@@ -1751,8 +1751,9 @@ inline bool linear_affine_nax_twospan(Encoder &e, const TiledAffineWeight &tw,
     return true;
   }
 
-  if (affine_nax_apple10_or_forced(e) && sel_t >= 17u && sel_t <= 64u &&
-      t <= 64u && tw.split_k == 2u && (tw.padded_n % 32u) == 0u) {
+  if (affine_nax_apple10_or_forced(e) && sel_t >= 2u && t >= 2u &&
+      sel_t <= 64u && t <= 64u && tw.split_k == 2u &&
+      (tw.padded_n % 32u) == 0u) {
     ensure_affine_nax_xsum(e, x, xs, tw.k, explicit_t);
     const MetalDispatchSize grid{.width = U64(x_tiles) * 64u,
                                  .height = (mp + 31u) / 32u};
