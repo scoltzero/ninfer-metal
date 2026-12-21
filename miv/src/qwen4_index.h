@@ -1034,7 +1034,12 @@ inline std::vector<U64> emit_qwen4_sparse_attention_hd256(
 
     const bool disable_attn_1split =
         qwen4_index_env_enabled("OMLX_M5_DISABLE_Q4_S10_ATTN_1SPLIT");
-    U32 max_1split_env = (t >= 4U) ? 512U : ((t >= 2U) ? 128U : 0U);
+    // [MODEL:Qwen4-35B-A3B] M5 Ultra falsification (S1C-c): short-context
+    // 1-split direct-write regressed verify_t8 sage2_minf_attn by +41..+65 us
+    // (0.3664 -> 0.4078/0.4310 ms) due to 80-core occupancy drop. Default OFF
+    // (0U); opt in via OMLX_M5_Q4_S10_ATTN_1SPLIT_MAX_ENV=<N>. Mandatory
+    // mma_splits == 1U fallback and single-active split_merge stay active.
+    U32 max_1split_env = 0U;
     if (const char *env_a1s = std::getenv("OMLX_M5_Q4_S10_ATTN_1SPLIT_MAX_ENV");
         env_a1s != nullptr && env_a1s[0] != '\0') {
       char *endp = nullptr;

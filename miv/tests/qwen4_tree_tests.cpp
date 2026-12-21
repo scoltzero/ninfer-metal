@@ -1755,22 +1755,33 @@ void test_wi_d2c_gqa8_direct_and_single_split_merge(
 
     {
       ScopedEnv rb("OMLX_M5_DISABLE_Q4_S10_ATTN_1SPLIT", nullptr);
+      ScopedEnv me("OMLX_M5_Q4_S10_ATTN_1SPLIT_MAX_ENV", nullptr);
+      auto p_def = route_attn(cfg35, 4U, 512U, 0U, false);
+      require(p_def.attention_kernel ==
+                      "qwen4_sparse_attention_gqa8_mma_split_partial_bf16_f32_hd256" &&
+                  !p_def.attention_merge_kernel.empty(),
+              "WI-D2c default must keep 2-pass split_partial + split_merge at T=4 env=512");
+    }
+    {
+      ScopedEnv rb("OMLX_M5_DISABLE_Q4_S10_ATTN_1SPLIT", nullptr);
+      ScopedEnv me("OMLX_M5_Q4_S10_ATTN_1SPLIT_MAX_ENV", "512");
       auto p_d = route_attn(cfg35, 4U, 512U, 0U, false);
       require(p_d.attention_kernel ==
                       "qwen4_sparse_attention_gqa8_mma_direct_bf16_f32_hd256" &&
                   p_d.attention_merge_kernel.empty() && p_d.split_count == 1U,
-              "WI-D2c expected direct BF16 kernel at T=4 env=512");
+              "WI-D2c opt-in expected direct BF16 kernel at T=4 env=512");
       auto p_dt = route_attn(cfg35, 4U, 512U, 2U, true);
       require(p_dt.attention_kernel ==
                       "qwen4_sparse_attention_gqa8_mma_direct_tree_affine4_planar_hd256" &&
                   p_dt.attention_merge_kernel.empty(),
-              "WI-D2c expected direct tree Affine4 kernel at T=4 env=512");
+              "WI-D2c opt-in expected direct tree Affine4 kernel at T=4 env=512");
       auto p_fn = route_attn(cfg_fn, 4U, 512U, 2U, false);
       require(p_fn.attention_kernel.find("gqa8_mma_direct") == std::string::npos,
               "WI-D2c must isolate Flash-Next from gqa8_mma_direct");
     }
     {
       ScopedEnv rb("OMLX_M5_DISABLE_Q4_S10_ATTN_1SPLIT", "1");
+      ScopedEnv me("OMLX_M5_Q4_S10_ATTN_1SPLIT_MAX_ENV", "512");
       auto p_off = route_attn(cfg35, 4U, 512U, 0U, false);
       require(p_off.attention_kernel ==
                       "qwen4_sparse_attention_gqa8_mma_split_partial_bf16_f32_hd256" &&

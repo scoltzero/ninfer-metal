@@ -14292,7 +14292,10 @@ public:
               const U32 mma_splits =
                   std::min({target_splits, max_fit, max_tiles});
 
-              U32 packed_1split_max_env = 512U;
+              // [MODEL:Qwen4-35B-A3B] M5 Ultra falsification (S1C-c): default
+              // short-context 1-split override OFF (0U); opt in via
+              // OMLX_M5_Q4_S10_ATTN_1SPLIT_MAX_ENV=<N>.
+              U32 packed_1split_max_env = 0U;
               if (const char *env_a1s =
                       std::getenv("OMLX_M5_Q4_S10_ATTN_1SPLIT_MAX_ENV");
                   env_a1s != nullptr && env_a1s[0] != '\0') {
