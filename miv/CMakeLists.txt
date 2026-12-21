@@ -3268,6 +3268,12 @@ if(BUILD_TESTING AND TARGET omlx_m5_qwen_forward_resources)
   target_link_libraries(omlx_m5_qwen4_qsa_opt_tests PRIVATE omlx_m5_core_runtime "-framework Foundation" "-framework Metal")
   add_dependencies(omlx_m5_qwen4_qsa_opt_tests omlx_m5_qwen_forward_resources)
   add_test(NAME omlx_m5_qwen4_qsa_opt COMMAND omlx_m5_qwen4_qsa_opt_tests "${OMLX_M5_METAL_OUTPUT_DIR}")
+
+  add_executable(omlx_m5_qwen4_select_bench tests/qwen4_select_bench.mm)
+  target_include_directories(omlx_m5_qwen4_select_bench PRIVATE ${OMLX_M5_THIRD_PARTY_INCLUDE_DIR})
+  target_compile_options(omlx_m5_qwen4_select_bench PRIVATE -fobjc-arc)
+  target_link_libraries(omlx_m5_qwen4_select_bench PRIVATE omlx_m5_core_runtime "-framework Foundation" "-framework Metal")
+  add_dependencies(omlx_m5_qwen4_select_bench omlx_m5_qwen_forward_resources)
 endif()
 
 if(BUILD_TESTING AND Python_EXECUTABLE AND TARGET omlx_m5_qwen_forward_resources)
