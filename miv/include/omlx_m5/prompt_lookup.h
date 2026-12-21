@@ -4,17 +4,24 @@
 #include <array>
 #include <cstddef>
 #include <cstdint>
+#include <cstdlib>
 #include <memory>
 #include <optional>
 #include <span>
+#include <string_view>
 #include <vector>
 
 namespace omlx::m5 {
 
+// [MODEL:Qwen4-35B-A3B] Stage 5A (WI-D3): Compressed reverse prefix trie PLD
+// replacing sets10/6/5/4 + TreeSuffixAutomaton (~44 -> ~3.5 MiB/slot @ 256K),
+// preserving 3-neighbor branching & LookupAgreement scoring.
+// Rollback switch: OMLX_M5_DISABLE_Q4_S10_REVERSE_TRIE_PLD=1.
+//
 // Zero-VRAM multi-order (10-gram -> 6-gram -> 5-gram -> 4-gram) sliding
-// prompt-lookup drafter with 8192x4-way set-associative buckets, prompt vs
-// generated boundary tracking, branch-aware invariant-stem LCP truncation,
-// and a 1024-slot trailing-context lookahead rejection filter.
+// prompt-lookup drafter with prompt vs generated boundary tracking,
+// branch-aware invariant-stem LCP truncation, and a 1024-slot trailing-context
+// lookahead rejection filter.
 class PromptLookupDrafter final {
 public:
   static constexpr std::uint32_t kLongN = 10U;
@@ -47,6 +54,8 @@ public:
   };
 
   PromptLookupDrafter() = default;
+  explicit PromptLookupDrafter(bool use_reverse_trie) noexcept
+      : force_reverse_trie_(use_reverse_trie) {}
   ~PromptLookupDrafter() = default;
   PromptLookupDrafter(PromptLookupDrafter &&) noexcept = default;
   PromptLookupDrafter &operator=(PromptLookupDrafter &&) noexcept = default;
@@ -56,11 +65,18 @@ public:
         prompt_boundary_pos_(other.prompt_boundary_pos_),
         last_match_ngram_order_(other.last_match_ngram_order_),
         last_match_from_generated_(other.last_match_from_generated_),
+        has_rejections_(other.has_rejections_),
+        force_reverse_trie_(other.force_reverse_trie_),
         tail_hash_(other.tail_hash_), proposed_tokens_(other.proposed_tokens_),
         accepted_tokens_(other.accepted_tokens_),
         tree_accept_stats_(other.tree_accept_stats_),
-        storage_(other.storage_ ? std::make_unique<Storage>(*other.storage_)
-                                : nullptr) {}
+        trie_storage_(other.trie_storage_
+                          ? std::make_unique<TrieStorage>(*other.trie_storage_)
+                          : nullptr),
+        legacy_storage_(
+            other.legacy_storage_
+                ? std::make_unique<LegacyStorage>(*other.legacy_storage_)
+                : nullptr) {}
 
   PromptLookupDrafter &operator=(const PromptLookupDrafter &other) {
     if (this == &other) {
@@ -71,13 +87,57 @@ public:
     prompt_boundary_pos_ = other.prompt_boundary_pos_;
     last_match_ngram_order_ = other.last_match_ngram_order_;
     last_match_from_generated_ = other.last_match_from_generated_;
+    has_rejections_ = other.has_rejections_;
+    force_reverse_trie_ = other.force_reverse_trie_;
     tail_hash_ = other.tail_hash_;
     proposed_tokens_ = other.proposed_tokens_;
     accepted_tokens_ = other.accepted_tokens_;
     tree_accept_stats_ = other.tree_accept_stats_;
-    storage_ = other.storage_ ? std::make_unique<Storage>(*other.storage_)
-                              : nullptr;
+    trie_storage_ = other.trie_storage_
+                        ? std::make_unique<TrieStorage>(*other.trie_storage_)
+                        : nullptr;
+    legacy_storage_ =
+        other.legacy_storage_
+            ? std::make_unique<LegacyStorage>(*other.legacy_storage_)
+            : nullptr;
     return *this;
+  }
+
+  static bool reverse_trie_disabled_by_env() noexcept {
+    const char *env = std::getenv("OMLX_M5_DISABLE_Q4_S10_REVERSE_TRIE_PLD");
+    return env != nullptr && std::string_view(env) == "1";
+  }
+
+  [[nodiscard]] bool using_reverse_trie() const noexcept {
+    if (trie_storage_) {
+      return true;
+    }
+    if (legacy_storage_) {
+      return false;
+    }
+    return force_reverse_trie_.value_or(!reverse_trie_disabled_by_env());
+  }
+
+  [[nodiscard]] std::size_t memory_bytes() const noexcept {
+    std::size_t total = sizeof(*this);
+    if (trie_storage_) {
+      total += sizeof(TrieStorage) + trie_storage_->allocated_bytes();
+    }
+    if (legacy_storage_) {
+      total += sizeof(LegacyStorage) + legacy_storage_->sam.allocated_bytes();
+    }
+    return total;
+  }
+
+  [[nodiscard]] std::size_t logical_memory_bytes() const noexcept {
+    std::size_t total = sizeof(*this);
+    if (trie_storage_) {
+      total += sizeof(TrieStorage) + trie_storage_->logical_bytes();
+    }
+    if (legacy_storage_) {
+      total += sizeof(LegacyStorage) + legacy_storage_->sam.logical_bytes();
+    }
+    return total;
   }
 
   void reset() noexcept {
@@ -86,19 +146,26 @@ public:
     tail_hash_ = 0ULL;
     last_match_ngram_order_ = 0U;
     last_match_from_generated_ = false;
+    has_rejections_ = false;
     tree_accept_stats_.fill({});
-    if (storage_) {
-      storage_->sam.reset();
+    if (trie_storage_) {
+      trie_storage_->trie.reset();
+    }
+    if (legacy_storage_) {
+      legacy_storage_->sam.reset();
     }
     ++generation_;
     if (generation_ == 0U) {
       generation_ = 1U;
-      if (storage_) {
-        storage_->sets10.fill({});
-        storage_->sets6.fill({});
-        storage_->sets5.fill({});
-        storage_->sets4.fill({});
-        storage_->reject_table.fill({});
+      if (trie_storage_ && trie_storage_->reject_table) {
+        trie_storage_->reject_table->fill({});
+      }
+      if (legacy_storage_) {
+        legacy_storage_->sets10.fill({});
+        legacy_storage_->sets6.fill({});
+        legacy_storage_->sets5.fill({});
+        legacy_storage_->sets4.fill({});
+        legacy_storage_->reject_table.fill({});
       }
     }
   }
@@ -120,7 +187,14 @@ public:
     if (total < 2U) {
       return;
     }
-    Storage &st = ensure_storage();
+    if (using_reverse_trie()) {
+      TrieStorage &st = ensure_trie_storage();
+      st.trie.ingest_i32(prompt_tokens);
+      indexed_len_ = static_cast<std::uint32_t>(total - 1U);
+      tail_hash_ = tail_signature_i32(prompt_tokens.first(indexed_len_));
+      return;
+    }
+    LegacyStorage &st = ensure_legacy_storage();
     const std::uint32_t target_len = static_cast<std::uint32_t>(total - 1U);
     for (std::uint32_t end = 0U; end < target_len; ++end) {
       const std::uint32_t next_tok =
@@ -176,10 +250,36 @@ public:
     }
 
     if (indexed_len_ == target_len) {
+      if (using_reverse_trie()) {
+        TrieStorage &st = ensure_trie_storage();
+        if (st.trie.indexed_tokens() < total) {
+          st.trie.ingest(tokens);
+        }
+      } else {
+        LegacyStorage &st = ensure_legacy_storage();
+        st.sam.ingest(tokens);
+      }
       return;
     }
 
-    Storage &st = ensure_storage();
+    if (using_reverse_trie()) {
+      TrieStorage &st = ensure_trie_storage();
+      if (has_rejections_) {
+        for (std::uint32_t end = indexed_len_; end < target_len; ++end) {
+          if (end + 1U >= kFallbackN && is_generated_pos(end + 1U)) {
+            const std::uint64_t h4 =
+                hash_span(tokens.subspan(end + 1U - kFallbackN, kFallbackN));
+            clear_rejection_hashed(h4, tokens[end + 1U]);
+          }
+        }
+      }
+      st.trie.ingest(tokens);
+      indexed_len_ = target_len;
+      tail_hash_ = tail_signature(tokens.first(indexed_len_));
+      return;
+    }
+
+    LegacyStorage &st = ensure_legacy_storage();
     for (std::uint32_t end = indexed_len_; end < target_len; ++end) {
       const std::uint32_t next_tok = tokens[end + 1U];
       if (end + 1U >= kLongN) {
@@ -360,8 +460,6 @@ public:
         return {};
       }
       ingest(committed_tokens);
-      Storage &st = ensure_storage();
-      st.sam.ingest(committed_tokens);
       return select_sam_tree_proposal(committed_tokens, anchor, limit_k, out_draft);
     }
     if (committed_tokens.size() < kFallbackN) {
@@ -513,6 +611,18 @@ private:
       }
       sam_len_ = n;
       sam_tail_sig_ = tail_signature_i32(tokens);
+    }
+
+    [[nodiscard]] std::size_t allocated_bytes() const noexcept {
+      return states_.capacity() * sizeof(SamState) +
+             edges_.capacity() * sizeof(SamEdge) +
+             table_.capacity() * sizeof(std::uint32_t);
+    }
+
+    [[nodiscard]] std::size_t logical_bytes() const noexcept {
+      return states_.size() * sizeof(SamState) +
+             edges_.size() * sizeof(SamEdge) +
+             table_.size() * sizeof(std::uint32_t);
     }
 
     [[nodiscard]] QueryHit query(std::uint32_t anchor) const noexcept {
@@ -731,7 +841,564 @@ private:
     std::uint64_t sam_tail_sig_ = 0ULL;
   };
 
-  struct Storage {
+  // [MODEL:Qwen4-35B-A3B] Stage 5A (WI-D3): Zero-duplicate-buffer compressed
+  // reverse prefix trie (Splash LookupIndex design + end_pos[3] tracking).
+  // Leaf bit 31 marks a token end position directly without a node allocation;
+  // each internal node stores two inline branches before spilling to `table_`.
+  class ReversePrefixTrie final {
+  public:
+    static constexpr std::uint32_t kNone = 0xFFFFFFFFU;
+    static constexpr std::uint32_t kMinimumMatch = 3U;
+    static constexpr std::uint32_t kLongestMatch = 64U;
+    static constexpr std::uint32_t kLeaf = std::uint32_t{1U} << 31U;
+    static constexpr std::size_t kInitialSlots = 256U;
+    static constexpr std::size_t kMaxRetainedSlots = 4096U;
+    static constexpr std::size_t kMaxRetainedNodes = 4096U;
+
+    struct Branch {
+      std::uint32_t token = 0U;
+      std::uint32_t child = 0U;
+    };
+
+    struct Node {
+      std::uint32_t depth = 0U;
+      std::array<std::uint32_t, 3> end_pos{kNone, kNone, kNone};
+      Branch first{};
+      Branch second{};
+    };
+    static_assert(sizeof(Node) == 32U);
+
+    struct Edge {
+      std::uint32_t parent = 0U;
+      std::uint32_t child = 0U;
+    };
+    static_assert(sizeof(Edge) == 8U);
+
+    struct QueryHit {
+      std::uint32_t match_len = 0U;
+      std::array<std::uint32_t, 3> end_pos{kNone, kNone, kNone};
+    };
+
+    struct FixedOrderHits {
+      std::array<std::uint32_t, 3> ep4{kNone, kNone, kNone};
+      std::array<std::uint32_t, 3> ep5{kNone, kNone, kNone};
+      std::array<std::uint32_t, 3> ep6{kNone, kNone, kNone};
+      std::array<std::uint32_t, 3> ep10{kNone, kNone, kNone};
+      bool has4 = false;
+      bool has5 = false;
+      bool has6 = false;
+      bool has10 = false;
+    };
+
+    void reset() noexcept {
+      trie_len_ = 0U;
+      trie_tail_sig_ = 0ULL;
+      occupied_ = 0U;
+      if (table_.size() > kMaxRetainedSlots) {
+        std::vector<Edge>().swap(table_);
+      } else if (!table_.empty()) {
+        std::fill(table_.begin(), table_.end(), Edge{});
+      }
+      if (nodes_.capacity() > kMaxRetainedNodes) {
+        std::vector<Node>().swap(nodes_);
+      } else {
+        nodes_.clear();
+      }
+    }
+
+    [[nodiscard]] std::uint32_t indexed_tokens() const noexcept {
+      return trie_len_;
+    }
+
+    [[nodiscard]] std::size_t allocated_bytes() const noexcept {
+      return nodes_.capacity() * sizeof(Node) +
+             table_.capacity() * sizeof(Edge);
+    }
+
+    [[nodiscard]] std::size_t logical_bytes() const noexcept {
+      return nodes_.size() * sizeof(Node) + table_.size() * sizeof(Edge);
+    }
+
+    void ingest(std::span<const std::uint32_t> tokens) {
+      if (tokens.size() >= kLeaf) {
+        return;
+      }
+      const auto n = static_cast<std::uint32_t>(tokens.size());
+      if (n == 0U) {
+        if (trie_len_ != 0U) {
+          reset();
+        }
+        return;
+      }
+      if (n < trie_len_ ||
+          (trie_len_ > 0U &&
+           tail_signature(tokens.first(trie_len_)) != trie_tail_sig_)) {
+        reset();
+      }
+      if (trie_len_ == n) {
+        return;
+      }
+      ensure_ready();
+      for (std::uint32_t pos = std::max<std::uint32_t>(trie_len_, kMinimumMatch - 1U);
+           pos < n; ++pos) {
+        extend(tokens, pos);
+      }
+      trie_len_ = n;
+      trie_tail_sig_ = tail_signature(tokens);
+    }
+
+    void ingest_i32(std::span<const std::int32_t> tokens) {
+      reset();
+      if (tokens.size() >= kLeaf) {
+        return;
+      }
+      const auto n = static_cast<std::uint32_t>(tokens.size());
+      if (n == 0U) {
+        return;
+      }
+      ensure_ready();
+      for (std::uint32_t pos = kMinimumMatch - 1U; pos < n; ++pos) {
+        extend(tokens, pos);
+      }
+      trie_len_ = n;
+      trie_tail_sig_ = tail_signature_i32(tokens);
+    }
+
+    [[nodiscard]] QueryHit query(std::span<const std::uint32_t> committed,
+                                 std::uint32_t anchor) const noexcept {
+      const std::size_t n = committed.size();
+      if (n < 2U || table_.empty() || nodes_.empty()) {
+        return {};
+      }
+      const std::uint32_t max_qlen = static_cast<std::uint32_t>(
+          std::min<std::size_t>(kLongestMatch, n + 1U));
+      auto qtok = [&](std::uint32_t d) noexcept -> std::uint32_t {
+        return (d == 0U) ? anchor : committed[n - d];
+      };
+      QueryHit best{};
+      std::uint32_t parent = 0U;
+      for (;;) {
+        const auto &node = nodes_[parent];
+        const std::uint32_t parent_depth = node.depth;
+        std::uint32_t child = 0U;
+        if (parent == 0U) {
+          child = find_root_child(committed, qtok(0U), qtok(1U), qtok(2U));
+        } else {
+          const std::uint32_t tok = qtok(parent_depth);
+          if (node.first.child != 0U && node.first.token == tok) {
+            child = node.first.child;
+          } else if (node.second.child != 0U && node.second.token == tok) {
+            child = node.second.child;
+          } else {
+            child = find_branch_child(committed, parent, tok);
+          }
+        }
+        if (child == 0U) {
+          return best;
+        }
+        const std::uint32_t old = latest_pos(child);
+        const std::uint32_t c_depth = child_depth(child);
+        const std::uint32_t limit = std::min<std::uint32_t>(c_depth, max_qlen);
+        std::uint32_t common = (parent != 0U) ? (parent_depth + 1U) : kMinimumMatch;
+        while (common < limit && committed[old - common] == qtok(common)) {
+          ++common;
+        }
+        best = QueryHit{
+            .match_len = common,
+            .end_pos = child_end_pos(child),
+        };
+        if ((child & kLeaf) != 0U || common < c_depth || common >= max_qlen) {
+          return best;
+        }
+        parent = child;
+      }
+    }
+
+    [[nodiscard]] FixedOrderHits
+    query_fixed_orders(std::span<const std::uint32_t> committed,
+                       std::span<const std::uint32_t> query_tail) const noexcept {
+      FixedOrderHits out{};
+      const std::size_t qlen = std::min<std::size_t>(query_tail.size(), kLongN);
+      if (qlen < kMinimumMatch || table_.empty() || nodes_.empty()) {
+        return out;
+      }
+      auto qtok = [&](std::uint32_t d) noexcept -> std::uint32_t {
+        return query_tail[qlen - 1U - d];
+      };
+      std::uint32_t parent = 0U;
+      for (;;) {
+        const auto &node = nodes_[parent];
+        const std::uint32_t parent_depth = node.depth;
+        std::uint32_t child = 0U;
+        if (parent == 0U) {
+          child = find_root_child(committed, qtok(0U), qtok(1U), qtok(2U));
+        } else {
+          const std::uint32_t tok = qtok(parent_depth);
+          if (node.first.child != 0U && node.first.token == tok) {
+            child = node.first.child;
+          } else if (node.second.child != 0U && node.second.token == tok) {
+            child = node.second.child;
+          } else {
+            child = find_branch_child(committed, parent, tok);
+          }
+        }
+        if (child == 0U) {
+          return out;
+        }
+        const std::uint32_t old = latest_pos(child);
+        const std::uint32_t c_depth = child_depth(child);
+        const std::uint32_t limit =
+            std::min<std::uint32_t>(c_depth, static_cast<std::uint32_t>(qlen));
+        std::uint32_t common = (parent != 0U) ? (parent_depth + 1U) : kMinimumMatch;
+        while (common < limit && committed[old - common] == qtok(common)) {
+          ++common;
+        }
+        const auto ep = child_end_pos(child);
+        if (4U > parent_depth && 4U <= common) {
+          out.ep4 = ep;
+          out.has4 = true;
+        }
+        if (5U > parent_depth && 5U <= common) {
+          out.ep5 = ep;
+          out.has5 = true;
+        }
+        if (6U > parent_depth && 6U <= common) {
+          out.ep6 = ep;
+          out.has6 = true;
+        }
+        if (10U > parent_depth && 10U <= common) {
+          out.ep10 = ep;
+          out.has10 = true;
+        }
+        if ((child & kLeaf) != 0U || common < c_depth ||
+            common >= static_cast<std::uint32_t>(qlen)) {
+          return out;
+        }
+        parent = child;
+      }
+    }
+
+    [[nodiscard]] std::array<std::uint32_t, 3>
+    query_exact_4(std::span<const std::uint32_t> committed,
+                  std::span<const std::uint32_t> ctx4) const noexcept {
+      if (ctx4.size() != kFallbackN || table_.empty() || nodes_.empty()) {
+        return {kNone, kNone, kNone};
+      }
+      const std::uint32_t q0 = ctx4[3];
+      const std::uint32_t q1 = ctx4[2];
+      const std::uint32_t q2 = ctx4[1];
+      const std::uint32_t q3 = ctx4[0];
+      std::uint32_t child = find_root_child(committed, q0, q1, q2);
+      if (child == 0U) {
+        return {kNone, kNone, kNone};
+      }
+      std::uint32_t old = latest_pos(child);
+      std::uint32_t c_depth = child_depth(child);
+      if (c_depth >= 4U) {
+        return (committed[old - 3U] == q3)
+                   ? child_end_pos(child)
+                   : std::array<std::uint32_t, 3>{kNone, kNone, kNone};
+      }
+      if ((child & kLeaf) != 0U) {
+        return {kNone, kNone, kNone};
+      }
+      // c_depth == 3 on an internal node: take one branch step on q3.
+      const auto &node = nodes_[child];
+      std::uint32_t next_child = 0U;
+      if (node.first.child != 0U && node.first.token == q3) {
+        next_child = node.first.child;
+      } else if (node.second.child != 0U && node.second.token == q3) {
+        next_child = node.second.child;
+      } else {
+        next_child = find_branch_child(committed, child, q3);
+      }
+      if (next_child == 0U || child_depth(next_child) < 4U) {
+        return {kNone, kNone, kNone};
+      }
+      return child_end_pos(next_child);
+    }
+
+  private:
+    static std::uint64_t hash_root(std::uint32_t q0, std::uint32_t q1,
+                                   std::uint32_t q2) noexcept {
+      std::uint64_t key = static_cast<std::uint64_t>(q0);
+      key ^= static_cast<std::uint64_t>(q1) * 0xBF58476D1CE4E5B9ULL;
+      key ^= static_cast<std::uint64_t>(q2) * 0x94D049BB133111EBULL;
+      key = (key ^ (key >> 30U)) * 0xBF58476D1CE4E5B9ULL;
+      key = (key ^ (key >> 27U)) * 0x94D049BB133111EBULL;
+      return key ^ (key >> 31U);
+    }
+
+    static std::uint64_t hash_branch(std::uint32_t parent,
+                                     std::uint32_t token) noexcept {
+      std::uint64_t key = (static_cast<std::uint64_t>(parent) << 32U) |
+                          static_cast<std::uint64_t>(token);
+      key = (key ^ (key >> 30U)) * 0xBF58476D1CE4E5B9ULL;
+      key = (key ^ (key >> 27U)) * 0x94D049BB133111EBULL;
+      return key ^ (key >> 31U);
+    }
+
+    [[nodiscard]] std::uint32_t latest_pos(std::uint32_t child) const noexcept {
+      return (child & kLeaf) != 0U ? (child ^ kLeaf) : nodes_[child].end_pos[0];
+    }
+
+    [[nodiscard]] std::array<std::uint32_t, 3>
+    child_end_pos(std::uint32_t child) const noexcept {
+      return (child & kLeaf) != 0U
+                 ? std::array<std::uint32_t, 3>{child ^ kLeaf, kNone, kNone}
+                 : nodes_[child].end_pos;
+    }
+
+    [[nodiscard]] std::uint32_t child_depth(std::uint32_t child) const noexcept {
+      return (child & kLeaf) != 0U
+                 ? std::min<std::uint32_t>(kLongestMatch, (child ^ kLeaf) + 1U)
+                 : nodes_[child].depth;
+    }
+
+    static void push_end_pos(std::array<std::uint32_t, 3> &ep,
+                             std::uint32_t pos) noexcept {
+      if (ep[0] != pos) {
+        ep[2] = ep[1];
+        ep[1] = ep[0];
+        ep[0] = pos;
+      }
+    }
+
+    void ensure_ready() {
+      if (nodes_.empty()) {
+        nodes_.push_back(Node{});
+      }
+      if (table_.empty()) {
+        table_.assign(kInitialSlots, Edge{});
+      }
+    }
+
+    void reserve_node_slot() {
+      if (nodes_.size() == nodes_.capacity()) {
+        const std::size_t cur = nodes_.capacity();
+        nodes_.reserve(std::max<std::size_t>(256U, cur + cur / 2U));
+      }
+    }
+
+    template <typename TokT>
+    [[nodiscard]] std::size_t locate_for_insert(std::span<const TokT> tokens,
+                                                std::uint32_t parent,
+                                                std::uint32_t pos) const noexcept {
+      const std::uint32_t depth = nodes_[parent].depth;
+      const auto tok0 = static_cast<std::uint32_t>(tokens[pos - depth]);
+      std::uint64_t h = 0ULL;
+      std::uint32_t t1 = 0U;
+      std::uint32_t t2 = 0U;
+      if (parent == 0U) {
+        t1 = static_cast<std::uint32_t>(tokens[pos - 1U]);
+        t2 = static_cast<std::uint32_t>(tokens[pos - 2U]);
+        h = hash_root(tok0, t1, t2);
+      } else {
+        h = hash_branch(parent, tok0);
+      }
+      const std::size_t mask = table_.size() - 1U;
+      for (std::size_t at = static_cast<std::size_t>(h) & mask;;
+           at = (at + 1U) & mask) {
+        const Edge e = table_[at];
+        if (e.child == 0U) {
+          return at;
+        }
+        if (e.parent != parent) {
+          continue;
+        }
+        const std::uint32_t prev = latest_pos(e.child);
+        if (static_cast<std::uint32_t>(tokens[prev - depth]) == tok0 &&
+            (parent != 0U ||
+             (static_cast<std::uint32_t>(tokens[prev - 1U]) == t1 &&
+              static_cast<std::uint32_t>(tokens[prev - 2U]) == t2))) {
+          return at;
+        }
+      }
+    }
+
+    [[nodiscard]] std::uint32_t
+    find_root_child(std::span<const std::uint32_t> committed, std::uint32_t q0,
+                    std::uint32_t q1, std::uint32_t q2) const noexcept {
+      if (table_.empty()) {
+        return 0U;
+      }
+      const std::size_t mask = table_.size() - 1U;
+      for (std::size_t at = static_cast<std::size_t>(hash_root(q0, q1, q2)) & mask;;
+           at = (at + 1U) & mask) {
+        const Edge e = table_[at];
+        if (e.child == 0U) {
+          return 0U;
+        }
+        if (e.parent != 0U) {
+          continue;
+        }
+        const std::uint32_t prev = latest_pos(e.child);
+        if (committed[prev] == q0 && committed[prev - 1U] == q1 &&
+            committed[prev - 2U] == q2) {
+          return e.child;
+        }
+      }
+    }
+
+    [[nodiscard]] std::uint32_t
+    find_branch_child(std::span<const std::uint32_t> committed,
+                      std::uint32_t parent, std::uint32_t tok) const noexcept {
+      if (table_.empty()) {
+        return 0U;
+      }
+      const std::uint32_t depth = nodes_[parent].depth;
+      const std::size_t mask = table_.size() - 1U;
+      for (std::size_t at = static_cast<std::size_t>(hash_branch(parent, tok)) & mask;;
+           at = (at + 1U) & mask) {
+        const Edge e = table_[at];
+        if (e.child == 0U) {
+          return 0U;
+        }
+        if (e.parent != parent) {
+          continue;
+        }
+        const std::uint32_t prev = latest_pos(e.child);
+        if (committed[prev - depth] == tok) {
+          return e.child;
+        }
+      }
+    }
+
+    template <typename TokT>
+    void grow(std::span<const TokT> tokens) {
+      std::vector<Edge> old(table_.size() * 2U);
+      table_.swap(old);
+      for (const Edge e : old) {
+        if (e.child != 0U) {
+          table_[locate_for_insert(tokens, e.parent, latest_pos(e.child))] = e;
+        }
+      }
+    }
+
+    template <typename TokT>
+    void extend(std::span<const TokT> tokens, std::uint32_t pos) {
+      if ((occupied_ + 1U) * 4U > table_.size() * 3U) {
+        grow(tokens);
+      }
+      std::uint32_t parent = 0U;
+      for (;;) {
+        Node &node = nodes_[parent];
+        const std::uint32_t parent_depth = node.depth;
+        const auto token = static_cast<std::uint32_t>(tokens[pos - parent_depth]);
+        std::uint32_t *link = nullptr;
+        if (parent != 0U) {
+          if (node.first.child != 0U && node.first.token == token) {
+            link = &node.first.child;
+          } else if (node.second.child != 0U && node.second.token == token) {
+            link = &node.second.child;
+          } else if (node.first.child == 0U) {
+            node.first = Branch{token, kLeaf | pos};
+            return;
+          } else if (node.second.child == 0U) {
+            node.second = Branch{token, kLeaf | pos};
+            return;
+          }
+        }
+        if (link == nullptr) {
+          Edge &edge = table_[locate_for_insert(tokens, parent, pos)];
+          if (edge.child == 0U) {
+            edge = Edge{parent, kLeaf | pos};
+            ++occupied_;
+            return;
+          }
+          link = &edge.child;
+        }
+        const std::uint32_t child = *link;
+        const std::uint32_t old = latest_pos(child);
+        const std::uint32_t c_depth = child_depth(child);
+        std::uint32_t common = (parent != 0U) ? (parent_depth + 1U) : kMinimumMatch;
+        while (common < c_depth &&
+               static_cast<std::uint32_t>(tokens[pos - common]) ==
+                   static_cast<std::uint32_t>(tokens[old - common])) {
+          ++common;
+        }
+        if (common < c_depth) {
+          std::array<std::uint32_t, 3> ep = child_end_pos(child);
+          push_end_pos(ep, pos);
+          const auto idx = static_cast<std::uint32_t>(nodes_.size());
+          // Update link before push_back can reallocate nodes_.
+          *link = idx;
+          Node split{};
+          split.depth = common;
+          split.end_pos = ep;
+          split.first =
+              Branch{static_cast<std::uint32_t>(tokens[old - common]), child};
+          split.second =
+              Branch{static_cast<std::uint32_t>(tokens[pos - common]), kLeaf | pos};
+          reserve_node_slot();
+          nodes_.push_back(split);
+          return;
+        }
+        if ((child & kLeaf) != 0U) {
+          const auto idx = static_cast<std::uint32_t>(nodes_.size());
+          // Update link before push_back can reallocate nodes_.
+          *link = idx;
+          Node promoted{};
+          promoted.depth = c_depth;
+          promoted.end_pos = {pos, old, kNone};
+          if (c_depth < kLongestMatch && pos >= c_depth) {
+            promoted.first = Branch{
+                static_cast<std::uint32_t>(tokens[pos - c_depth]), kLeaf | pos};
+          }
+          reserve_node_slot();
+          nodes_.push_back(promoted);
+          return;
+        }
+        push_end_pos(nodes_[child].end_pos, pos);
+        if (c_depth == kLongestMatch || pos < c_depth) {
+          return;
+        }
+        parent = child;
+      }
+    }
+
+    std::vector<Node> nodes_{};
+    std::vector<Edge> table_{};
+    std::size_t occupied_ = 0U;
+    std::uint32_t trie_len_ = 0U;
+    std::uint64_t trie_tail_sig_ = 0ULL;
+  };
+
+  struct TrieStorage {
+    ReversePrefixTrie trie{};
+    std::unique_ptr<std::array<RejectSlot, kRejectSlots>> reject_table{};
+
+    TrieStorage() = default;
+    TrieStorage(const TrieStorage &other)
+        : trie(other.trie),
+          reject_table(other.reject_table
+                           ? std::make_unique<std::array<RejectSlot, kRejectSlots>>(
+                                 *other.reject_table)
+                           : nullptr) {}
+    TrieStorage &operator=(const TrieStorage &other) {
+      if (this == &other) {
+        return *this;
+      }
+      trie = other.trie;
+      reject_table = other.reject_table
+                         ? std::make_unique<std::array<RejectSlot, kRejectSlots>>(
+                               *other.reject_table)
+                         : nullptr;
+      return *this;
+    }
+
+    [[nodiscard]] std::size_t allocated_bytes() const noexcept {
+      return trie.allocated_bytes() +
+             (reject_table ? sizeof(*reject_table) : 0U);
+    }
+
+    [[nodiscard]] std::size_t logical_bytes() const noexcept {
+      return trie.logical_bytes() +
+             (reject_table ? sizeof(*reject_table) : 0U);
+    }
+  };
+
+  struct LegacyStorage {
     Table sets10{};
     Table sets6{};
     Table sets5{};
@@ -740,11 +1407,18 @@ private:
     TreeSuffixAutomaton sam{};
   };
 
-  Storage &ensure_storage() {
-    if (!storage_) {
-      storage_ = std::make_unique<Storage>();
+  TrieStorage &ensure_trie_storage() {
+    if (!trie_storage_) {
+      trie_storage_ = std::make_unique<TrieStorage>();
     }
-    return *storage_;
+    return *trie_storage_;
+  }
+
+  LegacyStorage &ensure_legacy_storage() {
+    if (!legacy_storage_) {
+      legacy_storage_ = std::make_unique<LegacyStorage>();
+    }
+    return *legacy_storage_;
   }
 
   static std::uint64_t finalize_hash(std::uint64_t h) noexcept {
@@ -882,9 +1556,20 @@ private:
   }
 
   void record_rejection_hashed(std::uint64_t h, std::uint32_t rejected_tok) {
-    Storage &st = ensure_storage();
+    has_rejections_ = true;
+    std::array<RejectSlot, kRejectSlots> *table = nullptr;
+    if (using_reverse_trie()) {
+      TrieStorage &st = ensure_trie_storage();
+      if (!st.reject_table) {
+        st.reject_table =
+            std::make_unique<std::array<RejectSlot, kRejectSlots>>();
+      }
+      table = st.reject_table.get();
+    } else {
+      table = &ensure_legacy_storage().reject_table;
+    }
     RejectSlot &slot =
-        st.reject_table[static_cast<std::uint32_t>(h) & (kRejectSlots - 1U)];
+        (*table)[static_cast<std::uint32_t>(h) & (kRejectSlots - 1U)];
     const std::uint32_t gen = generation_;
     if (slot.gen != gen || slot.tag != h) {
       slot.tag = h;
@@ -911,12 +1596,16 @@ private:
 
   void clear_rejection_hashed(std::uint64_t h,
                               std::uint32_t accepted_tok) noexcept {
-    if (!storage_) {
+    const std::array<RejectSlot, kRejectSlots> *ctable =
+        trie_storage_ ? trie_storage_->reject_table.get()
+                      : (legacy_storage_ ? &legacy_storage_->reject_table
+                                         : nullptr);
+    if (!ctable) {
       return;
     }
+    auto *table = const_cast<std::array<RejectSlot, kRejectSlots> *>(ctable);
     RejectSlot &slot =
-        storage_->reject_table[static_cast<std::uint32_t>(h) &
-                               (kRejectSlots - 1U)];
+        (*table)[static_cast<std::uint32_t>(h) & (kRejectSlots - 1U)];
     if (slot.gen != generation_ || slot.tag != h) {
       return;
     }
@@ -935,12 +1624,18 @@ private:
 
   [[nodiscard]] bool is_rejected(std::uint64_t reject_h,
                                  std::uint32_t candidate_tok) const noexcept {
-    if (!storage_) {
+    if (!has_rejections_) {
+      return false;
+    }
+    const std::array<RejectSlot, kRejectSlots> *table =
+        trie_storage_ ? trie_storage_->reject_table.get()
+                      : (legacy_storage_ ? &legacy_storage_->reject_table
+                                         : nullptr);
+    if (!table) {
       return false;
     }
     const RejectSlot &slot =
-        storage_->reject_table[static_cast<std::uint32_t>(reject_h) &
-                               (kRejectSlots - 1U)];
+        (*table)[static_cast<std::uint32_t>(reject_h) & (kRejectSlots - 1U)];
     if (slot.gen != generation_ || slot.tag != reject_h) {
       return false;
     }
@@ -969,14 +1664,31 @@ private:
                                   std::span<const std::uint32_t> q4,
                                   std::uint32_t expected_next,
                                   std::uint32_t exclude_end_pos) const noexcept {
-    if (!storage_ || q4.size() != kFallbackN) {
+    if (q4.size() != kFallbackN) {
+      return std::nullopt;
+    }
+    const std::size_t total = committed.size();
+    if (trie_storage_) {
+      const auto ep = trie_storage_->trie.query_exact_4(committed, q4);
+      for (const std::uint32_t pos : ep) {
+        if (pos == ReversePrefixTrie::kNone || pos == exclude_end_pos ||
+            pos + 1U < kFallbackN ||
+            static_cast<std::size_t>(pos) + 1U >= total ||
+            !is_generated_pos(pos + 1U) ||
+            committed[pos + 1U] != expected_next) {
+          continue;
+        }
+        return pos;
+      }
+      return std::nullopt;
+    }
+    if (!legacy_storage_) {
       return std::nullopt;
     }
     const std::uint64_t h = hash_span(q4);
     const auto &set =
-        storage_->sets4[static_cast<std::uint32_t>(h) & (kSetsPerOrder - 1U)];
+        legacy_storage_->sets4[static_cast<std::uint32_t>(h) & (kSetsPerOrder - 1U)];
     const std::uint32_t gen = generation_;
-    const std::size_t total = committed.size();
     for (std::uint32_t w = 0U; w < kWays; ++w) {
       const Bucket &b = set[w];
       if (b.gen != gen || b.tag != h) {
@@ -1009,6 +1721,79 @@ private:
   }
 
   [[nodiscard]] std::optional<MatchCandidate>
+  lookup_candidate_from_positions(std::span<const std::uint32_t> positions,
+                                  std::span<const std::uint32_t> committed,
+                                  std::span<const std::uint32_t> query,
+                                  std::uint64_t reject_h) const noexcept {
+    const std::uint32_t n = static_cast<std::uint32_t>(query.size());
+    const std::size_t total = committed.size();
+    const std::size_t limit = positions.size();
+    for (std::size_t p = 0U; p < limit; ++p) {
+      const std::uint32_t end_pos = positions[p];
+      if (end_pos == ReversePrefixTrie::kNone || end_pos + 1U < n ||
+          static_cast<std::size_t>(end_pos) + 1U >= total) {
+        continue;
+      }
+      const std::uint32_t next_tok = committed[end_pos + 1U];
+      if (is_rejected(reject_h, next_tok)) {
+        continue;
+      }
+      const std::uint32_t start = end_pos + 1U - n;
+      bool exact = true;
+      for (std::uint32_t i = 0U; i < n; ++i) {
+        if (committed[start + i] != query[i]) {
+          exact = false;
+          break;
+        }
+      }
+      if (!exact) {
+        continue;
+      }
+      const bool best_gen = is_generated_pos(end_pos + 1U);
+      std::optional<std::uint32_t> alt_pos;
+      bool branching_at_zero = false;
+      for (std::size_t p2 = p + 1U; p2 < limit; ++p2) {
+        const std::uint32_t other = positions[p2];
+        if (other == ReversePrefixTrie::kNone || other == end_pos ||
+            other + 1U < n || static_cast<std::size_t>(other) + 1U >= total) {
+          continue;
+        }
+        const std::uint32_t other_next = committed[other + 1U];
+        if (is_rejected(reject_h, other_next)) {
+          continue;
+        }
+        const std::uint32_t ostart = other + 1U - n;
+        bool oexact = true;
+        for (std::uint32_t i = 0U; i < n; ++i) {
+          if (committed[ostart + i] != query[i]) {
+            oexact = false;
+            break;
+          }
+        }
+        if (!oexact) {
+          continue;
+        }
+        if (other_next == next_tok) {
+          if (!alt_pos.has_value()) {
+            alt_pos = other;
+          }
+        } else if (is_generated_pos(other + 1U) == best_gen) {
+          branching_at_zero = true;
+        }
+      }
+      if (branching_at_zero) {
+        return std::nullopt;
+      }
+      return MatchCandidate{
+          .end_pos = end_pos,
+          .alt_same_end_pos = alt_pos,
+          .from_generated = best_gen,
+      };
+    }
+    return std::nullopt;
+  }
+
+  [[nodiscard]] std::optional<MatchCandidate>
   lookup_candidate(const Table &table,
                    std::span<const std::uint32_t> committed,
                    std::span<const std::uint32_t> query,
@@ -1016,9 +1801,6 @@ private:
     const std::uint64_t h = hash_span(query);
     const auto &set = table[static_cast<std::uint32_t>(h) & (kSetsPerOrder - 1U)];
     const std::uint32_t gen = generation_;
-    const std::uint32_t n = static_cast<std::uint32_t>(query.size());
-    const std::size_t total = committed.size();
-
     for (std::uint32_t w = 0U; w < kWays; ++w) {
       const Bucket &b = set[w];
       if (b.gen != gen || b.tag != h) {
@@ -1026,13 +1808,20 @@ private:
       }
       const std::uint32_t limit =
           std::min<std::uint32_t>(b.count, kPositionsPerBucket);
+      const auto res = lookup_candidate_from_positions(
+          std::span<const std::uint32_t>(b.end_positions.data(), limit),
+          committed, query, reject_h);
+      if (res.has_value()) {
+        return res;
+      }
+      // Preserve exact legacy behavior: if a bucket matched query and hit
+      // branching_at_zero, return nullopt immediately without probing other ways.
+      const std::uint32_t n = static_cast<std::uint32_t>(query.size());
+      const std::size_t total = committed.size();
       for (std::uint32_t p = 0U; p < limit; ++p) {
         const std::uint32_t end_pos = b.end_positions[p];
-        if (end_pos + 1U < n || static_cast<std::size_t>(end_pos) + 1U >= total) {
-          continue;
-        }
-        const std::uint32_t next_tok = committed[end_pos + 1U];
-        if (is_rejected(reject_h, next_tok)) {
+        if (end_pos + 1U < n || static_cast<std::size_t>(end_pos) + 1U >= total ||
+            is_rejected(reject_h, committed[end_pos + 1U])) {
           continue;
         }
         const std::uint32_t start = end_pos + 1U - n;
@@ -1043,49 +1832,9 @@ private:
             break;
           }
         }
-        if (!exact) {
-          continue;
-        }
-        const bool best_gen = is_generated_pos(end_pos + 1U);
-        std::optional<std::uint32_t> alt_pos;
-        bool branching_at_zero = false;
-        for (std::uint32_t p2 = p + 1U; p2 < limit; ++p2) {
-          const std::uint32_t other = b.end_positions[p2];
-          if (other == end_pos || other + 1U < n ||
-              static_cast<std::size_t>(other) + 1U >= total) {
-            continue;
-          }
-          const std::uint32_t other_next = committed[other + 1U];
-          if (is_rejected(reject_h, other_next)) {
-            continue;
-          }
-          const std::uint32_t ostart = other + 1U - n;
-          bool oexact = true;
-          for (std::uint32_t i = 0U; i < n; ++i) {
-            if (committed[ostart + i] != query[i]) {
-              oexact = false;
-              break;
-            }
-          }
-          if (!oexact) {
-            continue;
-          }
-          if (other_next == next_tok) {
-            if (!alt_pos.has_value()) {
-              alt_pos = other;
-            }
-          } else if (is_generated_pos(other + 1U) == best_gen) {
-            branching_at_zero = true;
-          }
-        }
-        if (branching_at_zero) {
+        if (exact) {
           return std::nullopt;
         }
-        return MatchCandidate{
-            .end_pos = end_pos,
-            .alt_same_end_pos = alt_pos,
-            .from_generated = best_gen,
-        };
       }
     }
     return std::nullopt;
@@ -1095,14 +1844,44 @@ private:
   is_q4_branching_at_zero(std::span<const std::uint32_t> committed,
                           std::span<const std::uint32_t> q4,
                           std::uint64_t reject_h) const noexcept {
-    if (!storage_ || q4.size() != kFallbackN) {
+    if (q4.size() != kFallbackN) {
+      return false;
+    }
+    const std::size_t total = committed.size();
+    if (trie_storage_) {
+      const auto ep = trie_storage_->trie.query_exact_4(committed, q4);
+      std::optional<std::uint32_t> first_prompt_next;
+      std::optional<std::uint32_t> first_gen_next;
+      for (const std::uint32_t pos : ep) {
+        if (pos == ReversePrefixTrie::kNone || pos + 1U < kFallbackN ||
+            static_cast<std::size_t>(pos) + 1U >= total) {
+          continue;
+        }
+        const std::uint32_t nxt = committed[pos + 1U];
+        if (is_rejected(reject_h, nxt)) {
+          continue;
+        }
+        if (is_generated_pos(pos + 1U)) {
+          if (first_gen_next.has_value() && *first_gen_next != nxt) {
+            return true;
+          }
+          first_gen_next = nxt;
+        } else {
+          if (first_prompt_next.has_value() && *first_prompt_next != nxt) {
+            return true;
+          }
+          first_prompt_next = nxt;
+        }
+      }
+      return false;
+    }
+    if (!legacy_storage_) {
       return false;
     }
     const std::uint64_t h = hash_span(q4);
     const auto &set =
-        storage_->sets4[static_cast<std::uint32_t>(h) & (kSetsPerOrder - 1U)];
+        legacy_storage_->sets4[static_cast<std::uint32_t>(h) & (kSetsPerOrder - 1U)];
     const std::uint32_t gen = generation_;
-    const std::size_t total = committed.size();
     for (std::uint32_t w = 0U; w < kWays; ++w) {
       const Bucket &b = set[w];
       if (b.gen != gen || b.tag != h) {
@@ -1217,19 +1996,14 @@ private:
                                      std::span<const std::uint32_t> query_tail,
                                      std::uint32_t limit_k,
                                      std::vector<std::uint32_t> &out_draft) {
-    if (!storage_ || query_tail.size() < kFallbackN) {
+    if ((!trie_storage_ && !legacy_storage_) || query_tail.size() < kFallbackN) {
       return {};
     }
     const auto q4 = query_tail.last(kFallbackN);
     const std::uint64_t reject_h = hash_span(q4);
 
     CandidateDraft best{};
-    auto consider = [&](const Table &table, std::uint32_t n) {
-      if (query_tail.size() < n) {
-        return;
-      }
-      const auto qn = query_tail.last(n);
-      const auto cand = lookup_candidate(table, committed, qn, reject_h);
+    auto eval_cand = [&](std::optional<MatchCandidate> cand, std::uint32_t n) {
       if (!cand.has_value()) {
         return;
       }
@@ -1245,10 +2019,46 @@ private:
       }
     };
 
-    consider(storage_->sets10, kLongN);
-    consider(storage_->sets6, kPrimaryN);
-    consider(storage_->sets5, kMidN);
-    consider(storage_->sets4, kFallbackN);
+    if (trie_storage_) {
+      const auto hits =
+          trie_storage_->trie.query_fixed_orders(committed, query_tail);
+      if (hits.has10 && query_tail.size() >= kLongN) {
+        eval_cand(lookup_candidate_from_positions(hits.ep10, committed,
+                                                  query_tail.last(kLongN),
+                                                  reject_h),
+                  kLongN);
+      }
+      if (hits.has6 && query_tail.size() >= kPrimaryN) {
+        eval_cand(lookup_candidate_from_positions(hits.ep6, committed,
+                                                  query_tail.last(kPrimaryN),
+                                                  reject_h),
+                  kPrimaryN);
+      }
+      if (hits.has5 && query_tail.size() >= kMidN) {
+        eval_cand(lookup_candidate_from_positions(hits.ep5, committed,
+                                                  query_tail.last(kMidN),
+                                                  reject_h),
+                  kMidN);
+      }
+      if (hits.has4 && query_tail.size() >= kFallbackN) {
+        eval_cand(lookup_candidate_from_positions(hits.ep4, committed,
+                                                  query_tail.last(kFallbackN),
+                                                  reject_h),
+                  kFallbackN);
+      }
+    } else {
+      auto consider = [&](const Table &table, std::uint32_t n) {
+        if (query_tail.size() < n) {
+          return;
+        }
+        eval_cand(lookup_candidate(table, committed, query_tail.last(n), reject_h),
+                  n);
+      };
+      consider(legacy_storage_->sets10, kLongN);
+      consider(legacy_storage_->sets6, kPrimaryN);
+      consider(legacy_storage_->sets5, kMidN);
+      consider(legacy_storage_->sets4, kFallbackN);
+    }
 
     if (best.meta.count == 0U) {
       return {};
@@ -1270,6 +2080,87 @@ private:
   };
 
   [[nodiscard]] std::optional<TreeMatchCandidate>
+  lookup_tree_candidates_from_positions(
+      std::span<const std::uint32_t> positions,
+      std::span<const std::uint32_t> committed,
+      std::span<const std::uint32_t> query,
+      std::uint64_t reject_h) const noexcept {
+    const std::uint32_t n = static_cast<std::uint32_t>(query.size());
+    const std::size_t total = committed.size();
+    const std::size_t limit = positions.size();
+    for (std::size_t p = 0U; p < limit; ++p) {
+      const std::uint32_t end_pos = positions[p];
+      if (end_pos == ReversePrefixTrie::kNone || end_pos + 1U < n ||
+          static_cast<std::size_t>(end_pos) + 1U >= total) {
+        continue;
+      }
+      const std::uint32_t next_tok = committed[end_pos + 1U];
+      if (is_rejected(reject_h, next_tok)) {
+        continue;
+      }
+      const std::uint32_t start = end_pos + 1U - n;
+      bool exact = true;
+      for (std::uint32_t i = 0U; i < n; ++i) {
+        if (committed[start + i] != query[i]) {
+          exact = false;
+          break;
+        }
+      }
+      if (!exact) {
+        continue;
+      }
+      const bool best_gen = is_generated_pos(end_pos + 1U);
+      std::optional<std::uint32_t> alt_same_pos;
+      std::optional<std::uint32_t> alt_diff_pos;
+      bool alt_diff_gen = false;
+      bool alt_diff_same_domain = false;
+      for (std::size_t p2 = p + 1U; p2 < limit; ++p2) {
+        const std::uint32_t other = positions[p2];
+        if (other == ReversePrefixTrie::kNone || other == end_pos ||
+            other + 1U < n || static_cast<std::size_t>(other) + 1U >= total) {
+          continue;
+        }
+        const std::uint32_t other_next = committed[other + 1U];
+        if (is_rejected(reject_h, other_next)) {
+          continue;
+        }
+        const std::uint32_t ostart = other + 1U - n;
+        bool oexact = true;
+        for (std::uint32_t i = 0U; i < n; ++i) {
+          if (committed[ostart + i] != query[i]) {
+            oexact = false;
+            break;
+          }
+        }
+        if (!oexact) {
+          continue;
+        }
+        if (other_next == next_tok) {
+          if (!alt_same_pos.has_value()) {
+            alt_same_pos = other;
+          }
+        } else {
+          const bool other_gen = is_generated_pos(other + 1U);
+          const bool same_dom = (other_gen == best_gen);
+          if (!alt_diff_pos.has_value() || (same_dom && !alt_diff_same_domain)) {
+            alt_diff_pos = other;
+            alt_diff_gen = other_gen;
+            alt_diff_same_domain = same_dom;
+          }
+        }
+      }
+      return TreeMatchCandidate{
+          .end_pos = end_pos,
+          .from_generated = best_gen,
+          .alt_same_end_pos = alt_same_pos,
+          .alt_diff_end_pos = alt_diff_pos,
+          .alt_diff_from_generated = alt_diff_gen,
+      };
+    }
+    return std::nullopt;
+  }
+
+  [[nodiscard]] std::optional<TreeMatchCandidate>
   lookup_tree_candidates(const Table &table,
                          std::span<const std::uint32_t> committed,
                          std::span<const std::uint32_t> query,
@@ -1277,9 +2168,6 @@ private:
     const std::uint64_t h = hash_span(query);
     const auto &set = table[static_cast<std::uint32_t>(h) & (kSetsPerOrder - 1U)];
     const std::uint32_t gen = generation_;
-    const std::uint32_t n = static_cast<std::uint32_t>(query.size());
-    const std::size_t total = committed.size();
-
     for (std::uint32_t w = 0U; w < kWays; ++w) {
       const Bucket &b = set[w];
       if (b.gen != gen || b.tag != h) {
@@ -1287,73 +2175,11 @@ private:
       }
       const std::uint32_t limit =
           std::min<std::uint32_t>(b.count, kPositionsPerBucket);
-      for (std::uint32_t p = 0U; p < limit; ++p) {
-        const std::uint32_t end_pos = b.end_positions[p];
-        if (end_pos + 1U < n || static_cast<std::size_t>(end_pos) + 1U >= total) {
-          continue;
-        }
-        const std::uint32_t next_tok = committed[end_pos + 1U];
-        if (is_rejected(reject_h, next_tok)) {
-          continue;
-        }
-        const std::uint32_t start = end_pos + 1U - n;
-        bool exact = true;
-        for (std::uint32_t i = 0U; i < n; ++i) {
-          if (committed[start + i] != query[i]) {
-            exact = false;
-            break;
-          }
-        }
-        if (!exact) {
-          continue;
-        }
-        const bool best_gen = is_generated_pos(end_pos + 1U);
-        std::optional<std::uint32_t> alt_same_pos;
-        std::optional<std::uint32_t> alt_diff_pos;
-        bool alt_diff_gen = false;
-        bool alt_diff_same_domain = false;
-        for (std::uint32_t p2 = p + 1U; p2 < limit; ++p2) {
-          const std::uint32_t other = b.end_positions[p2];
-          if (other == end_pos || other + 1U < n ||
-              static_cast<std::size_t>(other) + 1U >= total) {
-            continue;
-          }
-          const std::uint32_t other_next = committed[other + 1U];
-          if (is_rejected(reject_h, other_next)) {
-            continue;
-          }
-          const std::uint32_t ostart = other + 1U - n;
-          bool oexact = true;
-          for (std::uint32_t i = 0U; i < n; ++i) {
-            if (committed[ostart + i] != query[i]) {
-              oexact = false;
-              break;
-            }
-          }
-          if (!oexact) {
-            continue;
-          }
-          if (other_next == next_tok) {
-            if (!alt_same_pos.has_value()) {
-              alt_same_pos = other;
-            }
-          } else {
-            const bool other_gen = is_generated_pos(other + 1U);
-            const bool same_dom = (other_gen == best_gen);
-            if (!alt_diff_pos.has_value() || (same_dom && !alt_diff_same_domain)) {
-              alt_diff_pos = other;
-              alt_diff_gen = other_gen;
-              alt_diff_same_domain = same_dom;
-            }
-          }
-        }
-        return TreeMatchCandidate{
-            .end_pos = end_pos,
-            .from_generated = best_gen,
-            .alt_same_end_pos = alt_same_pos,
-            .alt_diff_end_pos = alt_diff_pos,
-            .alt_diff_from_generated = alt_diff_gen,
-        };
+      const auto res = lookup_tree_candidates_from_positions(
+          std::span<const std::uint32_t>(b.end_positions.data(), limit),
+          committed, query, reject_h);
+      if (res.has_value()) {
+        return res;
       }
     }
     return std::nullopt;
@@ -1464,19 +2290,14 @@ private:
       std::span<const std::uint32_t> committed,
       std::span<const std::uint32_t> query_tail, std::uint32_t limit_k,
       std::vector<std::uint32_t> &out_draft) {
-    if (!storage_ || query_tail.size() < kFallbackN) {
+    if ((!trie_storage_ && !legacy_storage_) || query_tail.size() < kFallbackN) {
       return {};
     }
     const auto q4 = query_tail.last(kFallbackN);
     const std::uint64_t reject_h = hash_span(q4);
 
     TreeCandidateDraft best{};
-    auto consider = [&](const Table &table, std::uint32_t n) {
-      if (query_tail.size() < n) {
-        return;
-      }
-      const auto qn = query_tail.last(n);
-      const auto cand = lookup_tree_candidates(table, committed, qn, reject_h);
+    auto eval_cand = [&](std::optional<TreeMatchCandidate> cand, std::uint32_t n) {
       if (!cand.has_value()) {
         return;
       }
@@ -1492,10 +2313,43 @@ private:
       }
     };
 
-    consider(storage_->sets10, kLongN);
-    consider(storage_->sets6, kPrimaryN);
-    consider(storage_->sets5, kMidN);
-    consider(storage_->sets4, kFallbackN);
+    if (trie_storage_) {
+      const auto hits =
+          trie_storage_->trie.query_fixed_orders(committed, query_tail);
+      if (hits.has10 && query_tail.size() >= kLongN) {
+        eval_cand(lookup_tree_candidates_from_positions(
+                      hits.ep10, committed, query_tail.last(kLongN), reject_h),
+                  kLongN);
+      }
+      if (hits.has6 && query_tail.size() >= kPrimaryN) {
+        eval_cand(lookup_tree_candidates_from_positions(
+                      hits.ep6, committed, query_tail.last(kPrimaryN), reject_h),
+                  kPrimaryN);
+      }
+      if (hits.has5 && query_tail.size() >= kMidN) {
+        eval_cand(lookup_tree_candidates_from_positions(
+                      hits.ep5, committed, query_tail.last(kMidN), reject_h),
+                  kMidN);
+      }
+      if (hits.has4 && query_tail.size() >= kFallbackN) {
+        eval_cand(lookup_tree_candidates_from_positions(
+                      hits.ep4, committed, query_tail.last(kFallbackN), reject_h),
+                  kFallbackN);
+      }
+    } else {
+      auto consider = [&](const Table &table, std::uint32_t n) {
+        if (query_tail.size() < n) {
+          return;
+        }
+        eval_cand(lookup_tree_candidates(table, committed, query_tail.last(n),
+                                         reject_h),
+                  n);
+      };
+      consider(legacy_storage_->sets10, kLongN);
+      consider(legacy_storage_->sets6, kPrimaryN);
+      consider(legacy_storage_->sets5, kMidN);
+      consider(legacy_storage_->sets4, kFallbackN);
+    }
 
     if (best.prop.primary.count == 0U) {
       return {};
@@ -1510,14 +2364,28 @@ private:
 
   // [MODEL:Qwen3.8-27B] Stage 8B: Exact 3..64-gram Suffix Automaton tree proposal
   // (no 8192-bucket collisions, no 4-gram reject_table mid-chain truncation).
+  // [MODEL:Qwen4-35B-A3B] Stage 5A (WI-D3): Uses ReversePrefixTrie when enabled.
   TreeDraftProposal select_sam_tree_proposal(
       std::span<const std::uint32_t> committed, std::uint32_t anchor,
       std::uint32_t limit_k, std::vector<std::uint32_t> &out_draft) {
-    if (!storage_ || committed.size() < 2U || limit_k == 0U) {
+    if ((!trie_storage_ && !legacy_storage_) || committed.size() < 2U ||
+        limit_k == 0U) {
       return {};
     }
-    const auto hit = storage_->sam.query(anchor);
-    if (hit.match_len < 3U || hit.end_pos[0] == TreeSuffixAutomaton::kNone) {
+    std::uint32_t match_len = 0U;
+    std::array<std::uint32_t, 3> end_pos{TreeSuffixAutomaton::kNone,
+                                         TreeSuffixAutomaton::kNone,
+                                         TreeSuffixAutomaton::kNone};
+    if (trie_storage_) {
+      const auto hit = trie_storage_->trie.query(committed, anchor);
+      match_len = hit.match_len;
+      end_pos = hit.end_pos;
+    } else {
+      const auto hit = legacy_storage_->sam.query(anchor);
+      match_len = hit.match_len;
+      end_pos = hit.end_pos;
+    }
+    if (match_len < 3U || end_pos[0] == TreeSuffixAutomaton::kNone) {
       return {};
     }
     const std::size_t n = committed.size();
@@ -1525,13 +2393,13 @@ private:
       return (idx < n) ? committed[idx] : anchor;
     };
 
-    std::uint32_t prim_end = hit.end_pos[0];
+    std::uint32_t prim_end = end_pos[0];
     if (prim_end >= n) {
       return {};
     }
-    if (prim_end + 1U == n && hit.end_pos[1] != TreeSuffixAutomaton::kNone &&
-        hit.end_pos[1] + 1U < n) {
-      prim_end = hit.end_pos[1];
+    if (prim_end + 1U == n && end_pos[1] != TreeSuffixAutomaton::kNone &&
+        end_pos[1] + 1U < n) {
+      prim_end = end_pos[1];
     }
     const std::size_t avail = n - static_cast<std::size_t>(prim_end);
     const std::uint32_t count =
@@ -1549,14 +2417,14 @@ private:
     prop.primary = DraftProposal{
         .count = count,
         .raw_count = count,
-        .matched_order = hit.match_len,
+        .matched_order = match_len,
         .from_generated = is_generated_pos(prim_end + 1U),
         .truncated_by_lcp = false,
         .match_end_pos = prim_end,
     };
 
     for (std::uint32_t k = 0U; k < 3U; ++k) {
-      const std::uint32_t alt_end = hit.end_pos[k];
+      const std::uint32_t alt_end = end_pos[k];
       if (alt_end == TreeSuffixAutomaton::kNone || alt_end == prim_end ||
           alt_end >= n) {
         continue;
@@ -1590,7 +2458,7 @@ private:
       prop.alt = DraftProposal{
           .count = alt_cnt,
           .raw_count = alt_cnt,
-          .matched_order = hit.match_len,
+          .matched_order = match_len,
           .from_generated =
               is_generated_pos(static_cast<std::uint32_t>(alt_start)),
           .truncated_by_lcp = false,
@@ -1610,11 +2478,14 @@ private:
   std::uint32_t prompt_boundary_pos_ = 0U;
   std::uint32_t last_match_ngram_order_ = 0U;
   bool last_match_from_generated_ = false;
+  bool has_rejections_ = false;
+  std::optional<bool> force_reverse_trie_{};
   std::uint64_t tail_hash_ = 0ULL;
   std::uint64_t proposed_tokens_ = 0ULL;
   std::uint64_t accepted_tokens_ = 0ULL;
   std::array<TreeBucketStats, 6> tree_accept_stats_{};
-  std::unique_ptr<Storage> storage_{};
+  std::unique_ptr<TrieStorage> trie_storage_{};
+  std::unique_ptr<LegacyStorage> legacy_storage_{};
 };
 
 } // namespace omlx::m5

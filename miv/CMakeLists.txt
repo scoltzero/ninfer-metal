@@ -3275,6 +3275,13 @@ if(BUILD_TESTING AND TARGET omlx_m5_qwen_forward_resources)
   target_link_libraries(omlx_m5_qwen4_select_bench PRIVATE omlx_m5_core_runtime "-framework Foundation" "-framework Metal")
   add_dependencies(omlx_m5_qwen4_select_bench omlx_m5_qwen_forward_resources)
 
+  add_executable(omlx_m5_prompt_lookup_tests tests/prompt_lookup_tests.cpp)
+  target_include_directories(omlx_m5_prompt_lookup_tests PRIVATE
+    ${CMAKE_CURRENT_SOURCE_DIR}/include)
+  target_compile_options(omlx_m5_prompt_lookup_tests PRIVATE
+    -Wall -Wextra -Wpedantic -Werror)
+  add_test(NAME omlx_m5_prompt_lookup COMMAND omlx_m5_prompt_lookup_tests)
+
   add_executable(omlx_m5_qwen4_moe_s4_bench tests/qwen4_moe_s4_bench.cpp)
   target_include_directories(omlx_m5_qwen4_moe_s4_bench PRIVATE
     ${CMAKE_CURRENT_SOURCE_DIR}/src
