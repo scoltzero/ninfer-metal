@@ -1229,6 +1229,262 @@ void test_http_server_e2e() {
   cleanup();
 }
 
+void test_stage6b_bpe_segment_cache(const std::filesystem::path &models_root) {
+  auto build_byte_tok_json = [](std::string_view split_regex, bool nfc) {
+    auto byte_enc = [](unsigned char b) -> std::string {
+      const bool vis = (b >= 33 && b <= 126) || (b >= 161 && b <= 172) ||
+                       (b >= 174 && b <= 255);
+      static std::array<int, 256> cp_map{};
+      static bool init = false;
+      if (!init) {
+        int next = 256;
+        for (int i = 0; i < 256; ++i) {
+          const bool v = (i >= 33 && i <= 126) || (i >= 161 && i <= 172) ||
+                         (i >= 174 && i <= 255);
+          cp_map[std::size_t(i)] = v ? i : next++;
+        }
+        init = true;
+      }
+      const int cp = vis ? int(b) : cp_map[std::size_t(b)];
+      if (cp < 0x80) {
+        return std::string(1, static_cast<char>(cp));
+      }
+      std::string s;
+      s.push_back(static_cast<char>(0xC0 | (cp >> 6)));
+      s.push_back(static_cast<char>(0x80 | (cp & 0x3F)));
+      return s;
+    };
+    Json vocab = Json::object();
+    for (int b = 0; b < 256; ++b) {
+      vocab[byte_enc(static_cast<unsigned char>(b))] = b;
+    }
+    // Add a few realistic BPE merges across spaces, letters, newlines, digits.
+    const std::string sp = byte_enc(' ');
+    const std::string th = "th";
+    const std::string the = "the";
+    const std::string sp_the = sp + "the";
+    const std::string in = "in";
+    const std::string ing = "ing";
+    vocab[th] = 256;
+    vocab[the] = 257;
+    vocab[sp_the] = 258;
+    vocab[in] = 259;
+    vocab[ing] = 260;
+    vocab[sp + "and"] = 261;
+    vocab[sp + "an"] = 262;
+    vocab["an"] = 263;
+    vocab[sp + "a"] = 264;
+    vocab["\xC4\x8A\xC4\x8A"] = 265; // "\n\n"
+    Json merges = Json::array({
+        "t h",
+        "th e",
+        sp + " the",
+        "i n",
+        "in g",
+        "a n",
+        sp + " a",
+        sp + "a n",
+        sp + "an d",
+        "\xC4\x8A \xC4\x8A",
+    });
+    Json added = Json::array({
+        {{"id", 270},
+         {"content", "<|im_start|>"},
+         {"single_word", false},
+         {"lstrip", false},
+         {"rstrip", false},
+         {"normalized", false},
+         {"special", true}},
+        {{"id", 271},
+         {"content", "<|im_end|>"},
+         {"single_word", false},
+         {"lstrip", false},
+         {"rstrip", false},
+         {"normalized", false},
+         {"special", true}},
+    });
+    Json root = {
+        {"version", "1.0"},
+        {"normalizer", nfc ? Json{{"type", "NFC"}} : Json(nullptr)},
+        {"pre_tokenizer",
+         {{"type", "Sequence"},
+          {"pretokenizers",
+           Json::array(
+               {{{"type", "Split"},
+                 {"pattern", {{"Regex", std::string(split_regex)}}},
+                 {"behavior", "Isolated"},
+                 {"invert", false}},
+                {{"type", "ByteLevel"},
+                 {"add_prefix_space", false},
+                 {"use_regex", false}}})}}},
+        {"decoder", {{"type", "ByteLevel"}}},
+        {"post_processor", nullptr},
+        {"added_tokens", std::move(added)},
+        {"model",
+         {{"type", "BPE"},
+          {"dropout", nullptr},
+          {"unk_token", nullptr},
+          {"continuing_subword_prefix", ""},
+          {"end_of_word_suffix", ""},
+          {"byte_fallback", false},
+          {"ignore_merges", false},
+          {"vocab", std::move(vocab)},
+          {"merges", std::move(merges)}}},
+    };
+    return root.dump();
+  };
+
+  auto build_corpus = [](std::string_view tail_tag) {
+    std::string out = "<|im_start|>user\n";
+    for (int i = 0; i < 900; ++i) {
+      out += "Section " + std::to_string(i) +
+             ": the running code's café e\xCC\x81 and 123456 items  {json: \"val\"} "
+             "don't fail\n";
+      if ((i % 7) == 0) {
+        out += "中文测试换行与英文 mixing words'll work.\n\n";
+      }
+      if (i == 700) {
+        out += "<|im_start|>literal_note<|im_end|>\n";
+      }
+    }
+    out += std::string(tail_tag) + "<|im_end|>\n";
+    return out;
+  };
+
+  const std::string prompt_a = build_corpus("QUESTION_ALPHA_42?");
+  const std::string prompt_b = build_corpus("QUESTION_BETA_99!");
+  const std::vector<std::size_t> bnds = {
+      100U, 32768U, 33000U, 65536U, 70000U, prompt_a.size() - 20U};
+  std::vector<ByteSpan> lit_spans;
+  if (const auto pos = prompt_a.find("<|im_start|>literal_note<|im_end|>");
+      pos != std::string::npos) {
+    lit_spans.push_back(ByteSpan{.begin = pos, .end = pos + 34U});
+  }
+
+  const std::array<std::string_view, 3> patterns = {
+      R"qwen((?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\r\n\p{L}\p{N}]?[\p{L}\p{M}]+|\p{N}| ?[^\s\p{L}\p{M}\p{N}]+[\r\n]*|\s*[\r\n]+|\s+(?!\S)|\s+)qwen",
+      R"glm((?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\r\n\p{L}\p{N}]?\p{L}+|\p{N}{1,3}| ?[^\s\p{L}\p{N}]+[\r\n]*|\s*[\r\n]+|\s+(?!\S)|\s+)glm",
+      R"ld1((?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\r\n\p{L}\p{N}]?\p{L}+|\p{N}| ?[^\s\p{L}\p{N}]+[\r\n]*|\s*[\r\n]+|\s+(?!\S)|\s+)ld1",
+  };
+
+  for (const auto pat : patterns) {
+    for (const bool nfc : {false, true}) {
+      const std::string tjson = build_byte_tok_json(pat, nfc);
+      Tokenizer tok(TokenizerResources{.tokenizer_json = tjson,
+                                       .tokenizer_config_json = "{}"});
+
+      // Reference (uncached)
+      ::setenv("OMLX_M5_DISABLE_Q4_S10_BPE_SEGMENT_CACHE", "1", 1);
+      const auto ref_a =
+          tok.encode_with_boundaries(prompt_a, bnds, {}, lit_spans);
+      const auto ref_b =
+          tok.encode_with_boundaries(prompt_b, bnds, {}, lit_spans);
+      EncodeOptions trunc_opts;
+      trunc_opts.max_tokens = 12000U;
+      const auto ref_trunc =
+          tok.encode_with_boundaries(prompt_a, bnds, trunc_opts, lit_spans);
+      check(tok.segment_cache_hits() == 0ULL && tok.segment_cache_misses() == 0ULL,
+            "S6B BPE cache disable flag must bypass cache");
+
+      // Master rollback switch also disables BPE cache.
+      ::unsetenv("OMLX_M5_DISABLE_Q4_S10_BPE_SEGMENT_CACHE");
+      ::setenv("OMLX_M5_DISABLE_Q4_S10_INFLIGHT_PREFIX_SHARE", "1", 1);
+      const auto ref_master =
+          tok.encode_with_boundaries(prompt_a, bnds, {}, lit_spans);
+      check(ref_master.input_ids == ref_a.input_ids &&
+                tok.segment_cache_hits() == 0ULL,
+            "S6B master rollback flag must bypass BPE cache");
+      ::unsetenv("OMLX_M5_DISABLE_Q4_S10_INFLIGHT_PREFIX_SHARE");
+
+      // Cold populate + warm hit on diverging tail.
+      const auto on_a =
+          tok.encode_with_boundaries(prompt_a, bnds, {}, lit_spans);
+      const auto on_b =
+          tok.encode_with_boundaries(prompt_b, bnds, {}, lit_spans);
+      const auto on_a2 =
+          tok.encode_with_boundaries(prompt_a, {}, {}, lit_spans);
+      const auto on_b2 =
+          tok.encode_with_boundaries(prompt_b, {}, {}, lit_spans);
+      const auto on_trunc =
+          tok.encode_with_boundaries(prompt_a, bnds, trunc_opts, lit_spans);
+
+      check(on_a.input_ids == ref_a.input_ids,
+            "S6B BPE cold input_ids mismatch");
+      check(on_b.input_ids == ref_b.input_ids,
+            "S6B BPE warm tail-diverged input_ids mismatch");
+      check(on_a2.input_ids == ref_a.input_ids,
+            "S6B BPE warm repeat input_ids mismatch");
+      check(on_b2.input_ids == ref_b.input_ids,
+            "S6B BPE warm tail-diverged no-bnd input_ids mismatch");
+      check(on_trunc.input_ids == ref_trunc.input_ids,
+            "S6B BPE max_tokens truncation mismatch");
+      for (std::size_t i = 0; i < bnds.size(); ++i) {
+        check(on_a.boundaries[i].exact_frontier ==
+                      ref_a.boundaries[i].exact_frontier &&
+                  on_a.boundaries[i].stable_frontier ==
+                      ref_a.boundaries[i].stable_frontier,
+              "S6B BPE cold boundary mismatch");
+        check(on_b.boundaries[i].exact_frontier ==
+                      ref_b.boundaries[i].exact_frontier &&
+                  on_b.boundaries[i].stable_frontier ==
+                      ref_b.boundaries[i].stable_frontier,
+              "S6B BPE warm boundary mismatch");
+      }
+      // Without internal boundaries (on_a2), segment cache must record hits.
+      check(tok.segment_cache_hits() > 0ULL && tok.segment_cache_misses() > 0ULL,
+            "S6B BPE segment cache recorded zero hits on >100 KiB prompt");
+
+      // Multi-threaded stress check.
+      std::vector<std::thread> workers;
+      std::atomic<bool> ok{true};
+      for (int t = 0; t < 4; ++t) {
+        workers.emplace_back([&, t]() {
+          const auto &p = (t & 1) ? prompt_b : prompt_a;
+          const auto &exp = (t & 1) ? ref_b.input_ids : ref_a.input_ids;
+          for (int k = 0; k < 4; ++k) {
+            auto r = tok.encode_with_boundaries(p, {}, {}, lit_spans);
+            if (r.input_ids != exp) {
+              ok.store(false, std::memory_order_relaxed);
+            }
+          }
+        });
+      }
+      for (auto &w : workers) {
+        w.join();
+      }
+      check(ok.load(), "S6B BPE segment cache multithreaded mismatch");
+    }
+  }
+
+  // Optional check against local real Qwen tokenizer if available.
+  const std::array<std::filesystem::path, 2> real_dirs = {
+      models_root / "mlx-community" / "Qwen3.8-27B-4bit",
+      models_root / "Qwen4-35B-A3B-MIVFP4e-v2",
+  };
+  for (const auto &d : real_dirs) {
+    if (!std::filesystem::is_regular_file(d / "tokenizer.json")) {
+      continue;
+    }
+    const std::string tj = read_file_text(d / "tokenizer.json");
+    const std::string tc =
+        std::filesystem::is_regular_file(d / "tokenizer_config.json")
+            ? read_file_text(d / "tokenizer_config.json")
+            : std::string{};
+    Tokenizer rtok(TokenizerResources{.tokenizer_json = tj,
+                                      .tokenizer_config_json = tc});
+    ::setenv("OMLX_M5_DISABLE_Q4_S10_BPE_SEGMENT_CACHE", "1", 1);
+    const auto r_ref = rtok.encode_with_boundaries(prompt_b, {}, {}, lit_spans);
+    ::unsetenv("OMLX_M5_DISABLE_Q4_S10_BPE_SEGMENT_CACHE");
+    const auto r_cold = rtok.encode_with_boundaries(prompt_a, {}, {}, lit_spans);
+    const auto r_warm = rtok.encode_with_boundaries(prompt_b, {}, {}, lit_spans);
+    (void)r_cold;
+    check(r_warm.input_ids == r_ref.input_ids && rtok.segment_cache_hits() > 0ULL,
+          "S6B real Qwen tokenizer BPE segment cache mismatch: " + d.string());
+  }
+  std::cout << "[serve_e2e] PASS: Stage 6B >32 KiB BPE segment cache "
+               "(3 splits x NFC x boundaries x truncation x threads)\n";
+}
+
 void test_real_local_qwen_models(const std::filesystem::path &models_root) {
   if (!std::filesystem::is_directory(models_root)) {
     std::cout << "[serve_e2e] models/ not present at " << models_root.string()
@@ -15040,6 +15296,7 @@ int main(int argc, char **argv) {
                    "sun_path bounds\n";
     }
 
+    test_stage6b_bpe_segment_cache(models_root);
     test_real_local_qwen_models(models_root);
 
     std::cout << "[serve_e2e] ALL TESTS PASSED!\n";

@@ -530,6 +530,20 @@ void log_uma_top_buffers(const char *label, const QwenForwardMemoryPlan &plan,
   return env != nullptr && std::string_view(env) == "1";
 }
 
+// [MODEL:Qwen4-35B-A3B] Stage 6B (WI-S2) rollback & test opt-in toggles for
+// in-flight prefix fork mounting (disables both Part 1 and Part 2 BPE cache).
+[[nodiscard]] bool q4_s10_inflight_prefix_share_disabled() noexcept {
+  const char *env = std::getenv("OMLX_M5_DISABLE_Q4_S10_INFLIGHT_PREFIX_SHARE");
+  return env != nullptr && std::string_view(env) == "1";
+}
+
+[[nodiscard]] bool q4_s10_inflight_prefix_share_forced() noexcept {
+  const char *env = std::getenv("OMLX_M5_ENABLE_Q4_S10_INFLIGHT_PREFIX_SHARE");
+  return env != nullptr && std::string_view(env) == "1";
+}
+
+constexpr std::size_t kMinInflightPrefixShareTokens = 512U;
+
 [[nodiscard]] double q4_s10_cost_chunk_gap_ms() noexcept {
   const char *env = std::getenv("OMLX_M5_Q4_S10_COST_CHUNK_GAP_MS");
   if (!env || env[0] == '\0') {
@@ -4417,6 +4431,10 @@ public:
                                 config.num_experts == 256;
     const bool enable_cost_chunk =
         is_q4_35b_cost && !q4_s10_cost_model_chunk_disabled();
+    // [MODEL:Qwen4-35B-A3B] Stage 6B (WI-S2): In-flight prefix fork mounting.
+    inflight_prefix_share_enabled =
+        !q4_s10_inflight_prefix_share_disabled() &&
+        (is_q4_35b_cost || q4_s10_inflight_prefix_share_forced());
     const CommandAttentionReach cost_reach{
         .full_attention_layers =
             static_cast<std::uint32_t>(config.full_attention_layers()),
@@ -6850,6 +6868,8 @@ public:
 
   SamplingContract sampling_contract = SamplingContract::LegacyRejectionV1;
   bool rolling_prefix_cache = false;
+  bool inflight_prefix_share_enabled = false;
+  std::atomic<std::uint64_t> next_inflight_producer_id{1};
   bool prefix_cache_persist_on_shutdown = true;
   PromptLookupMode prompt_lookup_mode = PromptLookupMode::Auto;
   DFlashVerifyMode dflash_verify_mode = DFlashVerifyMode::Auto;
@@ -8001,6 +8021,7 @@ public:
       }
     }
     plan_checkpoint_targets();
+    register_inflight_producer_if_eligible();
     request_stats_.slot_id = static_cast<std::int32_t>(slot_);
     request_stats_.prefix_restored_tokens = matched_tokens_;
     request_stats_.prefix_created_tokens = prefix_created_tokens_;
@@ -8111,6 +8132,7 @@ public:
   }
 
   ~NativeTask() override {
+    unregister_inflight_producer_safe();
     sync_prefill_progress(3U);
     if (phase_timing::enabled() && pt_.published > 0) {
       try {
@@ -9227,6 +9249,111 @@ public:
             : 0U;
   }
 
+  [[nodiscard]] bool has_inflight_awaited_offset(std::size_t off) const noexcept {
+    return std::find(inflight_awaited_offsets_.begin(),
+                     inflight_awaited_offsets_.end(),
+                     off) != inflight_awaited_offsets_.end();
+  }
+
+  void register_inflight_producer_if_eligible() {
+    if (!owner_.inflight_prefix_share_enabled ||
+        q4_s10_inflight_prefix_share_disabled() ||
+        !owner_.prefix_cache.enabled() || has_vision_input_ ||
+        offset_ >= prompt_.size()) {
+      return;
+    }
+    const std::size_t align =
+        (owner_.effective_prefill_contract() == SamplingContract::PositionCoupledV1)
+            ? 1024U
+            : 64U;
+    const std::size_t min_gain =
+        std::max<std::size_t>(kMinInflightPrefixShareTokens, align);
+    if (prompt_.size() <= offset_ + min_gain) {
+      return;
+    }
+    inflight_producer_id_ =
+        owner_.next_inflight_producer_id.fetch_add(1ULL, std::memory_order_relaxed);
+    inflight_committed_offset_ = offset_;
+    std::scoped_lock cache_lock(owner_.prefix_cache_mutex);
+    owner_.prefix_cache.register_inflight_producer(
+        SharedPrefixCache<SamplingKey>::InFlightPrefillAnchor{
+            .producer_id = inflight_producer_id_,
+            .slot = slot_,
+            .identity = session_execution_identity_,
+            .token_owner = prefix_key_owner_,
+            .current_offset = offset_,
+            .committed_offset = inflight_committed_offset_,
+            .has_in_flight_async = false,
+        });
+  }
+
+  void sync_inflight_producer_registry() noexcept {
+    if (inflight_producer_id_ == 0ULL) {
+      return;
+    }
+    try {
+      std::scoped_lock cache_lock(owner_.prefix_cache_mutex);
+      if (is_hard_aborted() || is_soft_stopped() || failed_ ||
+          inflight_committed_offset_ >= prompt_.size()) {
+        owner_.prefix_cache.unregister_inflight_producer(inflight_producer_id_);
+        inflight_producer_id_ = 0ULL;
+      } else {
+        owner_.prefix_cache.update_inflight_producer(
+            inflight_producer_id_, offset_, inflight_committed_offset_,
+            in_flight_prefill_.has_value());
+      }
+    } catch (...) {
+    }
+  }
+
+  void unregister_inflight_producer_safe() noexcept {
+    if (inflight_producer_id_ == 0ULL) {
+      return;
+    }
+    try {
+      std::scoped_lock cache_lock(owner_.prefix_cache_mutex);
+      owner_.prefix_cache.unregister_inflight_producer(inflight_producer_id_);
+      inflight_producer_id_ = 0ULL;
+    } catch (...) {
+    }
+  }
+
+  bool register_inflight_checkpoint_target(std::size_t boundary,
+                                           bool requires_flush) {
+    if (is_hard_aborted() || is_soft_stopped() || failed_ ||
+        has_vision_input_ || boundary == 0U || boundary > prompt_.size() ||
+        is_strictly_inside_image_span(boundary) ||
+        !can_fit_auto_pinned_anchor(boundary)) {
+      return false;
+    }
+    if (requires_flush) {
+      if (!in_flight_prefill_.has_value() || offset_ != boundary) {
+        return false;
+      }
+      pending_inflight_flush_save_offset_ = boundary;
+    } else if (boundary <= offset_) {
+      return false;
+    }
+    auto it = std::lower_bound(
+        planned_checkpoint_targets_.begin(), planned_checkpoint_targets_.end(),
+        boundary, [](const PrefixCheckpointTarget &t, std::size_t off) {
+          return std::size_t(t.token_offset) < off;
+        });
+    if (it == planned_checkpoint_targets_.end() ||
+        std::size_t(it->token_offset) != boundary) {
+      planned_checkpoint_targets_.insert(
+          it, PrefixCheckpointTarget{
+                  .token_offset = static_cast<std::uint32_t>(boundary),
+                  .kind = PrefixCheckpointKind::SessionAnchor,
+                  .pin = false,
+              });
+    }
+    if (!has_inflight_awaited_offset(boundary)) {
+      inflight_awaited_offsets_.push_back(boundary);
+    }
+    return true;
+  }
+
   [[nodiscard]] std::optional<PrefixCheckpointTarget>
   next_mid_checkpoint_target(std::size_t pos) const noexcept {
     for (const auto &t : planned_checkpoint_targets_) {
@@ -9966,7 +10093,8 @@ public:
             (defer_max1_prefix_save_enabled() &&
              request_.max_new_tokens == 1 && !is_structured_classifier() &&
              !is_hard_aborted());
-        if (!should_save_prefix() && defer_prefix_save) {
+        if (!should_save_prefix() && defer_prefix_save &&
+            !has_inflight_awaited_offset(prompt_.size())) {
           pending_post_ttft_prefix_save_ = true;
         } else {
           save_prefix();
@@ -11324,6 +11452,7 @@ public:
       drain_in_flight_prefill();
       drain_in_flight_ar();
       drain_in_flight_commit();
+      sync_inflight_producer_registry();
       if (offset_ < prompt_.size() ||
           (prefix_detail::q4_s10_junction_pin_enabled() &&
            offset_ == prompt_.size() && produced_ == 0U)) {
@@ -11333,6 +11462,7 @@ public:
                              .finish_reason = "cancelled"};
     }
     if (is_soft_stopped()) {
+      sync_inflight_producer_registry();
       return handle_soft_stop();
     }
     {
@@ -11393,6 +11523,8 @@ public:
             std::span<const std::uint32_t>(prompt_).subspan(prev_offset,
                                                             consumed),
             /*is_last_chunk=*/true, /*save_final_prefix=*/true);
+        inflight_committed_offset_ = offset_;
+        sync_inflight_producer_registry();
         std::scoped_lock lock(backend_.stats_mutex_);
         auto &stats = backend_.backend_stats_;
         ++stats.ar_steps;
@@ -11407,6 +11539,15 @@ public:
           ++stats.ar_gpu_timed_steps;
           stats.ar_prefill_gpu_ms += step_.submission.timing.gpu_ms;
         }
+        return std::nullopt;
+      }
+      if (pending_inflight_flush_save_offset_ != 0U &&
+          in_flight_prefill_.has_value() &&
+          offset_ == pending_inflight_flush_save_offset_) {
+        pending_inflight_flush_save_offset_ = 0U;
+        flush_in_flight_prefill(had_active_decodes);
+        maybe_save_sparse_anchor();
+        sync_inflight_producer_registry();
         return std::nullopt;
       }
       const bool was_first_chunk = (offset_ == 0);
@@ -11719,6 +11860,7 @@ public:
         offset_ += count;
         on_prefill_chunk(chunk_span, /*is_last_chunk=*/false,
                          /*save_final_prefix=*/false);
+        sync_inflight_producer_registry();
         std::scoped_lock lock(backend_.stats_mutex_);
         auto &stats = backend_.backend_stats_;
         ++stats.ar_steps;
@@ -11899,6 +12041,8 @@ public:
       on_prefill_chunk(chunk_span,
                        /*is_last_chunk=*/(offset_ == prompt_.size()),
                        /*save_final_prefix=*/true);
+      inflight_committed_offset_ = offset_;
+      sync_inflight_producer_registry();
 
       std::scoped_lock lock(backend_.stats_mutex_);
       auto &stats = backend_.backend_stats_;
@@ -11968,7 +12112,10 @@ public:
     return out;
   }
 
-  void mark_failed() noexcept override { failed_ = true; }
+  void mark_failed() noexcept override {
+    failed_ = true;
+    unregister_inflight_producer_safe();
+  }
 
   std::optional<ExecutionResult> advance() override {
     const double pt_entry_us =
@@ -12220,6 +12367,8 @@ private:
     if (in_flight_prefill_.has_value()) {
       done = program().finish_prefill_step(std::move(*in_flight_prefill_));
       in_flight_prefill_.reset();
+      inflight_committed_offset_ = offset_;
+      sync_inflight_producer_registry();
       had_target = true;
     }
     MetalSubmission mtp_done{};
@@ -15313,6 +15462,10 @@ private:
   std::uint32_t pld_cooldown_remaining_ = 0U, pld_backoff_level_ = 0U,
                 tree_step_index_ = 0U,
                 pld_streak_bridge_misses_ = 0U;
+  std::uint64_t inflight_producer_id_ = 0;
+  std::size_t inflight_committed_offset_ = 0;
+  std::size_t pending_inflight_flush_save_offset_ = 0;
+  std::vector<std::size_t> inflight_awaited_offsets_;
   std::vector<PrefixCheckpointTarget> planned_checkpoint_targets_;
   std::vector<std::uint64_t> pre_matched_page_hashes_;
   EffectiveRopeScaling session_rope_scaling_{};
@@ -15926,6 +16079,75 @@ void NativeBackend::release_waiting_prefix_lease(
     static_cast<void>(ar_program_->prefix_cache.release_waiting_lease(entry_id));
   } catch (...) {
   }
+}
+
+bool NativeBackend::should_defer_for_inflight_prefix(
+    std::span<BackendTask *const> active_tasks,
+    const SubmitRequest &pending_request,
+    std::size_t already_matched_tokens) {
+  if (!ar_program_ || active_tasks.empty() ||
+      pending_request.prompt_tokens.size() < 2U) {
+    return false;
+  }
+  auto &owner = *ar_program_;
+  if (!owner.inflight_prefix_share_enabled ||
+      q4_s10_inflight_prefix_share_disabled() ||
+      !owner.prefix_cache.enabled() ||
+      !owner.prefix_cache.has_inflight_producers()) {
+    return false;
+  }
+  if (pending_request.vision_input != nullptr &&
+      !pending_request.vision_input->images.empty()) {
+    return false;
+  }
+  const auto contract = owner.effective_prefill_contract();
+  const std::size_t align =
+      (contract == SamplingContract::PositionCoupledV1) ? 1024U : 64U;
+  const std::size_t min_gain =
+      std::max<std::size_t>(kMinInflightPrefixShareTokens, align);
+  if (pending_request.prompt_tokens.size() <= already_matched_tokens + min_gain) {
+    return false;
+  }
+  std::vector<std::uint32_t> waiter_u32;
+  waiter_u32.reserve(pending_request.prompt_tokens.size());
+  for (std::int32_t tok : pending_request.prompt_tokens) {
+    if (tok < 0) {
+      return false;
+    }
+    waiter_u32.push_back(static_cast<std::uint32_t>(tok));
+  }
+  const auto waiter_rope = owner.resolve_session_rope_scaling(
+      waiter_u32.size(), pending_request.max_new_tokens);
+  const auto waiter_exec_id =
+      owner.session_execution_identity_for(waiter_rope);
+
+  std::optional<SharedPrefixCache<SamplingKey>::InFlightPrefixMatch> match;
+  {
+    std::scoped_lock cache_lock(owner.prefix_cache_mutex);
+    match = owner.prefix_cache.find_inflight_prefix_match(
+        waiter_exec_id, waiter_u32, already_matched_tokens, contract, min_gain);
+  }
+  if (!match.has_value()) {
+    return false;
+  }
+  for (BackendTask *bt : active_tasks) {
+    auto *producer = static_cast<NativeTask *>(bt);
+    if (producer != nullptr &&
+        producer->inflight_producer_id_ == match->producer_id) {
+      const bool registered = producer->register_inflight_checkpoint_target(
+          match->shared_boundary, match->requires_flush_at_current);
+      if (registered && trace_native_requests()) {
+        std::fprintf(stderr,
+                     "miv inflight_prefix_wait producer_slot=%zu boundary=%zu "
+                     "producer_off=%zu flush=%d\n",
+                     producer->slot_, match->shared_boundary,
+                     producer->offset_,
+                     int(match->requires_flush_at_current));
+      }
+      return registered;
+    }
+  }
+  return false;
 }
 
 bool NativeBackend::batch_enabled() const {
@@ -16578,6 +16800,8 @@ NativeBackend::advance_batch(std::span<BackendTask *const> tasks,
               span,
               /*is_last_chunk=*/(g.task->offset_ == g.task->prompt_.size()),
               /*save_final_prefix=*/true);
+          g.task->inflight_committed_offset_ = g.task->offset_;
+          g.task->sync_inflight_producer_registry();
           slot_read_sum += g.task->step_.host_read_bytes;
           const double pf_ms =
               fwd_gpu_share > 0.0 ? (fwd_gpu_share + mtp_prime_ms[k])

@@ -29,6 +29,10 @@ public:
   [[nodiscard]] WaitingPrefixMatch acquire_waiting_prefix_lease(
       std::span<const std::int32_t> prompt_tokens) override;
   void release_waiting_prefix_lease(std::uint64_t entry_id) noexcept override;
+  [[nodiscard]] bool should_defer_for_inflight_prefix(
+      std::span<BackendTask *const> active_tasks,
+      const SubmitRequest &pending_request,
+      std::size_t already_matched_tokens) override;
   [[nodiscard]] bool batch_enabled() const override;
   [[nodiscard]] std::vector<std::optional<ExecutionResult>>
   advance_batch(std::span<BackendTask *const>,

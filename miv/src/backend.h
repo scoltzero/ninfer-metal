@@ -104,6 +104,12 @@ public:
     return {};
   }
   virtual void release_waiting_prefix_lease(std::uint64_t /*entry_id*/) noexcept {}
+  [[nodiscard]] virtual bool should_defer_for_inflight_prefix(
+      std::span<BackendTask *const> /*active_tasks*/,
+      const SubmitRequest & /*pending_request*/,
+      std::size_t /*already_matched_tokens*/) {
+    return false;
+  }
   [[nodiscard]] virtual bool batch_enabled() const { return false; }
   [[nodiscard]] virtual std::vector<std::optional<ExecutionResult>>
   advance_batch(std::span<BackendTask *const> tasks,

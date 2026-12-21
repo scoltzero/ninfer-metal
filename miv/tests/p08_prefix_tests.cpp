@@ -2185,6 +2185,223 @@ void test_active_junction_320_turn_dynamic_tail(
   }
   eng->shutdown();
 }
+
+void test_stage6b_inflight_prefix_share(
+    const std::filesystem::path &fixtures,
+    const std::filesystem::path &libraries) {
+  struct DummySamplingKey {
+    bool operator==(const DummySamplingKey &) const = default;
+  };
+  using Cache = detail::SharedPrefixCache<DummySamplingKey>;
+  using Anchor = Cache::InFlightPrefillAnchor;
+
+  // 1) Direct SharedPrefixCache in-flight registry invariants.
+  {
+    Cache cache(64ULL << 20);
+    const std::string id = "exec-id-a";
+    auto p1_vec = std::make_shared<std::vector<std::uint32_t>>(prompt(1500U, 19U));
+    cache.register_inflight_producer(Anchor{
+        .producer_id = 1ULL,
+        .slot = 0U,
+        .identity = id,
+        .token_owner = p1_vec,
+        .current_offset = 256U,
+        .committed_offset = 0U,
+        .has_in_flight_async = true,
+    });
+    require(cache.has_inflight_producers() && cache.inflight_producer_count() == 1U,
+            "S6B producer registration failed");
+
+    // PositionCoupledV1 aligns down to 1024 tokens.
+    auto w_pc = prompt(1500U, 19U);
+    w_pc[1400] = 999U;
+    const auto m_pc = cache.find_inflight_prefix_match(
+        id, w_pc, 0U, SamplingContract::PositionCoupledV1, 1024U);
+    require(m_pc.has_value() && m_pc->producer_id == 1ULL &&
+                m_pc->shared_boundary == 1024U &&
+                !m_pc->requires_flush_at_current,
+            "S6B PositionCoupledV1 match mismatch");
+
+    // LegacyRejectionV1 aligns down to 64 tokens.
+    const auto m_leg = cache.find_inflight_prefix_match(
+        id, w_pc, 0U, SamplingContract::LegacyRejectionV1, 64U);
+    require(m_leg.has_value() && m_leg->shared_boundary == 1344U,
+            "S6B LegacyRejectionV1 64-tok alignment mismatch");
+
+    // Identical prompt stays strictly < waiter.size() (no anchor logits needed).
+    auto w_same_1024 = prompt(1024U, 19U);
+    const auto m_same_1024 = cache.find_inflight_prefix_match(
+        id, w_same_1024, 0U, SamplingContract::PositionCoupledV1, 1024U);
+    require(!m_same_1024.has_value(),
+            "S6B identical 1024-tok prompt must not return boundary == waiter.size()");
+
+    // Async flush trigger when boundary == current_offset > committed_offset.
+    cache.update_inflight_producer(1ULL, 1024U, 512U, true);
+    const auto m_flush = cache.find_inflight_prefix_match(
+        id, w_pc, 0U, SamplingContract::PositionCoupledV1, 1024U);
+    require(m_flush.has_value() && m_flush->requires_flush_at_current,
+            "S6B expected requires_flush_at_current when async hits boundary");
+
+    // Once committed_offset >= boundary, waiter no longer defers.
+    cache.update_inflight_producer(1ULL, 1024U, 1024U, false);
+    const auto m_done = cache.find_inflight_prefix_match(
+        id, w_pc, 0U, SamplingContract::PositionCoupledV1, 1024U);
+    require(!m_done.has_value(),
+            "S6B committed producer must not defer waiter");
+
+    // Identity mismatch is never matched.
+    cache.update_inflight_producer(1ULL, 0U, 0U, false);
+    require(!cache.find_inflight_prefix_match(
+                "other-id", w_pc, 0U, SamplingContract::PositionCoupledV1, 1024U)
+                 .has_value(),
+            "S6B mismatched execution identity must not match");
+
+    // Completion / unregister clears atomic fast-path flag.
+    cache.unregister_inflight_producer(1ULL);
+    require(!cache.has_inflight_producers() && cache.inflight_producer_count() == 0U,
+            "S6B unregister failed to clear active flag");
+  }
+
+  // Helper to construct a 1100-tok shared prefix + distinct suffix.
+  auto make_shared_req = [](const std::vector<std::uint32_t> &base,
+                            std::uint32_t salt, int max_new) {
+    SubmitRequest req;
+    req.prompt_tokens.reserve(base.size() + 30U);
+    for (auto t : base) {
+      req.prompt_tokens.push_back(std::int32_t(t));
+    }
+    for (std::uint32_t i = 0U; i < 30U; ++i) {
+      req.prompt_tokens.push_back(std::int32_t((37U * i + salt) % 257U));
+    }
+    req.max_new_tokens = max_new;
+    req.sampling.temperature = 0.0F;
+    return req;
+  };
+
+  auto collect_all = [](Engine &engine, const std::vector<std::uint64_t> &ids) {
+    std::unordered_map<std::uint64_t, std::vector<std::int32_t>> toks;
+    std::unordered_map<std::uint64_t, RequestStats> rstats;
+    std::unordered_map<std::uint64_t, EventKind> kinds;
+    const auto deadline = std::chrono::steady_clock::now() + 60s;
+    while (kinds.size() < ids.size() &&
+           std::chrono::steady_clock::now() < deadline) {
+      for (const auto &ev : engine.poll_events(10ms)) {
+        if (ev.kind == EventKind::tokens) {
+          toks[ev.request_id].insert(toks[ev.request_id].end(),
+                                     ev.tokens.begin(), ev.tokens.end());
+        } else if (ev.kind == EventKind::finished ||
+                   ev.kind == EventKind::aborted ||
+                   ev.kind == EventKind::failed) {
+          kinds[ev.request_id] = ev.kind;
+          if (ev.request_stats.has_value()) {
+            rstats[ev.request_id] = *ev.request_stats;
+          }
+        }
+      }
+    }
+    require(kinds.size() == ids.size(), "S6B concurrent requests timed out");
+    return std::tuple{std::move(toks), std::move(rstats), std::move(kinds)};
+  };
+
+  // 2) End-to-end Engine concurrent cold-start test (ON).
+  const auto shared_base = prompt(1100U, 41U);
+  std::vector<std::vector<std::int32_t>> solo_outputs(3);
+  {
+    ::unsetenv("OMLX_M5_DISABLE_Q4_S10_INFLIGHT_PREFIX_SHARE");
+    ::setenv("OMLX_M5_ENABLE_Q4_S10_INFLIGHT_PREFIX_SHARE", "1", 1);
+    auto opts = options(fixtures, libraries, true);
+    opts.max_context = 2048;
+    opts.max_concurrency = 4;
+    opts.sampling_contract = "position_coupled_v1";
+    opts.path_overrides["prefill_chunk_size"] = "256";
+    opts.path_overrides["rolling_prefix_cache"] = "on";
+    opts.path_overrides["prefix_cache_bytes"] = std::to_string(64ULL << 20);
+
+    // Solo reference outputs.
+    {
+      auto ref_eng = Engine::create(opts);
+      for (std::size_t i = 0; i < 3; ++i) {
+        solo_outputs[i] = run(*ref_eng, make_shared_req(shared_base, 11U + std::uint32_t(i * 17U), 4));
+      }
+      ref_eng->shutdown();
+    }
+
+    // Concurrent cold-start launch: producer computes 1024 once, siblings fork mount.
+    {
+      auto eng = Engine::create(opts);
+      std::vector<std::uint64_t> ids;
+      for (std::size_t i = 0; i < 3; ++i) {
+        ids.push_back(eng->submit(
+            make_shared_req(shared_base, 11U + std::uint32_t(i * 17U), 4)));
+      }
+      auto [toks, rstats, kinds] = collect_all(*eng, ids);
+      std::size_t cold_count = 0;
+      std::size_t forked_count = 0;
+      for (std::size_t i = 0; i < 3; ++i) {
+        require(kinds[ids[i]] == EventKind::finished,
+                "S6B ON concurrent request did not finish");
+        require(toks[ids[i]] == solo_outputs[i],
+                "S6B ON concurrent output diverged from solo greedy output");
+        if (rstats[ids[i]].prefix_restored_tokens == 0U) {
+          ++cold_count;
+        } else if (rstats[ids[i]].prefix_restored_tokens == 1088U) {
+          ++forked_count;
+        }
+      }
+      require(cold_count == 1U && forked_count == 2U,
+              "S6B ON expected 1 cold producer + 2 forked waiters @ 1088 tok");
+      eng->shutdown();
+    }
+
+    // 3) Producer cancel while sibling waits must unblock waiter cleanly.
+    {
+      auto eng = Engine::create(opts);
+      const auto prod_id = eng->submit(make_shared_req(shared_base, 91U, 4));
+      const auto wait_id = eng->submit(make_shared_req(shared_base, 107U, 4));
+      static_cast<void>(eng->cancel(prod_id));
+      auto [toks, rstats, kinds] = collect_all(*eng, {prod_id, wait_id});
+      require(kinds[wait_id] == EventKind::finished && !toks[wait_id].empty(),
+              "S6B waiting sibling must finish after producer cancellation");
+      eng->shutdown();
+    }
+
+    // 4) Rollback toggle disables waiting (all 3 start cold).
+    {
+      const char *prev_lazy = std::getenv("OMLX_M5_DISABLE_Q4_S10_6D_LAZY_SLOTS");
+      const std::string saved_lazy = prev_lazy ? prev_lazy : "";
+      const bool had_lazy = (prev_lazy != nullptr);
+      ::setenv("OMLX_M5_DISABLE_Q4_S10_6D_LAZY_SLOTS", "1", 1);
+      ::setenv("OMLX_M5_DISABLE_Q4_S10_INFLIGHT_PREFIX_SHARE", "1", 1);
+      auto eng = Engine::create(opts);
+      std::vector<std::uint64_t> ids;
+      for (std::size_t i = 0; i < 3; ++i) {
+        ids.push_back(eng->submit(
+            make_shared_req(shared_base, 11U + std::uint32_t(i * 17U), 4)));
+      }
+      auto [toks, rstats, kinds] = collect_all(*eng, ids);
+      std::size_t cold_count = 0;
+      for (std::size_t i = 0; i < 3; ++i) {
+        require(kinds[ids[i]] == EventKind::finished,
+                "S6B OFF concurrent request did not finish");
+        require(toks[ids[i]] == solo_outputs[i],
+                "S6B OFF concurrent output diverged from solo greedy output");
+        if (rstats[ids[i]].prefix_restored_tokens == 0U) {
+          ++cold_count;
+        }
+      }
+      require(cold_count == 3U,
+              "S6B OFF rollback must not defer concurrent cold starts");
+      eng->shutdown();
+      ::unsetenv("OMLX_M5_DISABLE_Q4_S10_INFLIGHT_PREFIX_SHARE");
+      if (had_lazy) {
+        ::setenv("OMLX_M5_DISABLE_Q4_S10_6D_LAZY_SLOTS", saved_lazy.c_str(), 1);
+      } else {
+        ::unsetenv("OMLX_M5_DISABLE_Q4_S10_6D_LAZY_SLOTS");
+      }
+    }
+    ::unsetenv("OMLX_M5_ENABLE_Q4_S10_INFLIGHT_PREFIX_SHARE");
+  }
+}
 } // namespace
 int main(int argc, char **argv) {
   try {
@@ -2203,6 +2420,7 @@ int main(int argc, char **argv) {
     regression_kv_reap_and_ttl(argv[1], argv[2]);
     regression_l1_elastic_and_clear(argv[1], argv[2]);
     test_active_junction_320_turn_dynamic_tail(argv[1], argv[2]);
+    test_stage6b_inflight_prefix_share(argv[1], argv[2]);
     std::cout << "P08 complete checkpoint, multi-entry LRU, cross-seed hits, DFlash and rolling multi-turn passed\n";
     return 0;
   } catch (const std::exception &error) {

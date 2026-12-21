@@ -959,12 +959,41 @@ private:
             });
           }
           if (request_queue_.empty()) break;
-          auto next = dequeue_next_request_locked([&ready](const RequestItem &pending) {
-            return !pending.cold_classifier ||
-                   std::none_of(ready.begin(), ready.end(), [&](const Active &active) {
-                     return active.item.cold_classifier == pending.cold_classifier;
-                   });
-          });
+          std::vector<detail::BackendTask *> active_tasks;
+          if (!ready.empty()) {
+            active_tasks.reserve(ready.size());
+            for (const auto &active : ready) {
+              active_tasks.push_back(active.task.get());
+            }
+          }
+          auto next = dequeue_next_request_locked(
+              [&](const RequestItem &pending) {
+                if (pending.cold_classifier &&
+                    std::any_of(ready.begin(), ready.end(),
+                                [&](const Active &active) {
+                                  return active.item.cold_classifier ==
+                                         pending.cold_classifier;
+                                })) {
+                  return false;
+                }
+                if (pending.cancelled &&
+                    pending.cancelled->load(std::memory_order_acquire)) {
+                  return true;
+                }
+                if (!active_tasks.empty()) {
+                  const std::size_t prompt_len =
+                      pending.request.prompt_tokens.size();
+                  const std::size_t already_matched =
+                      (prompt_len >= pending.uncached_tokens)
+                          ? (prompt_len - pending.uncached_tokens)
+                          : 0U;
+                  if (backend_->should_defer_for_inflight_prefix(
+                          active_tasks, pending.request, already_matched)) {
+                    return false;
+                  }
+                }
+                return true;
+              });
           if (!next)
             break;
           item = std::move(*next);

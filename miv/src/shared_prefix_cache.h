@@ -607,6 +607,166 @@ public:
     return strict_budget_cap_;
   }
 
+  struct InFlightPrefillAnchor {
+    std::uint64_t producer_id = 0;
+    std::size_t slot = 0;
+    std::string identity;
+    std::shared_ptr<const std::vector<std::uint32_t>> token_owner;
+    std::size_t current_offset = 0;
+    std::size_t committed_offset = 0;
+    bool has_in_flight_async = false;
+  };
+
+  struct InFlightPrefixMatch {
+    std::uint64_t producer_id = 0;
+    std::size_t producer_slot = 0;
+    std::size_t shared_boundary = 0;
+    bool requires_flush_at_current = false;
+  };
+
+  void register_inflight_producer(InFlightPrefillAnchor anchor) {
+    if (!anchor.token_owner ||
+        anchor.committed_offset >= anchor.token_owner->size()) {
+      unregister_inflight_producer(anchor.producer_id);
+      return;
+    }
+    auto it = std::find_if(
+        inflight_producers_.begin(), inflight_producers_.end(),
+        [&](const InFlightPrefillAnchor &p) {
+          return p.producer_id == anchor.producer_id;
+        });
+    if (it != inflight_producers_.end()) {
+      *it = std::move(anchor);
+    } else {
+      inflight_producers_.push_back(std::move(anchor));
+    }
+    has_inflight_producers_.store(!inflight_producers_.empty(),
+                                  std::memory_order_release);
+  }
+
+  void update_inflight_producer(std::uint64_t producer_id,
+                                std::size_t current_offset,
+                                std::size_t committed_offset,
+                                bool has_in_flight_async) noexcept {
+    auto it = std::find_if(
+        inflight_producers_.begin(), inflight_producers_.end(),
+        [producer_id](const InFlightPrefillAnchor &p) {
+          return p.producer_id == producer_id;
+        });
+    if (it == inflight_producers_.end()) {
+      return;
+    }
+    if (!it->token_owner || committed_offset >= it->token_owner->size()) {
+      inflight_producers_.erase(it);
+      has_inflight_producers_.store(!inflight_producers_.empty(),
+                                    std::memory_order_release);
+      return;
+    }
+    it->current_offset = current_offset;
+    it->committed_offset = committed_offset;
+    it->has_in_flight_async = has_in_flight_async;
+  }
+
+  void unregister_inflight_producer(std::uint64_t producer_id) noexcept {
+    if (producer_id == 0ULL || inflight_producers_.empty()) {
+      return;
+    }
+    auto it = std::find_if(
+        inflight_producers_.begin(), inflight_producers_.end(),
+        [producer_id](const InFlightPrefillAnchor &p) {
+          return p.producer_id == producer_id;
+        });
+    if (it != inflight_producers_.end()) {
+      inflight_producers_.erase(it);
+      has_inflight_producers_.store(!inflight_producers_.empty(),
+                                    std::memory_order_release);
+    }
+  }
+
+  [[nodiscard]] bool has_inflight_producers() const noexcept {
+    return has_inflight_producers_.load(std::memory_order_acquire);
+  }
+
+  [[nodiscard]] std::size_t inflight_producer_count() const noexcept {
+    return inflight_producers_.size();
+  }
+
+  // Matches a queued waiter against actively prefilling in-flight producers.
+  // Enforces strict-prefix (boundary < waiter_tokens.size()) and contract
+  // alignment (1024-tok for PositionCoupledV1, 64-tok otherwise) so the
+  // waiter can always mount the producer's saved checkpoint without needing
+  // anchor logits.
+  [[nodiscard]] std::optional<InFlightPrefixMatch>
+  find_inflight_prefix_match(std::string_view execution_identity,
+                             std::span<const std::uint32_t> waiter_tokens,
+                             std::size_t already_matched,
+                             SamplingContract contract,
+                             std::size_t min_gain_tokens = 1024U) const {
+    if (budget_bytes_ == 0ULL || inflight_producers_.empty() ||
+        waiter_tokens.size() < 2U) {
+      return std::nullopt;
+    }
+    const std::size_t align =
+        (contract == SamplingContract::PositionCoupledV1) ? 1024U : 64U;
+    const std::size_t min_target =
+        already_matched + std::max<std::size_t>(min_gain_tokens, align);
+    if (waiter_tokens.size() <= min_target) {
+      return std::nullopt;
+    }
+    std::optional<InFlightPrefixMatch> best;
+    std::size_t best_producer_offset = 0U;
+    for (const auto &p : inflight_producers_) {
+      if (!p.token_owner || p.identity != execution_identity) {
+        continue;
+      }
+      const auto p_tokens = std::span<const std::uint32_t>(*p.token_owner);
+      if (p_tokens.size() < min_target || p_tokens[0] != waiter_tokens[0] ||
+          p_tokens[min_target - 1U] != waiter_tokens[min_target - 1U]) {
+        continue;
+      }
+      const std::size_t lcp =
+          prefix_detail::longest_common_prefix(p_tokens, waiter_tokens);
+      const std::size_t max_strict =
+          std::min<std::size_t>(lcp, waiter_tokens.size() - 1U);
+      const std::size_t boundary = (max_strict / align) * align;
+      if (boundary < min_target || boundary > p_tokens.size() ||
+          !prefill_checkpoint_compatible(boundary, waiter_tokens.size(),
+                                         contract)) {
+        continue;
+      }
+      bool requires_flush = false;
+      if (boundary > p.current_offset) {
+        requires_flush = false;
+      } else if (boundary == p.current_offset && p.has_in_flight_async &&
+                 boundary > p.committed_offset) {
+        requires_flush = true;
+      } else {
+        continue;
+      }
+      if (!best.has_value() || boundary > best->shared_boundary ||
+          (boundary == best->shared_boundary &&
+           p.current_offset > best_producer_offset)) {
+        best = InFlightPrefixMatch{
+            .producer_id = p.producer_id,
+            .producer_slot = p.slot,
+            .shared_boundary = boundary,
+            .requires_flush_at_current = requires_flush,
+        };
+        best_producer_offset = p.current_offset;
+      }
+    }
+    if (!best.has_value()) {
+      return std::nullopt;
+    }
+    if (const auto existing_hot =
+            find_best(execution_identity, waiter_tokens, contract);
+        existing_hot.has_value() &&
+        existing_hot->matched_tokens >= best->shared_boundary) {
+      return std::nullopt;
+    }
+    return best;
+  }
+
   void set_dense_budget_pages(std::size_t pages) noexcept {
     dense_budget_pages_ = pages;
   }
@@ -3974,6 +4134,8 @@ private:
     return (active_pages + backed_cold_pages) < expected_pages;
   }
 
+  std::atomic<bool> has_inflight_producers_{false};
+  std::vector<InFlightPrefillAnchor> inflight_producers_;
   std::size_t dense_budget_pages_ = 0;
   NvmeKvTier *nvme_tier_ = nullptr;
   SerializeMtpFn serialize_mtp_fn_{};
