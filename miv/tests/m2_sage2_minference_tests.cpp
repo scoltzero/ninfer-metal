@@ -1818,6 +1818,240 @@ Json test_qwen4_index_scores_nax(const MetalContext &ctx,
 }
 
 // ============================================================================
+// Test 6b: Stage 2A (WI-P2a) — `qwen4_index_scores_bm64_nax` Parity & Masking
+//   T in {64, 67, 128, 256}, num_blocks in {256, 2048}, with/without evicted.
+//   Validates FP64 reference AND exact parity vs `qwen4_index_scores_nax`.
+// ============================================================================
+Json test_qwen4_index_scores_bm64_nax(const MetalContext &ctx,
+                                      const std::filesystem::path &libs) {
+  constexpr U32 nh = 4u;
+  constexpr U32 d = 128u;
+  constexpr U32 ratio = 4u;
+  constexpr U32 page_tokens = 64u;
+  const auto ref_of = [](const MetalBuffer &b) {
+    return Ref{&b, 0u, b.size()};
+  };
+  auto cmp_score = [](const std::pair<float, U32> &a,
+                      const std::pair<float, U32> &b) {
+    if (a.first != b.first) return a.first > b.first;
+    return a.second > b.second;
+  };
+  auto topk_recall = [&](std::vector<std::pair<float, U32>> &a,
+                         std::vector<std::pair<float, U32>> &b,
+                         U32 topk) -> double {
+    std::partial_sort(a.begin(), a.begin() + topk, a.end(), cmp_score);
+    std::partial_sort(b.begin(), b.begin() + topk, b.end(), cmp_score);
+    std::vector<U32> ia_ids(topk), ib_ids(topk);
+    for (U32 i = 0; i < topk; ++i) {
+      ia_ids[i] = a[i].second;
+      ib_ids[i] = b[i].second;
+    }
+    std::sort(ia_ids.begin(), ia_ids.end());
+    std::sort(ib_ids.begin(), ib_ids.end());
+    U32 hit = 0u;
+    std::size_t ia = 0, ib = 0;
+    while (ia < topk && ib < topk) {
+      if (ia_ids[ia] == ib_ids[ib]) {
+        ++hit;
+        ++ia;
+        ++ib;
+      } else if (ia_ids[ia] < ib_ids[ib]) {
+        ++ia;
+      } else {
+        ++ib;
+      }
+    }
+    return double(hit) / double(topk);
+  };
+
+  Json cases = Json::array();
+  for (const U32 tokens : {64u, 67u, 128u, 256u}) {
+    for (const U32 num_blocks : {256u, 2048u}) {
+      const U32 max_context = num_blocks * ratio;
+      const U32 topk = (num_blocks >= 2048u) ? 512u : 64u;
+      const U32 start_pos = max_context - tokens;
+      const U32 num_pages = (max_context + page_tokens - 1u) / page_tokens;
+
+      QwenModelConfig cfg = make_cfg(24u, 2u, 256u);
+      cfg.is_qwen4_exp = true;
+      cfg.hidden_size = 2048;
+      cfg.num_experts = 256;
+      cfg.indexer_n_heads = int(nh);
+      cfg.indexer_head_dim = int(d);
+      cfg.indexer_compress_ratio = int(ratio);
+      cfg.indexer_budget = int(topk * ratio);
+
+      std::vector<std::uint16_t> q_bf16(U64(tokens) * nh * d);
+      std::vector<std::uint16_t> k_bf16(U64(num_blocks) * d);
+      for (U32 t = 0; t < tokens; ++t) {
+        for (U32 h = 0; h < nh; ++h) {
+          for (U32 j = 0; j < d; ++j) {
+            const float v =
+                float(int((t * 37u + h * 19u + j * 13u + 7u) % 251u) - 125) /
+                64.0f;
+            q_bf16[(U64(t) * nh + h) * d + j] = float_to_bf16(v);
+          }
+        }
+      }
+      for (U32 b = 0; b < num_blocks; ++b) {
+        const float blk_gain =
+            ((b % 17u) == 0u) ? 2.4f : (((b % 5u) == 0u) ? 1.5f : 0.7f);
+        for (U32 j = 0; j < d; ++j) {
+          const float v =
+              blk_gain *
+              float(int((b * 29u + j * 11u + 5u) % 251u) - 125) / 64.0f;
+          k_bf16[U64(b) * d + j] = float_to_bf16(v);
+        }
+      }
+
+      std::vector<U32> pages(num_pages);
+      for (U32 lp = 0; lp < num_pages; ++lp) {
+        pages[lp] = ((lp > 0u) && ((lp % 7u) == 3u)) ? 0xFFFFFFFFu : lp;
+      }
+
+      const auto qb = ctx.upload(std::as_bytes(std::span(q_bf16)));
+      const auto kb = ctx.upload(std::as_bytes(std::span(k_bf16)));
+      const auto pb = ctx.upload(std::as_bytes(std::span(pages)));
+
+      for (const bool mask_evicted : {false, true}) {
+        constexpr float kSentinel = 12345.5f;
+        std::vector<float> init_scores(U64(tokens) * num_blocks, kSentinel);
+        auto sb_bm64 = ctx.upload(std::as_bytes(std::span(init_scores)));
+        auto sb_nax = ctx.upload(std::as_bytes(std::span(init_scores)));
+
+        Encoder enc_bm64(ctx, libs, tokens,
+                         "m2.qsa.idx64." + std::to_string(tokens) + "." +
+                             std::to_string(num_blocks) + "." +
+                             (mask_evicted ? "ev" : "plain"));
+        emit_qwen4_index_scores_bm64_nax(
+            enc_bm64, cfg, max_context, tokens, ref_of(qb), ref_of(kb),
+            ref_of(sb_bm64), std::nullopt, std::nullopt,
+            mask_evicted ? ref_of(pb) : Ref{}, page_tokens,
+            mask_evicted ? 1U : 0U, start_pos);
+        auto prof_bm64 = enc_bm64.finish();
+        exec_profile(ctx, prof_bm64);
+
+        Encoder enc_nax(ctx, libs, tokens,
+                        "m2.qsa.idx16ref." + std::to_string(tokens) + "." +
+                            std::to_string(num_blocks) + "." +
+                            (mask_evicted ? "ev" : "plain"));
+        emit_qwen4_index_scores_nax(
+            enc_nax, cfg, max_context, tokens, ref_of(qb), ref_of(kb),
+            ref_of(sb_nax), std::nullopt, std::nullopt,
+            mask_evicted ? ref_of(pb) : Ref{}, page_tokens,
+            mask_evicted ? 1U : 0U, start_pos);
+        auto prof_nax = enc_nax.finish();
+        exec_profile(ctx, prof_nax);
+
+        const auto gpu_scores = read_f32(sb_bm64, U64(tokens) * num_blocks);
+        const auto nax_scores = read_f32(sb_nax, U64(tokens) * num_blocks);
+        const double inv_sqrt_d = 1.0 / std::sqrt(double(d));
+        double dot = 0.0, ng = 0.0, nr = 0.0, max_abs = 0.0;
+        double max_abs_vs_nax = 0.0;
+        U64 evicted_checked = 0;
+        double min_recall = 1.0;
+        double min_recall_vs_nax = 1.0;
+
+        for (U32 t = 0; t < tokens; ++t) {
+          const U32 count_t = (start_pos + t + 1u) / ratio;
+          require(count_t > topk && count_t <= num_blocks,
+                  "Unexpected QSA index bm64 test count_t");
+          std::vector<std::pair<float, U32>> ref_row(count_t);
+          std::vector<std::pair<float, U32>> gpu_row(count_t);
+          std::vector<std::pair<float, U32>> nax_row(count_t);
+
+          for (U32 b = 0; b < num_blocks; ++b) {
+            const float gv = gpu_scores[U64(t) * num_blocks + b];
+            const float nv = nax_scores[U64(t) * num_blocks + b];
+            if (b >= count_t) {
+              require(gv == kSentinel,
+                      "qwen4_index_scores_bm64_nax overwrote causal tail");
+              continue;
+            }
+            const U32 lpage = (b * ratio) / page_tokens;
+            const bool is_ev = mask_evicted && (pages[lpage] == 0xFFFFFFFFu);
+            if (is_ev) {
+              U32 gbits = 0u;
+              std::memcpy(&gbits, &gv, sizeof(U32));
+              require(gbits == 0xFF800000u && std::isinf(gv) && gv < 0.0f,
+                      "BM64 evicted block was not strictly -INFINITY");
+              ++evicted_checked;
+              ref_row[b] = {-INFINITY, b};
+              gpu_row[b] = {gv, b};
+              nax_row[b] = {nv, b};
+              continue;
+            }
+            double sum = 0.0;
+            for (U32 h = 0; h < nh; ++h) {
+              double hd_dot = 0.0;
+              for (U32 j = 0; j < d; ++j) {
+                hd_dot +=
+                    double(bf16_to_float(q_bf16[(U64(t) * nh + h) * d + j])) *
+                    double(bf16_to_float(k_bf16[U64(b) * d + j]));
+              }
+              if (hd_dot > 0.0) {
+                sum += hd_dot;
+              }
+            }
+            const double rv = sum * inv_sqrt_d;
+            require(std::isfinite(gv),
+                    "qwen4_index_scores_bm64_nax produced non-finite score");
+            dot += double(gv) * rv;
+            ng += double(gv) * double(gv);
+            nr += rv * rv;
+            max_abs = std::max(max_abs, std::abs(double(gv) - rv));
+            max_abs_vs_nax =
+                std::max(max_abs_vs_nax, std::abs(double(gv) - double(nv)));
+            ref_row[b] = {float(rv), b};
+            gpu_row[b] = {gv, b};
+            nax_row[b] = {nv, b};
+          }
+
+          if (num_blocks >= 2048u) {
+            auto gpu_copy = gpu_row;
+            min_recall =
+                std::min(min_recall, topk_recall(ref_row, gpu_row, topk));
+            min_recall_vs_nax =
+                std::min(min_recall_vs_nax, topk_recall(nax_row, gpu_copy, topk));
+          }
+        }
+
+        const double cos_sim =
+            (ng > 0.0 && nr > 0.0) ? (dot / std::sqrt(ng * nr)) : 1.0;
+        require(cos_sim >= 0.9999,
+                "qwen4_index_scores_bm64_nax cos_sim < 0.9999: " +
+                    std::to_string(cos_sim));
+        require(max_abs_vs_nax <= 1e-4,
+                "qwen4_index_scores_bm64_nax max_abs_vs_nax > 1e-4: " +
+                    std::to_string(max_abs_vs_nax));
+        if (mask_evicted) {
+          require(evicted_checked > 0u, "BM64 no evicted blocks checked");
+        }
+        if (num_blocks >= 2048u) {
+          require(min_recall >= 0.995,
+                  "qwen4_index_scores_bm64_nax top-512 recall < 99.5%: " +
+                      std::to_string(min_recall));
+          require(min_recall_vs_nax == 1.0,
+                  "qwen4_index_scores_bm64_nax top-512 recall vs nax < 1.0: " +
+                      std::to_string(min_recall_vs_nax));
+        }
+
+        cases.push_back({{"tokens", tokens},
+                         {"num_blocks", num_blocks},
+                         {"mask_evicted", mask_evicted},
+                         {"cos_sim", cos_sim},
+                         {"max_abs", max_abs},
+                         {"max_abs_vs_nax", max_abs_vs_nax},
+                         {"evicted_checked", evicted_checked},
+                         {"top512_min_recall", min_recall},
+                         {"top512_min_recall_vs_nax", min_recall_vs_nax}});
+      }
+    }
+  }
+  return cases;
+}
+
+// ============================================================================
 // Test 7: Qwen4 QSA Prefill Route B —
 //   `qwen4_sparse_attention_prefill_nax_{affine4_planar,bf16}_hd256` Parity
 //   T = 32, pos = 2048, qh = 24, kvh = 2, hd = 256, ratio = 4, topk = 512.
@@ -2695,6 +2929,8 @@ int main(int argc, char **argv) {
     report["wide_span_cacheblend"] =
         test_minference_wide_span_cacheblend(ctx, libs);
     report["qwen4_index_scores_nax"] = test_qwen4_index_scores_nax(ctx, libs);
+    report["qwen4_index_scores_bm64_nax"] =
+        test_qwen4_index_scores_bm64_nax(ctx, libs);
     report["qwen4_sparse_attention_prefill_nax_hd256"] =
         test_qwen4_sparse_attention_prefill_nax_hd256(ctx, libs);
     report["qwen4_sparse_attention_prefill_g4_nax_hd256"] =

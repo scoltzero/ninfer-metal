@@ -1,4 +1,5 @@
 #pragma once
+#include "attention_sage2.h"
 #include "forward_plan.h"
 #include "omlx_m5/model_config.h"
 #include <algorithm>
@@ -510,16 +511,35 @@ inline U64 emit_qwen4_index(Encoder &e, const QwenModelConfig &config,
             {index_qk, q_norm, k_norm, raw, pooled, index_query});
         rope_dyn(prep, 6);
       }
-      const U32 m_tiles = std::max<U32>(1U, (t + 15U) / 16U);
-      const U32 n_tiles = std::max<U32>(1U, (active_blocks + 63U) / 64U);
-      auto &scores_nax = e.emit(
-          "attention_sage2", "qwen4_index_scores_nax",
-          {.width = U64(n_tiles) * 128ULL, .height = m_tiles}, {.width = 128U},
-          {index_query, pooled, index_scores, qsa_pages});
-      e.dynamic(scores_nax, 4,
-                words({t, 0U, nh, d, ratio, topk, max_blocks_word,
-                       eff_page_tokens, (track_flag == 0U) ? 1U : 0U, 0U}),
-                tw, pw);
+      // [MODEL:Qwen4-35B-A3B] Stage 2A (WI-P2a): BM=64 zero-Q-SRAM NAX indexer.
+      const bool use_q4_bm64_idx =
+          config.is_qwen4_exp && config.hidden_size == 2048 &&
+          config.num_experts == 256 && t >= 64U &&
+          !qwen4_index_env_enabled("OMLX_M5_DISABLE_Q4_S10_INDEXER_BM64");
+      if (use_q4_bm64_idx) {
+        const U32 m_tiles = std::max<U32>(1U, (t + 63U) / 64U);
+        const U32 block_tiles = std::max<U32>(1U, (active_blocks + 31U) / 32U);
+        const U32 x_groups = qwen4_index_bm64_grid_x(m_tiles, block_tiles);
+        auto &scores_nax = e.emit(
+            "attention_sage2", "qwen4_index_scores_bm64_nax",
+            {.width = U64(x_groups) * 128ULL, .height = m_tiles},
+            {.width = 128U}, {index_query, pooled, index_scores, qsa_pages});
+        e.dynamic(scores_nax, 4,
+                  words({t, 0U, nh, d, ratio, topk, max_blocks_word,
+                         eff_page_tokens, (track_flag == 0U) ? 1U : 0U, 0U}),
+                  tw, pw);
+      } else {
+        const U32 m_tiles = std::max<U32>(1U, (t + 15U) / 16U);
+        const U32 n_tiles = std::max<U32>(1U, (active_blocks + 63U) / 64U);
+        auto &scores_nax = e.emit(
+            "attention_sage2", "qwen4_index_scores_nax",
+            {.width = U64(n_tiles) * 128ULL, .height = m_tiles},
+            {.width = 128U}, {index_query, pooled, index_scores, qsa_pages});
+        e.dynamic(scores_nax, 4,
+                  words({t, 0U, nh, d, ratio, topk, max_blocks_word,
+                         eff_page_tokens, (track_flag == 0U) ? 1U : 0U, 0U}),
+                  tw, pw);
+      }
       if (mark_used_sage2) {
         e.profile.used_sage2 = true;
       }
@@ -833,16 +853,35 @@ inline U64 emit_qwen4_index(Encoder &e, const QwenModelConfig &config,
 
   if (t >= 16U && nh == 4U && d == 128U && route_b_allowed) {
     const U32 eff_page_tokens = std::max<U32>(1U, page_tokens);
-    const U32 m_tiles = std::max<U32>(1U, (t + 15U) / 16U);
-    const U32 n_tiles = std::max<U32>(1U, (active_blocks + 63U) / 64U);
-    auto &scores_nax = e.emit(
-        "attention_sage2", "qwen4_index_scores_nax",
-        {.width = U64(n_tiles) * 128ULL, .height = m_tiles}, {.width = 128U},
-        {index_query, pooled, index_scores, pooled});
-    e.dynamic(scores_nax, 4,
-              words({t, 0U, nh, d, ratio, topk, max_blocks_word,
-                     eff_page_tokens, 0U, 0U}),
-              tw, pw);
+    // [MODEL:Qwen4-35B-A3B] Stage 2A (WI-P2a): BM=64 zero-Q-SRAM NAX indexer.
+    const bool use_q4_bm64_idx =
+        config.is_qwen4_exp && config.hidden_size == 2048 &&
+        config.num_experts == 256 && t >= 64U &&
+        !qwen4_index_env_enabled("OMLX_M5_DISABLE_Q4_S10_INDEXER_BM64");
+    if (use_q4_bm64_idx) {
+      const U32 m_tiles = std::max<U32>(1U, (t + 63U) / 64U);
+      const U32 block_tiles = std::max<U32>(1U, (active_blocks + 31U) / 32U);
+      const U32 x_groups = qwen4_index_bm64_grid_x(m_tiles, block_tiles);
+      auto &scores_nax = e.emit(
+          "attention_sage2", "qwen4_index_scores_bm64_nax",
+          {.width = U64(x_groups) * 128ULL, .height = m_tiles},
+          {.width = 128U}, {index_query, pooled, index_scores, pooled});
+      e.dynamic(scores_nax, 4,
+                words({t, 0U, nh, d, ratio, topk, max_blocks_word,
+                       eff_page_tokens, 0U, 0U}),
+                tw, pw);
+    } else {
+      const U32 m_tiles = std::max<U32>(1U, (t + 15U) / 16U);
+      const U32 n_tiles = std::max<U32>(1U, (active_blocks + 63U) / 64U);
+      auto &scores_nax = e.emit(
+          "attention_sage2", "qwen4_index_scores_nax",
+          {.width = U64(n_tiles) * 128ULL, .height = m_tiles}, {.width = 128U},
+          {index_query, pooled, index_scores, pooled});
+      e.dynamic(scores_nax, 4,
+                words({t, 0U, nh, d, ratio, topk, max_blocks_word,
+                       eff_page_tokens, 0U, 0U}),
+                tw, pw);
+    }
     if (mark_used_sage2) {
       e.profile.used_sage2 = true;
     }

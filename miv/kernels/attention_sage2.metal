@@ -2194,6 +2194,15 @@ static_assert(sizeof(QsaIndexScoresNaxTg) == 8256u &&
                   sizeof(QsaIndexScoresNaxTg) <= 15872u,
               "QSA index_scores_nax SRAM must be <= 15.5 KiB");
 
+struct QsaIndexScoresBm64Tg {
+  alignas(16) bfloat k[32u * 128u];        // 8,192 B: 32 pooled keys x 128
+  alignas(16) float s_fallback[16u * 32u]; // 2,048 B: Apple9-only fallback
+};
+
+static_assert(sizeof(QsaIndexScoresBm64Tg) == 10240u &&
+                  sizeof(QsaIndexScoresBm64Tg) <= 15872u,
+              "QSA index_scores_bm64_nax SRAM must be <= 10.0 KiB");
+
 template <uint KV_MODE>
 struct QsaPrefillTraits {
   using QkT = half;
@@ -4480,6 +4489,347 @@ kernel void qwen4_index_scores_nax(
           if (b_col + 3u < count_t) out_u[3] = bits.w;
         }
       }
+    }
+  }
+}
+
+// ============================================================================
+// Stage 2A (WI-P2a): BM=64 x BN=32 x K=128 Zero-Q-SRAM NAX Block Indexer
+//   - Only 32 pooled keys (8,192 B) live in TG SRAM; 4 SGs stream 4 Q rows each
+//     directly from device memory -> 4x less pooled DRAM traffic vs BM=16.
+//   - Apple10 fast path reduces 4 heads via simd_shuffle_xor in registers
+//     (zero TG SRAM writes, zero barriers inside the 4-part loop).
+// ============================================================================
+[[max_total_threads_per_threadgroup(128)]]
+kernel void qwen4_index_scores_bm64_nax(
+    device const bfloat *query [[buffer(0)]],
+    device const bfloat *pooled [[buffer(1)]],
+    device float *scores [[buffer(2)]],
+    device const uint *pages [[buffer(3)]],
+    constant QsaIndexScoresNaxParams &p [[buffer(4)]],
+    uint tid [[thread_index_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]],
+    uint sg [[simdgroup_index_in_threadgroup]],
+    uint3 tg [[threadgroup_position_in_grid]],
+    uint3 tpg [[threadgroups_per_grid]]) {
+  threadgroup qsa_rtb::QsaIndexScoresBm64Tg tg_mem;
+  const uint max_blocks_clean = p.max_blocks & 0x7FFFFFFFu;
+  if (p.rows == 0u || p.nh != 4u || p.d != 128u || p.ratio == 0u ||
+      max_blocks_clean == 0u) {
+    return;
+  }
+
+  const uint t0 = tg.y * 64u;
+  if (t0 >= p.rows) {
+    return;
+  }
+  const uint valid_m = min(64u, p.rows - t0);
+  const uint t_max = t0 + valid_m - 1u;
+  const uint count_max = min(
+      max_blocks_clean,
+      uint((ulong(p.start) + ulong(t_max) + 1ul) / ulong(p.ratio)));
+  if (count_max <= p.topk) {
+    return;
+  }
+
+  const uint total_steps = (count_max + 31u) >> 5u;
+  const uint per = (total_steps + tpg.x - 1u) / tpg.x;
+  const uint s0 = min(total_steps, tg.x * per);
+  const uint s1 = min(total_steps, s0 + per);
+  if (s0 >= s1) {
+    return;
+  }
+
+  const float sqrt_d = precise::sqrt(float(p.d));
+  const bool row_aligned4 = ((max_blocks_clean & 3u) == 0u);
+  const bool mask_evicted = ((p.flags & 1u) != 0u) && (p.page_tokens > 0u);
+  const bool apple10_fast = sage2::sage2_has_apple10_nax_layout();
+
+  constexpr auto desc = matmul2d_descriptor(
+      16, 32, 128, false, true, false, matmul2d_descriptor::mode::multiply);
+  matmul2d<desc, execution_simdgroup> op;
+
+  const uint h_slot = (uint(lane) >> 1u) & 3u;
+  const uint r_base_sg = uint(lane) >> 4u;
+  const uint sn = (((uint(lane) >> 2u) & 2u) | (uint(lane) & 1u)) << 2u;
+
+  SAGE2_NOUNROLL
+  for (uint s = s0; s < s1; ++s) {
+    const uint block0 = s * 32u;
+
+    // 1. Cooperative load of 32 pooled keys x 128 bf16 (512 uint4s / 128 thr = 4).
+    SAGE2_UNROLL
+    for (uint i = 0u; i < 4u; ++i) {
+      const uint chunk = i * 128u + tid;
+      const uint b_loc = chunk >> 4u;
+      const uint c_off = chunk & 15u;
+      const uint blk = block0 + b_loc;
+      uint4 val = uint4(0u);
+      if (blk < count_max) {
+        val = reinterpret_cast<device const uint4 *>(
+            pooled + ulong(blk) * 128ul)[c_off];
+      }
+      reinterpret_cast<threadgroup uint4 *>(tg_mem.k)[chunk] = val;
+    }
+
+    // 2. Register-resident 32-bit evicted mask (0 B TG SRAM, 0 barriers).
+    uint evicted_mask = 0u;
+    if (mask_evicted) {
+      const uint blk = block0 + uint(lane);
+      bool ev = false;
+      if (blk < count_max) {
+        const uint lpage =
+            uint((ulong(blk) * ulong(p.ratio)) / ulong(p.page_tokens));
+        ev = (pages[lpage] == 0xFFFFFFFFu);
+      }
+      evicted_mask = uint(static_cast<simd_vote::vote_t>(simd_ballot(ev)));
+    }
+
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    tensor<threadgroup bfloat, dextents<int32_t, 2>, tensor_inline> tK(
+        tg_mem.k, dextents<int32_t, 2>(128, 32));
+
+    // 3. 4 parts x 4 SGs x 4 Q rows = 64 query rows per TG against staged tK.
+    SAGE2_NOUNROLL
+    for (uint part = 0u; part < 4u; ++part) {
+      const uint sg_t0 = t0 + part * 16u + sg * 4u;
+      const uint sg_valid = (sg_t0 < p.rows) ? min(4u, p.rows - sg_t0) : 0u;
+      const uint sg_count_max =
+          (sg_valid > 0u)
+              ? min(max_blocks_clean,
+                    uint((ulong(p.start) + ulong(sg_t0 + sg_valid - 1u) + 1ul) /
+                         ulong(p.ratio)))
+              : 0u;
+      const bool sg_active =
+          (sg_valid > 0u) && (sg_count_max > p.topk) && (block0 < sg_count_max);
+
+      if (apple10_fast) {
+        if (sg_active) {
+          if (sg_valid == 4u) {
+            tensor<device bfloat, dextents<int32_t, 2>, tensor_inline> tQ_sg(
+                const_cast<device bfloat *>(query + ulong(sg_t0) * 512ul),
+                dextents<int32_t, 2>(128, 16));
+            auto ct_d = op.template get_destination_cooperative_tensor<
+                decltype(tQ_sg), decltype(tK), float>();
+            op.run(tQ_sg, tK, ct_d);
+
+            float4 lo0 = max(float4(ct_d[0], ct_d[1], ct_d[2], ct_d[3]),
+                             float4(0.0f));
+            float4 lo1 = max(float4(ct_d[4], ct_d[5], ct_d[6], ct_d[7]),
+                             float4(0.0f));
+            float4 hi0 = max(float4(ct_d[8], ct_d[9], ct_d[10], ct_d[11]),
+                             float4(0.0f));
+            float4 hi1 = max(float4(ct_d[12], ct_d[13], ct_d[14], ct_d[15]),
+                             float4(0.0f));
+
+            lo0 += simd_shuffle_xor(lo0, ushort(2));
+            lo0 += simd_shuffle_xor(lo0, ushort(4));
+            lo1 += simd_shuffle_xor(lo1, ushort(2));
+            lo1 += simd_shuffle_xor(lo1, ushort(4));
+            hi0 += simd_shuffle_xor(hi0, ushort(2));
+            hi0 += simd_shuffle_xor(hi0, ushort(4));
+            hi1 += simd_shuffle_xor(hi1, ushort(2));
+            hi1 += simd_shuffle_xor(hi1, ushort(4));
+
+            uint w_r;
+            uint w_col;
+            float4 val;
+            if (h_slot == 0u) {
+              w_r = r_base_sg;
+              w_col = sn;
+              val = lo0;
+            } else if (h_slot == 1u) {
+              w_r = r_base_sg + 2u;
+              w_col = sn;
+              val = lo1;
+            } else if (h_slot == 2u) {
+              w_r = r_base_sg;
+              w_col = sn + 16u;
+              val = hi0;
+            } else {
+              w_r = r_base_sg + 2u;
+              w_col = sn + 16u;
+              val = hi1;
+            }
+
+            const uint t_glob = sg_t0 + w_r;
+            const uint count_t = min(
+                max_blocks_clean,
+                uint((ulong(p.start) + ulong(t_glob) + 1ul) / ulong(p.ratio)));
+            const uint b_col = block0 + w_col;
+            if (count_t > p.topk && b_col < count_t) {
+              val = precise::divide(val, float4(sqrt_d));
+              uint4 bits = as_type<uint4>(val);
+              if (mask_evicted) {
+                const uint ev4 = (evicted_mask >> w_col) & 0xFu;
+                if (ev4 & 1u) bits.x = 0xFF800000u;
+                if (ev4 & 2u) bits.y = 0xFF800000u;
+                if (ev4 & 4u) bits.z = 0xFF800000u;
+                if (ev4 & 8u) bits.w = 0xFF800000u;
+              }
+              device uint *out_u = reinterpret_cast<device uint *>(
+                  scores + ulong(t_glob) * ulong(max_blocks_clean) +
+                  ulong(b_col));
+              if (row_aligned4 &&
+                  ((reinterpret_cast<ulong>(out_u) & 15ul) == 0ul) &&
+                  (b_col + 4u <= count_t)) {
+                *reinterpret_cast<device uint4 *>(out_u) = bits;
+              } else {
+                if (b_col + 0u < count_t) out_u[0] = bits.x;
+                if (b_col + 1u < count_t) out_u[1] = bits.y;
+                if (b_col + 2u < count_t) out_u[2] = bits.z;
+                if (b_col + 3u < count_t) out_u[3] = bits.w;
+              }
+            }
+          } else {
+            // Bounds-checked ragged tail for final 1..3 rows (p.rows % 4 != 0).
+            const uint b_loc = uint(lane);
+            const uint blk = block0 + b_loc;
+            const bool is_ev =
+                mask_evicted && ((evicted_mask & (1u << b_loc)) != 0u);
+            threadgroup const bfloat4 *k_ptr =
+                reinterpret_cast<threadgroup const bfloat4 *>(
+                    tg_mem.k + b_loc * 128u);
+            for (uint r_loc = 0u; r_loc < sg_valid; ++r_loc) {
+              const uint t_glob = sg_t0 + r_loc;
+              const uint count_t = min(
+                  max_blocks_clean,
+                  uint((ulong(p.start) + ulong(t_glob) + 1ul) / ulong(p.ratio)));
+              if (count_t > p.topk && blk < count_t) {
+                uint bits;
+                if (is_ev) {
+                  bits = 0xFF800000u;
+                } else {
+                  float sum = 0.0f;
+                  for (uint h = 0u; h < 4u; ++h) {
+                    device const bfloat4 *q_ptr =
+                        reinterpret_cast<device const bfloat4 *>(
+                            query + (ulong(t_glob) * 4ul + ulong(h)) * 128ul);
+                    float dot = 0.0f;
+                    for (uint c = 0u; c < 32u; ++c) {
+                      const float4 qv = float4(q_ptr[c]);
+                      const float4 kv = float4(k_ptr[c]);
+                      dot = fma(qv.x, kv.x, dot);
+                      dot = fma(qv.y, kv.y, dot);
+                      dot = fma(qv.z, kv.z, dot);
+                      dot = fma(qv.w, kv.w, dot);
+                    }
+                    sum += max(dot, 0.0f);
+                  }
+                  bits = as_type<uint>(precise::divide(sum, sqrt_d));
+                }
+                reinterpret_cast<device uint *>(
+                    scores + ulong(t_glob) * ulong(max_blocks_clean))[blk] =
+                    bits;
+              }
+            }
+          }
+        }
+      } else {
+        // Apple9 fallback (DCE'd on Apple10).
+        const bool full_na9 = sg_active && (sg_valid == 4u);
+        for (uint sg_turn = 0u; sg_turn < 4u; ++sg_turn) {
+          if (sg == sg_turn && full_na9) {
+            tensor<device bfloat, dextents<int32_t, 2>, tensor_inline> tQ_sg(
+                const_cast<device bfloat *>(query + ulong(sg_t0) * 512ul),
+                dextents<int32_t, 2>(128, 16));
+            tensor<threadgroup float, dextents<int32_t, 2>, tensor_inline> tS(
+                tg_mem.s_fallback, dextents<int32_t, 2>(32, 16));
+            auto ct_d = op.template get_destination_cooperative_tensor<
+                decltype(tQ_sg), decltype(tK), float>();
+            op.run(tQ_sg, tK, ct_d);
+            ct_d.store(tS);
+            simdgroup_barrier(mem_flags::mem_threadgroup);
+            const uint r_loc = uint(lane) >> 3u;
+            const uint c4 = uint(lane) & 7u;
+            const uint t_glob = sg_t0 + r_loc;
+            const uint count_t = min(
+                max_blocks_clean,
+                uint((ulong(p.start) + ulong(t_glob) + 1ul) / ulong(p.ratio)));
+            const uint b_col = block0 + c4 * 4u;
+            if (count_t > p.topk && b_col < count_t) {
+              threadgroup const float4 *sf =
+                  reinterpret_cast<threadgroup const float4 *>(
+                      tg_mem.s_fallback);
+              const float4 s0v = sf[(r_loc * 4u + 0u) * 8u + c4];
+              const float4 s1v = sf[(r_loc * 4u + 1u) * 8u + c4];
+              const float4 s2v = sf[(r_loc * 4u + 2u) * 8u + c4];
+              const float4 s3v = sf[(r_loc * 4u + 3u) * 8u + c4];
+              float4 res = (max(s0v, float4(0.0f)) + max(s1v, float4(0.0f))) +
+                           (max(s2v, float4(0.0f)) + max(s3v, float4(0.0f)));
+              res = precise::divide(res, float4(sqrt_d));
+              uint4 bits = as_type<uint4>(res);
+              if (mask_evicted) {
+                const uint ev4 = (evicted_mask >> (c4 * 4u)) & 0xFu;
+                if (ev4 & 1u) bits.x = 0xFF800000u;
+                if (ev4 & 2u) bits.y = 0xFF800000u;
+                if (ev4 & 4u) bits.z = 0xFF800000u;
+                if (ev4 & 8u) bits.w = 0xFF800000u;
+              }
+              device uint *out_u = reinterpret_cast<device uint *>(
+                  scores + ulong(t_glob) * ulong(max_blocks_clean) +
+                  ulong(b_col));
+              if (row_aligned4 &&
+                  ((reinterpret_cast<ulong>(out_u) & 15ul) == 0ul) &&
+                  (b_col + 4u <= count_t)) {
+                *reinterpret_cast<device uint4 *>(out_u) = bits;
+              } else {
+                if (b_col + 0u < count_t) out_u[0] = bits.x;
+                if (b_col + 1u < count_t) out_u[1] = bits.y;
+                if (b_col + 2u < count_t) out_u[2] = bits.z;
+                if (b_col + 3u < count_t) out_u[3] = bits.w;
+              }
+            }
+          }
+          threadgroup_barrier(mem_flags::mem_threadgroup);
+        }
+        if (sg_active && sg_valid < 4u) {
+          const uint b_loc = uint(lane);
+          const uint blk = block0 + b_loc;
+          const bool is_ev =
+              mask_evicted && ((evicted_mask & (1u << b_loc)) != 0u);
+          threadgroup const bfloat4 *k_ptr =
+              reinterpret_cast<threadgroup const bfloat4 *>(
+                  tg_mem.k + b_loc * 128u);
+          for (uint r_loc = 0u; r_loc < sg_valid; ++r_loc) {
+            const uint t_glob = sg_t0 + r_loc;
+            const uint count_t = min(
+                max_blocks_clean,
+                uint((ulong(p.start) + ulong(t_glob) + 1ul) / ulong(p.ratio)));
+            if (count_t > p.topk && blk < count_t) {
+              uint bits;
+              if (is_ev) {
+                bits = 0xFF800000u;
+              } else {
+                float sum = 0.0f;
+                for (uint h = 0u; h < 4u; ++h) {
+                  device const bfloat4 *q_ptr =
+                      reinterpret_cast<device const bfloat4 *>(
+                          query + (ulong(t_glob) * 4ul + ulong(h)) * 128ul);
+                  float dot = 0.0f;
+                  for (uint c = 0u; c < 32u; ++c) {
+                    const float4 qv = float4(q_ptr[c]);
+                    const float4 kv = float4(k_ptr[c]);
+                    dot = fma(qv.x, kv.x, dot);
+                    dot = fma(qv.y, kv.y, dot);
+                    dot = fma(qv.z, kv.z, dot);
+                    dot = fma(qv.w, kv.w, dot);
+                  }
+                  sum += max(dot, 0.0f);
+                }
+                bits = as_type<uint>(precise::divide(sum, sqrt_d));
+              }
+              reinterpret_cast<device uint *>(
+                  scores + ulong(t_glob) * ulong(max_blocks_clean))[blk] = bits;
+            }
+          }
+        }
+      }
+    }
+
+    if (s + 1u < s1) {
+      threadgroup_barrier(mem_flags::mem_threadgroup);
     }
   }
 }

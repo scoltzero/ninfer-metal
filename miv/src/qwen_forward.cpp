@@ -8507,6 +8507,13 @@ public:
          prefill_options_.attention_mode == PrefillAttentionMode::Sage2 ||
          allow_q4_flash_exact_idx_nax || allow_q4_35b_exact_idx_nax) &&
         has_optional_kernel("attention_sage2", "qwen4_index_scores_nax");
+    if (use_route_b_nax && config.is_qwen4_exp && h == 2048U &&
+        config.num_experts == 256 && t >= 64U &&
+        !detail::forward::qwen4_index_env_enabled(
+            "OMLX_M5_DISABLE_Q4_S10_INDEXER_BM64")) {
+      (void)has_optional_kernel("attention_sage2",
+                                "qwen4_index_scores_bm64_nax");
+    }
     // [MODEL:Qwen4-35B-A3B] Stage 5 Work Item 1A: 0-ULP bit-exact 8-query shared
     // pooled-key QSA indexer for M=2..8 (identical FP accumulation order to T=1
     // & bt_multi_scores -> PositionCoupledV1 / RowExactPortableV1 safe!).
@@ -12331,6 +12338,9 @@ public:
     if (detail::forward::qwen4_index_env_enabled(
             "OMLX_M5_DISABLE_Q4_S10_ATTN_1SPLIT"))
       key += ".q4a1s0";
+    if (detail::forward::qwen4_index_env_enabled(
+            "OMLX_M5_DISABLE_Q4_S10_INDEXER_BM64"))
+      key += ".q4idx64_0";
     if (const char *env_a1s = std::getenv("OMLX_M5_Q4_S10_ATTN_1SPLIT_MAX_ENV");
         env_a1s != nullptr && env_a1s[0] != '\0')
       key += ".q4a1se" + std::string(env_a1s);
