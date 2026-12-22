@@ -35,6 +35,9 @@ inline bool nax_apple10_eligible(const MetalContext &ctx,
     const char *env = std::getenv("OMLX_M5_FORCE_NAX_APPLE10");
     return env != nullptr && std::string_view(env) == "1";
   }();
+  if (force_apple10 && p.apple_gpu_family < kMinSupportedAppleGpuFamily) {
+    validate_apple10_runtime_device(p.apple_gpu_family, c.device_name, true);
+  }
   return (force_apple10 || c.device_name.starts_with("Apple M5") ||
           p.apple_gpu_family >= 10) &&
          p.runtime_os_major >= 27 && p.metal4_compiler && p.tensor_api &&

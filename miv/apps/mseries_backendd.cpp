@@ -39,6 +39,7 @@
 #include <nlohmann/json.hpp>
 
 #include "omlx_m5/engine.h"
+#include "omlx_m5/metal.h"
 #include "omlx_m5/request_stats_json.h"
 #include "omlx_m5/vision_ipc.h"
 
@@ -2352,6 +2353,8 @@ CliOptions parse_cli(int argc, char **argv) {
 }
 
 int run(const CliOptions &options) {
+  omlx::m5::MetalContext::validate_supported_device();
+
   int pipe_fds[2] = {-1, -1};
   if (::pipe(pipe_fds) != 0) {
     system_error("pipe");

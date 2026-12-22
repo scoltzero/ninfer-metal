@@ -54,6 +54,15 @@ struct MetalCapabilityProfile {
   std::vector<std::string> icb_fallback_reasons;
 };
 
+inline constexpr std::uint32_t kMinSupportedAppleGpuFamily = 10;
+
+// Validates that the physical GPU meets the Apple10+ (Apple M5 series or newer)
+// requirement. Throws std::runtime_error on pre-Apple10 devices (even if
+// OMLX_M5_FORCE_NAX_APPLE10=1 is set).
+void validate_apple10_runtime_device(std::uint32_t apple_gpu_family,
+                                     std::string_view device_name,
+                                     bool force_nax_apple10_env = false);
+
 [[nodiscard]] MetalCapabilityProfile
 select_metal_capability_profile(MetalCapabilityProbe probe);
 

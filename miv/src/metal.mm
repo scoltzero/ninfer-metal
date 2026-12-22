@@ -10,6 +10,7 @@
 #include <atomic>
 #include <bit>
 #include <chrono>
+#include <cstdlib>
 #include <cstring>
 #include <dispatch/dispatch.h>
 #include <exception>
@@ -35,6 +36,21 @@ namespace {
 
 std::string ns_string(NSString *value) {
   return value == nil ? std::string{} : std::string([value UTF8String]);
+}
+
+std::uint32_t probe_apple_gpu_family(id<MTLDevice> device) {
+  for (std::uint32_t family = 15; family >= 1; --family) {
+    const auto candidate = static_cast<MTLGPUFamily>(1000 + family);
+    if ([device supportsFamily:candidate]) {
+      return family;
+    }
+  }
+  return 0;
+}
+
+bool force_nax_apple10_env_enabled() noexcept {
+  const char *env = std::getenv("OMLX_M5_FORCE_NAX_APPLE10");
+  return env != nullptr && std::string_view(env) == "1";
 }
 
 NSString *to_ns_string(const std::string &value) {
@@ -406,6 +422,11 @@ public:
       throw std::runtime_error("Metal device is unavailable");
     }
     @autoreleasepool {
+      capabilities.device_name = ns_string([device name]);
+      const std::uint32_t detected_family = probe_apple_gpu_family(device);
+      validate_apple10_runtime_device(detected_family, capabilities.device_name,
+                                      force_nax_apple10_env_enabled());
+
       queue = [device newCommandQueue];
       shared_event = [device newSharedEvent];
       host_stage_event = [device newSharedEvent];
@@ -418,7 +439,6 @@ public:
             [[MTLSharedEventListener alloc] initWithDispatchQueue:host_stage_queue];
       }
 
-      capabilities.device_name = ns_string([device name]);
       capabilities.max_buffer_length =
           static_cast<std::uint64_t>([device maxBufferLength]);
       capabilities.recommended_working_set_bytes =
@@ -447,13 +467,7 @@ public:
       probe.residency_sets = [device
           respondsToSelector:@selector(newResidencySetWithDescriptor:error:)];
       probe.mlx_bridge_available = options.mlx_bridge_available;
-      for (std::uint32_t family = 12; family >= 1; --family) {
-        const auto candidate = static_cast<MTLGPUFamily>(1000 + family);
-        if ([device supportsFamily:candidate]) {
-          probe.apple_gpu_family = family;
-          break;
-        }
-      }
+      probe.apple_gpu_family = detected_family;
 
 #if __MAC_OS_X_VERSION_MAX_ALLOWED >= 260000
       if (@available(macOS 26.0, *)) {
@@ -1106,6 +1120,19 @@ MetalIcbProfileStats MetalIcbProfile::stats() const {
   }
   std::scoped_lock lock(impl_->mutex);
   return impl_->stats;
+}
+
+void MetalContext::validate_supported_device() {
+  @autoreleasepool {
+    id<MTLDevice> device = MTLCreateSystemDefaultDevice();
+    if (device == nil) {
+      throw std::runtime_error("Metal device is unavailable");
+    }
+    const std::string name = ns_string([device name]);
+    const std::uint32_t family = probe_apple_gpu_family(device);
+    validate_apple10_runtime_device(family, name,
+                                    force_nax_apple10_env_enabled());
+  }
 }
 
 MetalContext MetalContext::create() { return create(MetalContextOptions{}); }

@@ -486,11 +486,47 @@ void test_registry_lifetime() {
   }
 }
 
+void test_apple10_fail_fast_gate() {
+  auto expect_msg_contains = [](auto &&fn, std::string_view needle1,
+                                std::string_view needle2,
+                                const std::string &label) {
+    try {
+      fn();
+    } catch (const std::runtime_error &error) {
+      const std::string msg = error.what();
+      expect(msg.find(needle1) != std::string::npos &&
+                 msg.find(needle2) != std::string::npos,
+             label + " threw unexpected message: " + msg);
+      return;
+    }
+    throw std::runtime_error(label + " did not throw std::runtime_error");
+  };
+
+  expect_msg_contains(
+      [] { omlx::m5::validate_apple10_runtime_device(9, "Apple M4", false); },
+      "Apple10", "Apple M4", "Apple9 default rejection");
+  expect_msg_contains(
+      [] { omlx::m5::validate_apple10_runtime_device(9, "Apple M4", true); },
+      "OMLX_M5_FORCE_NAX_APPLE10", "Apple10", "Apple9 FORCE rejection");
+  expect_msg_contains(
+      [] { omlx::m5::validate_apple10_runtime_device(8, "Apple M3", false); },
+      "Apple10", "Apple M3", "Apple8 rejection");
+  expect_msg_contains(
+      [] { omlx::m5::validate_apple10_runtime_device(0, "", false); },
+      "Apple10", "unknown", "unknown GPU rejection");
+
+  omlx::m5::validate_apple10_runtime_device(10, "Apple M5 Ultra", false);
+  omlx::m5::validate_apple10_runtime_device(10, "Apple M5 Ultra", true);
+  omlx::m5::validate_apple10_runtime_device(11, "Apple M6", false);
+  omlx::m5::MetalContext::validate_supported_device();
+}
+
 } // namespace
 
 int main() {
   try {
     test_capability_adapter();
+    test_apple10_fail_fast_gate();
     test_registry_and_command_plan();
     test_registry_lifetime();
     std::cout << "B1.1 Metal registry tests passed\n";

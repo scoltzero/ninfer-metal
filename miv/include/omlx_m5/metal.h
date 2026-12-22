@@ -444,6 +444,7 @@ private:
 
 class MetalContext final {
 public:
+  static void validate_supported_device();
   static MetalContext create();
   static MetalContext create(std::optional<bool> nax_runtime_override);
   static MetalContext create(MetalContextOptions options);

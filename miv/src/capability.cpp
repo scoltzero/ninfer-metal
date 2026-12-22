@@ -1,5 +1,6 @@
 #include "omlx_m5/capability.h"
 
+#include <stdexcept>
 #include <utility>
 
 namespace omlx::m5 {
@@ -16,6 +17,26 @@ std::string_view to_string(MetalExecutionRoute route) {
     return "native_tensorops";
   }
   return "unavailable";
+}
+
+void validate_apple10_runtime_device(std::uint32_t apple_gpu_family,
+                                     std::string_view device_name,
+                                     bool force_nax_apple10_env) {
+  if (apple_gpu_family >= kMinSupportedAppleGpuFamily) {
+    return;
+  }
+  const std::string_view shown_name =
+      device_name.empty() ? std::string_view("unknown") : device_name;
+  std::string msg =
+      "Unsupported GPU: this inference engine requires Apple10 (Apple M5 "
+      "series or newer); detected '" +
+      std::string(shown_name) + "' (Apple" +
+      std::to_string(apple_gpu_family) + ").";
+  if (force_nax_apple10_env) {
+    msg += " OMLX_M5_FORCE_NAX_APPLE10=1 cannot override the Apple10+ "
+           "hardware requirement.";
+  }
+  throw std::runtime_error(msg);
 }
 
 MetalCapabilityProfile

@@ -1,3 +1,4 @@
+#include "omlx_m5/metal.h"
 #include "serve/chat_template.h"
 #include "serve/config.h"
 #include "serve/http_server.h"
@@ -276,6 +277,8 @@ int main(int argc, char **argv) {
                 << "Run 'ninfer-metal-serve --help' for usage.\n";
       return 2;
     }
+
+    omlx::m5::MetalContext::validate_supported_device();
 
     std::cerr << "[ninfer-metal-serve] "
               << omlx::m5::serve::format_version_string() << '\n';
