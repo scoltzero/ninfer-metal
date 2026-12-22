@@ -8516,6 +8516,7 @@ public:
                                     (offset_ == prompt_.size() && produced_ > 0U))
                                  : (offset_ >= prompt_.size());
     if (is_structured_classifier() || !owner_.prefix_cache.enabled() ||
+        program().has_sparse_cold_kv() ||
         len_invalid || offset_ < matched_tokens_ + 512U ||
         committed_tokens_.size() != offset_ ||
         (jpin && program().position() != offset_)) {
@@ -9259,6 +9260,7 @@ public:
     if (!owner_.inflight_prefix_share_enabled ||
         q4_s10_inflight_prefix_share_disabled() ||
         !owner_.prefix_cache.enabled() || has_vision_input_ ||
+        program().has_sparse_cold_kv() ||
         offset_ >= prompt_.size()) {
       return;
     }
@@ -9376,6 +9378,7 @@ public:
 
   void save_checkpoint_target(const PrefixCheckpointTarget &target) {
     if (!owner_.prefix_cache.enabled() || is_hard_aborted() ||
+        program().has_sparse_cold_kv() ||
         offset_ == 0U || offset_ > prompt_.size()) {
       return;
     }
@@ -9505,6 +9508,9 @@ public:
   }
 
   void save_rolling_thinking_anchor(std::size_t prefix_len) {
+    if (program().has_sparse_cold_kv()) {
+      return;
+    }
     const auto sub =
         std::span<const std::uint32_t>(prefix_key_).first(prefix_len);
     const auto evicted_sums = snapshot_evicted_summaries_for_checkpoint(
@@ -9608,7 +9614,7 @@ public:
   }
 
   void save_prefix() {
-    if (offset_ != prompt_.size())
+    if (offset_ != prompt_.size() || program().has_sparse_cold_kv())
       return;
     const auto end_target = find_checkpoint_target_at(prompt_.size());
     if (!should_save_prefix()) {
@@ -9696,6 +9702,7 @@ public:
   void save_post_decode_prefix() {
     if (is_structured_classifier() || !owner_.rolling_prefix_cache ||
         !owner_.prefix_cache.enabled() || is_hard_aborted() ||
+        program().has_sparse_cold_kv() ||
         request_.pin_prefix || post_decode_saved_)
       return;
     post_decode_saved_ = true;
@@ -13767,6 +13774,7 @@ private:
           owner_.gpu_arbiter == nullptr ||
           owner_.gpu_arbiter->registered_model_count() <= 1U;
       const bool run_ahead_pipeline =
+          !program().has_sparse_cold_kv() &&
           is_q4_tree && !q4_s10_r7_draft_ahead_disabled() &&
           draft()->supports_tree_draft_ahead();
       MetalSubmission batch_sub{};
@@ -13819,6 +13827,24 @@ private:
         }
 
         batch_sub = owner_.context.wait_submission(std::move(pend_main));
+      } else if (program().has_sparse_cold_kv()) {
+        const MetalSubmission pre_sub =
+            (commit_icb != nullptr)
+                ? owner_.context.replay_icb_batch(
+                      std::array<MetalIcbProfile *, 3>{
+                          commit_icb, draft_prep.icb,
+                          &(*tree_bridge->profile.icb)})
+                : owner_.context.replay_icb_batch(
+                      std::array<MetalIcbProfile *, 2>{
+                          draft_prep.icb, &(*tree_bridge->profile.icb)});
+        const MetalSubmission ver_sub = program().execute_prepared_verify_sparse();
+        const MetalSubmission sel_sub =
+            owner_.context.replay_icb(*select_prep.icb);
+        batch_sub = pre_sub;
+        batch_sub.timing.gpu_ms += ver_sub.timing.gpu_ms + sel_sub.timing.gpu_ms;
+        batch_sub.timing.wall_ms += ver_sub.timing.wall_ms + sel_sub.timing.wall_ms;
+        batch_sub.dispatch_count += ver_sub.dispatch_count + sel_sub.dispatch_count;
+        batch_sub.shared_event_value = sel_sub.shared_event_value;
       } else {
         batch_sub =
             (commit_icb != nullptr)
@@ -16582,6 +16608,7 @@ NativeBackend::advance_batch(std::span<BackendTask *const> tasks,
           task->offset_, task->prompt_.size(),
           owner.effective_prefill_contract(), std::uint32_t(slot_ws_cap));
       if (rem == 0 || rem > slot_ws_cap || rem != next_uncontended ||
+          task->program().has_sparse_cold_kv() ||
           task->next_mid_checkpoint_target(task->offset_).has_value()) {
         continue;
       }
@@ -17441,6 +17468,7 @@ NativeBackend::advance_batch(std::span<BackendTask *const> tasks,
              task->request_.grammar_constraint != nullptr ||
              task->controls_->needs_intervention_within(task->pending_k_ + 1U));
         if (outcomes[staged[s].index] || task->use_verify_parity_t1() ||
+            task->program().has_sparse_cold_kv() ||
             task->pending_prefill_ || !task->pending_verify_ ||
             task->pending_mtp_verify_ || task->pending_k_ == 0U ||
             task->pending_k_ > 7U ||
@@ -18132,9 +18160,14 @@ NativeBackend::advance_batch(std::span<BackendTask *const> tasks,
                         return item.task->pending_verify_ ? (n >= 1U && n <= 8U)
                                                           : (n == 1U);
                       });
+      const bool any_sparse_cold_kv = std::any_of(
+          pending.begin(), pending.end(), [](const PendingItem &item) {
+            return item.task->program().has_sparse_cold_kv();
+          });
       const bool use_packed_batch =
           chained_packed_done ||
-          (!any_verify_parity && owner.slot_batch_enabled &&
+          (!any_verify_parity && !any_sparse_cold_kv &&
+           owner.slot_batch_enabled &&
            pending.size() >= 2 && !owner.shared_head &&
            (owner.config.is_qwen4_exp
                 ? (!qwen4_packed_batch_disabled() && qwen4_slices_eligible)
@@ -19008,6 +19041,9 @@ void NativeBackend::populate_stats(StatsReport &stats) const {
   stats.kvmem_recalled_pages_total = backend_stats_.kvmem_recalled_pages_total;
   stats.kvmem_session_restores_total =
       backend_stats_.kvmem_session_restores_total;
+  stats.kvmem_bytes_read_total = nvme_stats.total_bytes_read;
+  stats.kvmem_sparse_kv_bytes_read_total = nvme_stats.sparse_kv_bytes_read;
+  stats.kvmem_sparse_kv_bytes_full_total = nvme_stats.sparse_kv_bytes_full;
   stats.uma_pinned_bytes = uma_snap.pinned_bytes;
   stats.uma_warm_reclaimable_bytes = uma_snap.warm_reclaimable_bytes;
   stats.uma_free_headroom_bytes = uma_snap.free_headroom_bytes;

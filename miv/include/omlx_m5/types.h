@@ -956,6 +956,9 @@ struct StatsReport {
   std::uint64_t kvmem_written_bytes_total = 0;
   std::uint64_t kvmem_recalled_pages_total = 0;
   std::uint64_t kvmem_session_restores_total = 0;
+  std::uint64_t kvmem_bytes_read_total = 0;
+  std::uint64_t kvmem_sparse_kv_bytes_read_total = 0;
+  std::uint64_t kvmem_sparse_kv_bytes_full_total = 0;
 
   bool kv_arch_adapter_reported = false;
   bool kv_accel_effective_reported = false;

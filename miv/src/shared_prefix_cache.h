@@ -534,6 +534,7 @@ public:
     std::uint64_t session_id_hash = 0;
     PrefixCheckpointKind kind = PrefixCheckpointKind::SessionAnchor;
     bool pinned = false;
+    bool sparse_backed = false;
     std::uint64_t promoted_entry_id = 0;
   };
 
@@ -1551,6 +1552,101 @@ public:
 
     const auto expected_rope_mode = meta_ref.rope_scaling_mode;
     const double expected_yarn_factor = meta_ref.rope_yarn_factor;
+    QwenForward &dst_prog = program_at(dst_slot);
+    const auto &dst_rope = dst_prog.effective_rope_scaling();
+    if (dst_rope.mode != expected_rope_mode ||
+        std::abs(dst_rope.effective_factor - expected_yarn_factor) > 1e-6) {
+      return out;
+    }
+
+    // [MODEL:Qwen4-35B-A3B] Stage 7A (WI-S3): Fast sparse demand-paged restore
+    // for layer-major v3 `.kvsc` files >= QwenForward::sparse_nvme_min_pages().
+    const std::uint64_t approx_cold_pages =
+        (meta_ref.token_span().size() + 63ULL) / 64ULL;
+    if (dst_prog.supports_sparse_nvme_restore() &&
+        approx_cold_pages >= QwenForward::sparse_nvme_min_pages()) {
+      auto sparse_opt = [&] {
+        prefix_detail::PayloadLock::Unlocked unlocked(cache_lock,
+                                                      "cold_sparse_meta");
+        return nvme_tier_->read_session_sparse_metadata(
+            session_key, expected_rope_mode, expected_yarn_factor);
+      }();
+      const auto re_idx_it = cold_index_by_key_.find(session_key);
+      if (sparse_opt.has_value() && sparse_opt->kv_reader &&
+          sparse_opt->kv_page_count >= QwenForward::sparse_nvme_min_pages() &&
+          re_idx_it != cold_index_by_key_.end() &&
+          re_idx_it->second < cold_sessions_.size()) {
+        auto &sdata = *sparse_opt;
+        const std::size_t s_cold_idx = re_idx_it->second;
+        const auto &sit = cold_sessions_[s_cold_idx];
+        const bool s_id_ok =
+            (sdata.execution_identity == sit.identity) ||
+            (!sit.compat_identity.empty() &&
+             sdata.execution_identity == sit.compat_identity) ||
+            (!nvme_compat_identity_.empty() &&
+             sdata.execution_identity == nvme_compat_identity_);
+        const std::uint32_t s_logical_pos =
+            sdata.logical_rope_tokens ? sdata.logical_rope_tokens
+                                      : sdata.position;
+        const std::uint32_t s_active_tok =
+            sdata.active_kv_tokens ? sdata.active_kv_tokens : s_logical_pos;
+        const bool s_resolved_dense =
+            dense_archive_history(sdata.user_metadata)
+                .value_or(!dst_prog.kv_accel_resolution().p1_actkv_enabled);
+        if (s_id_ok &&
+            std::ranges::equal(sdata.prompt_tokens, sit.token_span()) &&
+            sdata.rope_scaling_mode == sit.rope_scaling_mode &&
+            std::abs(sdata.rope_yarn_factor - sit.rope_yarn_factor) <= 1e-6 &&
+            s_resolved_dense && s_active_tok == s_logical_pos) {
+          if (auto *pool = dst_prog.kv_page_pool(); pool != nullptr) {
+            while (pool->free_pages() < sdata.kv_page_count) {
+              if (!evict_for_page_pressure(dst_slot, program_at)) {
+                break;
+              }
+            }
+          }
+          bool sparse_ok = false;
+          try {
+            prefix_detail::PayloadLock::Unlocked unlocked(
+                cache_lock, "cold_sparse_restore",
+                sdata.gdn_uma_slab_span().size_bytes());
+            dst_prog.restore_from_sparse_cold_session(
+                s_logical_pos, sdata.kv_page_count, sdata.kv_layer_count,
+                sdata.kv_page_layer_bytes, std::move(sdata.kv_reader),
+                sdata.gdn_uma_slab_span(), sdata.kv_page_rope_positions);
+            sparse_ok = true;
+          } catch (...) {
+            sparse_ok = false;
+          }
+          if (sparse_ok) {
+            auto &entry_mut = cold_sessions_[s_cold_idx];
+            entry_mut.last_access_tick = ++clock_tick_;
+            entry_mut.last_access_unix_ms = prefix_detail::prefix_unix_now_ms();
+            ++cold_session_restores_total_;
+            ++hit_telemetry_.nvme_cold_hits;
+            out.restored = true;
+            out.tokens = std::move(sdata.prompt_tokens);
+            out.last_logits = std::move(sdata.anchor_logits);
+            out.sampled_key = entry_mut.sampled_key;
+            out.sampled_token = sdata.sampled_token;
+            out.has_anchor_logits =
+                sdata.has_anchor_logits && entry_mut.has_anchor_logits;
+            out.has_mtp = entry_mut.has_mtp && !sdata.mtp_kv_blob.empty();
+            out.mtp_tokens = sdata.mtp_tokens;
+            out.mtp_serialized = std::move(sdata.mtp_kv_blob);
+            out.session_id_hash = entry_mut.session_id_hash;
+            out.kind = entry_mut.kind;
+            out.pinned = false;
+            out.sparse_backed = true;
+            if (out.kind == PrefixCheckpointKind::SharedPinned) {
+              out.kind = PrefixCheckpointKind::SessionAnchor;
+            }
+            return out;
+          }
+        }
+      }
+    }
+
     auto data_opt = [&] {
       prefix_detail::PayloadLock::Unlocked unlocked(cache_lock, "cold_read");
       return nvme_tier_->read_session(session_key, expected_rope_mode,
@@ -1572,13 +1668,6 @@ public:
         data.rope_scaling_mode != it.rope_scaling_mode ||
         std::abs(data.rope_yarn_factor - it.rope_yarn_factor) > 1e-6) {
       erase_cold_session_at(cold_idx);
-      return out;
-    }
-
-    QwenForward &dst_prog = program_at(dst_slot);
-    const auto &dst_rope = dst_prog.effective_rope_scaling();
-    if (dst_rope.mode != it.rope_scaling_mode ||
-        std::abs(dst_rope.effective_factor - it.rope_yarn_factor) > 1e-6) {
       return out;
     }
     if (auto *pool = dst_prog.kv_page_pool(); pool != nullptr) {
@@ -1605,10 +1694,18 @@ public:
       }
       prefix_detail::PayloadLock::Unlocked unlocked(
           cache_lock, "cold_restore", data.gdn_uma_slab_span().size_bytes());
-      dst_prog.restore_from_cold_session_blobs(
-          logical_pos, active_tok, data.kv_page_count, data.kv_page_bytes,
-          data.kv_pages_span(), data.gdn_uma_slab_span(),
-          data.kv_page_rope_positions, resolved_dense);
+      if (data.kv_pages_layer_major) {
+        dst_prog.restore_from_cold_session_blobs_layer_major(
+            logical_pos, active_tok, data.kv_page_count, data.kv_layer_count,
+            data.kv_page_layer_bytes, data.kv_layer_stride_bytes,
+            data.kv_pages_span(), data.gdn_uma_slab_span(),
+            data.kv_page_rope_positions, resolved_dense);
+      } else {
+        dst_prog.restore_from_cold_session_blobs(
+            logical_pos, active_tok, data.kv_page_count, data.kv_page_bytes,
+            data.kv_pages_span(), data.gdn_uma_slab_span(),
+            data.kv_page_rope_positions, resolved_dense);
+      }
     } catch (...) {
       return out;
     }
@@ -3771,17 +3868,47 @@ private:
             job.entry.continuation.kv_page_rope_positions;
 
         auto backing = std::make_shared<SessionArchiveBacking>();
-        const std::size_t kv_bytes =
-            static_cast<std::size_t>(job.entry.continuation.kv_pages.size()) *
-            static_cast<std::size_t>(page_b);
-        if (kv_bytes > 0U) {
-          auto [kv_own, kv_ptr] =
-              NvmeKvTier::allocate_uninitialized_buffer(kv_bytes);
-          job.src_prog->gather_kv_pages_into(job.entry.continuation.kv_pages,
-                                             kv_ptr, kv_bytes);
-          backing->kv_owner = std::move(kv_own);
-          data.kv_pages_ptr = kv_ptr;
-          data.kv_pages_size = kv_bytes;
+        const bool use_layer_major =
+            job.src_prog->supports_sparse_nvme_restore() &&
+            job.entry.continuation.dense_history && data.kv_page_count > 0U &&
+            data.active_kv_tokens == data.logical_rope_tokens;
+        if (use_layer_major) {
+          const std::uint32_t n_layers =
+              job.src_prog->kv_full_attention_layer_count();
+          const std::uint64_t pl_bytes = job.src_prog->kv_page_layer_bytes();
+          const std::uint64_t raw_layer =
+              std::uint64_t(data.kv_page_count) * pl_bytes;
+          const std::uint64_t layer_stride = (raw_layer + 4095ULL) & ~4095ULL;
+          const std::size_t kv_bytes =
+              static_cast<std::size_t>(n_layers) *
+              static_cast<std::size_t>(layer_stride);
+          if (kv_bytes > 0U) {
+            auto [kv_own, kv_ptr] =
+                NvmeKvTier::allocate_uninitialized_buffer(kv_bytes);
+            job.src_prog->gather_kv_pages_layer_major_into(
+                job.entry.continuation.kv_pages, kv_ptr, kv_bytes,
+                layer_stride);
+            backing->kv_owner = std::move(kv_own);
+            data.kv_pages_ptr = kv_ptr;
+            data.kv_pages_size = kv_bytes;
+            data.kv_pages_layer_major = true;
+            data.kv_layer_count = n_layers;
+            data.kv_page_layer_bytes = pl_bytes;
+            data.kv_layer_stride_bytes = layer_stride;
+          }
+        } else {
+          const std::size_t kv_bytes =
+              static_cast<std::size_t>(job.entry.continuation.kv_pages.size()) *
+              static_cast<std::size_t>(page_b);
+          if (kv_bytes > 0U) {
+            auto [kv_own, kv_ptr] =
+                NvmeKvTier::allocate_uninitialized_buffer(kv_bytes);
+            job.src_prog->gather_kv_pages_into(job.entry.continuation.kv_pages,
+                                               kv_ptr, kv_bytes);
+            backing->kv_owner = std::move(kv_own);
+            data.kv_pages_ptr = kv_ptr;
+            data.kv_pages_size = kv_bytes;
+          }
         }
         if (const auto &slab = job.entry.continuation.uma_slab;
             slab && job.entry.continuation.slab_bytes > 0ULL) {

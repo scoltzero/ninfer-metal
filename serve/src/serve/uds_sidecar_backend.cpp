@@ -1450,6 +1450,11 @@ StatsReport UdsSidecarBackend::stats() const {
       read_u64_field(res, "kvmem_recalled_pages_total");
   st.kvmem_session_restores_total =
       read_u64_field(res, "kvmem_session_restores_total");
+  st.kvmem_bytes_read_total = read_u64_field(res, "kvmem_bytes_read_total");
+  st.kvmem_sparse_kv_bytes_read_total =
+      read_u64_field(res, "kvmem_sparse_kv_bytes_read_total");
+  st.kvmem_sparse_kv_bytes_full_total =
+      read_u64_field(res, "kvmem_sparse_kv_bytes_full_total");
   if (const auto it = res.find("rope_scaling_mode");
       it != res.end() && it->is_string()) {
     st.rope_scaling_mode = it->get<std::string>();

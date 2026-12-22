@@ -1337,6 +1337,148 @@ void exercise_wsc_mmap_packed_ple_and_uma_ledger(
     eng_yield->shutdown();
   }
 }
+
+void exercise_qwen4_sparse_nvme_restore_exact(const std::filesystem::path &dir,
+                                              const char *libs) {
+  using namespace std::chrono_literals;
+  const auto nvme_dir =
+      std::filesystem::temp_directory_path() /
+      ("omlx_q4_s7a_sparse_" + std::to_string(static_cast<long>(::getpid())));
+  std::filesystem::remove_all(nvme_dir);
+
+  struct EnvGuard {
+    std::string name;
+    bool had = false;
+    std::string old_val;
+    EnvGuard(const char *n, const char *v) : name(n) {
+      if (const char *cur = std::getenv(n); cur != nullptr) {
+        had = true;
+        old_val = cur;
+      }
+      if (v != nullptr) {
+        ::setenv(n, v, 1);
+      } else {
+        ::unsetenv(n);
+      }
+    }
+    ~EnvGuard() {
+      if (had) {
+        ::setenv(name.c_str(), old_val.c_str(), 1);
+      } else {
+        ::unsetenv(name.c_str());
+      }
+    }
+  };
+  struct DirCleanup {
+    std::filesystem::path p;
+    ~DirCleanup() {
+      std::error_code ec;
+      std::filesystem::remove_all(p, ec);
+    }
+  } cleanup{nvme_dir};
+
+  auto cfg = load_qwen_model_config(dir / "source/config.json");
+  const std::uint32_t prompt_len =
+      std::max<std::uint32_t>(std::uint32_t(cfg.indexer_budget) + 256U, 1024U);
+  const std::uint32_t max_ctx =
+      std::max<std::uint32_t>(prompt_len + 128U, 2048U);
+  std::vector<std::int32_t> p1(prompt_len);
+  for (std::size_t i = 0; i < p1.size(); ++i) {
+    p1[i] = static_cast<std::int32_t>((i * 7U + 13U) % 50U + 8U);
+  }
+  std::vector<std::int32_t> p2 = p1;
+  for (int i = 0; i < 4; ++i) {
+    p2.push_back(20 + i);
+  }
+
+  auto make_opts = [&]() {
+    LoadOptions opts;
+    opts.model_dir = (dir / "source").string();
+    opts.max_context = max_ctx;
+    opts.ple_residency = "resident";
+    opts.kv_accel_mode = KvAccelMode::off;
+    opts.prefix_cache_nvme_spill = true;
+    opts.prefix_cache_persist_on_shutdown = true;
+    opts.path_overrides["prefix_cache_bytes"] = std::to_string(64ULL << 20);
+    opts.kvmem_disk_path = nvme_dir.string();
+    opts.kvmem_disk_gb = 0.25;
+    opts.path_overrides["artifact"] = (dir / "model.miv").string();
+    opts.path_overrides["kernel_directory"] = libs;
+    return opts;
+  };
+  auto run_req = [](Engine &eng, const std::vector<std::int32_t> &prompt,
+                    std::int32_t max_new, bool pin_prefix = false) {
+    SubmitRequest req;
+    req.prompt_tokens = prompt;
+    req.max_new_tokens = max_new;
+    req.pin_prefix = pin_prefix;
+    req.stop_token_seqs = {{127}};
+    const auto id = eng.submit(std::move(req));
+    const auto deadline = std::chrono::steady_clock::now() + 20s;
+    std::vector<std::int32_t> out;
+    bool done = false;
+    while (!done && std::chrono::steady_clock::now() < deadline) {
+      for (auto &ev : eng.poll_events(20ms)) {
+        require(ev.request_id == id, "unexpected request_id in sparse test");
+        if (ev.kind == EventKind::failed) {
+          throw std::runtime_error("sparse NVMe test failed: " + ev.error);
+        }
+        if (ev.kind == EventKind::tokens) {
+          out.insert(out.end(), ev.tokens.begin(), ev.tokens.end());
+        } else {
+          done = true;
+        }
+      }
+    }
+    require(done && !out.empty(), "sparse NVMe test request timed out/empty");
+    return out;
+  };
+
+  EnvGuard g_force("OMLX_M5_Q4_S10_SPARSE_NVME_FORCE_FOR_TEST", "1");
+  EnvGuard g_min("OMLX_M5_Q4_S10_SPARSE_NVME_MIN_PAGES", "4");
+
+  {
+    EnvGuard g_dis("OMLX_M5_DISABLE_Q4_S10_SPARSE_NVME_RESTORE", nullptr);
+    auto eng_seed = Engine::create(make_opts());
+    (void)run_req(*eng_seed, p1, 1, /*pin_prefix=*/true);
+    for (int w = 0; w < 100 && eng_seed->stats().kvmem_offloaded_bytes == 0ULL;
+         ++w) {
+      std::this_thread::sleep_for(20ms);
+    }
+    eng_seed->shutdown();
+  }
+
+  std::vector<std::int32_t> tokens_on;
+  {
+    EnvGuard g_dis("OMLX_M5_DISABLE_Q4_S10_SPARSE_NVME_RESTORE", nullptr);
+    auto eng_on = Engine::create(make_opts());
+    tokens_on = run_req(*eng_on, p2, 4);
+    const auto st_on = eng_on->stats();
+    require(st_on.kvmem_session_restores_total >= 1ULL,
+            "sparse ON must restore session from NVMe");
+    require(st_on.kvmem_sparse_kv_bytes_read_total > 0ULL &&
+                st_on.kvmem_sparse_kv_bytes_read_total <
+                    st_on.kvmem_sparse_kv_bytes_full_total,
+            "sparse ON must read strictly fewer KV bytes than full blob");
+    eng_on->shutdown();
+  }
+
+  std::vector<std::int32_t> tokens_off;
+  {
+    EnvGuard g_dis("OMLX_M5_DISABLE_Q4_S10_SPARSE_NVME_RESTORE", "1");
+    auto eng_off = Engine::create(make_opts());
+    tokens_off = run_req(*eng_off, p2, 4);
+    const auto st_off = eng_off->stats();
+    require(st_off.kvmem_session_restores_total >= 1ULL,
+            "sparse OFF must restore v3 session via full read fallback");
+    require(st_off.kvmem_sparse_kv_bytes_read_total == 0ULL,
+            "sparse OFF must not use sparse demand-paged KV reads");
+    eng_off->shutdown();
+  }
+
+  require(tokens_on == tokens_off,
+          "Stage 7A sparse NVMe restore tokens must match OFF 0-bit identically");
+}
 } // namespace
 int main(int argc, char **argv) {
   try {
@@ -1373,6 +1515,7 @@ int main(int argc, char **argv) {
     exercise_qwen4_packed_mtp(argv[1], argv[2]);
     exercise_qwen4_engine_b1_and_disable_packed_fallback(argv[1], argv[2]);
     exercise_wsc_mmap_packed_ple_and_uma_ledger(argv[1], argv[2]);
+    exercise_qwen4_sparse_nvme_restore_exact(argv[1], argv[2]);
     return 0;
   } catch (const std::exception &e) {
     std::cerr << e.what() << '\n';

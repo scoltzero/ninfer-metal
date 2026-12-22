@@ -31,6 +31,9 @@
 #if defined(__ARM_FEATURE_CRC32)
 #include <arm_acle.h>
 #endif
+#if defined(__APPLE__)
+#include <dispatch/dispatch.h>
+#endif
 
 namespace omlx::m5 {
 namespace {
@@ -44,6 +47,9 @@ constexpr U32 kManifestMagic = 0x4B564D46U; // "KVMF"
 constexpr U32 kPageFormatVersion = 1U;
 constexpr U32 kSessionFormatVersionV1 = 1U;
 constexpr U32 kSessionFormatVersion = 2U;
+constexpr U32 kSessionFormatVersionV3 = 3U;
+constexpr U32 kSessionV3ExtMagic = 0x56334B56U; // "KV3V"
+constexpr std::size_t kSessionV3ExtOffset = 256U;
 constexpr U32 kManifestFormatVersion = 2U;
 constexpr std::size_t kAlign = NvmeKvTier::kBlockAlignment;
 constexpr U64 kMaxManifestMetadataBytes = 64ULL * 1024ULL * 1024ULL;
@@ -306,8 +312,27 @@ struct alignas(64) SessionDiskHeader {
   U64 session_id_hash = 0;
   U64 last_access_unix_ms = 0;
 };
-static_assert(sizeof(SessionDiskHeader) <= kAlign);
+static_assert(sizeof(SessionDiskHeader) <= kSessionV3ExtOffset);
 static_assert(std::is_standard_layout_v<SessionDiskHeader>);
+
+struct SessionDiskHeaderV3Ext {
+  U32 ext_magic = kSessionV3ExtMagic;
+  U32 kv_layer_count = 0;
+  U64 kv_page_layer_bytes = 0;
+  U64 kv_layer_stride_bytes = 0;
+  U64 non_kv_offset = 0;
+  U64 non_kv_bytes = 0;
+  U64 kv_data_offset = 0;
+  U64 kv_data_bytes = 0;
+  U32 meta_crc32 = 0;
+  U32 non_kv_crc32 = 0;
+  U32 ext_crc32 = 0;
+  U32 reserved0 = 0;
+};
+static_assert(sizeof(SessionDiskHeaderV3Ext) == 72);
+static_assert(offsetof(SessionDiskHeaderV3Ext, ext_crc32) == 64);
+static_assert(kSessionV3ExtOffset + sizeof(SessionDiskHeaderV3Ext) <= kAlign);
+static_assert(std::is_standard_layout_v<SessionDiskHeaderV3Ext>);
 
 struct ManifestDiskHeader {
   U32 magic = kManifestMagic;
@@ -356,6 +381,12 @@ U32 compute_session_header_crc_v2(SessionDiskHeader hdr) noexcept {
   hdr.header_crc32 = 0U;
   return NvmeKvTier::crc32(std::span<const std::byte>(
       reinterpret_cast<const std::byte *>(&hdr), sizeof(SessionDiskHeader)));
+}
+
+U32 compute_session_v3_ext_crc(const SessionDiskHeaderV3Ext &ext) noexcept {
+  return NvmeKvTier::crc32(std::span<const std::byte>(
+      reinterpret_cast<const std::byte *>(&ext),
+      offsetof(SessionDiskHeaderV3Ext, ext_crc32)));
 }
 
 U32 compute_manifest_header_crc(const ManifestDiskHeader &hdr) noexcept {
@@ -668,7 +699,9 @@ read_persisted_header_only_from_disk(const std::filesystem::path &path,
   }
   SessionDiskHeader hdr{};
   std::memcpy(&hdr, hdr_buf.data(), sizeof(hdr));
-  if (hdr.magic != kSessionMagic || hdr.version != kSessionFormatVersion ||
+  const bool hdr_ver_ok = (hdr.version == kSessionFormatVersion ||
+                           hdr.version == kSessionFormatVersionV3);
+  if (hdr.magic != kSessionMagic || !hdr_ver_ok ||
       hdr.header_crc32 != compute_session_header_crc_v2(hdr) ||
       hdr.total_payload_bytes > file_size - kAlign ||
       file_size != kAlign + align_up(hdr.total_payload_bytes, kAlign)) {
@@ -1149,9 +1182,20 @@ public:
   U64 session_restores = 0;
   U64 stale_sessions_evicted = 0;
   U64 persisted_sessions_loaded = 0;
+  U64 sparse_kv_bytes_read = 0;
+  U64 sparse_kv_bytes_full = 0;
+  U64 sparse_kv_slices_loaded = 0;
+  U64 sparse_kv_slices_total = 0;
   U64 clock_tick = 0;
   std::atomic<U64> tmp_file_seq{0ULL};
   PageEvictionCallback page_eviction_cb;
+
+  struct SparseTierBridge {
+    std::mutex mu;
+    Impl *owner = nullptr;
+  };
+  std::shared_ptr<SparseTierBridge> sparse_bridge =
+      std::make_shared<SparseTierBridge>();
 
   // Background async I/O thread pool.
   std::mutex queue_mutex;
@@ -1268,6 +1312,10 @@ public:
     }
     nocache_enabled = set_nocache(page_fd);
     ready = true;
+    {
+      std::scoped_lock bridge_lock(sparse_bridge->mu);
+      sparse_bridge->owner = this;
+    }
 
     const U32 n_threads = std::clamp<U32>(config.io_threads, 1U, 8U);
     workers.reserve(n_threads);
@@ -1590,6 +1638,10 @@ public:
 
     if (config.persist_on_shutdown) {
       (void)save_manifest_impl();
+    }
+    if (sparse_bridge) {
+      std::scoped_lock bridge_lock(sparse_bridge->mu);
+      sparse_bridge->owner = nullptr;
     }
 
     std::vector<std::filesystem::path> files_to_remove;
@@ -2312,14 +2364,38 @@ public:
         static_cast<U64>(data.prompt_tokens.size()) * sizeof(U32);
     const U64 rope_pos_bytes =
         static_cast<U64>(data.kv_page_rope_positions.size()) * sizeof(U32);
+    const bool use_v3 =
+        data.kv_pages_layer_major && data.kv_layer_count > 0U &&
+        data.kv_page_layer_bytes > 0U && data.kv_page_count > 0U &&
+        data.kv_layer_stride_bytes >=
+            U64(data.kv_page_count) * data.kv_page_layer_bytes &&
+        kv_pages.size() ==
+            U64(data.kv_layer_count) * data.kv_layer_stride_bytes;
+    const U64 meta_bytes = static_cast<U64>(data.execution_identity.size()) +
+                           prompt_bytes +
+                           static_cast<U64>(data.user_metadata.size());
+    const U64 slice_crc_count =
+        use_v3 ? (U64(data.kv_layer_count) * U64(data.kv_page_count)) : 0ULL;
+    const U64 slice_crc_bytes = slice_crc_count * sizeof(U32);
+    const U64 v3_non_kv_offset = use_v3 ? align_up(kAlign + meta_bytes, kAlign) : 0ULL;
+    const U64 v3_non_kv_bytes =
+        use_v3 ? (static_cast<U64>(gdn_slab.size()) +
+                  static_cast<U64>(data.mtp_kv_blob.size()) +
+                  static_cast<U64>(data.mtp_pending_trunk.size()) +
+                  static_cast<U64>(data.anchor_logits.size()) +
+                  rope_pos_bytes + slice_crc_bytes)
+               : 0ULL;
+    const U64 v3_kv_data_offset =
+        use_v3 ? align_up(v3_non_kv_offset + v3_non_kv_bytes, kAlign) : 0ULL;
+    const U64 v3_kv_data_bytes = use_v3 ? static_cast<U64>(kv_pages.size()) : 0ULL;
     const U64 payload_bytes =
-        static_cast<U64>(data.execution_identity.size()) + prompt_bytes +
-        static_cast<U64>(kv_pages.size()) +
-        static_cast<U64>(gdn_slab.size()) +
-        static_cast<U64>(data.mtp_kv_blob.size()) +
-        static_cast<U64>(data.mtp_pending_trunk.size()) +
-        static_cast<U64>(data.anchor_logits.size()) +
-        static_cast<U64>(data.user_metadata.size()) + rope_pos_bytes;
+        use_v3 ? (v3_kv_data_offset + v3_kv_data_bytes - kAlign)
+               : (meta_bytes + static_cast<U64>(kv_pages.size()) +
+                  static_cast<U64>(gdn_slab.size()) +
+                  static_cast<U64>(data.mtp_kv_blob.size()) +
+                  static_cast<U64>(data.mtp_pending_trunk.size()) +
+                  static_cast<U64>(data.anchor_logits.size()) +
+                  rope_pos_bytes);
     const U64 total_file_bytes = kAlign + align_up(payload_bytes, kAlign);
 
     std::size_t target_vi = 0;
@@ -2332,6 +2408,10 @@ public:
       std::scoped_lock lock(state_mutex);
       if (!ready) {
         return false;
+      }
+      if (sparse_bridge) {
+        std::scoped_lock bridge_lock(sparse_bridge->mu);
+        sparse_bridge->owner = this;
       }
       const auto chosen_vi = choose_session_volume_locked(total_file_bytes, scoped_key);
       if (!chosen_vi.has_value()) {
@@ -2366,6 +2446,8 @@ public:
     // v2 payload layout places (execution_identity, prompt_tokens, user_metadata)
     // immediately after the 4 KiB header so startup crash rebuild reads ONLY
     // the leading metadata pages without touching multi-GB KV/GDN/MTP blobs.
+    // v3 layer-major layout separates non-KV slab + per-(layer,page) CRC32
+    // table from the 4 KiB-aligned layer-major KV section for sparse restore.
     AlignedByteBuffer io_buf(static_cast<std::size_t>(total_file_bytes),
                              AlignedByteBuffer::InitMode::Uninitialized);
     std::memset(io_buf.data(), 0, kAlign);
@@ -2379,27 +2461,106 @@ public:
     append_bytes(data.execution_identity.data(), data.execution_identity.size());
     append_bytes(data.prompt_tokens.data(), static_cast<std::size_t>(prompt_bytes));
     append_bytes(data.user_metadata.data(), data.user_metadata.size());
-    append_bytes(kv_pages.data(), kv_pages.size());
-    append_bytes(gdn_slab.data(), gdn_slab.size());
-    append_bytes(data.mtp_kv_blob.data(), data.mtp_kv_blob.size());
-    append_bytes(data.mtp_pending_trunk.data(), data.mtp_pending_trunk.size());
-    append_bytes(data.anchor_logits.data(), data.anchor_logits.size());
-    append_bytes(data.kv_page_rope_positions.data(),
-                 static_cast<std::size_t>(rope_pos_bytes));
-    const std::size_t payload_end =
-        kAlign + static_cast<std::size_t>(payload_bytes);
-    if (io_buf.size() > payload_end) {
-      std::memset(io_buf.data() + payload_end, 0, io_buf.size() - payload_end);
+    U32 payload_crc = 0U;
+    SessionDiskHeaderV3Ext v3_ext{};
+    if (use_v3) {
+      const std::size_t meta_end = kAlign + static_cast<std::size_t>(meta_bytes);
+      if (v3_non_kv_offset > meta_end) {
+        std::memset(io_buf.data() + meta_end, 0,
+                    static_cast<std::size_t>(v3_non_kv_offset) - meta_end);
+      }
+      cursor = io_buf.data() + v3_non_kv_offset;
+      append_bytes(gdn_slab.data(), gdn_slab.size());
+      append_bytes(data.mtp_kv_blob.data(), data.mtp_kv_blob.size());
+      append_bytes(data.mtp_pending_trunk.data(), data.mtp_pending_trunk.size());
+      append_bytes(data.anchor_logits.data(), data.anchor_logits.size());
+      append_bytes(data.kv_page_rope_positions.data(),
+                   static_cast<std::size_t>(rope_pos_bytes));
+      std::byte *crc_table_dst = cursor;
+      std::vector<U32> slice_crcs(static_cast<std::size_t>(slice_crc_count), 0U);
+      const U32 n_layers = data.kv_layer_count;
+      const U32 n_pages = data.kv_page_count;
+      const U64 slice_b = data.kv_page_layer_bytes;
+      const U64 stride_b = data.kv_layer_stride_bytes;
+      const std::byte *kv_src = kv_pages.data();
+      U32 *crcs_ptr = slice_crcs.data();
+#if defined(__APPLE__)
+      dispatch_apply(n_layers,
+                     dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0),
+                     ^(std::size_t li) {
+                       const std::byte *lbase = kv_src + U64(li) * stride_b;
+                       U32 *lout = crcs_ptr + U64(li) * n_pages;
+                       for (U32 pi = 0U; pi < n_pages; ++pi) {
+                         lout[pi] = NvmeKvTier::crc32(std::span<const std::byte>(
+                             lbase + U64(pi) * slice_b,
+                             static_cast<std::size_t>(slice_b)));
+                       }
+                     });
+#else
+      for (U32 li = 0U; li < n_layers; ++li) {
+        const std::byte *lbase = kv_src + U64(li) * stride_b;
+        U32 *lout = crcs_ptr + U64(li) * n_pages;
+        for (U32 pi = 0U; pi < n_pages; ++pi) {
+          lout[pi] = NvmeKvTier::crc32(std::span<const std::byte>(
+              lbase + U64(pi) * slice_b, static_cast<std::size_t>(slice_b)));
+        }
+      }
+#endif
+      std::memcpy(crc_table_dst, slice_crcs.data(),
+                  static_cast<std::size_t>(slice_crc_bytes));
+      cursor += slice_crc_bytes;
+      const std::size_t non_kv_end =
+          static_cast<std::size_t>(v3_non_kv_offset + v3_non_kv_bytes);
+      if (v3_kv_data_offset > non_kv_end) {
+        std::memset(io_buf.data() + non_kv_end, 0,
+                    static_cast<std::size_t>(v3_kv_data_offset) - non_kv_end);
+      }
+      cursor = io_buf.data() + v3_kv_data_offset;
+      append_bytes(kv_pages.data(), kv_pages.size());
+      const std::size_t payload_end =
+          kAlign + static_cast<std::size_t>(payload_bytes);
+      if (io_buf.size() > payload_end) {
+        std::memset(io_buf.data() + payload_end, 0, io_buf.size() - payload_end);
+      }
+      const U32 meta_crc = NvmeKvTier::crc32(std::span<const std::byte>(
+          io_buf.data() + kAlign, static_cast<std::size_t>(meta_bytes)));
+      const U32 non_kv_crc = NvmeKvTier::crc32(std::span<const std::byte>(
+          io_buf.data() + v3_non_kv_offset,
+          static_cast<std::size_t>(v3_non_kv_bytes)));
+      v3_ext.ext_magic = kSessionV3ExtMagic;
+      v3_ext.kv_layer_count = data.kv_layer_count;
+      v3_ext.kv_page_layer_bytes = data.kv_page_layer_bytes;
+      v3_ext.kv_layer_stride_bytes = data.kv_layer_stride_bytes;
+      v3_ext.non_kv_offset = v3_non_kv_offset;
+      v3_ext.non_kv_bytes = v3_non_kv_bytes;
+      v3_ext.kv_data_offset = v3_kv_data_offset;
+      v3_ext.kv_data_bytes = v3_kv_data_bytes;
+      v3_ext.meta_crc32 = meta_crc;
+      v3_ext.non_kv_crc32 = non_kv_crc;
+      v3_ext.ext_crc32 = compute_session_v3_ext_crc(v3_ext);
+      payload_crc = meta_crc ^ non_kv_crc;
+    } else {
+      append_bytes(kv_pages.data(), kv_pages.size());
+      append_bytes(gdn_slab.data(), gdn_slab.size());
+      append_bytes(data.mtp_kv_blob.data(), data.mtp_kv_blob.size());
+      append_bytes(data.mtp_pending_trunk.data(), data.mtp_pending_trunk.size());
+      append_bytes(data.anchor_logits.data(), data.anchor_logits.size());
+      append_bytes(data.kv_page_rope_positions.data(),
+                   static_cast<std::size_t>(rope_pos_bytes));
+      const std::size_t payload_end =
+          kAlign + static_cast<std::size_t>(payload_bytes);
+      if (io_buf.size() > payload_end) {
+        std::memset(io_buf.data() + payload_end, 0, io_buf.size() - payload_end);
+      }
+      payload_crc = NvmeKvTier::crc32(std::span<const std::byte>(
+          io_buf.data() + kAlign, static_cast<std::size_t>(payload_bytes)));
     }
-
-    const U32 payload_crc = NvmeKvTier::crc32(std::span<const std::byte>(
-        io_buf.data() + kAlign, static_cast<std::size_t>(payload_bytes)));
     const U64 now_ms = unix_now_ms();
     const bool has_mtp_payload = !data.mtp_kv_blob.empty();
 
     SessionDiskHeader hdr;
     hdr.magic = kSessionMagic;
-    hdr.version = kSessionFormatVersion;
+    hdr.version = use_v3 ? kSessionFormatVersionV3 : kSessionFormatVersion;
     hdr.session_key = session_key;
     hdr.prompt_hash = data.prompt_hash;
     hdr.position = data.position;
@@ -2432,6 +2593,9 @@ public:
     hdr.last_access_unix_ms = now_ms;
     hdr.header_crc32 = compute_session_header_crc_v2(hdr);
     std::memcpy(io_buf.data(), &hdr, sizeof(hdr));
+    if (use_v3) {
+      std::memcpy(io_buf.data() + kSessionV3ExtOffset, &v3_ext, sizeof(v3_ext));
+    }
 
     const int fd = ::open(tmp_path.c_str(), O_RDWR | O_CREAT | O_TRUNC, 0600);
     if (fd < 0) {
@@ -2620,11 +2784,12 @@ public:
     SessionDiskHeader hdr;
     std::memcpy(&hdr, io_buf->data(), sizeof(hdr));
     const bool version_ok = (hdr.version == kSessionFormatVersion ||
-                             hdr.version == kSessionFormatVersionV1);
+                             hdr.version == kSessionFormatVersionV1 ||
+                             hdr.version == kSessionFormatVersionV3);
     const U32 expected_hdr_crc =
-        (hdr.version == kSessionFormatVersion)
-            ? compute_session_header_crc_v2(hdr)
-            : compute_session_header_crc_v1(hdr);
+        (hdr.version == kSessionFormatVersionV1)
+            ? compute_session_header_crc_v1(hdr)
+            : compute_session_header_crc_v2(hdr);
     const bool header_ok =
         hdr.magic == kSessionMagic && version_ok &&
         hdr.session_key == session_key &&
@@ -2635,6 +2800,182 @@ public:
     if (!header_ok) {
       invalidate_corrupted_session(scoped_key, path);
       return std::nullopt;
+    }
+
+    if (hdr.version == kSessionFormatVersionV3) {
+      SessionDiskHeaderV3Ext ext{};
+      std::memcpy(&ext, io_buf->data() + kSessionV3ExtOffset, sizeof(ext));
+      const U64 prompt_bytes = U64(hdr.prompt_token_count) * sizeof(U32);
+      const U64 meta_bytes =
+          U64(hdr.identity_bytes) + prompt_bytes + hdr.user_metadata_bytes;
+      const U64 rope_pos_bytes_in =
+          U64(hdr.kv_page_rope_pos_count) * sizeof(U32);
+      const U64 slice_crc_count =
+          U64(ext.kv_layer_count) * U64(hdr.kv_page_count);
+      const U64 slice_crc_bytes = slice_crc_count * sizeof(U32);
+      const U64 expected_non_kv =
+          hdr.gdn_uma_slab_bytes + hdr.mtp_kv_blob_bytes +
+          hdr.mtp_pending_trunk_bytes + hdr.anchor_logits_bytes +
+          rope_pos_bytes_in + slice_crc_bytes;
+      const bool ext_ok =
+          ext.ext_magic == kSessionV3ExtMagic &&
+          ext.ext_crc32 == compute_session_v3_ext_crc(ext) &&
+          ext.kv_layer_count > 0U && hdr.kv_page_count > 0U &&
+          ext.kv_page_layer_bytes > 0ULL &&
+          ext.kv_layer_stride_bytes >=
+              U64(hdr.kv_page_count) * ext.kv_page_layer_bytes &&
+          ext.kv_data_bytes ==
+              U64(ext.kv_layer_count) * ext.kv_layer_stride_bytes &&
+          ext.kv_data_bytes == hdr.kv_pages_blob_bytes &&
+          (ext.non_kv_offset % kAlign) == 0ULL &&
+          (ext.kv_data_offset % kAlign) == 0ULL &&
+          ext.non_kv_offset >= kAlign + meta_bytes &&
+          ext.non_kv_bytes == expected_non_kv &&
+          ext.kv_data_offset >= ext.non_kv_offset + ext.non_kv_bytes &&
+          ext.kv_data_offset + ext.kv_data_bytes <= file_size &&
+          (ext.kv_data_offset + ext.kv_data_bytes - kAlign) ==
+              hdr.total_payload_bytes;
+      if (!ext_ok) {
+        invalidate_corrupted_session(scoped_key, path);
+        return std::nullopt;
+      }
+      const U32 actual_meta_crc = NvmeKvTier::crc32(std::span<const std::byte>(
+          io_buf->data() + kAlign, static_cast<std::size_t>(meta_bytes)));
+      const U32 actual_non_kv_crc = NvmeKvTier::crc32(std::span<const std::byte>(
+          io_buf->data() + ext.non_kv_offset,
+          static_cast<std::size_t>(ext.non_kv_bytes)));
+      if (actual_meta_crc != ext.meta_crc32 ||
+          actual_non_kv_crc != ext.non_kv_crc32) {
+        invalidate_corrupted_session(scoped_key, path);
+        return std::nullopt;
+      }
+      const std::byte *crc_table_ptr =
+          io_buf->data() + ext.non_kv_offset +
+          (ext.non_kv_bytes - slice_crc_bytes);
+      std::vector<U32> expected_crcs(static_cast<std::size_t>(slice_crc_count));
+      if (slice_crc_bytes > 0ULL) {
+        std::memcpy(expected_crcs.data(), crc_table_ptr,
+                    static_cast<std::size_t>(slice_crc_bytes));
+      }
+      std::atomic<bool> kv_crc_ok{true};
+      std::atomic<bool> *kv_crc_ok_ptr = &kv_crc_ok;
+      const std::byte *kv_base = io_buf->data() + ext.kv_data_offset;
+      const U32 n_layers = ext.kv_layer_count;
+      const U32 n_pages = hdr.kv_page_count;
+      const U64 slice_b = ext.kv_page_layer_bytes;
+      const U64 stride_b = ext.kv_layer_stride_bytes;
+      const U32 *exp_ptr = expected_crcs.data();
+#if defined(__APPLE__)
+      dispatch_apply(n_layers,
+                     dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0),
+                     ^(std::size_t li) {
+                       if (!kv_crc_ok_ptr->load(std::memory_order_relaxed)) {
+                         return;
+                       }
+                       const std::byte *lbase = kv_base + U64(li) * stride_b;
+                       const U32 *lexp = exp_ptr + U64(li) * n_pages;
+                       for (U32 pi = 0U; pi < n_pages; ++pi) {
+                         const U32 got =
+                             NvmeKvTier::crc32(std::span<const std::byte>(
+                                 lbase + U64(pi) * slice_b,
+                                 static_cast<std::size_t>(slice_b)));
+                         if (got != lexp[pi]) {
+                           kv_crc_ok_ptr->store(false, std::memory_order_relaxed);
+                           return;
+                         }
+                       }
+                     });
+#else
+      for (U32 li = 0U; li < n_layers && kv_crc_ok.load(); ++li) {
+        const std::byte *lbase = kv_base + U64(li) * stride_b;
+        const U32 *lexp = exp_ptr + U64(li) * n_pages;
+        for (U32 pi = 0U; pi < n_pages; ++pi) {
+          const U32 got = NvmeKvTier::crc32(std::span<const std::byte>(
+              lbase + U64(pi) * slice_b, static_cast<std::size_t>(slice_b)));
+          if (got != lexp[pi]) {
+            kv_crc_ok.store(false);
+            break;
+          }
+        }
+      }
+#endif
+      if (!kv_crc_ok.load()) {
+        invalidate_corrupted_session(scoped_key, path);
+        return std::nullopt;
+      }
+
+      NvmeSessionCheckpointData out;
+      out.prompt_hash = hdr.prompt_hash;
+      out.position = hdr.position;
+      out.logical_rope_tokens = hdr.logical_rope_tokens;
+      out.active_kv_tokens = hdr.active_kv_tokens;
+      out.kv_page_count = hdr.kv_page_count;
+      out.kv_page_bytes = hdr.kv_page_bytes;
+      out.mtp_tokens = hdr.mtp_tokens;
+      out.mtp_kv_page_count = hdr.mtp_kv_page_count;
+      out.mtp_kv_page_bytes = hdr.mtp_kv_page_bytes;
+      out.sampled_token = hdr.sampled_token;
+      out.has_anchor_logits = (hdr.flags & 1U) != 0U;
+      out.pinned = (hdr.flags & 2U) != 0U;
+      out.checkpoint_kind = static_cast<std::uint8_t>((hdr.flags >> 8U) & 0xFFU);
+      out.session_id_hash = hdr.session_id_hash;
+      out.rope_scaling_mode = static_cast<RopeScalingMode>(hdr.rope_scaling_mode);
+      out.rope_yarn_factor = hdr.rope_yarn_factor;
+      out.kv_pages_layer_major = true;
+      out.kv_layer_count = ext.kv_layer_count;
+      out.kv_page_layer_bytes = ext.kv_page_layer_bytes;
+      out.kv_layer_stride_bytes = ext.kv_layer_stride_bytes;
+
+      const std::byte *cursor = io_buf->data() + kAlign;
+      out.execution_identity.resize(hdr.identity_bytes);
+      if (hdr.identity_bytes > 0U) {
+        std::memcpy(out.execution_identity.data(), cursor, hdr.identity_bytes);
+        cursor += hdr.identity_bytes;
+      }
+      out.prompt_tokens.resize(hdr.prompt_token_count);
+      if (prompt_bytes > 0ULL) {
+        std::memcpy(out.prompt_tokens.data(), cursor,
+                    static_cast<std::size_t>(prompt_bytes));
+        cursor += prompt_bytes;
+      }
+      out.user_metadata.resize(static_cast<std::size_t>(hdr.user_metadata_bytes));
+      if (hdr.user_metadata_bytes > 0ULL) {
+        std::memcpy(out.user_metadata.data(), cursor,
+                    static_cast<std::size_t>(hdr.user_metadata_bytes));
+      }
+
+      cursor = io_buf->data() + ext.non_kv_offset;
+      if (hdr.gdn_uma_slab_bytes > 0ULL) {
+        out.gdn_uma_slab_ptr = cursor;
+        out.gdn_uma_slab_size = static_cast<std::size_t>(hdr.gdn_uma_slab_bytes);
+        cursor += hdr.gdn_uma_slab_bytes;
+      }
+      const auto read_v3_vec = [&](std::vector<std::byte> &dst, U64 n) {
+        dst.resize(static_cast<std::size_t>(n));
+        if (n > 0ULL) {
+          std::memcpy(dst.data(), cursor, static_cast<std::size_t>(n));
+          cursor += n;
+        }
+      };
+      read_v3_vec(out.mtp_kv_blob, hdr.mtp_kv_blob_bytes);
+      read_v3_vec(out.mtp_pending_trunk, hdr.mtp_pending_trunk_bytes);
+      read_v3_vec(out.anchor_logits, hdr.anchor_logits_bytes);
+      out.kv_page_rope_positions.resize(hdr.kv_page_rope_pos_count);
+      if (rope_pos_bytes_in > 0ULL) {
+        std::memcpy(out.kv_page_rope_positions.data(), cursor,
+                    static_cast<std::size_t>(rope_pos_bytes_in));
+      }
+      if (ext.kv_data_bytes > 0ULL) {
+        out.kv_pages_ptr = kv_base;
+        out.kv_pages_size = static_cast<std::size_t>(ext.kv_data_bytes);
+      }
+      out.backing_owner = std::move(io_buf);
+      {
+        std::scoped_lock lock(state_mutex);
+        total_bytes_read += file_size;
+        ++session_restores;
+      }
+      return out;
     }
 
     const U64 expected_payload =
@@ -2742,6 +3083,11 @@ public:
     }
     return out;
   }
+
+  std::optional<NvmeSparseSessionData>
+  read_session_sparse_metadata_impl(U64 session_key,
+                                    RopeScalingMode expected_rope_mode,
+                                    double expected_yarn_factor);
 
   void invalidate_corrupted_session(U64 session_key,
                                     const std::filesystem::path &path) {
@@ -2983,6 +3329,400 @@ public:
     quota_bytes = total_q;
   }
 };
+
+struct NvmeSparseKvReader::Impl {
+  int fd = -1;
+  U64 kv_data_offset = 0ULL;
+  U64 kv_data_bytes = 0ULL;
+  U32 kv_layer_count = 0U;
+  U32 kv_page_count = 0U;
+  U64 kv_page_layer_bytes = 0ULL;
+  U64 kv_layer_stride_bytes = 0ULL;
+  std::vector<U32> layer_page_crc32;
+  std::function<void(U64 bytes_read_4k, U64 slices_loaded)> on_read;
+  std::function<void()> on_corrupt;
+
+  ~Impl() {
+    if (fd >= 0) {
+      ::close(fd);
+      fd = -1;
+    }
+  }
+};
+
+NvmeSparseKvReader::NvmeSparseKvReader(std::unique_ptr<Impl> impl)
+    : impl_(std::move(impl)) {}
+
+NvmeSparseKvReader::~NvmeSparseKvReader() = default;
+
+U32 NvmeSparseKvReader::layer_count() const noexcept {
+  return impl_ ? impl_->kv_layer_count : 0U;
+}
+
+U32 NvmeSparseKvReader::page_count() const noexcept {
+  return impl_ ? impl_->kv_page_count : 0U;
+}
+
+U64 NvmeSparseKvReader::page_layer_bytes() const noexcept {
+  return impl_ ? impl_->kv_page_layer_bytes : 0ULL;
+}
+
+U64 NvmeSparseKvReader::kv_data_bytes() const noexcept {
+  return impl_ ? impl_->kv_data_bytes : 0ULL;
+}
+
+bool NvmeSparseKvReader::read_layer_pages(
+    U32 layer_idx, std::span<const U32> sorted_page_indices,
+    const std::function<void(U32 page_idx, std::span<const std::byte> slice)>
+        &consumer) {
+  if (!impl_ || impl_->fd < 0 || layer_idx >= impl_->kv_layer_count) {
+    return false;
+  }
+  if (sorted_page_indices.empty()) {
+    return true;
+  }
+  for (std::size_t i = 0; i < sorted_page_indices.size(); ++i) {
+    if (sorted_page_indices[i] >= impl_->kv_page_count) {
+      return false;
+    }
+    if (i > 0 && sorted_page_indices[i] <= sorted_page_indices[i - 1]) {
+      return false;
+    }
+  }
+
+  struct Run {
+    U32 first_page = 0U;
+    U32 count = 0U;
+  };
+  std::vector<Run> runs;
+  runs.reserve(sorted_page_indices.size());
+  for (U32 p : sorted_page_indices) {
+    if (!runs.empty() && p == runs.back().first_page + runs.back().count) {
+      ++runs.back().count;
+    } else {
+      runs.push_back(Run{p, 1U});
+    }
+  }
+
+  const U64 layer_base =
+      impl_->kv_data_offset + U64(layer_idx) * impl_->kv_layer_stride_bytes;
+  const U64 slice_b = impl_->kv_page_layer_bytes;
+  const U32 *crcs_layer =
+      impl_->layer_page_crc32.data() + U64(layer_idx) * impl_->kv_page_count;
+  const int fd = impl_->fd;
+
+  std::atomic<bool> all_ok{true};
+  std::atomic<bool> crc_corrupt{false};
+  std::atomic<U64> bytes_read_total{0ULL};
+
+  auto exec_run = [&](std::size_t r_idx) {
+    if (!all_ok.load(std::memory_order_relaxed)) {
+      return;
+    }
+    const Run r = runs[r_idx];
+    const U64 raw_off = layer_base + U64(r.first_page) * slice_b;
+    const U64 raw_end = raw_off + U64(r.count) * slice_b;
+    const U64 off_4k = raw_off & ~U64(kAlign - 1U);
+    const U64 end_4k = align_up(raw_end, kAlign);
+    const std::size_t len_4k = static_cast<std::size_t>(end_4k - off_4k);
+    AlignedByteBuffer buf(len_4k, AlignedByteBuffer::InitMode::Uninitialized);
+    if (!pread_all(fd, buf.data(), len_4k, static_cast<off_t>(off_4k))) {
+      all_ok.store(false, std::memory_order_relaxed);
+      return;
+    }
+    bytes_read_total.fetch_add(end_4k - off_4k, std::memory_order_relaxed);
+    const std::size_t base_delta = static_cast<std::size_t>(raw_off - off_4k);
+    for (U32 k = 0U; k < r.count; ++k) {
+      const U32 pg = r.first_page + k;
+      const std::span<const std::byte> slice(
+          buf.data() + base_delta + U64(k) * slice_b,
+          static_cast<std::size_t>(slice_b));
+      if (NvmeKvTier::crc32(slice) != crcs_layer[pg]) {
+        crc_corrupt.store(true, std::memory_order_relaxed);
+        all_ok.store(false, std::memory_order_relaxed);
+        return;
+      }
+      consumer(pg, slice);
+    }
+  };
+
+#if defined(__APPLE__)
+  if (runs.size() >= 2U) {
+    dispatch_apply(runs.size(),
+                   dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0),
+                   ^(std::size_t r_idx) { exec_run(r_idx); });
+  } else {
+    exec_run(0U);
+  }
+#else
+  for (std::size_t r_idx = 0; r_idx < runs.size(); ++r_idx) {
+    exec_run(r_idx);
+  }
+#endif
+
+  if (impl_->on_read) {
+    impl_->on_read(bytes_read_total.load(std::memory_order_relaxed),
+                   all_ok.load() ? sorted_page_indices.size() : 0ULL);
+  }
+  if (!all_ok.load()) {
+    if (crc_corrupt.load() && impl_->on_corrupt) {
+      impl_->on_corrupt();
+    }
+    return false;
+  }
+  return true;
+}
+
+std::optional<NvmeSparseSessionData>
+NvmeKvTier::Impl::read_session_sparse_metadata_impl(
+    U64 session_key, RopeScalingMode expected_rope_mode,
+    double expected_yarn_factor) {
+  const U64 scoped_key = NvmeKvTier::scoped_session_key(
+      session_key, expected_rope_mode, expected_yarn_factor);
+  const U32 expected_mode_u32 = static_cast<U32>(expected_rope_mode);
+  const U64 expected_tier_hash =
+      rope_scaling_tier_hash(expected_rope_mode, expected_yarn_factor);
+
+  std::filesystem::path path;
+  U64 expected_disk_bytes = 0ULL;
+  {
+    std::scoped_lock lock(state_mutex);
+    if (!ready) {
+      return std::nullopt;
+    }
+    const auto it = sessions.find(scoped_key);
+    if (it == sessions.end()) {
+      return std::nullopt;
+    }
+    if (it->second.base_session_key != session_key ||
+        it->second.rope_scaling_mode != expected_mode_u32 ||
+        it->second.rope_tier_hash != expected_tier_hash) {
+      return std::nullopt;
+    }
+    path = it->second.file_path;
+    expected_disk_bytes = it->second.disk_bytes;
+  }
+
+  int fd = ::open(path.c_str(), O_RDONLY);
+  if (fd < 0) {
+    return std::nullopt;
+  }
+  set_nocache(fd);
+  struct FdGuard {
+    int fd = -1;
+    ~FdGuard() {
+      if (fd >= 0) {
+        ::close(fd);
+      }
+    }
+  } fd_guard{fd};
+
+  struct stat st {};
+  if (::fstat(fd, &st) != 0 || st.st_size < static_cast<off_t>(kAlign)) {
+    invalidate_corrupted_session(scoped_key, path);
+    return std::nullopt;
+  }
+  const U64 file_size = static_cast<U64>(st.st_size);
+  if (expected_disk_bytes > 0ULL && file_size != expected_disk_bytes) {
+    invalidate_corrupted_session(scoped_key, path);
+    return std::nullopt;
+  }
+
+  AlignedByteBuffer hdr_buf(kAlign, AlignedByteBuffer::InitMode::Uninitialized);
+  if (!pread_all(fd, hdr_buf.data(), kAlign, 0)) {
+    return std::nullopt;
+  }
+  SessionDiskHeader hdr{};
+  std::memcpy(&hdr, hdr_buf.data(), sizeof(hdr));
+  if (hdr.magic != kSessionMagic) {
+    invalidate_corrupted_session(scoped_key, path);
+    return std::nullopt;
+  }
+  // Cleanly decline v1/v2 files so caller falls back to full read_session().
+  if (hdr.version != kSessionFormatVersionV3) {
+    return std::nullopt;
+  }
+  if (hdr.session_key != session_key ||
+      hdr.rope_scaling_mode != expected_mode_u32 ||
+      hdr.rope_tier_hash != expected_tier_hash ||
+      hdr.header_crc32 != compute_session_header_crc_v2(hdr) ||
+      hdr.total_payload_bytes > file_size - kAlign) {
+    invalidate_corrupted_session(scoped_key, path);
+    return std::nullopt;
+  }
+
+  SessionDiskHeaderV3Ext ext{};
+  std::memcpy(&ext, hdr_buf.data() + kSessionV3ExtOffset, sizeof(ext));
+  const U64 prompt_bytes = U64(hdr.prompt_token_count) * sizeof(U32);
+  const U64 meta_bytes =
+      U64(hdr.identity_bytes) + prompt_bytes + hdr.user_metadata_bytes;
+  const U64 rope_pos_bytes_in = U64(hdr.kv_page_rope_pos_count) * sizeof(U32);
+  const U64 slice_crc_count =
+      U64(ext.kv_layer_count) * U64(hdr.kv_page_count);
+  const U64 slice_crc_bytes = slice_crc_count * sizeof(U32);
+  const U64 expected_non_kv =
+      hdr.gdn_uma_slab_bytes + hdr.mtp_kv_blob_bytes +
+      hdr.mtp_pending_trunk_bytes + hdr.anchor_logits_bytes +
+      rope_pos_bytes_in + slice_crc_bytes;
+  const bool ext_ok =
+      ext.ext_magic == kSessionV3ExtMagic &&
+      ext.ext_crc32 == compute_session_v3_ext_crc(ext) &&
+      ext.kv_layer_count > 0U && hdr.kv_page_count > 0U &&
+      ext.kv_page_layer_bytes > 0ULL &&
+      ext.kv_layer_stride_bytes >=
+          U64(hdr.kv_page_count) * ext.kv_page_layer_bytes &&
+      ext.kv_data_bytes ==
+          U64(ext.kv_layer_count) * ext.kv_layer_stride_bytes &&
+      ext.kv_data_bytes == hdr.kv_pages_blob_bytes &&
+      (ext.non_kv_offset % kAlign) == 0ULL &&
+      (ext.kv_data_offset % kAlign) == 0ULL &&
+      ext.non_kv_offset >= kAlign + meta_bytes &&
+      ext.non_kv_bytes == expected_non_kv &&
+      ext.kv_data_offset >= ext.non_kv_offset + ext.non_kv_bytes &&
+      ext.kv_data_offset + ext.kv_data_bytes <= file_size &&
+      (ext.kv_data_offset + ext.kv_data_bytes - kAlign) ==
+          hdr.total_payload_bytes;
+  if (!ext_ok) {
+    invalidate_corrupted_session(scoped_key, path);
+    return std::nullopt;
+  }
+
+  const U64 prefix_end_4k = align_up(ext.non_kv_offset + ext.non_kv_bytes, kAlign);
+  const std::size_t prefix_read_len = static_cast<std::size_t>(prefix_end_4k - kAlign);
+  auto meta_buf = std::make_shared<AlignedByteBuffer>(
+      prefix_read_len, AlignedByteBuffer::InitMode::Uninitialized);
+  if (prefix_read_len > 0U &&
+      !pread_all_parallel(fd, meta_buf->data(), prefix_read_len,
+                          static_cast<off_t>(kAlign))) {
+    invalidate_corrupted_session(scoped_key, path);
+    return std::nullopt;
+  }
+
+  const U32 actual_meta_crc = NvmeKvTier::crc32(std::span<const std::byte>(
+      meta_buf->data(), static_cast<std::size_t>(meta_bytes)));
+  const std::size_t non_kv_rel = static_cast<std::size_t>(ext.non_kv_offset - kAlign);
+  const U32 actual_non_kv_crc = NvmeKvTier::crc32(std::span<const std::byte>(
+      meta_buf->data() + non_kv_rel, static_cast<std::size_t>(ext.non_kv_bytes)));
+  if (actual_meta_crc != ext.meta_crc32 ||
+      actual_non_kv_crc != ext.non_kv_crc32) {
+    invalidate_corrupted_session(scoped_key, path);
+    return std::nullopt;
+  }
+
+  NvmeSparseSessionData out;
+  out.prompt_hash = hdr.prompt_hash;
+  out.position = hdr.position;
+  out.logical_rope_tokens = hdr.logical_rope_tokens;
+  out.active_kv_tokens = hdr.active_kv_tokens;
+  out.kv_page_count = hdr.kv_page_count;
+  out.kv_page_bytes = hdr.kv_page_bytes;
+  out.kv_layer_count = ext.kv_layer_count;
+  out.kv_page_layer_bytes = ext.kv_page_layer_bytes;
+  out.kv_layer_stride_bytes = ext.kv_layer_stride_bytes;
+  out.mtp_tokens = hdr.mtp_tokens;
+  out.mtp_kv_page_count = hdr.mtp_kv_page_count;
+  out.mtp_kv_page_bytes = hdr.mtp_kv_page_bytes;
+  out.sampled_token = hdr.sampled_token;
+  out.has_anchor_logits = (hdr.flags & 1U) != 0U;
+  out.pinned = (hdr.flags & 2U) != 0U;
+  out.checkpoint_kind = static_cast<std::uint8_t>((hdr.flags >> 8U) & 0xFFU);
+  out.session_id_hash = hdr.session_id_hash;
+  out.rope_scaling_mode = static_cast<RopeScalingMode>(hdr.rope_scaling_mode);
+  out.rope_yarn_factor = hdr.rope_yarn_factor;
+
+  const std::byte *cursor = meta_buf->data();
+  out.execution_identity.resize(hdr.identity_bytes);
+  if (hdr.identity_bytes > 0U) {
+    std::memcpy(out.execution_identity.data(), cursor, hdr.identity_bytes);
+    cursor += hdr.identity_bytes;
+  }
+  out.prompt_tokens.resize(hdr.prompt_token_count);
+  if (prompt_bytes > 0ULL) {
+    std::memcpy(out.prompt_tokens.data(), cursor,
+                static_cast<std::size_t>(prompt_bytes));
+    cursor += prompt_bytes;
+  }
+  out.user_metadata.resize(static_cast<std::size_t>(hdr.user_metadata_bytes));
+  if (hdr.user_metadata_bytes > 0ULL) {
+    std::memcpy(out.user_metadata.data(), cursor,
+                static_cast<std::size_t>(hdr.user_metadata_bytes));
+  }
+
+  cursor = meta_buf->data() + non_kv_rel;
+  if (hdr.gdn_uma_slab_bytes > 0ULL) {
+    out.gdn_uma_slab_ptr = cursor;
+    out.gdn_uma_slab_size = static_cast<std::size_t>(hdr.gdn_uma_slab_bytes);
+    cursor += hdr.gdn_uma_slab_bytes;
+  }
+  const auto read_vec = [&](std::vector<std::byte> &dst, U64 n) {
+    dst.resize(static_cast<std::size_t>(n));
+    if (n > 0ULL) {
+      std::memcpy(dst.data(), cursor, static_cast<std::size_t>(n));
+      cursor += n;
+    }
+  };
+  read_vec(out.mtp_kv_blob, hdr.mtp_kv_blob_bytes);
+  read_vec(out.mtp_pending_trunk, hdr.mtp_pending_trunk_bytes);
+  read_vec(out.anchor_logits, hdr.anchor_logits_bytes);
+  out.kv_page_rope_positions.resize(hdr.kv_page_rope_pos_count);
+  if (rope_pos_bytes_in > 0ULL) {
+    std::memcpy(out.kv_page_rope_positions.data(), cursor,
+                static_cast<std::size_t>(rope_pos_bytes_in));
+    cursor += rope_pos_bytes_in;
+  }
+  auto reader_impl = std::make_unique<NvmeSparseKvReader::Impl>();
+  reader_impl->layer_page_crc32.resize(static_cast<std::size_t>(slice_crc_count));
+  if (slice_crc_bytes > 0ULL) {
+    std::memcpy(reader_impl->layer_page_crc32.data(), cursor,
+                static_cast<std::size_t>(slice_crc_bytes));
+  }
+  reader_impl->fd = fd_guard.fd;
+  fd_guard.fd = -1;
+  reader_impl->kv_data_offset = ext.kv_data_offset;
+  reader_impl->kv_data_bytes = ext.kv_data_bytes;
+  reader_impl->kv_layer_count = ext.kv_layer_count;
+  reader_impl->kv_page_count = hdr.kv_page_count;
+  reader_impl->kv_page_layer_bytes = ext.kv_page_layer_bytes;
+  reader_impl->kv_layer_stride_bytes = ext.kv_layer_stride_bytes;
+  auto bridge = sparse_bridge;
+  reader_impl->on_read = [bridge](U64 bytes_read_4k, U64 slices_loaded) {
+    std::scoped_lock bridge_lock(bridge->mu);
+    if (bridge->owner != nullptr) {
+      std::scoped_lock lock(bridge->owner->state_mutex);
+      bridge->owner->total_bytes_read += bytes_read_4k;
+      bridge->owner->sparse_kv_bytes_read += bytes_read_4k;
+      bridge->owner->sparse_kv_slices_loaded += slices_loaded;
+    }
+  };
+  reader_impl->on_corrupt = [bridge, scoped_key, path]() {
+    std::scoped_lock bridge_lock(bridge->mu);
+    if (bridge->owner != nullptr) {
+      bridge->owner->invalidate_corrupted_session(scoped_key, path);
+    }
+  };
+  out.kv_reader = std::make_shared<NvmeSparseKvReader>(std::move(reader_impl));
+  out.backing_owner = std::move(meta_buf);
+
+  {
+    std::scoped_lock lock(state_mutex);
+    const U64 now_ms = unix_now_ms();
+    if (const auto it = sessions.find(scoped_key); it != sessions.end()) {
+      it->second.last_access_tick = ++clock_tick;
+      it->second.last_access_unix_ms = now_ms;
+      if (it->second.persisted_meta.has_value()) {
+        it->second.persisted_meta->last_access_unix_ms = now_ms;
+        if (it->second.volume_idx < volumes.size()) {
+          volumes[it->second.volume_idx].manifest_dirty = true;
+        }
+      }
+    }
+    total_bytes_read += prefix_end_4k;
+    sparse_kv_bytes_full += ext.kv_data_bytes;
+    sparse_kv_slices_total += slice_crc_count;
+    ++session_restores;
+  }
+  return out;
+}
 
 NvmeKvTier::NvmeKvTier(NvmeKvTierConfig config)
     : impl_(std::make_unique<Impl>(std::move(config))) {}
@@ -3267,6 +4007,14 @@ NvmeKvTier::read_session(U64 session_key, RopeScalingMode expected_rope_mode,
                          double expected_yarn_factor) {
   return impl_->read_session_impl(session_key, expected_rope_mode,
                                   expected_yarn_factor);
+}
+
+std::optional<NvmeSparseSessionData>
+NvmeKvTier::read_session_sparse_metadata(U64 session_key,
+                                         RopeScalingMode expected_rope_mode,
+                                         double expected_yarn_factor) {
+  return impl_->read_session_sparse_metadata_impl(
+      session_key, expected_rope_mode, expected_yarn_factor);
 }
 
 std::future<std::optional<NvmeSessionCheckpointData>>
@@ -3569,6 +4317,10 @@ NvmeKvTierStats NvmeKvTier::stats() const {
     st.nocache_enabled = impl_->nocache_enabled;
     st.stale_sessions_evicted = impl_->stale_sessions_evicted;
     st.persisted_sessions_loaded = impl_->persisted_sessions_loaded;
+    st.sparse_kv_bytes_read = impl_->sparse_kv_bytes_read;
+    st.sparse_kv_bytes_full = impl_->sparse_kv_bytes_full;
+    st.sparse_kv_slices_loaded = impl_->sparse_kv_slices_loaded;
+    st.sparse_kv_slices_total = impl_->sparse_kv_slices_total;
     st.init_failure_reason = impl_->init_failure_reason;
     st.volumes.reserve(impl_->volumes.size());
     for (const auto &v : impl_->volumes) {

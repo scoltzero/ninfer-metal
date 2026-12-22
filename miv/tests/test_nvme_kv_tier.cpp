@@ -1,5 +1,7 @@
 #include "nvme_kv_tier.h"
 
+#include <algorithm>
+#include <array>
 #include <atomic>
 #include <chrono>
 #include <cstdint>
@@ -797,6 +799,181 @@ void test_external_volume_unmounted_guard() {
   std::filesystem::remove_all(dir1, ec);
 }
 
+void test_session_v3_sparse_layer_major_and_crc() {
+  const auto dir = make_temp_dir("v3sparse");
+  try {
+    NvmeKvTierConfig cfg;
+    cfg.disk_path = dir.string();
+    cfg.quota_bytes_override = 16ULL * 1024ULL * 1024ULL;
+    cfg.persist_on_shutdown = true;
+    cfg.model_digest = "qwen4_v3_sparse_test_digest";
+
+    constexpr std::uint32_t kLayers = 4U;
+    constexpr std::uint32_t kPages = 32U;
+    constexpr std::uint64_t kPageLayerBytes = 4096U;
+    const std::uint64_t raw_layer = std::uint64_t(kPages) * kPageLayerBytes;
+    const std::uint64_t layer_stride = (raw_layer + 4095ULL) & ~4095ULL;
+    const std::size_t total_kv_bytes =
+        std::size_t(kLayers) * std::size_t(layer_stride);
+    std::vector<std::byte> kv_blob(total_kv_bytes, std::byte{0});
+    auto slice_pattern = [&](std::uint32_t li, std::uint32_t pg) {
+      return make_pattern(std::size_t(kPageLayerBytes), li * 977U + pg * 31U + 7U);
+    };
+    for (std::uint32_t li = 0U; li < kLayers; ++li) {
+      for (std::uint32_t pg = 0U; pg < kPages; ++pg) {
+        const auto pat = slice_pattern(li, pg);
+        std::memcpy(kv_blob.data() + std::uint64_t(li) * layer_stride +
+                        std::uint64_t(pg) * kPageLayerBytes,
+                    pat.data(), pat.size());
+      }
+    }
+
+    constexpr std::uint64_t kSessKey = 0x55AA1234567890EFULL;
+    std::filesystem::path model_subdir;
+    {
+      NvmeKvTier tier(cfg);
+      expect(tier.ready(), "v3 sparse tier ready");
+      model_subdir = tier.root_dir();
+
+      NvmeSessionCheckpointData ckpt;
+      ckpt.execution_identity = "qwen4-v3-sparse-id";
+      ckpt.prompt_hash = 0x1122334455667788ULL;
+      ckpt.position = kPages * 64U;
+      ckpt.logical_rope_tokens = kPages * 64U;
+      ckpt.active_kv_tokens = kPages * 64U;
+      ckpt.kv_page_count = kPages;
+      ckpt.kv_page_bytes = kPageLayerBytes * kLayers;
+      ckpt.kv_pages_layer_major = true;
+      ckpt.kv_layer_count = kLayers;
+      ckpt.kv_page_layer_bytes = kPageLayerBytes;
+      ckpt.kv_layer_stride_bytes = layer_stride;
+      ckpt.prompt_tokens = {10, 20, 30, 40, 50};
+      ckpt.kv_pages_blob = kv_blob;
+      ckpt.gdn_uma_slab_blob = make_pattern(8192U, 303U);
+      ckpt.kv_page_rope_positions.resize(kPages);
+      for (std::uint32_t i = 0U; i < kPages; ++i) {
+        ckpt.kv_page_rope_positions[i] = i * 64U;
+      }
+      expect(tier.write_session(kSessKey, ckpt), "write v3 layer-major session");
+
+      const auto full = tier.read_session(kSessKey);
+      expect(full.has_value() && full->kv_pages_layer_major &&
+                 full->kv_layer_count == kLayers &&
+                 full->kv_page_layer_bytes == kPageLayerBytes &&
+                 full->kv_layer_stride_bytes == layer_stride &&
+                 std::ranges::equal(full->kv_pages_span(), kv_blob),
+             "full read_session preserves v3 layer-major KV blob exactly");
+      tier.shutdown();
+    }
+
+    // Re-open with persisted index / crash-rebuild path and test sparse reader.
+    {
+      NvmeKvTier tier(cfg);
+      expect(tier.ready(), "v3 sparse reopen ready");
+      const auto metas = tier.load_persisted_index("qwen4-v3-sparse-id");
+      expect(metas.size() == 1U && metas[0].content_key == kSessKey,
+             "reopened tier rediscovers v3 session");
+
+      const auto before = tier.stats();
+      auto sparse = tier.read_session_sparse_metadata(kSessKey);
+      expect(sparse.has_value() && sparse->kv_reader != nullptr,
+             "read_session_sparse_metadata returns open reader");
+      expect(sparse->kv_layer_count == kLayers &&
+                 sparse->kv_page_count == kPages &&
+                 sparse->kv_page_layer_bytes == kPageLayerBytes,
+             "sparse metadata geometry matches");
+      const auto after_meta = tier.stats();
+      const std::uint64_t meta_bytes_read =
+          after_meta.total_bytes_read - before.total_bytes_read;
+      expect(meta_bytes_read * 100ULL < std::uint64_t(total_kv_bytes) * 15ULL,
+             "sparse metadata read < 15% of total KV bytes");
+
+      // Coalesced contiguous runs + single page read.
+      const std::vector<std::uint32_t> req_pages{0U, 1U, 2U, 10U, 11U, 31U};
+      std::vector<std::uint8_t> seen(kPages, 0U);
+      const bool ok_multi = sparse->kv_reader->read_layer_pages(
+          2U, req_pages,
+          [&](std::uint32_t pg, std::span<const std::byte> slice) {
+            const auto expected = slice_pattern(2U, pg);
+            expect(slice.size() == expected.size() &&
+                       std::ranges::equal(slice, expected),
+                   "coalesced read_layer_pages slice matches byte-exactly");
+            seen[pg] = 1U;
+          });
+      expect(ok_multi, "coalesced read_layer_pages succeeded");
+      for (std::uint32_t pg : req_pages) {
+        expect(seen[pg] == 1U, "coalesced read invoked consumer for every page");
+      }
+
+      const std::array<std::uint32_t, 1> single_pg{17U};
+      bool seen_single = false;
+      const bool ok_single = sparse->kv_reader->read_layer_pages(
+          0U, single_pg,
+          [&](std::uint32_t pg, std::span<const std::byte> slice) {
+            expect(pg == 17U, "single page index matches");
+            const auto expected = slice_pattern(0U, 17U);
+            expect(std::ranges::equal(slice, expected),
+                   "single page slice matches byte-exactly");
+            seen_single = true;
+          });
+      expect(ok_single && seen_single, "single read_layer_pages succeeded");
+
+      const auto after_read = tier.stats();
+      expect(after_read.sparse_kv_bytes_read ==
+                 (req_pages.size() + 1U) * kPageLayerBytes,
+             "sparse_kv_bytes_read tracks exact slice bytes");
+      expect(after_read.sparse_kv_slices_loaded == req_pages.size() + 1U,
+             "sparse_kv_slices_loaded tracks exact slice count");
+
+      // Flip 1 byte inside slice (layer=1, page=5) on disk and verify CRC fails.
+      std::filesystem::path kvsc_path;
+      for (const auto &ent : std::filesystem::directory_iterator(model_subdir)) {
+        if (ent.path().extension() == ".kvsc") {
+          kvsc_path = ent.path();
+          break;
+        }
+      }
+      expect(!kvsc_path.empty(), "found persisted v3 .kvsc file");
+      const auto needle = slice_pattern(1U, 5U);
+      {
+        std::fstream fs(kvsc_path,
+                        std::ios::in | std::ios::out | std::ios::binary);
+        expect(fs.is_open(), "opened .kvsc for bit flip");
+        std::vector<std::byte> file_buf(
+            static_cast<std::size_t>(std::filesystem::file_size(kvsc_path)));
+        fs.read(reinterpret_cast<char *>(file_buf.data()),
+                static_cast<std::streamsize>(file_buf.size()));
+        const auto pos_it = std::search(file_buf.begin(), file_buf.end(),
+                                        needle.begin(), needle.end());
+        expect(pos_it != file_buf.end(), "located slice (1,5) in .kvsc file");
+        const auto flip_off = std::distance(file_buf.begin(), pos_it) + 123;
+        fs.seekp(flip_off);
+        const char flipped =
+            static_cast<char>(static_cast<unsigned char>(file_buf[flip_off]) ^
+                              0x40U);
+        fs.write(&flipped, 1);
+        fs.flush();
+      }
+      const std::array<std::uint32_t, 1> corrupt_pg{5U};
+      bool consumer_called_on_corrupt = false;
+      const bool ok_corrupt = sparse->kv_reader->read_layer_pages(
+          1U, corrupt_pg,
+          [&](std::uint32_t, std::span<const std::byte>) {
+            consumer_called_on_corrupt = true;
+          });
+      expect(!ok_corrupt && !consumer_called_on_corrupt,
+             "1-byte flip triggers per-slice CRC32 rejection");
+      tier.shutdown();
+    }
+  } catch (...) {
+    std::error_code ec;
+    std::filesystem::remove_all(dir, ec);
+    throw;
+  }
+  std::error_code ec;
+  std::filesystem::remove_all(dir, ec);
+}
+
 } // namespace
 
 int main() {
@@ -810,6 +987,7 @@ int main() {
     test_cold_ttl_expiry_and_pinned_exemption();
     test_dormant_model_dir_inspect_and_reap();
     test_external_volume_unmounted_guard();
+    test_session_v3_sparse_layer_major_and_crc();
     std::cout << "test_nvme_kv_tier passed\n";
     return 0;
   } catch (const std::exception &ex) {

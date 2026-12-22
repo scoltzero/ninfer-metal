@@ -526,6 +526,11 @@ void add_runtime_settings(Json &model, const StatsReport &stats) {
     model["kvmem_written_bytes_total"] = stats.kvmem_written_bytes_total;
     model["kvmem_recalled_pages_total"] = stats.kvmem_recalled_pages_total;
     model["kvmem_session_restores_total"] = stats.kvmem_session_restores_total;
+    model["kvmem_bytes_read_total"] = stats.kvmem_bytes_read_total;
+    model["kvmem_sparse_kv_bytes_read_total"] =
+        stats.kvmem_sparse_kv_bytes_read_total;
+    model["kvmem_sparse_kv_bytes_full_total"] =
+        stats.kvmem_sparse_kv_bytes_full_total;
   }
   if (!model.contains("rope_scaling_mode") &&
       stats.rope_scaling_mode_reported && !stats.rope_scaling_mode.empty()) {
@@ -4229,6 +4234,12 @@ MivControlResponse MivControlPlane::handle_metrics() const {
         snap.engine_stats.kvmem_recalled_pages_total;
     agg.engine_stats.kvmem_session_restores_total +=
         snap.engine_stats.kvmem_session_restores_total;
+    agg.engine_stats.kvmem_bytes_read_total +=
+        snap.engine_stats.kvmem_bytes_read_total;
+    agg.engine_stats.kvmem_sparse_kv_bytes_read_total +=
+        snap.engine_stats.kvmem_sparse_kv_bytes_read_total;
+    agg.engine_stats.kvmem_sparse_kv_bytes_full_total +=
+        snap.engine_stats.kvmem_sparse_kv_bytes_full_total;
     agg.engine_stats.kv_physical_pool_pages +=
         snap.engine_stats.kv_physical_pool_pages;
     agg.engine_stats.kv_logical_max_pages +=
@@ -4462,6 +4473,18 @@ MivControlResponse MivControlPlane::handle_metrics() const {
       << "# TYPE ninfer_metal_kvmem_session_restores_total counter\n"
       << "ninfer_metal_kvmem_session_restores_total "
       << agg.engine_stats.kvmem_session_restores_total << "\n"
+      << "# HELP ninfer_metal_kvmem_bytes_read_total Total bytes read from NVMe KVMem tier.\n"
+      << "# TYPE ninfer_metal_kvmem_bytes_read_total counter\n"
+      << "ninfer_metal_kvmem_bytes_read_total "
+      << agg.engine_stats.kvmem_bytes_read_total << "\n"
+      << "# HELP ninfer_metal_kvmem_sparse_kv_bytes_read_total Total sparse KV slice bytes read from v3 NVMe session files.\n"
+      << "# TYPE ninfer_metal_kvmem_sparse_kv_bytes_read_total counter\n"
+      << "ninfer_metal_kvmem_sparse_kv_bytes_read_total "
+      << agg.engine_stats.kvmem_sparse_kv_bytes_read_total << "\n"
+      << "# HELP ninfer_metal_kvmem_sparse_kv_bytes_full_total Total full KV bytes represented by sparse v3 NVMe session restores.\n"
+      << "# TYPE ninfer_metal_kvmem_sparse_kv_bytes_full_total counter\n"
+      << "ninfer_metal_kvmem_sparse_kv_bytes_full_total "
+      << agg.engine_stats.kvmem_sparse_kv_bytes_full_total << "\n"
       << "# HELP ninfer_metal_kv_physical_pool_pages Total physical UMA KV pool pages allocated across loaded models.\n"
       << "# TYPE ninfer_metal_kv_physical_pool_pages gauge\n"
       << "ninfer_metal_kv_physical_pool_pages "

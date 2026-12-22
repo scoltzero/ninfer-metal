@@ -272,6 +272,12 @@ struct Profile {
   bool used_minference = false;
   U32 minf_context_envelope = 0;
   std::optional<U32> ple_first_dispatch_index;
+  struct QsaAttnBoundary {
+    U32 qsa_layer_idx = 0U;
+    U32 block_index = 0U;
+    U32 dispatch_index = 0U;
+  };
+  std::vector<QsaAttnBoundary> qsa_attn_boundaries;
   std::vector<U64> gdn_tree_deferred_offsets;
 };
 

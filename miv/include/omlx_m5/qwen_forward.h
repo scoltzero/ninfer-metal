@@ -29,6 +29,7 @@ struct BlendSegmentConfig;
 } // namespace detail
 
 class KvPagePool;
+class NvmeSparseKvReader;
 class QwenForward;
 struct QwenMergedLoraOverrides;
 struct QwenBypassLoraRuntime;
@@ -713,6 +714,32 @@ public:
       std::span<const std::byte> uma_slab_blob,
       std::span<const std::uint32_t> kv_page_rope_positions = {},
       bool dense_history = true);
+  // [MODEL:Qwen4-35B-A3B] Stage 7A (WI-S3): Layer-major v3 NVMe KV gather,
+  // full restore, and exact QSA top_blocks=512 sparse demand-paged restore.
+  [[nodiscard]] bool supports_sparse_nvme_restore() const noexcept;
+  [[nodiscard]] static std::uint32_t sparse_nvme_min_pages() noexcept;
+  [[nodiscard]] std::uint32_t kv_full_attention_layer_count() const noexcept;
+  [[nodiscard]] std::uint64_t kv_page_layer_bytes() const;
+  void gather_kv_pages_layer_major_into(
+      std::span<const std::uint32_t> physical_slots, std::byte *dst,
+      std::size_t dst_bytes, std::uint64_t layer_stride_bytes) const;
+  void restore_from_cold_session_blobs_layer_major(
+      std::uint32_t logical_position, std::uint32_t active_kv_tokens,
+      std::uint32_t kv_page_count, std::uint32_t kv_layer_count,
+      std::uint64_t kv_page_layer_bytes, std::uint64_t kv_layer_stride_bytes,
+      std::span<const std::byte> kv_pages_blob,
+      std::span<const std::byte> uma_slab_blob,
+      std::span<const std::uint32_t> kv_page_rope_positions = {},
+      bool dense_history = true);
+  void restore_from_sparse_cold_session(
+      std::uint32_t logical_position, std::uint32_t kv_page_count,
+      std::uint32_t kv_layer_count, std::uint64_t kv_page_layer_bytes,
+      std::shared_ptr<NvmeSparseKvReader> kv_reader,
+      std::span<const std::byte> uma_slab_blob,
+      std::span<const std::uint32_t> kv_page_rope_positions = {});
+  [[nodiscard]] bool has_sparse_cold_kv() const noexcept;
+  void materialize_all_sparse_cold_kv();
+  [[nodiscard]] MetalSubmission execute_prepared_verify_sparse();
   void share_prefill_workspace(QwenForward &donor);
   void share_kv_arena(QwenForward &primary);
   [[nodiscard]] const MaterializedWeightView &embedding_weight() const;

@@ -10,6 +10,7 @@
 #include "lora_runtime.h"
 #include "moe_nax.h"
 #include "mxfp4_nax_cache.h"
+#include "nvme_kv_tier.h"
 #include "omlx_m5/execution_contract.h"
 #include "omlx_m5/kv_page_pool.h"
 #include "omlx_m5/uma_memory_arbiter.h"
@@ -310,6 +311,48 @@ bool q4_s10_6d_lazy_index_scores_disabled() noexcept {
 bool q4_s10_6d_trim_ckpt_fh_disabled() noexcept {
   const char *env = std::getenv("OMLX_M5_DISABLE_Q4_S10_6D_TRIM_CKPT_FH");
   return env != nullptr && std::string_view(env) == "1";
+}
+
+// [MODEL:Qwen4-35B-A3B] Stage 7A (WI-S3): exact QSA top_blocks=512 sparse NVMe
+// KV restore toggles. Read dynamically so in-process tests can toggle ON/OFF.
+bool q4_s10_sparse_nvme_restore_disabled() noexcept {
+  const char *env = std::getenv("OMLX_M5_DISABLE_Q4_S10_SPARSE_NVME_RESTORE");
+  return env != nullptr && std::string_view(env) == "1";
+}
+
+bool q4_s10_sparse_nvme_force_for_test() noexcept {
+  const char *env = std::getenv("OMLX_M5_Q4_S10_SPARSE_NVME_FORCE_FOR_TEST");
+  return env != nullptr && std::string_view(env) == "1";
+}
+
+bool q4_s10_sparse_nvme_config_match(const QwenModelConfig &c) noexcept {
+  if (!c.is_qwen4_exp || c.indexer_compress_ratio == 0 ||
+      c.indexer_budget == 0) {
+    return false;
+  }
+  return (c.hidden_size == 2048 && c.num_experts == 256) ||
+         q4_s10_sparse_nvme_force_for_test();
+}
+
+bool q4_s10_sparse_nvme_eligible(const QwenModelConfig &c) noexcept {
+  return !q4_s10_sparse_nvme_restore_disabled() &&
+         q4_s10_sparse_nvme_config_match(c);
+}
+
+U32 q4_s10_sparse_nvme_min_pages_env() noexcept {
+  // Default 1536 pages (98,304 tokens = 96K): empirically above the ~64K
+  // page-union crossover where QSA top_blocks=512 covers >70% of pages.
+  constexpr U32 kDefaultMinPages = 1536U;
+  const char *env = std::getenv("OMLX_M5_Q4_S10_SPARSE_NVME_MIN_PAGES");
+  if (env == nullptr || *env == '\0') {
+    return kDefaultMinPages;
+  }
+  char *end = nullptr;
+  const unsigned long parsed = std::strtoul(env, &end, 10);
+  if (end == env || *end != '\0' || parsed < 2UL || parsed > 1000000UL) {
+    return kDefaultMinPages;
+  }
+  return static_cast<U32>(parsed);
 }
 
 // [MODEL:Qwen4-35B-A3B] Stage 6D-D rollback toggle: disable dynamic power-of-2
@@ -1206,8 +1249,15 @@ public:
         primary_kv_refs.emplace_back(pb.state0, pb.state1);
       }
     }
+    U32 next_qsa_layer_index = 0U;
     for (const auto &layer : layers.layers()) {
-      Block block{.type = layer.type, .moe = layer.moe, .layer_index = layer.layer};
+      Block block{.type = layer.type,
+                  .moe = layer.moe,
+                  .layer_index = layer.layer,
+                  .block_index = U32(blocks.size()),
+                  .qsa_layer_index = (layer.type == LayerType::full_attention)
+                                         ? next_qsa_layer_index++
+                                         : 0U};
       if (index_qk.buffer && layer.type == LayerType::full_attention) {
         const auto pre = "index." + std::to_string(layer.layer) + ".";
         block.index_raw = allocate(pre + "raw");
@@ -6383,6 +6433,8 @@ public:
     LayerType type;
     bool moe = false;
     U32 layer_index = 0;
+    U32 block_index = 0;
+    U32 qsa_layer_index = 0;
     U32 concat_qkv_id = 0;
     U32 concat_gdn_qkvz_id = 0;
     U32 concat_gdn_ab_id = 0;
@@ -7311,6 +7363,15 @@ public:
           ensure_qsa_union_scratch((std::max<U32>(workspace_rows_, t) + 3U) /
                                    4U);
         }
+        // [MODEL:Qwen4-35B-A3B] Stage 7A: record QSA attention dispatch
+        // boundary unconditionally for matching geometry so ON/OFF share plans.
+        if (q4_s10_sparse_nvme_config_match(c)) {
+          e.profile.qsa_attn_boundaries.push_back(Profile::QsaAttnBoundary{
+              .qsa_layer_idx = block.qsa_layer_index,
+              .block_index = block.block_index,
+              .dispatch_index = e.dispatch_count(),
+          });
+        }
         const auto offs = emit_qwen4_sparse_attention_hd256(
             e, c, t, qsa_kv_mode, q_ref, gate_ref, state_block.state0,
             state_block.state1, mix_ref, qsa_table_ref,
@@ -7343,6 +7404,13 @@ public:
       const U32 qsa_tgs_per_tok =
           U32(c.num_key_value_heads) * ((qsa_gqa + qsa_hptg - 1U) / qsa_hptg);
       if (is_qwen4_tree_verify_ && compiling_tree_verify_) {
+        if (q4_s10_sparse_nvme_config_match(c)) {
+          e.profile.qsa_attn_boundaries.push_back(Profile::QsaAttnBoundary{
+              .qsa_layer_idx = block.qsa_layer_index,
+              .block_index = block.block_index,
+              .dispatch_index = e.dispatch_count(),
+          });
+        }
         auto &att = e.emit(
             "qwen_forward", "qwen4_sparse_attention_tree",
             {.width = 32U * qsa_hptg, .height = U64(t) * qsa_tgs_per_tok},
@@ -7360,6 +7428,13 @@ public:
                           qsa_kv_mode, 0}));
         e.profile.attention_kernel = "qwen4_sparse_attention_tree";
         return;
+      }
+      if (q4_s10_sparse_nvme_config_match(c)) {
+        e.profile.qsa_attn_boundaries.push_back(Profile::QsaAttnBoundary{
+            .qsa_layer_idx = block.qsa_layer_index,
+            .block_index = block.block_index,
+            .dispatch_index = e.dispatch_count(),
+        });
       }
       auto &att = e.emit(
           "qwen_forward", "qwen4_sparse_attention",
@@ -17566,6 +17641,10 @@ public:
                    profile.attention_kernel.c_str(), profile.split_count);
     }
     const auto submit = [&] {
+      if (sp.has_sparse_cold_kv()) {
+        return execute_profile_sparse_demand_paged(
+            profile, sp, count, this->index_selected, replay);
+      }
       if (replay)
         return context.replay_icb(*profile.icb);
       const std::array invocation = {
@@ -18021,6 +18100,9 @@ public:
       return shared_primary_->impl_->can_prepare_packed_verify_gpu_tokens_impl(
           allow_ple_staging);
     }
+    if (has_sparse_cold_kv()) {
+      return false;
+    }
     const_cast<Impl *>(this)->ensure_kv_awake();
     return speculative_enabled &&
            (!qwen4_needs_cpu_ple_staging() || allow_ple_staging) &&
@@ -18039,6 +18121,11 @@ public:
     if (slices.size() < 2U || slices.size() > 8U) {
       throw std::invalid_argument(
           "Qwen GPU-token packed verify requires 2..8 slices");
+    }
+    for (const auto &s : slices) {
+      if (s.slot_program && s.slot_program->impl_) {
+        s.slot_program->impl_->materialize_all_sparse_cold_kv();
+      }
     }
     std::vector<PackedSlotPrepareInput> inputs;
     inputs.reserve(slices.size());
@@ -18127,6 +18214,9 @@ public:
     std::vector<PackedSlotPrepareInput> inputs;
     inputs.reserve(slices.size());
     for (const auto &s : slices) {
+      if (s.slot_program && s.slot_program->impl_) {
+        s.slot_program->impl_->materialize_all_sparse_cold_kv();
+      }
       inputs.push_back(PackedSlotPrepareInput{
           .slot_program = s.slot_program,
           .slot_index = s.slot_index,
@@ -18258,6 +18348,7 @@ public:
   void reset() {
     drain_and_invalidate_async_steps();
     clear_ar_rollback_snapshot(true);
+    sparse_cold_kv_.reset();
     if (page_pool)
       page_pool->reset();
     if (state_dirty_) {
@@ -18603,6 +18694,9 @@ public:
 
   bool can_run_ane_chunk(U32 count, bool verify, bool inspect_tensors,
                          bool profile_stages) const noexcept {
+    if (has_sparse_cold_kv()) {
+      return false;
+    }
     if (mrope_position_delta_ != 0) {
       return false;
     }
@@ -24021,6 +24115,220 @@ public:
   Ref sage2_kv_ws_;
   Sage2KvWorkspaceLayout sage2_kv_ws_layout_{};
   std::vector<float> qsa_last_logical_page_scores_;
+
+  // [MODEL:Qwen4-35B-A3B] Stage 7A (WI-S3): demand-paged layer-major sparse
+  // cold NVMe KV state.
+  struct SparseColdKvState {
+    std::shared_ptr<NvmeSparseKvReader> reader;
+    U32 cold_position = 0U;
+    U32 cold_page_count = 0U;
+    U32 qsa_layer_count = 0U;
+    U64 full_plane_bytes = 0ULL;
+    std::vector<U32> block_idx_for_qsa_layer;
+    std::vector<U32> logical_to_phys_slot;
+    std::vector<std::uint8_t> loaded_matrix;
+    std::vector<U32> unloaded_per_layer;
+    U32 remaining_unloaded = 0U;
+  };
+  std::optional<SparseColdKvState> sparse_cold_kv_;
+
+  [[nodiscard]] bool has_sparse_cold_kv() const noexcept {
+    return sparse_cold_kv_.has_value() &&
+           sparse_cold_kv_->remaining_unloaded > 0U;
+  }
+
+  [[nodiscard]] bool sparse_layer_has_unloaded(U32 qsa_layer) const noexcept {
+    if (!sparse_cold_kv_.has_value() ||
+        qsa_layer >= sparse_cold_kv_->unloaded_per_layer.size()) {
+      return false;
+    }
+    return sparse_cold_kv_->unloaded_per_layer[qsa_layer] > 0U;
+  }
+
+  void write_kv_layer_page_direct(U32 block_idx, U32 phys_slot,
+                                  U64 full_plane_bytes,
+                                  std::span<const std::byte> slice) const {
+    if (slice.size() != 2ULL * full_plane_bytes) {
+      throw std::invalid_argument("sparse KV layer page slice size mismatch");
+    }
+    const auto &blk = blocks.at(block_idx);
+    const U64 off = U64(phys_slot) * full_plane_bytes;
+    const_cast<MetalBuffer *>(blk.state0.buffer)
+        ->write(slice.subspan(0, full_plane_bytes), blk.state0.offset + off);
+    const_cast<MetalBuffer *>(blk.state1.buffer)
+        ->write(slice.subspan(full_plane_bytes, full_plane_bytes),
+                blk.state1.offset + off);
+  }
+
+  void demand_load_qsa_layer_from_selected(U32 qsa_layer,
+                                           const Ref &selected_ref, U32 rows,
+                                           U32 start_pos) {
+    if (!sparse_layer_has_unloaded(qsa_layer)) {
+      return;
+    }
+    auto &st = *sparse_cold_kv_;
+    if (qsa_layer >= st.qsa_layer_count || !st.reader ||
+        selected_ref.buffer == nullptr || rows == 0U) {
+      return;
+    }
+    const U32 ratio = U32(config.indexer_compress_ratio);
+    const U32 topk = U32(config.indexer_budget / config.indexer_compress_ratio);
+    if (ratio == 0U || topk == 0U || (64U % ratio) != 0U) {
+      return;
+    }
+    const U32 blocks_per_page = 64U / ratio;
+    const U64 read_bytes = mul(mul(U64(rows), U64(topk)), 4ULL);
+    if (read_bytes > selected_ref.bytes) {
+      throw std::out_of_range("index_selected slice out of range");
+    }
+    const auto sel_bytes =
+        selected_ref.buffer->view(selected_ref.offset, read_bytes);
+    const auto *sel = reinterpret_cast<const U32 *>(sel_bytes.data());
+
+    const std::size_t row_base = std::size_t(qsa_layer) * st.cold_page_count;
+    std::vector<std::uint8_t> want(st.cold_page_count, 0U);
+    std::vector<U32> missing_pages;
+    missing_pages.reserve(std::min<U32>(st.cold_page_count, topk + rows));
+    const U32 comp_bound = (start_pos + rows + 1U) / ratio;
+    for (U32 r = 0U; r < rows; ++r) {
+      const U32 *row_sel = sel + U64(r) * topk;
+      for (U32 j = 0U; j < topk; ++j) {
+        const U32 blk = row_sel[j];
+        if (blk >= comp_bound) {
+          continue;
+        }
+        const U32 lp = blk / blocks_per_page;
+        if (lp < st.cold_page_count && !st.loaded_matrix[row_base + lp] &&
+            !want[lp]) {
+          want[lp] = 1U;
+          missing_pages.push_back(lp);
+        }
+      }
+    }
+    if (missing_pages.empty()) {
+      return;
+    }
+    std::sort(missing_pages.begin(), missing_pages.end());
+    const U32 block_idx = st.block_idx_for_qsa_layer[qsa_layer];
+    const U64 plane_b = st.full_plane_bytes;
+    const bool ok = st.reader->read_layer_pages(
+        qsa_layer, missing_pages,
+        [this, block_idx, plane_b, &st](U32 lp,
+                                        std::span<const std::byte> slice) {
+          write_kv_layer_page_direct(block_idx, st.logical_to_phys_slot[lp],
+                                     plane_b, slice);
+        });
+    if (!ok) {
+      throw std::runtime_error("sparse NVMe KV demand page read failed");
+    }
+    for (const U32 lp : missing_pages) {
+      st.loaded_matrix[row_base + lp] = 1U;
+    }
+    const U32 loaded_now = U32(missing_pages.size());
+    st.unloaded_per_layer[qsa_layer] -= loaded_now;
+    st.remaining_unloaded -= loaded_now;
+    if (st.remaining_unloaded == 0U) {
+      sparse_cold_kv_.reset();
+    }
+  }
+
+  void materialize_all_sparse_cold_kv() {
+    if (!sparse_cold_kv_.has_value()) {
+      return;
+    }
+    auto &st = *sparse_cold_kv_;
+    if (st.remaining_unloaded > 0U && st.reader) {
+      const U64 plane_b = st.full_plane_bytes;
+      std::vector<U32> missing_pages;
+      missing_pages.reserve(st.cold_page_count);
+      for (U32 li = 0U; li < st.qsa_layer_count; ++li) {
+        if (st.unloaded_per_layer[li] == 0U) {
+          continue;
+        }
+        missing_pages.clear();
+        const std::size_t row_base = std::size_t(li) * st.cold_page_count;
+        for (U32 lp = 0U; lp < st.cold_page_count; ++lp) {
+          if (!st.loaded_matrix[row_base + lp]) {
+            missing_pages.push_back(lp);
+          }
+        }
+        if (missing_pages.empty()) {
+          continue;
+        }
+        const U32 block_idx = st.block_idx_for_qsa_layer[li];
+        const bool ok = st.reader->read_layer_pages(
+            li, missing_pages,
+            [this, block_idx, plane_b, &st](U32 lp,
+                                            std::span<const std::byte> slice) {
+              write_kv_layer_page_direct(block_idx, st.logical_to_phys_slot[lp],
+                                         plane_b, slice);
+            });
+        if (!ok) {
+          throw std::runtime_error(
+              "sparse NVMe KV full materialization read failed");
+        }
+      }
+    }
+    sparse_cold_kv_.reset();
+  }
+
+  MetalSubmission execute_profile_sparse_demand_paged(
+      Profile &profile, Impl &so, U32 count, const Ref &selected_ref,
+      bool use_icb) {
+    const U32 start_pos = so.next_position;
+    const bool can_slice =
+        so.has_sparse_cold_kv() &&
+        start_pos >=
+            U32(config.indexer_budget) + U32(config.indexer_compress_ratio) &&
+        !profile.qsa_attn_boundaries.empty() && selected_ref.buffer != nullptr;
+    if (!can_slice) {
+      if (so.has_sparse_cold_kv()) {
+        so.materialize_all_sparse_cold_kv();
+      }
+      if (use_icb && profile.icb) {
+        return context.replay_icb(*profile.icb);
+      }
+      const std::array invocation = {
+          MetalCommandInvocation{.plan = &profile.plan,
+                                 .bindings = profile.bindings,
+                                 .parameters = &profile.parameters}};
+      return context.execute_batch(invocation);
+    }
+
+    MetalSubmission total{};
+    const MetalCommandInvocation invocation{.plan = &profile.plan,
+                                            .bindings = profile.bindings,
+                                            .parameters = &profile.parameters};
+    const auto run_slice = [&](U32 loc, U32 len) {
+      if (len == 0U) {
+        return;
+      }
+      const MetalSubmission part =
+          (use_icb && profile.icb)
+              ? context.replay_icb_range(*profile.icb, loc, len)
+              : context.execute_plan_range(invocation, loc, len);
+      total.timing.gpu_ms += part.timing.gpu_ms;
+      total.timing.wall_ms += part.timing.wall_ms;
+      total.dispatch_count += part.dispatch_count;
+      total.shared_event_value = part.shared_event_value;
+    };
+
+    U32 cursor = 0U;
+    const U32 total_dispatches = U32(profile.plan.dispatch_count());
+    for (const auto &b : profile.qsa_attn_boundaries) {
+      if (so.sparse_layer_has_unloaded(b.qsa_layer_idx) &&
+          b.dispatch_index > cursor && b.dispatch_index <= total_dispatches) {
+        run_slice(cursor, b.dispatch_index - cursor);
+        so.demand_load_qsa_layer_from_selected(b.qsa_layer_idx, selected_ref,
+                                               count, start_pos);
+        cursor = b.dispatch_index;
+      }
+    }
+    if (cursor < total_dispatches) {
+      run_slice(cursor, total_dispatches - cursor);
+    }
+    return total;
+  }
   std::unique_ptr<ane::AneDualOffloadEngine> ane_engine_;
   U32 ane_chunk_tokens_ = 0U;
   bool ane_active_ = false;
@@ -25105,6 +25413,8 @@ bool QwenForward::can_pipeline_ar(
     return false;
   const_cast<Impl *>(impl_.get())->ensure_kv_awake();
   const auto &p = *impl_;
+  if (p.has_sparse_cold_kv())
+    return false;
   if (detail::forward::env_flag_enabled("OMLX_M5_DISABLE_ASYNC_AR"))
     return false;
   if (p.speculative_enabled || p.inspect_routes_enabled ||
@@ -25322,6 +25632,8 @@ bool QwenForward::can_pipeline_prefill(std::size_t count) const noexcept {
     return false;
   const_cast<Impl *>(impl_.get())->ensure_kv_awake();
   const auto &p = *impl_;
+  if (p.has_sparse_cold_kv())
+    return false;
   if (detail::forward::env_flag_enabled("OMLX_M5_DISABLE_ASYNC_PREFILL"))
     return false;
   if (p.shared_primary_ != nullptr || p.inspect_routes_enabled ||
@@ -25676,6 +25988,9 @@ QwenForwardResult QwenForward::run_trunk(std::span<const U32> tokens,
       }
     }
     sublayer_timings = std::move(accum);
+  } else if (p.has_sparse_cold_kv()) {
+    sub = p.execute_profile_sparse_demand_paged(profile, p, count,
+                                                p.index_selected, use_icb);
   } else if (use_icb && profile.icb) {
     sub = p.context.replay_icb(*profile.icb);
   } else {
@@ -26072,7 +26387,8 @@ bool QwenForward::can_enqueue_verify(std::size_t count,
                                      bool allow_ple_staging) const noexcept {
   const_cast<Impl *>(impl_.get())->ensure_kv_awake();
   const auto &p = *impl_;
-  if (!p.speculative_enabled || p.pending_verify != 0U ||
+  if (!p.speculative_enabled || p.has_sparse_cold_kv() ||
+      p.pending_verify != 0U ||
       p.ar_in_flight_count_ != 0U || p.prefill_in_flight_count_ != 0U ||
       (!allow_ple_staging && p.qwen4_needs_cpu_ple_staging()) ||
       count == 0U || count > 32U) {
@@ -26432,6 +26748,9 @@ QwenForwardResult QwenForward::execute(std::span<const U32> tokens,
         slot.dispatch_count += measurement.dispatch_count;
       }
     }
+  } else if (p.has_sparse_cold_kv()) {
+    result.submission = p.execute_profile_sparse_demand_paged(
+        profile, p, U32(tokens.size()), p.index_selected, use_icb);
   } else if (use_icb && profile.icb) {
     result.submission = p.context.replay_icb(*profile.icb);
   } else {
@@ -27088,6 +27407,7 @@ QwenContinuation QwenForward::checkpoint() const {
   if (p.pending_verify || !p.next_position)
     throw std::logic_error("Qwen checkpoint requires committed prefill");
   const_cast<Impl *>(impl_.get())->flush_deferred_gdn_tree_state_impl();
+  const_cast<Impl *>(impl_.get())->materialize_all_sparse_cold_kv();
   QwenContinuation snapshot;
   snapshot.execution_identity = p.execution_identity;
   snapshot.owner_id = p.owner_id;
@@ -27138,6 +27458,7 @@ void QwenForward::restore(const QwenContinuation &snapshot) {
     throw std::invalid_argument("Qwen continuation feature geometry");
   try {
     p.drain_and_invalidate_async_steps();
+    p.sparse_cold_kv_.reset();
     if (p.page_pool)
       p.page_pool->restore_prefix(snapshot.kv_lease);
     index = 0;
@@ -27200,6 +27521,7 @@ void QwenForward::restore_shared(const QwenContinuation &snapshot,
 
   try {
     p.drain_and_invalidate_async_steps();
+    p.sparse_cold_kv_.reset();
     if (p.page_pool) {
       const auto lease_pages = src.page_pool
           ? src.page_pool->prefix_lease_pages(snapshot.kv_lease) : std::nullopt;
@@ -27707,6 +28029,7 @@ QwenUmaContinuation QwenForward::checkpoint_uma() const {
   if (p.pending_verify || !p.next_position)
     throw std::logic_error("Qwen checkpoint requires committed prefill");
   const_cast<Impl *>(impl_.get())->flush_deferred_gdn_tree_state_impl();
+  const_cast<Impl *>(impl_.get())->materialize_all_sparse_cold_kv();
   const auto layout = compute_uma_slab_layout(p, p.next_position);
   auto pool = p.uma_pool_shared();
   UmaCheckpointPhaseTrace trace(p.owner_id, p.next_position,
@@ -27814,6 +28137,7 @@ void QwenForward::restore_uma(const QwenUmaContinuation &snapshot,
 
   try {
     p.drain_and_invalidate_async_steps();
+    p.sparse_cold_kv_.reset();
     if (p.page_pool) {
       p.page_pool->restore_prefix(snapshot.kv_lease);
       if (mark_pinned && p.page_pool->dense_history()) {
@@ -27879,6 +28203,7 @@ void QwenForward::restore_shared_uma(const QwenUmaContinuation &snapshot,
 
   try {
     p.drain_and_invalidate_async_steps();
+    p.sparse_cold_kv_.reset();
     if (p.page_pool) {
       const auto lease_pages = src.page_pool
           ? src.page_pool->prefix_lease_pages(snapshot.kv_lease) : std::nullopt;
@@ -29241,6 +29566,9 @@ void QwenForward::gather_kv_physical_page_into(U32 physical_slot,
                                                std::byte *dst,
                                                std::size_t dst_bytes) const {
   const auto &p = *impl_;
+  if (p.has_sparse_cold_kv()) {
+    const_cast<Impl *>(impl_.get())->materialize_all_sparse_cold_kv();
+  }
   if (!p.page_pool) {
     if (dst_bytes != 0U) {
       throw std::logic_error("QwenForward has no KV page pool");
@@ -30160,6 +30488,9 @@ QwenForward::read_last_query_subband_profiles() const {
 void QwenForward::gather_kv_pages_into(std::span<const U32> physical_slots,
                                        std::byte *dst,
                                        std::size_t dst_bytes) const {
+  if (impl_->has_sparse_cold_kv()) {
+    const_cast<Impl *>(impl_.get())->materialize_all_sparse_cold_kv();
+  }
   const U64 page_b = kv_page_all_layers_bytes();
   const auto *pool = impl_->page_pool.get();
   if (physical_slots.empty() || page_b == 0ULL || !pool) {
@@ -30294,6 +30625,7 @@ void QwenForward::restore_from_cold_session_blobs(
 
   try {
     p.drain_and_invalidate_async_steps();
+    p.sparse_cold_kv_.reset();
     if (p.page_pool) {
       // Release any prior session pages mapped on this slot first so tight
       // single-slot pools can immediately reuse those physical slots.
@@ -30375,6 +30707,436 @@ void QwenForward::restore_from_cold_session_blobs(
     p.reset();
     throw;
   }
+}
+
+bool QwenForward::supports_sparse_nvme_restore() const noexcept {
+  const auto &p = *impl_;
+  return q4_s10_sparse_nvme_eligible(p.config) && p.page_pool != nullptr &&
+         kv_full_attention_layer_count() > 0U && !p.mla_paged_active_;
+}
+
+U32 QwenForward::sparse_nvme_min_pages() noexcept {
+  return q4_s10_sparse_nvme_min_pages_env();
+}
+
+U32 QwenForward::kv_full_attention_layer_count() const noexcept {
+  const auto &p = *impl_;
+  if (!p.page_pool) {
+    return 0U;
+  }
+  U32 count = 0U;
+  for (const auto &blk : p.blocks) {
+    if (p.block_uses_kv_page_pool(blk) && blk.type == LayerType::full_attention) {
+      ++count;
+    }
+  }
+  return count;
+}
+
+U64 QwenForward::kv_page_layer_bytes() const {
+  const auto &p = *impl_;
+  if (kv_full_attention_layer_count() == 0U) {
+    return 0ULL;
+  }
+  return 2ULL * kv_page_bytes(p.kv_format_, 64U,
+                              U32(p.config.num_key_value_heads),
+                              U32(p.config.head_dim));
+}
+
+void QwenForward::gather_kv_pages_layer_major_into(
+    std::span<const U32> physical_slots, std::byte *dst, std::size_t dst_bytes,
+    U64 layer_stride_bytes) const {
+  const auto &p = *impl_;
+  if (p.has_sparse_cold_kv()) {
+    const_cast<Impl *>(impl_.get())->materialize_all_sparse_cold_kv();
+  }
+  const U32 n_layers = kv_full_attention_layer_count();
+  const U64 pl_bytes = kv_page_layer_bytes();
+  if (physical_slots.empty() || n_layers == 0U || pl_bytes == 0ULL ||
+      !p.page_pool) {
+    if (dst_bytes != 0U) {
+      throw std::invalid_argument(
+          "layer-major KV gather destination buffer size mismatch");
+    }
+    return;
+  }
+  const U64 min_layer_bytes = mul(U64(physical_slots.size()), pl_bytes);
+  if (layer_stride_bytes < min_layer_bytes ||
+      dst_bytes != mul(U64(n_layers), layer_stride_bytes)) {
+    throw std::invalid_argument(
+        "layer-major KV gather destination buffer size mismatch");
+  }
+  if (dst == nullptr) {
+    throw std::invalid_argument("layer-major KV gather destination is null");
+  }
+  const U32 max_phys = p.page_pool->physical_pages();
+  for (const U32 s : physical_slots) {
+    if (s >= max_phys) {
+      throw std::out_of_range("KV physical_slot outside pool");
+    }
+  }
+  const U64 full_plane_bytes = pl_bytes / 2ULL;
+  std::vector<U32> layer_blocks;
+  layer_blocks.reserve(n_layers);
+  for (U32 bi = 0U; bi < U32(p.blocks.size()); ++bi) {
+    const auto &blk = p.blocks[bi];
+    if (p.block_uses_kv_page_pool(blk) &&
+        blk.type == LayerType::full_attention) {
+      layer_blocks.push_back(bi);
+    }
+  }
+  const auto copy_layer = [&](std::size_t li) {
+    const auto &blk = p.blocks[layer_blocks[li]];
+    std::byte *layer_dst = dst + U64(li) * layer_stride_bytes;
+    for (std::size_t i = 0; i < physical_slots.size(); ++i) {
+      const U64 src_off = U64(physical_slots[i]) * full_plane_bytes;
+      const auto k_span =
+          blk.state0.buffer->view(blk.state0.offset + src_off, full_plane_bytes);
+      const auto v_span =
+          blk.state1.buffer->view(blk.state1.offset + src_off, full_plane_bytes);
+      std::byte *cell = layer_dst + U64(i) * pl_bytes;
+      std::memcpy(cell, k_span.data(), full_plane_bytes);
+      std::memcpy(cell + full_plane_bytes, v_span.data(), full_plane_bytes);
+    }
+    if (layer_stride_bytes > min_layer_bytes) {
+      std::memset(layer_dst + min_layer_bytes, 0,
+                  std::size_t(layer_stride_bytes - min_layer_bytes));
+    }
+  };
+#if defined(__APPLE__)
+  if (n_layers >= 2U) {
+    const auto &fn = copy_layer;
+    dispatch_apply(n_layers,
+                   dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0),
+                   ^(std::size_t li) { fn(li); });
+    return;
+  }
+#endif
+  for (std::size_t li = 0; li < n_layers; ++li) {
+    copy_layer(li);
+  }
+}
+
+void QwenForward::restore_from_cold_session_blobs_layer_major(
+    U32 logical_position, U32 active_kv_tokens, U32 kv_page_count,
+    U32 kv_layer_count, U64 kv_page_layer_bytes_in, U64 kv_layer_stride_bytes,
+    std::span<const std::byte> kv_pages_blob,
+    std::span<const std::byte> uma_slab_blob,
+    std::span<const U32> kv_page_rope_positions, bool dense_history) {
+  auto &p = *impl_;
+  p.ensure_kv_awake();
+  p.require_no_async_in_flight("restore_from_cold_session_blobs_layer_major");
+  if (p.pending_verify) {
+    throw std::logic_error("Qwen cold restore requires no pending verify");
+  }
+  if (logical_position == 0U || logical_position > p.max_context ||
+      active_kv_tokens == 0U || active_kv_tokens > logical_position) {
+    throw std::invalid_argument("Qwen cold session frontier invalid");
+  }
+  const auto layout = compute_uma_slab_layout(p, logical_position);
+  if (layout.total_slab_bytes != uma_slab_blob.size()) {
+    throw std::invalid_argument("Qwen cold session UMA slab size mismatch");
+  }
+  const U32 expected_layers = kv_full_attention_layer_count();
+  const U64 expected_pl_bytes = kv_page_layer_bytes();
+  if (!p.page_pool || expected_layers == 0U || expected_pl_bytes == 0ULL) {
+    throw std::invalid_argument(
+        "Qwen layer-major cold restore requires paged full-attention program");
+  }
+  const U32 expected_pages = (active_kv_tokens + 63U) / 64U;
+  const U64 min_layer_bytes = mul(U64(kv_page_count), expected_pl_bytes);
+  if (kv_page_count != expected_pages || kv_layer_count != expected_layers ||
+      kv_page_layer_bytes_in != expected_pl_bytes ||
+      kv_layer_stride_bytes < min_layer_bytes ||
+      kv_pages_blob.size() != mul(U64(expected_layers), kv_layer_stride_bytes)) {
+    throw std::invalid_argument(
+        "Qwen layer-major cold session KV blob geometry mismatch");
+  }
+  const U64 full_plane_bytes = expected_pl_bytes / 2ULL;
+
+  try {
+    p.drain_and_invalidate_async_steps();
+    p.sparse_cold_kv_.reset();
+    p.page_pool->reset();
+    std::vector<U32> alloc_slots;
+    alloc_slots.reserve(kv_page_count);
+    struct SlotGuard {
+      KvPagePool *pool = nullptr;
+      std::vector<U32> *slots = nullptr;
+      bool release_all = true;
+      ~SlotGuard() {
+        if (release_all && pool && slots) {
+          for (U32 s : *slots) {
+            try {
+              pool->release_page(s);
+            } catch (...) {
+            }
+          }
+        }
+      }
+    } guard{p.page_pool.get(), &alloc_slots, true};
+
+    for (U32 i = 0U; i < kv_page_count; ++i) {
+      const auto slot = p.page_pool->try_allocate_physical_page();
+      if (!slot.has_value()) {
+        throw std::overflow_error(
+            "KV physical page pool exhausted during cold session restore");
+      }
+      alloc_slots.push_back(*slot);
+    }
+
+    std::vector<U32> layer_blocks;
+    layer_blocks.reserve(expected_layers);
+    for (U32 bi = 0U; bi < U32(p.blocks.size()); ++bi) {
+      const auto &blk = p.blocks[bi];
+      if (p.block_uses_kv_page_pool(blk) &&
+          blk.type == LayerType::full_attention) {
+        layer_blocks.push_back(bi);
+      }
+    }
+    const auto restore_layer = [&](std::size_t li) {
+      const auto &blk = p.blocks[layer_blocks[li]];
+      const auto layer_src = kv_pages_blob.subspan(
+          U64(li) * kv_layer_stride_bytes, kv_layer_stride_bytes);
+      for (U32 i = 0U; i < kv_page_count; ++i) {
+        const auto cell =
+            layer_src.subspan(U64(i) * expected_pl_bytes, expected_pl_bytes);
+        const U64 off = U64(alloc_slots[i]) * full_plane_bytes;
+        const_cast<MetalBuffer *>(blk.state0.buffer)
+            ->write(cell.subspan(0, full_plane_bytes), blk.state0.offset + off);
+        const_cast<MetalBuffer *>(blk.state1.buffer)
+            ->write(cell.subspan(full_plane_bytes, full_plane_bytes),
+                    blk.state1.offset + off);
+      }
+    };
+#if defined(__APPLE__)
+    if (expected_layers >= 2U) {
+      const auto &fn = restore_layer;
+      dispatch_apply(expected_layers,
+                     dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0),
+                     ^(std::size_t li) { fn(li); });
+    } else
+#endif
+    {
+      for (std::size_t li = 0; li < expected_layers; ++li) {
+        restore_layer(li);
+      }
+    }
+
+    p.page_pool->install_shared_prefix(active_kv_tokens, alloc_slots,
+                                       logical_position, false,
+                                       kv_page_rope_positions, {}, dense_history);
+    for (U32 s : alloc_slots) {
+      p.page_pool->release_page(s);
+    }
+    guard.release_all = false;
+
+    if (layout.total_slab_bytes > 0ULL) {
+      for (std::size_t i = 0; i < layout.gdn_refs.size(); ++i) {
+        const auto &ref = layout.gdn_refs[i];
+        const U64 off = layout.gdn_slab_offsets[i];
+        const_cast<MetalBuffer *>(ref.buffer)
+            ->write(uma_slab_blob.subspan(off, ref.bytes), ref.offset);
+      }
+      if (layout.feature_bytes > 0ULL && p.feature_history.buffer != nullptr) {
+        const_cast<MetalBuffer *>(p.feature_history.buffer)
+            ->write(uma_slab_blob.subspan(layout.feature_slab_offset,
+                                          layout.feature_bytes),
+                    p.feature_history.offset);
+      }
+    }
+
+    if (p.kv_page_scores_.buffer != nullptr) {
+      const_cast<MetalBuffer *>(p.kv_page_scores_.buffer)->zero();
+    }
+    p.ar_in_flight_count_ = 0U;
+    p.ar_pipe_cursor_ = 0U;
+    p.prefill_in_flight_count_ = 0U;
+    p.prefill_pipe_cursor_ = 0U;
+    p.verify_async_profile_ = nullptr;
+    p.last_trace_tokens = 0U;
+    p.next_position = logical_position;
+    p.state_dirty_ = true;
+    p.kv_tail_q_valid_rows_ = 0U;
+    p.last_logits_row = 0U;
+    p.has_last_logits = false;
+    ++p.feature_epoch_;
+  } catch (...) {
+    p.reset();
+    throw;
+  }
+}
+
+void QwenForward::restore_from_sparse_cold_session(
+    U32 logical_position, U32 kv_page_count, U32 kv_layer_count,
+    U64 kv_page_layer_bytes_in, std::shared_ptr<NvmeSparseKvReader> reader,
+    std::span<const std::byte> uma_slab_blob,
+    std::span<const U32> kv_page_rope_positions) {
+  auto &p = *impl_;
+  const U32 active_kv_tokens = logical_position;
+  const bool dense_history = true;
+  p.ensure_kv_awake();
+  p.require_no_async_in_flight("restore_from_sparse_cold_session");
+  if (p.pending_verify) {
+    throw std::logic_error("Qwen sparse cold restore requires no pending verify");
+  }
+  if (!supports_sparse_nvme_restore() || !reader || !dense_history ||
+      logical_position == 0U || logical_position > p.max_context) {
+    throw std::invalid_argument("Qwen sparse cold session contract invalid");
+  }
+  const auto layout = compute_uma_slab_layout(p, logical_position);
+  if (layout.total_slab_bytes != uma_slab_blob.size()) {
+    throw std::invalid_argument(
+        "Qwen sparse cold session UMA slab size mismatch");
+  }
+  const U32 expected_layers = kv_full_attention_layer_count();
+  const U64 expected_pl_bytes = kv_page_layer_bytes();
+  const U32 expected_pages = (active_kv_tokens + 63U) / 64U;
+  if (kv_page_count == 0U || kv_page_count != expected_pages ||
+      kv_layer_count != expected_layers ||
+      kv_page_layer_bytes_in != expected_pl_bytes) {
+    throw std::invalid_argument(
+        "Qwen sparse cold session KV geometry mismatch");
+  }
+
+  try {
+    p.drain_and_invalidate_async_steps();
+    p.sparse_cold_kv_.reset();
+    p.page_pool->reset();
+    std::vector<U32> alloc_slots;
+    alloc_slots.reserve(kv_page_count);
+    struct SlotGuard {
+      KvPagePool *pool = nullptr;
+      std::vector<U32> *slots = nullptr;
+      bool release_all = true;
+      ~SlotGuard() {
+        if (release_all && pool && slots) {
+          for (U32 s : *slots) {
+            try {
+              pool->release_page(s);
+            } catch (...) {
+            }
+          }
+        }
+      }
+    } guard{p.page_pool.get(), &alloc_slots, true};
+
+    for (U32 i = 0U; i < kv_page_count; ++i) {
+      const auto slot = p.page_pool->try_allocate_physical_page();
+      if (!slot.has_value()) {
+        throw std::overflow_error(
+            "KV physical page pool exhausted during sparse cold restore");
+      }
+      alloc_slots.push_back(*slot);
+    }
+
+    p.page_pool->install_shared_prefix(active_kv_tokens, alloc_slots,
+                                       logical_position, false,
+                                       kv_page_rope_positions, {}, dense_history);
+    for (U32 s : alloc_slots) {
+      p.page_pool->release_page(s);
+    }
+    guard.release_all = false;
+
+    if (layout.total_slab_bytes > 0ULL) {
+      for (std::size_t i = 0; i < layout.gdn_refs.size(); ++i) {
+        const auto &ref = layout.gdn_refs[i];
+        const U64 off = layout.gdn_slab_offsets[i];
+        const_cast<MetalBuffer *>(ref.buffer)
+            ->write(uma_slab_blob.subspan(off, ref.bytes), ref.offset);
+      }
+      if (layout.feature_bytes > 0ULL && p.feature_history.buffer != nullptr) {
+        const_cast<MetalBuffer *>(p.feature_history.buffer)
+            ->write(uma_slab_blob.subspan(layout.feature_slab_offset,
+                                          layout.feature_bytes),
+                    p.feature_history.offset);
+      }
+    }
+
+    Impl::SparseColdKvState st;
+    st.reader = std::move(reader);
+    st.cold_position = logical_position;
+    st.cold_page_count = kv_page_count;
+    st.qsa_layer_count = expected_layers;
+    st.full_plane_bytes = expected_pl_bytes / 2ULL;
+    st.block_idx_for_qsa_layer.reserve(expected_layers);
+    for (U32 bi = 0U; bi < U32(p.blocks.size()); ++bi) {
+      const auto &blk = p.blocks[bi];
+      if (p.block_uses_kv_page_pool(blk) &&
+          blk.type == LayerType::full_attention) {
+        st.block_idx_for_qsa_layer.push_back(bi);
+      }
+    }
+    st.logical_to_phys_slot = std::move(alloc_slots);
+    st.loaded_matrix.assign(std::size_t(expected_layers) * kv_page_count, 0U);
+    st.unloaded_per_layer.assign(expected_layers, kv_page_count);
+    st.remaining_unloaded = expected_layers * kv_page_count;
+
+    // Pre-load ONLY the tail logical page (kv_page_count - 1) across all QSA
+    // layers so partial 64-tok pages and incomplete 4-tok blocks are resident
+    // before qwen4_qk_rope_kv_append runs on follow-up tokens.
+    const U32 last_lp = kv_page_count - 1U;
+    const std::array<U32, 1> tail_pages{last_lp};
+    const U64 plane_b = st.full_plane_bytes;
+    for (U32 li = 0U; li < expected_layers; ++li) {
+      const U32 block_idx = st.block_idx_for_qsa_layer[li];
+      const bool ok = st.reader->read_layer_pages(
+          li, tail_pages,
+          [&p, block_idx, plane_b, &st](U32 lp,
+                                        std::span<const std::byte> slice) {
+            p.write_kv_layer_page_direct(block_idx, st.logical_to_phys_slot[lp],
+                                         plane_b, slice);
+          });
+      if (!ok) {
+        throw std::runtime_error(
+            "sparse NVMe KV tail-page preload failed");
+      }
+      st.loaded_matrix[std::size_t(li) * kv_page_count + last_lp] = 1U;
+      --st.unloaded_per_layer[li];
+      --st.remaining_unloaded;
+    }
+
+    if (p.kv_page_scores_.buffer != nullptr) {
+      const_cast<MetalBuffer *>(p.kv_page_scores_.buffer)->zero();
+    }
+    p.ar_in_flight_count_ = 0U;
+    p.ar_pipe_cursor_ = 0U;
+    p.prefill_in_flight_count_ = 0U;
+    p.prefill_pipe_cursor_ = 0U;
+    p.verify_async_profile_ = nullptr;
+    p.last_trace_tokens = 0U;
+    p.next_position = logical_position;
+    p.state_dirty_ = true;
+    p.kv_tail_q_valid_rows_ = 0U;
+    p.last_logits_row = 0U;
+    p.has_last_logits = false;
+    ++p.feature_epoch_;
+    if (st.remaining_unloaded > 0U) {
+      p.sparse_cold_kv_ = std::move(st);
+    }
+  } catch (...) {
+    p.reset();
+    throw;
+  }
+}
+
+bool QwenForward::has_sparse_cold_kv() const noexcept {
+  return impl_->has_sparse_cold_kv();
+}
+
+void QwenForward::materialize_all_sparse_cold_kv() {
+  impl_->materialize_all_sparse_cold_kv();
+}
+
+MetalSubmission QwenForward::execute_prepared_verify_sparse() {
+  auto &p = *impl_;
+  if (p.verify_async_profile_ == nullptr || p.pending_verify == 0U) {
+    throw std::logic_error("Qwen sparse verify requires prepared profile");
+  }
+  auto &prof = *const_cast<Profile *>(p.verify_async_profile_);
+  return p.execute_profile_sparse_demand_paged(prof, p, p.pending_verify,
+                                               p.index_selected,
+                                               /*use_icb=*/true);
 }
 
 const MetalBuffer &QwenForward::token_ids_buffer() const {
@@ -30572,7 +31334,9 @@ QwenForward::prepare_tree_verify_gpu_tokens(const GpuSamplingOptions &sampling,
     throw std::invalid_argument("Qwen4 tree verify target_width invalid");
   }
   if (!p.speculative_enabled || !supports_tree_verify() ||
-      !can_enqueue_verify(count) ||
+      p.ar_in_flight_count_ != 0U || p.prefill_in_flight_count_ != 0U ||
+      p.qwen4_needs_cpu_ple_staging() ||
+      count > p.max_context - p.next_position ||
       !p.valid_sampling_options(sampling, /*is_verify=*/true)) {
     throw std::invalid_argument(
         "Qwen GPU-token tree verify count/context/sampling invalid");
@@ -30678,6 +31442,9 @@ QwenForwardResult QwenForward::run_multimodal_prefill_chunk(
   auto &p = *impl_;
   p.ensure_kv_awake();
   p.require_no_async_in_flight("run_multimodal_prefill_chunk");
+  if (p.has_sparse_cold_kv()) {
+    p.materialize_all_sparse_cold_kv();
+  }
   p.clear_ar_rollback_snapshot(false);
   p.execution_started = true;
   p.state_dirty_ = true;

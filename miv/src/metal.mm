@@ -2478,6 +2478,120 @@ MetalSubmission MetalContext::execute_batch(
   }
 }
 
+MetalSubmission MetalContext::execute_plan_range(
+    const MetalCommandInvocation &invocation, std::uint32_t location,
+    std::uint32_t length) const {
+  if (invocation.plan == nullptr || invocation.plan->impl_ == nullptr ||
+      invocation.plan->impl_->owner.get() != impl_->state.get()) {
+    throw std::invalid_argument("Metal command plan range invocation invalid");
+  }
+  const std::uint64_t total_dispatches =
+      invocation.plan->impl_->descriptor.dispatches.size();
+  if (length == 0U ||
+      static_cast<std::uint64_t>(location) +
+              static_cast<std::uint64_t>(length) >
+          total_dispatches) {
+    throw std::out_of_range("Metal command plan range is out of bounds");
+  }
+  auto &state = *impl_->state;
+  const std::span<const MetalCommandInvocation> single_span(&invocation, 1);
+  std::vector<Impl::ResourceBindingMap> invocation_resources;
+  std::vector<std::unique_lock<std::mutex>> parameter_locks;
+  static_cast<void>(Impl::prepare_batch_invocations(
+      state, single_span, invocation_resources, parameter_locks));
+  const auto &resources = invocation_resources[0];
+  const std::size_t end_index = static_cast<std::size_t>(location) + length;
+  @autoreleasepool {
+    NSString *cb_label =
+        to_ns_string(invocation.plan->impl_->descriptor.key + ".range");
+    const auto submitted = submit_classic_work(
+        state, cb_label, true, "Metal command buffer allocation failed",
+        "Metal command plan range failed: ",
+        [&](id<MTLCommandBuffer> command_buffer) {
+          for (std::size_t index = location; index < end_index; ++index) {
+            const auto &dispatch =
+                invocation.plan->impl_->descriptor.dispatches[index];
+            id<MTLComputeCommandEncoder> encoder =
+                [command_buffer computeCommandEncoder];
+            if (encoder == nil) {
+              std::scoped_lock lock(state.mutex);
+              ++state.stats.submission_failures;
+              throw std::runtime_error(
+                  "Metal compute encoder allocation failed");
+            }
+            [encoder setComputePipelineState:invocation.plan->impl_
+                                                 ->pipelines[index]
+                                                 ->pipeline];
+            for (const auto &resource : dispatch.resources) {
+              const auto *selected = resources.at(resource.resource_slot);
+              [encoder setBuffer:selected->buffer->impl_->buffer
+                          offset:checked_ns_integer(selected->offset,
+                                                    "buffer offset")
+                         atIndex:resource.argument_index];
+            }
+            for (const auto &argument :
+                 invocation.plan->impl_->stable_arguments[index]) {
+              [encoder setBuffer:argument.buffer.impl_->buffer
+                          offset:0
+                         atIndex:argument.argument_index];
+            }
+            for (const auto &argument : dispatch.dynamic_arguments) {
+              [encoder
+                  setBuffer:invocation.parameters->impl_->buffer.impl_->buffer
+                     offset:checked_ns_integer(argument.parameter_offset,
+                                               "parameter offset")
+                    atIndex:argument.argument_index];
+            }
+            if (dispatch.kind == MetalDispatchKind::threads) {
+              [encoder
+                    dispatchThreads:make_mtl_size(dispatch.grid,
+                                                  "dispatch grid")
+                  threadsPerThreadgroup:make_mtl_size(
+                                            dispatch.threads_per_threadgroup,
+                                            "threads per threadgroup")];
+            } else if (dispatch.kind ==
+                       MetalDispatchKind::threadgroups_indirect) {
+              const auto *ind =
+                  resources.at(dispatch.indirect_grid_resource_slot);
+              const auto ind_off = checked_ns_integer(
+                  checked_add(ind->offset, dispatch.indirect_grid_offset,
+                              "indirect grid offset"),
+                  "indirect grid offset");
+              [encoder
+                  dispatchThreadgroupsWithIndirectBuffer:ind->buffer->impl_
+                                                             ->buffer
+                                    indirectBufferOffset:ind_off
+                                   threadsPerThreadgroup:
+                                       make_mtl_size(
+                                           dispatch.threads_per_threadgroup,
+                                           "threads per threadgroup")];
+            } else {
+              [encoder
+                   dispatchThreadgroups:make_mtl_size(dispatch.grid,
+                                                      "dispatch grid")
+                  threadsPerThreadgroup:make_mtl_size(
+                                            dispatch.threads_per_threadgroup,
+                                            "threads per threadgroup")];
+            }
+            [encoder endEncoding];
+          }
+        });
+    {
+      std::scoped_lock lock(state.mutex);
+      ++state.stats.command_buffers_submitted;
+      ++state.stats.classic_command_buffers_submitted;
+      state.stats.dispatches_submitted += length;
+      state.stats.last_shared_event_value =
+          std::max(state.stats.last_shared_event_value, submitted.event_value);
+    }
+    return {
+        .timing = submitted.timing,
+        .shared_event_value = submitted.event_value,
+        .dispatch_count = length,
+    };
+  }
+}
+
 MetalIcbProfile MetalContext::prepare_icb_profile(
     std::string key, const MetalCommandInvocation &invocation) const {
   if (key.empty() || invocation.plan == nullptr ||

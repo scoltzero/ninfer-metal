@@ -482,6 +482,11 @@ public:
   // dependencies between adjacent plans are preserved by encoder order.
   [[nodiscard]] MetalSubmission
   execute_batch(std::span<const MetalCommandInvocation> invocations) const;
+  // Executes a contiguous dispatch subrange [location, location + length) of a
+  // single command plan synchronously without requiring an ICB.
+  [[nodiscard]] MetalSubmission
+  execute_plan_range(const MetalCommandInvocation &invocation,
+                     std::uint32_t location, std::uint32_t length) const;
   // Asynchronous variant of execute_batch on the same primary queue.
   // Caller must synchronize via wait_submission() before reading outputs on CPU
   // or mutating shared parameter tables.
