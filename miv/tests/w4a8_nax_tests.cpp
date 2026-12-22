@@ -5301,15 +5301,237 @@ Json test_wi95b_qwen4_up_mix_a8(const MetalContext &ctx,
           {"passed", true}};
 }
 
+// Regression test for Apple9 BM=8 fallback parts/lut threadgroup union aliasing:
+// when SK > 1 and rows > 1, simdgroups sg > 0 write FP32 partial sums into
+// smem.parts during rr == 0, overwriting smem.lut[0..255] before rr == 1..7.
+// Also verifies Apple9 default host gate stays closed unless forced.
+Json test_apple9_bm8_fallback_parts_lut_no_aliasing(
+    const MetalContext &ctx, const std::filesystem::path &libs) {
+  const auto &cap = ctx.capabilities();
+  const bool is_apple9_default =
+      cap.profile.probe.apple_gpu_family < 10 &&
+      !cap.device_name.starts_with("Apple M5");
+  bool default_host_gate_blocked = false;
+  if (is_apple9_default) {
+    ScopedEnv clr_force("OMLX_M5_FORCE_NAX_APPLE10", nullptr);
+    default_host_gate_blocked = !affine_nax_runtime_eligible(ctx, libs);
+    require(default_host_gate_blocked,
+            "Apple9 default host gate must keep affine_nax_runtime_eligible=false");
+  }
+
+  const auto nax_path = libs / "omlx_m5_affine_nax.metallib";
+  require(std::filesystem::is_regular_file(nax_path),
+          "missing affine_nax metallib");
+  ctx.register_library({.key = "apple9.bm8.affine_nax", .path = nax_path});
+
+  constexpr U32 kN = 64u;
+  constexpr U32 kK = 512u;
+  constexpr U32 kGroups = kK / 64u;
+  constexpr U32 kMaxT = 8u;
+
+  std::vector<std::uint16_t> x_u16;
+  const auto x_f32 = make_activations(kMaxT, kK, 8800u, x_u16);
+  auto x_buf = ctx.upload(std::as_bytes(std::span(x_u16)));
+  const Ref x_ref{&x_buf, 0, x_buf.size()};
+
+  auto zero_buf = ctx.make_buffer(256);
+  zero_buf.write(std::vector<std::byte>(256));
+  const Ref zero_ref{&zero_buf, 0, zero_buf.size()};
+
+  auto bf16_ord = [](std::uint16_t u) -> std::int32_t {
+    if ((u & 0x7FFFu) == 0u) return 0;
+    return (u & 0x8000u) ? -std::int32_t(u & 0x7FFFu)
+                         : std::int32_t(u & 0x7FFFu);
+  };
+
+  auto repack_bns16_to_bns32 = [](const std::vector<std::byte> &src_codes,
+                                   const std::vector<std::byte> &src_sb,
+                                   std::vector<std::byte> &dst_codes,
+                                   std::vector<std::byte> &dst_sb) {
+    dst_codes.assign(src_codes.size(), std::byte{0});
+    dst_sb.assign(src_sb.size(), std::byte{0});
+    for (U32 r = 0u; r < kN; ++r) {
+      const U32 tn16 = r / 16u;
+      const U32 rn16 = r % 16u;
+      const U32 tn32 = r / 32u;
+      const U32 rn32 = r % 32u;
+      for (U32 g = 0u; g < kGroups; ++g) {
+        const U64 sc = (U64(tn16) * kGroups + g) * 16ULL * 32ULL + rn16 * 32ULL;
+        const U64 dc = (U64(tn32) * kGroups + g) * 32ULL * 32ULL + rn32 * 32ULL;
+        std::memcpy(dst_codes.data() + dc, src_codes.data() + sc, 32ULL);
+        const U64 ss = (U64(tn16) * kGroups + g) * 16ULL * 4ULL + rn16 * 4ULL;
+        const U64 ds = (U64(tn32) * kGroups + g) * 32ULL * 4ULL + rn32 * 4ULL;
+        std::memcpy(dst_sb.data() + ds, src_sb.data() + ss, 4ULL);
+      }
+    }
+  };
+
+  U32 wid = 9900u;
+  U32 checks = 0u;
+  U32 worst_ulp = 0u;
+  double min_cos = 1.0;
+
+  for (const bool is_gauss : {false, true}) {
+    const std::string tag = is_gauss ? "mivfp4_gauss" : "mivfp4_e2m1";
+    OwnedWeight ow = make_mivfp4_weight(ctx, wid++, kN, kK,
+                                        is_gauss ? 8810u : 8820u, is_gauss);
+    // Exact BF16-MMA CPU reference (weights unpacked to bfloat4 before MMA).
+    std::vector<float> w_mma = ow.ref_w;
+    for (float &v : w_mma) {
+      v = bf16_val(float_to_bf16(v));
+    }
+
+    // Build tiled/row-major bns=16 and repacked bns=32 buffers.
+    AffineNaxCache cache;
+    cache.register_weight(ow.view, zero_ref);
+    cache.build(ctx, libs, zero_ref);
+    const auto *tw = cache.find(ow.view.object_id);
+    require(tw != nullptr && tw->bn == 16u, "apple9 bm8 missing bns16 cache");
+
+    const auto c16_bytes = tw->codes.buffer->read(tw->codes.offset, tw->codes.bytes);
+    const bool has_sb_tiled = (tw->sb_tiled.buffer != nullptr);
+    const auto s16_bytes = has_sb_tiled
+                               ? tw->sb_tiled.buffer->read(tw->sb_tiled.offset,
+                                                           tw->sb_tiled.bytes)
+                               : tw->sb.buffer->read(tw->sb.offset, tw->sb.bytes);
+    // Build row-major sb (sb_stride_n == kN) from bns=16 sb.
+    std::vector<std::byte> s_rm_bytes(U64(kGroups) * kN * 4ULL, std::byte{0});
+    if (has_sb_tiled) {
+      for (U32 r = 0u; r < kN; ++r) {
+        const U32 tn = r / 16u;
+        const U32 rn = r % 16u;
+        for (U32 g = 0u; g < kGroups; ++g) {
+          const U64 ss = (U64(tn) * kGroups + g) * 16ULL * 4ULL + rn * 4ULL;
+          const U64 dr = (U64(g) * kN + r) * 4ULL;
+          std::memcpy(s_rm_bytes.data() + dr, s16_bytes.data() + ss, 4ULL);
+        }
+      }
+    } else {
+      s_rm_bytes = s16_bytes;
+    }
+
+    std::vector<std::byte> s16_tiled_bytes = s16_bytes;
+    if (!has_sb_tiled) {
+      s16_tiled_bytes.assign(U64(kGroups) * kN * 4ULL, std::byte{0});
+      for (U32 r = 0u; r < kN; ++r) {
+        const U32 tn = r / 16u;
+        const U32 rn = r % 16u;
+        for (U32 g = 0u; g < kGroups; ++g) {
+          const U64 sr = (U64(g) * kN + r) * 4ULL;
+          const U64 ds = (U64(tn) * kGroups + g) * 16ULL * 4ULL + rn * 4ULL;
+          std::memcpy(s16_tiled_bytes.data() + ds, s_rm_bytes.data() + sr, 4ULL);
+        }
+      }
+    }
+    std::vector<std::byte> c32_bytes, s32_tiled_bytes;
+    repack_bns16_to_bns32(c16_bytes, s16_tiled_bytes, c32_bytes, s32_tiled_bytes);
+
+    auto c16_buf = ctx.upload(c16_bytes);
+    auto s16_buf = ctx.upload(s16_tiled_bytes);
+    auto c32_buf = ctx.upload(c32_bytes);
+    auto s32_buf = ctx.upload(s32_tiled_bytes);
+    auto s_rm_buf = ctx.upload(s_rm_bytes);
+    auto y_buf = ctx.make_buffer(U64(kMaxT) * kN * 2ULL);
+
+    const Ref c16_ref{&c16_buf, 0, c16_buf.size()};
+    const Ref s16_ref{&s16_buf, 0, s16_buf.size()};
+    const Ref c32_ref{&c32_buf, 0, c32_buf.size()};
+    const Ref s32_ref{&s32_buf, 0, s32_buf.size()};
+    const Ref s_rm_ref{&s_rm_buf, 0, s_rm_buf.size()};
+    const Ref y_ref{&y_buf, 0, y_buf.size()};
+
+    for (const U32 bns : {16u, 32u}) {
+      const Ref c_ref = (bns == 16u) ? c16_ref : c32_ref;
+      for (const bool row_major_sb : {false, true}) {
+        const Ref sb_ref = row_major_sb ? s_rm_ref : ((bns == 16u) ? s16_ref : s32_ref);
+        const U32 sb_stride_n = row_major_sb ? kN : 0u;
+        for (const U32 sk : {2u, 4u, 8u}) {
+          const std::string fn = "omlx_m5_affine_nax_" + tag +
+                                 "_zram_bm8_bns" + std::to_string(bns) +
+                                 "_sk" + std::to_string(sk);
+          for (const U32 rows : {2u, 3u, 5u, 8u}) {
+            const U32 mp = affine_nax_mp(rows);
+            fill_sentinel_bf16(y_buf, U64(kMaxT) * kN);
+            Encoder e(ctx, libs, rows,
+                      "a9.bm8." + tag + ".b" + std::to_string(bns) +
+                          ".rm" + std::to_string(row_major_sb ? 1 : 0) +
+                          ".sk" + std::to_string(sk) +
+                          ".r" + std::to_string(rows));
+            e.begin_stage("apple9_bm8");
+            auto &d = e.emit("affine_nax", fn,
+                             {.width = U64(kN / 16u) * 32u * sk, .height = 1u},
+                             {.width = 32u * sk},
+                             {x_ref, c_ref, sb_ref, y_ref});
+            e.dynamic(d, 4, words({kN, kK, mp, rows, sb_stride_n, sk}));
+            auto prof = e.finish(true);
+            submit_profile(ctx, prof, rows, true);
+
+            const auto got = read_u16(y_buf, U64(rows) * kN);
+            const auto ref = cpu_linear_ref(x_f32, w_mma, rows, kN, kK);
+            double dot_gr = 0.0, ng = 0.0, nr = 0.0;
+            for (std::size_t i = 0; i < got.size(); ++i) {
+              const float g = bf16_val(got[i]);
+              if (!std::isfinite(g)) {
+                throw std::runtime_error(
+                    fn + " rm=" + std::to_string(row_major_sb ? 1 : 0) +
+                    " rows=" + std::to_string(rows) +
+                    " nonfinite output at idx=" + std::to_string(i) +
+                    " (row=" + std::to_string(i / kN) +
+                    ", col=" + std::to_string(i % kN) + ")");
+              }
+              const float r = ref[i];
+              dot_gr += double(g) * double(r);
+              ng += double(g) * double(g);
+              nr += double(r) * double(r);
+              const float ae = std::abs(g - r);
+              const U32 d_ulp = U32(std::abs(bf16_ord(got[i]) -
+                                             bf16_ord(float_to_bf16(r))));
+              if (d_ulp > 1u && ae > 1e-4f) {
+                throw std::runtime_error(
+                    fn + " rm=" + std::to_string(row_major_sb ? 1 : 0) +
+                    " rows=" + std::to_string(rows) +
+                    " ULP=" + std::to_string(d_ulp) + " > 1 at idx=" +
+                    std::to_string(i) + " (row=" + std::to_string(i / kN) +
+                    ", col=" + std::to_string(i % kN) + ") got=" +
+                    std::to_string(g) + " ref=" + std::to_string(r));
+              }
+              if (ae > 1e-4f) {
+                worst_ulp = std::max(worst_ulp, d_ulp);
+              }
+            }
+            if (ng > 1e-6 && nr > 1e-6) {
+              const double cos = dot_gr / std::sqrt(ng * nr);
+              min_cos = std::min(min_cos, cos);
+              require(cos >= 0.9999,
+                      fn + " rows=" + std::to_string(rows) +
+                          " cosine=" + std::to_string(cos) + " < 0.9999");
+            }
+            ++checks;
+          }
+        }
+      }
+    }
+  }
+
+  return {{"is_apple9_default", is_apple9_default},
+          {"default_host_gate_blocked", default_host_gate_blocked},
+          {"checks", checks},
+          {"worst_ulp", worst_ulp},
+          {"min_cosine", min_cos},
+          {"passed", true}};
+}
+
 } // namespace
 
 int main(int argc, char **argv) {
   try {
     if (argc < 2) {
-      std::cerr << "usage: omlx_m5_w4a8_nax_tests <metallib-dir>\n";
+      std::cerr << "usage: omlx_m5_w4a8_nax_tests <metallib-dir> [--apple9-bm8-only]\n";
       return 2;
     }
     const std::filesystem::path libs(argv[1]);
+    const bool apple9_bm8_only =
+        (argc >= 3 && std::string_view(argv[2]) == "--apple9-bm8-only");
     auto ctx = MetalContext::create();
     const auto &probe = ctx.capabilities().profile.probe;
     if (probe.runtime_os_major < 27 || !probe.metal4_compiler ||
@@ -5318,6 +5540,12 @@ int main(int argc, char **argv) {
                         {"reason", "Metal 4 TensorOps unavailable"}}
                        .dump(2)
                 << "\n";
+      return 0;
+    }
+
+    if (apple9_bm8_only) {
+      Json r = test_apple9_bm8_fallback_parts_lut_no_aliasing(ctx, libs);
+      std::cout << r.dump(2) << "\n";
       return 0;
     }
 
@@ -5342,6 +5570,8 @@ int main(int argc, char **argv) {
         test_p4c_concat4_bn16_t128(ctx, libs);
     report["p5b_bm8_hybrid_concat4_and_inline_fwht"] =
         test_p5b_bm8_hybrid_concat4_and_inline_fwht(ctx, libs);
+    report["apple9_bm8_fallback_parts_lut_no_aliasing"] =
+        test_apple9_bm8_fallback_parts_lut_no_aliasing(ctx, libs);
     report["wi95b_qwen4_up_mix_a8"] = test_wi95b_qwen4_up_mix_a8(ctx, libs);
     report["all_passed"] = true;
     std::cout << report.dump(2) << "\n";

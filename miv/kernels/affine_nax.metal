@@ -8493,7 +8493,22 @@ inline bfloat4 affine_zram_q8_unpack4(uint w32) {
 
 // Compile-time dead-code-eliminated Apple9 fallback for BM=8 ZRAM MIVFP4/Q8 kernels
 // (allows OMLX_M5_FORCE_NAX_APPLE10=1 & w4a8_nax_tests verification on Apple9 M4
-// with 0 extra SRAM, 0 dynamic shuffles, 0 AIR allocas, and 0 overhead on Apple10).
+// with 0 extra SRAM, 0 dynamic shuffles, 0 AIR allocas, 0 extra barriers, direct
+// read-only codebook decode on SK > 1 to avoid parts/lut aliasing, and 0 overhead on Apple10).
+inline bfloat4 affine_zram_mivfp4_unpack4_direct(
+    uint h16, float s, uint cb_gauss) {
+  float4 v;
+  #pragma clang loop unroll(disable)
+  for (uint j = 0u; j < 4u; ++j) {
+    const uint nib = (h16 >> (j * 4u)) & 0xFu;
+    const uint m = nib & 7u;
+    const uint mag = cb_gauss ? (m + ((0xB7532100u >> (m * 4u)) & 0xFu))
+                              : ((0xC8643210u >> (m * 4u)) & 0xFu);
+    const half h = as_type<half>(ushort(0x6400u | mag)) - 1024.0h;
+    v[j] = float(as_type<half>(ushort(as_type<ushort>(h) | ((nib & 8u) << 12u))));
+  }
+  return bfloat4(v * s);
+}
 template <uint BN_STORED, uint SK, bool IsQ8, bool InlineFwht>
 inline void affine_nax_bm8_apple9_fallback(
     device const bfloat *x,
@@ -8529,6 +8544,13 @@ inline void affine_nax_bm8_apple9_fallback(
   const ulong tbase = ulong(stored_tile_n) * ulong(groups);
   const ulong g_sb_stride =
       (sb_stride_n != 0u) ? ulong(sb_stride_n) : ulong(BN_STORED);
+
+  // Detect MIVFP4 codebook once before SK > 1 writes clobber the aliased
+  // smem.lut union (e2m1 unit(7)=12.0h vs gauss unit(7)=18.0h; miv_lut stays read-only).
+  uint cb_gauss = 0u;
+  if constexpr (!IsQ8 && SK > 1u) {
+    cb_gauss = (miv_lut[7u].x != half(12.0h)) ? 1u : 0u;
+  }
 
   #pragma clang loop unroll(disable)
   for (uint rr = 0u; rr < 8u; ++rr) {
@@ -8587,10 +8609,17 @@ inline void affine_nax_bm8_apple9_fallback(
                       : uint2(0u);
             const uint ms = has_w ? sb_buf[sb_idx] : 0u;
             const float ss = omlx_m5_mivfp4_super_scale_f32(ms);
-            p_dot = dot(float4(bx0), float4(affine_zram_mivfp4_unpack4(u.x, ss * float(half((ms >> 16u) & 0xFu)), miv_lut)));
-            p_dot += dot(float4(bx1), float4(affine_zram_mivfp4_unpack4(u.x >> 16u, ss * float(half((ms >> 20u) & 0xFu)), miv_lut)));
-            p_dot += dot(float4(bx2), float4(affine_zram_mivfp4_unpack4(u.y, ss * float(half((ms >> 24u) & 0xFu)), miv_lut)));
-            p_dot += dot(float4(bx3), float4(affine_zram_mivfp4_unpack4(u.y >> 16u, ss * float(half((ms >> 28u) & 0xFu)), miv_lut)));
+            if constexpr (SK > 1u) {
+              p_dot = dot(float4(bx0), float4(affine_zram_mivfp4_unpack4_direct(u.x, ss * float(half((ms >> 16u) & 0xFu)), cb_gauss)));
+              p_dot += dot(float4(bx1), float4(affine_zram_mivfp4_unpack4_direct(u.x >> 16u, ss * float(half((ms >> 20u) & 0xFu)), cb_gauss)));
+              p_dot += dot(float4(bx2), float4(affine_zram_mivfp4_unpack4_direct(u.y, ss * float(half((ms >> 24u) & 0xFu)), cb_gauss)));
+              p_dot += dot(float4(bx3), float4(affine_zram_mivfp4_unpack4_direct(u.y >> 16u, ss * float(half((ms >> 28u) & 0xFu)), cb_gauss)));
+            } else {
+              p_dot = dot(float4(bx0), float4(affine_zram_mivfp4_unpack4(u.x, ss * float(half((ms >> 16u) & 0xFu)), miv_lut)));
+              p_dot += dot(float4(bx1), float4(affine_zram_mivfp4_unpack4(u.x >> 16u, ss * float(half((ms >> 20u) & 0xFu)), miv_lut)));
+              p_dot += dot(float4(bx2), float4(affine_zram_mivfp4_unpack4(u.y, ss * float(half((ms >> 24u) & 0xFu)), miv_lut)));
+              p_dot += dot(float4(bx3), float4(affine_zram_mivfp4_unpack4(u.y >> 16u, ss * float(half((ms >> 28u) & 0xFu)), miv_lut)));
+            }
             p_dot += simd_shuffle_xor(p_dot, ushort(1u));
             p_dot += simd_shuffle_xor(p_dot, ushort(2u));
             c_val = p_dot;
