@@ -2447,29 +2447,59 @@ void qwen4_layers(Encoder &e, bool verify, bool split, U32 envelope,
   }
 }
 
-std::vector<Ref> checkpoint_recurrent_refs(U32 position) const {
-  std::vector<Ref> refs;
+struct CheckpointRecurrentEntry {
+  Ref ref{};
+  bool is_gdn_state0_f32 = false;
+};
+
+std::vector<CheckpointRecurrentEntry>
+checkpoint_recurrent_entries(U32 position) const {
+  std::vector<CheckpointRecurrentEntry> entries;
+  const U64 expected_gdn_f32_bytes =
+      (config.linear_num_value_heads > 0 && config.linear_value_head_dim > 0 &&
+       config.linear_key_head_dim > 0 &&
+       (config.linear_key_head_dim % 32) == 0)
+          ? (U64(config.linear_num_value_heads) *
+             U64(config.linear_value_head_dim) *
+             U64(config.linear_key_head_dim) * 4ULL)
+          : 0ULL;
   for (const auto &b : blocks) {
     if (!block_uses_kv_page_pool(b)) {
-      refs.push_back(b.state0);
-      refs.push_back(b.state1);
+      const bool is_f32_gdn_s0 =
+          (b.type == LayerType::linear_attention &&
+           expected_gdn_f32_bytes > 0ULL &&
+           b.state0.bytes == expected_gdn_f32_bytes);
+      entries.push_back({b.state0, is_f32_gdn_s0});
+      entries.push_back({b.state1, false});
     }
     if (b.ple)
-      refs.push_back(b.conv_state);
+      entries.push_back({b.conv_state, false});
     if (b.index_raw.buffer) {
       const U32 ratio = config.indexer_compress_ratio,
                 d = config.indexer_head_dim;
       const U32 complete = position / ratio;
-      refs.push_back({b.index_pooled.buffer, 0, U64(complete) * d * 2});
+      entries.push_back({{b.index_pooled.buffer, 0, U64(complete) * d * 2},
+                         false});
       // Unconditionally snapshot the full 64-token (16 KiB) index_raw ring so
       // non-64-aligned frontiers never hit a 64-slot ring wrap split and every
       // checkpoint shares a fixed slot layout for static UMA copy plans.
-      refs.push_back({b.index_raw.buffer, 0, b.index_raw.bytes});
+      entries.push_back({{b.index_raw.buffer, 0, b.index_raw.bytes}, false});
     }
   }
   if (ple_tokens.buffer) {
     const U32 n = std::min(position, U32(config.ngram_size - 1));
-    refs.push_back({ple_tokens.buffer, U64(position - n) * 4, U64(n) * 4});
+    entries.push_back(
+        {{ple_tokens.buffer, U64(position - n) * 4, U64(n) * 4}, false});
+  }
+  return entries;
+}
+
+std::vector<Ref> checkpoint_recurrent_refs(U32 position) const {
+  const auto entries = checkpoint_recurrent_entries(position);
+  std::vector<Ref> refs;
+  refs.reserve(entries.size());
+  for (const auto &entry : entries) {
+    refs.push_back(entry.ref);
   }
   return refs;
 }

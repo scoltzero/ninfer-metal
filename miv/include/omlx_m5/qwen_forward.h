@@ -121,6 +121,9 @@ struct QwenPrefillOptions {
   // Default false keeps standalone QwenForward tests inspecting all rows of
   // hc_hidden / trunk_hidden_buffer() 100% unchanged.
   bool allow_qwen4_last_layer_prune = false;
+  // [MODEL:Qwen4-35B-A3B] Stage 7C (opt-in): store cached GDN fp32 recurrent
+  // states as block-32 symmetric int8 + bf16 scale. Default false = exact.
+  bool cached_states_int8 = false;
 };
 
 struct QwenPrefillTelemetry {
@@ -330,6 +333,7 @@ struct QwenUmaContinuation {
   std::uint64_t slab_bytes = 0;
   std::shared_ptr<MetalBuffer> uma_slab;
   std::uint64_t accounted_bytes = 0;
+  bool cached_states_int8 = false;
 };
 
 struct QwenSharedPrefixState {
@@ -811,6 +815,7 @@ public:
   void set_next_ple_prefetch_hint(std::span<const std::uint32_t> preceding,
                                   std::span<const std::uint32_t> upcoming);
   [[nodiscard]] std::uint64_t ple_layer0_overlap_chunks() const noexcept;
+  [[nodiscard]] bool cached_states_int8_active() const noexcept;
   [[nodiscard]] std::uint32_t position() const;
   [[nodiscard]] const QwenForwardMemoryPlan &memory_plan() const;
   [[nodiscard]] const MetalBuffer &token_ids_buffer() const;

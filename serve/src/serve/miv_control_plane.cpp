@@ -502,6 +502,9 @@ void add_runtime_settings(Json &model, const StatsReport &stats) {
     model["ple_rows_read"] = stats.ple_rows_read;
     model["ple_read_bytes"] = stats.ple_read_bytes;
   }
+  if (!stats.cached_states_effective.empty()) {
+    model["cached_states_effective"] = stats.cached_states_effective;
+  }
   if (!model.contains("kv_accel_mode") && !stats.kv_accel_mode.empty() &&
       (stats.kv_arch_adapter_reported || stats.kv_accel_effective_reported ||
        stats.kv_accel_active_reported || stats.kv_accel_reason_reported ||

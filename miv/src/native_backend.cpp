@@ -3157,6 +3157,10 @@ public:
       return per_model_budget_bytes;
     }();
 
+    if (!options.cached_states.empty() && options.cached_states != "exact" &&
+        options.cached_states != "int8") {
+      throw std::invalid_argument("cached_states must be exact or int8");
+    }
     std::string effective_ple_residency = options.ple_residency;
     auto planned_weights = plan_model_materialization(
         *artifact, context,
@@ -3856,6 +3860,7 @@ public:
         .max_kv_pool_pages =
             dynamic_kv_slab_active ? max_shared_kv_pages : 0U,
         .allow_qwen4_last_layer_prune = config.is_qwen4_exp && !mtp_enabled,
+        .cached_states_int8 = (options.cached_states == "int8"),
     };
     QwenPrefillOptions secondary_prefill_opts = primary_prefill_opts;
     secondary_prefill_opts.cache_blend = false;
@@ -4196,6 +4201,9 @@ public:
     }();
     if (gdn_state_fp16) {
       execution_fields.emplace("gdn_state_dtype", "fp16");
+    }
+    if (program != nullptr && program->cached_states_int8_active()) {
+      execution_fields.emplace("cached_states", "int8");
     }
     if (enable_flash_nax_prefill) {
       execution_fields.emplace("prefill_attn", "flash_nax_v1");
@@ -18934,6 +18942,11 @@ void NativeBackend::populate_stats(StatsReport &stats) const {
       stats.ple_read_bytes += rows * table.row_bytes();
     }
   }
+  stats.cached_states_effective =
+      (ar_program_ && ar_program_->program &&
+       ar_program_->program->cached_states_int8_active())
+          ? "int8"
+          : "exact";
   stats.model_execution_kind = backend_stats_.model_execution_kind;
   stats.batch_submissions = backend_stats_.batch_submissions;
   stats.batch_rows = backend_stats_.batch_rows;

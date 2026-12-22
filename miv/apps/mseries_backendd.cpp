@@ -455,6 +455,7 @@ omlx::m5::LoadOptions load_options(const Json &value,
   result.max_concurrency = value.value("max_concurrency", is_fake ? 1 : 4);
   result.max_context = value.value("max_context", 32768);
   result.ple_residency = value.value("ple_residency", std::string("auto"));
+  result.cached_states = value.value("cached_states", std::string("exact"));
   result.kv_dtype = value.value("kv_dtype", is_fake ? "bf16" : "affine4_g128");
   result.prefill_engine = value.value("prefill_engine", "auto");
   result.prefix_cache_nvme_spill = value.value("prefix_cache_nvme_spill", result.prefix_cache_nvme_spill);
@@ -967,6 +968,7 @@ Json stats_json(const omlx::m5::StatsReport &value) {
       {"max_concurrency", value.max_concurrency},
       {"kv_dtype", value.kv_dtype},
       {"ple_residency_effective", value.ple_residency_effective},
+      {"cached_states_effective", value.cached_states_effective},
       {"ple_format", value.ple_format},
       {"ple_artifact_file", value.ple_artifact_file},
       {"ple_table_bytes", value.ple_table_bytes},
@@ -1215,6 +1217,7 @@ Json provider_contract() {
         {"max_context", 262144},
         {"kv_dtype", "affine4_g128"},
         {"ple_residency", "auto"},
+        {"cached_states", "exact"},
         {"sampling_contract", omlx::m5::kDefaultServingSamplingContract},
         {"draft_tokens", 0},
         {"prefill_linear_mode", "auto"},
@@ -1530,7 +1533,8 @@ bool base_load_options_equal(const omlx::m5::LoadOptions &a,
          a.max_context == b.max_context &&
          a.speculative.backend == b.speculative.backend &&
          a.speculative.draft_tokens == b.speculative.draft_tokens &&
-         a.ple_residency == b.ple_residency && a.kv_dtype == b.kv_dtype &&
+         a.ple_residency == b.ple_residency &&
+         a.cached_states == b.cached_states && a.kv_dtype == b.kv_dtype &&
          a.prefix_cache_nvme_spill == b.prefix_cache_nvme_spill &&
          a.prefix_cache_persist_on_shutdown == b.prefix_cache_persist_on_shutdown &&
          a.prefill_engine == b.prefill_engine &&

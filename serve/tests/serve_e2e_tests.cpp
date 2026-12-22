@@ -1832,6 +1832,54 @@ void test_multi_model_config_and_aliases(
     check(dyn_prec.ple_residency == "auto",
           "explicit ple_residency must take precedence over ssd_offload alias");
 
+    // Stage 7C: --cached-states defaults to exact, supports per-model TOML/JSON
+    // override and CLI flag, and rejects invalid values.
+    {
+      auto cs_default_cfg =
+          parse_serve_config(static_cast<int>(ple_argv.size()), ple_argv.data());
+      check(cs_default_cfg.cached_states == "exact",
+            "default cached_states must be exact");
+      const auto cs_overlay_path = tmp_dir / "app-models-cached-states.json";
+      std::ofstream(cs_overlay_path) << R"({
+        "models":[{
+          "directory":"/tmp/models/qwen",
+          "source_id":"qwen-main",
+          "engine":{"cached_states":"int8"}
+        }]
+      })";
+      auto cs_args = args;
+      cs_args.insert(cs_args.end(),
+                     {"--model-overrides", cs_overlay_path.string()});
+      std::vector<char *> cs_argv;
+      for (auto &arg : cs_args) cs_argv.push_back(arg.data());
+      const auto cs_layered = resolve_model_configs(parse_serve_config(
+          static_cast<int>(cs_argv.size()), cs_argv.data()));
+      check(cs_layered.size() == 2 &&
+                to_load_options(cs_layered[0]).cached_states == "int8" &&
+                to_load_options(cs_layered[1]).cached_states == "exact",
+            "per-model cached_states override did not stay isolated");
+      auto cs_cli_args = args;
+      cs_cli_args.insert(cs_cli_args.end(), {"--cached-states", "int8"});
+      std::vector<char *> cs_cli_argv;
+      for (auto &arg : cs_cli_args) cs_cli_argv.push_back(arg.data());
+      const auto cs_cli_layered = resolve_model_configs(parse_serve_config(
+          static_cast<int>(cs_cli_argv.size()), cs_cli_argv.data()));
+      check(to_load_options(cs_cli_layered[0]).cached_states == "int8",
+            "CLI --cached-states int8 did not propagate to LoadOptions");
+      bool bad_cs_rejected = false;
+      try {
+        auto bad_args = args;
+        bad_args.insert(bad_args.end(), {"--cached-states", "fp8"});
+        std::vector<char *> bad_argv;
+        for (auto &arg : bad_args) bad_argv.push_back(arg.data());
+        static_cast<void>(parse_serve_config(
+            static_cast<int>(bad_argv.size()), bad_argv.data()));
+      } catch (const std::invalid_argument &) {
+        bad_cs_rejected = true;
+      }
+      check(bad_cs_rejected, "invalid --cached-states value must be rejected");
+    }
+
     // Companion mtp.miv auto-discovery when spec_backend is explicitly "mtp"
     // (must resolve sibling mtp.miv without explicit mtp_artifact override, and
     // must NOT attach when spec_backend is "none").

@@ -439,6 +439,8 @@ struct LoadOptions {
   SpeculativeOptions speculative;
   std::string kv_dtype = "bf16";
   std::string ple_residency = "auto";
+  // [MODEL:Qwen4-35B-A3B] Stage 7C (opt-in): "exact" (default) | "int8".
+  std::string cached_states = "exact";
   std::string prefill_engine = "auto";
   PrefillLinearMode prefill_linear_mode = PrefillLinearMode::BFloat16;
   PrefillAttentionMode prefill_attention_mode = PrefillAttentionMode::ExactNax;
@@ -803,6 +805,7 @@ struct StatsReport {
   std::int32_t max_concurrency = 0;
   std::string kv_dtype;
   std::string ple_residency_effective;
+  std::string cached_states_effective;
   std::string ple_format;
   std::string ple_artifact_file;
   std::uint64_t ple_table_bytes = 0, ple_resident_bytes = 0, ple_rows_read = 0,

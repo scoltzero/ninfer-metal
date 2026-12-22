@@ -384,6 +384,55 @@ bool q4_s10_idle_scratch_release_disabled() noexcept {
   return env != nullptr && std::string_view(env) == "1";
 }
 
+// [MODEL:Qwen4-35B-A3B] Stage 7C (opt-in --cached-states int8): rollback toggle
+// and model gate. Default is always exact.
+bool q4_s10_cached_states_int8_disabled() noexcept {
+  const char *env =
+      std::getenv("OMLX_M5_DISABLE_Q4_S10_CACHED_STATES_INT8");
+  return env != nullptr && std::string_view(env) == "1";
+}
+
+bool q4_s10_stage7c_force_for_test() noexcept {
+  const char *env = std::getenv("OMLX_M5_Q4_S10_STAGE7C_FORCE_FOR_TEST");
+  return env != nullptr && std::string_view(env) == "1";
+}
+
+bool is_q4_s10_stage7c_model(const QwenModelConfig &c) noexcept {
+  if (!c.is_qwen4_exp || c.linear_attention_layers() <= 0 ||
+      c.linear_key_head_dim <= 0 || (c.linear_key_head_dim % 32) != 0) {
+    return false;
+  }
+  return (c.hidden_size == 2048 && c.num_experts == 256) ||
+         q4_s10_stage7c_force_for_test();
+}
+
+constexpr U64 gdn_state_i8_packed_bytes(U64 f32_bytes) noexcept {
+  const U64 n = f32_bytes / 4ULL;
+  return n + (n / 32ULL) * 2ULL;
+}
+
+void dequantize_gdn_state_i8_to_f32_cpu(std::span<const std::byte> src,
+                                        float *dst, U64 num_elements) {
+  const U64 need = gdn_state_i8_packed_bytes(num_elements * 4ULL);
+  if ((num_elements % 32ULL) != 0ULL || src.size() < need || dst == nullptr) {
+    throw std::invalid_argument(
+        "Qwen int8 GDN cached state blob geometry mismatch");
+  }
+  const auto *codes = reinterpret_cast<const std::int8_t *>(src.data());
+  const auto *scales =
+      reinterpret_cast<const std::uint16_t *>(src.data() + num_elements);
+  const U64 num_blocks = num_elements / 32ULL;
+  for (U64 b = 0ULL; b < num_blocks; ++b) {
+    const std::uint32_t f32_bits = std::uint32_t(scales[b]) << 16U;
+    float scale = 0.0F;
+    std::memcpy(&scale, &f32_bits, sizeof(scale));
+    const U64 base = b * 32ULL;
+    for (U64 k = 0ULL; k < 32ULL; ++k) {
+      dst[base + k] = static_cast<float>(codes[base + k]) * scale;
+    }
+  }
+}
+
 } // namespace
 
 struct Q5High1Cache::Impl {
@@ -1400,6 +1449,18 @@ public:
     }
     if (embedding.name.empty() || final_norm.name.empty() || head.name.empty())
       throw std::invalid_argument("Qwen global parameters missing");
+    if (prefill_options_.cached_states_int8 &&
+        !q4_s10_cached_states_int8_disabled() &&
+        is_q4_s10_stage7c_model(c)) {
+      bool any_f32_gdn = false;
+      for (const auto &entry : checkpoint_recurrent_entries(0U)) {
+        if (entry.is_gdn_state0_f32) {
+          any_f32_gdn = true;
+          break;
+        }
+      }
+      cached_states_int8_active_ = any_f32_gdn;
+    }
     if (merged_lora_ != nullptr &&
         !merged_lora_->views_by_object_id.empty()) {
       if (const auto it =
@@ -2669,6 +2730,9 @@ public:
     if (kv_format_ != KvStorageFormat::BFloat16) {
       base_fields.emplace("kv_dtype",
                           std::string(kv_storage_format_name(kv_format_)));
+    }
+    if (cached_states_int8_active_) {
+      base_fields.emplace("cached_states", "int8");
     }
     if (flash_nax_prefill_ && this->config.hidden_size >= 1024) {
       base_fields.emplace("prefill_attn", "flash_nax_v1");
@@ -12039,6 +12103,7 @@ public:
              ? ".q4g40"
              : "") +
         (detail::forward::q4_s10_moe_par64_disabled() ? ".q4mp64b0" : "") +
+        (cached_states_int8_active_ ? ".q4cs_i8" : "") +
         (mla_paged_active_ ? ".mlap1" : "") +
         (gdn_chunk_nax_enabled_
              ? ".gdnck2m" + std::to_string(gdn_chunk_nax_min_tokens())
@@ -23717,6 +23782,7 @@ public:
   bool strict_two_pass_attn_ = false;
   bool flash_nax_prefill_ = false;
   bool affine4_nax_eligible_ = false;
+  bool cached_states_int8_active_ = false;
   Ref attention_positions;
   Ref active_kv_positions;
   bool tree_verify_eligible_ = false;
@@ -24525,6 +24591,8 @@ public:
   struct UmaGdnCopyBucket {
     U32 max_position = 0U;
     std::optional<MetalCommandPlan> plan;
+    std::optional<MetalCommandPlan> pack_int8_plan;
+    std::optional<MetalCommandPlan> unpack_int8_plan;
   };
   mutable std::shared_ptr<UmaCheckpointPool> uma_ckpt_pool_;
   std::array<UmaGdnCopyBucket, 4> uma_gdn_copy_buckets_{};
@@ -24573,6 +24641,22 @@ public:
          .variant = "fixed-qwen",
          .support_indirect_command_buffers =
              context.capabilities().profile.compute_icb_eligible}));
+    if (cached_states_int8_active_) {
+      static_cast<void>(context.warmup_pipeline(
+          {.key = "qwen.forward.omlx_m5_forward_gdn_state_quantize_f32_i8",
+           .library_key = lib_key,
+           .function_name = "omlx_m5_forward_gdn_state_quantize_f32_i8",
+           .variant = "fixed-qwen",
+           .support_indirect_command_buffers =
+               context.capabilities().profile.compute_icb_eligible}));
+      static_cast<void>(context.warmup_pipeline(
+          {.key = "qwen.forward.omlx_m5_forward_gdn_state_dequantize_i8_f32",
+           .library_key = lib_key,
+           .function_name = "omlx_m5_forward_gdn_state_dequantize_i8_f32",
+           .variant = "fixed-qwen",
+           .support_indirect_command_buffers =
+               context.capabilities().profile.compute_icb_eligible}));
+    }
 
     if (!sample_refs.empty()) {
       const U64 param_raw = U64(sample_refs.size()) * 4ULL;
@@ -24633,6 +24717,60 @@ public:
         uma_gdn_copy_buckets_[b_i].max_position = b_pos;
         uma_gdn_copy_buckets_[b_i].plan =
             context.prepare_command_plan(std::move(desc));
+
+        if (cached_states_int8_active_) {
+          const auto b_entries = checkpoint_recurrent_entries(b_pos);
+          auto make_i8_plan = [&](bool pack) {
+            MetalCommandPlanDescriptor idesc;
+            idesc.key = (pack ? "qwen.uma.gdn_pack_i8." : "qwen.uma.gdn_unpack_i8.") +
+                        std::to_string(owner_id) + ".b" + std::to_string(b_pos);
+            idesc.icb_qualified = false;
+            idesc.dispatches.reserve(b_entries.size());
+            for (std::size_t i = 0; i < b_entries.size(); ++i) {
+              const auto &entry = b_entries[i];
+              const U64 max_sz = entry.ref.bytes;
+              if (max_sz > UINT32_MAX) {
+                throw std::overflow_error(
+                    "Qwen UMA recurrent state buffer exceeds 4GiB copy limit");
+              }
+              MetalDispatchDescriptor d;
+              if (entry.is_gdn_state0_f32) {
+                const U64 num_elems = max_sz / 4ULL;
+                const U64 grid_w = std::max<U64>(1ULL, num_elems / 16ULL);
+                d.pipeline_key =
+                    pack ? "qwen.forward.omlx_m5_forward_gdn_state_quantize_f32_i8"
+                         : "qwen.forward.omlx_m5_forward_gdn_state_dequantize_i8_f32";
+                d.kind = MetalDispatchKind::threads;
+                d.barrier_before = false;
+                d.grid = {.width = grid_w, .height = 1, .depth = 1};
+                d.threads_per_threadgroup = {.width = 256, .height = 1, .depth = 1};
+              } else {
+                const U64 grid_w = std::max<U64>(1ULL, (max_sz + 15ULL) / 16ULL);
+                d.pipeline_key = "qwen.forward.omlx_m5_forward_copy_bytes";
+                d.kind = MetalDispatchKind::threads;
+                d.barrier_before = false;
+                d.grid = {.width = grid_w, .height = 1, .depth = 1};
+                d.threads_per_threadgroup = {.width = 256, .height = 1, .depth = 1};
+              }
+              const U64 min_b = entry.is_gdn_state0_f32 ? 4ULL : 1ULL;
+              d.resources = {
+                  {.argument_index = 0,
+                   .resource_slot = U32(2 * i),
+                   .minimum_bytes = min_b},
+                  {.argument_index = 1,
+                   .resource_slot = U32(2 * i + 1),
+                   .minimum_bytes = min_b},
+              };
+              d.dynamic_arguments = {{.argument_index = 2,
+                                      .parameter_offset = U32(i * 4U),
+                                      .minimum_bytes = 4}};
+              idesc.dispatches.push_back(std::move(d));
+            }
+            return context.prepare_command_plan(std::move(idesc));
+          };
+          uma_gdn_copy_buckets_[b_i].pack_int8_plan = make_i8_plan(true);
+          uma_gdn_copy_buckets_[b_i].unpack_int8_plan = make_i8_plan(false);
+        }
       }
       uma_gdn_copy_bucket_count_ = bucket_caps.size();
     }
@@ -25675,6 +25813,9 @@ void QwenForward::set_next_ple_prefetch_hint(std::span<const U32> preceding,
 }
 std::uint64_t QwenForward::ple_layer0_overlap_chunks() const noexcept {
   return impl_->ple_layer0_overlap_chunks_;
+}
+bool QwenForward::cached_states_int8_active() const noexcept {
+  return impl_->cached_states_int8_active_;
 }
 U32 QwenForward::position() const { return impl_->next_position; }
 U32 QwenForward::ar_virtual_position() const noexcept {
@@ -27672,8 +27813,11 @@ std::string_view QwenForward::execution_identity() const {
 U64 QwenForward::non_kv_checkpoint_bytes() const {
   const auto &p = *impl_;
   U64 bytes = p.execution_identity.size() + 64;
-  for (auto ref : p.checkpoint_recurrent_refs(p.next_position))
-    bytes += ref.bytes;
+  for (const auto &entry : p.checkpoint_recurrent_entries(p.next_position)) {
+    bytes += (p.cached_states_int8_active_ && entry.is_gdn_state0_f32)
+                 ? gdn_state_i8_packed_bytes(entry.ref.bytes)
+                 : entry.ref.bytes;
+  }
   if (p.feature_history.buffer && p.feature_ring_rows_) {
     const U32 rows = std::min<U32>(p.next_position, p.feature_ring_rows_);
     bytes += U64(rows) * p.feature_layers.size() * p.h * 2;
@@ -27986,6 +28130,8 @@ constexpr U64 align_uma_slice_256(U64 bytes) noexcept {
 struct UmaSlabLayout {
   std::vector<Ref> gdn_refs;
   std::vector<U64> gdn_slab_offsets;
+  std::vector<U64> gdn_slab_slice_bytes;
+  std::vector<bool> gdn_is_int8;
   U64 recurrent_bytes = 0;
   U64 feature_bytes = 0;
   U64 feature_slab_offset = 0;
@@ -27993,16 +28139,24 @@ struct UmaSlabLayout {
 };
 
 template <class ImplType>
-UmaSlabLayout compute_uma_slab_layout(const ImplType &p, U32 position) {
+UmaSlabLayout compute_uma_slab_layout(const ImplType &p, U32 position,
+                                      bool use_int8 = false) {
   UmaSlabLayout layout;
   layout.gdn_refs.reserve(p.blocks.size() * 2);
   layout.gdn_slab_offsets.reserve(p.blocks.size() * 2);
+  layout.gdn_slab_slice_bytes.reserve(p.blocks.size() * 2);
+  layout.gdn_is_int8.reserve(p.blocks.size() * 2);
   U64 cursor = 0;
-  for (const auto ref : p.checkpoint_recurrent_refs(position)) {
-    layout.gdn_refs.push_back(ref);
+  for (const auto &entry : p.checkpoint_recurrent_entries(position)) {
+    const bool quant = use_int8 && entry.is_gdn_state0_f32;
+    const U64 slice_bytes =
+        quant ? gdn_state_i8_packed_bytes(entry.ref.bytes) : entry.ref.bytes;
+    layout.gdn_refs.push_back(entry.ref);
     layout.gdn_slab_offsets.push_back(cursor);
-    layout.recurrent_bytes += ref.bytes;
-    cursor += align_uma_slice_256(ref.bytes);
+    layout.gdn_slab_slice_bytes.push_back(slice_bytes);
+    layout.gdn_is_int8.push_back(quant);
+    layout.recurrent_bytes += slice_bytes;
+    cursor += align_uma_slice_256(slice_bytes);
   }
   const U32 feat_rows =
       (p.feature_history.buffer && p.feature_ring_rows_)
@@ -28028,7 +28182,7 @@ void execute_uma_slab_copy(const ImplType &p, const UmaSlabLayout &layout,
                            const MetalBuffer &slab, bool pack_to_slab,
                            U32 position,
                            std::shared_ptr<MetalBuffer> keepalive = nullptr,
-                           bool async_submit = false) {
+                           bool async_submit = false, bool use_int8 = false) {
   if (layout.gdn_refs.empty() && layout.feature_bytes == 0ULL)
     return;
   if (layout.total_slab_bytes > slab.size())
@@ -28040,19 +28194,24 @@ void execute_uma_slab_copy(const ImplType &p, const UmaSlabLayout &layout,
   invocations.reserve(2);
 
   if (!layout.gdn_refs.empty()) {
+    const auto pick_bucket_plan = [&](const auto &bucket) -> const MetalCommandPlan * {
+      const auto &opt =
+          use_int8 ? (pack_to_slab ? bucket.pack_int8_plan
+                                   : bucket.unpack_int8_plan)
+                   : bucket.plan;
+      return opt.has_value() ? &*opt : nullptr;
+    };
     const MetalCommandPlan *selected_plan = nullptr;
     for (std::size_t b_i = 0; b_i < p.uma_gdn_copy_bucket_count_; ++b_i) {
-      if (position <= p.uma_gdn_copy_buckets_[b_i].max_position &&
-          p.uma_gdn_copy_buckets_[b_i].plan.has_value()) {
-        selected_plan = &*p.uma_gdn_copy_buckets_[b_i].plan;
-        break;
+      if (position <= p.uma_gdn_copy_buckets_[b_i].max_position) {
+        selected_plan = pick_bucket_plan(p.uma_gdn_copy_buckets_[b_i]);
+        if (selected_plan != nullptr)
+          break;
       }
     }
-    if (!selected_plan && p.uma_gdn_copy_bucket_count_ > 0U &&
-        p.uma_gdn_copy_buckets_[p.uma_gdn_copy_bucket_count_ - 1U]
-            .plan.has_value()) {
-      selected_plan =
-          &*p.uma_gdn_copy_buckets_[p.uma_gdn_copy_bucket_count_ - 1U].plan;
+    if (!selected_plan && p.uma_gdn_copy_bucket_count_ > 0U) {
+      selected_plan = pick_bucket_plan(
+          p.uma_gdn_copy_buckets_[p.uma_gdn_copy_bucket_count_ - 1U]);
     }
     if (!selected_plan || !p.uma_gdn_copy_params_.has_value()) {
       throw std::logic_error("Qwen static UMA GDN copy plan uninitialized");
@@ -28067,7 +28226,9 @@ void execute_uma_slab_copy(const ImplType &p, const UmaSlabLayout &layout,
         throw std::overflow_error(
             "Qwen UMA recurrent state buffer exceeds 4GiB copy limit");
       }
-      counts[i] = U32(ref.bytes);
+      const bool is_i8 =
+          use_int8 && i < layout.gdn_is_int8.size() && layout.gdn_is_int8[i];
+      counts[i] = is_i8 ? U32(ref.bytes / 4ULL) : U32(ref.bytes);
       const U64 safe_ref_off =
           (ref.bytes == 0ULL && ref.offset >= ref.buffer->size()) ? 0ULL
                                                                   : ref.offset;
@@ -28338,7 +28499,8 @@ QwenUmaContinuation QwenForward::checkpoint_uma() const {
     throw std::logic_error("Qwen checkpoint requires committed prefill");
   const_cast<Impl *>(impl_.get())->flush_deferred_gdn_tree_state_impl();
   const_cast<Impl *>(impl_.get())->materialize_all_sparse_cold_kv();
-  const auto layout = compute_uma_slab_layout(p, p.next_position);
+  const bool use_int8 = p.cached_states_int8_active_;
+  const auto layout = compute_uma_slab_layout(p, p.next_position, use_int8);
   auto pool = p.uma_pool_shared();
   UmaCheckpointPhaseTrace trace(p.owner_id, p.next_position,
                                 layout.total_slab_bytes);
@@ -28355,18 +28517,22 @@ QwenUmaContinuation QwenForward::checkpoint_uma() const {
   snapshot.feature_bytes = layout.feature_bytes;
   snapshot.slab_bytes = layout.total_slab_bytes;
   snapshot.accounted_bytes = non_kv_checkpoint_bytes();
+  snapshot.cached_states_int8 = use_int8;
   trace.finish("checkpoint_metadata");
 
   if (layout.total_slab_bytes > 0ULL) {
     // Align variable-size UMA slabs (DFlash2 feature_history or Qwen4 QSA
     // index_pooled) to a coarse 16 MiB quantum on real models (64 KiB on tiny
     // fixtures) so monotonic multi-turn growth recycles slabs without per-turn
-    // reallocations.
+    // reallocations. For opt-in int8 cached states, cap small slabs at 1 MiB
+    // quantum so compression savings are not eroded by rounding waste.
     const U64 large_quantum =
-        (!q4_s10_6d_trim_ckpt_fh_disabled() &&
-         layout.total_slab_bytes <= (128ULL << 20))
-            ? (4ULL << 20)
-            : (16ULL << 20);
+        (use_int8 && layout.total_slab_bytes <= (64ULL << 20))
+            ? (1ULL << 20)
+            : ((!q4_s10_6d_trim_ckpt_fh_disabled() &&
+                layout.total_slab_bytes <= (128ULL << 20))
+                   ? (4ULL << 20)
+                   : (16ULL << 20));
     const U64 slab_quantum =
         (layout.feature_bytes == 0ULL && !p.config.is_qwen4_exp)
             ? 4096ULL
@@ -28377,7 +28543,7 @@ QwenUmaContinuation QwenForward::checkpoint_uma() const {
     try {
       execute_uma_slab_copy(p, layout, *snapshot.uma_slab, true,
                             snapshot.position, snapshot.uma_slab,
-                            /*async_submit=*/true);
+                            /*async_submit=*/true, use_int8);
     } catch (...) {
       p.drain_pending_uma_copy();
       pool->recycle(std::move(snapshot.uma_slab));
@@ -28429,11 +28595,13 @@ void QwenForward::restore_uma(const QwenUmaContinuation &snapshot,
       snapshot.execution_identity != p.execution_identity ||
       snapshot.uma_epoch_id == 0ULL ||
       !p.uma_live_epochs_.contains(snapshot.uma_epoch_id) ||
+      snapshot.cached_states_int8 != p.cached_states_int8_active_ ||
       !snapshot.position || snapshot.position > p.max_context ||
       bool(snapshot.kv_lease) != bool(p.page_pool))
     throw std::invalid_argument(
         "Qwen UMA continuation identity/epoch/frontier invalid");
-  const auto layout = compute_uma_slab_layout(p, snapshot.position);
+  const bool use_int8 = p.cached_states_int8_active_;
+  const auto layout = compute_uma_slab_layout(p, snapshot.position, use_int8);
   if (snapshot.recurrent_bytes != layout.recurrent_bytes ||
       snapshot.feature_bytes != layout.feature_bytes ||
       snapshot.slab_bytes != layout.total_slab_bytes)
@@ -28455,7 +28623,7 @@ void QwenForward::restore_uma(const QwenUmaContinuation &snapshot,
     if (layout.total_slab_bytes > 0ULL)
       execute_uma_slab_copy(p, layout, *snapshot.uma_slab, false,
                             snapshot.position, snapshot.uma_slab,
-                            /*async_submit=*/true);
+                            /*async_submit=*/true, use_int8);
     p.ar_in_flight_count_ = 0U;
     p.ar_pipe_cursor_ = 0U;
     p.prefill_in_flight_count_ = 0U;
@@ -28494,11 +28662,13 @@ void QwenForward::restore_shared_uma(const QwenUmaContinuation &snapshot,
       p.shared_contract_identity != src.shared_contract_identity ||
       snapshot.uma_epoch_id == 0ULL ||
       !src.uma_live_epochs_.contains(snapshot.uma_epoch_id) ||
+      snapshot.cached_states_int8 != p.cached_states_int8_active_ ||
       !snapshot.position || snapshot.position > p.max_context ||
       bool(snapshot.kv_lease) != bool(p.page_pool))
     throw std::invalid_argument(
         "Qwen UMA cross-slot continuation identity/epoch invalid");
-  const auto layout = compute_uma_slab_layout(p, snapshot.position);
+  const bool use_int8 = p.cached_states_int8_active_;
+  const auto layout = compute_uma_slab_layout(p, snapshot.position, use_int8);
   if (snapshot.recurrent_bytes != layout.recurrent_bytes ||
       snapshot.feature_bytes != layout.feature_bytes ||
       snapshot.slab_bytes != layout.total_slab_bytes)
@@ -28643,7 +28813,7 @@ void QwenForward::restore_shared_uma(const QwenUmaContinuation &snapshot,
     if (layout.total_slab_bytes > 0ULL)
       execute_uma_slab_copy(p, layout, *snapshot.uma_slab, false,
                             snapshot.position, snapshot.uma_slab,
-                            /*async_submit=*/true);
+                            /*async_submit=*/true, use_int8);
     p.ar_in_flight_count_ = 0U;
     p.ar_pipe_cursor_ = 0U;
     p.prefill_in_flight_count_ = 0U;
@@ -28702,6 +28872,7 @@ void QwenForward::release_uma(QwenUmaContinuation &snapshot) {
   snapshot.feature_bytes = 0;
   snapshot.slab_bytes = 0;
   snapshot.accounted_bytes = 0;
+  snapshot.cached_states_int8 = false;
   trace.finish("retire_metadata");
 }
 
@@ -30985,6 +31156,63 @@ std::span<const float> QwenForward::qsa_logical_page_scores() const noexcept {
   return impl_->qsa_last_logical_page_scores_;
 }
 
+namespace {
+
+template <class ImplType>
+void restore_uma_slab_from_host_blob(ImplType &p, const UmaSlabLayout &layout,
+                                     std::span<const std::byte> uma_slab_blob) {
+  if (layout.total_slab_bytes == 0ULL) {
+    return;
+  }
+  std::vector<std::size_t> i8_indices;
+  for (std::size_t i = 0; i < layout.gdn_refs.size(); ++i) {
+    const auto &ref = layout.gdn_refs[i];
+    const U64 off = layout.gdn_slab_offsets[i];
+    const U64 slice_bytes = layout.gdn_slab_slice_bytes[i];
+    if (layout.gdn_is_int8[i]) {
+      i8_indices.push_back(i);
+    } else {
+      const_cast<MetalBuffer *>(ref.buffer)
+          ->write(uma_slab_blob.subspan(off, slice_bytes), ref.offset);
+    }
+  }
+  if (!i8_indices.empty()) {
+    const auto dequant_one = [&](std::size_t idx_pos) {
+      const std::size_t i = i8_indices[idx_pos];
+      const auto &ref = layout.gdn_refs[i];
+      const U64 off = layout.gdn_slab_offsets[i];
+      const U64 slice_bytes = layout.gdn_slab_slice_bytes[i];
+      auto dst_view =
+          const_cast<MetalBuffer *>(ref.buffer)->mutable_view(ref.offset,
+                                                              ref.bytes);
+      dequantize_gdn_state_i8_to_f32_cpu(
+          uma_slab_blob.subspan(off, slice_bytes),
+          reinterpret_cast<float *>(dst_view.data()), ref.bytes / 4ULL);
+    };
+#if defined(__APPLE__)
+    if (i8_indices.size() >= 2U) {
+      const auto &fn = dequant_one;
+      dispatch_apply(i8_indices.size(),
+                     dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0),
+                     ^(std::size_t k) { fn(k); });
+    } else
+#endif
+    {
+      for (std::size_t k = 0; k < i8_indices.size(); ++k) {
+        dequant_one(k);
+      }
+    }
+  }
+  if (layout.feature_bytes > 0ULL && p.feature_history.buffer != nullptr) {
+    const_cast<MetalBuffer *>(p.feature_history.buffer)
+        ->write(uma_slab_blob.subspan(layout.feature_slab_offset,
+                                      layout.feature_bytes),
+                p.feature_history.offset);
+  }
+}
+
+} // namespace
+
 void QwenForward::restore_from_cold_session_blobs(
     U32 logical_position, U32 active_kv_tokens, U32 kv_page_count,
     U64 kv_page_bytes_in, std::span<const std::byte> kv_pages_blob,
@@ -31000,7 +31228,8 @@ void QwenForward::restore_from_cold_session_blobs(
       active_kv_tokens == 0U || active_kv_tokens > logical_position) {
     throw std::invalid_argument("Qwen cold session frontier invalid");
   }
-  const auto layout = compute_uma_slab_layout(p, logical_position);
+  const auto layout = compute_uma_slab_layout(p, logical_position,
+                                              p.cached_states_int8_active_);
   if (layout.total_slab_bytes != uma_slab_blob.size()) {
     throw std::invalid_argument("Qwen cold session UMA slab size mismatch");
   }
@@ -31067,20 +31296,7 @@ void QwenForward::restore_from_cold_session_blobs(
       guard.release_all = false;
     }
 
-    if (layout.total_slab_bytes > 0ULL) {
-      for (std::size_t i = 0; i < layout.gdn_refs.size(); ++i) {
-        const auto &ref = layout.gdn_refs[i];
-        const U64 off = layout.gdn_slab_offsets[i];
-        const_cast<MetalBuffer *>(ref.buffer)
-            ->write(uma_slab_blob.subspan(off, ref.bytes), ref.offset);
-      }
-      if (layout.feature_bytes > 0ULL && p.feature_history.buffer != nullptr) {
-        const_cast<MetalBuffer *>(p.feature_history.buffer)
-            ->write(uma_slab_blob.subspan(layout.feature_slab_offset,
-                                          layout.feature_bytes),
-                    p.feature_history.offset);
-      }
-    }
+    restore_uma_slab_from_host_blob(p, layout, uma_slab_blob);
 
     if (p.kv_page_scores_.buffer != nullptr) {
       const_cast<MetalBuffer *>(p.kv_page_scores_.buffer)->zero();
@@ -31227,7 +31443,8 @@ void QwenForward::restore_from_cold_session_blobs_layer_major(
       active_kv_tokens == 0U || active_kv_tokens > logical_position) {
     throw std::invalid_argument("Qwen cold session frontier invalid");
   }
-  const auto layout = compute_uma_slab_layout(p, logical_position);
+  const auto layout = compute_uma_slab_layout(p, logical_position,
+                                              p.cached_states_int8_active_);
   if (layout.total_slab_bytes != uma_slab_blob.size()) {
     throw std::invalid_argument("Qwen cold session UMA slab size mismatch");
   }
@@ -31325,20 +31542,7 @@ void QwenForward::restore_from_cold_session_blobs_layer_major(
     }
     guard.release_all = false;
 
-    if (layout.total_slab_bytes > 0ULL) {
-      for (std::size_t i = 0; i < layout.gdn_refs.size(); ++i) {
-        const auto &ref = layout.gdn_refs[i];
-        const U64 off = layout.gdn_slab_offsets[i];
-        const_cast<MetalBuffer *>(ref.buffer)
-            ->write(uma_slab_blob.subspan(off, ref.bytes), ref.offset);
-      }
-      if (layout.feature_bytes > 0ULL && p.feature_history.buffer != nullptr) {
-        const_cast<MetalBuffer *>(p.feature_history.buffer)
-            ->write(uma_slab_blob.subspan(layout.feature_slab_offset,
-                                          layout.feature_bytes),
-                    p.feature_history.offset);
-      }
-    }
+    restore_uma_slab_from_host_blob(p, layout, uma_slab_blob);
 
     if (p.kv_page_scores_.buffer != nullptr) {
       const_cast<MetalBuffer *>(p.kv_page_scores_.buffer)->zero();
@@ -31378,7 +31582,8 @@ void QwenForward::restore_from_sparse_cold_session(
       logical_position == 0U || logical_position > p.max_context) {
     throw std::invalid_argument("Qwen sparse cold session contract invalid");
   }
-  const auto layout = compute_uma_slab_layout(p, logical_position);
+  const auto layout = compute_uma_slab_layout(p, logical_position,
+                                              p.cached_states_int8_active_);
   if (layout.total_slab_bytes != uma_slab_blob.size()) {
     throw std::invalid_argument(
         "Qwen sparse cold session UMA slab size mismatch");
@@ -31432,20 +31637,7 @@ void QwenForward::restore_from_sparse_cold_session(
     }
     guard.release_all = false;
 
-    if (layout.total_slab_bytes > 0ULL) {
-      for (std::size_t i = 0; i < layout.gdn_refs.size(); ++i) {
-        const auto &ref = layout.gdn_refs[i];
-        const U64 off = layout.gdn_slab_offsets[i];
-        const_cast<MetalBuffer *>(ref.buffer)
-            ->write(uma_slab_blob.subspan(off, ref.bytes), ref.offset);
-      }
-      if (layout.feature_bytes > 0ULL && p.feature_history.buffer != nullptr) {
-        const_cast<MetalBuffer *>(p.feature_history.buffer)
-            ->write(uma_slab_blob.subspan(layout.feature_slab_offset,
-                                          layout.feature_bytes),
-                    p.feature_history.offset);
-      }
-    }
+    restore_uma_slab_from_host_blob(p, layout, uma_slab_blob);
 
     Impl::SparseColdKvState st;
     st.reader = std::move(reader);

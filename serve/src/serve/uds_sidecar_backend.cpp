@@ -716,6 +716,7 @@ struct UdsSidecarBackend::Impl {
         {"max_context", lo.max_context},
         {"kv_dtype", lo.kv_dtype},
         {"ple_residency", lo.ple_residency},
+        {"cached_states", lo.cached_states},
         {"prefix_cache_nvme_spill", lo.prefix_cache_nvme_spill},
         {"prefix_cache_persist_on_shutdown", lo.prefix_cache_persist_on_shutdown},
         {"prefill_engine", lo.prefill_engine},
@@ -1296,6 +1297,8 @@ StatsReport UdsSidecarBackend::stats() const {
   }
   st.ple_residency_effective =
       res.value("ple_residency_effective", std::string{});
+  st.cached_states_effective =
+      res.value("cached_states_effective", std::string{});
   st.ple_format = res.value("ple_format", std::string{});
   st.ple_artifact_file = res.value("ple_artifact_file", std::string{});
   st.ple_table_bytes = res.value("ple_table_bytes", uint64_t{});

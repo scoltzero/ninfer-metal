@@ -803,6 +803,9 @@ void validate_sidecar_override(const SidecarModelOverride &ov,
   if (ov.ple_residency && *ov.ple_residency != "auto" &&
       *ov.ple_residency != "resident" && *ov.ple_residency != "mmap")
     throw std::invalid_argument("ple_residency must be auto, resident or mmap");
+  if (ov.cached_states && *ov.cached_states != "exact" &&
+      *ov.cached_states != "int8")
+    throw std::invalid_argument("cached_states must be exact or int8");
   if (ov.kv_dtype.has_value() && *ov.kv_dtype != "bf16" &&
       *ov.kv_dtype != "affine4_g128") {
     throw std::invalid_argument("--kv-dtype must be bf16 or affine4_g128");
@@ -887,6 +890,8 @@ void validate_model_config(const ModelServeConfig &model_cfg) {
       model_cfg.ple_residency != "resident" &&
       model_cfg.ple_residency != "mmap")
     throw std::invalid_argument("ple_residency must be auto, resident or mmap");
+  if (model_cfg.cached_states != "exact" && model_cfg.cached_states != "int8")
+    throw std::invalid_argument("cached_states must be exact or int8");
   if (model_cfg.kv_dtype != "bf16" && model_cfg.kv_dtype != "affine4_g128") {
     throw std::invalid_argument("--kv-dtype must be bf16 or affine4_g128");
   }
@@ -965,6 +970,8 @@ void validate_serve_config(const ServeConfig &config) {
   if (config.ple_residency != "auto" && config.ple_residency != "resident" &&
       config.ple_residency != "mmap")
     throw std::invalid_argument("ple_residency must be auto, resident or mmap");
+  if (config.cached_states != "exact" && config.cached_states != "int8")
+    throw std::invalid_argument("cached_states must be exact or int8");
   if (config.kv_dtype != "bf16" && config.kv_dtype != "affine4_g128") {
     throw std::invalid_argument("--kv-dtype must be bf16 or affine4_g128");
   }
@@ -1178,6 +1185,9 @@ void apply_model_override(ModelServeConfig &m, const ServeConfig &config,
   if (ov->ple_residency &&
       !(respect_cli_overrides && config.cli_ple_residency_override))
     m.ple_residency = *ov->ple_residency;
+  if (ov->cached_states &&
+      !(respect_cli_overrides && config.cli_cached_states_override))
+    m.cached_states = *ov->cached_states;
   if (ov->kv_dtype.has_value() &&
       !(respect_cli_overrides && config.cli_kv_dtype_override)) {
     m.kv_dtype = *ov->kv_dtype;
@@ -1441,6 +1451,7 @@ ModelServeConfig default_model_from_serve_config(const ServeConfig &config,
   m.max_context = config.max_context;
   m.kv_dtype = config.kv_dtype;
   m.ple_residency = config.ple_residency;
+  m.cached_states = config.cached_states;
   m.prefill_engine = config.prefill_engine;
   m.prefill_linear_mode = config.prefill_linear_mode;
   m.prefill_attention_mode = config.prefill_attention_mode;
@@ -2070,6 +2081,9 @@ SidecarModelOverride parse_sidecar_model_override(const toml::table &entry,
     ov.max_context = static_cast<std::int32_t>(*v);
   }
   ov.ple_residency = read_toml_optional_string(entry, "ple_residency");
+  if (const auto v = read_toml_optional_string(entry, "cached_states")) {
+    ov.cached_states = *v;
+  }
   if (!ov.ple_residency.has_value()) {
     std::optional<bool> ssd_offload;
     read_toml_optional_bool_or_on_off(entry, "ple_ssd_offload", ssd_offload);
@@ -2977,6 +2991,8 @@ void apply_serve_toml_table(const toml::table &tbl, ServeConfig &config,
     }
     if (const auto v = (*engine)["ple_residency"].value<std::string>())
       config.ple_residency = *v;
+    if (const auto v = (*engine)["cached_states"].value<std::string>())
+      config.cached_states = *v;
     if (const auto v = (*engine)["kv_dtype"].value<std::string>()) {
       config.kv_dtype = *v;
     }
@@ -3271,6 +3287,8 @@ void apply_serve_toml_table(const toml::table &tbl, ServeConfig &config,
     }
     if (const auto v = (*sidecar)["ple_residency"].value<std::string>())
       config.ple_residency = *v;
+    if (const auto v = (*sidecar)["cached_states"].value<std::string>())
+      config.cached_states = *v;
     if (const auto v = (*sidecar)["kv_dtype"].value<std::string>()) {
       config.kv_dtype = *v;
     }
@@ -3502,6 +3520,9 @@ void apply_serve_toml_table(const toml::table &tbl, ServeConfig &config,
     }
     if (const auto v = entry["kv_dtype"].value<std::string>()) {
       m.kv_dtype = *v;
+    }
+    if (const auto v = entry["cached_states"].value<std::string>()) {
+      m.cached_states = *v;
     }
     if (const auto v = entry["prefill_engine"].value<std::string>()) {
       m.prefill_engine = *v;
@@ -3837,6 +3858,9 @@ std::string serialize_serve_config_to_toml(const ServeConfig &config) {
   }
   out << "kv_dtype = " << escape_toml_string(config.kv_dtype) << "\n";
   out << "ple_residency = " << escape_toml_string(config.ple_residency) << "\n";
+  if (config.cached_states != "exact") {
+    out << "cached_states = " << escape_toml_string(config.cached_states) << "\n";
+  }
   out << "prefill_engine = " << escape_toml_string(config.prefill_engine)
       << "\n";
   out << "prefill_linear_mode = "
@@ -4161,6 +4185,7 @@ ServeConfig parse_serve_config(int argc, char **argv) {
     bool max_context = false;
     bool kv_dtype = false;
     bool ple_residency = false;
+    bool cached_states = false;
     bool spec_backend = false;
     bool draft_tokens = false;
     bool rolling_prefix_cache = false;
@@ -4561,6 +4586,10 @@ ServeConfig parse_serve_config(int argc, char **argv) {
       config.ple_residency = std::string(next_val());
       cli_overrides.ple_residency = true;
       config.cli_ple_residency_override = true;
+    } else if (flag == "--cached-states") {
+      config.cached_states = std::string(next_val());
+      cli_overrides.cached_states = true;
+      config.cli_cached_states_override = true;
     } else if (flag == "--kv-dtype") {
       config.kv_dtype = std::string(next_val());
       cli_overrides.kv_dtype = true;
@@ -4902,6 +4931,8 @@ ServeConfig parse_serve_config(int argc, char **argv) {
       }
       if (cli_overrides.ple_residency)
         m.ple_residency = config.ple_residency;
+      if (cli_overrides.cached_states)
+        m.cached_states = config.cached_states;
       if (cli_overrides.kv_dtype) {
         m.kv_dtype = config.kv_dtype;
       }
@@ -5686,6 +5717,7 @@ LoadOptions to_load_options(const ModelServeConfig &model_cfg) {
   opts.max_context = resolved.max_context;
   opts.kv_dtype = resolved.kv_dtype;
   opts.ple_residency = resolved.ple_residency;
+  opts.cached_states = resolved.cached_states;
   opts.prefill_engine = resolved.prefill_engine;
   opts.prefill_linear_mode = resolved.prefill_linear_mode;
   opts.prefill_attention_mode = resolved.prefill_attention_mode;
@@ -5953,6 +5985,8 @@ std::string format_help_string() {
          "(default: 32768)\n"
       << "  --ple-residency auto|resident|mmap  Qwen4 Engram table storage "
          "(default: auto)\n"
+      << "  --cached-states exact|int8       Cached GDN recurrent state format "
+         "(default: exact; opt-in int8 on Qwen4-35B-A3B)\n"
       << "  --kv-dtype bf16|affine4_g128     KV cache storage format (default: "
          "bf16)\n"
       << "  --spec-backend auto|none|mtp|dflash2\n"
