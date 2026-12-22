@@ -44,7 +44,8 @@ public:
           std::vector<std::uint32_t> &history) const;
   [[nodiscard]] PackedRows read_rows(std::span<const std::uint64_t> rows) const;
   void read_rows_interleaved_into(std::span<const std::uint64_t> rows,
-                                  std::span<std::byte> dest) const;
+                                  std::span<std::byte> dest,
+                                  bool skip_advise = false) const;
   [[nodiscard]] std::vector<std::byte>
   read_rows_interleaved(std::span<const std::uint64_t> rows) const;
   void advise_rows(std::span<const std::uint64_t> rows) const;

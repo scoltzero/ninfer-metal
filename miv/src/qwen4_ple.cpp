@@ -278,9 +278,10 @@ void PleNgramTable::advise_rows(std::span<const uint64_t> rows) const {
 void PleNgramTable::prefault_rows(std::span<const std::uint64_t> rows) const {
   if (rows.empty())
     return;
-  advise_rows(rows);
-  if (mmap_base_ == nullptr || mmap_size_ == 0U)
+  if (mmap_base_ == nullptr || mmap_size_ == 0U) {
+    advise_rows(rows);
     return;
+  }
   const auto page = static_cast<uint64_t>(::getpagesize());
   std::vector<uint64_t> pages;
   const bool interleaved = is_row_interleaved();
@@ -308,6 +309,49 @@ void PleNgramTable::prefault_rows(std::span<const std::uint64_t> rows) const {
   }
   std::ranges::sort(pages);
   pages.erase(std::unique(pages.begin(), pages.end()), pages.end());
+  if (pages.empty())
+    return;
+#if defined(__APPLE__)
+  // [MODEL:Qwen4-35B-A3B] Stage 7B (WI-S4): parallel GCD page-faulting avoids
+  // serial single-thread madvise syscall storms for large mmap PLE chunks.
+  if (pages.size() >= 64U) {
+    constexpr size_t kMinPagesPerWorker = 16U;
+    constexpr size_t kMaxWorkers = 16U;
+    const size_t workers = std::min<size_t>(
+        kMaxWorkers, (pages.size() + kMinPagesPerWorker - 1U) / kMinPagesPerWorker);
+    const size_t chunk = (pages.size() + workers - 1U) / workers;
+    struct PrefaultCtx {
+      const std::byte *base;
+      uint64_t map_off;
+      size_t map_sz;
+      uint64_t page;
+      const uint64_t *pages;
+      size_t n_pages;
+      size_t chunk;
+    } ctx{mmap_base_, mmap_file_offset_, mmap_size_, page,
+          pages.data(), pages.size(), chunk};
+    dispatch_apply_f(
+        workers, dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), &ctx,
+        [](void *raw, size_t w) {
+          auto *c = static_cast<PrefaultCtx *>(raw);
+          const size_t begin = w * c->chunk;
+          if (begin >= c->n_pages)
+            return;
+          const size_t end = std::min(c->n_pages, begin + c->chunk);
+          volatile std::uint8_t sink = 0U;
+          for (size_t idx = begin; idx < end; ++idx) {
+            const uint64_t file_off = c->pages[idx] * c->page;
+            if (file_off >= c->map_off && file_off < c->map_off + c->map_sz) {
+              sink ^= std::to_integer<std::uint8_t>(
+                  c->base[file_off - c->map_off]);
+            }
+          }
+          static_cast<void>(sink);
+        });
+    return;
+  }
+#endif
+  advise_rows(rows);
   volatile std::uint8_t sink = 0U;
   for (uint64_t p_idx : pages) {
     const uint64_t file_off = p_idx * page;
@@ -402,7 +446,8 @@ PleNgramTable::read_rows(std::span<const uint64_t> rows) const {
 }
 
 void PleNgramTable::read_rows_interleaved_into(
-    std::span<const std::uint64_t> rows, std::span<std::byte> dest) const {
+    std::span<const std::uint64_t> rows, std::span<std::byte> dest,
+    bool skip_advise) const {
   if (!is_row_interleaved()) {
     throw std::logic_error(
         "read_rows_interleaved_into() requires engram_row_interleaved_v1");
@@ -414,7 +459,8 @@ void PleNgramTable::read_rows_interleaved_into(
     throw std::invalid_argument(
         "row-interleaved PLE destination span too small");
   }
-  if (rows.size() >= 16U) {
+  if (rows.size() >= 16U &&
+      !(skip_advise && mmap_base_ != nullptr && ple_interleaved_use_mmap())) {
     advise_rows(rows);
   }
   struct RowReq {

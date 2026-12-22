@@ -1479,6 +1479,257 @@ void exercise_qwen4_sparse_nvme_restore_exact(const std::filesystem::path &dir,
   require(tokens_on == tokens_off,
           "Stage 7A sparse NVMe restore tokens must match OFF 0-bit identically");
 }
+
+void test_stage7b_idle_scratch_release_and_wake(const std::filesystem::path &dir,
+                                                const char *libs) {
+  using namespace std::chrono_literals;
+  struct EnvGuard {
+    const char *key;
+    std::optional<std::string> prev;
+    EnvGuard(const char *k, const char *val) : key(k) {
+      if (const char *old = std::getenv(k)) {
+        prev = std::string(old);
+      }
+      if (val != nullptr) {
+        setenv(k, val, 1);
+      } else {
+        unsetenv(k);
+      }
+    }
+    ~EnvGuard() {
+      if (prev.has_value()) {
+        setenv(key, prev->c_str(), 1);
+      } else {
+        unsetenv(key);
+      }
+    }
+  };
+
+  auto ctx = MetalContext::create();
+  auto artifact = ArtifactModel::open(dir / "model.miv", true);
+  auto cfg = load_qwen_model_config(dir / "source/config.json");
+  reconcile_qwen_config_with_artifact(cfg, artifact);
+  const std::uint32_t max_ctx = 512U;
+  std::vector<std::uint32_t> prompt(96U);
+  for (std::size_t i = 0; i < prompt.size(); ++i) {
+    prompt[i] = static_cast<std::uint32_t>((i * 11U + 5U) % 50U + 8U);
+  }
+  const std::array<std::uint32_t, 1> next_tok{19U};
+  const GpuSamplingOptions samp{.temperature = 0.0F, .top_k = 1U, .top_p = 1.0F};
+
+  // Part 1: Direct QwenForward release_idle_scratch() + transparent wake parity.
+  {
+    EnvGuard g_force("OMLX_M5_Q4_S10_STAGE7B_FORCE_FOR_TEST", "1");
+    EnvGuard g_dis("OMLX_M5_DISABLE_Q4_S10_IDLE_SCRATCH_RELEASE", nullptr);
+    auto catalog = build_qwen_layer_catalog(artifact, cfg, max_ctx);
+    auto plan =
+        plan_model_materialization(artifact, ctx, {.ple_residency = "resident"});
+    auto weights = materialize_model(artifact, std::move(plan), ctx);
+    QwenForward fwd(ctx, weights, catalog, cfg, max_ctx, libs, {}, false, true);
+
+    const std::uint64_t alloc_before_run = ctx.context_allocated_bytes();
+    (void)fwd.run(prompt, samp, false, true);
+    const auto tok_ref = fwd.run(next_tok, samp, false, true).token;
+    const auto logits_ref = fwd.read_last_logits_bf16();
+    const std::uint64_t alloc_active = ctx.context_allocated_bytes();
+    require(alloc_active >= alloc_before_run, "unexpected alloc drop");
+
+    fwd.reset();
+    const std::uint64_t freed =
+        fwd.release_idle_scratch(/*also_hibernate_empty_kv=*/true, 64U);
+    require(fwd.is_scratch_released(), "expected is_scratch_released() == true");
+    require(freed > 0ULL, "expected release_idle_scratch() to free > 0 bytes");
+    const std::uint64_t alloc_released = ctx.context_allocated_bytes();
+    require(alloc_released < alloc_active,
+            "expected context_allocated_bytes() to drop after scratch release");
+
+    // Transparent wake on next run must reproduce exact 0-bit logits & tokens.
+    (void)fwd.run(prompt, samp, false, true);
+    require(!fwd.is_scratch_released(), "expected scratch awake after run()");
+    const auto tok_after = fwd.run(next_tok, samp, false, true).token;
+    const auto logits_after = fwd.read_last_logits_bf16();
+    require(tok_after == tok_ref, "Stage 7B post-wake token mismatch");
+    require(logits_after == logits_ref,
+            "Stage 7B post-wake BF16 logits must be 0-bit identical");
+  }
+
+  // Part 2: Engine 200ms idle timer + warm prefix cache preservation.
+  auto run_engine_req = [](Engine &eng, const std::vector<std::int32_t> &p,
+                           std::int32_t max_new, bool pin = false)
+      -> std::pair<std::vector<std::int32_t>, std::uint64_t> {
+    SubmitRequest req;
+    req.prompt_tokens = p;
+    req.max_new_tokens = max_new;
+    req.pin_prefix = pin;
+    req.stop_token_seqs = {{127}};
+    const auto id = eng.submit(std::move(req));
+    const auto deadline = std::chrono::steady_clock::now() + 20s;
+    std::vector<std::int32_t> out;
+    std::uint64_t cached = 0ULL;
+    bool done = false;
+    while (!done && std::chrono::steady_clock::now() < deadline) {
+      for (auto &ev : eng.poll_events(20ms)) {
+        require(ev.request_id == id, "unexpected request_id in Stage 7B test");
+        if (ev.kind == EventKind::failed) {
+          throw std::runtime_error("Stage 7B engine test failed: " + ev.error);
+        }
+        if (ev.kind == EventKind::tokens) {
+          out.insert(out.end(), ev.tokens.begin(), ev.tokens.end());
+        } else {
+          if (ev.request_stats.has_value()) {
+            cached = ev.request_stats->prefix_restored_tokens;
+          }
+          done = true;
+        }
+      }
+    }
+    require(done && !out.empty(), "Stage 7B engine request timed out/empty");
+    return {std::move(out), cached};
+  };
+
+  auto make_opts = [&]() {
+    LoadOptions opts;
+    opts.model_dir = (dir / "source").string();
+    opts.max_context = 1024U;
+    opts.ple_residency = "resident";
+    opts.kv_accel_mode = KvAccelMode::off;
+    opts.path_overrides["prefix_cache_bytes"] = std::to_string(64ULL << 20);
+    opts.path_overrides["artifact"] = (dir / "model.miv").string();
+    opts.path_overrides["kernel_directory"] = libs;
+    return opts;
+  };
+  std::vector<std::int32_t> ep(128U);
+  for (std::size_t i = 0; i < ep.size(); ++i) {
+    ep[i] = static_cast<std::int32_t>((i * 13U + 7U) % 50U + 8U);
+  }
+  std::vector<std::int32_t> ep2 = ep;
+  ep2.push_back(22);
+  ep2.push_back(23);
+
+  std::vector<std::int32_t> ref_toks;
+  {
+    EnvGuard g_force("OMLX_M5_Q4_S10_STAGE7B_FORCE_FOR_TEST", "1");
+    EnvGuard g_ms("OMLX_M5_Q4_S10_IDLE_SCRATCH_RELEASE_MS", "200");
+    EnvGuard g_dis("OMLX_M5_DISABLE_Q4_S10_IDLE_SCRATCH_RELEASE", "1");
+    auto eng_off = Engine::create(make_opts());
+    (void)run_engine_req(*eng_off, ep, 1, /*pin=*/true);
+    std::this_thread::sleep_for(400ms);
+    auto [toks, _] = run_engine_req(*eng_off, ep2, 4);
+    ref_toks = std::move(toks);
+    eng_off->shutdown();
+  }
+  {
+    EnvGuard g_force("OMLX_M5_Q4_S10_STAGE7B_FORCE_FOR_TEST", "1");
+    EnvGuard g_ms("OMLX_M5_Q4_S10_IDLE_SCRATCH_RELEASE_MS", "200");
+    EnvGuard g_dis("OMLX_M5_DISABLE_Q4_S10_IDLE_SCRATCH_RELEASE", nullptr);
+    auto eng_on = Engine::create(make_opts());
+    (void)run_engine_req(*eng_on, ep, 1, /*pin=*/true);
+    const std::uint64_t mem_peak = eng_on->resident_memory_bytes();
+    std::this_thread::sleep_for(450ms);
+    const std::uint64_t mem_idle = eng_on->resident_memory_bytes();
+    require(mem_idle < mem_peak,
+            "Stage 7B 200ms idle timer must reduce resident_memory_bytes");
+    auto [toks, cached] = run_engine_req(*eng_on, ep2, 4);
+    require(cached > 0ULL,
+            "Stage 7B idle scratch release must preserve warm prefix cache");
+    require(toks == ref_toks,
+            "Stage 7B engine post-idle tokens must match OFF 0-bit identically");
+    eng_on->shutdown();
+  }
+
+  // Part 3: Model gate — non-35B fixture without FORCE_FOR_TEST must NOT release.
+  {
+    EnvGuard g_force("OMLX_M5_Q4_S10_STAGE7B_FORCE_FOR_TEST", nullptr);
+    EnvGuard g_ms("OMLX_M5_Q4_S10_IDLE_SCRATCH_RELEASE_MS", "200");
+    EnvGuard g_dis("OMLX_M5_DISABLE_Q4_S10_IDLE_SCRATCH_RELEASE", nullptr);
+    auto catalog = build_qwen_layer_catalog(artifact, cfg, max_ctx);
+    auto plan =
+        plan_model_materialization(artifact, ctx, {.ple_residency = "resident"});
+    auto weights = materialize_model(artifact, std::move(plan), ctx);
+    QwenForward fwd(ctx, weights, catalog, cfg, max_ctx, libs, {}, false, true);
+    if (!(cfg.hidden_size == 2048 && cfg.num_experts == 256)) {
+      const std::uint64_t freed = fwd.release_idle_scratch(true, 64U);
+      require(freed == 0ULL && !fwd.is_scratch_released(),
+              "Stage 7B model gate must not release scratch on non-35B model");
+    }
+  }
+}
+
+void test_stage7b_mmap_ple_layer0_overlap_parity(
+    const std::filesystem::path &dir, const char *libs) {
+  struct EnvGuard {
+    const char *key;
+    std::optional<std::string> prev;
+    EnvGuard(const char *k, const char *val) : key(k) {
+      if (const char *old = std::getenv(k)) {
+        prev = std::string(old);
+      }
+      if (val != nullptr) {
+        setenv(k, val, 1);
+      } else {
+        unsetenv(k);
+      }
+    }
+    ~EnvGuard() {
+      if (prev.has_value()) {
+        setenv(key, prev->c_str(), 1);
+      } else {
+        unsetenv(key);
+      }
+    }
+  };
+
+  EnvGuard g_force("OMLX_M5_Q4_S10_STAGE7B_FORCE_FOR_TEST", "1");
+  auto ctx = MetalContext::create();
+  auto artifact = ArtifactModel::open(dir / "model.miv", true);
+  auto cfg = load_qwen_model_config(dir / "source/config.json");
+  reconcile_qwen_config_with_artifact(cfg, artifact);
+  const std::uint32_t max_ctx = 512U;
+  auto catalog = build_qwen_layer_catalog(artifact, cfg, max_ctx);
+  auto plan =
+      plan_model_materialization(artifact, ctx, {.ple_residency = "mmap"});
+  auto weights = materialize_model(artifact, std::move(plan), ctx);
+
+  std::vector<std::uint32_t> prompt(160U);
+  for (std::size_t i = 0; i < prompt.size(); ++i) {
+    prompt[i] = static_cast<std::uint32_t>((i * 17U + 3U) % 50U + 8U);
+  }
+  const auto chunk0 = std::span<const std::uint32_t>(prompt).subspan(0, 96);
+  const auto chunk1 = std::span<const std::uint32_t>(prompt).subspan(96, 64);
+  const GpuSamplingOptions samp{.temperature = 0.0F, .top_k = 1U, .top_p = 1.0F};
+
+  std::uint32_t tok_on = 0U;
+  std::vector<std::byte> logits_on;
+  {
+    EnvGuard g_dis("OMLX_M5_DISABLE_Q4_S10_PLE_LAYER0_PREFETCH", nullptr);
+    QwenForward prog_on(ctx, weights, catalog, cfg, max_ctx, libs, {}, false,
+                        true);
+    prog_on.set_next_ple_prefetch_hint(chunk0, chunk1);
+    (void)prog_on.run_trunk(chunk0, true);
+    tok_on = prog_on.run(chunk1, samp, false, true).token;
+    logits_on = prog_on.read_last_logits_bf16();
+    require(prog_on.ple_layer0_overlap_chunks() >= 2ULL,
+            "Stage 7B mmap PLE Layer-0 overlap must engage on both chunks");
+  }
+
+  std::uint32_t tok_off = 0U;
+  std::vector<std::byte> logits_off;
+  {
+    EnvGuard g_dis("OMLX_M5_DISABLE_Q4_S10_PLE_LAYER0_PREFETCH", "1");
+    QwenForward prog_off(ctx, weights, catalog, cfg, max_ctx, libs, {}, false,
+                         true);
+    (void)prog_off.run_trunk(chunk0, true);
+    tok_off = prog_off.run(chunk1, samp, false, true).token;
+    logits_off = prog_off.read_last_logits_bf16();
+    require(prog_off.ple_layer0_overlap_chunks() == 0ULL,
+            "Stage 7B OFF must not use mmap PLE Layer-0 overlap");
+  }
+
+  require(tok_on == tok_off,
+          "Stage 7B mmap PLE Layer-0 overlap token mismatch");
+  require(logits_on == logits_off,
+          "Stage 7B mmap PLE Layer-0 overlap logits must be 0-bit identical");
+}
 } // namespace
 int main(int argc, char **argv) {
   try {
@@ -1516,6 +1767,8 @@ int main(int argc, char **argv) {
     exercise_qwen4_engine_b1_and_disable_packed_fallback(argv[1], argv[2]);
     exercise_wsc_mmap_packed_ple_and_uma_ledger(argv[1], argv[2]);
     exercise_qwen4_sparse_nvme_restore_exact(argv[1], argv[2]);
+    test_stage7b_idle_scratch_release_and_wake(argv[1], argv[2]);
+    test_stage7b_mmap_ple_layer0_overlap_parity(argv[1], argv[2]);
     return 0;
   } catch (const std::exception &e) {
     std::cerr << e.what() << '\n';

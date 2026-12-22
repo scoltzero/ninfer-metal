@@ -57,6 +57,9 @@ public:
       std::uint64_t target_free_bytes = 0) override;
   [[nodiscard]] SlotControlReport expand_slots_to_budget(
       std::size_t target_slots = 0) override;
+  [[nodiscard]] std::optional<std::chrono::milliseconds>
+  idle_maintenance_timeout() const override;
+  void on_idle_timeout() override;
   [[nodiscard]] bool reload_lora(const std::string &lora_adapter,
                                  const std::string &lora_mode,
                                  std::string *error = nullptr) override;

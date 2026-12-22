@@ -946,17 +946,28 @@ private:
                                     1U, backend_->ready_slot_capacity()));
       while (ready.size() < admit_cap) {
         RequestItem item;
+        const auto idle_wait =
+            ready.empty() ? backend_->idle_maintenance_timeout() : std::nullopt;
         {
           std::unique_lock lock(request_mutex_);
           if (ready.empty()) {
-            request_cv_.wait(lock, [this, &seen_slot_ready_seq] {
+            const auto pred = [this, &seen_slot_ready_seq] {
               return stop_requested_ || !request_queue_.empty() ||
                      !trim_queue_.empty() || !hot_clear_queue_.empty() ||
                      !vision_clear_queue_.empty() || !reap_queue_.empty() ||
                      !cold_clear_queue_.empty() || !lora_reload_queue_.empty() ||
                      !slot_shrink_queue_.empty() || !slot_expand_queue_.empty() ||
                      slot_ready_seq_ != seen_slot_ready_seq;
-            });
+            };
+            if (idle_wait.has_value()) {
+              if (!request_cv_.wait_for(lock, *idle_wait, pred)) {
+                lock.unlock();
+                backend_->on_idle_timeout();
+                break;
+              }
+            } else {
+              request_cv_.wait(lock, pred);
+            }
           }
           if (request_queue_.empty()) break;
           std::vector<detail::BackendTask *> active_tasks;

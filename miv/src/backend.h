@@ -1,6 +1,7 @@
 #pragma once
 
 #include <atomic>
+#include <chrono>
 #include <concepts>
 #include <cstdint>
 #include <functional>
@@ -160,6 +161,11 @@ public:
     (void)target_slots;
     return {};
   }
+  [[nodiscard]] virtual std::optional<std::chrono::milliseconds>
+  idle_maintenance_timeout() const {
+    return std::nullopt;
+  }
+  virtual void on_idle_timeout() {}
   [[nodiscard]] virtual bool reload_lora(const std::string & /*lora_adapter*/,
                                          const std::string & /*lora_mode*/,
                                          std::string *error = nullptr) {

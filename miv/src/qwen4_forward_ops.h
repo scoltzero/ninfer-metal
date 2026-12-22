@@ -5,7 +5,8 @@
 // Qwen3.8-Flash-Next (h=2560, f=640, shared_f=640, hc_count=4, hc_lowrank=320,
 // 512x10 MoE, 36L GDN + 12L QSA): uses ple.width/ple.bits directly.
 void stage_ple_block_rows(const Block &block,
-                          std::span<const U64> rows) const {
+                          std::span<const U64> rows,
+                          bool skip_advise = false) const {
   if (rows.empty())
     return;
   const auto &ple = *block.ple;
@@ -13,7 +14,7 @@ void stage_ple_block_rows(const Block &block,
   if (ple.is_row_interleaved()) {
     const U64 need_bytes = U64(rows.size()) * ple.row_bytes();
     auto dst = codes_buf->mutable_view(block.codes.offset, need_bytes);
-    ple.read_rows_interleaved_into(rows, dst);
+    ple.read_rows_interleaved_into(rows, dst, skip_advise);
     return;
   }
   // Issue sorted/coalesced MADV_WILLNEED (mmap) or F_RDADVISE (pread) up front
@@ -75,7 +76,7 @@ void stage_ple_block_rows(const Block &block,
 }
 
 void stage_ple(std::span<const U32> tokens, U32 position,
-               Impl *state_owner = nullptr) {
+               Impl *state_owner = nullptr, bool skip_advise = false) {
   Impl &so = state_owner ? *state_owner : *this;
   if (!so.ple_tokens.buffer || std::ranges::none_of(blocks, [](const Block &b) {
         return b.ple && !b.ple_resident;
@@ -97,7 +98,7 @@ void stage_ple(std::span<const U32> tokens, U32 position,
       continue;
     auto history = prior;
     auto rows = block.ple->indices(tokens, history);
-    stage_ple_block_rows(block, rows);
+    stage_ple_block_rows(block, rows, skip_advise);
   }
   const_cast<MetalBuffer *>(so.ple_tokens.buffer)
       ->write(std::as_bytes(tokens), U64(position) * 4);

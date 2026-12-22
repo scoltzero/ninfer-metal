@@ -262,6 +262,9 @@ public:
   ~MetalBuffer();
 
   [[nodiscard]] std::uint64_t size() const;
+  [[nodiscard]] bool is_released() const noexcept;
+  std::uint64_t release_backing() noexcept;
+  void restore_backing(std::uint64_t override_bytes = 0);
   [[nodiscard]] std::uint64_t gpu_address() const;
   [[nodiscard]] void *native_mtl_buffer() const noexcept;
   [[nodiscard]] std::vector<std::byte> read(std::uint64_t offset = 0,
@@ -520,6 +523,11 @@ public:
       std::span<MetalIcbProfile *const> post_profiles,
       std::function<void()> host_stage_fn,
       std::function<void()> on_submitted_fn = {}) const;
+  [[nodiscard]] MetalSubmission replay_icb_with_async_host_stage(
+      MetalIcbProfile &profile,
+      std::uint32_t split_dispatch_index,
+      std::function<void()> host_stage_fn,
+      std::function<void()> on_ready_fn = {}) const;
   // B4.0 eligibility canary. The two supplied pipelines must opt into ICBs and
   // implement the fixed source->middle->output contract from icb_canary.metal.
   // A missing capability or dependency barrier fails closed to execute_batch.

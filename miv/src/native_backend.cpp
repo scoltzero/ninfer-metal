@@ -293,6 +293,43 @@ namespace {
          (std::string_view(env) == "1" || std::string_view(env) == "true");
 }
 
+// [MODEL:Qwen4-35B-A3B] Stage 7B (WI-S4): 10s idle scratch release & mmap PLE
+// Layer-0 overlap toggles and model gate.
+[[nodiscard]] bool q4_s10_stage7b_force_for_test() noexcept {
+  const char *env = std::getenv("OMLX_M5_Q4_S10_STAGE7B_FORCE_FOR_TEST");
+  return env != nullptr && std::string_view(env) == "1";
+}
+
+[[nodiscard]] bool is_q4_s10_stage7b_model(const QwenModelConfig &c) noexcept {
+  return (c.is_qwen4_exp && c.hidden_size == 2048 && c.num_experts == 256) ||
+         (c.is_qwen4_exp && q4_s10_stage7b_force_for_test());
+}
+
+[[nodiscard]] bool q4_s10_ple_layer0_prefetch_disabled() noexcept {
+  const char *env = std::getenv("OMLX_M5_DISABLE_Q4_S10_PLE_LAYER0_PREFETCH");
+  return env != nullptr && std::string_view(env) == "1";
+}
+
+[[nodiscard]] std::uint64_t q4_s10_idle_scratch_release_ms() noexcept {
+  const char *dis = std::getenv("OMLX_M5_DISABLE_Q4_S10_IDLE_SCRATCH_RELEASE");
+  if (dis != nullptr && std::string_view(dis) == "1") {
+    return 0ULL;
+  }
+  const char *env = std::getenv("OMLX_M5_Q4_S10_IDLE_SCRATCH_RELEASE_MS");
+  if (env == nullptr || env[0] == '\0') {
+    return 10000ULL;
+  }
+  char *endp = nullptr;
+  const unsigned long long parsed = std::strtoull(env, &endp, 10);
+  if (endp == env || *endp != '\0') {
+    return 10000ULL;
+  }
+  if (parsed == 0ULL) {
+    return 0ULL;
+  }
+  return std::max<std::uint64_t>(50ULL, static_cast<std::uint64_t>(parsed));
+}
+
 // [MODEL:Qwen4-35B-A3B] Stage 6C rollback toggle for mmap PLE Draft-submit
 // prefaulting and B>=2 packed async host PLE staging overlap.
 [[nodiscard]] bool q4_s10_mmap_ple_overlap_enabled() noexcept {
@@ -6048,10 +6085,14 @@ public:
   }
 
   void update_arbiter_active() noexcept {
+    const std::size_t active_n = active_occupied_count();
+    const bool now_active = (active_n > 0U);
+    if (!now_active) {
+      last_idle_since_ = std::chrono::steady_clock::now();
+    }
     if (gpu_arbiter == nullptr || gpu_arbiter_client_id == 0U) {
       return;
     }
-    const bool now_active = (active_occupied_count() > 0U);
     if (now_active != gpu_arbiter_active) {
       gpu_arbiter_active = now_active;
       try {
@@ -6061,13 +6102,33 @@ public:
     }
   }
 
+  [[nodiscard]] bool any_slot_building() const noexcept {
+    std::scoped_lock lk(slot_builder_mutex);
+    for (const auto st : slot_states) {
+      if (st == SlotBuildState::Building || st == SlotBuildState::Staged) {
+        return true;
+      }
+    }
+    return false;
+  }
+
   void ensure_kv_awake_on_start() {
-    if (program && program->is_kv_hibernated()) {
+    bool woke = false;
+    if (program && (program->is_kv_hibernated() || program->is_scratch_released())) {
       program->expand_kv_pool_on_wake();
+      woke = true;
     }
     if (mtp && mtp->is_kv_hibernated()) {
       mtp->expand_kv_pool_on_wake();
+      woke = true;
     }
+    if (woke) {
+      refresh_live_rigid_uma_bytes();
+      recompute_effective_uma_gauges();
+      refresh_slot_kv_uma_accounting();
+    }
+    idle_scratch_armed_ = true;
+    last_idle_since_ = std::chrono::steady_clock::now();
   }
 
   [[nodiscard]] SchedulerHint snapshot_scheduler_hint() const noexcept {
@@ -7078,6 +7139,8 @@ private:
   std::atomic<bool> slot_builder_stop{false};
   std::atomic<std::uint64_t> pending_off_owner_slot_shrink_bytes{0ULL};
   std::vector<SlotBuildState> slot_states;
+  bool idle_scratch_armed_ = false;
+  std::chrono::steady_clock::time_point last_idle_since_{};
   std::vector<ExtraSlot> staged_extra_slots;
   std::size_t desired_total_slots = 1U;
   bool pso_primed = false;
@@ -11658,10 +11721,16 @@ public:
       const auto chunk_span = std::span(prompt_).subspan(offset_, count);
       if (owner_.config.is_qwen4_exp && offset_ + count < prompt_.size()) {
         const size_t next = offset_ + count;
-        program().prefetch_ple(
-            std::span(prompt_).first(next),
-            std::span(prompt_).subspan(
-                next, std::min<size_t>(count, prompt_.size() - next)));
+        const auto next_span = std::span(prompt_).subspan(
+            next, std::min<size_t>(count, prompt_.size() - next));
+        if (is_q4_s10_stage7b_model(owner_.config) &&
+            owner_.qwen4_needs_cpu_ple_staging() &&
+            !q4_s10_ple_layer0_prefetch_disabled() && count >= 16U) {
+          program().set_next_ple_prefetch_hint(
+              std::span(prompt_).first(next), next_span);
+        } else {
+          program().prefetch_ple(std::span(prompt_).first(next), next_span);
+        }
       }
       const bool is_last_chunk = (offset_ + count == prompt_.size());
       const bool need_sync_anchor =
@@ -19616,6 +19685,56 @@ SlotControlReport NativeBackend::expand_slots_to_budget(
   assert_owner();
   return ar_program_ ? ar_program_->expand_slots_to_budget_on_owner(target_slots)
                      : SlotControlReport{};
+}
+
+std::optional<std::chrono::milliseconds>
+NativeBackend::idle_maintenance_timeout() const {
+  if (!ar_program_ || !ar_program_->program) {
+    return std::nullopt;
+  }
+  const auto &owner = *ar_program_;
+  if (!is_q4_s10_stage7b_model(owner.config)) {
+    return std::nullopt;
+  }
+  const std::uint64_t timeout_ms = q4_s10_idle_scratch_release_ms();
+  if (timeout_ms == 0ULL || !owner.idle_scratch_armed_ ||
+      owner.active_occupied_count() > 0U || owner.any_slot_building()) {
+    return std::nullopt;
+  }
+  const auto elapsed_ms =
+      std::chrono::duration_cast<std::chrono::milliseconds>(
+          std::chrono::steady_clock::now() - owner.last_idle_since_)
+          .count();
+  if (elapsed_ms >= static_cast<std::int64_t>(timeout_ms)) {
+    return std::chrono::milliseconds(0);
+  }
+  return std::chrono::milliseconds(
+      static_cast<std::int64_t>(timeout_ms) - std::max<std::int64_t>(0, elapsed_ms));
+}
+
+void NativeBackend::on_idle_timeout() {
+  assert_owner();
+  if (!ar_program_ || !ar_program_->program) {
+    return;
+  }
+  auto &owner = *ar_program_;
+  if (!is_q4_s10_stage7b_model(owner.config) ||
+      q4_s10_idle_scratch_release_ms() == 0ULL ||
+      !owner.idle_scratch_armed_ || owner.active_occupied_count() > 0U ||
+      owner.any_slot_building()) {
+    return;
+  }
+  const auto slot_rep = owner.shrink_idle_secondary_slots_on_owner(0ULL);
+  const std::uint64_t scratch_freed = owner.program->release_idle_scratch(
+      /*also_hibernate_empty_kv=*/true, /*standby_kv_pages=*/64U);
+  owner.refresh_live_rigid_uma_bytes();
+  owner.recompute_effective_uma_gauges();
+  owner.refresh_slot_kv_uma_accounting();
+  if (scratch_freed > 0ULL && owner.uma_arbiter != nullptr) {
+    owner.uma_arbiter->record_memory_release(scratch_freed);
+  }
+  owner.idle_scratch_armed_ = false;
+  (void)slot_rep;
 }
 
 bool NativeBackend::reload_lora(const std::string &lora_adapter,

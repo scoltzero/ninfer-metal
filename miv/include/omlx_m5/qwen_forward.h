@@ -800,9 +800,17 @@ public:
   std::uint64_t shrink_kv_pool_when_idle(std::uint32_t standby_pages = 64);
   void expand_kv_pool_on_wake();
   [[nodiscard]] bool is_kv_hibernated() const noexcept;
+  // [MODEL:Qwen4-35B-A3B] Stage 7B (WI-S4): idle scratch release & unified wake.
+  std::uint64_t release_idle_scratch(bool also_hibernate_empty_kv = true,
+                                     std::uint32_t standby_kv_pages = 64);
+  void ensure_scratch_awake();
+  [[nodiscard]] bool is_scratch_released() const noexcept;
   void reset();
   void prefetch_ple(std::span<const std::uint32_t> preceding,
                     std::span<const std::uint32_t> upcoming) const;
+  void set_next_ple_prefetch_hint(std::span<const std::uint32_t> preceding,
+                                  std::span<const std::uint32_t> upcoming);
+  [[nodiscard]] std::uint64_t ple_layer0_overlap_chunks() const noexcept;
   [[nodiscard]] std::uint32_t position() const;
   [[nodiscard]] const QwenForwardMemoryPlan &memory_plan() const;
   [[nodiscard]] const MetalBuffer &token_ids_buffer() const;
