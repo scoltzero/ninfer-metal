@@ -150,3 +150,33 @@ Strictly serial 1-substep-at-a-time execution on M5 Ultra (`v0.2.2 = c0ce0c72 ->
 
 3. **Falsified / Rolled-Back / Overturned Archive (`Stage 0–8`)**:
    - `S1C-c` short-ctx 1-split (`DEFAULT-OFF`), `Stage 3A g4_regk_nax` (`ROLLBACK`, zero-KV microbench false positive), `Stage 4` `E=256` `BM=32/16` & `het32/16+64` (`FALSIFIED`), `Stage 7A` page-major & `64K` sparse NVMe restore (`64K` union `72.8%–93.2%`, raised to `MIN_PAGES=1536 / 96K`), `S1B` Phase 1 false falsification (`OVERTURNED` by Stage 5C -> default ON), and `W4` Stage 8 fixed-nonce diagnostic proving pure greedy `T=0` trajectory bimodality (`HEAD==NOPLD==NOS1B` 6/6 same SHAs; PLD `+2.39`, S1B `+1.11 tok/s`; `BASE` also drops to `272.99`; `NOS2A` flips `w4_16k rep1` `296.69->493.87`).
+
+---
+
+## 6. Stage 9 Verify-Path Breakdown, Falsified Ledger & Stop-Loss Closure (`91c8dbc5 -> 2c58b38a`)
+
+Grounded by `9-1` `MTL4CounterHeapTypeTimestamp` (`24 MHz`) `CB1` instrumentation and `9-3 / 9-4b / 9-5a / 9-6a` cold-cache microbenches (`>= 2 GiB` rotating pools + `>= 64–96 MiB` L2/SLC flush), final **`Qwen4-35B-A3B` 16K `W=8` per-round timing** (`sp_interval ≈ 10.35 ms`):
+
+| Phase / Sublayer | Time (ms) | Share / Notes |
+|---|---:|---|
+| **Verify total `sp_verify_gpu`** | **`9.18–9.22`** | **`~89%`** (`9-1` timestamp fix; hardcoded `CB1` had misreported `8.83 ms`) |
+| ├─ MoE (`routed_chained + shared + route + combine8`) | `~4.00` | `W=8` real mean unique experts **`29.12`**, real BW **`49–55%`**, `t(U)=2.51+0.0513·U` |
+| ├─ `hc_read` (`81×` `_r6`) | `~1.78` | Split (`R7 +0.485 ms`) & lock-free `_s9b` (`-0.0287 ms`) both falsified |
+| ├─ Linear family (`F1..F5` `120` disp, incl. MoE W0 `0.27`) | `~1.80–1.85` | Ex-W0 `~1.53–1.58 ms`; `9-6a` clean cold `1.8047 ms`, `0` remaining merges |
+| ├─ GDN `tree8_s8_deferred` (`30L`) | `~0.77` | Phase 0+0b `0.37` + Phase 1 recurrence `0.28` + `seq_cst` tail `0.0189 (2.5%)` |
+| ├─ 16K tree QSA context cost | `~0.49` | Includes `~0.115 ms` uncovered by `1K->16K` slope |
+| └─ `lm_head / head_sample` | `~0.27` | Bandwidth-saturated |
+| **Draft total `sp_draft_gpu`** | **`~0.99`** | **`~9.6%`**: `CB2` 5L Q8 `0.734` + `CB1 head` `0.168` + `bridge` `0.087` |
+| **Host / scheduling overhead** | `~0.14–0.18` | `~1.5%` |
+
+**Stage 9 Falsified & Stop-Loss Ledger** (all rolled back or skipped — do not retry):
+- **`W2-Diag` (`think->v2 / answer->v1`)**: NO-GO (`v2 >= v1` `+3.1%` on answer, `+2.3%` non-thinking).
+- **`9-2` (`index_select_u32_tree` lower shard threshold)**: `16K–32K` regressed `+0.041..+0.253 ms`, W2 ABBA `+0.0925 ms` → keep `16384`.
+- **`9-3` (redundant barrier removal)**: `397/397` barriers are genuine RAW dependencies (`0` removable).
+- **`9-4a` (inline recompute to eliminate MoE W1)**: `32×` shared + `2,560` routed TGs woke `~54.5%` dead TGs → probe `+1.395 ms`, W2 `+1.1536 ms (+12.47%)` → banned.
+- **`9-4b` (`routed_chained` internals)**: non-banned headroom `0.08–0.14 ms < 0.15 ms`; removing dead TGs slowed `U=29/40` (`+0.124/+0.130 ms`); `polls=512` optimal; static slots pushed GPR to `84` → stop-loss.
+- **`9-4c` (`combine8 -> hc_read _r6` Phase 1a)**: probe `-0.1342 ms` realized only `16%` (W2 ABBA `-0.0217 ms < 0.05 ms`), establishing the probe-to-serve attenuation rule → rollback.
+- **`9-5a` (GDN `tree8` occupancy cliff)**: flat `10.8K->28K`, `bfloat QK` regressed `+0.055 ms`, `seq_cst` only `2.5%`, discounted `0.020–0.073 ms < 0.1 ms` → skip `9-5b`.
+- **`9-6a` (`BM=8` linear tile/SK + occupancy sweep)**: all 4 groups flat `3.5K->32K`, best existing variant clean cold `-0.0308 ms` (discounted `0.005–0.015 ms < 0.1 ms`), `0` remaining horizontal merges → overall Stage 9 stop-loss (`9-6b / 9-7 / 9-8` skipped).
+
+**Closure**: Under current weights and quantization, 16K `W=8` verify (`~9.2 ms`) is near its practical limit. Remaining levers with meaningful headroom are **(1) 16K tree QSA context cost (`~0.49 ms`)** and **(2) higher-`AL` drafts (`v3`)**.
