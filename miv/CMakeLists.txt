@@ -3314,6 +3314,26 @@ if(BUILD_TESTING AND TARGET omlx_m5_qwen_forward_resources)
       omlx_m5_moe_nax_metallib
       omlx_m5_qwen4_moe_s94b_diag_metallib)
   endif()
+
+  # Standalone Stage 9 Step 9-5a diagnostic metallib & bench (NOT linked into omlx_m5_qwen_forward_resources).
+  if(TARGET omlx_m5_gdn_layer_metallib)
+    omlx_m5_compile_metallib(
+      omlx_m5_qwen4_gdn_s95a_diag_metallib
+      "${CMAKE_CURRENT_SOURCE_DIR}/kernels/qwen4_gdn_s95a_diag.metal"
+      "omlx_m5_qwen4_gdn_s95a_diag.metallib"
+      "15.0"
+      EXTRA_FLAGS
+        -Wno-c++17-extensions
+      EXTRA_DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/kernels/spec_tree_shared.h")
+    add_executable(omlx_m5_qwen4_gdn_s95a_bench tests/qwen4_gdn_s95a_bench.cpp)
+    target_include_directories(omlx_m5_qwen4_gdn_s95a_bench PRIVATE
+      ${CMAKE_CURRENT_SOURCE_DIR}/src
+      ${OMLX_M5_THIRD_PARTY_INCLUDE_DIR})
+    target_link_libraries(omlx_m5_qwen4_gdn_s95a_bench PRIVATE omlx_m5_core_runtime)
+    add_dependencies(omlx_m5_qwen4_gdn_s95a_bench
+      omlx_m5_gdn_layer_metallib
+      omlx_m5_qwen4_gdn_s95a_diag_metallib)
+  endif()
 endif()
 
 if(BUILD_TESTING AND Python_EXECUTABLE AND TARGET omlx_m5_qwen_forward_resources)
