@@ -290,6 +290,8 @@ struct QwenForwardResult {
   std::vector<std::uint32_t> layer_routes;
   std::vector<float> router_logits;
   std::vector<float> router_scores;
+  // Populated only when OMLX_M5_Q4_DEBUG_MOE_UNIQUE=1 on Qwen4-35B-A3B.
+  std::vector<std::uint16_t> moe_unique_experts_per_layer;
   QwenPrefillTelemetry prefill_delta;
 };
 

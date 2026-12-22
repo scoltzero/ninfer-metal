@@ -464,6 +464,13 @@ public:
           free_metal4_allocators.push_back(a0);
         if (a1 != nil)
           free_metal4_allocators.push_back(a1);
+        if ([device respondsToSelector:@selector(queryTimestampFrequency)] &&
+            [device respondsToSelector:@selector(newCounterHeapWithDescriptor:error:)]) {
+          const std::uint64_t freq = [device queryTimestampFrequency];
+          if (freq > 0ULL) {
+            metal4_ts_tick_to_ms = 1000.0 / static_cast<double>(freq);
+          }
+        }
         probe.metal4_command_queue = metal4_queue != nil;
         probe.metal4_command_allocator = (a0 != nil && a1 != nil);
         id<MTL4CommandBuffer> command_buffer = [device newCommandBuffer];
@@ -540,6 +547,10 @@ public:
   // the adapter while all typed Metal 4 use remains inside @available guards.
   id metal4_queue;
   std::vector<id> free_metal4_allocators;
+#if __MAC_OS_X_VERSION_MAX_ALLOWED >= 260000
+  std::vector<id> free_metal4_ts_heaps;
+  double metal4_ts_tick_to_ms = 0.0;
+#endif
   id metal4_compiler;
   id<MTLBuffer> metal4_zero_binding;
   std::array<id, 32> metal4_argument_table_pool{};
@@ -1921,6 +1932,71 @@ void release_metal4_allocator(RegistryState &state,
   state.free_metal4_allocators.push_back(allocator);
 }
 
+API_AVAILABLE(macos(26.0))
+id<MTL4CounterHeap> acquire_metal4_ts_heap(RegistryState &state) noexcept {
+  if (state.metal4_ts_tick_to_ms <= 0.0) {
+    return nil;
+  }
+  {
+    std::scoped_lock lock(state.mutex);
+    if (!state.free_metal4_ts_heaps.empty()) {
+      id<MTL4CounterHeap> heap = state.free_metal4_ts_heaps.back();
+      state.free_metal4_ts_heaps.pop_back();
+      return heap;
+    }
+  }
+  MTL4CounterHeapDescriptor *desc = [[MTL4CounterHeapDescriptor alloc] init];
+  desc.type = MTL4CounterHeapTypeTimestamp;
+  desc.count = 16;
+  NSError *err = nil;
+  id<MTL4CounterHeap> heap =
+      [state.device newCounterHeapWithDescriptor:desc error:&err];
+  if (heap == nil || err != nil) {
+    return nil;
+  }
+  return heap;
+}
+
+API_AVAILABLE(macos(26.0))
+void release_metal4_ts_heap(RegistryState &state,
+                            __strong id &heap) noexcept {
+  if (heap == nil) {
+    return;
+  }
+  std::scoped_lock lock(state.mutex);
+  if (state.free_metal4_ts_heaps.size() < 16U) {
+    state.free_metal4_ts_heaps.push_back(heap);
+  }
+  heap = nil;
+}
+
+API_AVAILABLE(macos(26.0))
+std::vector<double> resolve_metal4_profile_gpu_ms(
+    id<MTL4CounterHeap> heap, std::size_t profile_count, double tick_to_ms) {
+  std::vector<double> out;
+  if (heap == nil || profile_count == 0U || profile_count > 15U ||
+      tick_to_ms <= 0.0) {
+    return out;
+  }
+  const NSUInteger need = static_cast<NSUInteger>(profile_count + 1U);
+  NSData *resolved = [heap resolveCounterRange:NSMakeRange(0, need)];
+  if (resolved == nil ||
+      resolved.length < need * sizeof(MTL4TimestampHeapEntry)) {
+    return out;
+  }
+  const auto *entries =
+      static_cast<const MTL4TimestampHeapEntry *>(resolved.bytes);
+  out.resize(profile_count, 0.0);
+  for (std::size_t i = 0; i < profile_count; ++i) {
+    const auto t0 = entries[i].timestamp;
+    const auto t1 = entries[i + 1U].timestamp;
+    if (t1 >= t0) {
+      out[i] = static_cast<double>(t1 - t0) * tick_to_ms;
+    }
+  }
+  return out;
+}
+
 template <typename EncodeFn>
 API_AVAILABLE(macos(26.0))
 Metal4PendingCommit submit_metal4_work_async_raw(
@@ -2883,6 +2959,8 @@ struct MetalPendingSubmission::Impl {
   dispatch_semaphore_t classic_done = nil;
 #if __MAC_OS_X_VERSION_MAX_ALLOWED >= 260000
   std::shared_ptr<Metal4AsyncFeedbackState> metal4_fb;
+  id metal4_ts_heap = nil;
+  std::size_t metal4_ts_profile_count = 0;
 #endif
   id<MTLResidencySet> residency_set = nil;
   bool record_failure_on_alloc_or_timeout = false;
@@ -2902,6 +2980,7 @@ struct MetalPendingSubmission::Impl {
                 metal4_fb->completed,
                 dispatch_time(DISPATCH_TIME_NOW, 30LL * NSEC_PER_SEC)) == 0) {
           release_metal4_allocator(*owner, metal4_allocator);
+          release_metal4_ts_heap(*owner, metal4_ts_heap);
           residency_set = nil;
         } else {
           record_gpu_fault(*owner,
@@ -3109,6 +3188,15 @@ MetalContext::wait_submission(MetalPendingSubmission &&pending) const {
                                std::chrono::steady_clock::now() - p->start)
                                .count();
       release_metal4_allocator(state, p->metal4_allocator);
+      std::vector<double> profile_gpu_ms;
+      if (p->metal4_ts_heap != nil) {
+        if (p->metal4_fb->error == nil && p->metal4_ts_profile_count > 0U) {
+          profile_gpu_ms = resolve_metal4_profile_gpu_ms(
+              (id<MTL4CounterHeap>)p->metal4_ts_heap, p->metal4_ts_profile_count,
+              state.metal4_ts_tick_to_ms);
+        }
+        release_metal4_ts_heap(state, p->metal4_ts_heap);
+      }
       p->residency_set = nil;
       if (p->metal4_fb->error != nil) {
         if (p->record_failure_on_error) {
@@ -3133,6 +3221,8 @@ MetalContext::wait_submission(MetalPendingSubmission &&pending) const {
                 .gpu_start_s = p->metal4_fb->gpu_start,
                 .gpu_end_s = p->metal4_fb->gpu_end,
                 .host_wake_s = wake_s};
+      // Carry per-profile GPU timestamps out to the returned MetalSubmission.
+      p->sync_submission.profile_gpu_ms = std::move(profile_gpu_ms);
     } else {
       throw std::runtime_error("Metal 4 ICB profile requires macOS 26+");
     }
@@ -3212,7 +3302,8 @@ MetalContext::wait_submission(MetalPendingSubmission &&pending) const {
   }
   return {.timing = timing,
           .shared_event_value = p->event_value,
-          .dispatch_count = p->dispatch_count};
+          .dispatch_count = p->dispatch_count,
+          .profile_gpu_ms = std::move(p->sync_submission.profile_gpu_ms)};
 }
 
 MetalPendingSubmission MetalContext::execute_batch_async(
@@ -3387,7 +3478,8 @@ MetalSubmission MetalContext::replay_icb_range(MetalIcbProfile &profile,
 }
 
 MetalSubmission
-MetalContext::replay_icb_batch(std::span<MetalIcbProfile *const> profiles) const {
+MetalContext::replay_icb_batch(std::span<MetalIcbProfile *const> profiles,
+                               bool capture_profile_timings) const {
   if (profiles.empty()) {
     return {};
   }
@@ -3443,6 +3535,7 @@ MetalContext::replay_icb_batch(std::span<MetalIcbProfile *const> profiles) const
   auto &state = *impl_->state;
   GpuTiming timing;
   std::uint64_t event_value = 0;
+  std::vector<double> profile_gpu_ms;
 
 #if __MAC_OS_X_VERSION_MAX_ALLOWED >= 260000
   if (all_metal4) {
@@ -3454,6 +3547,19 @@ MetalContext::replay_icb_batch(std::span<MetalIcbProfile *const> profiles) const
         for (auto *prof : profiles) {
           residency_sets.push_back(prof->impl_->residency);
         }
+        id ts_heap = (capture_profile_timings && profiles.size() >= 2U &&
+                      profiles.size() <= 15U)
+                         ? acquire_metal4_ts_heap(state)
+                         : nil;
+        struct TsHeapGuard {
+          RegistryState *st;
+          __strong id *heap;
+          ~TsHeapGuard() {
+            if (heap != nullptr && *heap != nil && st != nullptr) {
+              release_metal4_ts_heap(*st, *heap);
+            }
+          }
+        } ts_guard{&state, &ts_heap};
         const auto submitted = submit_metal4_work(
             state, @"omlx_m5.replay_icb_batch", residency_sets, false, false,
             false, "Metal 4 ICB batch command buffer failed",
@@ -3461,26 +3567,43 @@ MetalContext::replay_icb_batch(std::span<MetalIcbProfile *const> profiles) const
             "Metal 4 ICB batch replay failed: ",
             [&](id<MTL4CommandBuffer> command_buffer) {
               const MTLStages queue_stages = MTLStageDispatch | MTLStageBlit;
-              for (auto *prof : profiles) {
+              if (ts_heap != nil) {
+                [command_buffer
+                    writeTimestampIntoHeap:(id<MTL4CounterHeap>)ts_heap
+                                   atIndex:0];
+              }
+              for (std::size_t pi = 0; pi < profiles.size(); ++pi) {
+                auto *prof = profiles[pi];
                 const auto len = prof->impl_->plan->descriptor.dispatches.size();
-                if (len == 0) continue;
-                id<MTL4ComputeCommandEncoder> encoder =
-                    [command_buffer computeCommandEncoder];
-                if (encoder == nil) {
-                  throw std::runtime_error("Metal 4 ICB batch encoder failed");
+                if (len != 0) {
+                  id<MTL4ComputeCommandEncoder> encoder =
+                      [command_buffer computeCommandEncoder];
+                  if (encoder == nil) {
+                    throw std::runtime_error("Metal 4 ICB batch encoder failed");
+                  }
+                  [encoder barrierAfterQueueStages:queue_stages
+                                      beforeStages:queue_stages
+                                 visibilityOptions:MTL4VisibilityOptionDevice];
+                  [encoder executeCommandsInBuffer:prof->impl_->commands
+                                         withRange:NSMakeRange(0, len)];
+                  [encoder barrierAfterStages:queue_stages
+                            beforeQueueStages:queue_stages
+                            visibilityOptions:MTL4VisibilityOptionDevice];
+                  [encoder endEncoding];
                 }
-                [encoder barrierAfterQueueStages:queue_stages
-                                    beforeStages:queue_stages
-                               visibilityOptions:MTL4VisibilityOptionDevice];
-                [encoder executeCommandsInBuffer:prof->impl_->commands
-                                       withRange:NSMakeRange(0, len)];
-                [encoder barrierAfterStages:queue_stages
-                          beforeQueueStages:queue_stages
-                          visibilityOptions:MTL4VisibilityOptionDevice];
-                [encoder endEncoding];
+                if (ts_heap != nil) {
+                  [command_buffer
+                      writeTimestampIntoHeap:(id<MTL4CounterHeap>)ts_heap
+                                     atIndex:pi + 1U];
+                }
               }
             });
         timing = submitted.timing;
+        if (ts_heap != nil) {
+          profile_gpu_ms = resolve_metal4_profile_gpu_ms(
+              (id<MTL4CounterHeap>)ts_heap, profiles.size(),
+              state.metal4_ts_tick_to_ms);
+        }
       }
     } else {
       throw std::runtime_error("Metal 4 ICB batch requires macOS 26+");
@@ -3533,11 +3656,13 @@ MetalContext::replay_icb_batch(std::span<MetalIcbProfile *const> profiles) const
   }
   return {.timing = timing,
           .shared_event_value = event_value,
-          .dispatch_count = total_dispatches};
+          .dispatch_count = total_dispatches,
+          .profile_gpu_ms = std::move(profile_gpu_ms)};
 }
 
 MetalPendingSubmission MetalContext::replay_icb_batch_async(
-    std::span<MetalIcbProfile *const> profiles) const {
+    std::span<MetalIcbProfile *const> profiles,
+    bool capture_profile_timings) const {
   if (profiles.empty()) {
     auto empty_pending = std::make_unique<MetalPendingSubmission::Impl>();
     empty_pending->owner = impl_->state;
@@ -3613,35 +3738,65 @@ MetalPendingSubmission MetalContext::replay_icb_batch_async(
         for (auto *prof : profiles) {
           residency_sets.push_back(prof->impl_->residency);
         }
+        id ts_heap = (capture_profile_timings && profiles.size() >= 2U &&
+                      profiles.size() <= 15U)
+                         ? acquire_metal4_ts_heap(state)
+                         : nil;
+        bool handed_off = false;
+        struct TsHeapGuard {
+          RegistryState *st;
+          __strong id *heap;
+          bool *handed_off;
+          ~TsHeapGuard() {
+            if (!(*handed_off) && heap != nullptr && *heap != nil &&
+                st != nullptr) {
+              release_metal4_ts_heap(*st, *heap);
+            }
+          }
+        } ts_guard{&state, &ts_heap, &handed_off};
         const auto commit = submit_metal4_work_async_raw(
             state, @"omlx_m5.replay_icb_batch.async", residency_sets, false,
             false, "Metal 4 async ICB batch command buffer failed",
             [&](id<MTL4CommandBuffer> command_buffer) {
               const MTLStages queue_stages = MTLStageDispatch | MTLStageBlit;
-              for (auto *prof : profiles) {
+              if (ts_heap != nil) {
+                [command_buffer
+                    writeTimestampIntoHeap:(id<MTL4CounterHeap>)ts_heap
+                                   atIndex:0];
+              }
+              for (std::size_t pi = 0; pi < profiles.size(); ++pi) {
+                auto *prof = profiles[pi];
                 const auto len =
                     prof->impl_->plan->descriptor.dispatches.size();
-                if (len == 0)
-                  continue;
-                id<MTL4ComputeCommandEncoder> encoder =
-                    [command_buffer computeCommandEncoder];
-                if (encoder == nil) {
-                  throw std::runtime_error(
-                      "Metal 4 async ICB batch encoder failed");
+                if (len != 0) {
+                  id<MTL4ComputeCommandEncoder> encoder =
+                      [command_buffer computeCommandEncoder];
+                  if (encoder == nil) {
+                    throw std::runtime_error(
+                        "Metal 4 async ICB batch encoder failed");
+                  }
+                  [encoder barrierAfterQueueStages:queue_stages
+                                      beforeStages:queue_stages
+                                 visibilityOptions:MTL4VisibilityOptionDevice];
+                  [encoder executeCommandsInBuffer:prof->impl_->commands
+                                         withRange:NSMakeRange(0, len)];
+                  [encoder barrierAfterStages:queue_stages
+                            beforeQueueStages:queue_stages
+                            visibilityOptions:MTL4VisibilityOptionDevice];
+                  [encoder endEncoding];
                 }
-                [encoder barrierAfterQueueStages:queue_stages
-                                    beforeStages:queue_stages
-                               visibilityOptions:MTL4VisibilityOptionDevice];
-                [encoder executeCommandsInBuffer:prof->impl_->commands
-                                       withRange:NSMakeRange(0, len)];
-                [encoder barrierAfterStages:queue_stages
-                          beforeQueueStages:queue_stages
-                          visibilityOptions:MTL4VisibilityOptionDevice];
-                [encoder endEncoding];
+                if (ts_heap != nil) {
+                  [command_buffer
+                      writeTimestampIntoHeap:(id<MTL4CounterHeap>)ts_heap
+                                     atIndex:pi + 1U];
+                }
               }
             });
         pending->metal4_allocator = commit.allocator;
         pending->metal4_fb = commit.fb_state;
+        pending->metal4_ts_heap = ts_heap;
+        pending->metal4_ts_profile_count = (ts_heap != nil) ? profiles.size() : 0U;
+        handed_off = true;
         pending->start = commit.start;
         pending->commit_s = commit.commit_s;
       }

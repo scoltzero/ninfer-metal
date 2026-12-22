@@ -46,6 +46,7 @@ struct Options {
   std::uint32_t verify_tokens = 8;
   std::uint32_t decode_steps = 20;
   std::uint32_t stage_repeats = 5;
+  std::filesystem::path token_file;
   std::filesystem::path output;
 };
 
@@ -93,6 +94,8 @@ Options parse_args(int argc, char **argv) {
       o.decode_steps = parse_u32(next(), arg);
     } else if (arg == "--stage-repeats") {
       o.stage_repeats = parse_u32(next(), arg);
+    } else if (arg == "--token-file") {
+      o.token_file = next();
     } else if (arg == "--output") {
       o.output = next();
     } else if (arg == "-h" || arg == "--help") {
@@ -101,7 +104,8 @@ Options parse_args(int argc, char **argv) {
           << "       [--warmups N] [--iterations N] [--kernel-directory DIR]\n"
           << "       [--model-artifact FILE --model-config FILE]\n"
           << "       [--max-context N] [--prefill-tokens N] [--verify-tokens N]\n"
-          << "       [--decode-steps N] [--stage-repeats N] [--output FILE]\n";
+          << "       [--decode-steps N] [--stage-repeats N] [--token-file FILE]\n"
+          << "       [--output FILE]\n";
       std::exit(0);
     } else {
       throw std::invalid_argument("unknown argument: " + arg);
@@ -505,36 +509,144 @@ analyze_profile_stages(const QwenProfileDescription &desc,
   return out;
 }
 
+std::vector<std::uint32_t> load_token_file(const std::filesystem::path &path,
+                                           std::uint32_t vocab_bound) {
+  std::ifstream in(path, std::ios::binary);
+  if (!in) {
+    throw std::runtime_error("unable to open --token-file: " + path.string());
+  }
+  const std::string content((std::istreambuf_iterator<char>(in)),
+                            std::istreambuf_iterator<char>());
+  std::vector<std::uint32_t> tokens;
+  auto push_checked = [&](std::uint64_t val) {
+    if (val >= vocab_bound) {
+      throw std::runtime_error("token id out of vocab range in --token-file: " +
+                               std::to_string(val));
+    }
+    tokens.push_back(static_cast<std::uint32_t>(val));
+  };
+  const auto first_non_ws = content.find_first_not_of(" \t\r\n");
+  if (first_non_ws == std::string::npos) {
+    throw std::runtime_error("--token-file is empty: " + path.string());
+  }
+  if (content[first_non_ws] == '[' || content[first_non_ws] == '{') {
+    const Json parsed = Json::parse(content);
+    const Json &arr = parsed.is_array() ? parsed : parsed.at("tokens");
+    if (!arr.is_array()) {
+      throw std::runtime_error("--token-file JSON must be array or {\"tokens\": [...]}");
+    }
+    tokens.reserve(arr.size());
+    for (const auto &el : arr) {
+      push_checked(el.get<std::uint64_t>());
+    }
+  } else {
+    std::string cur;
+    auto flush = [&]() {
+      if (!cur.empty()) {
+        std::size_t used = 0;
+        const auto v = std::stoull(cur, &used);
+        if (used != cur.size()) {
+          throw std::runtime_error("invalid integer in --token-file: " + cur);
+        }
+        push_checked(v);
+        cur.clear();
+      }
+    };
+    for (char ch : content) {
+      if (ch == ' ' || ch == '\t' || ch == '\r' || ch == '\n' || ch == ',') {
+        flush();
+      } else {
+        cur.push_back(ch);
+      }
+    }
+    flush();
+  }
+  if (tokens.empty()) {
+    throw std::runtime_error("--token-file contains zero tokens: " + path.string());
+  }
+  return tokens;
+}
+
 Json profile_single_width_stages(
     QwenForward &forward, const QwenModelConfig &cfg,
     const std::vector<std::uint32_t> &tokens, std::uint32_t repeats,
-    const GpuSamplingOptions &sampling, std::string_view phase_name) {
+    const GpuSamplingOptions &sampling, std::string_view phase_name,
+    const std::vector<std::uint32_t> *token_pool = nullptr) {
   const auto actual_t = static_cast<std::uint32_t>(tokens.size());
   const auto desc = forward.inspect_profile(actual_t, false);
   const auto accounting = analyze_profile_stages(desc, cfg, actual_t);
+  const bool use_token_pool = (token_pool != nullptr && !token_pool->empty() &&
+                               actual_t <= 16U);
+
+  const auto vocab_bound =
+      static_cast<std::uint32_t>(std::max(1, cfg.vocab_size));
+  auto fill_window = [&](std::uint32_t rep, std::vector<std::uint32_t> &prefix,
+                         std::vector<std::uint32_t> &run_toks) {
+    if (use_token_pool) {
+      const auto &pool = *token_pool;
+      if (pool.size() >= 64ULL + actual_t) {
+        const std::size_t n_win = (pool.size() - 64ULL) / actual_t;
+        const std::size_t start = 64ULL + (rep % n_win) * actual_t;
+        prefix.assign(pool.begin() + static_cast<std::ptrdiff_t>(start - 64ULL),
+                      pool.begin() + static_cast<std::ptrdiff_t>(start));
+        run_toks.assign(pool.begin() + static_cast<std::ptrdiff_t>(start),
+                        pool.begin() + static_cast<std::ptrdiff_t>(start + actual_t));
+      } else {
+        prefix.resize(64U);
+        for (std::uint32_t i = 0; i < 64U; ++i) {
+          prefix[i] = pool[(rep * actual_t + i) % pool.size()];
+        }
+        run_toks.resize(actual_t);
+        for (std::uint32_t i = 0; i < actual_t; ++i) {
+          run_toks[i] = pool[(rep * actual_t + 64U + i) % pool.size()];
+        }
+      }
+      return;
+    }
+    prefix.resize(64U);
+    for (std::uint32_t i = 0; i < 64U; ++i) {
+      prefix[i] = (i * 37U + 11U) % vocab_bound;
+    }
+    run_toks = tokens;
+  };
 
   // Measure monolithic single-commit ICB execution first.
   std::vector<double> mono_gpu_ns;
   std::vector<double> mono_wall_ns;
   mono_gpu_ns.reserve(repeats);
   mono_wall_ns.reserve(repeats);
-  const auto vocab_bound =
-      static_cast<std::uint32_t>(std::max(1, cfg.vocab_size));
+  std::vector<double> moe_unique_samples;
+  std::vector<std::vector<double>> moe_unique_per_layer;
+  std::uint64_t moe_unique_rounds = 0;
+  std::vector<std::uint32_t> prefix_buf;
+  std::vector<std::uint32_t> run_toks_buf;
   for (std::uint32_t r = 0; r < repeats + 1U; ++r) {
     forward.reset();
+    fill_window(r, prefix_buf, run_toks_buf);
     // Seed KV cache with a short prefix when measuring decode/verify so
     // attention/GDN execute realistic non-zero state!
     if (actual_t <= 8U) {
-      std::vector<std::uint32_t> prefix(64U);
-      for (std::uint32_t i = 0; i < 64U; ++i) {
-        prefix[i] = (i * 37U + 11U) % vocab_bound;
-      }
-      static_cast<void>(forward.run(prefix, sampling, false, true, false));
+      static_cast<void>(forward.run(prefix_buf, sampling, false, true, false));
     }
-    const auto res = forward.run(tokens, sampling, false, true, false);
+    const auto res = forward.run(run_toks_buf, sampling, false, true, false);
     if (r >= 1U) {
       mono_gpu_ns.push_back(res.submission.timing.gpu_ms * 1.0e6);
       mono_wall_ns.push_back(res.submission.timing.wall_ms * 1.0e6);
+      if (!res.moe_unique_experts_per_layer.empty()) {
+        ++moe_unique_rounds;
+        if (moe_unique_per_layer.empty()) {
+          moe_unique_per_layer.resize(res.moe_unique_experts_per_layer.size());
+        }
+        for (std::size_t li = 0; li < res.moe_unique_experts_per_layer.size();
+             ++li) {
+          const double c =
+              static_cast<double>(res.moe_unique_experts_per_layer[li]);
+          moe_unique_samples.push_back(c);
+          if (li < moe_unique_per_layer.size()) {
+            moe_unique_per_layer[li].push_back(c);
+          }
+        }
+      }
     }
   }
 
@@ -548,14 +660,11 @@ Json profile_single_width_stages(
     ::setenv("OMLX_M5_PROFILE_SUBLAYERS", "1", 1);
     for (std::uint32_t r = 0; r < repeats + 1U; ++r) {
       forward.reset();
+      fill_window(r, prefix_buf, run_toks_buf);
       if (actual_t <= 8U) {
-        std::vector<std::uint32_t> prefix(64U);
-        for (std::uint32_t i = 0; i < 64U; ++i) {
-          prefix[i] = (i * 37U + 11U) % vocab_bound;
-        }
-        static_cast<void>(forward.run(prefix, sampling, false, true, false));
+        static_cast<void>(forward.run(prefix_buf, sampling, false, true, false));
       }
-      const auto res = forward.run(tokens, sampling, false, true, false);
+      const auto res = forward.run(run_toks_buf, sampling, false, true, false);
       if (r == 0U) {
         for (const auto &st : res.stage_timings) {
           sublayer_order.push_back(st.stage);
@@ -578,14 +687,11 @@ Json profile_single_width_stages(
 
   for (std::uint32_t r = 0; r < repeats + 1U; ++r) {
     forward.reset();
+    fill_window(r, prefix_buf, run_toks_buf);
     if (actual_t <= 8U) {
-      std::vector<std::uint32_t> prefix(64U);
-      for (std::uint32_t i = 0; i < 64U; ++i) {
-        prefix[i] = (i * 37U + 11U) % vocab_bound;
-      }
-      static_cast<void>(forward.run(prefix, sampling, false, true, false));
+      static_cast<void>(forward.run(prefix_buf, sampling, false, true, false));
     }
-    const auto res = forward.run(tokens, sampling, false, true, true);
+    const auto res = forward.run(run_toks_buf, sampling, false, true, true);
     if (r == 0U) {
       for (const auto &st : res.stage_timings) {
         stage_order.push_back(st.stage);
@@ -830,9 +936,10 @@ Json profile_single_width_stages(
     });
   }
 
-  return {
+  Json profile_json = {
       {"phase", phase_name},
       {"tokens", actual_t},
+      {"token_source", use_token_pool ? "token_file" : "synthetic"},
       {"profile_capacity", desc.capacity},
       {"total_dispatches", desc.dispatch_count},
       {"total_barriers", desc.barrier_count},
@@ -871,6 +978,37 @@ Json profile_single_width_stages(
       {"projection_route_summary", operator_routes_json},
       {"stage_details", std::move(stage_details_json)},
   };
+  if (!moe_unique_samples.empty()) {
+    const auto d = compute_distribution_stats(moe_unique_samples);
+    Json pl_mean = Json::array();
+    for (const auto &lv : moe_unique_per_layer) {
+      if (!lv.empty()) {
+        double s = 0.0;
+        for (double x : lv) s += x;
+        pl_mean.push_back(s / static_cast<double>(lv.size()));
+      }
+    }
+    profile_json["measured_moe_unique_experts"] = {
+        {"rounds", moe_unique_rounds},
+        {"samples", d.count},
+        {"mean", d.mean},
+        {"min", d.min},
+        {"p10", d.p50}, // filled accurately below
+        {"p50", d.p50},
+        {"p90", d.p90},
+        {"p99", d.p99},
+        {"max", d.max},
+        {"per_layer_mean", std::move(pl_mean)},
+    };
+    std::sort(moe_unique_samples.begin(), moe_unique_samples.end());
+    const double idx10 = 0.10 * static_cast<double>(moe_unique_samples.size() - 1U);
+    const std::size_t lo10 = static_cast<std::size_t>(idx10);
+    const std::size_t hi10 = std::min(lo10 + 1U, moe_unique_samples.size() - 1U);
+    const double f10 = idx10 - static_cast<double>(lo10);
+    profile_json["measured_moe_unique_experts"]["p10"] =
+        moe_unique_samples[lo10] * (1.0 - f10) + moe_unique_samples[hi10] * f10;
+  }
+  return profile_json;
 }
 
 Json run_model_suite(const Options &o, const std::filesystem::path &kernel_dir) {
@@ -978,16 +1116,23 @@ Json run_model_suite(const Options &o, const std::filesystem::path &kernel_dir) 
     t8_toks[i] = (i * 17U + 3U) % vocab_bound;
   }
 
+  std::vector<std::uint32_t> token_pool;
+  if (!o.token_file.empty()) {
+    token_pool = load_token_file(o.token_file, vocab_bound);
+  }
+  const std::vector<std::uint32_t> *pool_ptr =
+      token_pool.empty() ? nullptr : &token_pool;
   const Json decode_t1_breakdown = profile_single_width_stages(
-      forward, config, t1_toks, o.stage_repeats, sampling, "decode_t1");
+      forward, config, t1_toks, o.stage_repeats, sampling, "decode_t1",
+      pool_ptr);
   const Json verify_t8_breakdown = profile_single_width_stages(
       forward, config, t8_toks, o.stage_repeats, sampling,
-      "verify_or_batch_t" + std::to_string(o.verify_tokens));
+      "verify_or_batch_t" + std::to_string(o.verify_tokens), pool_ptr);
   const Json prefill_breakdown = profile_single_width_stages(
       forward, config, prompt, std::max<std::uint32_t>(2U, o.stage_repeats / 2U),
-      sampling, "prefill_t" + std::to_string(o.prefill_tokens));
+      sampling, "prefill_t" + std::to_string(o.prefill_tokens), nullptr);
 
-  return {
+  Json model_json = {
       {"artifact", o.model_artifact.filename().string()},
       {"source_repo", artifact.summary().source_repo},
       {"source_revision", artifact.summary().source_revision},
@@ -1034,6 +1179,11 @@ Json run_model_suite(const Options &o, const std::filesystem::path &kernel_dir) 
            {"prefill", prefill_breakdown},
        }},
   };
+  if (!o.token_file.empty()) {
+    model_json["token_file"] = o.token_file.string();
+    model_json["token_file_count"] = token_pool.size();
+  }
+  return model_json;
 }
 
 void write_atomic_json(const std::filesystem::path &path, const Json &payload) {

@@ -189,6 +189,9 @@ struct MetalSubmission {
   GpuTiming timing;
   std::uint64_t shared_event_value = 0;
   std::uint64_t dispatch_count = 0;
+  // Optional per-profile GPU durations (ms) populated when replay_icb_batch*
+  // is called with capture_profile_timings=true on Metal 4.
+  std::vector<double> profile_gpu_ms;
 };
 
 // In-flight asynchronous command-buffer submission handle for 2-deep pure-AR
@@ -511,11 +514,13 @@ public:
   replay_icb_async(MetalIcbProfile &profile,
                    std::string_view range_key = "full") const;
   [[nodiscard]] MetalPendingSubmission
-  replay_icb_batch_async(std::span<MetalIcbProfile *const> profiles) const;
+  replay_icb_batch_async(std::span<MetalIcbProfile *const> profiles,
+                         bool capture_profile_timings = false) const;
   [[nodiscard]] MetalSubmission
   wait_submission(MetalPendingSubmission &&pending) const;
   [[nodiscard]] MetalSubmission
-  replay_icb_batch(std::span<MetalIcbProfile *const> profiles) const;
+  replay_icb_batch(std::span<MetalIcbProfile *const> profiles,
+                   bool capture_profile_timings = false) const;
   [[nodiscard]] MetalSubmission replay_icb_batch_with_async_host_stage(
       std::span<MetalIcbProfile *const> pre_profiles,
       MetalIcbProfile &split_profile,

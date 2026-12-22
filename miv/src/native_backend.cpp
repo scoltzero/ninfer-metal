@@ -96,6 +96,9 @@ enum Phase : std::size_t {
   sp_prepare_draft,  // draft frontier/epoch sync
   sp_draft_host,   // draft propose host wall
   sp_draft_gpu,
+  sp_draft_cb1_gpu,
+  sp_draft_cb2_gpu,
+  sp_tree_bridge_gpu,
   sp_draft_queue,
   sp_draft_wake,
   sp_flush_commit,   // wait for previous round's async commit
@@ -128,7 +131,8 @@ constexpr std::array<const char *, kCount> kNames{
     "ar_finish_wait", "ar_readback", "ar_sync_run", "ar_post",
     "ar_post_outer", "ar_gpu", "ar_queue", "ar_wake", "ar_gpu_idle",
     "sp_interval", "sp_sched_gap", "sp_pre", "sp_controller",
-    "sp_prepare_draft", "sp_draft_host", "sp_draft_gpu", "sp_draft_queue",
+    "sp_prepare_draft", "sp_draft_host", "sp_draft_gpu", "sp_draft_cb1_gpu",
+    "sp_draft_cb2_gpu", "sp_tree_bridge_gpu", "sp_draft_queue",
     "sp_draft_wake", "sp_flush_commit", "sp_verify_host", "sp_verify_gpu",
     "sp_verify_queue", "sp_verify_wake", "sp_select", "sp_select_gpu",
     "sp_commit", "sp_commit_gpu", "sp_bookkeep", "sp_publish",
@@ -362,6 +366,47 @@ struct Q4TreeDumpLedger {
   bool last_greedy = true;
 };
 
+// [MODEL:Qwen4-35B-A3B] Stage 9-1(b): collector for OMLX_M5_Q4_DEBUG_MOE_UNIQUE=1.
+struct MoeUniqueDebugCollector {
+  std::map<std::uint32_t, std::uint64_t> width_rounds;
+  std::vector<std::uint16_t> all_layer_samples;
+  std::vector<double> all_round_means;
+  std::vector<std::uint16_t> w8_layer_samples;
+  std::vector<double> w8_round_means;
+  std::vector<std::vector<std::uint16_t>> all_per_layer;
+  std::vector<std::vector<std::uint16_t>> w8_per_layer;
+
+  void record(std::uint32_t width,
+              const std::vector<std::uint16_t> &per_layer_counts) {
+    if (per_layer_counts.empty()) {
+      return;
+    }
+    ++width_rounds[width];
+    if (all_per_layer.empty()) {
+      all_per_layer.resize(per_layer_counts.size());
+      w8_per_layer.resize(per_layer_counts.size());
+    }
+    double sum = 0.0;
+    const std::size_t nl =
+        std::min(per_layer_counts.size(), all_per_layer.size());
+    for (std::size_t li = 0; li < nl; ++li) {
+      const std::uint16_t c = per_layer_counts[li];
+      sum += double(c);
+      all_layer_samples.push_back(c);
+      all_per_layer[li].push_back(c);
+      if (width == 8U) {
+        w8_layer_samples.push_back(c);
+        w8_per_layer[li].push_back(c);
+      }
+    }
+    const double rmean = sum / double(nl);
+    all_round_means.push_back(rmean);
+    if (width == 8U) {
+      w8_round_means.push_back(rmean);
+    }
+  }
+};
+
 [[nodiscard]] bool dump_uma_breakdown_enabled() noexcept {
   const char *env = std::getenv("OMLX_M5_DUMP_UMA_BREAKDOWN");
   return env != nullptr && std::string_view(env) == "1";
@@ -529,6 +574,12 @@ void log_uma_top_buffers(const char *label, const QwenForwardMemoryPlan &plan,
 
 [[nodiscard]] bool q4_s10_r7_draft_ahead_disabled() noexcept {
   const char *env = std::getenv("OMLX_M5_DISABLE_Q4_S10_R7_DRAFT_AHEAD");
+  return env != nullptr && std::string_view(env) == "1";
+}
+
+// [MODEL:Qwen4-35B-A3B] Stage 9-1(a) rollback toggle: disable Metal 4 GPU timestamps for CB1 batch.
+[[nodiscard]] bool q4_s10_cb1_gpu_ts_disabled() noexcept {
+  const char *env = std::getenv("OMLX_M5_DISABLE_Q4_S10_CB1_GPU_TS");
   return env != nullptr && std::string_view(env) == "1";
 }
 
@@ -8242,6 +8293,73 @@ public:
       } catch (...) {
       }
     }
+    if (!moe_unique_dbg_.all_round_means.empty()) {
+      try {
+        auto stats_d = [](std::vector<double> v) -> nlohmann::json {
+          if (v.empty()) {
+            return nlohmann::json::object();
+          }
+          std::sort(v.begin(), v.end());
+          auto pct = [&](double q) -> double {
+            const double idx = q * double(v.size() - 1U);
+            const std::size_t lo = std::size_t(idx);
+            const std::size_t hi = std::min(lo + 1U, v.size() - 1U);
+            const double f = idx - double(lo);
+            return v[lo] * (1.0 - f) + v[hi] * f;
+          };
+          double s = 0.0;
+          for (double x : v) s += x;
+          return {{"n", v.size()},
+                  {"mean", s / double(v.size())},
+                  {"min", v.front()},
+                  {"p10", pct(0.10)},
+                  {"p50", pct(0.50)},
+                  {"p90", pct(0.90)},
+                  {"p99", pct(0.99)},
+                  {"max", v.back()}};
+        };
+        auto to_d = [](const std::vector<std::uint16_t> &u) {
+          std::vector<double> out;
+          out.reserve(u.size());
+          for (auto x : u) out.push_back(double(x));
+          return out;
+        };
+        nlohmann::json wh = nlohmann::json::object();
+        for (const auto &[w, cnt] : moe_unique_dbg_.width_rounds) {
+          wh[std::to_string(w)] = cnt;
+        }
+        const auto &pl_src = !moe_unique_dbg_.w8_round_means.empty()
+                                 ? moe_unique_dbg_.w8_per_layer
+                                 : moe_unique_dbg_.all_per_layer;
+        nlohmann::json pl_mean = nlohmann::json::array();
+        nlohmann::json pl_p50 = nlohmann::json::array();
+        nlohmann::json pl_p90 = nlohmann::json::array();
+        for (const auto &lv : pl_src) {
+          const auto st = stats_d(to_d(lv));
+          if (!st.empty()) {
+            pl_mean.push_back(st["mean"]);
+            pl_p50.push_back(st["p50"]);
+            pl_p90.push_back(st["p90"]);
+          }
+        }
+        nlohmann::json j = {
+            {"prompt_tokens", prompt_.size()},
+            {"produced", produced_},
+            {"width_rounds", wh},
+            {"all_round_mean", stats_d(moe_unique_dbg_.all_round_means)},
+            {"all_layer_samples", stats_d(to_d(moe_unique_dbg_.all_layer_samples))},
+            {"w8_round_mean", stats_d(moe_unique_dbg_.w8_round_means)},
+            {"w8_layer_samples", stats_d(to_d(moe_unique_dbg_.w8_layer_samples))},
+            {"per_layer_scope",
+             !moe_unique_dbg_.w8_round_means.empty() ? "w8" : "all"},
+            {"per_layer_mean", std::move(pl_mean)},
+            {"per_layer_p50", std::move(pl_p50)},
+            {"per_layer_p90", std::move(pl_p90)},
+        };
+        std::fprintf(stderr, "miv q4_moe_unique %s\n", j.dump().c_str());
+      } catch (...) {
+      }
+    }
     const bool unwinding = std::uncaught_exceptions() > 0;
     const bool hard_aborted = is_hard_aborted();
     const bool discard_spec_state = unwinding || hard_aborted || failed_;
@@ -13854,6 +13972,8 @@ private:
           !program().has_sparse_cold_kv() &&
           is_q4_tree && !q4_s10_r7_draft_ahead_disabled() &&
           draft()->supports_tree_draft_ahead();
+      // [MODEL:Qwen4-35B-A3B] Stage 9-1(a): hardware GPU timestamps for CB1 ICB batch.
+      const bool want_cb1_ts = is_q4_tree && !q4_s10_cb1_gpu_ts_disabled();
       MetalSubmission batch_sub{};
       double ahead_prev_gpu_ms = 0.0;
       std::uint64_t ahead_prev_dispatches = 0;
@@ -13865,11 +13985,13 @@ private:
                       std::array<MetalIcbProfile *, 5>{
                           commit_icb, draft_prep.icb,
                           &(*tree_bridge->profile.icb), verify_icb,
-                          select_prep.icb})
+                          select_prep.icb},
+                      want_cb1_ts)
                 : owner_.context.replay_icb_batch_async(
                       std::array<MetalIcbProfile *, 4>{
                           draft_prep.icb, &(*tree_bridge->profile.icb),
-                          verify_icb, select_prep.icb});
+                          verify_icb, select_prep.icb},
+                      want_cb1_ts);
 
         if (use_draft_ahead_hit) {
           auto ahead_prev = std::move(*in_flight_draft_ahead_);
@@ -13929,16 +14051,23 @@ private:
                       std::array<MetalIcbProfile *, 5>{
                           commit_icb, draft_prep.icb,
                           &(*tree_bridge->profile.icb), verify_icb,
-                          select_prep.icb})
+                          select_prep.icb},
+                      want_cb1_ts)
                 : owner_.context.replay_icb_batch(
                       std::array<MetalIcbProfile *, 4>{
                           draft_prep.icb, &(*tree_bridge->profile.icb),
-                          verify_icb, select_prep.icb});
+                          verify_icb, select_prep.icb},
+                      want_cb1_ts);
       }
       const double pt_sub1 = pt_on ? phase_timing::now_us() : 0.0;
       flush_in_flight_commit();
       const double pt_flush1 = pt_on ? phase_timing::now_us() : 0.0;
 
+      const std::size_t cb1_base_idx = (commit_icb != nullptr) ? 1U : 0U;
+      const bool has_cb1_ts =
+          want_cb1_ts &&
+          batch_sub.profile_gpu_ms.size() == (cb1_base_idx + 4U) &&
+          batch_sub.profile_gpu_ms[cb1_base_idx + 2U] > 0.0;
       const double cb1_gpu_ms = batch_sub.timing.gpu_ms;
       const double est_draft_ms =
           is_q4_tree
@@ -13948,9 +14077,11 @@ private:
       const double est_cb1_draft_gpu_ms =
           use_draft_ahead_hit ? 0.60 : std::max(0.10, est_draft_ms - 0.30);
       const double commit_gpu_share =
-          (commit_icb != nullptr && cb1_gpu_ms > 0.0)
-              ? std::min(last_commit_gpu_ms_, cb1_gpu_ms * 0.05)
-              : 0.0;
+          has_cb1_ts
+              ? ((commit_icb != nullptr) ? batch_sub.profile_gpu_ms[0] : 0.0)
+              : ((commit_icb != nullptr && cb1_gpu_ms > 0.0)
+                     ? std::min(last_commit_gpu_ms_, cb1_gpu_ms * 0.05)
+                     : 0.0);
       if (commit_icb != nullptr) {
         if (pt_on) {
           pt_.add(phase_timing::sp_commit_gpu, commit_gpu_share * 1000.0);
@@ -13965,18 +14096,30 @@ private:
       const double batch_wall_ms =
           pt_on ? ((pt_sub1 - pt_sub0) * 1e-3) : batch_sub.timing.wall_ms;
       const double cb1_avail_gpu_ms = std::max(0.0, cb1_gpu_ms - commit_gpu_share);
+      const double cb1_tree_bridge_gpu_ms =
+          has_cb1_ts ? batch_sub.profile_gpu_ms[cb1_base_idx + 1U] : 0.0;
       const double cb1_draft_gpu_share =
-          cb1_avail_gpu_ms > 0.0
-              ? std::min(est_cb1_draft_gpu_ms,
-                         cb1_avail_gpu_ms * (use_draft_ahead_hit ? 0.25 : 0.45))
-              : 0.0;
+          has_cb1_ts
+              ? (batch_sub.profile_gpu_ms[cb1_base_idx + 0U] +
+                 cb1_tree_bridge_gpu_ms)
+              : (cb1_avail_gpu_ms > 0.0
+                     ? std::min(est_cb1_draft_gpu_ms,
+                                cb1_avail_gpu_ms *
+                                    (use_draft_ahead_hit ? 0.25 : 0.45))
+                     : 0.0);
       const double draft_gpu_share = ahead_prev_gpu_ms + cb1_draft_gpu_share;
       const double select_gpu_share =
-          cb1_avail_gpu_ms > 0.0
-              ? std::min(0.14, (cb1_avail_gpu_ms - cb1_draft_gpu_share) * 0.05)
-              : 0.0;
+          has_cb1_ts
+              ? batch_sub.profile_gpu_ms[cb1_base_idx + 3U]
+              : (cb1_avail_gpu_ms > 0.0
+                     ? std::min(0.14,
+                                (cb1_avail_gpu_ms - cb1_draft_gpu_share) * 0.05)
+                     : 0.0);
       const double verify_gpu_share =
-          std::max(0.0, cb1_avail_gpu_ms - cb1_draft_gpu_share - select_gpu_share);
+          has_cb1_ts
+              ? batch_sub.profile_gpu_ms[cb1_base_idx + 2U]
+              : std::max(0.0, cb1_avail_gpu_ms - cb1_draft_gpu_share -
+                                  select_gpu_share);
 
       DFlash2DraftResult proposal{};
       if (use_draft_ahead_hit) {
@@ -14017,6 +14160,10 @@ private:
       MetalSubmission ver_sub = batch_sub;
       ver_sub.timing.gpu_ms = verify_gpu_share;
       step_ = program().finish_prepared_verify(eff_tree_rows, std::move(ver_sub));
+      if (!step_.moe_unique_experts_per_layer.empty()) {
+        moe_unique_dbg_.record(eff_tree_rows,
+                               step_.moe_unique_experts_per_layer);
+      }
       tree_verify_guard.active = false;
       const double pt_sel0 = pt_on ? phase_timing::now_us() : 0.0;
       TargetGpuVerifyDecision preselected{};
@@ -14047,6 +14194,12 @@ private:
         pt_.add(phase_timing::sp_draft_host, draft_host_us);
         pt_.add(phase_timing::sp_draft_gpu,
                 proposal.submission.timing.gpu_ms * 1000.0);
+        pt_.add(phase_timing::sp_draft_cb1_gpu, cb1_draft_gpu_share * 1000.0);
+        pt_.add(phase_timing::sp_draft_cb2_gpu, ahead_prev_gpu_ms * 1000.0);
+        if (has_cb1_ts) {
+          pt_.add(phase_timing::sp_tree_bridge_gpu,
+                  cb1_tree_bridge_gpu_ms * 1000.0);
+        }
         pt_.add(phase_timing::sp_verify_host,
                 std::max(0.0, net_host_us - draft_host_us));
         pt_.add(phase_timing::sp_select, sel_host_us);
@@ -15597,6 +15750,7 @@ private:
   // [Stage2A] OMLX_M5_PHASE_TIMING=1 ledger (untouched when disabled).
   phase_timing::RequestLedger pt_;
   detail::Q4TreeDumpLedger q4_tree_dump_;
+  detail::MoeUniqueDebugCollector moe_unique_dbg_;
   double pt_dec_begin_us_ = 0.0, pt_dec_end_us_ = 0.0;
   std::uint32_t pt_step_kind_ = 0U; // 0 other, 1 AR decode, 2 DFlash2 round
   std::size_t offset_ = 0, matched_tokens_ = 0, prefix_created_tokens_ = 0,

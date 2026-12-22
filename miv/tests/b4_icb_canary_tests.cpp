@@ -1,5 +1,6 @@
 #include <array>
 #include <atomic>
+#include <cmath>
 #include <cstdint>
 #include <cstring>
 #include <iostream>
@@ -251,6 +252,28 @@ void test_replay_icb_batch_barriers_and_stats_locking() {
              prof_a.stats().replay_count == kIters &&
              prof_b.stats().replay_count == kIters,
          "MIVR-11 replay_icb_batch stats accounting/locking failed");
+
+  if (context.capabilities().metal4_nax_runtime) {
+    const auto timed = context.replay_icb_batch(batch_profiles, true);
+    expect(timed.profile_gpu_ms.size() == batch_profiles.size(),
+           "Stage 9-1(a) replay_icb_batch profile_gpu_ms size mismatch");
+    for (double ms : timed.profile_gpu_ms) {
+      expect(ms >= 0.0 && std::isfinite(ms),
+             "Stage 9-1(a) replay_icb_batch profile_gpu_ms invalid");
+    }
+    const auto timed_async = context.wait_submission(
+        context.replay_icb_batch_async(batch_profiles, true));
+    expect(timed_async.profile_gpu_ms.size() == batch_profiles.size(),
+           "Stage 9-1(a) replay_icb_batch_async profile_gpu_ms size mismatch");
+    for (double ms : timed_async.profile_gpu_ms) {
+      expect(ms >= 0.0 && std::isfinite(ms),
+             "Stage 9-1(a) replay_icb_batch_async profile_gpu_ms invalid");
+    }
+    std::cout << "  [Stage 9-1a] sync_ts=[" << timed.profile_gpu_ms[0] << ", "
+              << timed.profile_gpu_ms[1] << "] ms  async_ts=["
+              << timed_async.profile_gpu_ms[0] << ", "
+              << timed_async.profile_gpu_ms[1] << "] ms\n";
+  }
 }
 
 void test_icb_rejects_threadgroups_indirect() {

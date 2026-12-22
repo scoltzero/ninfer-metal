@@ -392,6 +392,12 @@ bool q4_s10_cached_states_int8_disabled() noexcept {
   return env != nullptr && std::string_view(env) == "1";
 }
 
+// [MODEL:Qwen4-35B-A3B] Stage 9-1(b): debug-only MoE unique active experts counter.
+bool q4_debug_moe_unique_env_enabled() noexcept {
+  const char *env = std::getenv("OMLX_M5_Q4_DEBUG_MOE_UNIQUE");
+  return env != nullptr && std::string_view(env) == "1";
+}
+
 bool q4_s10_stage7c_force_for_test() noexcept {
   const char *env = std::getenv("OMLX_M5_Q4_S10_STAGE7C_FORCE_FOR_TEST");
   return env != nullptr && std::string_view(env) == "1";
@@ -1460,6 +1466,19 @@ public:
         }
       }
       cached_states_int8_active_ = any_f32_gdn;
+    }
+    // [MODEL:Qwen4-35B-A3B] Stage 9-1(b): allocate debug route_ids snapshot buffer only when explicitly enabled.
+    moe_debug_unique_enabled_ =
+        q4_debug_moe_unique_env_enabled() &&
+        c.is_qwen4_exp && h == 2048U && c.num_experts == 256 && f == 512U &&
+        c.num_experts_per_token == 8 && !blocks.empty();
+    if (moe_debug_unique_enabled_) {
+      const U64 dbg_bytes = mul(U64(blocks.size()), 16ULL * 8ULL * 4ULL);
+      moe_debug_route_ids_buf_ =
+          std::make_unique<MetalBuffer>(context.make_buffer(dbg_bytes));
+      moe_debug_route_ids_buf_->zero();
+      moe_debug_route_ids_ =
+          Ref{moe_debug_route_ids_buf_.get(), 0ULL, dbg_bytes};
     }
     if (merged_lora_ != nullptr &&
         !merged_lora_->views_by_object_id.empty()) {
@@ -11480,6 +11499,15 @@ public:
                 router, route_ids, route_scores, shared_gate, delta, t, h, f,
                 top_k, num_exp, config.norm_topk_prob, explicit_t,
                 expert_output, /*allow_chained=*/!compiling_verify_exact_t1_)) {
+          if (moe_debug_unique_enabled_ &&
+              moe_debug_route_ids_.buffer != nullptr &&
+              layer_index < blocks.size() && t <= 16U) {
+            const U64 layer_off = U64(layer_index) * 16ULL * 8ULL * 4ULL;
+            const U64 copy_bytes = U64(t) * 8ULL * 4ULL;
+            copy(e, route_ids,
+                 Ref{moe_debug_route_ids_.buffer, layer_off, copy_bytes},
+                 copy_bytes);
+          }
           if (io_sq_slot != nullptr)
             *io_sq_slot = std::nullopt;
           return;
@@ -12104,6 +12132,7 @@ public:
              : "") +
         (detail::forward::q4_s10_moe_par64_disabled() ? ".q4mp64b0" : "") +
         (cached_states_int8_active_ ? ".q4cs_i8" : "") +
+        (moe_debug_unique_enabled_ ? ".q4moedbg1" : "") +
         (mla_paged_active_ ? ".mlap1" : "") +
         (gdn_chunk_nax_enabled_
              ? ".gdnck2m" + std::to_string(gdn_chunk_nax_min_tokens())
@@ -23565,7 +23594,7 @@ public:
         } else if (result.token >= v) {
           throw std::runtime_error("nonfinite or invalid legacy sampled token");
         }
-        if (inspect_tensors) {
+  if (inspect_tensors) {
           result.hidden = bf16_values(*norm.buffer, h);
           result.logits = bf16_values(*logits.buffer, v);
           result.host_read_bytes += mul(U64(h) + U64(v), 2ULL);
@@ -23783,6 +23812,36 @@ public:
   bool flash_nax_prefill_ = false;
   bool affine4_nax_eligible_ = false;
   bool cached_states_int8_active_ = false;
+  bool moe_debug_unique_enabled_ = false;
+  std::unique_ptr<MetalBuffer> moe_debug_route_ids_buf_;
+  Ref moe_debug_route_ids_;
+
+  [[nodiscard]] std::vector<std::uint16_t>
+  read_moe_unique_experts_per_layer(U32 rows) const {
+    if (!moe_debug_unique_enabled_ || moe_debug_route_ids_.buffer == nullptr ||
+        rows < 2U || rows > 16U || blocks.empty()) {
+      return {};
+    }
+    const U64 total_bytes = mul(U64(blocks.size()), 16ULL * 8ULL * 4ULL);
+    const auto view = moe_debug_route_ids_.buffer->view(0ULL, total_bytes);
+    const auto *words_ptr = reinterpret_cast<const U32 *>(view.data());
+    std::vector<std::uint16_t> counts(blocks.size(), 0U);
+    const U32 slots = rows * 8U;
+    for (std::size_t li = 0; li < blocks.size(); ++li) {
+      std::array<std::uint64_t, 4> seen{};
+      const U32 *row_ptr = words_ptr + li * 128ULL;
+      for (U32 s = 0; s < slots; ++s) {
+        const U32 eid = row_ptr[s];
+        if (eid < 256U) {
+          seen[eid >> 6U] |= (1ULL << (eid & 63U));
+        }
+      }
+      counts[li] = static_cast<std::uint16_t>(
+          std::popcount(seen[0]) + std::popcount(seen[1]) +
+          std::popcount(seen[2]) + std::popcount(seen[3]));
+    }
+    return counts;
+  }
   Ref attention_positions;
   Ref active_kv_positions;
   bool tree_verify_eligible_ = false;
@@ -26955,6 +27014,8 @@ QwenForwardResult QwenForward::finish_verify(MetalPendingSubmission &&pending,
       .short_matrix_calls = prof ? prof->short_matrix_calls : 0U,
       .short_lane_calls = prof ? prof->short_lane_calls : 0U,
       .submission = std::move(sub),
+      .moe_unique_experts_per_layer =
+          p.read_moe_unique_experts_per_layer(p.pending_verify),
   };
 }
 
@@ -27228,6 +27289,10 @@ QwenForwardResult QwenForward::execute(std::span<const U32> tokens,
     } else if (result.token >= p.v) {
       throw std::runtime_error("nonfinite or invalid legacy sampled token");
     }
+  }
+  if (!profile_stages && !profile_sublayers && p.moe_debug_unique_enabled_) {
+    result.moe_unique_experts_per_layer =
+        p.read_moe_unique_experts_per_layer(U32(tokens.size()));
   }
   if (inspect_tensors) {
     if (p.route_trace.buffer && p.config.num_experts > 0) {
@@ -32012,6 +32077,8 @@ QwenForwardResult QwenForward::finish_prepared_verify(U32 count,
       .short_matrix_calls = prof ? prof->short_matrix_calls : 0U,
       .short_lane_calls = prof ? prof->short_lane_calls : 0U,
       .submission = std::move(sub),
+      .moe_unique_experts_per_layer =
+          p.read_moe_unique_experts_per_layer(p.pending_verify),
   };
 }
 
