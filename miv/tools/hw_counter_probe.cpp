@@ -47,6 +47,7 @@ struct Options {
   std::uint32_t decode_steps = 20;
   std::uint32_t stage_repeats = 5;
   std::filesystem::path token_file;
+  std::uint32_t moe_forced_unique = 0;
   std::filesystem::path output;
 };
 
@@ -96,6 +97,8 @@ Options parse_args(int argc, char **argv) {
       o.stage_repeats = parse_u32(next(), arg);
     } else if (arg == "--token-file") {
       o.token_file = next();
+    } else if (arg == "--moe-forced-unique") {
+      o.moe_forced_unique = parse_u32(next(), arg);
     } else if (arg == "--output") {
       o.output = next();
     } else if (arg == "-h" || arg == "--help") {
@@ -650,6 +653,52 @@ Json profile_single_width_stages(
     }
   }
 
+  // Optional opt-in MoE per-dispatch timeline when OMLX_M5_PROBE_MOE_DISPATCHES=1.
+  Json moe_timeline_json = Json::object();
+  if (const char *mt_env = std::getenv("OMLX_M5_PROBE_MOE_DISPATCHES");
+      mt_env != nullptr && std::string_view(mt_env) == "1" &&
+      phase_name.rfind("verify_or_batch", 0) == 0) {
+    ::setenv("OMLX_M5_PROFILE_SUBLAYERS", "1", 1);
+    for (const char *mode : {"mono", "wave", "disp"}) {
+      ::setenv("OMLX_M5_PROFILE_MOE_DISPATCHES", mode, 1);
+      std::map<std::string, std::vector<double>> samples_ms;
+      std::map<std::string, std::uint64_t> disps;
+      std::vector<std::string> order;
+      for (std::uint32_t r = 0; r < repeats + 1U; ++r) {
+        forward.reset();
+        fill_window(r, prefix_buf, run_toks_buf);
+        if (actual_t <= 8U) {
+          static_cast<void>(forward.run(prefix_buf, sampling, false, true, false));
+        }
+        const auto res = forward.run(run_toks_buf, sampling, false, true, false);
+        if (r == 0U) {
+          for (const auto &st : res.stage_timings) {
+            order.push_back(st.stage);
+            disps[st.stage] = st.dispatch_count;
+          }
+        } else {
+          for (const auto &st : res.stage_timings) {
+            samples_ms[st.stage].push_back(st.gpu_ms);
+          }
+        }
+      }
+      Json arr = Json::array();
+      for (const auto &k : order) {
+        const auto d = compute_distribution_stats(samples_ms[k]);
+        arr.push_back({
+            {"label", k},
+            {"dispatches_40l", disps[k]},
+            {"p50_gpu_ms_40l", d.p50},
+            {"mean_gpu_ms_40l", d.mean},
+            {"per_layer_p50_us", d.p50 * 1000.0 / 40.0},
+        });
+      }
+      moe_timeline_json[mode] = std::move(arr);
+    }
+    ::unsetenv("OMLX_M5_PROFILE_MOE_DISPATCHES");
+    ::unsetenv("OMLX_M5_PROFILE_SUBLAYERS");
+  }
+
   // Optional opt-in sublayer micro-X-ray when OMLX_M5_PROBE_SUBLAYERS=1.
   std::map<std::string, std::vector<double>> sublayer_gpu_samples_ns;
   std::map<std::string, std::uint64_t> sublayer_dispatches;
@@ -974,6 +1023,7 @@ Json profile_single_width_stages(
                            mono_gpu.mean, mono_effective_gbs)},
       {"sublayer_breakdown", format_buckets(arch_buckets)},
       {"sublayer_gpu_timings", std::move(sublayer_gpu_json)},
+      {"moe_dispatch_timeline", std::move(moe_timeline_json)},
       {"kernel_family_breakdown", format_buckets(kernel_family_buckets)},
       {"projection_route_summary", operator_routes_json},
       {"stage_details", std::move(stage_details_json)},
@@ -1012,6 +1062,14 @@ Json profile_single_width_stages(
 }
 
 Json run_model_suite(const Options &o, const std::filesystem::path &kernel_dir) {
+  if (o.moe_forced_unique >= 8U) {
+    ::setenv("OMLX_M5_Q4_DEBUG_FORCE_MOE_UNIQUE",
+             std::to_string(o.moe_forced_unique).c_str(), 1);
+  }
+  if (const char *mt = std::getenv("OMLX_M5_PROBE_MOE_DISPATCHES");
+      mt != nullptr && std::string_view(mt) == "1") {
+    ::setenv("OMLX_M5_PROFILE_MOE_DISPATCHES", "mono", 1);
+  }
   auto context = MetalContext::create();
   const auto artifact = ArtifactModel::open(o.model_artifact, true);
   const auto config = load_qwen_model_config(o.model_config);
@@ -1182,6 +1240,9 @@ Json run_model_suite(const Options &o, const std::filesystem::path &kernel_dir) 
   if (!o.token_file.empty()) {
     model_json["token_file"] = o.token_file.string();
     model_json["token_file_count"] = token_pool.size();
+  }
+  if (o.moe_forced_unique >= 8U) {
+    model_json["moe_forced_unique"] = o.moe_forced_unique;
   }
   return model_json;
 }

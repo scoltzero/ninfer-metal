@@ -295,6 +295,11 @@ struct MetalBufferBinding {
   std::uint64_t offset = 0;
 };
 
+struct MetalIcbSubrange {
+  std::uint32_t location = 0;
+  std::uint32_t length = 0;
+};
+
 struct MetalBufferCopy {
   const MetalBuffer *source = nullptr;
   std::uint64_t source_offset = 0;
@@ -510,6 +515,11 @@ public:
   [[nodiscard]] MetalSubmission
   replay_icb_range(MetalIcbProfile &profile, std::uint32_t location,
                    std::uint32_t length) const;
+  // Executes multiple subranges of one ICB inside a single Metal 4 command
+  // buffer with per-subrange hardware timestamp boundaries (Stage 9-3 diag).
+  [[nodiscard]] MetalSubmission
+  replay_icb_subranges_timed(MetalIcbProfile &profile,
+                             std::span<const MetalIcbSubrange> ranges) const;
   [[nodiscard]] MetalPendingSubmission
   replay_icb_async(MetalIcbProfile &profile,
                    std::string_view range_key = "full") const;

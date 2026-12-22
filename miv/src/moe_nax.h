@@ -3320,7 +3320,7 @@ inline bool emit_moe9_q4_v4_bt(
     Ref shared_gate_logit, Ref delta_out, U32 rows, U32 h, U32 f, U32 top_k,
     U32 num_experts, bool norm_topk_prob,
     std::optional<U32> explicit_t = {}, Ref fallback_mid = {},
-    bool allow_chained = true) {
+    bool allow_chained = true, Ref forced_router_logits = {}) {
   if (h != 2048u || f != 512u || top_k != 8u || num_experts != 256u ||
       rows == 0u || rows > 16u) {
     return false;
@@ -3457,11 +3457,18 @@ inline bool emit_moe9_q4_v4_bt(
                 "OMLX_M5_DISABLE_Q4_S10_MOE_CHAINED");
 
         // Wave 1.5 (co-dispatched, 0 barrier): standalone route (+ group if chained) + shared SwiGLU+FWHT64.
+        const Ref eff_router_logits =
+            (forced_router_logits.buffer != nullptr) ? forced_router_logits
+                                                     : router_logits;
+        const std::optional<bool> rt_barrier =
+            (forced_router_logits.buffer != nullptr) ? std::optional<bool>{true}
+                                                     : std::nullopt;
         if (use_chained) {
           auto &rt_d = e.emit(
               "moe_nax", "omlx_m5_moe9_q4_route_group_e256_bt",
               {.width = 256ULL, .height = 1ULL}, {.width = 256u},
-              {router_logits, route_ids, route_scores, ws.fused_sync});
+              {eff_router_logits, route_ids, route_scores, ws.fused_sync},
+              rt_barrier);
           e.dynamic(rt_d, 4,
                     words({f, h, U32(gw.padded_k), up_spad, up_smode, 256u, 8u,
                            fwht_flags, rows}),
@@ -3470,7 +3477,7 @@ inline bool emit_moe9_q4_v4_bt(
           auto &rt_d = e.emit(
               "moe_nax", "omlx_m5_moe9_q4_route_e256_only_bt",
               {.width = 32ULL, .height = rows}, {.width = 32u},
-              {router_logits, route_ids, route_scores});
+              {eff_router_logits, route_ids, route_scores}, rt_barrier);
           e.dynamic(rt_d, 3,
                     words({f, h, U32(gw.padded_k), up_spad, up_smode, 256u, 8u,
                            fwht_flags, rows}),

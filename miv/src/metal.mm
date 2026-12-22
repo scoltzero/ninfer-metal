@@ -3477,6 +3477,134 @@ MetalSubmission MetalContext::replay_icb_range(MetalIcbProfile &profile,
           .dispatch_count = length};
 }
 
+MetalSubmission MetalContext::replay_icb_subranges_timed(
+    MetalIcbProfile &profile,
+    std::span<const MetalIcbSubrange> ranges) const {
+  if (profile.impl_ == nullptr ||
+      profile.impl_->owner.get() != impl_->state.get()) {
+    throw std::invalid_argument("Metal ICB profile is empty or foreign");
+  }
+  if (ranges.empty()) {
+    return {};
+  }
+  const std::uint64_t total_dispatches =
+      profile.impl_->plan->descriptor.dispatches.size();
+  std::uint64_t dispatch_sum = 0;
+  for (const auto &r : ranges) {
+    if (r.length == 0 ||
+        static_cast<std::uint64_t>(r.location) +
+                static_cast<std::uint64_t>(r.length) >
+            total_dispatches) {
+      throw std::out_of_range("Metal ICB subrange is out of bounds");
+    }
+    dispatch_sum += r.length;
+  }
+  std::unique_lock parameter_lock =
+      profile.impl_->parameters == nullptr
+          ? std::unique_lock<std::mutex>{}
+          : std::unique_lock(profile.impl_->parameters->mutex);
+  std::scoped_lock profile_lock(profile.impl_->mutex);
+  auto &state = *impl_->state;
+  GpuTiming timing;
+  std::vector<double> sub_gpu_ms;
+
+#if __MAC_OS_X_VERSION_MAX_ALLOWED >= 260000
+  if (profile.impl_->metal4_outer) {
+    if (@available(macOS 26.0, *)) {
+      std::scoped_lock submission_lock(state.submission_mutex);
+      @autoreleasepool {
+        id<MTL4CounterHeap> ts_heap = nil;
+        if (state.metal4_ts_tick_to_ms > 0.0) {
+          MTL4CounterHeapDescriptor *desc =
+              [[MTL4CounterHeapDescriptor alloc] init];
+          desc.type = MTL4CounterHeapTypeTimestamp;
+          desc.count = static_cast<NSUInteger>(ranges.size() + 1U);
+          NSError *err = nil;
+          ts_heap = [state.device newCounterHeapWithDescriptor:desc error:&err];
+          if (err != nil) {
+            ts_heap = nil;
+          }
+        }
+        const id<MTLResidencySet> residency_arr[] = {profile.impl_->residency};
+        const auto submitted = submit_metal4_work(
+            state, to_ns_string(profile.impl_->key + ".subranges_timed"),
+            std::span(residency_arr, 1), false, false, false,
+            "Metal 4 ICB timed subranges failed",
+            "Metal 4 ICB timed subranges timed out",
+            "Metal 4 ICB timed subranges failed: ",
+            [&](id<MTL4CommandBuffer> command_buffer) {
+              const MTLStages queue_stages = MTLStageDispatch | MTLStageBlit;
+              if (ts_heap != nil) {
+                [command_buffer writeTimestampIntoHeap:ts_heap atIndex:0];
+              }
+              for (std::size_t i = 0; i < ranges.size(); ++i) {
+                const auto &r = ranges[i];
+                id<MTL4ComputeCommandEncoder> encoder =
+                    [command_buffer computeCommandEncoder];
+                if (encoder == nil) {
+                  throw std::runtime_error(
+                      "Metal 4 ICB timed subrange encoder failed");
+                }
+                [encoder barrierAfterQueueStages:queue_stages
+                                    beforeStages:queue_stages
+                               visibilityOptions:MTL4VisibilityOptionDevice];
+                [encoder executeCommandsInBuffer:profile.impl_->commands
+                                       withRange:NSMakeRange(r.location,
+                                                             r.length)];
+                [encoder barrierAfterStages:queue_stages
+                          beforeQueueStages:queue_stages
+                          visibilityOptions:MTL4VisibilityOptionDevice];
+                [encoder endEncoding];
+                if (ts_heap != nil) {
+                  [command_buffer writeTimestampIntoHeap:ts_heap
+                                                 atIndex:i + 1U];
+                }
+              }
+            });
+        timing = submitted.timing;
+        if (ts_heap != nil && state.metal4_ts_tick_to_ms > 0.0) {
+          const NSUInteger need =
+              static_cast<NSUInteger>(ranges.size() + 1U);
+          NSData *resolved = [ts_heap resolveCounterRange:NSMakeRange(0, need)];
+          if (resolved != nil &&
+              resolved.length >= need * sizeof(MTL4TimestampHeapEntry)) {
+            const auto *entries =
+                static_cast<const MTL4TimestampHeapEntry *>(resolved.bytes);
+            sub_gpu_ms.resize(ranges.size(), 0.0);
+            for (std::size_t i = 0; i < ranges.size(); ++i) {
+              const auto t0 = entries[i].timestamp;
+              const auto t1 = entries[i + 1U].timestamp;
+              if (t1 >= t0) {
+                sub_gpu_ms[i] =
+                    static_cast<double>(t1 - t0) * state.metal4_ts_tick_to_ms;
+              }
+            }
+          }
+        }
+      }
+    } else {
+      throw std::runtime_error("Metal 4 ICB timed subranges require macOS 26+");
+    }
+  } else
+#endif
+  {
+    sub_gpu_ms.reserve(ranges.size());
+    for (const auto &r : ranges) {
+      parameter_lock.unlock();
+      auto s = replay_icb_range(profile, r.location, r.length);
+      parameter_lock.lock();
+      timing.gpu_ms += s.timing.gpu_ms;
+      timing.wall_ms += s.timing.wall_ms;
+      sub_gpu_ms.push_back(s.timing.gpu_ms);
+    }
+  }
+  MetalSubmission out{};
+  out.timing = timing;
+  out.dispatch_count = dispatch_sum;
+  out.profile_gpu_ms = std::move(sub_gpu_ms);
+  return out;
+}
+
 MetalSubmission
 MetalContext::replay_icb_batch(std::span<MetalIcbProfile *const> profiles,
                                bool capture_profile_timings) const {

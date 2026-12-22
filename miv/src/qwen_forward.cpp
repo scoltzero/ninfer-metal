@@ -398,6 +398,20 @@ bool q4_debug_moe_unique_env_enabled() noexcept {
   return env != nullptr && std::string_view(env) == "1";
 }
 
+// [MODEL:Qwen4-35B-A3B] Stage 9-3(a): controlled forced unique expert count U in [8, 64] (default OFF).
+U32 q4_debug_force_moe_unique_env() noexcept {
+  const char *env = std::getenv("OMLX_M5_Q4_DEBUG_FORCE_MOE_UNIQUE");
+  if (env == nullptr || env[0] == '\0') {
+    return 0U;
+  }
+  char *end = nullptr;
+  const unsigned long v = std::strtoul(env, &end, 10);
+  if (end != env && *end == '\0' && v >= 8UL && v <= 64UL) {
+    return static_cast<U32>(v);
+  }
+  return 0U;
+}
+
 bool q4_s10_stage7c_force_for_test() noexcept {
   const char *env = std::getenv("OMLX_M5_Q4_S10_STAGE7C_FORCE_FOR_TEST");
   return env != nullptr && std::string_view(env) == "1";
@@ -1479,6 +1493,28 @@ public:
       moe_debug_route_ids_buf_->zero();
       moe_debug_route_ids_ =
           Ref{moe_debug_route_ids_buf_.get(), 0ULL, dbg_bytes};
+    }
+    // [MODEL:Qwen4-35B-A3B] Stage 9-3(a): allocate forced router logits only when U in [8, 64].
+    const U32 forced_u = q4_debug_force_moe_unique_env();
+    if (forced_u >= 8U && c.is_qwen4_exp && h == 2048U &&
+        c.num_experts == 256 && f == 512U && c.num_experts_per_token == 8) {
+      moe_debug_force_unique_ = forced_u;
+      const U64 fl_bytes = 16ULL * 256ULL * 2ULL;
+      moe_debug_forced_router_logits_buf_ =
+          std::make_unique<MetalBuffer>(context.make_buffer(fl_bytes));
+      std::vector<U16> host_logits(16ULL * 256ULL, 0xC120U); // -10.0bf
+      for (U32 r = 0U; r < 16U; ++r) {
+        const U32 row_off = r * 256U;
+        const U32 eff_r = r % 8U;
+        for (U32 k = 0U; k < 8U; ++k) {
+          const U32 eid = (eff_r * 8U + k) % forced_u;
+          host_logits[row_off + eid] = 0x4120U; // +10.0bf
+        }
+      }
+      moe_debug_forced_router_logits_buf_->write(
+          std::as_bytes(std::span(host_logits)));
+      moe_debug_forced_router_logits_ =
+          Ref{moe_debug_forced_router_logits_buf_.get(), 0ULL, fl_bytes};
     }
     if (merged_lora_ != nullptr &&
         !merged_lora_->views_by_object_id.empty()) {
@@ -11170,7 +11206,11 @@ public:
                 affine_nax_active() ? affine_nax_cache.get() : nullptr, norm,
                 router, route_ids, route_scores, shared_gate, delta, 1U, h, f,
                 top_k, num_exp, config.norm_topk_prob, explicit_t,
-                expert_output, /*allow_chained=*/!compiling_verify_exact_t1_)) {
+                expert_output, /*allow_chained=*/!compiling_verify_exact_t1_,
+                (t == 8U && moe_debug_forced_router_logits_.buffer != nullptr)
+                    ? Ref{moe_debug_forced_router_logits_.buffer, 0ULL,
+                          mul(U64(t), 256ULL * 2ULL)}
+                    : Ref{})) {
           if (io_sq_slot != nullptr)
             *io_sq_slot = std::nullopt;
           return;
@@ -11369,7 +11409,11 @@ public:
                 affine_nax_active() ? affine_nax_cache.get() : nullptr, norm,
                 router, route_ids, route_scores, shared_gate, delta, t, h, f,
                 top_k, num_exp, config.norm_topk_prob, explicit_t,
-                expert_output, /*allow_chained=*/!compiling_verify_exact_t1_)) {
+                expert_output, /*allow_chained=*/!compiling_verify_exact_t1_,
+                (t == 8U && moe_debug_forced_router_logits_.buffer != nullptr)
+                    ? Ref{moe_debug_forced_router_logits_.buffer, 0ULL,
+                          mul(U64(t), 256ULL * 2ULL)}
+                    : Ref{})) {
           if (io_sq_slot != nullptr)
             *io_sq_slot = std::nullopt;
           return;
@@ -11498,7 +11542,11 @@ public:
                 affine_nax_active() ? affine_nax_cache.get() : nullptr, norm,
                 router, route_ids, route_scores, shared_gate, delta, t, h, f,
                 top_k, num_exp, config.norm_topk_prob, explicit_t,
-                expert_output, /*allow_chained=*/!compiling_verify_exact_t1_)) {
+                expert_output, /*allow_chained=*/!compiling_verify_exact_t1_,
+                (t == 8U && moe_debug_forced_router_logits_.buffer != nullptr)
+                    ? Ref{moe_debug_forced_router_logits_.buffer, 0ULL,
+                          mul(U64(t), 256ULL * 2ULL)}
+                    : Ref{})) {
           if (moe_debug_unique_enabled_ &&
               moe_debug_route_ids_.buffer != nullptr &&
               layer_index < blocks.size() && t <= 16U) {
@@ -12133,6 +12181,9 @@ public:
         (detail::forward::q4_s10_moe_par64_disabled() ? ".q4mp64b0" : "") +
         (cached_states_int8_active_ ? ".q4cs_i8" : "") +
         (moe_debug_unique_enabled_ ? ".q4moedbg1" : "") +
+        (moe_debug_force_unique_ >= 8U
+             ? ".q4moefu" + std::to_string(moe_debug_force_unique_)
+             : "") +
         (mla_paged_active_ ? ".mlap1" : "") +
         (gdn_chunk_nax_enabled_
              ? ".gdnck2m" + std::to_string(gdn_chunk_nax_min_tokens())
@@ -12632,6 +12683,28 @@ public:
                  : std::string{}) +
             key_tag + plan_key_suffix());
     e.profile.context_envelope = context_envelope;
+    if (e.audit_enabled()) {
+      e.name_buffer(hidden.buffer, "hidden");
+      e.name_buffer(norm.buffer, "norm");
+      e.name_buffer(delta.buffer, "delta");
+      e.name_buffer(router.buffer, "router_logits");
+      e.name_buffer(route_ids.buffer, "route_ids");
+      e.name_buffer(route_scores.buffer, "route_scores");
+      e.name_buffer(shared_gate.buffer, "shared_gate");
+      e.name_buffer(expert_output.buffer, "expert_output");
+      e.name_buffer(moe_nax_ws.x_f16.buffer, "moe_ws.x_f16");
+      e.name_buffer(moe_nax_ws.mid_f16.buffer, "moe_ws.mid_f16");
+      e.name_buffer(moe_nax_ws.mid_f32.buffer, "moe_ws.mid_f32");
+      e.name_buffer(moe_nax_ws.fused_sync.buffer, "moe_ws.fused_sync");
+      e.name_buffer(qkv.buffer, "qkv");
+      e.name_buffer(index_scores.buffer, "index_scores");
+      e.name_buffer(index_selected.buffer, "index_selected");
+      e.name_buffer(tree_rows_buf_.buffer, "tree_rows");
+      e.name_buffer(logits.buffer, "logits");
+      e.name_buffer(last_logits.buffer, "last_logits");
+      e.name_buffer(zero.buffer, "zero");
+      e.name_buffer(kv_page_scores_.buffer, "kv_page_scores");
+    }
     e.profile.sampling_contract_id =
         std::string(sampling_contract_name(sampling_contract));
     if (linear_policy == LinearNumericPolicy::RowExactPortableV1) {
@@ -23815,6 +23888,9 @@ public:
   bool moe_debug_unique_enabled_ = false;
   std::unique_ptr<MetalBuffer> moe_debug_route_ids_buf_;
   Ref moe_debug_route_ids_;
+  U32 moe_debug_force_unique_ = 0U;
+  std::unique_ptr<MetalBuffer> moe_debug_forced_router_logits_buf_;
+  Ref moe_debug_forced_router_logits_;
 
   [[nodiscard]] std::vector<std::uint16_t>
   read_moe_unique_experts_per_layer(U32 rows) const {
@@ -23827,18 +23903,47 @@ public:
     const auto *words_ptr = reinterpret_cast<const U32 *>(view.data());
     std::vector<std::uint16_t> counts(blocks.size(), 0U);
     const U32 slots = rows * 8U;
+    static const bool dump_hist = []() noexcept {
+      const char *v = std::getenv("OMLX_M5_Q4_DEBUG_MOE_UNIQUE_HIST");
+      return v != nullptr && std::string_view(v) == "1";
+    }();
+    std::uint64_t hist_unique = 0, hist_cnt1 = 0, hist_cnt2 = 0, hist_cnt3p = 0;
+    std::uint64_t hist_max_cnt = 0;
     for (std::size_t li = 0; li < blocks.size(); ++li) {
       std::array<std::uint64_t, 4> seen{};
+      std::array<std::uint8_t, 256> ecnt{};
       const U32 *row_ptr = words_ptr + li * 128ULL;
       for (U32 s = 0; s < slots; ++s) {
         const U32 eid = row_ptr[s];
         if (eid < 256U) {
           seen[eid >> 6U] |= (1ULL << (eid & 63U));
+          if (dump_hist) {
+            ++ecnt[eid];
+          }
         }
       }
       counts[li] = static_cast<std::uint16_t>(
           std::popcount(seen[0]) + std::popcount(seen[1]) +
           std::popcount(seen[2]) + std::popcount(seen[3]));
+      if (dump_hist) {
+        hist_unique += counts[li];
+        for (U32 e = 0U; e < 256U; ++e) {
+          const U32 c = ecnt[e];
+          if (c == 1U) ++hist_cnt1;
+          else if (c == 2U) ++hist_cnt2;
+          else if (c >= 3U) ++hist_cnt3p;
+          if (c > hist_max_cnt) hist_max_cnt = c;
+        }
+      }
+    }
+    if (dump_hist) {
+      std::fprintf(stderr,
+                   "miv q4_moe_hist rows=%u unique=%llu cnt1=%llu cnt2=%llu cnt3p=%llu max_cnt=%llu\n",
+                   rows, static_cast<unsigned long long>(hist_unique),
+                   static_cast<unsigned long long>(hist_cnt1),
+                   static_cast<unsigned long long>(hist_cnt2),
+                   static_cast<unsigned long long>(hist_cnt3p),
+                   static_cast<unsigned long long>(hist_max_cnt));
     }
     return counts;
   }
@@ -27227,27 +27332,105 @@ QwenForwardResult QwenForward::execute(std::span<const U32> tokens,
     }
   } else if (profile_sublayers && use_icb && profile.icb &&
              !profile.sublayers.empty()) {
-    std::unordered_map<std::string, std::size_t> cat_idx;
-    for (const auto &span : profile.sublayers) {
-      if (span.length == 0U)
-        continue;
-      const auto measurement = p.context.replay_icb_range(
-          *profile.icb, span.location, span.length);
-      result.submission.timing.gpu_ms += measurement.timing.gpu_ms;
-      result.submission.timing.wall_ms += measurement.timing.wall_ms;
-      result.submission.dispatch_count += measurement.dispatch_count;
-      result.submission.shared_event_value = measurement.shared_event_value;
-      auto [it, inserted] =
-          cat_idx.emplace(span.category, result.stage_timings.size());
-      if (inserted) {
-        result.stage_timings.push_back(QwenStageTiming{
-            "sublayer:" + span.category, measurement.timing.gpu_ms,
-            measurement.timing.wall_ms, measurement.dispatch_count});
-      } else {
-        auto &slot = result.stage_timings[it->second];
-        slot.gpu_ms += measurement.timing.gpu_ms;
-        slot.wall_ms += measurement.timing.wall_ms;
-        slot.dispatch_count += measurement.dispatch_count;
+    const char *moe_prof_env = std::getenv("OMLX_M5_PROFILE_MOE_DISPATCHES");
+    if (moe_prof_env != nullptr && moe_prof_env[0] != '\0' &&
+        !profile.debug_dispatch_meta.empty()) {
+      const std::string_view mode(moe_prof_env);
+      const auto &disps = profile.debug_dispatch_meta;
+      auto strip_fn = [](const std::string &pk) -> std::string {
+        const auto pos = pk.rfind('.');
+        return (pos == std::string::npos) ? pk : pk.substr(pos + 1U);
+      };
+      std::vector<MetalIcbSubrange> full_ranges;
+      std::vector<std::string> full_labels;
+      U32 cursor = 0U;
+      for (const auto &span : profile.sublayers) {
+        if (span.length == 0U)
+          continue;
+        if (span.location > cursor) {
+          full_ranges.push_back({cursor, span.location - cursor});
+          full_labels.push_back("");
+        }
+        if (span.category != "moe_mlp") {
+          full_ranges.push_back({span.location, span.length});
+          full_labels.push_back("");
+        } else if (mode == "mono") {
+          full_ranges.push_back({span.location, span.length});
+          full_labels.push_back("moe_mono");
+        } else if (mode == "wave") {
+          U32 w_start = span.location;
+          U32 w_idx = 0U;
+          std::string w_name = strip_fn(disps[w_start].function);
+          for (U32 k = 1U; k < span.length; ++k) {
+            const U32 idx = span.location + k;
+            if (disps[idx].barrier_before) {
+              full_ranges.push_back({w_start, idx - w_start});
+              full_labels.push_back("moe_wave:" + std::to_string(w_idx++) + ":" + w_name);
+              w_start = idx;
+              w_name = strip_fn(disps[idx].function);
+            } else {
+              w_name += "+" + strip_fn(disps[idx].function);
+            }
+          }
+          full_ranges.push_back({w_start, span.location + span.length - w_start});
+          full_labels.push_back("moe_wave:" + std::to_string(w_idx) + ":" + w_name);
+        } else {
+          for (U32 k = 0U; k < span.length; ++k) {
+            const U32 idx = span.location + k;
+            full_ranges.push_back({idx, 1U});
+            full_labels.push_back("moe_disp:" + std::to_string(k) + ":" +
+                                  strip_fn(disps[idx].function) +
+                                  ":g" + std::to_string(disps[idx].grid.width) +
+                                  "x" + std::to_string(disps[idx].grid.height) +
+                                  ":t" + std::to_string(disps[idx].threads.width) +
+                                  ":b" + std::to_string(disps[idx].barrier_before ? 1 : 0));
+          }
+        }
+        cursor = span.location + span.length;
+      }
+      if (cursor < disps.size()) {
+        full_ranges.push_back({cursor, U32(disps.size()) - cursor});
+        full_labels.push_back("");
+      }
+      const auto sub = p.context.replay_icb_subranges_timed(*profile.icb, full_ranges);
+      result.submission.timing = sub.timing;
+      result.submission.dispatch_count = sub.dispatch_count;
+      std::unordered_map<std::string, std::size_t> agg_idx;
+      for (std::size_t i = 0; i < full_ranges.size(); ++i) {
+        if (full_labels[i].empty() || i >= sub.profile_gpu_ms.size())
+          continue;
+        auto [it, ins] = agg_idx.emplace(full_labels[i], result.stage_timings.size());
+        if (ins) {
+          result.stage_timings.push_back(QwenStageTiming{
+              full_labels[i], sub.profile_gpu_ms[i], 0.0, full_ranges[i].length});
+        } else {
+          result.stage_timings[it->second].gpu_ms += sub.profile_gpu_ms[i];
+          result.stage_timings[it->second].dispatch_count += full_ranges[i].length;
+        }
+      }
+    } else {
+      std::unordered_map<std::string, std::size_t> cat_idx;
+      for (const auto &span : profile.sublayers) {
+        if (span.length == 0U)
+          continue;
+        const auto measurement = p.context.replay_icb_range(
+            *profile.icb, span.location, span.length);
+        result.submission.timing.gpu_ms += measurement.timing.gpu_ms;
+        result.submission.timing.wall_ms += measurement.timing.wall_ms;
+        result.submission.dispatch_count += measurement.dispatch_count;
+        result.submission.shared_event_value = measurement.shared_event_value;
+        auto [it, inserted] =
+            cat_idx.emplace(span.category, result.stage_timings.size());
+        if (inserted) {
+          result.stage_timings.push_back(QwenStageTiming{
+              "sublayer:" + span.category, measurement.timing.gpu_ms,
+              measurement.timing.wall_ms, measurement.dispatch_count});
+        } else {
+          auto &slot = result.stage_timings[it->second];
+          slot.gpu_ms += measurement.timing.gpu_ms;
+          slot.wall_ms += measurement.timing.wall_ms;
+          slot.dispatch_count += measurement.dispatch_count;
+        }
       }
     }
   } else if (p.has_sparse_cold_kv()) {
