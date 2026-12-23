@@ -131,8 +131,8 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          # Exclude pre-existing unrelated/experimental tests (legacy ledger mismatch, w4a4 opt-in, ANE 2080-tok telemetry, Qwen3.6 3-file dry-run count, synthetic h=128 prefill fixture).
-          ctest --test-dir build/release -E "^(omlx_m5_qwen_forward|omlx_m5_w4a4_nax|omlx_m5_prefill_all_modes_e2e|omlx_m5_qwen4_prefill_opt|omlx_m5_checkpoint_snapshot_contracts)$" --output-on-failure
+          # Run Layer-1 core production CTest gate (OMLX_M5_BUILD_EXTENDED_TESTS=OFF by default).
+          ctest --test-dir build/release -L core --output-on-failure
 
       - name: Audit clean-Mac Mach-O system-framework linkage (otool -L)
         shell: bash

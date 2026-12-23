@@ -264,6 +264,7 @@ add_test(
     $<TARGET_FILE:omlx_m5_serve_e2e>
     "${CMAKE_SOURCE_DIR}/models"
     $<TARGET_FILE:omlx_m5_mock_spi_provider>)
+set_tests_properties(omlx_m5_serve_e2e PROPERTIES LABELS core)
 
 add_executable(
   omlx_m5_prefill_switches_spi_tests
@@ -292,6 +293,7 @@ add_test(
   COMMAND
     $<TARGET_FILE:omlx_m5_prefill_switches_spi_tests>
     $<TARGET_FILE:mseries_backendd>)
+set_tests_properties(prefill_switches_spi_tests PROPERTIES LABELS core)
 
 add_executable(
   omlx_m5_prefill_matrix_bench

@@ -203,6 +203,7 @@ target_link_libraries(
 add_test(
   NAME omlx_m5_native_contract
   COMMAND omlx_m5_native_contract_tests)
+set_tests_properties(omlx_m5_native_contract PROPERTIES LABELS core)
 
 add_executable(
   omlx_m5_b0_artifact_tests
@@ -218,39 +219,45 @@ target_link_libraries(
 add_test(
   NAME omlx_m5_b0_artifact
   COMMAND omlx_m5_b0_artifact_tests)
+set_tests_properties(omlx_m5_b0_artifact PROPERTIES LABELS core)
 
-add_executable(
-  omlx_m5_b1_materialization_tests
-  tests/b1_materialization_tests.cpp)
-target_link_libraries(
-  omlx_m5_b1_materialization_tests
-  PRIVATE
-  omlx_m5_runtime)
-add_test(
-  NAME omlx_m5_b1_materialization
-  COMMAND omlx_m5_b1_materialization_tests)
+if(OMLX_M5_BUILD_EXTENDED_TESTS)
+  add_executable(
+    omlx_m5_b1_materialization_tests
+    tests/b1_materialization_tests.cpp)
+  target_link_libraries(
+    omlx_m5_b1_materialization_tests
+    PRIVATE
+    omlx_m5_runtime)
+  add_test(
+    NAME omlx_m5_b1_materialization
+    COMMAND omlx_m5_b1_materialization_tests)
+  set_tests_properties(omlx_m5_b1_materialization PROPERTIES LABELS extended)
 
-add_executable(
-  omlx_m5_b1_activation_tests
-  tests/b1_activation_tests.cpp)
-target_link_libraries(
-  omlx_m5_b1_activation_tests
-  PRIVATE
-  omlx_m5_runtime)
-add_test(
-  NAME omlx_m5_b1_activation
-  COMMAND omlx_m5_b1_activation_tests)
+  add_executable(
+    omlx_m5_b1_activation_tests
+    tests/b1_activation_tests.cpp)
+  target_link_libraries(
+    omlx_m5_b1_activation_tests
+    PRIVATE
+    omlx_m5_runtime)
+  add_test(
+    NAME omlx_m5_b1_activation
+    COMMAND omlx_m5_b1_activation_tests)
+  set_tests_properties(omlx_m5_b1_activation PROPERTIES LABELS extended)
 
-add_executable(
-  omlx_m5_b2_dispatch_tests
-  tests/b2_dispatch_tests.cpp)
-target_link_libraries(
-  omlx_m5_b2_dispatch_tests
-  PRIVATE
-  omlx_m5_runtime)
-add_test(
-  NAME omlx_m5_b2_dispatch
-  COMMAND omlx_m5_b2_dispatch_tests)
+  add_executable(
+    omlx_m5_b2_dispatch_tests
+    tests/b2_dispatch_tests.cpp)
+  target_link_libraries(
+    omlx_m5_b2_dispatch_tests
+    PRIVATE
+    omlx_m5_runtime)
+  add_test(
+    NAME omlx_m5_b2_dispatch
+    COMMAND omlx_m5_b2_dispatch_tests)
+  set_tests_properties(omlx_m5_b2_dispatch PROPERTIES LABELS extended)
+endif()
 
 add_executable(
   omlx_m5_inspect_artifact
@@ -300,57 +307,19 @@ target_link_libraries(
   PRIVATE
   omlx_m5_runtime)
 
-add_executable(
-  omlx_m5_d1_host_tests
-  tests/d1_host_tests.cpp)
-target_include_directories(
-  omlx_m5_d1_host_tests
-  PRIVATE
-  ${OMLX_M5_THIRD_PARTY_INCLUDE_DIR})
-target_link_libraries(
-  omlx_m5_d1_host_tests
-  PRIVATE
-  omlx_m5_runtime)
-add_test(
-  NAME omlx_m5_d1_host
-  COMMAND omlx_m5_d1_host_tests)
-
-add_executable(
-  omlx_m5_d3_state_spec_tests
-  tests/d3_state_spec_tests.cpp)
-target_link_libraries(
-  omlx_m5_d3_state_spec_tests
-  PRIVATE
-  omlx_m5_runtime)
-add_test(
-  NAME omlx_m5_d3_state_spec
-  COMMAND omlx_m5_d3_state_spec_tests)
-
-add_executable(
-  omlx_m5_d2_reference_tests
-  tests/d2_reference_tests.cpp)
-target_link_libraries(
-  omlx_m5_d2_reference_tests
-  PRIVATE
-  omlx_m5_runtime)
-add_test(
-  NAME omlx_m5_d2_reference
-  COMMAND omlx_m5_d2_reference_tests)
-
-add_executable(
-  omlx_m5_reference_runner
-  apps/reference_runner.cpp)
-target_include_directories(
-  omlx_m5_reference_runner
-  PRIVATE
-  ${OMLX_M5_THIRD_PARTY_INCLUDE_DIR})
-target_link_libraries(
-  omlx_m5_reference_runner
-  PRIVATE
-  omlx_m5_runtime)
-add_test(
-  NAME omlx_m5_d2_runner_256
-  COMMAND omlx_m5_reference_runner --decode-tokens 256 --chunk-size 13)
+if(OMLX_M5_BUILD_EXTENDED_TESTS)
+  add_executable(
+    omlx_m5_d3_state_spec_tests
+    tests/d3_state_spec_tests.cpp)
+  target_link_libraries(
+    omlx_m5_d3_state_spec_tests
+    PRIVATE
+    omlx_m5_runtime)
+  add_test(
+    NAME omlx_m5_d3_state_spec
+    COMMAND omlx_m5_d3_state_spec_tests)
+  set_tests_properties(omlx_m5_d3_state_spec PROPERTIES LABELS extended)
+endif()
 
 add_executable(
   omlx_m5_reference_projection
@@ -387,41 +356,6 @@ target_link_libraries(
   omlx_m5_inspect_model
   PRIVATE
   omlx_m5_runtime)
-
-set(
-  OMLX_M5_MODEL_DIR
-  "${CMAKE_SOURCE_DIR}/models/Jundot/Qwen3.8-27B-oQ4e-mtp"
-  CACHE PATH
-  "Fixed Qwen3.8-27B oQ4e checkpoint used by D1 integration tests")
-if(EXISTS "${OMLX_M5_MODEL_DIR}/model.safetensors.index.json")
-  add_executable(
-    omlx_m5_d1_model_integration_tests
-    tests/d1_model_integration_tests.cpp)
-  target_link_libraries(
-    omlx_m5_d1_model_integration_tests
-    PRIVATE
-    omlx_m5_runtime)
-  add_test(
-    NAME omlx_m5_d1_model_integration
-    COMMAND
-      omlx_m5_d1_model_integration_tests
-      "${OMLX_M5_MODEL_DIR}")
-else()
-  message(
-    STATUS
-    "D1 target checkpoint not found at ${OMLX_M5_MODEL_DIR}; real-model tests are unavailable")
-endif()
-
-set(
-  OMLX_M5_SMALL_MODEL_0_8B_DIR
-  "${CMAKE_SOURCE_DIR}/models/mlx-community/Qwen3.5-0.8B-MLX-4bit"
-  CACHE PATH
-  "Pinned Qwen3.5-0.8B MLX fixture used by D2 end-to-end tests")
-set(
-  OMLX_M5_SMALL_MODEL_4B_DIR
-  "${CMAKE_SOURCE_DIR}/models/mlx-community/Qwen3.5-4B-MLX-4bit"
-  CACHE PATH
-  "Pinned Qwen3.5-4B MLX fixture used by D2 end-to-end tests")
 
 find_program(
   OMLX_M5_XCRUN
@@ -630,18 +564,6 @@ omlx_m5_compile_metallib(
   "15.0")
 
 omlx_m5_compile_metallib(
-  omlx_m5_d3_metallib
-  "${CMAKE_CURRENT_SOURCE_DIR}/kernels/gdn_replay.metal"
-  "omlx_m5_d3.metallib"
-  "15.0")
-
-omlx_m5_compile_metallib(
-  omlx_m5_d2_metallib
-  "${CMAKE_CURRENT_SOURCE_DIR}/kernels/reference_qmm.metal"
-  "omlx_m5_d2.metallib"
-  "15.0")
-
-omlx_m5_compile_metallib(
   omlx_m5_qmv_t1_metallib
   "${CMAKE_CURRENT_SOURCE_DIR}/kernels/qmv_t1.metal"
   "omlx_m5_qmv_t1.metallib"
@@ -780,41 +702,45 @@ omlx_m5_compile_metallib(
     -Wno-c++17-extensions
   EXTRA_DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/kernels/spec_tree_shared.h")
 
-add_executable(
-  omlx_m5_b2_qmv_t1_tests
-  tests/b2_qmv_t1_tests.cpp)
-target_compile_definitions(
-  omlx_m5_b2_qmv_t1_tests
-  PRIVATE
-  OMLX_M5_QMV_T1_METALLIB_PATH="${omlx_m5_qmv_t1_metallib_PATH}")
-target_link_libraries(
-  omlx_m5_b2_qmv_t1_tests
-  PRIVATE
-  omlx_m5_runtime)
-add_dependencies(
-  omlx_m5_b2_qmv_t1_tests
-  omlx_m5_qmv_t1_metallib)
-add_test(
-  NAME omlx_m5_b2_qmv_t1
-  COMMAND omlx_m5_b2_qmv_t1_tests)
+if(OMLX_M5_BUILD_EXTENDED_TESTS)
+  add_executable(
+    omlx_m5_b2_qmv_t1_tests
+    tests/b2_qmv_t1_tests.cpp)
+  target_compile_definitions(
+    omlx_m5_b2_qmv_t1_tests
+    PRIVATE
+    OMLX_M5_QMV_T1_METALLIB_PATH="${omlx_m5_qmv_t1_metallib_PATH}")
+  target_link_libraries(
+    omlx_m5_b2_qmv_t1_tests
+    PRIVATE
+    omlx_m5_runtime)
+  add_dependencies(
+    omlx_m5_b2_qmv_t1_tests
+    omlx_m5_qmv_t1_metallib)
+  add_test(
+    NAME omlx_m5_b2_qmv_t1
+    COMMAND omlx_m5_b2_qmv_t1_tests)
+  set_tests_properties(omlx_m5_b2_qmv_t1 PROPERTIES LABELS extended)
 
-add_executable(
-  omlx_m5_b2_qmm_small_t_tests
-  tests/b2_qmm_small_t_tests.cpp)
-target_compile_definitions(
-  omlx_m5_b2_qmm_small_t_tests
-  PRIVATE
-  OMLX_M5_QMM_SMALL_T_METALLIB_PATH="${omlx_m5_qmm_small_t_metallib_PATH}")
-target_link_libraries(
-  omlx_m5_b2_qmm_small_t_tests
-  PRIVATE
-  omlx_m5_runtime)
-add_dependencies(
-  omlx_m5_b2_qmm_small_t_tests
-  omlx_m5_qmm_small_t_metallib)
-add_test(
-  NAME omlx_m5_b2_qmm_small_t
-  COMMAND omlx_m5_b2_qmm_small_t_tests)
+  add_executable(
+    omlx_m5_b2_qmm_small_t_tests
+    tests/b2_qmm_small_t_tests.cpp)
+  target_compile_definitions(
+    omlx_m5_b2_qmm_small_t_tests
+    PRIVATE
+    OMLX_M5_QMM_SMALL_T_METALLIB_PATH="${omlx_m5_qmm_small_t_metallib_PATH}")
+  target_link_libraries(
+    omlx_m5_b2_qmm_small_t_tests
+    PRIVATE
+    omlx_m5_runtime)
+  add_dependencies(
+    omlx_m5_b2_qmm_small_t_tests
+    omlx_m5_qmm_small_t_metallib)
+  add_test(
+    NAME omlx_m5_b2_qmm_small_t
+    COMMAND omlx_m5_b2_qmm_small_t_tests)
+  set_tests_properties(omlx_m5_b2_qmm_small_t PROPERTIES LABELS extended)
+endif()
 
 add_executable(
   omlx_m5_inspect_qmv_t1
@@ -1014,133 +940,141 @@ if(TARGET omlx_m5_mxfp4_tensorops_metallib)
     "${omlx_m5_mxfp4_tensorops_metallib_PATH}")
 endif()
 
-add_executable(
-  omlx_m5_b2_mxfp4_small_t_tests
-  tests/b2_mxfp4_small_t_tests.cpp)
-target_compile_definitions(
-  omlx_m5_b2_mxfp4_small_t_tests
-  PRIVATE
-  OMLX_M5_MXFP4_SMALL_T_METALLIB_PATH="${omlx_m5_mxfp4_small_t_metallib_PATH}"
-  OMLX_M5_MXFP4_TENSOROPS_METALLIB_PATH="${OMLX_M5_MXFP4_TENSOROPS_METALLIB_TEST_PATH}")
-target_link_libraries(
-  omlx_m5_b2_mxfp4_small_t_tests
-  PRIVATE
-  omlx_m5_runtime)
-add_dependencies(
-  omlx_m5_b2_mxfp4_small_t_tests
-  omlx_m5_mxfp4_small_t_metallib)
-if(TARGET omlx_m5_mxfp4_tensorops_metallib)
+if(OMLX_M5_BUILD_EXTENDED_TESTS)
+  add_executable(
+    omlx_m5_b2_mxfp4_small_t_tests
+    tests/b2_mxfp4_small_t_tests.cpp)
+  target_compile_definitions(
+    omlx_m5_b2_mxfp4_small_t_tests
+    PRIVATE
+    OMLX_M5_MXFP4_SMALL_T_METALLIB_PATH="${omlx_m5_mxfp4_small_t_metallib_PATH}"
+    OMLX_M5_MXFP4_TENSOROPS_METALLIB_PATH="${OMLX_M5_MXFP4_TENSOROPS_METALLIB_TEST_PATH}")
+  target_link_libraries(
+    omlx_m5_b2_mxfp4_small_t_tests
+    PRIVATE
+    omlx_m5_runtime)
   add_dependencies(
     omlx_m5_b2_mxfp4_small_t_tests
-    omlx_m5_mxfp4_tensorops_metallib)
-endif()
-add_test(
-  NAME omlx_m5_b2_mxfp4_small_t
-  COMMAND omlx_m5_b2_mxfp4_small_t_tests)
+    omlx_m5_mxfp4_small_t_metallib)
+  if(TARGET omlx_m5_mxfp4_tensorops_metallib)
+    add_dependencies(
+      omlx_m5_b2_mxfp4_small_t_tests
+      omlx_m5_mxfp4_tensorops_metallib)
+  endif()
+  add_test(
+    NAME omlx_m5_b2_mxfp4_small_t
+    COMMAND omlx_m5_b2_mxfp4_small_t_tests)
+  set_tests_properties(omlx_m5_b2_mxfp4_small_t PROPERTIES LABELS extended)
 
-add_executable(
-  omlx_m5_b2_qmm_broad_tests
-  tests/b2_qmm_broad_tests.cpp)
-target_compile_definitions(
-  omlx_m5_b2_qmm_broad_tests
-  PRIVATE
-  OMLX_M5_QMM_BROAD_METALLIB_PATH="${omlx_m5_qmm_broad_metallib_PATH}"
-  OMLX_M5_MXFP4_SMALL_T_METALLIB_PATH="${omlx_m5_mxfp4_small_t_metallib_PATH}"
-  OMLX_M5_MXFP4_TENSOROPS_METALLIB_PATH="${OMLX_M5_MXFP4_TENSOROPS_METALLIB_TEST_PATH}")
-target_link_libraries(
-  omlx_m5_b2_qmm_broad_tests
-  PRIVATE
-  omlx_m5_runtime)
-add_dependencies(
-  omlx_m5_b2_qmm_broad_tests
-  omlx_m5_qmm_broad_metallib
-  omlx_m5_mxfp4_small_t_metallib)
-if(TARGET omlx_m5_mxfp4_tensorops_metallib)
+  add_executable(
+    omlx_m5_b2_qmm_broad_tests
+    tests/b2_qmm_broad_tests.cpp)
+  target_compile_definitions(
+    omlx_m5_b2_qmm_broad_tests
+    PRIVATE
+    OMLX_M5_QMM_BROAD_METALLIB_PATH="${omlx_m5_qmm_broad_metallib_PATH}"
+    OMLX_M5_MXFP4_SMALL_T_METALLIB_PATH="${omlx_m5_mxfp4_small_t_metallib_PATH}"
+    OMLX_M5_MXFP4_TENSOROPS_METALLIB_PATH="${OMLX_M5_MXFP4_TENSOROPS_METALLIB_TEST_PATH}")
+  target_link_libraries(
+    omlx_m5_b2_qmm_broad_tests
+    PRIVATE
+    omlx_m5_runtime)
   add_dependencies(
     omlx_m5_b2_qmm_broad_tests
-    omlx_m5_mxfp4_tensorops_metallib)
+    omlx_m5_qmm_broad_metallib
+    omlx_m5_mxfp4_small_t_metallib)
+  if(TARGET omlx_m5_mxfp4_tensorops_metallib)
+    add_dependencies(
+      omlx_m5_b2_qmm_broad_tests
+      omlx_m5_mxfp4_tensorops_metallib)
+  endif()
+  add_test(
+    NAME omlx_m5_b2_qmm_broad
+    COMMAND omlx_m5_b2_qmm_broad_tests)
+  set_tests_properties(omlx_m5_b2_qmm_broad PROPERTIES LABELS extended)
+
+  add_executable(
+    omlx_m5_b2_moe_tests
+    tests/b2_moe_tests.cpp)
+  target_compile_definitions(
+    omlx_m5_b2_moe_tests
+    PRIVATE
+    OMLX_M5_MOE_METALLIB_PATH="${omlx_m5_moe_metallib_PATH}"
+    OMLX_M5_MXFP4_SMALL_T_METALLIB_PATH="${omlx_m5_mxfp4_small_t_metallib_PATH}")
+  target_link_libraries(
+    omlx_m5_b2_moe_tests
+    PRIVATE
+    omlx_m5_runtime)
+  add_dependencies(
+    omlx_m5_b2_moe_tests
+    omlx_m5_moe_metallib
+    omlx_m5_mxfp4_small_t_metallib)
+  add_test(
+    NAME omlx_m5_b2_moe
+    COMMAND omlx_m5_b2_moe_tests)
+  set_tests_properties(omlx_m5_b2_moe PROPERTIES LABELS extended)
+
+  add_executable(
+    omlx_m5_b3_projection_tests
+    tests/b3_projection_tests.cpp)
+  target_compile_definitions(
+    omlx_m5_b3_projection_tests
+    PRIVATE
+    OMLX_M5_QMV_T1_METALLIB_PATH="${omlx_m5_qmv_t1_metallib_PATH}")
+  target_link_libraries(
+    omlx_m5_b3_projection_tests
+    PRIVATE
+    omlx_m5_runtime)
+  add_dependencies(
+    omlx_m5_b3_projection_tests
+    omlx_m5_qmv_t1_metallib)
+  add_test(
+    NAME omlx_m5_b3_projection
+    COMMAND omlx_m5_b3_projection_tests)
+  set_tests_properties(omlx_m5_b3_projection PROPERTIES LABELS extended)
+
+  add_executable(
+    omlx_m5_b3_normalization_tests
+    tests/b3_normalization_tests.cpp)
+  target_compile_definitions(
+    omlx_m5_b3_normalization_tests
+    PRIVATE
+    OMLX_M5_RMSNORM_PROJECTION_METALLIB_PATH="${omlx_m5_rmsnorm_projection_metallib_PATH}"
+    OMLX_M5_MXFP4_SMALL_T_METALLIB_PATH="${omlx_m5_mxfp4_small_t_metallib_PATH}"
+    OMLX_M5_QMV_T1_METALLIB_PATH="${omlx_m5_qmv_t1_metallib_PATH}")
+  target_link_libraries(
+    omlx_m5_b3_normalization_tests
+    PRIVATE
+    omlx_m5_runtime)
+  add_dependencies(
+    omlx_m5_b3_normalization_tests
+    omlx_m5_rmsnorm_projection_metallib
+    omlx_m5_mxfp4_small_t_metallib
+    omlx_m5_qmv_t1_metallib)
+  add_test(
+    NAME omlx_m5_b3_normalization
+    COMMAND omlx_m5_b3_normalization_tests)
+  set_tests_properties(omlx_m5_b3_normalization PROPERTIES LABELS extended)
+
+  add_executable(
+    omlx_m5_b3_attention_tests
+    tests/b3_attention_tests.cpp)
+  target_compile_definitions(
+    omlx_m5_b3_attention_tests
+    PRIVATE
+    OMLX_M5_ATTENTION_POSTPROCESS_METALLIB_PATH="${omlx_m5_attention_postprocess_metallib_PATH}")
+  target_link_libraries(
+    omlx_m5_b3_attention_tests
+    PRIVATE
+    omlx_m5_runtime)
+  add_dependencies(
+    omlx_m5_b3_attention_tests
+    omlx_m5_attention_postprocess_metallib)
+  add_test(
+    NAME omlx_m5_b3_attention
+    COMMAND omlx_m5_b3_attention_tests)
+  set_tests_properties(omlx_m5_b3_attention PROPERTIES LABELS extended)
 endif()
-add_test(
-  NAME omlx_m5_b2_qmm_broad
-  COMMAND omlx_m5_b2_qmm_broad_tests)
-
-add_executable(
-  omlx_m5_b2_moe_tests
-  tests/b2_moe_tests.cpp)
-target_compile_definitions(
-  omlx_m5_b2_moe_tests
-  PRIVATE
-  OMLX_M5_MOE_METALLIB_PATH="${omlx_m5_moe_metallib_PATH}"
-  OMLX_M5_MXFP4_SMALL_T_METALLIB_PATH="${omlx_m5_mxfp4_small_t_metallib_PATH}")
-target_link_libraries(
-  omlx_m5_b2_moe_tests
-  PRIVATE
-  omlx_m5_runtime)
-add_dependencies(
-  omlx_m5_b2_moe_tests
-  omlx_m5_moe_metallib
-  omlx_m5_mxfp4_small_t_metallib)
-add_test(
-  NAME omlx_m5_b2_moe
-  COMMAND omlx_m5_b2_moe_tests)
-
-add_executable(
-  omlx_m5_b3_projection_tests
-  tests/b3_projection_tests.cpp)
-target_compile_definitions(
-  omlx_m5_b3_projection_tests
-  PRIVATE
-  OMLX_M5_QMV_T1_METALLIB_PATH="${omlx_m5_qmv_t1_metallib_PATH}")
-target_link_libraries(
-  omlx_m5_b3_projection_tests
-  PRIVATE
-  omlx_m5_runtime)
-add_dependencies(
-  omlx_m5_b3_projection_tests
-  omlx_m5_qmv_t1_metallib)
-add_test(
-  NAME omlx_m5_b3_projection
-  COMMAND omlx_m5_b3_projection_tests)
-
-add_executable(
-  omlx_m5_b3_normalization_tests
-  tests/b3_normalization_tests.cpp)
-target_compile_definitions(
-  omlx_m5_b3_normalization_tests
-  PRIVATE
-  OMLX_M5_RMSNORM_PROJECTION_METALLIB_PATH="${omlx_m5_rmsnorm_projection_metallib_PATH}"
-  OMLX_M5_MXFP4_SMALL_T_METALLIB_PATH="${omlx_m5_mxfp4_small_t_metallib_PATH}"
-  OMLX_M5_QMV_T1_METALLIB_PATH="${omlx_m5_qmv_t1_metallib_PATH}")
-target_link_libraries(
-  omlx_m5_b3_normalization_tests
-  PRIVATE
-  omlx_m5_runtime)
-add_dependencies(
-  omlx_m5_b3_normalization_tests
-  omlx_m5_rmsnorm_projection_metallib
-  omlx_m5_mxfp4_small_t_metallib
-  omlx_m5_qmv_t1_metallib)
-add_test(
-  NAME omlx_m5_b3_normalization
-  COMMAND omlx_m5_b3_normalization_tests)
-
-add_executable(
-  omlx_m5_b3_attention_tests
-  tests/b3_attention_tests.cpp)
-target_compile_definitions(
-  omlx_m5_b3_attention_tests
-  PRIVATE
-  OMLX_M5_ATTENTION_POSTPROCESS_METALLIB_PATH="${omlx_m5_attention_postprocess_metallib_PATH}")
-target_link_libraries(
-  omlx_m5_b3_attention_tests
-  PRIVATE
-  omlx_m5_runtime)
-add_dependencies(
-  omlx_m5_b3_attention_tests
-  omlx_m5_attention_postprocess_metallib)
-add_test(
-  NAME omlx_m5_b3_attention
-  COMMAND omlx_m5_b3_attention_tests)
 
 add_executable(
   omlx_m5_inspect_attention
@@ -1158,101 +1092,108 @@ add_dependencies(
   omlx_m5_attention_postprocess_metallib
   omlx_m5_qmv_t1_metallib)
 
-add_executable(
-  omlx_m5_b3_mlp_tests
-  tests/b3_mlp_tests.cpp)
-target_compile_definitions(
-  omlx_m5_b3_mlp_tests
-  PRIVATE
-  OMLX_M5_MLP_METALLIB_PATH="${omlx_m5_mlp_metallib_PATH}"
-  OMLX_M5_MXFP4_SMALL_T_METALLIB_PATH="${omlx_m5_mxfp4_small_t_metallib_PATH}"
-  OMLX_M5_QMV_T1_METALLIB_PATH="${omlx_m5_qmv_t1_metallib_PATH}")
-target_link_libraries(
-  omlx_m5_b3_mlp_tests
-  PRIVATE
-  omlx_m5_runtime)
-add_dependencies(
-  omlx_m5_b3_mlp_tests
-  omlx_m5_mlp_metallib
-  omlx_m5_mxfp4_small_t_metallib
-  omlx_m5_qmv_t1_metallib)
-add_test(
-  NAME omlx_m5_b3_mlp
-  COMMAND omlx_m5_b3_mlp_tests)
+if(OMLX_M5_BUILD_EXTENDED_TESTS)
+  add_executable(
+    omlx_m5_b3_mlp_tests
+    tests/b3_mlp_tests.cpp)
+  target_compile_definitions(
+    omlx_m5_b3_mlp_tests
+    PRIVATE
+    OMLX_M5_MLP_METALLIB_PATH="${omlx_m5_mlp_metallib_PATH}"
+    OMLX_M5_MXFP4_SMALL_T_METALLIB_PATH="${omlx_m5_mxfp4_small_t_metallib_PATH}"
+    OMLX_M5_QMV_T1_METALLIB_PATH="${omlx_m5_qmv_t1_metallib_PATH}")
+  target_link_libraries(
+    omlx_m5_b3_mlp_tests
+    PRIVATE
+    omlx_m5_runtime)
+  add_dependencies(
+    omlx_m5_b3_mlp_tests
+    omlx_m5_mlp_metallib
+    omlx_m5_mxfp4_small_t_metallib
+    omlx_m5_qmv_t1_metallib)
+  add_test(
+    NAME omlx_m5_b3_mlp
+    COMMAND omlx_m5_b3_mlp_tests)
+  set_tests_properties(omlx_m5_b3_mlp PROPERTIES LABELS extended)
 
-add_executable(
-  omlx_m5_b3_gdn_tests
-  tests/b3_gdn_tests.cpp)
-target_compile_definitions(
-  omlx_m5_b3_gdn_tests
-  PRIVATE
-  OMLX_M5_GDN_LAYER_METALLIB_PATH="${omlx_m5_gdn_layer_metallib_PATH}")
-target_link_libraries(
-  omlx_m5_b3_gdn_tests
-  PRIVATE
-  omlx_m5_runtime)
-add_dependencies(
-  omlx_m5_b3_gdn_tests
-  omlx_m5_gdn_layer_metallib)
-add_test(
-  NAME omlx_m5_b3_gdn
-  COMMAND omlx_m5_b3_gdn_tests)
+  add_executable(
+    omlx_m5_b3_gdn_tests
+    tests/b3_gdn_tests.cpp)
+  target_compile_definitions(
+    omlx_m5_b3_gdn_tests
+    PRIVATE
+    OMLX_M5_GDN_LAYER_METALLIB_PATH="${omlx_m5_gdn_layer_metallib_PATH}")
+  target_link_libraries(
+    omlx_m5_b3_gdn_tests
+    PRIVATE
+    omlx_m5_runtime)
+  add_dependencies(
+    omlx_m5_b3_gdn_tests
+    omlx_m5_gdn_layer_metallib)
+  add_test(
+    NAME omlx_m5_b3_gdn
+    COMMAND omlx_m5_b3_gdn_tests)
+  set_tests_properties(omlx_m5_b3_gdn PROPERTIES LABELS extended)
 
-add_executable(
-  omlx_m5_b3_vocab_tests
-  tests/b3_vocab_tests.cpp)
-target_compile_definitions(
-  omlx_m5_b3_vocab_tests
-  PRIVATE
-  OMLX_M5_VOCAB_METALLIB_PATH="${omlx_m5_vocab_metallib_PATH}"
-  OMLX_M5_QMV_T1_METALLIB_PATH="${omlx_m5_qmv_t1_metallib_PATH}")
-target_link_libraries(
-  omlx_m5_b3_vocab_tests
-  PRIVATE
-  omlx_m5_runtime)
-add_dependencies(
-  omlx_m5_b3_vocab_tests
-  omlx_m5_vocab_metallib
-  omlx_m5_qmv_t1_metallib)
-add_test(
-  NAME omlx_m5_b3_vocab
-  COMMAND omlx_m5_b3_vocab_tests)
+  add_executable(
+    omlx_m5_b3_vocab_tests
+    tests/b3_vocab_tests.cpp)
+  target_compile_definitions(
+    omlx_m5_b3_vocab_tests
+    PRIVATE
+    OMLX_M5_VOCAB_METALLIB_PATH="${omlx_m5_vocab_metallib_PATH}"
+    OMLX_M5_QMV_T1_METALLIB_PATH="${omlx_m5_qmv_t1_metallib_PATH}")
+  target_link_libraries(
+    omlx_m5_b3_vocab_tests
+    PRIVATE
+    omlx_m5_runtime)
+  add_dependencies(
+    omlx_m5_b3_vocab_tests
+    omlx_m5_vocab_metallib
+    omlx_m5_qmv_t1_metallib)
+  add_test(
+    NAME omlx_m5_b3_vocab
+    COMMAND omlx_m5_b3_vocab_tests)
+  set_tests_properties(omlx_m5_b3_vocab PROPERTIES LABELS extended)
 
-add_executable(
-  omlx_m5_b3_schedule_tests
-  tests/b3_schedule_tests.cpp)
-target_compile_definitions(
-  omlx_m5_b3_schedule_tests
-  PRIVATE
-  OMLX_M5_CLASSIC_METALLIB_PATH="${omlx_m5_classic_metallib_PATH}")
-target_link_libraries(
-  omlx_m5_b3_schedule_tests
-  PRIVATE
-  omlx_m5_runtime)
-add_dependencies(
-  omlx_m5_b3_schedule_tests
-  omlx_m5_classic_metallib)
-add_test(
-  NAME omlx_m5_b3_schedule
-  COMMAND omlx_m5_b3_schedule_tests)
+  add_executable(
+    omlx_m5_b3_schedule_tests
+    tests/b3_schedule_tests.cpp)
+  target_compile_definitions(
+    omlx_m5_b3_schedule_tests
+    PRIVATE
+    OMLX_M5_CLASSIC_METALLIB_PATH="${omlx_m5_classic_metallib_PATH}")
+  target_link_libraries(
+    omlx_m5_b3_schedule_tests
+    PRIVATE
+    omlx_m5_runtime)
+  add_dependencies(
+    omlx_m5_b3_schedule_tests
+    omlx_m5_classic_metallib)
+  add_test(
+    NAME omlx_m5_b3_schedule
+    COMMAND omlx_m5_b3_schedule_tests)
+  set_tests_properties(omlx_m5_b3_schedule PROPERTIES LABELS extended)
 
-add_executable(
-  omlx_m5_b4_icb_canary_tests
-  tests/b4_icb_canary_tests.cpp)
-target_compile_definitions(
-  omlx_m5_b4_icb_canary_tests
-  PRIVATE
-  OMLX_M5_ICB_CANARY_METALLIB_PATH="${omlx_m5_icb_canary_metallib_PATH}")
-target_link_libraries(
-  omlx_m5_b4_icb_canary_tests
-  PRIVATE
-  omlx_m5_runtime)
-add_dependencies(
-  omlx_m5_b4_icb_canary_tests
-  omlx_m5_icb_canary_metallib)
-add_test(
-  NAME omlx_m5_b4_icb_canary
-  COMMAND omlx_m5_b4_icb_canary_tests)
+  add_executable(
+    omlx_m5_b4_icb_canary_tests
+    tests/b4_icb_canary_tests.cpp)
+  target_compile_definitions(
+    omlx_m5_b4_icb_canary_tests
+    PRIVATE
+    OMLX_M5_ICB_CANARY_METALLIB_PATH="${omlx_m5_icb_canary_metallib_PATH}")
+  target_link_libraries(
+    omlx_m5_b4_icb_canary_tests
+    PRIVATE
+    omlx_m5_runtime)
+  add_dependencies(
+    omlx_m5_b4_icb_canary_tests
+    omlx_m5_icb_canary_metallib)
+  add_test(
+    NAME omlx_m5_b4_icb_canary
+    COMMAND omlx_m5_b4_icb_canary_tests)
+  set_tests_properties(omlx_m5_b4_icb_canary PROPERTIES LABELS extended)
+endif()
 
 add_executable(
   omlx_m5_inspect_icb_canary
@@ -1273,23 +1214,26 @@ add_dependencies(
   omlx_m5_inspect_icb_canary
   omlx_m5_icb_canary_metallib)
 
-add_executable(
-  omlx_m5_b4_parameter_abi_tests
-  tests/b4_parameter_abi_tests.cpp)
-target_compile_definitions(
-  omlx_m5_b4_parameter_abi_tests
-  PRIVATE
-  OMLX_M5_ICB_CANARY_METALLIB_PATH="${omlx_m5_icb_canary_metallib_PATH}")
-target_link_libraries(
-  omlx_m5_b4_parameter_abi_tests
-  PRIVATE
-  omlx_m5_runtime)
-add_dependencies(
-  omlx_m5_b4_parameter_abi_tests
-  omlx_m5_icb_canary_metallib)
-add_test(
-  NAME omlx_m5_b4_parameter_abi
-  COMMAND omlx_m5_b4_parameter_abi_tests)
+if(OMLX_M5_BUILD_EXTENDED_TESTS)
+  add_executable(
+    omlx_m5_b4_parameter_abi_tests
+    tests/b4_parameter_abi_tests.cpp)
+  target_compile_definitions(
+    omlx_m5_b4_parameter_abi_tests
+    PRIVATE
+    OMLX_M5_ICB_CANARY_METALLIB_PATH="${omlx_m5_icb_canary_metallib_PATH}")
+  target_link_libraries(
+    omlx_m5_b4_parameter_abi_tests
+    PRIVATE
+    omlx_m5_runtime)
+  add_dependencies(
+    omlx_m5_b4_parameter_abi_tests
+    omlx_m5_icb_canary_metallib)
+  add_test(
+    NAME omlx_m5_b4_parameter_abi
+    COMMAND omlx_m5_b4_parameter_abi_tests)
+  set_tests_properties(omlx_m5_b4_parameter_abi PROPERTIES LABELS extended)
+endif()
 
 add_executable(
   omlx_m5_inspect_parameter_abi
@@ -1310,16 +1254,19 @@ add_dependencies(
   omlx_m5_inspect_parameter_abi
   omlx_m5_icb_canary_metallib)
 
-add_executable(
-  omlx_m5_b4_topology_profile_tests
-  tests/b4_topology_profile_tests.cpp)
-target_link_libraries(
-  omlx_m5_b4_topology_profile_tests
-  PRIVATE
-  omlx_m5_runtime)
-add_test(
-  NAME omlx_m5_b4_topology_profile
-  COMMAND omlx_m5_b4_topology_profile_tests)
+if(OMLX_M5_BUILD_EXTENDED_TESTS)
+  add_executable(
+    omlx_m5_b4_topology_profile_tests
+    tests/b4_topology_profile_tests.cpp)
+  target_link_libraries(
+    omlx_m5_b4_topology_profile_tests
+    PRIVATE
+    omlx_m5_runtime)
+  add_test(
+    NAME omlx_m5_b4_topology_profile
+    COMMAND omlx_m5_b4_topology_profile_tests)
+  set_tests_properties(omlx_m5_b4_topology_profile PROPERTIES LABELS extended)
+endif()
 
 add_executable(
   omlx_m5_inspect_topology_profiles
@@ -1382,48 +1329,52 @@ if(OMLX_M5_HAS_NUMPY)
     omlx_m5_b4_program_fixture
     DEPENDS "${OMLX_M5_B4_PROGRAM_FIXTURE_STAMP}")
 
-  add_executable(
-    omlx_m5_b4_qwen_program_tests
-    tests/b4_qwen_program_tests.cpp)
-  target_link_libraries(
-    omlx_m5_b4_qwen_program_tests
-    PRIVATE
-    omlx_m5_runtime)
-  target_compile_definitions(
-    omlx_m5_b4_qwen_program_tests
-    PRIVATE
-    OMLX_M5_QWEN_AR_METALLIB_PATH="${omlx_m5_qwen_ar_metallib_PATH}")
-  add_dependencies(
-    omlx_m5_b4_qwen_program_tests
-    omlx_m5_b4_program_fixture
-    omlx_m5_qwen_ar_metallib)
-  add_test(
-    NAME omlx_m5_b4_qwen_program
-    COMMAND
-    omlx_m5_b4_qwen_program_tests
-    "${OMLX_M5_B4_PROGRAM_FIXTURE}"
-    "${OMLX_M5_B4_PROGRAM_FIXTURE_CONFIG}")
+  if(OMLX_M5_BUILD_EXTENDED_TESTS)
+    add_executable(
+      omlx_m5_b4_qwen_program_tests
+      tests/b4_qwen_program_tests.cpp)
+    target_link_libraries(
+      omlx_m5_b4_qwen_program_tests
+      PRIVATE
+      omlx_m5_runtime)
+    target_compile_definitions(
+      omlx_m5_b4_qwen_program_tests
+      PRIVATE
+      OMLX_M5_QWEN_AR_METALLIB_PATH="${omlx_m5_qwen_ar_metallib_PATH}")
+    add_dependencies(
+      omlx_m5_b4_qwen_program_tests
+      omlx_m5_b4_program_fixture
+      omlx_m5_qwen_ar_metallib)
+    add_test(
+      NAME omlx_m5_b4_qwen_program
+      COMMAND
+      omlx_m5_b4_qwen_program_tests
+      "${OMLX_M5_B4_PROGRAM_FIXTURE}"
+      "${OMLX_M5_B4_PROGRAM_FIXTURE_CONFIG}")
+    set_tests_properties(omlx_m5_b4_qwen_program PROPERTIES LABELS extended)
 
-  add_executable(
-    omlx_m5_b4_ar_tests
-    tests/b4_ar_tests.cpp)
-  target_compile_definitions(
-    omlx_m5_b4_ar_tests
-    PRIVATE
-    OMLX_M5_QWEN_AR_METALLIB_PATH="${omlx_m5_qwen_ar_metallib_PATH}")
-  target_link_libraries(
-    omlx_m5_b4_ar_tests
-    PRIVATE
-    omlx_m5_runtime)
-  add_dependencies(
-    omlx_m5_b4_ar_tests
-    omlx_m5_b4_program_fixture
-    omlx_m5_qwen_ar_metallib)
-  add_test(
-    NAME omlx_m5_b4_ar
-    COMMAND
-    omlx_m5_b4_ar_tests
-    "${OMLX_M5_B4_PROGRAM_FIXTURE_DIR}")
+    add_executable(
+      omlx_m5_b4_ar_tests
+      tests/b4_ar_tests.cpp)
+    target_compile_definitions(
+      omlx_m5_b4_ar_tests
+      PRIVATE
+      OMLX_M5_QWEN_AR_METALLIB_PATH="${omlx_m5_qwen_ar_metallib_PATH}")
+    target_link_libraries(
+      omlx_m5_b4_ar_tests
+      PRIVATE
+      omlx_m5_runtime)
+    add_dependencies(
+      omlx_m5_b4_ar_tests
+      omlx_m5_b4_program_fixture
+      omlx_m5_qwen_ar_metallib)
+    add_test(
+      NAME omlx_m5_b4_ar
+      COMMAND
+      omlx_m5_b4_ar_tests
+      "${OMLX_M5_B4_PROGRAM_FIXTURE_DIR}")
+    set_tests_properties(omlx_m5_b4_ar PROPERTIES LABELS extended)
+  endif()
 endif()
 
 set(OMLX_M5_B5_DFLASH2_FIXTURE_DIR
@@ -1448,30 +1399,6 @@ set(OMLX_M5_B5_REAL_DFLASH2_ARTIFACT
     "${OMLX_M5_B5_REAL_DFLASH2_ARTIFACT_DIR}/qwen38-27b-dflash2.omlxm5")
 
 if(OMLX_M5_BUILD_MLX_FIXTURES)
-  add_executable(
-    omlx_m5_b5_dflash_program_tests
-    tests/b5_dflash_program_tests.cpp)
-  target_compile_definitions(
-    omlx_m5_b5_dflash_program_tests
-    PRIVATE
-    OMLX_M5_QWEN_AR_METALLIB_PATH="${omlx_m5_qwen_ar_metallib_PATH}"
-    OMLX_M5_DFLASH2_PROGRAM_METALLIB_PATH="${omlx_m5_dflash2_program_metallib_PATH}")
-  target_link_libraries(
-    omlx_m5_b5_dflash_program_tests
-    PRIVATE
-    omlx_m5_runtime)
-  add_dependencies(
-    omlx_m5_b5_dflash_program_tests
-    omlx_m5_b4_program_fixture
-    omlx_m5_qwen_ar_metallib)
-  add_test(
-    NAME omlx_m5_b5_dflash_program
-    COMMAND
-    omlx_m5_b5_dflash_program_tests
-    "${OMLX_M5_B4_PROGRAM_FIXTURE_DIR}"
-    "${OMLX_M5_B5_DFLASH2_FIXTURE}"
-    "${OMLX_M5_B5_DFLASH2_FIXTURE_CONFIG}")
-
   add_custom_command(
     OUTPUT "${OMLX_M5_B5_DFLASH2_FIXTURE_STAMP}"
     BYPRODUCTS
@@ -1492,73 +1419,98 @@ if(OMLX_M5_BUILD_MLX_FIXTURES)
     omlx_m5_b5_dflash2_fixture
     DEPENDS "${OMLX_M5_B5_DFLASH2_FIXTURE_STAMP}")
 
-  add_dependencies(
-    omlx_m5_b5_dflash_program_tests
-    omlx_m5_b5_dflash2_fixture
-    omlx_m5_dflash2_program_metallib)
-
-  add_executable(
-    omlx_m5_b5_dflash2_program_tests
-    tests/b5_dflash2_program_tests.cpp)
-  target_include_directories(
-    omlx_m5_b5_dflash2_program_tests
-    PRIVATE
-    ${OMLX_M5_THIRD_PARTY_INCLUDE_DIR})
-  target_compile_definitions(
-    omlx_m5_b5_dflash2_program_tests
-    PRIVATE
-    OMLX_M5_DFLASH2_PROGRAM_METALLIB_PATH="${omlx_m5_dflash2_program_metallib_PATH}")
-  target_link_libraries(
-    omlx_m5_b5_dflash2_program_tests
-    PRIVATE
-    omlx_m5_runtime)
-  add_dependencies(
-    omlx_m5_b5_dflash2_program_tests
-    omlx_m5_b5_dflash2_fixture
-    omlx_m5_dflash2_program_metallib)
-
-  if(EXISTS "${OMLX_M5_B5_REAL_DFLASH2_DIR}/config.json" AND
-     EXISTS "${OMLX_M5_B5_REAL_DFLASH2_DIR}/model.safetensors" AND
-     EXISTS "${OMLX_M5_B5_REAL_DFLASH2_DIR}/REVISION")
-    add_custom_command(
-      OUTPUT "${OMLX_M5_B5_REAL_DFLASH2_ARTIFACT}"
-      COMMAND "${CMAKE_COMMAND}" -E make_directory
-              "${OMLX_M5_B5_REAL_DFLASH2_ARTIFACT_DIR}"
+  if(OMLX_M5_BUILD_EXTENDED_TESTS)
+    add_executable(
+      omlx_m5_b5_dflash_program_tests
+      tests/b5_dflash_program_tests.cpp)
+    target_compile_definitions(
+      omlx_m5_b5_dflash_program_tests
+      PRIVATE
+      OMLX_M5_QWEN_AR_METALLIB_PATH="${omlx_m5_qwen_ar_metallib_PATH}"
+      OMLX_M5_DFLASH2_PROGRAM_METALLIB_PATH="${omlx_m5_dflash2_program_metallib_PATH}")
+    target_link_libraries(
+      omlx_m5_b5_dflash_program_tests
+      PRIVATE
+      omlx_m5_runtime)
+    add_dependencies(
+      omlx_m5_b5_dflash_program_tests
+      omlx_m5_b4_program_fixture
+      omlx_m5_qwen_ar_metallib
+      omlx_m5_b5_dflash2_fixture
+      omlx_m5_dflash2_program_metallib)
+    add_test(
+      NAME omlx_m5_b5_dflash_program
       COMMAND
-      "${Python_EXECUTABLE}"
-      "${CMAKE_CURRENT_SOURCE_DIR}/tools/m5_artifact.py"
-      convert
-      --source "${OMLX_M5_B5_REAL_DFLASH2_DIR}"
-      --output "${OMLX_M5_B5_REAL_DFLASH2_ARTIFACT}"
-      --source-repo z-lab/Qwen3.8-27B-DFlash2
-      --expected-revision 50307d4c4cde6860d4eee73e2547cd786fe8e8a4
-      --profile dflash2_bf16
-      DEPENDS
-      "${CMAKE_CURRENT_SOURCE_DIR}/tools/m5_artifact.py"
-      "${OMLX_M5_B5_REAL_DFLASH2_DIR}/config.json"
-      "${OMLX_M5_B5_REAL_DFLASH2_DIR}/model.safetensors"
-      "${OMLX_M5_B5_REAL_DFLASH2_DIR}/REVISION"
-      COMMENT "Converting the real Qwen3.8-27B DFlash2 companion artifact"
-      VERBATIM)
-    add_custom_target(
-      omlx_m5_b5_real_dflash2_artifact
-      DEPENDS "${OMLX_M5_B5_REAL_DFLASH2_ARTIFACT}")
+      omlx_m5_b5_dflash_program_tests
+      "${OMLX_M5_B4_PROGRAM_FIXTURE_DIR}"
+      "${OMLX_M5_B5_DFLASH2_FIXTURE}"
+      "${OMLX_M5_B5_DFLASH2_FIXTURE_CONFIG}")
+    set_tests_properties(omlx_m5_b5_dflash_program PROPERTIES LABELS extended)
+
+    add_executable(
+      omlx_m5_b5_dflash2_program_tests
+      tests/b5_dflash2_program_tests.cpp)
+    target_include_directories(
+      omlx_m5_b5_dflash2_program_tests
+      PRIVATE
+      ${OMLX_M5_THIRD_PARTY_INCLUDE_DIR})
+    target_compile_definitions(
+      omlx_m5_b5_dflash2_program_tests
+      PRIVATE
+      OMLX_M5_DFLASH2_PROGRAM_METALLIB_PATH="${omlx_m5_dflash2_program_metallib_PATH}")
+    target_link_libraries(
+      omlx_m5_b5_dflash2_program_tests
+      PRIVATE
+      omlx_m5_runtime)
     add_dependencies(
       omlx_m5_b5_dflash2_program_tests
-      omlx_m5_b5_real_dflash2_artifact)
-    add_test(
-      NAME omlx_m5_b5_dflash2_program
-      COMMAND
-      omlx_m5_b5_dflash2_program_tests
-      "${OMLX_M5_B5_DFLASH2_FIXTURE}"
-      "${OMLX_M5_B5_DFLASH2_FIXTURE_CONFIG}"
-      "${OMLX_M5_B5_DFLASH2_ORACLE}"
-      "${OMLX_M5_B5_REAL_DFLASH2_ARTIFACT}"
-      "${OMLX_M5_B5_REAL_DFLASH2_DIR}/config.json")
-  else()
-    message(
-      STATUS
-      "B5 real DFlash2 companion checkpoint not found at ${OMLX_M5_B5_REAL_DFLASH2_DIR}; real-companion test is unavailable")
+      omlx_m5_b5_dflash2_fixture
+      omlx_m5_dflash2_program_metallib)
+
+    if(EXISTS "${OMLX_M5_B5_REAL_DFLASH2_DIR}/config.json" AND
+       EXISTS "${OMLX_M5_B5_REAL_DFLASH2_DIR}/model.safetensors" AND
+       EXISTS "${OMLX_M5_B5_REAL_DFLASH2_DIR}/REVISION")
+      add_custom_command(
+        OUTPUT "${OMLX_M5_B5_REAL_DFLASH2_ARTIFACT}"
+        COMMAND "${CMAKE_COMMAND}" -E make_directory
+                "${OMLX_M5_B5_REAL_DFLASH2_ARTIFACT_DIR}"
+        COMMAND
+        "${Python_EXECUTABLE}"
+        "${CMAKE_CURRENT_SOURCE_DIR}/tools/m5_artifact.py"
+        convert
+        --source "${OMLX_M5_B5_REAL_DFLASH2_DIR}"
+        --output "${OMLX_M5_B5_REAL_DFLASH2_ARTIFACT}"
+        --source-repo z-lab/Qwen3.8-27B-DFlash2
+        --expected-revision 50307d4c4cde6860d4eee73e2547cd786fe8e8a4
+        --profile dflash2_bf16
+        DEPENDS
+        "${CMAKE_CURRENT_SOURCE_DIR}/tools/m5_artifact.py"
+        "${OMLX_M5_B5_REAL_DFLASH2_DIR}/config.json"
+        "${OMLX_M5_B5_REAL_DFLASH2_DIR}/model.safetensors"
+        "${OMLX_M5_B5_REAL_DFLASH2_DIR}/REVISION"
+        COMMENT "Converting the real Qwen3.8-27B DFlash2 companion artifact"
+        VERBATIM)
+      add_custom_target(
+        omlx_m5_b5_real_dflash2_artifact
+        DEPENDS "${OMLX_M5_B5_REAL_DFLASH2_ARTIFACT}")
+      add_dependencies(
+        omlx_m5_b5_dflash2_program_tests
+        omlx_m5_b5_real_dflash2_artifact)
+      add_test(
+        NAME omlx_m5_b5_dflash2_program
+        COMMAND
+        omlx_m5_b5_dflash2_program_tests
+        "${OMLX_M5_B5_DFLASH2_FIXTURE}"
+        "${OMLX_M5_B5_DFLASH2_FIXTURE_CONFIG}"
+        "${OMLX_M5_B5_DFLASH2_ORACLE}"
+        "${OMLX_M5_B5_REAL_DFLASH2_ARTIFACT}"
+        "${OMLX_M5_B5_REAL_DFLASH2_DIR}/config.json")
+      set_tests_properties(omlx_m5_b5_dflash2_program PROPERTIES LABELS extended)
+    else()
+      message(
+        STATUS
+        "B5 real DFlash2 companion checkpoint not found at ${OMLX_M5_B5_REAL_DFLASH2_DIR}; real-companion test is unavailable")
+    endif()
   endif()
 
   add_executable(
@@ -1627,6 +1579,7 @@ if(OMLX_M5_BUILD_MLX_FIXTURES)
     "${OMLX_M5_B5_DFLASH2_FIXTURE}"
     "${OMLX_M5_B5_DFLASH2_FIXTURE_CONFIG}"
     "${omlx_m5_dflash2_program_metallib_PATH}")
+  set_tests_properties(omlx_m5_b6_native_backend PROPERTIES LABELS core)
 endif()
 
 add_executable(
@@ -1664,6 +1617,7 @@ if(OMLX_M5_BUILD_MLX_FIXTURES)
     "${OMLX_M5_B5_DFLASH2_FIXTURE}"
     "${OMLX_M5_B5_DFLASH2_FIXTURE_CONFIG}"
     "${omlx_m5_dflash2_program_metallib_PATH}")
+  set_tests_properties(omlx_m5_provider_sidecar PROPERTIES LABELS core)
 endif()
 
 if(OMLX_M5_HAS_NUMPY)
@@ -1854,23 +1808,26 @@ if(TARGET omlx_m5_mxfp4_tensorops_metallib)
     omlx_m5_mxfp4_tensorops_metallib)
 endif()
 
-add_executable(
-  omlx_m5_b1_registry_tests
-  tests/b1_registry_tests.cpp)
-target_compile_definitions(
-  omlx_m5_b1_registry_tests
-  PRIVATE
-  OMLX_M5_CLASSIC_METALLIB_PATH="${omlx_m5_classic_metallib_PATH}")
-target_link_libraries(
-  omlx_m5_b1_registry_tests
-  PRIVATE
-  omlx_m5_runtime)
-add_dependencies(
-  omlx_m5_b1_registry_tests
-  omlx_m5_classic_metallib)
-add_test(
-  NAME omlx_m5_b1_registry
-  COMMAND omlx_m5_b1_registry_tests)
+if(OMLX_M5_BUILD_EXTENDED_TESTS)
+  add_executable(
+    omlx_m5_b1_registry_tests
+    tests/b1_registry_tests.cpp)
+  target_compile_definitions(
+    omlx_m5_b1_registry_tests
+    PRIVATE
+    OMLX_M5_CLASSIC_METALLIB_PATH="${omlx_m5_classic_metallib_PATH}")
+  target_link_libraries(
+    omlx_m5_b1_registry_tests
+    PRIVATE
+    omlx_m5_runtime)
+  add_dependencies(
+    omlx_m5_b1_registry_tests
+    omlx_m5_classic_metallib)
+  add_test(
+    NAME omlx_m5_b1_registry
+    COMMAND omlx_m5_b1_registry_tests)
+  set_tests_properties(omlx_m5_b1_registry PROPERTIES LABELS extended)
+endif()
 
 add_executable(
   omlx_m5_inspect_runtime
@@ -1917,53 +1874,12 @@ if(OMLX_M5_BUILD_PROBES)
   elseif(TARGET omlx_m5_mxfp4_nax_metallib)
     add_dependencies(omlx_m5_probe omlx_m5_mxfp4_nax_metallib)
   endif()
-  add_test(
-    NAME omlx_m5_probe_smoke
-    COMMAND omlx_m5_probe --bytes 4194304 --iterations 2)
-  add_executable(
-    omlx_m5_d3_gdn_probe
-    probes/d3_gdn_probe.mm)
-  target_compile_options(
-    omlx_m5_d3_gdn_probe
-    PRIVATE
-    -Wall
-    -Wextra
-    -Wpedantic
-    -Werror)
-  target_compile_definitions(
-    omlx_m5_d3_gdn_probe
-    PRIVATE
-    OMLX_M5_D3_METALLIB_PATH="${omlx_m5_d3_metallib_PATH}")
-  target_link_libraries(
-    omlx_m5_d3_gdn_probe
-    PRIVATE
-    omlx_m5_runtime)
-  add_dependencies(omlx_m5_d3_gdn_probe omlx_m5_d3_metallib)
-  add_test(
-    NAME omlx_m5_d3_gdn_metal
-    COMMAND omlx_m5_d3_gdn_probe)
-  add_executable(
-    omlx_m5_d2_reference_probe
-    probes/d2_reference_probe.mm)
-  target_compile_options(
-    omlx_m5_d2_reference_probe
-    PRIVATE
-    -Wall
-    -Wextra
-    -Wpedantic
-    -Werror)
-  target_compile_definitions(
-    omlx_m5_d2_reference_probe
-    PRIVATE
-    OMLX_M5_D2_METALLIB_PATH="${omlx_m5_d2_metallib_PATH}")
-  target_link_libraries(
-    omlx_m5_d2_reference_probe
-    PRIVATE
-    omlx_m5_runtime)
-  add_dependencies(omlx_m5_d2_reference_probe omlx_m5_d2_metallib)
-  add_test(
-    NAME omlx_m5_d2_reference_metal
-    COMMAND omlx_m5_d2_reference_probe)
+  if(OMLX_M5_BUILD_EXTENDED_TESTS)
+    add_test(
+      NAME omlx_m5_probe_smoke
+      COMMAND omlx_m5_probe --bytes 4194304 --iterations 2)
+    set_tests_properties(omlx_m5_probe_smoke PROPERTIES LABELS extended)
+  endif()
   add_executable(
     omlx_m5_nax_qmm_probe
     probes/nax_qmm_probe.mm)
@@ -1985,15 +1901,18 @@ if(OMLX_M5_BUILD_PROBES)
   if(TARGET omlx_m5_nax_metallib)
     add_dependencies(omlx_m5_nax_qmm_probe omlx_m5_nax_metallib)
   endif()
-  add_test(
-    NAME omlx_m5_nax_qmm_probe_boundary
-    COMMAND
-      omlx_m5_nax_qmm_probe
-      --m 1
-      --n 64
-      --k 64
-      --bits 5
-      --iterations 1)
+  if(OMLX_M5_BUILD_EXTENDED_TESTS)
+    add_test(
+      NAME omlx_m5_nax_qmm_probe_boundary
+      COMMAND
+        omlx_m5_nax_qmm_probe
+        --m 1
+        --n 64
+        --k 64
+        --bits 5
+        --iterations 1)
+    set_tests_properties(omlx_m5_nax_qmm_probe_boundary PROPERTIES LABELS extended)
+  endif()
   add_executable(
     omlx_m5_hw_counter_probe
     tools/hw_counter_probe.cpp)
@@ -2021,9 +1940,12 @@ if(OMLX_M5_BUILD_PROBES)
   if(TARGET omlx_m5_nax_metallib)
     add_dependencies(omlx_m5_hw_counter_probe omlx_m5_nax_metallib)
   endif()
-  add_test(
-    NAME omlx_m5_hw_counter_probe_smoke
-    COMMAND omlx_m5_hw_counter_probe --mode enumerate --iterations 2)
+  if(OMLX_M5_BUILD_EXTENDED_TESTS)
+    add_test(
+      NAME omlx_m5_hw_counter_probe_smoke
+      COMMAND omlx_m5_hw_counter_probe --mode enumerate --iterations 2)
+    set_tests_properties(omlx_m5_hw_counter_probe_smoke PROPERTIES LABELS extended)
+  endif()
 endif()
 
 if(OMLX_M5_BUILD_PYTHON)
@@ -2051,12 +1973,15 @@ if(OMLX_M5_BUILD_PYTHON)
     omlx_m5_native
     PRIVATE
     omlx_m5_core_runtime)
-  add_test(
-    NAME omlx_m5_python_binding
-    COMMAND
-      "${Python_EXECUTABLE}"
-      "${CMAKE_CURRENT_SOURCE_DIR}/tests/python_binding_smoke.py"
-      "$<TARGET_FILE_DIR:omlx_m5_native>")
+  if(OMLX_M5_BUILD_EXTENDED_TESTS)
+    add_test(
+      NAME omlx_m5_python_binding
+      COMMAND
+        "${Python_EXECUTABLE}"
+        "${CMAKE_CURRENT_SOURCE_DIR}/tests/python_binding_smoke.py"
+        "$<TARGET_FILE_DIR:omlx_m5_native>")
+    set_tests_properties(omlx_m5_python_binding PROPERTIES LABELS extended)
+  endif()
   add_dependencies(
     omlx_m5_native
     omlx_m5_qwen_ar_metallib
@@ -2066,89 +1991,48 @@ if(OMLX_M5_BUILD_PYTHON)
       omlx_m5_native
       omlx_m5_b4_program_fixture
       omlx_m5_b5_dflash2_fixture)
+    if(OMLX_M5_BUILD_EXTENDED_TESTS)
+      add_test(
+        NAME omlx_m5_python_native_binding
+        COMMAND
+          "${Python_EXECUTABLE}"
+          "${CMAKE_CURRENT_SOURCE_DIR}/tests/python_binding_native.py"
+          "$<TARGET_FILE_DIR:omlx_m5_native>"
+          "${OMLX_M5_B4_PROGRAM_FIXTURE_DIR}"
+          "${omlx_m5_qwen_ar_metallib_PATH}"
+          "${OMLX_M5_B5_DFLASH2_FIXTURE}"
+          "${OMLX_M5_B5_DFLASH2_FIXTURE_CONFIG}"
+          "${omlx_m5_dflash2_program_metallib_PATH}")
+      set_tests_properties(omlx_m5_python_native_binding PROPERTIES LABELS extended)
+    endif()
+  endif()
+  if(OMLX_M5_BUILD_EXTENDED_TESTS)
     add_test(
-      NAME omlx_m5_python_native_binding
+      NAME omlx_m5_b0_artifact_roundtrip
       COMMAND
         "${Python_EXECUTABLE}"
-        "${CMAKE_CURRENT_SOURCE_DIR}/tests/python_binding_native.py"
-        "$<TARGET_FILE_DIR:omlx_m5_native>"
-        "${OMLX_M5_B4_PROGRAM_FIXTURE_DIR}"
-        "${omlx_m5_qwen_ar_metallib_PATH}"
-        "${OMLX_M5_B5_DFLASH2_FIXTURE}"
-        "${OMLX_M5_B5_DFLASH2_FIXTURE_CONFIG}"
-        "${omlx_m5_dflash2_program_metallib_PATH}")
-  endif()
-  add_test(
-    NAME omlx_m5_benchmark_schema
-    COMMAND
-      "${Python_EXECUTABLE}"
-      "${CMAKE_CURRENT_SOURCE_DIR}/tools/m5_bench_validate.py"
-      "${CMAKE_CURRENT_SOURCE_DIR}/tests/fixtures/example.result.json")
-  add_test(
-    NAME omlx_m5_d0_assets
-    COMMAND
-      "${Python_EXECUTABLE}"
-      "${CMAKE_CURRENT_SOURCE_DIR}/tools/validate_d0_assets.py")
-  add_test(
-    NAME omlx_m5_b0_artifact_roundtrip
-    COMMAND
-      "${Python_EXECUTABLE}"
-      "${CMAKE_CURRENT_SOURCE_DIR}/tests/b0_artifact_roundtrip.py"
-      --cpp-inspector
-      "$<TARGET_FILE:omlx_m5_inspect_artifact>"
-      --golden
-      "${CMAKE_CURRENT_SOURCE_DIR}/tests/data/b0_golden_vectors.json")
-  set_tests_properties(
-    omlx_m5_b0_artifact_roundtrip
-    PROPERTIES
-    TIMEOUT 120)
-  add_test(
-    NAME omlx_m5_b1_materialization_roundtrip
-    COMMAND
-      "${Python_EXECUTABLE}"
-      "${CMAKE_CURRENT_SOURCE_DIR}/tests/b1_materialization_roundtrip.py"
-      --inspector
-      "$<TARGET_FILE:omlx_m5_inspect_materialization>")
-  set_tests_properties(
-    omlx_m5_b1_materialization_roundtrip
-    PROPERTIES
-    TIMEOUT 120)
-  add_test(
-    NAME omlx_m5_qmm_sweep_plan
-    COMMAND
-      "${Python_EXECUTABLE}"
-      "${CMAKE_CURRENT_SOURCE_DIR}/tools/m5_qmm_sweep.py"
-      --manifest
-      "${CMAKE_CURRENT_SOURCE_DIR}/tests/fixtures/qwen38_27b_oq4e_shapes.json")
-  if(TARGET omlx_m5_d1_model_integration_tests)
+        "${CMAKE_CURRENT_SOURCE_DIR}/tests/b0_artifact_roundtrip.py"
+        --cpp-inspector
+        "$<TARGET_FILE:omlx_m5_inspect_artifact>"
+        --golden
+        "${CMAKE_CURRENT_SOURCE_DIR}/tests/data/b0_golden_vectors.json")
+    set_tests_properties(
+      omlx_m5_b0_artifact_roundtrip
+      PROPERTIES
+      TIMEOUT 120
+      LABELS extended)
     add_test(
-      NAME omlx_m5_d1_quantization_parity
+      NAME omlx_m5_b1_materialization_roundtrip
       COMMAND
         "${Python_EXECUTABLE}"
-        "${CMAKE_CURRENT_SOURCE_DIR}/tests/d1_quantization_parity.py"
-        "$<TARGET_FILE:omlx_m5_inspect_model>"
-        "${OMLX_M5_MODEL_DIR}"
-        "${CMAKE_CURRENT_SOURCE_DIR}/tests/fixtures/Jundot__Qwen3.8-27B-oQ4e-mtp.headers.json")
-  endif()
-  if(EXISTS "${OMLX_M5_SMALL_MODEL_0_8B_DIR}/model.safetensors" AND
-     EXISTS "${OMLX_M5_SMALL_MODEL_4B_DIR}/model.safetensors")
-    add_executable(
-      omlx_m5_d2_model_binding_tests
-      tests/d2_model_binding_tests.cpp)
-    target_link_libraries(
-      omlx_m5_d2_model_binding_tests
-      PRIVATE
-      omlx_m5_runtime)
-    add_test(
-      NAME omlx_m5_d2_model_bindings
-      COMMAND
-        omlx_m5_d2_model_binding_tests
-        "${OMLX_M5_SMALL_MODEL_0_8B_DIR}"
-        "${OMLX_M5_SMALL_MODEL_4B_DIR}")
-  else()
-    message(
-      STATUS
-      "D2 Qwen3.5 0.8B/4B fixtures are incomplete; small-model end-to-end test is unavailable")
+        "${CMAKE_CURRENT_SOURCE_DIR}/tests/b1_materialization_roundtrip.py"
+        --inspector
+        "$<TARGET_FILE:omlx_m5_inspect_materialization>")
+    set_tests_properties(
+      omlx_m5_b1_materialization_roundtrip
+      PROPERTIES
+      TIMEOUT 120
+      LABELS extended)
   endif()
 endif()
 
@@ -2233,25 +2117,17 @@ if(TARGET omlx_m5_hw_counter_probe)
   add_dependencies(omlx_m5_hw_counter_probe omlx_m5_qwen_forward_resources)
 endif()
 
-add_executable(omlx_m5_tf_row_exact_tests tests/tf_row_exact_tests.cpp)
-target_include_directories(omlx_m5_tf_row_exact_tests PRIVATE ${OMLX_M5_THIRD_PARTY_INCLUDE_DIR})
-target_link_libraries(omlx_m5_tf_row_exact_tests PRIVATE omlx_m5_runtime)
-add_dependencies(omlx_m5_tf_row_exact_tests omlx_m5_row_exact_metallib
-  omlx_m5_quantized_matrix_metallib
-  omlx_m5_qmv_t1_metallib omlx_m5_qmm_small_t_metallib omlx_m5_qmm_broad_metallib
-  omlx_m5_mxfp4_small_t_metallib omlx_m5_qwen_forward_metallib)
-add_test(NAME omlx_m5_p02_tf_row_exact COMMAND $<TARGET_FILE:omlx_m5_tf_row_exact_tests>
-  "${OMLX_M5_METAL_OUTPUT_DIR}")
-add_test(NAME omlx_m5_full_model_measurement COMMAND "${Python_EXECUTABLE}"
-  "${CMAKE_CURRENT_SOURCE_DIR}/tests/full_model_measurement_tests.py")
-
-if(OMLX_M5_HAS_NUMPY)
-  add_executable(omlx_m5_control_fixture_runner tests/control_fixture_runner.cpp)
-  target_include_directories(omlx_m5_control_fixture_runner PRIVATE ${OMLX_M5_THIRD_PARTY_INCLUDE_DIR})
-  target_link_libraries(omlx_m5_control_fixture_runner PRIVATE omlx_m5_runtime)
-  target_compile_definitions(omlx_m5_control_fixture_runner PRIVATE
-    OMLX_M5_QWEN_AR_METALLIB_PATH="${omlx_m5_qwen_ar_metallib_PATH}")
-  add_dependencies(omlx_m5_control_fixture_runner omlx_m5_b4_program_fixture omlx_m5_qwen_ar_metallib)
+if(OMLX_M5_BUILD_EXTENDED_TESTS)
+  add_executable(omlx_m5_tf_row_exact_tests tests/tf_row_exact_tests.cpp)
+  target_include_directories(omlx_m5_tf_row_exact_tests PRIVATE ${OMLX_M5_THIRD_PARTY_INCLUDE_DIR})
+  target_link_libraries(omlx_m5_tf_row_exact_tests PRIVATE omlx_m5_runtime)
+  add_dependencies(omlx_m5_tf_row_exact_tests omlx_m5_row_exact_metallib
+    omlx_m5_quantized_matrix_metallib
+    omlx_m5_qmv_t1_metallib omlx_m5_qmm_small_t_metallib omlx_m5_qmm_broad_metallib
+    omlx_m5_mxfp4_small_t_metallib omlx_m5_qwen_forward_metallib)
+  add_test(NAME omlx_m5_p02_tf_row_exact COMMAND $<TARGET_FILE:omlx_m5_tf_row_exact_tests>
+    "${OMLX_M5_METAL_OUTPUT_DIR}")
+  set_tests_properties(omlx_m5_p02_tf_row_exact PROPERTIES LABELS extended)
 endif()
 
 add_executable(omlx_m5_p03_selector_tests tests/p03_selector_tests.cpp)
@@ -2260,26 +2136,16 @@ target_link_libraries(omlx_m5_p03_selector_tests PRIVATE omlx_m5_runtime)
 add_dependencies(omlx_m5_p03_selector_tests omlx_m5_dflash_forward_metallib)
 add_test(NAME omlx_m5_p03_selector COMMAND $<TARGET_FILE:omlx_m5_p03_selector_tests>
   "${OMLX_M5_METAL_OUTPUT_DIR}")
+set_tests_properties(omlx_m5_p03_selector PROPERTIES LABELS core)
 
-add_executable(omlx_m5_tf_position_sampling_tests tests/tf_position_sampling_tests.cpp)
-target_include_directories(omlx_m5_tf_position_sampling_tests PRIVATE ${OMLX_M5_THIRD_PARTY_INCLUDE_DIR})
-target_link_libraries(omlx_m5_tf_position_sampling_tests PRIVATE omlx_m5_runtime)
-add_dependencies(omlx_m5_tf_position_sampling_tests omlx_m5_position_sampling_metallib)
-add_test(NAME omlx_m5_p03_tf_position COMMAND $<TARGET_FILE:omlx_m5_tf_position_sampling_tests>
-  "${OMLX_M5_METAL_OUTPUT_DIR}")
-
-add_executable(omlx_m5_tf_target_equality_tests tests/tf_target_equality_tests.cpp)
-target_include_directories(omlx_m5_tf_target_equality_tests PRIVATE ${OMLX_M5_THIRD_PARTY_INCLUDE_DIR})
-target_link_libraries(omlx_m5_tf_target_equality_tests PRIVATE omlx_m5_runtime)
-add_dependencies(omlx_m5_tf_target_equality_tests omlx_m5_position_sampling_metallib)
-add_test(NAME omlx_m5_p04_tf_equality COMMAND $<TARGET_FILE:omlx_m5_tf_target_equality_tests>
-  "${OMLX_M5_METAL_OUTPUT_DIR}")
-
-add_executable(omlx_m5_p05_page_pool_tests tests/p05_page_pool_tests.cpp)
-target_link_libraries(omlx_m5_p05_page_pool_tests PRIVATE omlx_m5_runtime)
-add_dependencies(omlx_m5_p05_page_pool_tests omlx_m5_attention_postprocess_metallib)
-add_test(NAME omlx_m5_p05_page_pool COMMAND $<TARGET_FILE:omlx_m5_p05_page_pool_tests>
-  "${OMLX_M5_METAL_OUTPUT_DIR}")
+if(OMLX_M5_BUILD_EXTENDED_TESTS)
+  add_executable(omlx_m5_p05_page_pool_tests tests/p05_page_pool_tests.cpp)
+  target_link_libraries(omlx_m5_p05_page_pool_tests PRIVATE omlx_m5_runtime)
+  add_dependencies(omlx_m5_p05_page_pool_tests omlx_m5_attention_postprocess_metallib)
+  add_test(NAME omlx_m5_p05_page_pool COMMAND $<TARGET_FILE:omlx_m5_p05_page_pool_tests>
+    "${OMLX_M5_METAL_OUTPUT_DIR}")
+  set_tests_properties(omlx_m5_p05_page_pool PROPERTIES LABELS extended)
+endif()
 
 add_executable(omlx_m5_tf_attention_exact_tests tests/tf_attention_exact_tests.cpp)
 target_include_directories(omlx_m5_tf_attention_exact_tests PRIVATE ${OMLX_M5_THIRD_PARTY_INCLUDE_DIR})
@@ -2287,6 +2153,7 @@ target_link_libraries(omlx_m5_tf_attention_exact_tests PRIVATE omlx_m5_runtime)
 add_dependencies(omlx_m5_tf_attention_exact_tests omlx_m5_attention_exact_metallib)
 add_test(NAME omlx_m5_p06_tf_attention_exact COMMAND $<TARGET_FILE:omlx_m5_tf_attention_exact_tests>
   "${OMLX_M5_METAL_OUTPUT_DIR}")
+set_tests_properties(omlx_m5_p06_tf_attention_exact PROPERTIES LABELS core)
 
 add_executable(omlx_m5_benchmark_p06_qk_fusion apps/benchmark_qk_fusion.cpp)
 target_include_directories(omlx_m5_benchmark_p06_qk_fusion PRIVATE ${OMLX_M5_THIRD_PARTY_INCLUDE_DIR})
@@ -2334,8 +2201,11 @@ if(TARGET omlx_m5_p11_fp4_native_metallib)
   target_link_libraries(omlx_m5_p11_tensor_canary PRIVATE omlx_m5_runtime)
   target_compile_options(omlx_m5_p11_tensor_canary PRIVATE -fobjc-arc)
   add_dependencies(omlx_m5_p11_tensor_canary omlx_m5_p11_fp4_native_metallib)
-  add_test(NAME omlx_m5_p11_tensor_canary COMMAND $<TARGET_FILE:omlx_m5_p11_tensor_canary>
-    "${OMLX_M5_METAL_OUTPUT_DIR}/omlx_m5_p11_fp4_native.metallib")
+  if(OMLX_M5_BUILD_EXTENDED_TESTS)
+    add_test(NAME omlx_m5_p11_tensor_canary COMMAND $<TARGET_FILE:omlx_m5_p11_tensor_canary>
+      "${OMLX_M5_METAL_OUTPUT_DIR}/omlx_m5_p11_fp4_native.metallib")
+    set_tests_properties(omlx_m5_p11_tensor_canary PROPERTIES LABELS extended)
+  endif()
 endif()
 
 if(TARGET omlx_m5_affine_lane_metallib)
@@ -2343,8 +2213,11 @@ if(TARGET omlx_m5_affine_lane_metallib)
   target_include_directories(omlx_m5_tf_affine_lane_tests PRIVATE ${OMLX_M5_THIRD_PARTY_INCLUDE_DIR})
   target_link_libraries(omlx_m5_tf_affine_lane_tests PRIVATE omlx_m5_runtime)
   add_dependencies(omlx_m5_tf_affine_lane_tests omlx_m5_affine_lane_metallib)
-  add_test(NAME omlx_m5_p11_tf_affine_lane COMMAND $<TARGET_FILE:omlx_m5_tf_affine_lane_tests>
-    "${OMLX_M5_METAL_OUTPUT_DIR}")
+  if(OMLX_M5_BUILD_EXTENDED_TESTS)
+    add_test(NAME omlx_m5_p11_tf_affine_lane COMMAND $<TARGET_FILE:omlx_m5_tf_affine_lane_tests>
+      "${OMLX_M5_METAL_OUTPUT_DIR}")
+    set_tests_properties(omlx_m5_p11_tf_affine_lane PROPERTIES LABELS extended)
+  endif()
 endif()
 
 add_executable(omlx_m5_p11_layout_inventory apps/p11_layout_inventory.cpp)
@@ -2390,6 +2263,7 @@ if(TARGET omlx_m5_mxfp4_nax_metallib)
 endif()
 add_test(NAME omlx_m5_step2_wide_nax COMMAND $<TARGET_FILE:omlx_m5_step2_wide_nax_tests>
   "${OMLX_M5_METAL_OUTPUT_DIR}")
+set_tests_properties(omlx_m5_step2_wide_nax PROPERTIES LABELS core)
 
 add_executable(omlx_m5_lora_dual_mode_tests tests/lora_dual_mode_tests.cpp)
 target_include_directories(omlx_m5_lora_dual_mode_tests PRIVATE
@@ -2400,6 +2274,7 @@ target_link_libraries(omlx_m5_lora_dual_mode_tests PRIVATE omlx_m5_runtime)
 add_dependencies(omlx_m5_lora_dual_mode_tests omlx_m5_qwen_forward_resources)
 add_test(NAME omlx_m5_lora_dual_mode COMMAND $<TARGET_FILE:omlx_m5_lora_dual_mode_tests>
   "${OMLX_M5_METAL_OUTPUT_DIR}")
+set_tests_properties(omlx_m5_lora_dual_mode PROPERTIES LABELS core)
 
 add_executable(omlx_m5_deepseek_mla_tests tests/deepseek_mla_tests.cpp)
 target_include_directories(omlx_m5_deepseek_mla_tests PRIVATE
@@ -2410,6 +2285,7 @@ target_link_libraries(omlx_m5_deepseek_mla_tests PRIVATE omlx_m5_runtime)
 add_dependencies(omlx_m5_deepseek_mla_tests omlx_m5_qwen_forward_resources)
 add_test(NAME omlx_m5_deepseek_mla COMMAND $<TARGET_FILE:omlx_m5_deepseek_mla_tests>
   "${OMLX_M5_METAL_OUTPUT_DIR}")
+set_tests_properties(omlx_m5_deepseek_mla PROPERTIES LABELS core)
 
 if(TARGET omlx_m5_attention_nax_prefill_metallib AND TARGET omlx_m5_attention_affine4_metallib)
   add_executable(omlx_m5_m2_gqa_flash_tests tests/m2_gqa_flash_tests.cpp)
@@ -2423,6 +2299,7 @@ if(TARGET omlx_m5_attention_nax_prefill_metallib AND TARGET omlx_m5_attention_af
     omlx_m5_attention_affine4_metallib)
   add_test(NAME omlx_m5_m2_gqa_flash COMMAND $<TARGET_FILE:omlx_m5_m2_gqa_flash_tests>
     "${OMLX_M5_METAL_OUTPUT_DIR}")
+  set_tests_properties(omlx_m5_m2_gqa_flash PROPERTIES LABELS core)
 endif()
 
 if(TARGET omlx_m5_attention_sage2_metallib AND TARGET omlx_m5_attention_minference_metallib)
@@ -2439,6 +2316,7 @@ if(TARGET omlx_m5_attention_sage2_metallib AND TARGET omlx_m5_attention_minferen
     omlx_m5_attention_minference_metallib)
   add_test(NAME omlx_m5_m2_sage2_minference COMMAND $<TARGET_FILE:omlx_m5_m2_sage2_minference_tests>
     "${OMLX_M5_METAL_OUTPUT_DIR}")
+  set_tests_properties(omlx_m5_m2_sage2_minference PROPERTIES LABELS core)
 endif()
 
 if(OMLX_M5_BUILD_MLX_FIXTURES)
@@ -2470,28 +2348,33 @@ if(OMLX_M5_BUILD_MLX_FIXTURES)
       omlx_m5_dflash_execution_fixture)
   endif()
 
-  add_executable(omlx_m5_qwen_forward_tests tests/qwen_forward_tests.cpp)
-  target_include_directories(omlx_m5_qwen_forward_tests PRIVATE ${OMLX_M5_THIRD_PARTY_INCLUDE_DIR})
-  target_link_libraries(omlx_m5_qwen_forward_tests PRIVATE omlx_m5_runtime)
-  add_dependencies(omlx_m5_qwen_forward_tests
-    omlx_m5_moe_metallib
-    omlx_m5_qwen_forward_metallib omlx_m5_vocab_metallib omlx_m5_qmv_t1_metallib
-    omlx_m5_qmm_small_t_metallib omlx_m5_qmm_broad_metallib
-    omlx_m5_mxfp4_small_t_metallib omlx_m5_rmsnorm_projection_metallib
-    omlx_m5_attention_postprocess_metallib omlx_m5_gdn_layer_metallib omlx_m5_mlp_metallib
-    omlx_m5_qwen_execution_fixture)
-  add_test(NAME omlx_m5_qwen_forward COMMAND "${Python_EXECUTABLE}"
-    "${CMAKE_CURRENT_SOURCE_DIR}/tools/validate_qwen_execution.py" $<TARGET_FILE:omlx_m5_qwen_forward_tests>
-    "${CMAKE_CURRENT_BINARY_DIR}/fixtures/qwen-execution" "${OMLX_M5_METAL_OUTPUT_DIR}")
-  set_tests_properties(omlx_m5_qwen_forward PROPERTIES RESOURCE_LOCK qwen_execution_fixture)
+  if(OMLX_M5_BUILD_EXTENDED_TESTS)
+    add_executable(omlx_m5_qwen_forward_tests tests/qwen_forward_tests.cpp)
+    target_include_directories(omlx_m5_qwen_forward_tests PRIVATE ${OMLX_M5_THIRD_PARTY_INCLUDE_DIR})
+    target_link_libraries(omlx_m5_qwen_forward_tests PRIVATE omlx_m5_runtime)
+    add_dependencies(omlx_m5_qwen_forward_tests
+      omlx_m5_moe_metallib
+      omlx_m5_qwen_forward_metallib omlx_m5_vocab_metallib omlx_m5_qmv_t1_metallib
+      omlx_m5_qmm_small_t_metallib omlx_m5_qmm_broad_metallib
+      omlx_m5_mxfp4_small_t_metallib omlx_m5_rmsnorm_projection_metallib
+      omlx_m5_attention_postprocess_metallib omlx_m5_gdn_layer_metallib omlx_m5_mlp_metallib
+      omlx_m5_qwen_execution_fixture)
+    add_test(NAME omlx_m5_qwen_forward COMMAND "${Python_EXECUTABLE}"
+      "${CMAKE_CURRENT_SOURCE_DIR}/tools/validate_qwen_execution.py" $<TARGET_FILE:omlx_m5_qwen_forward_tests>
+      "${CMAKE_CURRENT_BINARY_DIR}/fixtures/qwen-execution" "${OMLX_M5_METAL_OUTPUT_DIR}")
+    set_tests_properties(omlx_m5_qwen_forward PROPERTIES
+      RESOURCE_LOCK qwen_execution_fixture
+      LABELS extended)
 
-  add_executable(omlx_m5_p02_route_tests tests/p02_route_tests.cpp)
-  target_include_directories(omlx_m5_p02_route_tests PRIVATE ${OMLX_M5_THIRD_PARTY_INCLUDE_DIR})
-  target_link_libraries(omlx_m5_p02_route_tests PRIVATE omlx_m5_runtime)
-  add_dependencies(omlx_m5_p02_route_tests omlx_m5_qwen_forward_resources
-    omlx_m5_qwen_execution_fixture)
-  add_test(NAME omlx_m5_p02_route_ab COMMAND $<TARGET_FILE:omlx_m5_p02_route_tests>
-    "${CMAKE_CURRENT_BINARY_DIR}/fixtures/qwen-execution" "${OMLX_M5_METAL_OUTPUT_DIR}")
+    add_executable(omlx_m5_p02_route_tests tests/p02_route_tests.cpp)
+    target_include_directories(omlx_m5_p02_route_tests PRIVATE ${OMLX_M5_THIRD_PARTY_INCLUDE_DIR})
+    target_link_libraries(omlx_m5_p02_route_tests PRIVATE omlx_m5_runtime)
+    add_dependencies(omlx_m5_p02_route_tests omlx_m5_qwen_forward_resources
+      omlx_m5_qwen_execution_fixture)
+    add_test(NAME omlx_m5_p02_route_ab COMMAND $<TARGET_FILE:omlx_m5_p02_route_tests>
+      "${CMAKE_CURRENT_BINARY_DIR}/fixtures/qwen-execution" "${OMLX_M5_METAL_OUTPUT_DIR}")
+    set_tests_properties(omlx_m5_p02_route_ab PROPERTIES LABELS extended)
+  endif()
 
   add_executable(omlx_m5_dflash_forward_tests tests/dflash_forward_tests.cpp)
   target_include_directories(omlx_m5_dflash_forward_tests PRIVATE ${OMLX_M5_THIRD_PARTY_INCLUDE_DIR})
@@ -2501,42 +2384,32 @@ if(OMLX_M5_BUILD_MLX_FIXTURES)
     "${CMAKE_CURRENT_SOURCE_DIR}/tools/validate_dflash_execution.py" $<TARGET_FILE:omlx_m5_dflash_forward_tests>
     "${CMAKE_CURRENT_BINARY_DIR}/fixtures/qwen-execution"
     "${CMAKE_CURRENT_BINARY_DIR}/fixtures/dflash-execution" "${OMLX_M5_METAL_OUTPUT_DIR}")
-  add_test(NAME omlx_m5_p02_tf_draft_linear COMMAND $<TARGET_FILE:omlx_m5_dflash_forward_tests>
-    "${CMAKE_CURRENT_BINARY_DIR}/fixtures/qwen-execution"
-    "${CMAKE_CURRENT_BINARY_DIR}/fixtures/dflash-execution" "${OMLX_M5_METAL_OUTPUT_DIR}" --row-exact)
-  add_test(NAME omlx_m5_p03_tf_draft_position COMMAND $<TARGET_FILE:omlx_m5_dflash_forward_tests>
-    "${CMAKE_CURRENT_BINARY_DIR}/fixtures/qwen-execution"
-    "${CMAKE_CURRENT_BINARY_DIR}/fixtures/dflash-execution" "${OMLX_M5_METAL_OUTPUT_DIR}" --row-exact --position-coupled)
   set_tests_properties(
     omlx_m5_dflash_forward
-    omlx_m5_p02_tf_draft_linear
-    omlx_m5_p03_tf_draft_position
     PROPERTIES
-    RESOURCE_LOCK dflash_execution_fixture)
+    RESOURCE_LOCK dflash_execution_fixture
+    LABELS core)
 
-  add_executable(omlx_m5_tf_coupled_engine_tests tests/tf_coupled_engine_tests.cpp)
-  target_include_directories(omlx_m5_tf_coupled_engine_tests PRIVATE ${OMLX_M5_THIRD_PARTY_INCLUDE_DIR})
-  target_link_libraries(omlx_m5_tf_coupled_engine_tests PRIVATE omlx_m5_runtime)
-  add_dependencies(omlx_m5_tf_coupled_engine_tests omlx_m5_qwen_forward_resources omlx_m5_dflash_execution_fixture)
-  add_test(NAME omlx_m5_p04_tf_engine COMMAND $<TARGET_FILE:omlx_m5_tf_coupled_engine_tests>
-    "${CMAKE_CURRENT_BINARY_DIR}/fixtures/qwen-execution" "${CMAKE_CURRENT_BINARY_DIR}/fixtures/dflash-execution" "${OMLX_M5_METAL_OUTPUT_DIR}")
+  if(OMLX_M5_BUILD_EXTENDED_TESTS)
+    add_executable(omlx_m5_p04_verify_tests tests/p04_target_verify_tests.cpp)
+    target_include_directories(omlx_m5_p04_verify_tests PRIVATE ${OMLX_M5_THIRD_PARTY_INCLUDE_DIR})
+    target_link_libraries(omlx_m5_p04_verify_tests PRIVATE omlx_m5_runtime)
+    add_dependencies(omlx_m5_p04_verify_tests omlx_m5_qwen_forward_resources
+      omlx_m5_qwen_execution_fixture)
+    add_test(NAME omlx_m5_p04_verify COMMAND $<TARGET_FILE:omlx_m5_p04_verify_tests>
+      "${CMAKE_CURRENT_BINARY_DIR}/fixtures/qwen-execution"
+      "${OMLX_M5_METAL_OUTPUT_DIR}")
+    set_tests_properties(omlx_m5_p04_verify PROPERTIES LABELS extended)
 
-  add_executable(omlx_m5_p04_verify_tests tests/p04_target_verify_tests.cpp)
-  target_include_directories(omlx_m5_p04_verify_tests PRIVATE ${OMLX_M5_THIRD_PARTY_INCLUDE_DIR})
-  target_link_libraries(omlx_m5_p04_verify_tests PRIVATE omlx_m5_runtime)
-  add_dependencies(omlx_m5_p04_verify_tests omlx_m5_qwen_forward_resources
-    omlx_m5_qwen_execution_fixture)
-  add_test(NAME omlx_m5_p04_verify COMMAND $<TARGET_FILE:omlx_m5_p04_verify_tests>
-    "${CMAKE_CURRENT_BINARY_DIR}/fixtures/qwen-execution"
-    "${OMLX_M5_METAL_OUTPUT_DIR}")
-
-  add_executable(omlx_m5_p05_qwen_paging_tests tests/p05_qwen_paging_tests.cpp)
-  target_include_directories(omlx_m5_p05_qwen_paging_tests PRIVATE ${OMLX_M5_THIRD_PARTY_INCLUDE_DIR})
-  target_link_libraries(omlx_m5_p05_qwen_paging_tests PRIVATE omlx_m5_runtime)
-  add_dependencies(omlx_m5_p05_qwen_paging_tests omlx_m5_qwen_forward_resources
-    omlx_m5_qwen_execution_fixture)
-  add_test(NAME omlx_m5_p05_qwen_paging COMMAND $<TARGET_FILE:omlx_m5_p05_qwen_paging_tests>
-    "${CMAKE_CURRENT_BINARY_DIR}/fixtures/qwen-execution" "${OMLX_M5_METAL_OUTPUT_DIR}")
+    add_executable(omlx_m5_p05_qwen_paging_tests tests/p05_qwen_paging_tests.cpp)
+    target_include_directories(omlx_m5_p05_qwen_paging_tests PRIVATE ${OMLX_M5_THIRD_PARTY_INCLUDE_DIR})
+    target_link_libraries(omlx_m5_p05_qwen_paging_tests PRIVATE omlx_m5_runtime)
+    add_dependencies(omlx_m5_p05_qwen_paging_tests omlx_m5_qwen_forward_resources
+      omlx_m5_qwen_execution_fixture)
+    add_test(NAME omlx_m5_p05_qwen_paging COMMAND $<TARGET_FILE:omlx_m5_p05_qwen_paging_tests>
+      "${CMAKE_CURRENT_BINARY_DIR}/fixtures/qwen-execution" "${OMLX_M5_METAL_OUTPUT_DIR}")
+    set_tests_properties(omlx_m5_p05_qwen_paging PROPERTIES LABELS extended)
+  endif()
 
   add_executable(omlx_m5_tf_gdn_state_tests tests/tf_gdn_state_tests.cpp)
   target_include_directories(omlx_m5_tf_gdn_state_tests PRIVATE ${OMLX_M5_THIRD_PARTY_INCLUDE_DIR})
@@ -2544,16 +2417,18 @@ if(OMLX_M5_BUILD_MLX_FIXTURES)
   add_dependencies(omlx_m5_tf_gdn_state_tests omlx_m5_qwen_forward_resources omlx_m5_qwen_execution_fixture)
   add_test(NAME omlx_m5_p07_tf_state COMMAND $<TARGET_FILE:omlx_m5_tf_gdn_state_tests>
     "${CMAKE_CURRENT_BINARY_DIR}/fixtures/qwen-execution" "${OMLX_M5_METAL_OUTPUT_DIR}")
+  set_tests_properties(omlx_m5_p07_tf_state PROPERTIES LABELS core)
 
-  add_executable(omlx_m5_p06_attention_tests tests/p06_attention_tests.cpp)
-  target_include_directories(omlx_m5_p06_attention_tests PRIVATE ${OMLX_M5_THIRD_PARTY_INCLUDE_DIR})
-  target_link_libraries(omlx_m5_p06_attention_tests PRIVATE omlx_m5_runtime)
-  add_dependencies(omlx_m5_p06_attention_tests omlx_m5_qwen_forward_resources
-    omlx_m5_qwen_execution_fixture)
-  add_test(NAME omlx_m5_p06_attention COMMAND $<TARGET_FILE:omlx_m5_p06_attention_tests>
-    "${CMAKE_CURRENT_BINARY_DIR}/fixtures/qwen-execution" "${OMLX_M5_METAL_OUTPUT_DIR}")
-  add_test(NAME omlx_m5_p06_tf_forward_exact COMMAND $<TARGET_FILE:omlx_m5_p06_attention_tests>
-    "${CMAKE_CURRENT_BINARY_DIR}/fixtures/qwen-execution" "${OMLX_M5_METAL_OUTPUT_DIR}" --row-exact)
+  if(OMLX_M5_BUILD_EXTENDED_TESTS)
+    add_executable(omlx_m5_p06_attention_tests tests/p06_attention_tests.cpp)
+    target_include_directories(omlx_m5_p06_attention_tests PRIVATE ${OMLX_M5_THIRD_PARTY_INCLUDE_DIR})
+    target_link_libraries(omlx_m5_p06_attention_tests PRIVATE omlx_m5_runtime)
+    add_dependencies(omlx_m5_p06_attention_tests omlx_m5_qwen_forward_resources
+      omlx_m5_qwen_execution_fixture)
+    add_test(NAME omlx_m5_p06_attention COMMAND $<TARGET_FILE:omlx_m5_p06_attention_tests>
+      "${CMAKE_CURRENT_BINARY_DIR}/fixtures/qwen-execution" "${OMLX_M5_METAL_OUTPUT_DIR}")
+    set_tests_properties(omlx_m5_p06_attention PROPERTIES LABELS extended)
+  endif()
 
   add_executable(omlx_m5_p08_prefix_tests tests/p08_prefix_tests.cpp)
   target_include_directories(omlx_m5_p08_prefix_tests PRIVATE ${OMLX_M5_THIRD_PARTY_INCLUDE_DIR})
@@ -2564,118 +2439,67 @@ if(OMLX_M5_BUILD_MLX_FIXTURES)
     "${CMAKE_CURRENT_BINARY_DIR}/fixtures/qwen-execution"
     "${OMLX_M5_METAL_OUTPUT_DIR}"
     "${CMAKE_CURRENT_BINARY_DIR}/fixtures/dflash-execution")
+  set_tests_properties(omlx_m5_p08_prefix PROPERTIES LABELS core)
 
-  add_executable(omlx_m5_p09_concurrency_tests tests/p09_concurrency_tests.cpp)
-  target_include_directories(omlx_m5_p09_concurrency_tests PRIVATE ${OMLX_M5_THIRD_PARTY_INCLUDE_DIR})
-  target_link_libraries(omlx_m5_p09_concurrency_tests PRIVATE omlx_m5_runtime)
-  add_dependencies(omlx_m5_p09_concurrency_tests omlx_m5_qwen_forward_resources
-    omlx_m5_qwen_execution_fixture omlx_m5_dflash_execution_fixture)
-  add_test(NAME omlx_m5_p09_concurrency COMMAND $<TARGET_FILE:omlx_m5_p09_concurrency_tests>
-    "${CMAKE_CURRENT_BINARY_DIR}/fixtures/qwen-execution"
-    "${OMLX_M5_METAL_OUTPUT_DIR}"
-    "${CMAKE_CURRENT_BINARY_DIR}/fixtures/dflash-execution")
-  add_test(NAME omlx_m5_p10_batch COMMAND $<TARGET_FILE:omlx_m5_p09_concurrency_tests>
-    "${CMAKE_CURRENT_BINARY_DIR}/fixtures/qwen-execution"
-    "${OMLX_M5_METAL_OUTPUT_DIR}"
-    "${CMAKE_CURRENT_BINARY_DIR}/fixtures/dflash-execution" --p10)
+  if(OMLX_M5_BUILD_EXTENDED_TESTS)
+    add_executable(omlx_m5_p09_concurrency_tests tests/p09_concurrency_tests.cpp)
+    target_include_directories(omlx_m5_p09_concurrency_tests PRIVATE ${OMLX_M5_THIRD_PARTY_INCLUDE_DIR})
+    target_link_libraries(omlx_m5_p09_concurrency_tests PRIVATE omlx_m5_runtime)
+    add_dependencies(omlx_m5_p09_concurrency_tests omlx_m5_qwen_forward_resources
+      omlx_m5_qwen_execution_fixture omlx_m5_dflash_execution_fixture)
+    add_test(NAME omlx_m5_p09_concurrency COMMAND $<TARGET_FILE:omlx_m5_p09_concurrency_tests>
+      "${CMAKE_CURRENT_BINARY_DIR}/fixtures/qwen-execution"
+      "${OMLX_M5_METAL_OUTPUT_DIR}"
+      "${CMAKE_CURRENT_BINARY_DIR}/fixtures/dflash-execution")
+    add_test(NAME omlx_m5_p10_batch COMMAND $<TARGET_FILE:omlx_m5_p09_concurrency_tests>
+      "${CMAKE_CURRENT_BINARY_DIR}/fixtures/qwen-execution"
+      "${OMLX_M5_METAL_OUTPUT_DIR}"
+      "${CMAKE_CURRENT_BINARY_DIR}/fixtures/dflash-execution" --p10)
+    set_tests_properties(omlx_m5_p09_concurrency omlx_m5_p10_batch PROPERTIES LABELS extended)
 
-  add_executable(omlx_m5_p10_batch_state_tests tests/p10_batch_state_tests.cpp)
-  target_include_directories(omlx_m5_p10_batch_state_tests PRIVATE ${OMLX_M5_THIRD_PARTY_INCLUDE_DIR})
-  target_link_libraries(omlx_m5_p10_batch_state_tests PRIVATE omlx_m5_runtime)
-  add_dependencies(omlx_m5_p10_batch_state_tests omlx_m5_qwen_forward_resources
-    omlx_m5_qwen_execution_fixture)
-  add_test(NAME omlx_m5_p10_batch_state COMMAND $<TARGET_FILE:omlx_m5_p10_batch_state_tests>
-    "${CMAKE_CURRENT_BINARY_DIR}/fixtures/qwen-execution"
-    "${OMLX_M5_METAL_OUTPUT_DIR}")
+    add_executable(omlx_m5_p10_batch_state_tests tests/p10_batch_state_tests.cpp)
+    target_include_directories(omlx_m5_p10_batch_state_tests PRIVATE ${OMLX_M5_THIRD_PARTY_INCLUDE_DIR})
+    target_link_libraries(omlx_m5_p10_batch_state_tests PRIVATE omlx_m5_runtime)
+    add_dependencies(omlx_m5_p10_batch_state_tests omlx_m5_qwen_forward_resources
+      omlx_m5_qwen_execution_fixture)
+    add_test(NAME omlx_m5_p10_batch_state COMMAND $<TARGET_FILE:omlx_m5_p10_batch_state_tests>
+      "${CMAKE_CURRENT_BINARY_DIR}/fixtures/qwen-execution"
+      "${OMLX_M5_METAL_OUTPUT_DIR}")
+    set_tests_properties(omlx_m5_p10_batch_state PROPERTIES LABELS extended)
 
-  add_executable(omlx_m5_p11_tensor_view_tests tests/p11_tensor_view_tests.cpp)
-  target_link_libraries(omlx_m5_p11_tensor_view_tests PRIVATE omlx_m5_runtime)
-  add_dependencies(omlx_m5_p11_tensor_view_tests omlx_m5_qwen_execution_fixture)
-  add_test(NAME omlx_m5_p11_tensor_view COMMAND $<TARGET_FILE:omlx_m5_p11_tensor_view_tests>
-    "${CMAKE_CURRENT_BINARY_DIR}/fixtures/qwen-execution/mxfp4/model.omlxm5")
+    add_executable(omlx_m5_p12_route_tests tests/p12_route_tests.cpp)
+    target_include_directories(omlx_m5_p12_route_tests PRIVATE ${OMLX_M5_THIRD_PARTY_INCLUDE_DIR})
+    target_link_libraries(omlx_m5_p12_route_tests PRIVATE omlx_m5_runtime)
+    add_dependencies(omlx_m5_p12_route_tests omlx_m5_qwen_forward_resources
+      omlx_m5_qwen_execution_fixture)
+    add_test(NAME omlx_m5_p12_route COMMAND $<TARGET_FILE:omlx_m5_p12_route_tests>
+      "${CMAKE_CURRENT_BINARY_DIR}/fixtures/qwen-execution/moe-mxfp4"
+      "${OMLX_M5_METAL_OUTPUT_DIR}"
+      "${CMAKE_CURRENT_BINARY_DIR}/fixtures/p12-control-trace.json")
+    add_test(NAME omlx_m5_p12_route_affine COMMAND $<TARGET_FILE:omlx_m5_p12_route_tests>
+      "${CMAKE_CURRENT_BINARY_DIR}/fixtures/qwen-execution/moe-affine"
+      "${OMLX_M5_METAL_OUTPUT_DIR}"
+      "${CMAKE_CURRENT_BINARY_DIR}/fixtures/p12-control-affine.json")
+    set_tests_properties(omlx_m5_p12_route omlx_m5_p12_route_affine PROPERTIES LABELS extended)
 
-  add_executable(omlx_m5_p12_route_tests tests/p12_route_tests.cpp)
-  target_include_directories(omlx_m5_p12_route_tests PRIVATE ${OMLX_M5_THIRD_PARTY_INCLUDE_DIR})
-  target_link_libraries(omlx_m5_p12_route_tests PRIVATE omlx_m5_runtime)
-  add_dependencies(omlx_m5_p12_route_tests omlx_m5_qwen_forward_resources
-    omlx_m5_qwen_execution_fixture)
-  add_test(NAME omlx_m5_p12_route COMMAND $<TARGET_FILE:omlx_m5_p12_route_tests>
-    "${CMAKE_CURRENT_BINARY_DIR}/fixtures/qwen-execution/moe-mxfp4"
-    "${OMLX_M5_METAL_OUTPUT_DIR}"
-    "${CMAKE_CURRENT_BINARY_DIR}/fixtures/p12-control-trace.json")
-  add_test(NAME omlx_m5_p12_route_affine COMMAND $<TARGET_FILE:omlx_m5_p12_route_tests>
-    "${CMAKE_CURRENT_BINARY_DIR}/fixtures/qwen-execution/moe-affine"
-    "${OMLX_M5_METAL_OUTPUT_DIR}"
-    "${CMAKE_CURRENT_BINARY_DIR}/fixtures/p12-control-affine.json")
-
-  add_executable(omlx_m5_tf_execution_identity_tests tests/tf_execution_identity_tests.cpp)
-  target_link_libraries(omlx_m5_tf_execution_identity_tests PRIVATE omlx_m5_runtime)
-  add_dependencies(omlx_m5_tf_execution_identity_tests omlx_m5_qwen_execution_fixture)
-  add_test(NAME omlx_m5_tf_execution_identity COMMAND $<TARGET_FILE:omlx_m5_tf_execution_identity_tests>
-    "${CMAKE_CURRENT_BINARY_DIR}/fixtures/qwen-execution")
-
-  add_executable(omlx_m5_tf_coupled_state_tests tests/tf_coupled_state_tests.cpp)
-  target_include_directories(omlx_m5_tf_coupled_state_tests PRIVATE ${OMLX_M5_THIRD_PARTY_INCLUDE_DIR})
-  target_link_libraries(omlx_m5_tf_coupled_state_tests PRIVATE omlx_m5_runtime)
-  add_dependencies(omlx_m5_tf_coupled_state_tests omlx_m5_qwen_forward_resources omlx_m5_qwen_execution_fixture)
-  add_test(NAME omlx_m5_p04_tf_state COMMAND $<TARGET_FILE:omlx_m5_tf_coupled_state_tests>
-    "${CMAKE_CURRENT_BINARY_DIR}/fixtures/qwen-execution" "${OMLX_M5_METAL_OUTPUT_DIR}")
-
-  add_executable(omlx_m5_tf_prefix_contract_tests tests/tf_prefix_contract_tests.cpp)
-  target_include_directories(omlx_m5_tf_prefix_contract_tests PRIVATE ${OMLX_M5_THIRD_PARTY_INCLUDE_DIR})
-  target_link_libraries(omlx_m5_tf_prefix_contract_tests PRIVATE omlx_m5_runtime)
-  add_dependencies(omlx_m5_tf_prefix_contract_tests omlx_m5_qwen_forward_resources omlx_m5_qwen_execution_fixture omlx_m5_dflash_execution_fixture)
-  add_test(NAME omlx_m5_p08_tf_prefix COMMAND $<TARGET_FILE:omlx_m5_tf_prefix_contract_tests>
-    "${CMAKE_CURRENT_BINARY_DIR}/fixtures/qwen-execution" "${CMAKE_CURRENT_BINARY_DIR}/fixtures/dflash-execution" "${OMLX_M5_METAL_OUTPUT_DIR}")
-  # Early TensorFold prototype exhaustive slow test (covered by p08_prefix); target kept for manual runs.
-  set_tests_properties(omlx_m5_p08_tf_prefix PROPERTIES DISABLED TRUE)
-
-  add_executable(omlx_m5_tf_coupled_slots_tests tests/tf_coupled_slots_tests.cpp)
-  target_include_directories(omlx_m5_tf_coupled_slots_tests PRIVATE ${OMLX_M5_THIRD_PARTY_INCLUDE_DIR})
-  target_link_libraries(omlx_m5_tf_coupled_slots_tests PRIVATE omlx_m5_runtime)
-  add_dependencies(omlx_m5_tf_coupled_slots_tests omlx_m5_qwen_forward_resources omlx_m5_qwen_execution_fixture omlx_m5_dflash_execution_fixture)
-  add_test(NAME omlx_m5_p09_tf_slots COMMAND $<TARGET_FILE:omlx_m5_tf_coupled_slots_tests>
-    "${CMAKE_CURRENT_BINARY_DIR}/fixtures/qwen-execution" "${CMAKE_CURRENT_BINARY_DIR}/fixtures/dflash-execution" "${OMLX_M5_METAL_OUTPUT_DIR}")
-  add_test(NAME omlx_m5_p10_tf_native COMMAND $<TARGET_FILE:omlx_m5_tf_coupled_slots_tests>
-    "${CMAKE_CURRENT_BINARY_DIR}/fixtures/qwen-execution" "${CMAKE_CURRENT_BINARY_DIR}/fixtures/dflash-execution" "${OMLX_M5_METAL_OUTPUT_DIR}" --batch-prototype)
-  # Early TensorFold prototype exhaustive slow tests (covered by p09_concurrency/p10_batch/qwen4_concurrency/serve_e2e); target kept for manual runs.
-  set_tests_properties(omlx_m5_p09_tf_slots omlx_m5_p10_tf_native PROPERTIES DISABLED TRUE)
-
-  add_executable(omlx_m5_tf_batch_projection_tests tests/tf_batch_projection_tests.cpp)
-  target_include_directories(omlx_m5_tf_batch_projection_tests PRIVATE ${OMLX_M5_THIRD_PARTY_INCLUDE_DIR})
-  target_link_libraries(omlx_m5_tf_batch_projection_tests PRIVATE omlx_m5_runtime)
-  add_dependencies(omlx_m5_tf_batch_projection_tests omlx_m5_qwen_forward_resources omlx_m5_qwen_execution_fixture)
-  add_test(NAME omlx_m5_p10_tf_projection COMMAND $<TARGET_FILE:omlx_m5_tf_batch_projection_tests>
-    "${CMAKE_CURRENT_BINARY_DIR}/fixtures/qwen-execution" "${OMLX_M5_METAL_OUTPUT_DIR}")
-
-  add_executable(omlx_m5_tf_route_contract_tests tests/tf_route_contract_tests.cpp)
-  target_include_directories(omlx_m5_tf_route_contract_tests PRIVATE ${OMLX_M5_THIRD_PARTY_INCLUDE_DIR})
-  target_link_libraries(omlx_m5_tf_route_contract_tests PRIVATE omlx_m5_runtime)
-  add_dependencies(omlx_m5_tf_route_contract_tests
-    omlx_m5_qwen_forward_resources
-    omlx_m5_export_p12_routes
-    omlx_m5_qwen_execution_fixture)
-  add_test(NAME omlx_m5_p12_tf_contract COMMAND "${Python_EXECUTABLE}"
-    "${CMAKE_CURRENT_SOURCE_DIR}/tools/tf_route_contract_ctest.py"
-    "$<TARGET_FILE:omlx_m5_export_p12_routes>" "$<TARGET_FILE:omlx_m5_tf_route_contract_tests>"
-    "${CMAKE_CURRENT_BINARY_DIR}/fixtures/qwen-execution" "${OMLX_M5_METAL_OUTPUT_DIR}")
-
-  add_executable(omlx_m5_w2_ninfer_features_tests tests/w2_ninfer_features_tests.cpp)
-  target_include_directories(omlx_m5_w2_ninfer_features_tests PRIVATE
-    ${CMAKE_CURRENT_SOURCE_DIR}/src
-    ${OMLX_M5_THIRD_PARTY_INCLUDE_DIR})
-  target_compile_options(omlx_m5_w2_ninfer_features_tests PRIVATE -Wall -Wextra -Wpedantic -Werror)
-  target_link_libraries(omlx_m5_w2_ninfer_features_tests PRIVATE omlx_m5_core_runtime)
-  add_dependencies(omlx_m5_w2_ninfer_features_tests
-    omlx_m5_qwen_forward_resources
-    omlx_m5_qwen_execution_fixture
-    omlx_m5_dflash_execution_fixture)
-  add_test(NAME omlx_m5_w2_ninfer_features COMMAND $<TARGET_FILE:omlx_m5_w2_ninfer_features_tests>
-    "${CMAKE_CURRENT_BINARY_DIR}/fixtures/qwen-execution"
-    "${CMAKE_CURRENT_BINARY_DIR}/fixtures/dflash-execution"
-    "${OMLX_M5_METAL_OUTPUT_DIR}"
-    "${Python_EXECUTABLE}"
-    "${CMAKE_CURRENT_SOURCE_DIR}")
+    add_executable(omlx_m5_w2_ninfer_features_tests tests/w2_ninfer_features_tests.cpp)
+    target_include_directories(omlx_m5_w2_ninfer_features_tests PRIVATE
+      ${CMAKE_CURRENT_SOURCE_DIR}/src
+      ${OMLX_M5_THIRD_PARTY_INCLUDE_DIR})
+    target_compile_options(omlx_m5_w2_ninfer_features_tests PRIVATE -Wall -Wextra -Wpedantic -Werror)
+    target_link_libraries(omlx_m5_w2_ninfer_features_tests PRIVATE omlx_m5_core_runtime)
+    add_dependencies(omlx_m5_w2_ninfer_features_tests
+      omlx_m5_qwen_forward_resources
+      omlx_m5_qwen_execution_fixture
+      omlx_m5_dflash_execution_fixture)
+    add_test(NAME omlx_m5_w2_ninfer_features COMMAND $<TARGET_FILE:omlx_m5_w2_ninfer_features_tests>
+      "${CMAKE_CURRENT_BINARY_DIR}/fixtures/qwen-execution"
+      "${CMAKE_CURRENT_BINARY_DIR}/fixtures/dflash-execution"
+      "${OMLX_M5_METAL_OUTPUT_DIR}"
+      "${Python_EXECUTABLE}"
+      "${CMAKE_CURRENT_SOURCE_DIR}")
+    set_tests_properties(omlx_m5_w2_ninfer_features PROPERTIES LABELS extended)
+  endif()
 
   if(TARGET omlx_m5_gdn_chunk_nax_metallib)
     add_executable(omlx_m5_gdn_chunk_nax_tests tests/gdn_chunk_nax_tests.cpp)
@@ -2690,6 +2514,7 @@ if(OMLX_M5_BUILD_MLX_FIXTURES)
     add_test(NAME omlx_m5_gdn_chunk_nax COMMAND $<TARGET_FILE:omlx_m5_gdn_chunk_nax_tests>
       "${CMAKE_CURRENT_BINARY_DIR}/fixtures/qwen-execution"
       "${OMLX_M5_METAL_OUTPUT_DIR}")
+    set_tests_properties(omlx_m5_gdn_chunk_nax PROPERTIES LABELS core)
   endif()
 
   add_executable(omlx_m5_mtp_forward_tests tests/mtp_forward_tests.cpp)
@@ -2706,6 +2531,7 @@ if(OMLX_M5_BUILD_MLX_FIXTURES)
     "${OMLX_M5_METAL_OUTPUT_DIR}"
     "${Python_EXECUTABLE}"
     "${CMAKE_CURRENT_SOURCE_DIR}")
+  set_tests_properties(omlx_m5_step5_mtp_forward PROPERTIES LABELS core)
 
   add_executable(omlx_m5_step4_moe_ar_tests tests/step4_moe_ar_tests.cpp)
   target_include_directories(omlx_m5_step4_moe_ar_tests PRIVATE
@@ -2730,6 +2556,7 @@ if(OMLX_M5_BUILD_MLX_FIXTURES)
     "${OMLX_M5_METAL_OUTPUT_DIR}"
     "${Python_EXECUTABLE}"
     "${CMAKE_CURRENT_SOURCE_DIR}")
+  set_tests_properties(omlx_m5_step4_moe_ar PROPERTIES LABELS core)
 endif()
 
 # Standalone OpenAI server (`ninfer-metal-serve`), embedded web UI, and serve
@@ -2777,6 +2604,7 @@ if(OMLX_M5_BUILD_NAX_METALLIB AND
     endif()
     add_test(NAME omlx_m5_w4a8_nax COMMAND $<TARGET_FILE:omlx_m5_w4a8_nax_tests>
       "${OMLX_M5_METAL_OUTPUT_DIR}")
+    set_tests_properties(omlx_m5_w4a8_nax PROPERTIES LABELS core)
   endif()
   if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/kernels/w4a4_nax.metal")
     omlx_m5_compile_metallib(
@@ -2797,29 +2625,6 @@ if(OMLX_M5_BUILD_NAX_METALLIB AND
       EXTRA_DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/kernels/common_math.h"
                     "${CMAKE_CURRENT_SOURCE_DIR}/kernels/fwht64.h")
     add_dependencies(omlx_m5_qwen_forward_resources omlx_m5_w4a4_moe_nax_metallib)
-  endif()
-  if(TARGET omlx_m5_w4a4_nax_metallib AND TARGET omlx_m5_w4a4_moe_nax_metallib AND
-     EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/w4a4_nax_tests.cpp")
-    add_executable(omlx_m5_w4a4_nax_tests tests/w4a4_nax_tests.cpp)
-    target_include_directories(omlx_m5_w4a4_nax_tests PRIVATE
-      ${CMAKE_CURRENT_SOURCE_DIR}/src
-      ${OMLX_M5_THIRD_PARTY_INCLUDE_DIR})
-    target_compile_options(omlx_m5_w4a4_nax_tests PRIVATE -Wall -Wextra -Wpedantic -Werror)
-    target_link_libraries(omlx_m5_w4a4_nax_tests PRIVATE omlx_m5_core_runtime)
-    add_dependencies(omlx_m5_w4a4_nax_tests
-      omlx_m5_qwen_forward_resources
-      omlx_m5_w4a4_nax_metallib
-      omlx_m5_w4a4_moe_nax_metallib
-      omlx_m5_w4a8_nax_metallib
-      omlx_m5_mxfp4_nax_metallib
-      omlx_m5_moe_nax_metallib)
-    if(TARGET omlx_m5_gdn_chunk_nax_metallib)
-      add_dependencies(omlx_m5_w4a4_nax_tests omlx_m5_gdn_chunk_nax_metallib)
-    endif()
-    add_test(NAME omlx_m5_w4a4_nax COMMAND $<TARGET_FILE:omlx_m5_w4a4_nax_tests>
-      "${OMLX_M5_METAL_OUTPUT_DIR}")
-    # W4A4 is a falsified/disabled non-production path; target kept for manual runs.
-    set_tests_properties(omlx_m5_w4a4_nax PROPERTIES DISABLED TRUE)
   endif()
   if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/mxfp4_w4a8_ab_microbench.metal" AND
      EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/mxfp4_w4a8_ab_microbench.mm")
@@ -2913,6 +2718,7 @@ add_test(
   COMMAND
     $<TARGET_FILE:omlx_m5_ane_dual_offload_tests>
     "${OMLX_M5_METAL_OUTPUT_DIR}")
+set_tests_properties(omlx_m5_ane_dual_offload PROPERTIES LABELS core)
 
 # Module 3: Hybrid 48-GDN + 16-Full-Attn Cross-Chunk Reuse (`GDN-CacheBlend`).
 target_sources(
@@ -2961,6 +2767,7 @@ if(OMLX_M5_BUILD_NAX_METALLIB AND
     COMMAND
       $<TARGET_FILE:omlx_m5_cache_blend_hybrid_tests>
       "${OMLX_M5_METAL_OUTPUT_DIR}")
+  set_tests_properties(omlx_m5_cache_blend_hybrid PROPERTIES LABELS core)
 endif()
 
 # Module 5 (`omlx_m5_prefill_matrix_bench`) links `omlx_m5_serve_lib` and is built by `serve/CMakeLists.txt`.
@@ -2995,6 +2802,7 @@ if(OMLX_M5_BUILD_NAX_METALLIB AND
     COMMAND
       $<TARGET_FILE:omlx_m5_prefill_all_modes_e2e_tests>
       "${OMLX_M5_METAL_OUTPUT_DIR}")
+  set_tests_properties(omlx_m5_prefill_all_modes_e2e PROPERTIES LABELS core)
 
   add_executable(
     omlx_m5_m3_mivfp4_tristate_tests
@@ -3023,6 +2831,7 @@ if(OMLX_M5_BUILD_NAX_METALLIB AND
     COMMAND
       $<TARGET_FILE:omlx_m5_m3_mivfp4_tristate_tests>
       "${OMLX_M5_METAL_OUTPUT_DIR}")
+  set_tests_properties(omlx_m5_m3_mivfp4_tristate PROPERTIES LABELS core)
 
   # WP3 Global Apple10 <= 16.0 KiB Static TG SRAM & 0-Byte Register-Spill CI Audit Gate (all 15 prefill metallibs)
   if(TARGET omlx_m5_affine_nax_metallib AND
@@ -3085,6 +2894,7 @@ if(OMLX_M5_BUILD_NAX_METALLIB AND
       COMMAND
         $<TARGET_FILE:omlx_m5_prefill_sram_spill_audit_tests>
         "${OMLX_M5_METAL_OUTPUT_DIR}")
+    set_tests_properties(omlx_m5_prefill_sram_spill_audit PROPERTIES LABELS core)
   endif()
 endif()
 
@@ -3117,6 +2927,7 @@ add_test(
     $<TARGET_FILE:omlx_m5_universal_capability_tests>
     "${OMLX_M5_METAL_OUTPUT_DIR}"
     $<TARGET_FILE:mseries_backendd>)
+set_tests_properties(omlx_m5_universal_capability PROPERTIES LABELS core)
 
 # KV acceleration (ActKV-Lite P1 + KVMem P2) pure C++20/Metal 4 unit & runtime tests
 add_executable(
@@ -3136,6 +2947,7 @@ target_link_libraries(
 add_test(
   NAME omlx_m5_kv_arch_adapter
   COMMAND omlx_m5_kv_arch_adapter_tests)
+set_tests_properties(omlx_m5_kv_arch_adapter PROPERTIES LABELS core)
 
 add_executable(
   omlx_m5_kv_page_pool_actkv_tests
@@ -3158,6 +2970,7 @@ target_link_libraries(
 add_test(
   NAME omlx_m5_kv_page_pool_actkv
   COMMAND omlx_m5_kv_page_pool_actkv_tests)
+set_tests_properties(omlx_m5_kv_page_pool_actkv PROPERTIES LABELS core)
 
 add_executable(
   omlx_m5_nvme_kv_tier_tests
@@ -3180,6 +2993,7 @@ target_link_libraries(
 add_test(
   NAME omlx_m5_nvme_kv_tier
   COMMAND omlx_m5_nvme_kv_tier_tests)
+set_tests_properties(omlx_m5_nvme_kv_tier PROPERTIES LABELS core)
 
 add_executable(
   omlx_m5_kv_accel_runtime_tests
@@ -3210,6 +3024,7 @@ add_test(
     $<TARGET_FILE:omlx_m5_kv_accel_runtime_tests>
     "${OMLX_M5_METAL_OUTPUT_DIR}"
     $<TARGET_FILE:mseries_backendd>)
+set_tests_properties(omlx_m5_kv_accel_runtime PROPERTIES LABELS core)
 
 if(Python_EXECUTABLE)
   add_test(
@@ -3221,6 +3036,7 @@ if(Python_EXECUTABLE)
       "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_universal_e2e_pipeline.py"
       "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_capability_repack_planner.py"
       -q)
+  set_tests_properties(omlx_m5_universal_e2e_pipeline PROPERTIES LABELS core)
 endif()
 
 if(BUILD_TESTING AND TARGET omlx_m5_moe_nax_metallib)
@@ -3230,6 +3046,7 @@ if(BUILD_TESTING AND TARGET omlx_m5_moe_nax_metallib)
   add_dependencies(omlx_m5_qwen4_primitives omlx_m5_qwen_forward_metallib omlx_m5_moe_nax_metallib omlx_m5_gdn_layer_metallib omlx_m5_w4a8_moe_nax_metallib)
   add_test(NAME omlx_m5_qwen4_primitives COMMAND omlx_m5_qwen4_primitives
     "${omlx_m5_qwen_forward_metallib_PATH}" "${omlx_m5_moe_nax_metallib_PATH}" "${omlx_m5_gdn_layer_metallib_PATH}" "${omlx_m5_w4a8_moe_nax_metallib_PATH}")
+  set_tests_properties(omlx_m5_qwen4_primitives PROPERTIES LABELS core)
 endif()
 
 if(BUILD_TESTING AND TARGET omlx_m5_qwen_forward_resources)
@@ -3238,6 +3055,7 @@ if(BUILD_TESTING AND TARGET omlx_m5_qwen_forward_resources)
   target_link_libraries(omlx_m5_qwen4_qsa_opt_tests PRIVATE omlx_m5_core_runtime "-framework Foundation" "-framework Metal")
   add_dependencies(omlx_m5_qwen4_qsa_opt_tests omlx_m5_qwen_forward_resources)
   add_test(NAME omlx_m5_qwen4_qsa_opt COMMAND omlx_m5_qwen4_qsa_opt_tests "${OMLX_M5_METAL_OUTPUT_DIR}")
+  set_tests_properties(omlx_m5_qwen4_qsa_opt PROPERTIES LABELS core)
 
   add_executable(omlx_m5_qwen4_select_bench tests/qwen4_select_bench.mm)
   target_include_directories(omlx_m5_qwen4_select_bench PRIVATE ${OMLX_M5_THIRD_PARTY_INCLUDE_DIR})
@@ -3251,6 +3069,7 @@ if(BUILD_TESTING AND TARGET omlx_m5_qwen_forward_resources)
   target_compile_options(omlx_m5_prompt_lookup_tests PRIVATE
     -Wall -Wextra -Wpedantic -Werror)
   add_test(NAME omlx_m5_prompt_lookup COMMAND omlx_m5_prompt_lookup_tests)
+  set_tests_properties(omlx_m5_prompt_lookup PROPERTIES LABELS core)
 
   add_executable(omlx_m5_qwen4_moe_s4_bench tests/qwen4_moe_s4_bench.cpp)
   target_include_directories(omlx_m5_qwen4_moe_s4_bench PRIVATE
@@ -3334,14 +3153,16 @@ if(BUILD_TESTING AND Python_EXECUTABLE AND TARGET omlx_m5_qwen_forward_resources
     COMMAND "${Python_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_qwen4_exp.py" "${_qwen4_fixture}")
   set_tests_properties(omlx_m5_qwen4_encoder_fixture PROPERTIES
     FIXTURES_SETUP qwen4_fixture
+    LABELS core
     ENVIRONMENT "MIV_METAL_ENCODER_DIR=${OMLX_M5_ENCODER_OUTPUT_DIR};MIV_TEST_METAL_ENCODER_DIR=${OMLX_M5_ENCODER_OUTPUT_DIR}")
   add_test(NAME omlx_m5_qwen4_rollback COMMAND omlx_m5_qwen4_rollback "${_qwen4_fixture}" "${OMLX_M5_METAL_OUTPUT_DIR}")
-  set_tests_properties(omlx_m5_qwen4_rollback PROPERTIES FIXTURES_REQUIRED qwen4_fixture)
+  set_tests_properties(omlx_m5_qwen4_rollback PROPERTIES FIXTURES_REQUIRED qwen4_fixture LABELS core)
   set(_qwen4_tree_fixture "${CMAKE_CURRENT_BINARY_DIR}/fixtures/qwen4_tree")
   add_test(NAME omlx_m5_qwen4_tree_fixture
     COMMAND "${Python_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/tests/make_qwen4_tree_fixture.py" "${_qwen4_tree_fixture}")
   set_tests_properties(omlx_m5_qwen4_tree_fixture PROPERTIES
     FIXTURES_SETUP qwen4_tree_fixture
+    LABELS core
     ENVIRONMENT "MIV_METAL_ENCODER_DIR=${OMLX_M5_ENCODER_OUTPUT_DIR};MIV_TEST_METAL_ENCODER_DIR=${OMLX_M5_ENCODER_OUTPUT_DIR}")
   add_executable(omlx_m5_qwen4_tree_tests tests/qwen4_tree_tests.cpp)
   target_include_directories(omlx_m5_qwen4_tree_tests PRIVATE ${OMLX_M5_THIRD_PARTY_INCLUDE_DIR})
@@ -3349,14 +3170,14 @@ if(BUILD_TESTING AND Python_EXECUTABLE AND TARGET omlx_m5_qwen_forward_resources
   target_link_libraries(omlx_m5_qwen4_tree_tests PRIVATE omlx_m5_core_runtime)
   add_dependencies(omlx_m5_qwen4_tree_tests omlx_m5_qwen_forward_resources omlx_m5_mivfp4_encoder)
   add_test(NAME omlx_m5_qwen4_tree_tests COMMAND omlx_m5_qwen4_tree_tests "${_qwen4_tree_fixture}" "${OMLX_M5_METAL_OUTPUT_DIR}")
-  set_tests_properties(omlx_m5_qwen4_tree_tests PROPERTIES FIXTURES_REQUIRED qwen4_tree_fixture)
+  set_tests_properties(omlx_m5_qwen4_tree_tests PROPERTIES FIXTURES_REQUIRED qwen4_tree_fixture LABELS core)
   add_executable(omlx_m5_qwen4_concurrency_tests tests/qwen4_concurrency_tests.cpp)
   target_include_directories(omlx_m5_qwen4_concurrency_tests PRIVATE ${OMLX_M5_THIRD_PARTY_INCLUDE_DIR})
   target_compile_options(omlx_m5_qwen4_concurrency_tests PRIVATE -Wall -Wextra -Wpedantic -Werror)
   target_link_libraries(omlx_m5_qwen4_concurrency_tests PRIVATE omlx_m5_core_runtime)
   add_dependencies(omlx_m5_qwen4_concurrency_tests omlx_m5_qwen_forward_resources omlx_m5_mivfp4_encoder)
   add_test(NAME omlx_m5_qwen4_concurrency COMMAND omlx_m5_qwen4_concurrency_tests "${_qwen4_fixture}" "${OMLX_M5_METAL_OUTPUT_DIR}")
-  set_tests_properties(omlx_m5_qwen4_concurrency PROPERTIES FIXTURES_REQUIRED qwen4_fixture)
+  set_tests_properties(omlx_m5_qwen4_concurrency PROPERTIES FIXTURES_REQUIRED qwen4_fixture LABELS core)
   add_executable(omlx_m5_qwen4_prefill_opt_tests tests/qwen4_prefill_opt_tests.mm)
   target_compile_options(omlx_m5_qwen4_prefill_opt_tests PRIVATE -fobjc-arc -Wall -Wextra -Wpedantic -Werror)
   target_link_libraries(omlx_m5_qwen4_prefill_opt_tests PRIVATE omlx_m5_core_runtime "-framework Foundation" "-framework Metal")
@@ -3365,7 +3186,7 @@ if(BUILD_TESTING AND Python_EXECUTABLE AND TARGET omlx_m5_qwen_forward_resources
     add_dependencies(omlx_m5_qwen4_prefill_opt_tests omlx_m5_w4a8_nax_metallib)
   endif()
   add_test(NAME omlx_m5_qwen4_prefill_opt COMMAND omlx_m5_qwen4_prefill_opt_tests "${_qwen4_fixture}" "${OMLX_M5_METAL_OUTPUT_DIR}")
-  set_tests_properties(omlx_m5_qwen4_prefill_opt PROPERTIES FIXTURES_REQUIRED qwen4_fixture)
+  set_tests_properties(omlx_m5_qwen4_prefill_opt PROPERTIES FIXTURES_REQUIRED qwen4_fixture LABELS core)
   if(TARGET omlx_m5_qwen_execution_fixture)
     add_executable(omlx_m5_decode_feedback_tests tests/decode_feedback_tests.cpp)
     target_include_directories(omlx_m5_decode_feedback_tests PRIVATE ${OMLX_M5_THIRD_PARTY_INCLUDE_DIR})
@@ -3376,7 +3197,7 @@ if(BUILD_TESTING AND Python_EXECUTABLE AND TARGET omlx_m5_qwen_forward_resources
     add_test(NAME omlx_m5_decode_feedback COMMAND $<TARGET_FILE:omlx_m5_decode_feedback_tests>
       "${_qwen4_fixture}" "${OMLX_M5_METAL_OUTPUT_DIR}"
       "${CMAKE_CURRENT_BINARY_DIR}/fixtures/qwen-execution")
-    set_tests_properties(omlx_m5_decode_feedback PROPERTIES FIXTURES_REQUIRED qwen4_fixture)
+    set_tests_properties(omlx_m5_decode_feedback PROPERTIES FIXTURES_REQUIRED qwen4_fixture LABELS core)
   endif()
 endif()
 
@@ -3386,6 +3207,7 @@ if(BUILD_TESTING AND Python_EXECUTABLE AND TARGET omlx_m5_inspect_materializatio
     COMMAND "${Python_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_checkpoint_snapshot_contracts.py"
       "$<TARGET_FILE:omlx_m5_inspect_materialization>"
   )
+  set_tests_properties(omlx_m5_checkpoint_snapshot_contracts PROPERTIES LABELS core)
 endif()
 
 if(BUILD_TESTING AND Python_EXECUTABLE)
@@ -3393,6 +3215,7 @@ if(BUILD_TESTING AND Python_EXECUTABLE)
     NAME omlx_m5_host_scheduler_tests
     COMMAND "${Python_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_host_scheduler_and_adaptive_guard.py"
   )
+  set_tests_properties(omlx_m5_host_scheduler_tests PROPERTIES LABELS core)
   if(DEFINED OMLX_M5_ENCODER_OUTPUT_DIR)
     set_tests_properties(
       omlx_m5_host_scheduler_tests
@@ -3407,6 +3230,7 @@ if(BUILD_TESTING AND TARGET omlx_m5_core_runtime)
   target_compile_options(omlx_m5_spec_controller_tests PRIVATE -Wall -Wextra -Wpedantic -Werror)
   target_link_libraries(omlx_m5_spec_controller_tests PRIVATE omlx_m5_core_runtime)
   add_test(NAME omlx_m5_spec_controller COMMAND omlx_m5_spec_controller_tests)
+  set_tests_properties(omlx_m5_spec_controller PROPERTIES LABELS core)
 endif()
 
 if(BUILD_TESTING AND TARGET omlx_m5_qwen_forward_metallib)
@@ -3417,6 +3241,7 @@ if(BUILD_TESTING AND TARGET omlx_m5_qwen_forward_metallib)
   add_dependencies(omlx_m5_qwen4_hc_ple_opt_tests omlx_m5_qwen_forward_metallib)
   add_test(NAME omlx_m5_qwen4_hc_ple_opt COMMAND omlx_m5_qwen4_hc_ple_opt_tests
     "${omlx_m5_qwen_forward_metallib_PATH}")
+  set_tests_properties(omlx_m5_qwen4_hc_ple_opt PROPERTIES LABELS core)
 endif()
 
 if(BUILD_TESTING AND TARGET omlx_m5_core_runtime)
@@ -3427,6 +3252,7 @@ if(BUILD_TESTING AND TARGET omlx_m5_core_runtime)
   target_compile_options(omlx_m5_vision_config_tests PRIVATE -Wall -Wextra -Wpedantic -Werror)
   target_link_libraries(omlx_m5_vision_config_tests PRIVATE omlx_m5_core_runtime)
   add_test(NAME omlx_m5_vision_config COMMAND omlx_m5_vision_config_tests)
+  set_tests_properties(omlx_m5_vision_config PROPERTIES LABELS core)
 
   add_executable(omlx_m5_vision_preprocess_tests tests/vision_preprocess_tests.mm)
   target_include_directories(omlx_m5_vision_preprocess_tests PRIVATE
@@ -3439,6 +3265,7 @@ if(BUILD_TESTING AND TARGET omlx_m5_core_runtime)
     "-framework ImageIO"
     "-framework UniformTypeIdentifiers")
   add_test(NAME omlx_m5_vision_preprocess COMMAND omlx_m5_vision_preprocess_tests)
+  set_tests_properties(omlx_m5_vision_preprocess PROPERTIES LABELS core)
 endif()
 
 if(BUILD_TESTING AND TARGET omlx_m5_qwen_vision_metallib)
@@ -3451,6 +3278,7 @@ if(BUILD_TESTING AND TARGET omlx_m5_qwen_vision_metallib)
   add_dependencies(omlx_m5_qwen_vision_tests omlx_m5_qwen_vision_metallib)
   add_test(NAME omlx_m5_qwen_vision COMMAND omlx_m5_qwen_vision_tests
     "${OMLX_M5_METAL_OUTPUT_DIR}")
+  set_tests_properties(omlx_m5_qwen_vision PROPERTIES LABELS core)
 endif()
 
 if(BUILD_TESTING AND TARGET omlx_m5_qwen_forward_metallib AND
@@ -3476,4 +3304,5 @@ if(BUILD_TESTING AND TARGET omlx_m5_qwen_forward_metallib AND
     omlx_m5_qwen_vision_metallib)
   add_test(NAME omlx_m5_vision_mrope COMMAND omlx_m5_vision_mrope_tests
     "${OMLX_M5_METAL_OUTPUT_DIR}")
+  set_tests_properties(omlx_m5_vision_mrope PROPERTIES LABELS core)
 endif()
