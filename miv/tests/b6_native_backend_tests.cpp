@@ -775,6 +775,96 @@ void test_prefill_command_cost_stage6a() {
   }
 }
 
+void test_request_control_state_penalties() {
+  using omlx::m5::detail::RequestControlState;
+  using omlx::m5::detail::RequestPenaltyToken;
+  auto find_tok = [](const std::vector<RequestPenaltyToken> &entries,
+                     std::uint32_t tok) -> const RequestPenaltyToken * {
+    for (const auto &e : entries) {
+      if (e.token == tok)
+        return &e;
+    }
+    return nullptr;
+  };
+
+  // 1. Presence/frequency penalties must apply to all completion tokens beyond
+  //    the old 20-token window, never leak prompt tokens, and isolate trial copies.
+  {
+    SubmitRequest req;
+    req.prompt_tokens = {1, 2, 3};
+    req.sampling.presence_penalty = 1.5F;
+    req.sampling.frequency_penalty = 0.25F;
+    req.sampling.repetition_penalty = 1.0F;
+    RequestControlState ctrl(req, 512U);
+    std::vector<RequestPenaltyToken> entries;
+    ctrl.append_penalties(entries);
+    expect(entries.empty(),
+           "presence/frequency penalties must not include prompt tokens before generation");
+
+    ctrl.accept(10);
+    ctrl.accept(10);
+    for (std::int32_t t = 100; t < 130; ++t) {
+      ctrl.accept(t);
+    }
+    entries.clear();
+    ctrl.append_penalties(entries);
+    expect(find_tok(entries, 1) == nullptr && find_tok(entries, 2) == nullptr &&
+               find_tok(entries, 3) == nullptr,
+           "prompt tokens must stay absent from presence/frequency penalties");
+    const auto *p10 = find_tok(entries, 10);
+    expect(p10 != nullptr && std::abs(p10->presence - 1.5F) < 1e-6F &&
+               std::abs(p10->frequency - 0.5F) < 1e-6F,
+           "generated token beyond 20-token window must keep full presence/frequency penalty");
+    expect(entries.size() == 31U,
+           "expected exactly 31 unique completion tokens in penalties");
+
+    auto trial = ctrl;
+    trial.accept(10);
+    std::vector<RequestPenaltyToken> trial_entries;
+    trial.append_penalties(trial_entries);
+    const auto *tp10 = find_tok(trial_entries, 10);
+    expect(tp10 != nullptr && std::abs(tp10->frequency - 0.75F) < 1e-6F,
+           "speculative trial copy must accumulate frequency penalty locally");
+    entries.clear();
+    ctrl.append_penalties(entries);
+    const auto *mp10 = find_tok(entries, 10);
+    expect(mp10 != nullptr && std::abs(mp10->frequency - 0.5F) < 1e-6F,
+           "speculative trial copy must not mutate master completion counts");
+  }
+
+  // 2. Combined repetition_penalty (windowed, includes prompt tail) and
+  //    presence_penalty (unbounded completion-only) must stay cleanly separated.
+  {
+    SubmitRequest req;
+    req.prompt_tokens = {1, 2, 3};
+    req.sampling.repetition_penalty = 1.2F;
+    req.sampling.repetition_context_size = 2;
+    req.sampling.presence_penalty = 1.0F;
+    req.sampling.frequency_penalty = 0.0F;
+    RequestControlState ctrl(req, 512U);
+    std::vector<RequestPenaltyToken> entries;
+    ctrl.append_penalties(entries);
+    const auto *p3 = find_tok(entries, 3);
+    expect(p3 != nullptr && std::abs(p3->repetition - 1.2F) < 1e-6F &&
+               std::abs(p3->presence - 0.0F) < 1e-6F,
+           "prompt token in repetition window must have repetition penalty only");
+    expect(find_tok(entries, 1) == nullptr && find_tok(entries, 2) != nullptr,
+           "repetition window must honor repetition_context_size=2");
+
+    ctrl.accept(10);
+    ctrl.accept(11);
+    ctrl.accept(12);
+    entries.clear();
+    ctrl.append_penalties(entries);
+    expect(find_tok(entries, 3) == nullptr,
+           "evicted prompt token must leave repetition_penalty window");
+    const auto *g10 = find_tok(entries, 10);
+    expect(g10 != nullptr && std::abs(g10->presence - 1.0F) < 1e-6F &&
+               std::abs(g10->repetition - 1.0F) < 1e-6F,
+           "evicted generated token must keep presence_penalty without repetition_penalty");
+  }
+}
+
 } // namespace
 
 int main(int argc, char **argv) {
@@ -786,6 +876,7 @@ int main(int argc, char **argv) {
     }
     test_prefill_command_cost_stage6a();
     test_prompt_lookup_tree_fork();
+    test_request_control_state_penalties();
     test_ar_native(argv[1], argv[2]);
     test_real_dflash(argv[1], argv[2]);
     test_dflash_forced_grammar_skip(argv[1], argv[2]);

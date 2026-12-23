@@ -4,6 +4,8 @@
 #include "omlx_m5/types.h"
 
 #include <deque>
+#include <memory>
+#include <unordered_map>
 
 namespace omlx::m5::detail {
 
@@ -23,12 +25,12 @@ public:
       : sampling_(&request.sampling),
         budget_(request.thinking_budget ? &*request.thinking_budget : nullptr),
         grammar_(request.grammar_constraint.get()),
-        window_(request.sampling.has_penalties()
-                    ? std::max<std::size_t>(
-                          20, request.sampling.repetition_penalty != 1.0F
-                                  ? request.sampling.repetition_context_size
-                                  : 20)
-                    : 0),
+        has_repetition_(request.sampling.repetition_penalty != 1.0F),
+        has_presence_or_freq_(request.sampling.presence_penalty != 0.0F ||
+                              request.sampling.frequency_penalty != 0.0F),
+        rep_window_(has_repetition_
+                        ? std::size_t(request.sampling.repetition_context_size)
+                        : 0U),
         thinking_open_(budget_ && budget_->start_in_thinking),
         owns_grammar_commit_(true) {
     if (budget_) {
@@ -44,10 +46,16 @@ public:
       marker_width_ = std::max(budget_->start_token_ids.size(),
                                budget_->end_token_ids.size());
     }
-    const auto size = request.prompt_tokens.size();
-    const auto initial = std::min(size, window_);
-    for (auto i = size - initial; i < size; ++i)
-      history_.push_back(std::uint32_t(request.prompt_tokens[i]));
+    if (rep_window_ != 0U) {
+      const auto size = request.prompt_tokens.size();
+      const auto initial = std::min(size, rep_window_);
+      for (auto i = size - initial; i < size; ++i)
+        history_.push_back(std::uint32_t(request.prompt_tokens[i]));
+    }
+    if (has_presence_or_freq_) {
+      committed_gen_counts_ =
+          std::make_shared<std::unordered_map<std::uint32_t, std::uint32_t>>();
+    }
   }
 
   // Copies are used for speculative lookahead trials (`auto trial = *controls_`)
@@ -56,13 +64,17 @@ public:
       : sampling_(other.sampling_),
         budget_(other.budget_),
         grammar_(other.grammar_),
-        window_(other.window_),
+        has_repetition_(other.has_repetition_),
+        has_presence_or_freq_(other.has_presence_or_freq_),
+        rep_window_(other.rep_window_),
         marker_width_(other.marker_width_),
         forced_index_(other.forced_index_),
         thinking_open_(other.thinking_open_),
         owns_grammar_commit_(false),
         thinking_count_(other.thinking_count_),
         history_(other.history_),
+        committed_gen_counts_(other.committed_gen_counts_),
+        trial_gen_counts_(other.trial_gen_counts_),
         recent_(other.recent_) {}
 
   RequestControlState &operator=(const RequestControlState &other) {
@@ -70,13 +82,17 @@ public:
       sampling_ = other.sampling_;
       budget_ = other.budget_;
       grammar_ = other.grammar_;
-      window_ = other.window_;
+      has_repetition_ = other.has_repetition_;
+      has_presence_or_freq_ = other.has_presence_or_freq_;
+      rep_window_ = other.rep_window_;
       marker_width_ = other.marker_width_;
       forced_index_ = other.forced_index_;
       thinking_open_ = other.thinking_open_;
       owns_grammar_commit_ = false;
       thinking_count_ = other.thinking_count_;
       history_ = other.history_;
+      committed_gen_counts_ = other.committed_gen_counts_;
+      trial_gen_counts_ = other.trial_gen_counts_;
       recent_ = other.recent_;
     }
     return *this;
@@ -97,10 +113,17 @@ public:
     if (owns_grammar_commit_ && grammar_ != nullptr) {
       grammar_->accept_committed(std::span<const std::int32_t>(&token, 1));
     }
-    if (window_ != 0) {
+    if (rep_window_ != 0U) {
       history_.push_back(std::uint32_t(token));
-      if (history_.size() > window_)
+      if (history_.size() > rep_window_)
         history_.pop_front();
+    }
+    if (has_presence_or_freq_ && token >= 0) {
+      if (owns_grammar_commit_ && committed_gen_counts_) {
+        ++(*committed_gen_counts_)[std::uint32_t(token)];
+      } else {
+        ++trial_gen_counts_[std::uint32_t(token)];
+      }
     }
     if (!budget_)
       return;
@@ -191,40 +214,63 @@ public:
   }
 
   void append_penalties(std::vector<RequestPenaltyToken> &entries) const {
-    if (history_.empty())
+    if (!has_repetition_ && !has_presence_or_freq_)
       return;
-    const std::size_t n = history_.size();
-    const std::size_t rep = sampling_->repetition_penalty == 1.0F
-                                ? 0 : std::min<std::size_t>(
-                                      n, sampling_->repetition_context_size);
-    const std::size_t recent =
-        sampling_->presence_penalty != 0.0F || sampling_->frequency_penalty != 0.0F
-            ? std::min<std::size_t>(20, n) : 0;
+    const std::size_t rep_count =
+        has_repetition_ ? std::min<std::size_t>(history_.size(), rep_window_)
+                        : 0U;
+    const std::size_t committed_count =
+        committed_gen_counts_ ? committed_gen_counts_->size() : 0U;
     std::unordered_map<std::uint32_t, std::size_t> seen;
-    seen.reserve(std::max(rep, recent));
-    for (auto i = n - std::max(rep, recent); i < n; ++i) {
-      const auto id = history_[i];
-      auto [where, inserted] = seen.try_emplace(id, entries.size());
-      if (inserted)
-        entries.push_back({.token = id});
-      auto &entry = entries[where->second];
-      if (i >= n - rep)
-        entry.repetition = sampling_->repetition_penalty;
-      if (i >= n - recent) {
+    seen.reserve(rep_count + committed_count + trial_gen_counts_.size());
+    if (rep_count != 0U) {
+      const std::size_t n = history_.size();
+      for (auto i = n - rep_count; i < n; ++i) {
+        const auto id = history_[i];
+        auto [where, inserted] = seen.try_emplace(id, entries.size());
+        if (inserted)
+          entries.push_back({.token = id});
+        entries[where->second].repetition = sampling_->repetition_penalty;
+      }
+    }
+    if (has_presence_or_freq_) {
+      const auto add_gen = [&](std::uint32_t id, std::uint32_t cnt) {
+        auto [where, inserted] = seen.try_emplace(id, entries.size());
+        if (inserted)
+          entries.push_back({.token = id});
+        auto &entry = entries[where->second];
         entry.presence = sampling_->presence_penalty;
-        entry.frequency += sampling_->frequency_penalty;
+        entry.frequency += sampling_->frequency_penalty * static_cast<float>(cnt);
+      };
+      if (committed_gen_counts_) {
+        for (const auto &[id, cnt] : *committed_gen_counts_) {
+          add_gen(id, cnt);
+        }
+      }
+      for (const auto &[id, cnt] : trial_gen_counts_) {
+        add_gen(id, cnt);
       }
     }
   }
 
-  [[nodiscard]] std::size_t max_penalty_tokens() const { return window_; }
+  [[nodiscard]] std::size_t max_penalty_tokens() const {
+    if (!has_repetition_ && !has_presence_or_freq_)
+      return 0U;
+    const std::size_t gen_unique =
+        has_presence_or_freq_
+            ? std::max<std::size_t>(
+                  1U, (committed_gen_counts_ ? committed_gen_counts_->size() : 0U) +
+                          trial_gen_counts_.size())
+            : 0U;
+    return std::max(rep_window_, gen_unique);
+  }
   [[nodiscard]] bool in_thinking() const noexcept { return thinking_open_; }
 
   // Returns true if this request may require penalty adjustment, grammar
   // bitmask intervention, or a forced thinking close within the next
   // `lookahead` sampled tokens.
   [[nodiscard]] bool needs_intervention_within(std::size_t lookahead) const noexcept {
-    if (window_ != 0)
+    if (has_repetition_ || has_presence_or_freq_)
       return true;
     if (grammar_ != nullptr && (grammar_->is_active() || lookahead > 1U))
       return true;
@@ -257,11 +303,17 @@ private:
   const SamplingSpec *sampling_;
   const ThinkingBudget *budget_;
   GrammarConstraint *grammar_ = nullptr;
-  std::size_t window_, marker_width_ = 0, forced_index_ = 0;
+  bool has_repetition_ = false;
+  bool has_presence_or_freq_ = false;
+  std::size_t rep_window_ = 0;
+  std::size_t marker_width_ = 0, forced_index_ = 0;
   bool thinking_open_;
   bool owns_grammar_commit_ = true;
   std::int32_t thinking_count_ = 0;
   std::deque<std::uint32_t> history_;
+  std::shared_ptr<std::unordered_map<std::uint32_t, std::uint32_t>>
+      committed_gen_counts_;
+  std::unordered_map<std::uint32_t, std::uint32_t> trial_gen_counts_;
   std::deque<std::int32_t> recent_;
 };
 
@@ -290,8 +342,9 @@ public:
   void ensure_penalty_capacity(std::size_t capacity) {
     if (capacity == 0 || (penalties_ && capacity <= max_penalties_))
       return;
-    max_penalties_ = std::min<std::size_t>(
-        std::max<std::size_t>(capacity, max_penalties_), vocabulary_);
+    const std::size_t grown =
+        max_penalties_ > 0 ? std::max(capacity, max_penalties_ * 2U) : capacity;
+    max_penalties_ = std::min<std::size_t>(grown, vocabulary_);
     penalties_.emplace(context_.make_buffer(
         std::uint64_t(max_penalties_) * 8U * sizeof(RequestPenaltyToken)));
     for (auto &adjust : adjustments_)
@@ -326,8 +379,15 @@ public:
     copy->profile.parameters.write("step", copy->profile.parameter_data);
     MetalSubmission pre = dispatch(copy->profile);
     if (!entries.empty()) {
-      ensure_penalty_capacity(
-          std::min<std::size_t>(kMaxRepetitionContextSize, vocabulary_));
+      std::size_t max_row_entries = 0U;
+      for (const auto &rg : ranges) {
+        max_row_entries = std::max<std::size_t>(max_row_entries, rg[1]);
+      }
+      const std::size_t min_per_row_for_total = (entries.size() + 7U) / 8U;
+      const std::size_t needed = std::max<std::size_t>(
+          std::min<std::size_t>(kMaxRepetitionContextSize, vocabulary_),
+          std::max(max_row_entries, min_per_row_for_total));
+      ensure_penalty_capacity(needed);
       if (!penalties_ || entries.size_bytes() > penalties_->size())
         throw std::logic_error("request penalty staging exceeded");
       penalties_->write(std::as_bytes(entries));
@@ -393,8 +453,10 @@ public:
     scratch_.write(raw);
     MetalSubmission updated{};
     if (!entries.empty()) {
-      ensure_penalty_capacity(
-          std::min<std::size_t>(kMaxRepetitionContextSize, vocabulary_));
+      const std::size_t needed = std::max<std::size_t>(
+          std::min<std::size_t>(kMaxRepetitionContextSize, vocabulary_),
+          entries.size());
+      ensure_penalty_capacity(needed);
       if (!penalties_ || entries.size_bytes() > penalties_->size())
         throw std::logic_error("cached request penalty staging exceeded");
       penalties_->write(std::as_bytes(entries));

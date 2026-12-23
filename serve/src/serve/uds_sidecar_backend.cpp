@@ -1178,6 +1178,14 @@ std::uint64_t UdsSidecarBackend::submit(SubmitRequest request) {
     sampling["presence_penalty"] = request.sampling.presence_penalty;
     sampling["frequency_penalty"] = request.sampling.frequency_penalty;
   }
+  if (request.sampling.phase_temp_enabled) {
+    auto &sampling = params.at("sampling");
+    sampling["phase_temp_enabled"] = true;
+    sampling["temp_phase_thinking"] = request.sampling.temp_phase_thinking;
+    sampling["temp_phase_answer"] = request.sampling.temp_phase_answer;
+    sampling["temp_phase_tool_call"] = request.sampling.temp_phase_tool_call;
+    sampling["start_in_thinking"] = request.sampling.start_in_thinking;
+  }
   if (const auto &budget = request.thinking_budget) {
     params["thinking_budget"] = {
         {"budget", budget->budget},

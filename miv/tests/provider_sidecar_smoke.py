@@ -520,6 +520,39 @@ def run_session(
                 assert len(controlled_tokens) == controlled["max_new_tokens"]
                 if stats["speculative_backend"] == "dflash2":
                     assert controlled_terminal["request_stats"]["spec_rounds"] > 0
+                phase_req = {
+                    **request,
+                    "sampling": {
+                        "temperature": 0.65,
+                        "top_k": 16,
+                        "top_p": 0.95,
+                        "seed": 44,
+                        "phase_temp_enabled": True,
+                        "temp_phase_thinking": 0.65,
+                        "temp_phase_answer": 0.4,
+                        "temp_phase_tool_call": 0.2,
+                        "start_in_thinking": True,
+                    },
+                }
+                phase_rid = client.call("submit", phase_req)["request_id"]
+                phase_tokens, phase_terminal = collect(client, phase_rid)
+                assert phase_terminal["kind"] == "finished", phase_terminal
+                assert len(phase_tokens) == phase_req["max_new_tokens"]
+                bad_phase_req = {
+                    **request,
+                    "sampling": {
+                        "temperature": 0.65,
+                        "phase_temp_enabled": True,
+                        "temp_phase_thinking": -0.1,
+                        "temp_phase_answer": 0.4,
+                        "temp_phase_tool_call": 0.2,
+                    },
+                }
+                try:
+                    client.call("submit", bad_phase_req)
+                    raise AssertionError("negative temp_phase_thinking must be rejected")
+                except RuntimeError:
+                    pass
             expected_conc = load.get(
                 "max_concurrency",
                 1 if load.get("fake") else hello["load_defaults"]["max_concurrency"],

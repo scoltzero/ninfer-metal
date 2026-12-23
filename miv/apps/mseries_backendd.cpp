@@ -912,6 +912,25 @@ omlx::m5::SubmitRequest submit_request(const Json &value) {
   result.sampling.frequency_penalty = sampling.value("frequency_penalty", 0.0F);
   result.sampling.repetition_context_size =
       sampling.value("repetition_context_size", 20);
+  result.sampling.phase_temp_enabled =
+      sampling.value("phase_temp_enabled", false);
+  result.sampling.temp_phase_thinking =
+      sampling.value("temp_phase_thinking", 0.65F);
+  result.sampling.temp_phase_answer =
+      sampling.value("temp_phase_answer", 0.4F);
+  result.sampling.temp_phase_tool_call =
+      sampling.value("temp_phase_tool_call", 0.2F);
+  result.sampling.start_in_thinking =
+      sampling.value("start_in_thinking", false);
+  if (result.sampling.phase_temp_enabled &&
+      (!std::isfinite(result.sampling.temp_phase_thinking) ||
+       result.sampling.temp_phase_thinking < 0.0F ||
+       !std::isfinite(result.sampling.temp_phase_answer) ||
+       result.sampling.temp_phase_answer < 0.0F ||
+       !std::isfinite(result.sampling.temp_phase_tool_call) ||
+       result.sampling.temp_phase_tool_call < 0.0F)) {
+    throw std::invalid_argument("phase temperatures must be finite and >= 0");
+  }
   if (value.contains("thinking_budget") && !value.at("thinking_budget").is_null()) {
     const auto &thinking = value.at("thinking_budget");
     if (!thinking.is_object() || !thinking.contains("budget") ||

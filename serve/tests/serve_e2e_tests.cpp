@@ -418,6 +418,107 @@ void test_default_thinking_temperature() {
   check(!is_omitted_thinking_temperature_candidate(raw_omitted, pinned_defaults, &tmpl),
         "server-pinned generation_defaults temperature must not be overridden");
 
+  // Bug 1: Thinking-capable models missing generation_config.json temperature
+  // must still enter 3-phase routing instead of falling back to greedy 0.0.
+  const std::string kThinkTemplateSource =
+      "{{ messages[0]['content'] }}{% if add_generation_prompt %}<think>\n{% endif %}";
+  ChatTemplateMetadata think_no_temp_meta;
+  think_no_temp_meta.source_name = "thinking_no_temp";
+  auto think_no_temp_tmpl = ChatTemplate::from_source(
+      kThinkTemplateSource, "thinking_no_temp", think_no_temp_meta);
+  check(think_no_temp_tmpl.metadata().thinking.supported,
+        "synthetic think template must detect thinking.supported=true");
+  check(is_omitted_thinking_temperature_candidate(raw_omitted, empty_defaults,
+                                                  &think_no_temp_tmpl),
+        "thinking model omitting generation_config temperature must qualify for phase routing");
+
+  ChatTemplateMetadata think_greedy_meta;
+  think_greedy_meta.source_name = "thinking_greedy";
+  think_greedy_meta.generation_sampling_defaults = Json{{"temperature", 0.0}};
+  auto think_greedy_tmpl = ChatTemplate::from_source(
+      kThinkTemplateSource, "thinking_greedy", think_greedy_meta);
+  check(!is_omitted_thinking_temperature_candidate(raw_omitted, empty_defaults,
+                                                   &think_greedy_tmpl),
+        "thinking model with explicit generation_config temperature=0.0 must stay greedy");
+
+  ChatTemplateMetadata non_think_no_temp_meta;
+  non_think_no_temp_meta.source_name = "non_thinking_no_temp";
+  auto non_think_no_temp_tmpl = ChatTemplate::from_source(
+      "{{ messages[0]['content'] }}", "non_thinking_no_temp",
+      non_think_no_temp_meta);
+  check(!non_think_no_temp_tmpl.metadata().thinking.supported,
+        "plain template must detect thinking.supported=false");
+  check(!is_omitted_thinking_temperature_candidate(raw_omitted, empty_defaults,
+                                                   &non_think_no_temp_tmpl),
+        "non-thinking model without generation_config temperature must not trigger phase routing");
+
+  // Bug 2: ChatTemplate::load must load active sampling penalties from
+  // generation_config.json while ignoring no-op defaults and do_sample=false.
+  {
+    const auto gen_dir =
+        std::filesystem::temp_directory_path() /
+        ("ninfer_gen_cfg_penalties_" +
+         std::to_string(static_cast<std::uint64_t>(::getpid())));
+    struct DirCleanup {
+      std::filesystem::path p;
+      ~DirCleanup() {
+        std::error_code ec;
+        std::filesystem::remove_all(p, ec);
+      }
+    } dir_cleanup{gen_dir};
+    std::filesystem::create_directories(gen_dir);
+    auto syn = build_synthetic_assets();
+    Tokenizer syn_tok(TokenizerResources{
+        .tokenizer_json = syn.tokenizer_json,
+        .tokenizer_config_json = syn.tokenizer_config_json,
+    });
+    {
+      std::ofstream out(gen_dir / "chat_template.jinja");
+      out << "{{ messages[0]['content'] }}";
+    }
+    auto write_gen = [&](const Json &gc) {
+      std::ofstream out(gen_dir / "generation_config.json");
+      out << gc.dump();
+    };
+    write_gen(Json{{"do_sample", true},
+                   {"temperature", 1.0},
+                   {"top_p", 0.95},
+                   {"top_k", 20},
+                   {"presence_penalty", 1.5},
+                   {"repetition_penalty", 1.1},
+                   {"frequency_penalty", 0.25}});
+    auto ct_pen = ChatTemplate::load(gen_dir, syn_tok);
+    const auto &defs_pen = ct_pen.metadata().generation_sampling_defaults;
+    check(std::abs(defs_pen.at("presence_penalty").get<double>() - 1.5) < 1e-9 &&
+              std::abs(defs_pen.at("repetition_penalty").get<double>() - 1.1) < 1e-9 &&
+              std::abs(defs_pen.at("frequency_penalty").get<double>() - 0.25) < 1e-9,
+          "generation_config.json penalties must load into generation_sampling_defaults");
+
+    write_gen(Json{{"do_sample", true},
+                   {"temperature", 1.0},
+                   {"repetition_penalty", 1.0},
+                   {"presence_penalty", 0.0},
+                   {"frequency_penalty", 0.0}});
+    auto ct_noop = ChatTemplate::load(gen_dir, syn_tok);
+    const auto &defs_noop = ct_noop.metadata().generation_sampling_defaults;
+    check(!defs_noop.contains("repetition_penalty") &&
+              !defs_noop.contains("presence_penalty") &&
+              !defs_noop.contains("frequency_penalty"),
+          "no-op generation_config.json penalties must not be inserted");
+
+    write_gen(Json{{"do_sample", false},
+                   {"presence_penalty", 1.5},
+                   {"repetition_penalty", 1.2},
+                   {"frequency_penalty", 0.5}});
+    auto ct_greedy = ChatTemplate::load(gen_dir, syn_tok);
+    const auto &defs_greedy = ct_greedy.metadata().generation_sampling_defaults;
+    check(defs_greedy.at("temperature").get<double>() == 0.0 &&
+              !defs_greedy.contains("presence_penalty") &&
+              !defs_greedy.contains("repetition_penalty") &&
+              !defs_greedy.contains("frequency_penalty"),
+          "do_sample=false must not load sampling penalties");
+  }
+
   RequestIntentProfile main_intent;
   main_intent.kind = RequestIntentKind::MainInteractive;
   main_intent.suppress_thinking = false;
