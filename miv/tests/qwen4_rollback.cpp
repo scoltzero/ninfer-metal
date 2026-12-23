@@ -1151,9 +1151,15 @@ void exercise_wsc_mmap_packed_ple_and_uma_ledger(
             "128 GiB Flash-Next exceeding 90% headroom must fall back to mmap PLE");
 
     auto ultra_ctx = m5_ultra_b2_256k;
-    ultra_ctx.max_context = 524288U;
-    require(!resolve_auto_ple_residency(ultra_ctx),
-            "max_context > 262144 must fall back to mmap PLE");
+    ultra_ctx.max_context = 1048576U;
+    require(resolve_auto_ple_residency(ultra_ctx),
+            "256 GiB 1M context within 90% HWM must select resident PLE");
+
+    auto ultra_ctx_tight = ultra_ctx;
+    ultra_ctx_tight.available_uma_budget_bytes = 128ULL * kGiB;
+    ultra_ctx_tight.base_model_and_runtime_bytes = 96ULL * kGiB;
+    require(!resolve_auto_ple_residency(ultra_ctx_tight),
+            "1M context exceeding 90% HWM must fall back to mmap PLE");
 
     auto multi_model = m5_ultra_b2_256k;
     multi_model.peer_model_count = 1U;
@@ -1205,8 +1211,8 @@ void exercise_wsc_mmap_packed_ple_and_uma_ledger(
     opts_auto_ctx.path_overrides["physical_memory_override_bytes"] =
         std::to_string(256ULL * kGiB);
     auto eng_auto_ctx = Engine::create(opts_auto_ctx);
-    require(eng_auto_ctx->stats().ple_residency_effective == "mmap",
-            "Engine auto residency with >256K max_context must fall back to mmap");
+    require(eng_auto_ctx->stats().ple_residency_effective == "resident",
+            "Engine auto residency with 512K max_context fitting 256 GiB must select resident");
     eng_auto_ctx->shutdown();
 
     auto opts_auto_peer = make_eng_opts("auto", 2);

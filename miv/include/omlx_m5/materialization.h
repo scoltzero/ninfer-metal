@@ -36,8 +36,10 @@ struct AutoPleResidencyInputs {
 };
 
 // Resolves ple_residency="auto": promotes resident Engram whenever the full
-// single-model footprint fits within `high_watermark_ratio` of live UMA
-// headroom (<=256K context fuse preserved), falling back to mmap otherwise.
+// single-model footprint (including max_context KV pool and runtime overhead
+// in `base_model_and_runtime_bytes`) fits within `high_watermark_ratio` of live
+// UMA headroom (preserving `peer_model_count == 0` yield), falling back to
+// mmap otherwise.
 [[nodiscard]] bool
 resolve_auto_ple_residency(const AutoPleResidencyInputs &inputs) noexcept;
 

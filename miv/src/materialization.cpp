@@ -207,9 +207,6 @@ bool resolve_auto_ple_residency(const AutoPleResidencyInputs &in) noexcept {
   if (in.peer_model_count > 0U) {
     return false;
   }
-  if (in.max_context > 262144U) {
-    return false;
-  }
   const std::uint64_t budget_bytes =
       (in.available_uma_budget_bytes > 0ULL)
           ? in.available_uma_budget_bytes
