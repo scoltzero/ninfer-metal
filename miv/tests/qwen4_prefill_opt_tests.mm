@@ -431,16 +431,14 @@ void test_chunk_prefill_last_row_head_and_verify_parity(
   auto weights = materialize_model(artifact, std::move(plan), ctx);
 
   QwenForward fast_pf(ctx, weights, catalog, cfg, 128, lib_dir, {},
-                      /*inspect_routes=*/false, /*speculative=*/true,
-                      /*enable_m4_short_routes=*/false, std::nullopt,
+                      /*inspect_routes=*/false, /*speculative=*/true, std::nullopt,
                       /*enable_attention_split=*/true, /*enable_batch=*/true,
                       std::nullopt, LinearNumericPolicy::RowExactPortableV1,
                       SamplingContract::PositionCoupledV1,
                       AttentionNumericPolicy::Legacy,
                       /*inspect_tensors_workspace=*/false);
   QwenForward full_ws(ctx, weights, catalog, cfg, 128, lib_dir, {},
-                      /*inspect_routes=*/false, /*speculative=*/true,
-                      /*enable_m4_short_routes=*/false, std::nullopt,
+                      /*inspect_routes=*/false, /*speculative=*/true, std::nullopt,
                       /*enable_attention_split=*/true, /*enable_batch=*/true,
                       std::nullopt, LinearNumericPolicy::RowExactPortableV1,
                       SamplingContract::PositionCoupledV1,
@@ -742,7 +740,7 @@ void test_qwen4_last_layer_prune_parity_and_guards(
     return QwenForward(
         ctx, weights, catalog, cfg, 256, lib_dir, taps,
         /*inspect_routes=*/false, /*speculative=*/!taps.empty(),
-        /*enable_m4_short_routes=*/false, std::nullopt,
+        std::nullopt,
         /*enable_attention_split=*/true, /*enable_batch=*/true, std::nullopt,
         LinearNumericPolicy::RowExactPortableV1,
         SamplingContract::PositionCoupledV1, AttentionNumericPolicy::Legacy,

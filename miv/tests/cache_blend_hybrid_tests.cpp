@@ -1052,9 +1052,7 @@ Json test_hybrid_e2e_reordered_stitch(const MetalContext &ctx,
   auto dummy_bf = ctx.make_buffer(256);
   auto dummy_f32 = ctx.make_buffer(64);
 
-  const bool is_apple10 =
-      ctx.capabilities().device_name.starts_with("Apple M5") ||
-      ctx.capabilities().profile.probe.apple_gpu_family >= 10;
+  const bool is_apple10 = ctx.device_capability().is_apple10_or_newer;
 
   auto emit_affine4_attn = [&](Encoder &e, U32 toks, const MetalBuffer &qg_b,
                                const MetalBuffer &k_sl, const MetalBuffer &v_sl,

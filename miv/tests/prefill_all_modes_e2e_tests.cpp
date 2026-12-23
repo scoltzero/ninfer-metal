@@ -860,7 +860,7 @@ make_forward(LoadedDirect &ld, const BuiltModel &m,
   pf_opts.artifact_digest = ld.digest;
   return std::make_unique<QwenForward>(
       ld.ctx, ld.weights, ld.layers, m.config, max_context, libs,
-      std::span<const U32>{}, false, false, false, std::nullopt, true, false,
+      std::span<const U32>{}, false, false, std::nullopt, true, false,
       std::nullopt, LinearNumericPolicy::RowExactPortableV1,
       SamplingContract::PositionCoupledV1, AttentionNumericPolicy::RowExactV1,
       false, "affine4_g128", nullptr, enable_flash_nax, 0U, nullptr, nullptr,
@@ -916,9 +916,6 @@ int main(int argc, char **argv) {
     require(argc == 2,
             "Usage: omlx_m5_prefill_all_modes_e2e_tests METALLIB_DIR");
     const std::filesystem::path libs(argv[1]);
-
-    // Unlock Metal 4 NAX kernels on M4 + macOS 27 so ALL 5 modules execute live.
-    ScopedEnv force_nax("OMLX_M5_FORCE_NAX_APPLE10", "1");
 
     const auto tmp_root =
         std::filesystem::temp_directory_path() /

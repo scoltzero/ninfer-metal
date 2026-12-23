@@ -145,13 +145,13 @@ void test_delegated_prefill_and_packed_batch_gate(
   // Primary slot with shared KV pool, plus secondary slot sharing primary
   // (workspace_rows_ = 16).
   QwenForward primary(ctx, weights, catalog, cfg, kMaxCtx, libraries, {}, false,
-                      true, false, std::nullopt, true, false, std::nullopt,
+                      true, std::nullopt, true, false, std::nullopt,
                       LinearNumericPolicy::RowExactPortableV1,
                       SamplingContract::PositionCoupledV1,
                       AttentionNumericPolicy::RowExactV1, false, "bf16", nullptr,
                       false, 64U);
   QwenForward secondary(ctx, weights, catalog, cfg, kMaxCtx, libraries, {},
-                        false, true, false, std::nullopt, true, false,
+                        false, true, std::nullopt, true, false,
                         std::nullopt, LinearNumericPolicy::RowExactPortableV1,
                         SamplingContract::PositionCoupledV1,
                         AttentionNumericPolicy::RowExactV1, false, "bf16",
@@ -672,12 +672,12 @@ void test_wave2b_async_pipes_cap5_and_tdom(
   {
     QwenForward sync_oracle(
         context, resident_weights, layers, config, 512, libraries, {}, false,
-        false, false, std::nullopt, true, false, std::nullopt,
+        false, std::nullopt, true, false, std::nullopt,
         LinearNumericPolicy::RowExactPortableV1,
         SamplingContract::PositionCoupledV1);
     QwenForward async_prog(
         context, resident_weights, layers, config, 512, libraries, {}, false,
-        false, false, std::nullopt, true, false, std::nullopt,
+        false, std::nullopt, true, false, std::nullopt,
         LinearNumericPolicy::RowExactPortableV1,
         SamplingContract::PositionCoupledV1);
 
@@ -748,7 +748,7 @@ void test_wave2b_async_pipes_cap5_and_tdom(
     ScopedEnv td_env("OMLX_M5_T_DOMAIN_DISPATCH", "1");
     QwenForward spec_prog(
         context, resident_weights, layers, config, 512, libraries, {}, false,
-        true, false, std::nullopt, true, false, std::nullopt,
+        true, std::nullopt, true, false, std::nullopt,
         LinearNumericPolicy::RowExactPortableV1,
         SamplingContract::PositionCoupledV1);
     const auto p5 = spec_prog.inspect_profile(5U, /*verify=*/true);
@@ -774,7 +774,7 @@ void test_wave2b_async_pipes_cap5_and_tdom(
     if (icb_ok) {
       QwenForward sync_spec(
           context, resident_weights, layers, config, 512, libraries, {}, false,
-          true, false, std::nullopt, true, false, std::nullopt,
+          true, std::nullopt, true, false, std::nullopt,
           LinearNumericPolicy::RowExactPortableV1,
           SamplingContract::PositionCoupledV1);
       std::vector<std::uint32_t> seed_prompt{1, 2, 3, 4, 5, 6, 7, 8};
@@ -799,7 +799,7 @@ void test_wave2b_async_pipes_cap5_and_tdom(
   {
     QwenForward mmap_ar(
         context, mmap_weights, layers, config, 512, libraries, {}, false,
-        false, false, std::nullopt, true, false, std::nullopt,
+        false, std::nullopt, true, false, std::nullopt,
         LinearNumericPolicy::RowExactPortableV1,
         SamplingContract::PositionCoupledV1);
     require(!mmap_ar.can_pipeline_ar(greedy),
@@ -809,7 +809,7 @@ void test_wave2b_async_pipes_cap5_and_tdom(
 
     QwenForward mmap_spec(
         context, mmap_weights, layers, config, 512, libraries, {}, false,
-        true, false, std::nullopt, true, false, std::nullopt,
+        true, std::nullopt, true, false, std::nullopt,
         LinearNumericPolicy::RowExactPortableV1,
         SamplingContract::PositionCoupledV1);
     require(!mmap_spec.can_enqueue_verify(4U),
@@ -1078,7 +1078,7 @@ void test_qwen4_packed_batch_ar_verify_and_mixed_yarn(
                        QwenPrefillOptions pf_opts = {}) {
     return std::make_unique<QwenForward>(
         ctx, weights, catalog, cfg, kMaxCtx, libraries,
-        std::span<const std::uint32_t>{}, false, spec, false, std::nullopt,
+        std::span<const std::uint32_t>{}, false, spec, std::nullopt,
         true, /*enable_batch=*/true, std::nullopt,
         LinearNumericPolicy::RowExactPortableV1,
         SamplingContract::PositionCoupledV1,
@@ -1776,7 +1776,7 @@ void test_qwen4_heterogeneous_mixed_verify_ar_packed_batch(
                          std::uint32_t pool_pages = 0U) {
       return std::make_unique<QwenForward>(
           ctx, weights, catalog, cfg, kMaxCtx, libraries,
-          std::span<const std::uint32_t>{}, false, spec, false, std::nullopt,
+          std::span<const std::uint32_t>{}, false, spec, std::nullopt,
           true, /*enable_batch=*/true, std::nullopt,
           LinearNumericPolicy::RowExactPortableV1,
           SamplingContract::PositionCoupledV1,
@@ -2236,25 +2236,25 @@ void test_qwen4_dflash2_hc_stream_mean_single_and_packed(
 
   // Two reference single-slot programs vs B=2 packed primary + secondary slots.
   QwenForward ref0(ctx, weights, catalog, cfg, kMaxCtx, libraries, taps, false,
-                   /*speculative=*/true, false, {}, false, false, {},
+                   /*speculative=*/true, {}, false, false, {},
                    LinearNumericPolicy::RowExactPortableV1,
                    SamplingContract::PositionCoupledV1,
                    AttentionNumericPolicy::RowExactV1,
                    /*inspect_tensors_workspace=*/true);
   QwenForward ref1(ctx, weights, catalog, cfg, kMaxCtx, libraries, taps, false,
-                   /*speculative=*/true, false, {}, false, false, {},
+                   /*speculative=*/true, {}, false, false, {},
                    LinearNumericPolicy::RowExactPortableV1,
                    SamplingContract::PositionCoupledV1,
                    AttentionNumericPolicy::RowExactV1,
                    /*inspect_tensors_workspace=*/true);
   QwenForward p0(ctx, weights, catalog, cfg, kMaxCtx, libraries, taps, false,
-                 /*speculative=*/true, false, {}, false, /*enable_batch=*/true,
+                 /*speculative=*/true, {}, false, /*enable_batch=*/true,
                  {}, LinearNumericPolicy::RowExactPortableV1,
                  SamplingContract::PositionCoupledV1,
                  AttentionNumericPolicy::RowExactV1, false, "bf16", nullptr,
                  false, 16U);
   QwenForward p1(ctx, weights, catalog, cfg, kMaxCtx, libraries, taps, false,
-                 /*speculative=*/true, false, {}, false, /*enable_batch=*/true,
+                 /*speculative=*/true, {}, false, /*enable_batch=*/true,
                  {}, LinearNumericPolicy::RowExactPortableV1,
                  SamplingContract::PositionCoupledV1,
                  AttentionNumericPolicy::RowExactV1, false, "bf16", &p0, false,
@@ -2357,7 +2357,7 @@ void test_qwen4_dflash2_hc_stream_mean_single_and_packed(
     auto make_l1_slot = [&](QwenForward *shared_primary) {
       return QwenForward(ctx, weights, catalog, cfg, kMaxCtx, libraries, taps,
                          /*inspect_routes=*/false, /*speculative=*/true,
-                         /*m4_short_routes=*/false, std::nullopt, true,
+                         std::nullopt, true,
                          /*enable_batch=*/true, std::nullopt,
                          LinearNumericPolicy::RowExactPortableV1,
                          SamplingContract::PositionCoupledV1,
@@ -2523,7 +2523,7 @@ void test_qwen4_dflash2_hc_stream_mean_single_and_packed(
     feat_buf.write(std::as_bytes(std::span<const std::uint16_t>(feat_init)));
 
     DFlashForward df2560(ctx, df_w, df_cfg, kCtx2560, emb_view, head_view,
-                         feat_buf, libraries, false,
+                         feat_buf, libraries,
                          LinearNumericPolicy::RowExactPortableV1,
                          SamplingContract::PositionCoupledV1);
     const SamplingCouplingKey skey{
@@ -2889,7 +2889,7 @@ void test_stage3_packed_spec_chain_parity(
 
       QwenForward qw_mmap(
           ctx, w_mmap, catalog, cfg, kCtx, libraries, df_cfg.target_layer_ids,
-          /*allow_default_sampling=*/false, /*speculative=*/true, false,
+          /*allow_default_sampling=*/false, /*speculative=*/true,
           std::nullopt, false, /*batch_enabled=*/true, std::nullopt,
           LinearNumericPolicy::RowExactPortableV1,
           SamplingContract::PositionCoupledV1, AttentionNumericPolicy::RowExactV1);
@@ -2898,23 +2898,23 @@ void test_stage3_packed_spec_chain_parity(
 
       QwenForward p0(
           ctx, w_res, catalog, cfg, kCtx, libraries, df_cfg.target_layer_ids,
-          false, true, false, std::nullopt, false, true, std::nullopt,
+          false, true, std::nullopt, false, true, std::nullopt,
           LinearNumericPolicy::RowExactPortableV1,
           SamplingContract::PositionCoupledV1, AttentionNumericPolicy::RowExactV1);
       QwenForward p1(
           ctx, w_res, catalog, cfg, kCtx, libraries, df_cfg.target_layer_ids,
-          false, true, false, std::nullopt, false, true, std::nullopt,
+          false, true, std::nullopt, false, true, std::nullopt,
           LinearNumericPolicy::RowExactPortableV1,
           SamplingContract::PositionCoupledV1, AttentionNumericPolicy::RowExactV1,
           false, "bf16", &p0);
       QwenForward ref0(
           ctx, w_res, catalog, cfg, kCtx, libraries, df_cfg.target_layer_ids,
-          false, true, false, std::nullopt, false, true, std::nullopt,
+          false, true, std::nullopt, false, true, std::nullopt,
           LinearNumericPolicy::RowExactPortableV1,
           SamplingContract::PositionCoupledV1, AttentionNumericPolicy::RowExactV1);
       QwenForward ref1(
           ctx, w_res, catalog, cfg, kCtx, libraries, df_cfg.target_layer_ids,
-          false, true, false, std::nullopt, false, true, std::nullopt,
+          false, true, std::nullopt, false, true, std::nullopt,
           LinearNumericPolicy::RowExactPortableV1,
           SamplingContract::PositionCoupledV1, AttentionNumericPolicy::RowExactV1,
           false, "bf16", &ref0);
@@ -2922,20 +2922,16 @@ void test_stage3_packed_spec_chain_parity(
               "resident PLE must allow GPU-token packed verify");
 
       DFlashForward df0(ctx, df_w, df_cfg, kCtx, p0.embedding_weight(),
-                        p0.head_weight(), p0.feature_history(), libraries,
-                        false, LinearNumericPolicy::RowExactPortableV1,
+                        p0.head_weight(), p0.feature_history(), libraries, LinearNumericPolicy::RowExactPortableV1,
                         SamplingContract::PositionCoupledV1);
       DFlashForward df1(ctx, df_w, df_cfg, kCtx, p1.embedding_weight(),
-                        p1.head_weight(), p1.feature_history(), libraries,
-                        false, LinearNumericPolicy::RowExactPortableV1,
+                        p1.head_weight(), p1.feature_history(), libraries, LinearNumericPolicy::RowExactPortableV1,
                         SamplingContract::PositionCoupledV1);
       DFlashForward dref0(ctx, df_w, df_cfg, kCtx, ref0.embedding_weight(),
-                          ref0.head_weight(), ref0.feature_history(), libraries,
-                          false, LinearNumericPolicy::RowExactPortableV1,
+                          ref0.head_weight(), ref0.feature_history(), libraries, LinearNumericPolicy::RowExactPortableV1,
                           SamplingContract::PositionCoupledV1);
       DFlashForward dref1(ctx, df_w, df_cfg, kCtx, ref1.embedding_weight(),
-                          ref1.head_weight(), ref1.feature_history(), libraries,
-                          false, LinearNumericPolicy::RowExactPortableV1,
+                          ref1.head_weight(), ref1.feature_history(), libraries, LinearNumericPolicy::RowExactPortableV1,
                           SamplingContract::PositionCoupledV1);
 
       TargetGpuVerifier v0(ctx, p0.verification_logits_buffer(),
@@ -3451,7 +3447,7 @@ void test_stage6d_b_tiered_index_scores(
   std::vector<std::uint32_t> eager_out;
   {
     QwenForward eager(ctx, weights, catalog, cfg, kMaxCtx, libraries, {}, false,
-                      true, false, std::nullopt, true, true, std::nullopt,
+                      true, std::nullopt, true, true, std::nullopt,
                       LinearNumericPolicy::RowExactPortableV1,
                       SamplingContract::PositionCoupledV1,
                       AttentionNumericPolicy::RowExactV1, false);
@@ -3463,7 +3459,7 @@ void test_stage6d_b_tiered_index_scores(
   unsetenv("OMLX_M5_DISABLE_Q4_S10_6D_LAZY_INDEX_SCORES");
   {
     QwenForward lazy(ctx, weights, catalog, cfg, kMaxCtx, libraries, {}, false,
-                     true, false, std::nullopt, true, true, std::nullopt,
+                     true, std::nullopt, true, true, std::nullopt,
                      LinearNumericPolicy::RowExactPortableV1,
                      SamplingContract::PositionCoupledV1,
                      AttentionNumericPolicy::RowExactV1, false);
@@ -3528,13 +3524,13 @@ void test_stage6d_c_trim_checkpoint_feature_history(
 
       QwenForward pri(
           ctx, weights, catalog, cfg, kCtx, libraries, df_cfg.target_layer_ids,
-          false, true, false, std::nullopt, true, true, std::nullopt,
+          false, true, std::nullopt, true, true, std::nullopt,
           LinearNumericPolicy::RowExactPortableV1,
           SamplingContract::PositionCoupledV1, AttentionNumericPolicy::RowExactV1,
           false, "bf16", nullptr, false, 64U, nullptr, nullptr, pf_opts);
       QwenForward sec(
           ctx, weights, catalog, cfg, kCtx, libraries, df_cfg.target_layer_ids,
-          false, true, false, std::nullopt, true, true, std::nullopt,
+          false, true, std::nullopt, true, true, std::nullopt,
           LinearNumericPolicy::RowExactPortableV1,
           SamplingContract::PositionCoupledV1, AttentionNumericPolicy::RowExactV1,
           false, "bf16", &pri, false, 0U, nullptr, nullptr, pf_opts);
@@ -3723,13 +3719,13 @@ void test_stage6d_d_dynamic_kv_slab_growth(
 
       QwenForward pri(
           ctx, weights, catalog, cfg, kCtx, libraries, df_cfg.target_layer_ids,
-          false, true, false, std::nullopt, true, true, std::nullopt,
+          false, true, std::nullopt, true, true, std::nullopt,
           LinearNumericPolicy::RowExactPortableV1,
           SamplingContract::PositionCoupledV1, AttentionNumericPolicy::RowExactV1,
           false, "bf16", nullptr, false, start_pages, nullptr, nullptr, pf_opts);
       QwenForward sec(
           ctx, weights, catalog, cfg, kCtx, libraries, df_cfg.target_layer_ids,
-          false, true, false, std::nullopt, true, true, std::nullopt,
+          false, true, std::nullopt, true, true, std::nullopt,
           LinearNumericPolicy::RowExactPortableV1,
           SamplingContract::PositionCoupledV1, AttentionNumericPolicy::RowExactV1,
           false, "bf16", &pri, false, 0U, nullptr, nullptr, pf_opts);
@@ -4008,13 +4004,13 @@ void test_lazy_tree_verify_on_secondary_solo_straggler(
 
   QwenForward pri(
       ctx, weights, catalog, cfg, kCtx, libraries, df_cfg.target_layer_ids,
-      false, true, false, std::nullopt, true, true, std::nullopt,
+      false, true, std::nullopt, true, true, std::nullopt,
       LinearNumericPolicy::RowExactPortableV1,
       SamplingContract::PositionCoupledV1, AttentionNumericPolicy::RowExactV1,
       false, "bf16", nullptr, false, 0U, nullptr, nullptr, pri_opts);
   QwenForward sec(
       ctx, weights, catalog, cfg, kCtx, libraries, df_cfg.target_layer_ids,
-      false, true, false, std::nullopt, true, true, std::nullopt,
+      false, true, std::nullopt, true, true, std::nullopt,
       LinearNumericPolicy::RowExactPortableV1,
       SamplingContract::PositionCoupledV1, AttentionNumericPolicy::RowExactV1,
       false, "bf16", &pri, false, 0U, nullptr, nullptr, sec_opts);
@@ -4071,7 +4067,7 @@ void test_secondary_slot_build_concurrent_with_dynamic_kv_slab_growth(
 
   QwenForward pri(
       ctx, weights, catalog, cfg, kCtx, libraries, df_cfg.target_layer_ids,
-      false, true, false, std::nullopt, true, true, std::nullopt,
+      false, true, std::nullopt, true, true, std::nullopt,
       LinearNumericPolicy::RowExactPortableV1,
       SamplingContract::PositionCoupledV1, AttentionNumericPolicy::RowExactV1,
       false, "bf16", nullptr, false, kInitPages, nullptr, nullptr, pf_opts);
@@ -4085,7 +4081,7 @@ void test_secondary_slot_build_concurrent_with_dynamic_kv_slab_growth(
       for (std::size_t i = 0; i < 3; ++i) {
         built[i] = std::make_unique<QwenForward>(
             ctx, weights, catalog, cfg, kCtx, libraries, df_cfg.target_layer_ids,
-            false, true, false, std::nullopt, true, true, std::nullopt,
+            false, true, std::nullopt, true, true, std::nullopt,
             LinearNumericPolicy::RowExactPortableV1,
             SamplingContract::PositionCoupledV1, AttentionNumericPolicy::RowExactV1,
             false, "bf16", &pri, false, 0U, nullptr, nullptr, pf_opts);

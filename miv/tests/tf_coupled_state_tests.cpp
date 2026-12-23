@@ -16,9 +16,9 @@ Json mode(const std::filesystem::path &fixtures,const std::filesystem::path &lib
  auto weights=materialize_model(artifact,plan_model_materialization(artifact,context),context);
  auto teacher_weights=materialize_model(artifact,plan_model_materialization(artifact,teacher_context),teacher_context);
  auto layers=build_qwen_layer_catalog(artifact,cfg,2048,64);const std::array<U32,2> taps{0,1};
- QwenForward target(context,weights,layers,cfg,2048,libraries,taps,false,true,false,{},false,false,{},
+ QwenForward target(context,weights,layers,cfg,2048,libraries,taps,false,true, {},false,false,{},
    LinearNumericPolicy::RowExactPortableV1,SamplingContract::PositionCoupledV1,AttentionNumericPolicy::RowExactV1);
- QwenForward teacher(teacher_context,teacher_weights,layers,cfg,2048,libraries,taps,false,true,false,{},false,false,{},
+ QwenForward teacher(teacher_context,teacher_weights,layers,cfg,2048,libraries,taps,false,true, {},false,false,{},
    LinearNumericPolicy::RowExactPortableV1,SamplingContract::PositionCoupledV1,AttentionNumericPolicy::RowExactV1);
  TargetGpuVerifier verifier(context,target.verification_logits_buffer(),cfg.vocab_size,libraries,SamplingContract::PositionCoupledV1);
  U32 cases=0,abort_cases=0;

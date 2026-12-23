@@ -2129,29 +2129,6 @@ if(OMLX_M5_BUILD_PYTHON)
         "$<TARGET_FILE:omlx_m5_inspect_model>"
         "${OMLX_M5_MODEL_DIR}"
         "${CMAKE_CURRENT_SOURCE_DIR}/tests/fixtures/Jundot__Qwen3.8-27B-oQ4e-mtp.headers.json")
-    add_test(
-      NAME omlx_m5_d2_real_projection_parity
-      COMMAND
-        "${Python_EXECUTABLE}"
-        "${CMAKE_CURRENT_SOURCE_DIR}/tests/d2_real_projection_parity.py"
-        "$<TARGET_FILE:omlx_m5_reference_projection>"
-        "${OMLX_M5_MODEL_DIR}")
-    set_tests_properties(
-      omlx_m5_d2_real_projection_parity
-      PROPERTIES
-      LABELS "integration")
-    add_test(
-      NAME omlx_m5_d2_real_layer_parity
-      COMMAND
-        "${Python_EXECUTABLE}"
-        "${CMAKE_CURRENT_SOURCE_DIR}/tests/d2_real_layer_parity.py"
-        "$<TARGET_FILE:omlx_m5_reference_layer>"
-        "${OMLX_M5_MODEL_DIR}")
-    set_tests_properties(
-      omlx_m5_d2_real_layer_parity
-      PROPERTIES
-      LABELS "integration"
-      TIMEOUT 300)
   endif()
   if(EXISTS "${OMLX_M5_SMALL_MODEL_0_8B_DIR}/model.safetensors" AND
      EXISTS "${OMLX_M5_SMALL_MODEL_4B_DIR}/model.safetensors")
@@ -2168,19 +2145,6 @@ if(OMLX_M5_BUILD_PYTHON)
         omlx_m5_d2_model_binding_tests
         "${OMLX_M5_SMALL_MODEL_0_8B_DIR}"
         "${OMLX_M5_SMALL_MODEL_4B_DIR}")
-    add_test(
-      NAME omlx_m5_d2_small_model_e2e
-      COMMAND
-        "${Python_EXECUTABLE}"
-        "${CMAKE_CURRENT_SOURCE_DIR}/tests/d2_small_model_e2e.py"
-        "${OMLX_M5_SMALL_MODEL_0_8B_DIR}"
-        "${OMLX_M5_SMALL_MODEL_4B_DIR}")
-    set_tests_properties(
-      omlx_m5_d2_small_model_e2e
-      PROPERTIES
-      LABELS "integration"
-      ENVIRONMENT "OMLX_WITH_CUSTOM_KERNEL=0"
-      TIMEOUT 600)
   else()
     message(
       STATUS

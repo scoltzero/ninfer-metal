@@ -1482,4 +1482,42 @@ extension CoreServiceTests {
         XCTAssertEqual(svc2.modelLibrary[0].engine["kvmem_disk_gb"], "48")
         XCTAssertEqual(svc2.modelLibrary[1].engine["kvmem_disk_gb"], "-1")
     }
+
+    @MainActor
+    func testManagedExitSurfacesRawNinferServeErrorDetail() async throws {
+        let suiteName = "io.ninfer.miv.tests.apple10-exit.\(UUID().uuidString)"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suiteName))
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: dir) }
+
+        let script = dir.appendingPathComponent("fake-serve.sh")
+        let body = """
+        #!/bin/sh
+        echo "ninfer-metal-serve: Unsupported GPU: this inference engine requires Apple10 (Apple M5 series or newer); detected 'Apple M4' (Apple9)." >&2
+        exit 1
+        """
+        try Data(body.utf8).write(to: script)
+        try FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: script.path)
+
+        let svc = CoreService(defaults: defaults, executable: script)
+        defer { svc.shutdown() }
+        var settings = CoreSettings()
+        settings.mode = .managed
+        settings.port = Int.random(in: 49152...65535)
+        try svc.apply(settings, apiKey: "")
+
+        try svc.start()
+        let deadline = Date().addingTimeInterval(10)
+        while svc.isRunning && Date() < deadline {
+            try await Task.sleep(nanoseconds: 50_000_000)
+        }
+        XCTAssertFalse(svc.isRunning)
+        XCTAssertEqual(
+            svc.serviceMessage,
+            "核心已退出（1）：Unsupported GPU: this inference engine requires Apple10 (Apple M5 series or newer); detected 'Apple M4' (Apple9)."
+        )
+    }
 }

@@ -1366,16 +1366,15 @@ Json test_live_gpu_accuracy_and_parity(const MetalContext &ctx,
     checks += 2;
   }
 
-  // 5. Secondary-slot delegated prefill (e.delegated_prefill) 0-ULP solo parity & OMLX_M5_FORCE_NAX_APPLE10
+  // 5. Secondary-slot delegated prefill (e.delegated_prefill) 0-ULP solo parity
   {
     {
-      ScopedEnv force_on("OMLX_M5_FORCE_NAX_APPLE10", "1");
       ScopedEnv dis_off("OMLX_M5_DISABLE_AFFINE_NAX", nullptr);
       require(affine_nax_runtime_eligible(ctx, libs),
-              "OMLX_M5_FORCE_NAX_APPLE10=1 did not enable affine_nax_runtime_eligible");
+              "affine_nax_runtime_eligible returned false on Apple10+");
       ScopedEnv dis_on("OMLX_M5_DISABLE_AFFINE_NAX", "1");
       require(!affine_nax_runtime_eligible(ctx, libs),
-              "OMLX_M5_DISABLE_AFFINE_NAX=1 did not override OMLX_M5_FORCE_NAX_APPLE10=1");
+              "OMLX_M5_DISABLE_AFFINE_NAX=1 did not disable affine_nax_runtime_eligible");
     }
 
     ScopedEnv clear_tile("OMLX_M5_WIDE_PREFILL_TILE", nullptr);

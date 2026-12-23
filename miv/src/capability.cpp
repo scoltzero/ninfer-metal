@@ -1,6 +1,5 @@
 #include "omlx_m5/capability.h"
 
-#include <cstdlib>
 #include <stdexcept>
 #include <utility>
 
@@ -20,19 +19,12 @@ std::string_view to_string(MetalExecutionRoute route) {
   return "unavailable";
 }
 
-bool force_nax_apple10_env_enabled() noexcept {
-  const char *env = std::getenv("OMLX_M5_FORCE_NAX_APPLE10");
-  return env != nullptr && std::string_view(env) == "1";
-}
-
 DeviceCapability
 resolve_device_capability(const MetalCapabilityProbe &probe,
                           std::string_view device_name,
-                          std::uint32_t probed_gpu_cores,
-                          bool force_nax_apple10_env) noexcept {
+                          std::uint32_t probed_gpu_cores) noexcept {
   DeviceCapability cap;
   cap.apple_gpu_family = probe.apple_gpu_family;
-  cap.force_nax_apple10_env = force_nax_apple10_env;
   cap.is_apple10_or_newer =
       (probe.apple_gpu_family >= kMinSupportedAppleGpuFamily);
   cap.metal4_runtime_ready =
@@ -41,7 +33,7 @@ resolve_device_capability(const MetalCapabilityProbe &probe,
   cap.metal4_diagnostic_ready =
       (probe.runtime_os_major >= 26 && probe.metal4_compiler &&
        probe.tensor_api);
-  const bool nax_arch = cap.is_apple10_or_newer || force_nax_apple10_env;
+  const bool nax_arch = cap.is_apple10_or_newer;
   cap.nax_i8_fp8_layout_available = nax_arch;
   cap.nax_available = nax_arch && cap.metal4_runtime_ready;
   cap.nax_diagnostic_available = nax_arch && cap.metal4_diagnostic_ready;
@@ -74,23 +66,17 @@ resolve_device_capability(const MetalCapabilityProbe &probe,
 }
 
 void validate_apple10_runtime_device(std::uint32_t apple_gpu_family,
-                                     std::string_view device_name,
-                                     bool force_nax_apple10_env) {
+                                     std::string_view device_name) {
   if (apple_gpu_family >= kMinSupportedAppleGpuFamily) {
     return;
   }
   const std::string_view shown_name =
       device_name.empty() ? std::string_view("unknown") : device_name;
-  std::string msg =
+  throw std::runtime_error(
       "Unsupported GPU: this inference engine requires Apple10 (Apple M5 "
       "series or newer); detected '" +
       std::string(shown_name) + "' (Apple" +
-      std::to_string(apple_gpu_family) + ").";
-  if (force_nax_apple10_env) {
-    msg += " OMLX_M5_FORCE_NAX_APPLE10=1 cannot override the Apple10+ "
-           "hardware requirement.";
-  }
-  throw std::runtime_error(msg);
+      std::to_string(apple_gpu_family) + ").");
 }
 
 MetalCapabilityProfile

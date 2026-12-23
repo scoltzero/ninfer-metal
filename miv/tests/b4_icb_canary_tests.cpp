@@ -65,13 +65,13 @@ void test_replay_and_fail_closed_fallbacks() {
   install_canary(context);
   const auto &profile = context.capabilities().profile;
   expect(profile.probe.compute_icb_api,
-         "current M4 host does not expose compute ICB API");
+         "Apple10+ host does not expose compute ICB API");
   expect(profile.probe.compute_icb_barrier,
-         "current M4 host does not expose compute ICB barriers");
+         "Apple10+ host does not expose compute ICB barriers");
   expect(profile.probe.residency_sets,
-         "current M4 host does not expose residency sets");
+         "Apple10+ host does not expose residency sets");
   expect(profile.compute_icb_eligible,
-         "current M4 host was not accepted for classic compute ICB");
+         "Apple10+ host was not accepted for classic compute ICB");
 
   const auto replay = context.run_icb_canary(
       "b4.0.icb.stage_a.pipeline", "b4.0.icb.stage_b.pipeline",

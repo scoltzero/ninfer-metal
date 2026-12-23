@@ -334,7 +334,7 @@ void exercise_qwen4_packed_mtp(const std::filesystem::path &dir,
   for (std::size_t b = 0; b < 4U; ++b) {
     packed_tgt[b] = std::make_unique<QwenForward>(
         ctx, weights, catalog, cfg, max_ctx, libs,
-        std::span<const std::uint32_t>{}, false, true, false, std::nullopt,
+        std::span<const std::uint32_t>{}, false, true, std::nullopt,
         false, false, std::nullopt, LinearNumericPolicy::RowExactPortableV1,
         SamplingContract::PositionCoupledV1, AttentionNumericPolicy::Legacy,
         false, "bf16", b == 0U ? nullptr : packed_tgt[0].get(), false,
@@ -343,7 +343,7 @@ void exercise_qwen4_packed_mtp(const std::filesystem::path &dir,
         ctx, weights, cfg, max_ctx, packed_tgt[b]->embedding_weight(),
         packed_tgt[b]->head_weight(), packed_tgt[b]->final_norm_weight(),
         packed_tgt[b]->trunk_hidden_buffer(),
-        packed_tgt[b]->normalization_weight_offset(), libs, false,
+        packed_tgt[b]->normalization_weight_offset(), libs,
         LinearNumericPolicy::RowExactPortableV1,
         SamplingContract::PositionCoupledV1, "bf16", &catalog, &weights,
         b == 0U ? nullptr : &packed_tgt[0]->trunk_hidden_buffer(),
@@ -352,14 +352,14 @@ void exercise_qwen4_packed_mtp(const std::filesystem::path &dir,
 
     serial_tgt[b] = std::make_unique<QwenForward>(
         ctx, weights, catalog, cfg, max_ctx, libs,
-        std::span<const std::uint32_t>{}, false, true, false, std::nullopt,
+        std::span<const std::uint32_t>{}, false, true, std::nullopt,
         false, false, std::nullopt, LinearNumericPolicy::RowExactPortableV1,
         SamplingContract::PositionCoupledV1);
     serial_mtp[b] = std::make_unique<MtpForward>(
         ctx, weights, cfg, max_ctx, serial_tgt[b]->embedding_weight(),
         serial_tgt[b]->head_weight(), serial_tgt[b]->final_norm_weight(),
         serial_tgt[b]->trunk_hidden_buffer(),
-        serial_tgt[b]->normalization_weight_offset(), libs, false,
+        serial_tgt[b]->normalization_weight_offset(), libs,
         LinearNumericPolicy::RowExactPortableV1,
         SamplingContract::PositionCoupledV1, "bf16", &catalog, &weights);
   }
@@ -645,7 +645,7 @@ void exercise_qwen4_packed_mtp(const std::filesystem::path &dir,
     for (std::size_t b = 0; b < 2U; ++b) {
       y_ptgt[b] = std::make_unique<QwenForward>(
           ctx, weights, yarn_cat, cfg, yarn_max_ctx, libs,
-          std::span<const std::uint32_t>{}, false, true, false, std::nullopt,
+          std::span<const std::uint32_t>{}, false, true, std::nullopt,
           false, false, std::nullopt, LinearNumericPolicy::RowExactPortableV1,
           SamplingContract::PositionCoupledV1, AttentionNumericPolicy::Legacy,
           false, "bf16", b == 0U ? nullptr : y_ptgt[0].get(), false, 0U,
@@ -654,7 +654,7 @@ void exercise_qwen4_packed_mtp(const std::filesystem::path &dir,
           ctx, weights, cfg, yarn_max_ctx, y_ptgt[b]->embedding_weight(),
           y_ptgt[b]->head_weight(), y_ptgt[b]->final_norm_weight(),
           y_ptgt[b]->trunk_hidden_buffer(),
-          y_ptgt[b]->normalization_weight_offset(), libs, false,
+          y_ptgt[b]->normalization_weight_offset(), libs,
           LinearNumericPolicy::RowExactPortableV1,
           SamplingContract::PositionCoupledV1, "bf16", &yarn_cat, &weights,
           b == 0U ? nullptr : &y_ptgt[0]->trunk_hidden_buffer(), nullptr, 0U,
@@ -662,7 +662,7 @@ void exercise_qwen4_packed_mtp(const std::filesystem::path &dir,
 
       y_stgt[b] = std::make_unique<QwenForward>(
           ctx, weights, yarn_cat, cfg, yarn_max_ctx, libs,
-          std::span<const std::uint32_t>{}, false, true, false, std::nullopt,
+          std::span<const std::uint32_t>{}, false, true, std::nullopt,
           false, false, std::nullopt, LinearNumericPolicy::RowExactPortableV1,
           SamplingContract::PositionCoupledV1, AttentionNumericPolicy::Legacy,
           false, "bf16", nullptr, false, 0U, nullptr, nullptr, yarn_pf);
@@ -670,7 +670,7 @@ void exercise_qwen4_packed_mtp(const std::filesystem::path &dir,
           ctx, weights, cfg, yarn_max_ctx, y_stgt[b]->embedding_weight(),
           y_stgt[b]->head_weight(), y_stgt[b]->final_norm_weight(),
           y_stgt[b]->trunk_hidden_buffer(),
-          y_stgt[b]->normalization_weight_offset(), libs, false,
+          y_stgt[b]->normalization_weight_offset(), libs,
           LinearNumericPolicy::RowExactPortableV1,
           SamplingContract::PositionCoupledV1, "bf16", &yarn_cat, &weights,
           nullptr, nullptr, 0U, std::nullopt, rope_cfg);
@@ -938,20 +938,20 @@ void exercise_wsc_mmap_packed_ple_and_uma_ledger(
     for (std::size_t s = 0; s < 2U; ++s) {
       packed_mmap[s] = std::make_unique<QwenForward>(
           ctx, mmap_weights, catalog, cfg, max_ctx, libs,
-          std::span<const std::uint32_t>{}, false, true, false, std::nullopt,
+          std::span<const std::uint32_t>{}, false, true, std::nullopt,
           false, false, std::nullopt, LinearNumericPolicy::RowExactPortableV1,
           SamplingContract::PositionCoupledV1, AttentionNumericPolicy::Legacy,
           false, "bf16", s == 0U ? nullptr : packed_mmap[0].get(), false,
           s == 0U ? 16U : 0U, nullptr, nullptr, pf_opts);
       serial_mmap[s] = std::make_unique<QwenForward>(
           ctx, mmap_weights, catalog, cfg, max_ctx, libs,
-          std::span<const std::uint32_t>{}, false, true, false, std::nullopt,
+          std::span<const std::uint32_t>{}, false, true, std::nullopt,
           false, false, std::nullopt, LinearNumericPolicy::RowExactPortableV1,
           SamplingContract::PositionCoupledV1, AttentionNumericPolicy::Legacy,
           false, "bf16", nullptr, false, 0U, nullptr, nullptr, pf_opts);
       serial_res[s] = std::make_unique<QwenForward>(
           ctx, res_weights, catalog, cfg, max_ctx, libs,
-          std::span<const std::uint32_t>{}, false, true, false, std::nullopt,
+          std::span<const std::uint32_t>{}, false, true, std::nullopt,
           false, false, std::nullopt, LinearNumericPolicy::RowExactPortableV1,
           SamplingContract::PositionCoupledV1, AttentionNumericPolicy::Legacy,
           false, "bf16", nullptr, false, 0U, nullptr, nullptr, pf_opts);
@@ -2041,7 +2041,7 @@ void test_stage7c_cached_states_int8(const std::filesystem::path &dir,
     QwenPrefillOptions opt_i8;
     opt_i8.cached_states_int8 = true;
     QwenForward fwd_gate(ctx, weights, catalog, cfg, max_ctx, libs, {}, false,
-                         true, false, std::nullopt, false, false, std::nullopt,
+                         true, std::nullopt, false, false, std::nullopt,
                          LinearNumericPolicy::Legacy,
                          SamplingContract::LegacyRejectionV1,
                          AttentionNumericPolicy::Legacy, false, "bf16", nullptr,
@@ -2057,7 +2057,7 @@ void test_stage7c_cached_states_int8(const std::filesystem::path &dir,
     QwenPrefillOptions opt_i8;
     opt_i8.cached_states_int8 = true;
     QwenForward fwd_dis(ctx, weights, catalog, cfg, max_ctx, libs, {}, false,
-                        true, false, std::nullopt, false, false, std::nullopt,
+                        true, std::nullopt, false, false, std::nullopt,
                         LinearNumericPolicy::Legacy,
                         SamplingContract::LegacyRejectionV1,
                         AttentionNumericPolicy::Legacy, false, "bf16", nullptr,
@@ -2092,8 +2092,7 @@ void test_stage7c_cached_states_int8(const std::filesystem::path &dir,
   std::vector<float> logits_exact;
   std::vector<std::byte> state_exact_before;
   {
-    QwenForward fwd(ctx, weights, catalog, cfg, max_ctx, libs, {}, false, true,
-                    false, std::nullopt, false, true);
+    QwenForward fwd(ctx, weights, catalog, cfg, max_ctx, libs, {}, false, true, std::nullopt, false, true);
     require(!fwd.cached_states_int8_active(),
             "Stage 7C default QwenForward must be exact");
     id_exact = std::string(fwd.execution_identity());
@@ -2117,8 +2116,7 @@ void test_stage7c_cached_states_int8(const std::filesystem::path &dir,
   {
     QwenPrefillOptions opt_i8;
     opt_i8.cached_states_int8 = true;
-    QwenForward fwd(ctx, weights, catalog, cfg, max_ctx, libs, {}, false, true,
-                    false, std::nullopt, false, true, std::nullopt,
+    QwenForward fwd(ctx, weights, catalog, cfg, max_ctx, libs, {}, false, true, std::nullopt, false, true, std::nullopt,
                     LinearNumericPolicy::Legacy,
                     SamplingContract::LegacyRejectionV1,
                     AttentionNumericPolicy::Legacy, false, "bf16", nullptr,
@@ -2196,8 +2194,7 @@ void test_stage7c_cached_states_int8(const std::filesystem::path &dir,
             "Stage 7C hot int8 restore logits cosine similarity < 0.95");
 
     // Cross-slot shared int8 restore parity.
-    QwenForward peer(ctx, weights, catalog, cfg, max_ctx, libs, {}, false, true,
-                     false, std::nullopt, false, true, std::nullopt,
+    QwenForward peer(ctx, weights, catalog, cfg, max_ctx, libs, {}, false, true, std::nullopt, false, true, std::nullopt,
                      LinearNumericPolicy::Legacy,
                      SamplingContract::LegacyRejectionV1,
                      AttentionNumericPolicy::Legacy, false, "bf16", &fwd,
@@ -2210,7 +2207,7 @@ void test_stage7c_cached_states_int8(const std::filesystem::path &dir,
 
     // AR overshoot rollback stays 0-bit exact even when cached_states=int8.
     QwenForward fwd_ar(ctx, weights, catalog, cfg, max_ctx, libs, {}, false,
-                       false, false, std::nullopt, false, true, std::nullopt,
+                       false, std::nullopt, false, true, std::nullopt,
                        LinearNumericPolicy::Legacy,
                        SamplingContract::LegacyRejectionV1,
                        AttentionNumericPolicy::Legacy, false, "bf16", nullptr,

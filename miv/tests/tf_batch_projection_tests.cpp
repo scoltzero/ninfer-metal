@@ -11,7 +11,7 @@ Json mode(const std::filesystem::path&fixtures,const std::filesystem::path&libs,
  auto cfg=load_qwen_model_config(fixtures/name/"source/config.json");auto artifact=ArtifactModel::open(fixtures/name/"model.omlxm5",true);auto context=MetalContext::create();
  auto weights=materialize_model(artifact,plan_model_materialization(artifact,context),context);auto layers=build_qwen_layer_catalog(artifact,cfg,2048,64);
  std::vector<std::unique_ptr<QwenForward>> owned;std::vector<QwenForward*> programs;
- for(U32 i=0;i<b;++i){owned.push_back(std::make_unique<QwenForward>(context,weights,layers,cfg,2048,libs,std::span<const U32>{},false,false,false,std::nullopt,false,false,std::nullopt,
+ for(U32 i=0;i<b;++i){owned.push_back(std::make_unique<QwenForward>(context,weights,layers,cfg,2048,libs,std::span<const U32>{},false,false, std::nullopt,false,false,std::nullopt,
   LinearNumericPolicy::RowExactPortableV1,SamplingContract::PositionCoupledV1,AttentionNumericPolicy::RowExactV1));programs.push_back(owned.back().get());}
  SharedHeadProjection projection(context,programs,libs);CoupledBatchSampler sampler(context,programs,libs);
  const auto projection_addresses=projection.resource_addresses(),sampler_addresses=sampler.resource_addresses();U32 cases=0;

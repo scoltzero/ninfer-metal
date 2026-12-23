@@ -634,9 +634,7 @@ Json test_mu_k_sink_nan_trap(const MetalContext &ctx,
   // Reference exact attention output on the exact same paged KV slab:
   // Use Apple10 NAX Flash-Prefill on M5 (Apple10+), or portable exact SIMD32 /
   // FOSCAR NAX Chunk16 on M4 (Apple9, where Frag16x16 lane layout differs).
-  const bool use_apple10_flash_ref =
-      ctx.capabilities().device_name.starts_with("Apple M5") ||
-      ctx.capabilities().profile.probe.apple_gpu_family >= 10;
+  const bool use_apple10_flash_ref = ctx.device_capability().is_apple10_or_newer;
   auto out_exact = ctx.make_buffer(U64(tokens) * qh * hd * 2ULL);
   Encoder enc_ex(ctx, libs, tokens, "m2.trap.exact");
   if (is_affine4) {
@@ -914,9 +912,7 @@ Json test_minference_needle_slash(const MetalContext &ctx,
                              kv_width, q_stride, hd * 2u});
 
   // 1. Exact dense reference (Apple10 Flash-NAX on M5; portable exact on Apple9 M4)
-  const bool use_apple10_flash_ref =
-      ctx.capabilities().device_name.starts_with("Apple M5") ||
-      ctx.capabilities().profile.probe.apple_gpu_family >= 10;
+  const bool use_apple10_flash_ref = ctx.device_capability().is_apple10_or_newer;
   const U64 out_elems = U64(tokens) * qh * hd;
   auto out_dense = ctx.make_buffer(out_elems * 2ULL);
   Encoder enc_d(ctx, libs, tokens, "m2.minf.dense");
@@ -1220,9 +1216,7 @@ Json test_minference_reusable_profile_patch(const MetalContext &ctx,
     prof.parameters.write("step", prof.parameter_data);
   };
 
-  const bool use_apple10_flash_ref =
-      ctx.capabilities().device_name.starts_with("Apple M5") ||
-      ctx.capabilities().profile.probe.apple_gpu_family >= 10;
+  const bool use_apple10_flash_ref = ctx.device_capability().is_apple10_or_newer;
   const auto tier = select_sage2_tier(capacity, qh, kvh);
 
   Json runs = Json::array();
@@ -1474,9 +1468,7 @@ Json test_minference_wide_span_cacheblend(const MetalContext &ctx,
                              kv_width, q_stride, hd * 2u});
   const U64 out_elems = U64(tokens) * qh * hd;
   auto out_dense = ctx.make_buffer(out_elems * 2ULL);
-  const bool use_apple10_flash_ref =
-      ctx.capabilities().device_name.starts_with("Apple M5") ||
-      ctx.capabilities().profile.probe.apple_gpu_family >= 10;
+  const bool use_apple10_flash_ref = ctx.device_capability().is_apple10_or_newer;
   Encoder enc_d(ctx, libs, tokens, "m2.minf.wide.dense");
   if (use_apple10_flash_ref) {
     emit_paged_flash_prefill_affine4_g128(

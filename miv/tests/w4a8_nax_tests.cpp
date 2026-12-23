@@ -4744,7 +4744,6 @@ Json test_p5b_bm8_hybrid_concat4_and_inline_fwht(
     };
   }
 
-  ScopedEnv force_a10("OMLX_M5_FORCE_NAX_APPLE10", "1");
   ScopedEnv clr_c4("OMLX_M5_DISABLE_NAX_CONCAT4_BM8", nullptr);
   ScopedEnv clr_fw("OMLX_M5_DISABLE_NAX_INLINE_FWHT_BM8", nullptr);
   ScopedEnv clr_zr("OMLX_M5_DISABLE_MIVFP4_ZRAM", nullptr);

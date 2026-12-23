@@ -967,11 +967,10 @@ inline PackedBatchResult invoke_packed_batch_maybe_sample(
 std::optional<QwenLinearRouteOverride>
 parse_linear_route_ab(const LoadOptions &options,
                       const MetalCapabilities &capabilities) {
+  (void)capabilities;
   const auto entry = options.path_overrides.find("linear_route_ab");
   if (entry == options.path_overrides.end())
     return {};
-  if (capabilities.device.apple_gpu_family < 9)
-    throw std::invalid_argument("linear_route_ab requires Apple9+ GPU");
   std::array<std::string_view, 6> fields;
   std::string_view text = entry->second;
   for (std::size_t i = 0; i < fields.size(); ++i) {
@@ -1008,11 +1007,10 @@ parse_linear_route_ab(const LoadOptions &options,
 std::optional<QwenMoeRouteOverride>
 parse_moe_route_ab(const LoadOptions &options,
                    const MetalCapabilities &capabilities) {
+  (void)capabilities;
   const auto entry = options.path_overrides.find("moe_route_ab");
   if (entry == options.path_overrides.end())
     return {};
-  if (capabilities.device.apple_gpu_family < 9)
-    throw std::invalid_argument("moe_route_ab requires Apple9+ GPU");
   std::array<std::string_view, 7> fields;
   std::string_view text = entry->second;
   for (std::size_t i = 0; i < fields.size(); ++i) {
@@ -2019,42 +2017,22 @@ public:
             "shared head prototype requires position-coupled batch mode");
     }
     const auto &capabilities = context.capabilities();
-    const bool apple9_or_newer =
-        capabilities.device.apple_gpu_family >= 9;
-    bool enable_m4_short_routes = capabilities.device_name == "Apple M4";
-    if (const auto it = options.path_overrides.find("m4_short_routes");
-        it != options.path_overrides.end()) {
-      if (it->second != "auto" && it->second != "on" && it->second != "off")
-        throw std::invalid_argument(
-            "m4_short_routes must be auto, on, or off");
-      if (it->second == "on" && !apple9_or_newer)
-        throw std::invalid_argument("m4_short_routes=on requires Apple9+ GPU");
-      if (it->second != "auto")
-        enable_m4_short_routes = it->second == "on";
-    }
     const auto diagnostic_route = parse_linear_route_ab(options, capabilities);
     const auto moe_route = parse_moe_route_ab(options, capabilities);
     bool enable_attention_split =
-        apple9_or_newer && config.hidden_size >= 1024 &&
-        config.full_attention_layers() > 0;
+        config.hidden_size >= 1024 && config.full_attention_layers() > 0;
     if (const auto it = options.path_overrides.find("attention_split_kv");
         it != options.path_overrides.end()) {
       if (it->second != "on" && it->second != "off")
         throw std::invalid_argument("attention_split_kv must be on or off");
-      if (it->second == "on" && !apple9_or_newer)
-        throw std::invalid_argument(
-            "attention_split_kv=on requires Apple9+ GPU");
       enable_attention_split = it->second == "on";
     }
-    bool enable_gpu_verify = apple9_or_newer;
+    bool enable_gpu_verify = true;
     if (const auto it = options.path_overrides.find("target_verify_selector");
         it != options.path_overrides.end()) {
       if (it->second != "cpu" && it->second != "gpu")
         throw std::invalid_argument(
             "target_verify_selector must be cpu or gpu");
-      if (it->second == "gpu" && !apple9_or_newer)
-        throw std::invalid_argument(
-            "target_verify_selector=gpu requires Apple9+ GPU");
       enable_gpu_verify = it->second == "gpu";
     }
     if (sampling_contract == SamplingContract::PositionCoupledV1) {
@@ -2548,7 +2526,6 @@ public:
       }
     }
     slot_draft_config = draft_config;
-    slot_short_routes = enable_m4_short_routes;
     slot_speculative = speculative;
     slot_dflash_draft_tokens = effective_dflash_draft_tokens;
     slot_mtp_enabled = mtp_enabled;
@@ -3735,18 +3712,13 @@ public:
         rope_scaling_config.mode != RopeScalingMode::off);
     artifact_id = artifact->summary().source_repo + "@" +
                   artifact->summary().source_revision;
-    route_table_id =
-        "qwen-forward-a16-v1:" + topology.signature +
-        (enable_m4_short_routes ? ":m4-short-on" : ":m4-short-off");
+    route_table_id = "qwen-forward-a16-v1:" + topology.signature;
     if (diagnostic_route)
       route_table_id += ":linear-ab-v1:" + diagnostic_route->object + ":w" +
                         std::to_string(diagnostic_route->capacity) + ":" +
                         diagnostic_route->choice;
     const std::string gpu_family_tag =
-        capabilities.device_name == "Apple M4"
-            ? "m4"
-            : "apple" +
-                  std::to_string(capabilities.device.apple_gpu_family);
+        "apple" + std::to_string(capabilities.device.apple_gpu_family);
     if (enable_attention_split)
       route_table_id += ":attention-split-diagnostic-" + gpu_family_tag;
     if (coupled)
@@ -3908,7 +3880,7 @@ public:
     program = std::make_unique<QwenForward>(
         context, weights, layers, config, max_context, libraries,
         draft_config.target_layer_ids, false, any_speculative,
-        enable_m4_short_routes, diagnostic_route, enable_attention_split,
+        diagnostic_route, enable_attention_split,
         slot_batch_enabled, moe_route, lin_policy, sampling_contract,
         attn_policy, false, slot_kv_dtype, nullptr, enable_flash_nax_prefill,
         initial_shared_kv_pages, merged_lora, bypass_lora, primary_prefill_opts,
@@ -3972,7 +3944,7 @@ public:
       draft = std::make_unique<DFlashForward>(
           context, draft_weights, draft_config, max_context,
           program->embedding_weight(), program->head_weight(),
-          program->feature_history(), draft_libraries, enable_m4_short_routes,
+          program->feature_history(), draft_libraries,
           lin_policy, sampling_contract, slot_target_rotation_basis_path);
       sync_draft_target_ring(*draft, program->feature_ring_rows());
       if (draft_artifact_v2.has_value()) {
@@ -3989,7 +3961,7 @@ public:
         draft_v2 = std::make_unique<DFlashForward>(
             context, draft_weights_v2, draft_config_v2, max_context,
             program->embedding_weight(), program->head_weight(),
-            program->feature_history(), draft_libraries, enable_m4_short_routes,
+            program->feature_history(), draft_libraries,
             lin_policy, sampling_contract, slot_target_rotation_basis_path);
         sync_draft_target_ring(*draft_v2, program->feature_ring_rows());
       }
@@ -4004,15 +3976,10 @@ public:
       }
       detail::log_uma_snap("draft_w+slot0", context, audit_prev_ctx,
                            audit_prev_dev, audit_prev_fp);
-      route_table_id += apple9_or_newer
-                            ? "+dflash-forward-v1:selector-gpu-" +
-                                  gpu_family_tag
-                            : "+dflash-forward-v1:selector-cpu-pending-target";
+      route_table_id += "+dflash-forward-v1:selector-gpu-" + gpu_family_tag;
       route_table_id += gpu_verifier
                             ? ":verify-gpu-" + gpu_family_tag
-                            : apple9_or_newer
-                                  ? ":verify-cpu-diagnostic"
-                                  : ":verify-cpu-pending-target";
+                            : ":verify-cpu-diagnostic";
     } else if (mtp_enabled) {
       if (enable_gpu_verify) {
         gpu_verifier = std::make_unique<TargetGpuVerifier>(
@@ -4052,15 +4019,13 @@ public:
           program->embedding_weight(), program->head_weight(),
           program->final_norm_weight(), program->trunk_hidden_buffer(),
           program->normalization_weight_offset(), libraries,
-          enable_m4_short_routes, lin_policy, sampling_contract, mtp_kv_dtype,
+          lin_policy, sampling_contract, mtp_kv_dtype,
           &layers, &weights, nullptr, nullptr, mtp_shared_kv_pages,
           mtp_rotation_basis, rope_scaling_config, mtp_decoupled_kv_pool);
       route_table_id += "+mtp-forward-v1:k" + std::to_string(mtp_draft_tokens);
       route_table_id += gpu_verifier
                             ? ":verify-gpu-" + gpu_family_tag
-                            : apple9_or_newer
-                                  ? ":verify-cpu-diagnostic"
-                                  : ":verify-cpu-pending-target";
+                            : ":verify-cpu-diagnostic";
     } else if (pld_needs_verifier && enable_gpu_verify) {
       gpu_verifier = std::make_unique<TargetGpuVerifier>(
           context, program->verification_logits_buffer(),
@@ -4687,7 +4652,7 @@ public:
     slot.program = std::make_unique<QwenForward>(
         context, weights, layers, config, lazy_slot_cfg.max_context,
         slot_libraries, slot_draft_config.target_layer_ids, false,
-        lazy_slot_cfg.any_speculative, slot_short_routes, slot_route_override,
+        lazy_slot_cfg.any_speculative, slot_route_override,
         slot_attention_split, slot_batch_enabled, slot_moe_override,
         lazy_slot_cfg.lin_policy, sampling_contract, lazy_slot_cfg.attn_policy,
         false, slot_kv_dtype, program.get(),
@@ -4710,7 +4675,7 @@ public:
           context, draft_weights, slot_draft_config, lazy_slot_cfg.max_context,
           slot.program->embedding_weight(), slot.program->head_weight(),
           slot.program->feature_history(), slot_draft_libraries,
-          slot_short_routes, lazy_slot_cfg.lin_policy, sampling_contract,
+          lazy_slot_cfg.lin_policy, sampling_contract,
           lazy_slot_cfg.target_rotation_basis_path);
       sync_draft_target_ring(*slot.draft, slot.program->feature_ring_rows());
       if (draft_ctx_delta != nullptr) {
@@ -4738,7 +4703,7 @@ public:
           slot.program->final_norm_weight(),
           slot.program->trunk_hidden_buffer(),
           slot.program->normalization_weight_offset(), slot_libraries,
-          slot_short_routes, lazy_slot_cfg.lin_policy, sampling_contract,
+          lazy_slot_cfg.lin_policy, sampling_contract,
           lazy_slot_cfg.mtp_kv_dtype, &layers, &weights,
           &program->trunk_hidden_buffer(),
           mtp_shared_kv_pages != 0U ? mtp.get() : nullptr, 0U,
@@ -7170,10 +7135,9 @@ private:
   std::uint32_t slot_mtp_draft_tokens = 0;
   std::uint32_t mtp_shared_kv_pages = 0;
   std::uint64_t effective_ws_limit_bytes = 0;
-  bool slot_short_routes = false, slot_speculative = false,
-       slot_mtp_enabled = false, slot_gpu_verify = false,
-       slot_attention_split = false, slot_batch_enabled = false,
-       lazy_secondary_slots = false;
+  bool slot_speculative = false, slot_mtp_enabled = false,
+       slot_gpu_verify = false, slot_attention_split = false,
+       slot_batch_enabled = false, lazy_secondary_slots = false;
   LazyExtraSlotConfig lazy_slot_cfg{};
   std::function<bool()> mtp_kv_reclaimer_fn;
   mutable std::mutex slot_init_mutex;
@@ -11188,8 +11152,7 @@ public:
           *out_wants_dflash_draft = true;
           return std::nullopt;
         }
-        const bool cpu_sel =
-            owner_.context.capabilities().device.apple_gpu_family < 9;
+        const bool cpu_sel = false;
         const bool tokens_only = dflash_tokens_only();
         pending_proposal_ =
             pending_cost_->measure(RoundCostRecorder::draft, [&] {
@@ -13563,8 +13526,7 @@ private:
     }
     flush_pending_post_ttft_prefix_save();
     const bool pt_on = phase_timing::enabled();
-    const bool cpu_sel =
-        owner_.context.capabilities().device.apple_gpu_family < 9;
+    const bool cpu_sel = false;
     const bool has_tree_controls =
         controls_ &&
         (request_.sampling.has_penalties() ||
@@ -17653,8 +17615,7 @@ NativeBackend::advance_batch(std::span<BackendTask *const> tasks,
       if (staged[s].wants_dflash_draft)
         df_idxs.push_back(s);
     }
-    const bool cpu_sel =
-        owner.context.capabilities().device.apple_gpu_family < 9;
+    const bool cpu_sel = false;
     const U32 df_ctx_cap = std::min<U32>(U32(options_.max_context), 1024U);
     const std::uint32_t qwen4_packed_max_tokens =
         (owner.config.hidden_size <= 2048 ||

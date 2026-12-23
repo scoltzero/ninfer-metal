@@ -627,15 +627,13 @@ void test_qwen4_tree_forward_and_deferred_gdn(const std::filesystem::path &dir,
   auto weights = materialize_model(artifact, std::move(plan), ctx);
 
   QwenForward tree_fwd(ctx, weights, catalog, cfg, 256, libs, {},
-                       /*inspect_routes=*/false, /*speculative=*/true,
-                       /*enable_m4_short_routes=*/false, std::nullopt,
+                       /*inspect_routes=*/false, /*speculative=*/true, std::nullopt,
                        /*enable_attention_split=*/true, /*enable_batch=*/false,
                        std::nullopt, LinearNumericPolicy::Legacy,
                        SamplingContract::PositionCoupledV1,
                        AttentionNumericPolicy::RowExactV1, false, kv_dtype);
   QwenForward ref_fwd(ctx, weights, catalog, cfg, 256, libs, {},
-                      /*inspect_routes=*/false, /*speculative=*/false,
-                      /*enable_m4_short_routes=*/false, std::nullopt,
+                      /*inspect_routes=*/false, /*speculative=*/false, std::nullopt,
                       /*enable_attention_split=*/true, /*enable_batch=*/false,
                       std::nullopt, LinearNumericPolicy::Legacy,
                       SamplingContract::PositionCoupledV1,

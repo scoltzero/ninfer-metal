@@ -465,9 +465,8 @@ public:
     @autoreleasepool {
       capabilities.device_name = ns_string([device name]);
       const std::uint32_t detected_family = probe_apple_gpu_family(device);
-      const bool force_env = force_nax_apple10_env_enabled();
-      validate_apple10_runtime_device(detected_family, capabilities.device_name,
-                                      force_env);
+      validate_apple10_runtime_device(detected_family,
+                                      capabilities.device_name);
 
       queue = [device newCommandQueue];
       shared_event = [device newSharedEvent];
@@ -588,7 +587,7 @@ public:
       capabilities.profile = select_metal_capability_profile(std::move(probe));
       capabilities.device = resolve_device_capability(
           capabilities.profile.probe, capabilities.device_name,
-          probe_agx_gpu_cores_once(), force_env);
+          probe_agx_gpu_cores_once());
     }
 
     if (queue == nil || shared_event == nil) {
@@ -1176,8 +1175,7 @@ void MetalContext::validate_supported_device() {
     }
     const std::string name = ns_string([device name]);
     const std::uint32_t family = probe_apple_gpu_family(device);
-    validate_apple10_runtime_device(family, name,
-                                    force_nax_apple10_env_enabled());
+    validate_apple10_runtime_device(family, name);
   }
 }
 

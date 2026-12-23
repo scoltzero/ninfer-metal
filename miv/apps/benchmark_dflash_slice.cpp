@@ -80,18 +80,16 @@ std::uint32_t parse_u32(const char *value, const char *label) {
 
 int main(int argc, char **argv) {
   try {
-    if (argc < 9 || argc > 12)
+    if (argc < 9 || argc > 11)
       throw std::invalid_argument(
           "usage: omlx_m5_benchmark_dflash_slice DRAFT_ARTIFACT DRAFT_CONFIG "
           "TARGET_ARTIFACT LIBRARY_DIRECTORY MAX_CONTEXT WARMUPS REPEATS K "
-          "[on] [gpu|paired|paired-random]");
-    bool enable_short_routes = false, gpu_selector = false, paired = false;
+          "[gpu|paired|paired-random]");
+    bool gpu_selector = false, paired = false;
     float paired_temperature = 0.0F;
     for (int arg = 9; arg < argc; ++arg) {
       const std::string_view mode = argv[arg];
-      if (mode == "on")
-        enable_short_routes = true;
-      else if (mode == "gpu")
+      if (mode == "gpu")
         gpu_selector = true;
       else if (mode == "paired")
         paired = true;
@@ -150,7 +148,7 @@ int main(int argc, char **argv) {
 
     omlx::m5::DFlashForward program(context, draft_weights, draft_config,
                                     max_context, embedding.view, head.view,
-                                    features, argv[4], enable_short_routes);
+                                    features, argv[4]);
     std::uint64_t shared_weight_bytes = 0;
     for (const auto &plane : embedding.view.planes)
       shared_weight_bytes += plane.bytes;
@@ -318,7 +316,6 @@ int main(int argc, char **argv) {
             !gpu_selector) {
           std::filesystem::create_directories(trace_dir);
           const std::string filename =
-              std::string(enable_short_routes ? "on-" : "off-") +
               std::to_string(context_tokens) + "-logits.f32";
           std::ofstream trace(std::filesystem::path(trace_dir) / filename,
                               std::ios::binary);
@@ -354,7 +351,7 @@ int main(int argc, char **argv) {
     std::cout << nlohmann::json(
                      {
                          {"schema", "omlx-m5-real-dflash-slice-v1"},
-                         {"scope", "M4 real 3.6GB companion plus target "
+                         {"scope", "Apple10+ real companion plus target "
                                    "embedding/head slices; "
                                    "synthetic target-layer features; not "
                                    "acceptance or full target "
@@ -368,7 +365,6 @@ int main(int argc, char **argv) {
                          {"max_context", max_context},
                          {"warmups", warmups},
                          {"repeats", repeats},
-                         {"m4_short_routes", enable_short_routes},
                          {"selector_mode",
                           gpu_selector ? "gpu_compact" : "cpu_diagnostic"},
                          {"records", records},

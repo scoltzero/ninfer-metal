@@ -74,7 +74,7 @@ int main(int argc, char **argv) {
                                 .require_verified_payload = true}),
         context);
     auto layers = build_qwen_layer_catalog(artifact, config, 1024, 64);
-    QwenForward program(context,weights,layers,config,1024,argv[3],{},true,false,false,{},false,false,{},
+    QwenForward program(context,weights,layers,config,1024,argv[3],{},true,false,{},false,false,{},
       contract==SamplingContract::PositionCoupledV1?LinearNumericPolicy::RowExactPortableV1:LinearNumericPolicy::Legacy,
       contract,contract==SamplingContract::PositionCoupledV1?AttentionNumericPolicy::RowExactV1:AttentionNumericPolicy::Legacy);
     const auto forward = program.run(tokens,GpuSamplingOptions{.contract=contract}); // selected token only, no logits

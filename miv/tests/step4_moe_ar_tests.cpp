@@ -878,7 +878,7 @@ ma.pretile_artifact(pathlib.Path(sys.argv[3]), pathlib.Path(sys.argv[4]))
     {
       ScopedEnv env_pt_off("OMLX_M5_ENABLE_PRETILED_QMV_T1", "0");
       QwenForward mx_p_off(ctx, w_mx_p, cat_mx_p, cfg, 256, libs, {}, true,
-                           false, false, std::nullopt, false, false,
+                           false, std::nullopt, false, false,
                            std::nullopt,
                            LinearNumericPolicy::RowExactPortableV1,
                            SamplingContract::PositionCoupledV1);
@@ -894,12 +894,11 @@ ma.pretile_artifact(pathlib.Path(sys.argv[3]), pathlib.Path(sys.argv[4]))
       ScopedEnv env_ref("OMLX_M5_ENABLE_PRETILED_QMV_T1", "0");
       mx_u_ptr = std::make_unique<QwenForward>(
           ctx, w_mx_u, cat_mx_u, cfg, 256, libs, std::span<const U32>{}, false,
-          false, false, std::nullopt, false, false, std::nullopt,
+          false, std::nullopt, false, false, std::nullopt,
           LinearNumericPolicy::Legacy);
     }
     auto &mx_u = *mx_u_ptr;
-    QwenForward mx_p(ctx, w_mx_p, cat_mx_p, cfg, 256, libs, {}, false, false,
-                     false, std::nullopt, false, false, std::nullopt,
+    QwenForward mx_p(ctx, w_mx_p, cat_mx_p, cfg, 256, libs, {}, false, false, std::nullopt, false, false, std::nullopt,
                      LinearNumericPolicy::Legacy);
 
     const auto prof_mx1 = mx_p.inspect_profile(1);
@@ -930,7 +929,7 @@ ma.pretile_artifact(pathlib.Path(sys.argv[3]), pathlib.Path(sys.argv[4]))
     // Verify speculative=true and batch=true NEVER activate pretiled_qmv_t1 even when T_DOMAIN_DISPATCH=1!
     const std::array<U32, 1> taps{1U};
     QwenForward mx_spec(ctx, w_mx_p, cat_mx_p, cfg, 256, libs, taps, false,
-                        true, false, std::nullopt, false, false, std::nullopt,
+                        true, std::nullopt, false, false, std::nullopt,
                         LinearNumericPolicy::RowExactPortableV1,
                         SamplingContract::PositionCoupledV1);
     for (const auto &r : mx_spec.inspect_profile(1).weights) {
@@ -938,7 +937,7 @@ ma.pretile_artifact(pathlib.Path(sys.argv[3]), pathlib.Path(sys.argv[4]))
               "speculative=true must never enter pretiled_qmv_t1");
     }
     QwenForward mx_batch(ctx, w_mx_p, cat_mx_p, cfg, 256, libs, {}, false,
-                         false, false, std::nullopt, false, true, std::nullopt,
+                         false, std::nullopt, false, true, std::nullopt,
                          LinearNumericPolicy::RowExactPortableV1,
                          SamplingContract::PositionCoupledV1);
     for (const auto &r : mx_batch.inspect_profile(1).weights) {
@@ -950,7 +949,7 @@ ma.pretile_artifact(pathlib.Path(sys.argv[3]), pathlib.Path(sys.argv[4]))
     // (solo AR: speculative=false, batch=false) ALSO activates pretiled_qmv_t1
     // while keeping untiled weights on row_exact v3!
     QwenForward mx_p_coupled(ctx, w_mx_p, cat_mx_p, cfg, 256, libs, {}, true,
-                             false, false, std::nullopt, false, false,
+                             false, std::nullopt, false, false,
                              std::nullopt,
                              LinearNumericPolicy::RowExactPortableV1,
                              SamplingContract::PositionCoupledV1);
@@ -962,7 +961,7 @@ ma.pretile_artifact(pathlib.Path(sys.argv[3]), pathlib.Path(sys.argv[4]))
             "RowExactPortableV1 + T_DOMAIN_DISPATCH=1 solo AR must activate MXFP4 pretiled_qmv_t1");
 
     QwenForward oq_u_coupled(ctx, w_oq_u, cat_oq_u, cfg, 256, libs, {}, true,
-                             false, false, std::nullopt, false, false,
+                             false, std::nullopt, false, false,
                              std::nullopt,
                              LinearNumericPolicy::RowExactPortableV1,
                              SamplingContract::PositionCoupledV1);
@@ -975,7 +974,7 @@ ma.pretile_artifact(pathlib.Path(sys.argv[3]), pathlib.Path(sys.argv[4]))
             "RowExactPortableV1 + T_DOMAIN_DISPATCH=1 untiled weights must route to row_exact v3 or RAM-tiled pretiled_qmv_t1");
 
     QwenForward oq_p_coupled(ctx, w_oq_p, cat_oq_p, cfg, 256, libs, {}, true,
-                             false, false, std::nullopt, false, false,
+                             false, std::nullopt, false, false,
                              std::nullopt,
                              LinearNumericPolicy::RowExactPortableV1,
                              SamplingContract::PositionCoupledV1);
@@ -1056,12 +1055,11 @@ ma.pretile_artifact(pathlib.Path(sys.argv[3]), pathlib.Path(sys.argv[4]))
       ScopedEnv env_ref("OMLX_M5_ENABLE_PRETILED_QMV_T1", "0");
       oq_u_ptr = std::make_unique<QwenForward>(
           ctx, w_oq_u, cat_oq_u, cfg, 256, libs, std::span<const U32>{}, false,
-          false, false, std::nullopt, false, false, std::nullopt,
+          false, std::nullopt, false, false, std::nullopt,
           LinearNumericPolicy::Legacy);
     }
     auto &oq_u = *oq_u_ptr;
-    QwenForward oq_p(ctx, w_oq_p, cat_oq_p, cfg, 256, libs, {}, false, false,
-                     false, std::nullopt, false, false, std::nullopt,
+    QwenForward oq_p(ctx, w_oq_p, cat_oq_p, cfg, 256, libs, {}, false, false, std::nullopt, false, false, std::nullopt,
                      LinearNumericPolicy::Legacy);
     bool saw_aff_concat3 = false, saw_aff_concat2 = false,
          saw_aff_swiglu = false, saw_aff_t1 = false;
@@ -1197,20 +1195,17 @@ Json test_shared_kv_arena_and_moe_packed_batch(
     const auto attn_pol = sv_on ? AttentionNumericPolicy::Legacy
                                 : AttentionNumericPolicy::RowExactV1;
     const U32 shared_pages = 72U;
-    QwenForward slot0(ctx, weights, layers, cfg, 1024, libs, {}, false, false,
-                      false, std::nullopt, false, true, std::nullopt,
+    QwenForward slot0(ctx, weights, layers, cfg, 1024, libs, {}, false, false, std::nullopt, false, true, std::nullopt,
                       LinearNumericPolicy::RowExactPortableV1,
                       SamplingContract::PositionCoupledV1, attn_pol, false,
                       "bf16", nullptr, false, shared_pages);
     const U64 alloc_after_slot0 = ctx.current_allocated_bytes();
-    QwenForward slot1(ctx, weights, layers, cfg, 1024, libs, {}, false, false,
-                      false, std::nullopt, false, true, std::nullopt,
+    QwenForward slot1(ctx, weights, layers, cfg, 1024, libs, {}, false, false, std::nullopt, false, true, std::nullopt,
                       LinearNumericPolicy::RowExactPortableV1,
                       SamplingContract::PositionCoupledV1, attn_pol, false,
                       "bf16", &slot0, false);
     const U64 slot1_delta = ctx.current_allocated_bytes() - alloc_after_slot0;
-    QwenForward slot2(ctx, weights, layers, cfg, 1024, libs, {}, false, false,
-                      false, std::nullopt, false, true, std::nullopt,
+    QwenForward slot2(ctx, weights, layers, cfg, 1024, libs, {}, false, false, std::nullopt, false, true, std::nullopt,
                       LinearNumericPolicy::RowExactPortableV1,
                       SamplingContract::PositionCoupledV1, attn_pol, false,
                       "bf16", &slot0, false);
@@ -1282,8 +1277,7 @@ Json test_shared_kv_arena_and_moe_packed_batch(
 
     // Compare each slot 0-ULP against standalone solo QwenForward oracle!
     for (int s = 0; s < 3; ++s) {
-      QwenForward solo(ctx, weights, layers, cfg, 1024, libs, {}, false, false,
-                       false, std::nullopt, false, false, std::nullopt,
+      QwenForward solo(ctx, weights, layers, cfg, 1024, libs, {}, false, false, std::nullopt, false, false, std::nullopt,
                        LinearNumericPolicy::RowExactPortableV1,
                        SamplingContract::PositionCoupledV1, attn_pol);
       (void)solo.run(pfx70, samp);
@@ -1306,8 +1300,7 @@ Json test_shared_kv_arena_and_moe_packed_batch(
     if (std::string_view(variant) == "moe-mxfp4") {
       ScopedEnv env_td1("OMLX_M5_T_DOMAIN_DISPATCH", "1");
       ScopedEnv env_mnax("OMLX_M5_MOE_NAX_MIN_T", nullptr);
-      QwenForward moe_td(ctx, weights, layers, cfg, 1024, libs, {}, true, false,
-                         false, std::nullopt, false, false, std::nullopt,
+      QwenForward moe_td(ctx, weights, layers, cfg, 1024, libs, {}, true, false, std::nullopt, false, false, std::nullopt,
                          LinearNumericPolicy::RowExactPortableV1,
                          SamplingContract::PositionCoupledV1, attn_pol);
       bool saw_grouped_moe = false;
@@ -1569,12 +1562,10 @@ Json test_moe_bm64_and_2048_async_prefill(
 
     const auto attn_pol = sv_on ? AttentionNumericPolicy::Legacy
                                 : AttentionNumericPolicy::RowExactV1;
-    QwenForward slot0(ctx, weights, layers, cfg, 4096, libs, {}, true, false,
-                      false, std::nullopt, false, true, std::nullopt,
+    QwenForward slot0(ctx, weights, layers, cfg, 4096, libs, {}, true, false, std::nullopt, false, true, std::nullopt,
                       LinearNumericPolicy::RowExactPortableV1,
                       SamplingContract::PositionCoupledV1, attn_pol);
-    QwenForward slot1(ctx, weights, layers, cfg, 4096, libs, {}, false, false,
-                      false, std::nullopt, false, true, std::nullopt,
+    QwenForward slot1(ctx, weights, layers, cfg, 4096, libs, {}, false, false, std::nullopt, false, true, std::nullopt,
                       LinearNumericPolicy::RowExactPortableV1,
                       SamplingContract::PositionCoupledV1, attn_pol, false,
                       "bf16", &slot0);

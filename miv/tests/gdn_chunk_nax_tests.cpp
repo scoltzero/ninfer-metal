@@ -418,22 +418,15 @@ Json test_memory_and_pipeline_invariants(const MetalContext &ctx,
 
   {
     ScopedEnv clear_force("OMLX_M5_FORCE_GDN_CHUNK_NAX", nullptr);
-    ScopedEnv clear_nax_force("OMLX_M5_FORCE_NAX_APPLE10", nullptr);
     ScopedEnv clear_dis("OMLX_M5_DISABLE_GDN_CHUNK_NAX", nullptr);
     const bool default_eligible =
         gdn_chunk_nax_runtime_eligible(ctx, libs, 16U, 32U, 128U, 128U);
-    const bool is_apple10 =
-        ctx.capabilities().device_name.starts_with("Apple M5") ||
-        ctx.capabilities().profile.probe.apple_gpu_family >= 10;
-    require(default_eligible == is_apple10,
-            "default gdn_chunk_nax_runtime_eligible disagrees with Apple10 gate");
+    require(default_eligible == ctx.device_capability().is_apple10_or_newer,
+            "default gdn_chunk_nax_runtime_eligible disagrees with Apple10+ gate");
     require(!gdn_chunk_nax_runtime_eligible(ctx, libs, 16U, 32U, 64U, 128U) &&
                 !gdn_chunk_nax_runtime_eligible(ctx, libs, 16U, 32U, 128U, 64U),
             "non-128 head_dim unexpectedly accepted by gdn_chunk_nax_runtime_eligible");
   }
-  const bool is_apple9_plus =
-      ctx.capabilities().device_name.starts_with("Apple M5") ||
-      ctx.capabilities().profile.probe.apple_gpu_family >= 9;
   const char *sv_env = std::getenv("MTL_SHADER_VALIDATION");
   const bool shader_validation_active =
       sv_env != nullptr && std::string_view(sv_env) != "0" &&
@@ -621,11 +614,9 @@ Json test_memory_and_pipeline_invariants(const MetalContext &ctx,
             "GDN chunk NAX static TG SRAM exceeded WP3.3 ceiling (16 KiB / 10 KiB dv16)");
     gpu_pipeline_ready = true;
   } catch (const std::exception &ex) {
-    require(!is_apple9_plus,
-            std::string("Apple9+ failed to compile GDN chunk NAX pipeline: ") +
-                ex.what());
-    gpu_pipeline_ready = false;
-    pipeline_note = ex.what();
+    throw std::runtime_error(
+        std::string("Apple10+ failed to compile GDN chunk NAX pipeline: ") +
+        ex.what());
   }
 
   return {{"metallib_bytes", std::filesystem::file_size(metallib_path)},
@@ -1688,8 +1679,7 @@ Json run_qwen_fixture_integration(const MetalContext &ctx,
   };
 
   ScopedEnv env_disable("OMLX_M5_DISABLE_GDN_CHUNK_NAX", "1");
-  QwenForward seq_fwd(ctx, weights, layers, cfg, 1024, libs, taps, false, true,
-                      false, std::nullopt, false, false, std::nullopt,
+  QwenForward seq_fwd(ctx, weights, layers, cfg, 1024, libs, taps, false, true, std::nullopt, false, false, std::nullopt,
                       LinearNumericPolicy::RowExactPortableV1,
                       SamplingContract::PositionCoupledV1,
                       omlx::m5::AttentionNumericPolicy::RowExactV1);
@@ -1709,12 +1699,12 @@ Json run_qwen_fixture_integration(const MetalContext &ctx,
   ScopedEnv env_enable("OMLX_M5_DISABLE_GDN_CHUNK_NAX", "0");
   ScopedEnv env_force("OMLX_M5_FORCE_GDN_CHUNK_NAX", "1");
   QwenForward chunk_fwd(ctx, weights, layers, cfg, 1024, libs, taps, false,
-                        true, false, std::nullopt, false, false, std::nullopt,
+                        true, std::nullopt, false, false, std::nullopt,
                         LinearNumericPolicy::RowExactPortableV1,
                         SamplingContract::PositionCoupledV1,
                         omlx::m5::AttentionNumericPolicy::RowExactV1);
   QwenForward chunk_teacher(ctx, weights, layers, cfg, 1024, libs, taps, false,
-                            true, false, std::nullopt, false, false,
+                            true, std::nullopt, false, false,
                             std::nullopt,
                             LinearNumericPolicy::RowExactPortableV1,
                             SamplingContract::PositionCoupledV1,
@@ -1806,13 +1796,13 @@ Json run_qwen_fixture_integration(const MetalContext &ctx,
   // 4. Secondary 16-row slot delegated prefill (T=24 -> tb8, T=54 -> tb8, T=73 & T=100 -> chunk64_mega)
   //    MUST match standalone 1024-row solo 0-ULP bit-for-bit!
   QwenForward primary_slot(
-      ctx, weights, layers, cfg, 1024, libs, taps, false, true, false,
+      ctx, weights, layers, cfg, 1024, libs, taps, false, true,
       std::nullopt, false, true, std::nullopt,
       LinearNumericPolicy::RowExactPortableV1,
       SamplingContract::PositionCoupledV1,
       omlx::m5::AttentionNumericPolicy::RowExactV1, false, "bf16", nullptr);
   QwenForward secondary_slot(ctx, weights, layers, cfg, 1024, libs, taps, false,
-                             true, false, std::nullopt, false, true,
+                             true, std::nullopt, false, true,
                              std::nullopt,
                              LinearNumericPolicy::RowExactPortableV1,
                              SamplingContract::PositionCoupledV1,
@@ -1853,11 +1843,8 @@ Json test_qwen_forward_integration(const MetalContext &ctx,
   Json reports = Json::array();
   reports.push_back(run_qwen_fixture_integration(
       ctx, fixtures / "affine", libs, gpu_pipeline_ready, "affine"));
-  {
-    ScopedEnv force_nax("OMLX_M5_FORCE_NAX_APPLE10", "1");
-    reports.push_back(run_qwen_fixture_integration(
-        ctx, fixtures / "mxfp4", libs, gpu_pipeline_ready, "mxfp4"));
-  }
+  reports.push_back(run_qwen_fixture_integration(
+      ctx, fixtures / "mxfp4", libs, gpu_pipeline_ready, "mxfp4"));
   return reports;
 }
 

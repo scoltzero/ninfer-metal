@@ -1355,8 +1355,7 @@ Json test_qwen_forward_and_native_e2e(const MetalContext &ctx,
     GpuSamplingOptions samp{.temperature = 0.0f, .top_k = 1U, .top_p = 1.0f};
 
     QwenForward fwd_bf16(
-        ctx, weights, layers, mx_model.config, 1024U, libs, {}, false, false,
-        false, {}, false, false, {}, LinearNumericPolicy::RowExactPortableV1,
+        ctx, weights, layers, mx_model.config, 1024U, libs, {}, false, false, {}, false, false, {}, LinearNumericPolicy::RowExactPortableV1,
         SamplingContract::LegacyRejectionV1, AttentionNumericPolicy::Legacy,
         true, "bf16", nullptr, false, 0U, nullptr, nullptr,
         QwenPrefillOptions{.linear_mode = PrefillLinearMode::BFloat16});
@@ -1365,8 +1364,7 @@ Json test_qwen_forward_and_native_e2e(const MetalContext &ctx,
     {
       ScopedEnv env_qk("OMLX_M5_W4A4_KEEP_QK_A8", "0");
       QwenForward fwd_a4(
-          ctx, weights, layers, mx_model.config, 1024U, libs, {}, false, false,
-          false, {}, false, false, {}, LinearNumericPolicy::RowExactPortableV1,
+          ctx, weights, layers, mx_model.config, 1024U, libs, {}, false, false, {}, false, false, {}, LinearNumericPolicy::RowExactPortableV1,
           SamplingContract::LegacyRejectionV1, AttentionNumericPolicy::Legacy,
           true, "bf16", nullptr, false, 0U, nullptr, nullptr,
           QwenPrefillOptions{.linear_mode = PrefillLinearMode::W4A4});
@@ -1413,8 +1411,7 @@ Json test_qwen_forward_and_native_e2e(const MetalContext &ctx,
     if (is_apple10) {
       ScopedEnv env_qk("OMLX_M5_W4A4_KEEP_QK_A8", "1");
       QwenForward fwd_hyb(
-          ctx, weights, layers, mx_model.config, 1024U, libs, {}, false, false,
-          false, {}, false, false, {}, LinearNumericPolicy::RowExactPortableV1,
+          ctx, weights, layers, mx_model.config, 1024U, libs, {}, false, false, {}, false, false, {}, LinearNumericPolicy::RowExactPortableV1,
           SamplingContract::LegacyRejectionV1, AttentionNumericPolicy::Legacy,
           false, "bf16", nullptr, false, 0U, nullptr, nullptr,
           QwenPrefillOptions{.linear_mode = PrefillLinearMode::W4A4});
@@ -1446,8 +1443,7 @@ Json test_qwen_forward_and_native_e2e(const MetalContext &ctx,
     if (is_apple10) {
       ScopedEnv env_qk("OMLX_M5_W4A4_KEEP_QK_A8", "0");
       QwenForward fwd_s2(
-          ctx, weights, layers, mx_model.config, 1024U, libs, {}, false, false,
-          false, {}, false, false, {}, LinearNumericPolicy::RowExactPortableV1,
+          ctx, weights, layers, mx_model.config, 1024U, libs, {}, false, false, {}, false, false, {}, LinearNumericPolicy::RowExactPortableV1,
           SamplingContract::LegacyRejectionV1, AttentionNumericPolicy::Legacy,
           false, "affine4_g128", nullptr, true, 0U, nullptr, nullptr,
           QwenPrefillOptions{

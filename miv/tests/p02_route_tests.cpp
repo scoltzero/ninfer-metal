@@ -68,48 +68,35 @@ int main(int argc, char **argv) {
     MaterializedWeightView real_shape;
     real_shape.name = "language_model.lm_head";
     real_shape.format = "oq_affine_q4_g64_bf16_v1";
-    const auto promoted = resolve_linear_route(
-        real_shape, 248320, 5120, 8, "Apple M4", true);
-    const auto not_measured = resolve_linear_route(
-        real_shape, 248320, 5120, 4, "Apple M4", true);
-    const auto future_device = resolve_linear_route(
-        real_shape, 248320, 5120, 8, "Apple M5 Ultra", true);
-    require(promoted.route.matrix && promoted.source == "m4_qualified_shape" &&
-                !not_measured.route.matrix &&
-                not_measured.fallback_reason == "shape_or_width_unqualified" &&
-                !future_device.route.matrix &&
-                future_device.fallback_reason == "device_unqualified",
-            "P02 device/width promotion boundary");
+    DeviceCapability a9_cap;
+    a9_cap.apple_gpu_family = 9U;
+    a9_cap.is_apple10_or_newer = false;
+    DeviceCapability a10_cap;
+    a10_cap.apple_gpu_family = 10U;
+    a10_cap.is_apple10_or_newer = true;
     const QwenLinearRouteOverride real_override{
         real_shape.name, real_shape.format, "matrix", 248320, 5120, 8};
     rejected([&] {
-      (void)resolve_linear_route(real_shape, 248320, 5120, 8,
-                                 "Apple M3", true, real_override);
-    }, "P02 override escaped Apple9+ name gate");
-    rejected([&] {
-      (void)resolve_linear_route(real_shape, 248320, 5120, 8,
-                                 "Apple M3", true, real_override,
-                                 LinearNumericPolicy::Legacy, 8U);
-    }, "P02 override escaped Apple9+ family gate");
+      (void)resolve_linear_route(real_shape, 248320, 5120, 8, a9_cap,
+                                 real_override);
+    }, "P02 override escaped Apple10+ family gate");
     const auto m5_override = resolve_linear_route(
-        real_shape, 248320, 5120, 8, "Apple M5 Ultra", false, real_override,
-        LinearNumericPolicy::Legacy, 10U);
+        real_shape, 248320, 5120, 8, a10_cap, real_override,
+        LinearNumericPolicy::Legacy);
     require(m5_override.route.matrix &&
                 m5_override.source == "diagnostic_exact_override" &&
                 m5_override.override_matched,
-            "P02 M5 Ultra diagnostic override rejected");
+            "P02 Apple10+ diagnostic override rejected");
+    const auto m5_baseline = resolve_linear_route(
+        real_shape, 248320, 5120, 8, a10_cap);
+    require(!m5_baseline.route.matrix && !m5_baseline.route.lane &&
+                m5_baseline.source == "baseline",
+            "P02 baseline route unexpectedly promoted");
 
     const auto root = std::filesystem::path(argv[1]) / "affine";
     const auto config = load_qwen_model_config(root / "source/config.json");
     const auto artifact = ArtifactModel::open(root / "model.omlxm5", true);
     auto context = MetalContext::create();
-    if (context.capabilities().profile.probe.apple_gpu_family < 9) {
-      std::cout << Json({{"schema", "omlx-m5-p02-route-ab-v1"},
-                         {"scope", "Apple9+ end-to-end A/B skipped"},
-                         {"device", context.capabilities().device_name}})
-                        .dump(2) << '\n';
-      return 0;
-    }
     const auto weights = materialize_model(
         artifact, plan_model_materialization(artifact, context), context);
     auto candidate_context = MetalContext::create();
@@ -122,9 +109,9 @@ int main(int argc, char **argv) {
     const QwenLinearRouteOverride override{head, "oq_affine_q4_g64_bf16_v1",
                                             "matrix", 257, 128, 8};
     QwenForward baseline(context, weights, layers, config, 1024, argv[2], taps,
-                         false, false, false);
+                         false, false);
     QwenForward candidate(candidate_context, candidate_weights, layers, config,
-                          1024, argv[2], taps, false, false, false, override);
+                          1024, argv[2], taps, false, false, override);
     const auto old_profile = baseline.inspect_profile(8);
     const auto new_profile = candidate.inspect_profile(8);
     require(old_profile.dispatch_count == new_profile.dispatch_count + 1,
@@ -158,9 +145,7 @@ int main(int argc, char **argv) {
             "P02 width envelope or unmeasured fallback changed");
     const auto metadata = resolve_linear_route(
         weights.parent_view(head), 257, 128, 8,
-        context.capabilities().device_name, false, override,
-        LinearNumericPolicy::Legacy,
-        context.capabilities().profile.probe.apple_gpu_family);
+        context.capabilities().device, override, LinearNumericPolicy::Legacy);
     const auto predicted_grid = linear_grid(metadata.route, override.format,
                                             override.n, override.capacity);
     require(metadata.route.function == selected.function &&
@@ -176,7 +161,7 @@ int main(int argc, char **argv) {
           invalid_context);
       QwenForward unused(invalid_context, invalid_weights, layers, config, 1024,
                          argv[2], taps,
-                         false, false, false, invalid);
+                         false, false, invalid);
     }, "P02 unmatched override accepted");
 
     std::ifstream input(root / "oracle.json");
@@ -215,7 +200,7 @@ int main(int argc, char **argv) {
             "P02 continuation state or logits diverged");
     // The numeric policy is consumed by the real installer, not only a probe.
     QwenForward exact(context, weights, layers, config, 1024, argv[2], taps,
-                      false, false, false, {}, false, false, {},
+                      false, false, {}, false, false, {},
                       LinearNumericPolicy::RowExactPortableV1);
     const auto exact_profile = exact.inspect_profile(8);
     require(exact_profile.numeric_contract_id == "linear_row_exact_portable_v1" &&
@@ -239,9 +224,8 @@ int main(int argc, char **argv) {
     rejected([&] {
       (void)resolve_linear_route(
           weights.parent_view(head), 257, 128, 8,
-          context.capabilities().device_name, true, override,
-          LinearNumericPolicy::RowExactPortableV1,
-          context.capabilities().profile.probe.apple_gpu_family);
+          context.capabilities().device, override,
+          LinearNumericPolicy::RowExactPortableV1);
     }, "P02-TF allowed a legacy matrix override into exact policy");
     std::cout << Json({{"schema", "omlx-m5-p02-route-ab-v1"},
                        {"scope", "two-layer control fixture; exact head T8 A/B, not target-model performance"},

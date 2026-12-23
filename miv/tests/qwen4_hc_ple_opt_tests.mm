@@ -8594,10 +8594,9 @@ void test_external_engram_parity(const std::filesystem::path &metallib_dir,
       }
     }
     require(checked_ple, "expected at least one PLE layer in catalog");
-    const bool apple9 = ctx.capabilities().profile.probe.apple_gpu_family >= 9;
     QwenForward fwd(ctx, weights, catalog, c, 64u, metallib_dir, {}, false,
-                    false, ctx.capabilities().device_name == "Apple M4",
-                    std::nullopt, apple9, false, std::nullopt,
+                    false,
+                    std::nullopt, true, false, std::nullopt,
                     LinearNumericPolicy::RowExactPortableV1,
                     SamplingContract::PositionCoupledV1,
                     AttentionNumericPolicy::RowExactV1, false, "bf16", nullptr,
@@ -8822,11 +8821,9 @@ void test_row_interleaved_parity(const std::filesystem::path &metallib_dir,
       eng_w.emplace(materialize_model(eng, std::move(eng_plan), ctx));
     }
     auto catalog = build_qwen_layer_catalog(art, cfg, 64u, 64u, &eng);
-    const bool apple9 = ctx.capabilities().profile.probe.apple_gpu_family >= 9;
     QwenForward fwd(ctx, weights, catalog, cfg, 64u, metallib_dir, {}, false,
                     check_verify_split,
-                    ctx.capabilities().device_name == "Apple M4",
-                    std::nullopt, apple9, true, std::nullopt,
+                    std::nullopt, true, true, std::nullopt,
                     LinearNumericPolicy::RowExactPortableV1,
                     SamplingContract::PositionCoupledV1,
                     AttentionNumericPolicy::RowExactV1, false, "bf16", nullptr,
@@ -9009,10 +9006,9 @@ void eval_kl_mode(const std::filesystem::path &metallib_dir,
 
     auto catalog = build_qwen_layer_catalog(
         art, cfg, max_ctx, 64u, eng ? &*eng : nullptr);
-    const bool apple9 = ctx.capabilities().profile.probe.apple_gpu_family >= 9;
     QwenForward fwd(ctx, weights, catalog, cfg, max_ctx, metallib_dir, {}, false,
-                    false, ctx.capabilities().device_name == "Apple M4",
-                    std::nullopt, apple9, false, std::nullopt,
+                    false,
+                    std::nullopt, true, false, std::nullopt,
                     LinearNumericPolicy::RowExactPortableV1,
                     SamplingContract::PositionCoupledV1,
                     AttentionNumericPolicy::RowExactV1,

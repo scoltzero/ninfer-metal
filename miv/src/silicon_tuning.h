@@ -108,21 +108,7 @@ resolve_silicon_tuning(const MetalContext &context,
   cfg.gpu_cores = cores;
   cfg.apple_gpu_family = family;
 
-  if (!forced_cores && !dev_cap.is_apple10_or_newer) {
-    cfg.profile_id = "apple-m4-dev";
-    cfg.nominal_bandwidth_gbs = 120.0;
-    cfg.bandwidth_scale_vs_ultra = 0.10;
-    cfg.split_kv_min_context = 8192;
-    cfg.split_kv_partitions = 4;
-    cfg.gdn_tb8_min_tokens = 256;
-    cfg.linear_nax_min_tokens = 0;
-    cfg.linear_split_k_target_slices = 1;
-    cfg.moe_nax_min_tokens = 0;
-    cfg.ane_default_chunk_tokens = 1024;
-    cfg.ane_default_alpha_bf16 = 0.25;
-    cfg.ane_default_alpha_w4a8 = 0.15;
-    cfg.ane_max_alpha = 0.30;
-  } else if (cores >= 72) {
+  if (cores >= 72) {
     cfg.profile_id = "apple-m5-ultra-80gpu";
     cfg.nominal_bandwidth_gbs = 1200.0;
     cfg.bandwidth_scale_vs_ultra = 1.0;

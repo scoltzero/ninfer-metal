@@ -62,7 +62,6 @@ struct Options {
   SamplingSpec sampling;
   bool plan_only = false;
   std::optional<std::string> linear_route_ab;
-  std::optional<std::string> m4_short_routes;
   std::string sampling_contract = "legacy_rejection_v1", spec_backend = "auto";
   std::int32_t draft_tokens=0,max_concurrency=1;
   bool batch_enabled=false,projection_prototype=false;
@@ -157,8 +156,6 @@ Options parse(int argc, char **argv) {
       o.lora_mode = parse_lora_mode(value(), key);
     else if (key == "--linear-route-ab")
       o.linear_route_ab = value();
-    else if (key == "--m4-short-routes")
-      o.m4_short_routes = value();
     else if(key=="--sampling-contract")
       o.sampling_contract=value();
     else if (key == "--spec-backend")o.spec_backend=value();
@@ -359,8 +356,6 @@ int main(int argc, char **argv) {
     if(o.projection_prototype)load.path_overrides["batch_projection_prototype"]="on";
     if (o.linear_route_ab)
       load.path_overrides["linear_route_ab"] = *o.linear_route_ab;
-    if (o.m4_short_routes)
-      load.path_overrides["m4_short_routes"] = *o.m4_short_routes;
     auto engine = Engine::create(load);
     emit({{"event", "ready"},
           {"layer_count", config.num_hidden_layers},

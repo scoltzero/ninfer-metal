@@ -203,7 +203,7 @@ void qwen_restore(const std::filesystem::path &fixtures,
 
     // Cross-slot UMA restore onto secondary slot sharing KvPagePool (zero KV dup).
     QwenForward peer(context, weights, layers, config, 1024, libraries, taps,
-                     false, true, false, std::nullopt, false, true,
+                     false, true, std::nullopt, false, true,
                      std::nullopt, LinearNumericPolicy::Legacy,
                      SamplingContract::LegacyRejectionV1,
                      AttentionNumericPolicy::Legacy, false, "bf16", &program);
@@ -663,16 +663,14 @@ void multiturn_cache_and_slab_invariants(
   std::vector<std::unique_ptr<QwenForward>> slots;
   slots.reserve(4);
   slots.push_back(std::make_unique<QwenForward>(
-      context, weights, layers, config, kMaxCtx, libraries, taps, false, true,
-      false, std::nullopt, false, true, std::nullopt,
+      context, weights, layers, config, kMaxCtx, libraries, taps, false, true, std::nullopt, false, true, std::nullopt,
       LinearNumericPolicy::RowExactPortableV1,
       SamplingContract::PositionCoupledV1, AttentionNumericPolicy::RowExactV1,
       false, "bf16", nullptr, false, 256U));
   slots[0]->bind_execution_identity(exec_id);
   for (std::size_t s = 1; s < 4; ++s) {
     slots.push_back(std::make_unique<QwenForward>(
-        context, weights, layers, config, kMaxCtx, libraries, taps, false, true,
-        false, std::nullopt, false, true, std::nullopt,
+        context, weights, layers, config, kMaxCtx, libraries, taps, false, true, std::nullopt, false, true, std::nullopt,
         LinearNumericPolicy::RowExactPortableV1,
         SamplingContract::PositionCoupledV1, AttentionNumericPolicy::RowExactV1,
         false, "bf16", slots[0].get()));

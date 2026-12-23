@@ -304,11 +304,11 @@ void test_seeded_stochastic_feedback_parity(
     auto weights = materialize_model(art, std::move(mat), ctx);
 
     QwenForward sync_prog(ctx, weights, layers, cfg, 512U, libraries, {}, false,
-                          false, false, std::nullopt, true, false, std::nullopt,
+                          false, std::nullopt, true, false, std::nullopt,
                           LinearNumericPolicy::RowExactPortableV1,
                           SamplingContract::PositionCoupledV1);
     QwenForward async_prog(
-        ctx, weights, layers, cfg, 512U, libraries, {}, false, false, false,
+        ctx, weights, layers, cfg, 512U, libraries, {}, false, false,
         std::nullopt, true, false, std::nullopt,
         LinearNumericPolicy::RowExactPortableV1,
         SamplingContract::PositionCoupledV1);
@@ -464,12 +464,12 @@ void test_overshoot_rollback_kv_gdn_and_l3_prefix(
     }
 
     QwenForward oracle_prog(
-        ctx, weights, layers, cfg, 512U, libraries, {}, false, false, false,
+        ctx, weights, layers, cfg, 512U, libraries, {}, false, false,
         std::nullopt, true, false, std::nullopt,
         LinearNumericPolicy::RowExactPortableV1,
         SamplingContract::PositionCoupledV1);
     QwenForward async_prog(
-        ctx, weights, layers, cfg, 512U, libraries, {}, false, false, false,
+        ctx, weights, layers, cfg, 512U, libraries, {}, false, false,
         std::nullopt, true, false, std::nullopt,
         LinearNumericPolicy::RowExactPortableV1,
         SamplingContract::PositionCoupledV1);

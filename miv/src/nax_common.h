@@ -42,10 +42,6 @@ inline bool nax_library_available(const MetalContext &ctx,
     }
   }
   const auto &dev = ctx.capabilities().device;
-  if (dev.force_nax_apple10_env && !dev.is_apple10_or_newer) {
-    validate_apple10_runtime_device(dev.apple_gpu_family,
-                                    ctx.capabilities().device_name, true);
-  }
   return dev.nax_available &&
          std::filesystem::is_regular_file(libs / metallib_filename);
 }

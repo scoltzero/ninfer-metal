@@ -532,10 +532,10 @@ ma.quantize_source_with_recipe_to_artifact(bf16_dir, recipe, pathlib.Path(sys.ar
     ScopedEnv env_td("OMLX_M5_T_DOMAIN_DISPATCH", "1");
     // Bug #1 check on pre-tiled affine (q3_g64 + q3_g128 + q4_g128) under Legacy policy!
     QwenForward fwd_legacy_u(ctx, w_u, cat_u, cfg_aff, 512, libs, {}, false,
-                             false, false, std::nullopt, false, false,
+                             false, std::nullopt, false, false,
                              std::nullopt, LinearNumericPolicy::Legacy);
     QwenForward fwd_legacy_p(ctx, w_p, cat_p, cfg_aff, 512, libs, {}, false,
-                             false, false, std::nullopt, false, false,
+                             false, std::nullopt, false, false,
                              std::nullopt, LinearNumericPolicy::Legacy);
     for (U32 width : {1U, 8U, 12U, 24U}) {
       fwd_legacy_u.reset();
@@ -556,13 +556,13 @@ ma.quantize_source_with_recipe_to_artifact(bf16_dir, recipe, pathlib.Path(sys.ar
                                     .seed = 42,
                                     .contract = SamplingContract::PositionCoupledV1};
     QwenForward fwd_exact_u(ctx, w_u, cat_u, cfg_aff, 512, libs, {}, false,
-                            false, false, std::nullopt, false, false,
+                            false, std::nullopt, false, false,
                             std::nullopt,
                             LinearNumericPolicy::RowExactPortableV1,
                             SamplingContract::PositionCoupledV1,
                             AttentionNumericPolicy::RowExactV1);
     QwenForward fwd_exact_p(ctx, w_p, cat_p, cfg_aff, 512, libs, {}, false,
-                            false, false, std::nullopt, false, false,
+                            false, std::nullopt, false, false,
                             std::nullopt,
                             LinearNumericPolicy::RowExactPortableV1,
                             SamplingContract::PositionCoupledV1,
@@ -584,10 +584,10 @@ ma.quantize_source_with_recipe_to_artifact(bf16_dir, recipe, pathlib.Path(sys.ar
     const auto cat_mx_u = build_qwen_layer_catalog(art_mx_u, cfg_mx, 512, 64);
     const auto cat_mx_p = build_qwen_layer_catalog(art_mx_p, cfg_mx, 512, 64);
     QwenForward mx_leg_u(ctx, w_mx_u, cat_mx_u, cfg_mx, 512, libs, {}, false,
-                         false, false, std::nullopt, false, false, std::nullopt,
+                         false, std::nullopt, false, false, std::nullopt,
                          LinearNumericPolicy::Legacy);
     QwenForward mx_leg_p(ctx, w_mx_p, cat_mx_p, cfg_mx, 512, libs, {}, false,
-                         false, false, std::nullopt, false, false, std::nullopt,
+                         false, std::nullopt, false, false, std::nullopt,
                          LinearNumericPolicy::Legacy);
     for (U32 width : {1U, 8U, 12U}) {
       mx_leg_u.reset();
@@ -644,18 +644,15 @@ Json test_memory_squeeze_and_packed_batch(
                           .seed = 1234,
                           .contract = SamplingContract::PositionCoupledV1};
 
-  QwenForward slot0(ctx, weights, layers, cfg, 1024, libs, taps, false, true,
-                    false, std::nullopt, false, true, std::nullopt,
+  QwenForward slot0(ctx, weights, layers, cfg, 1024, libs, taps, false, true, std::nullopt, false, true, std::nullopt,
                     LinearNumericPolicy::RowExactPortableV1,
                     SamplingContract::PositionCoupledV1,
                     AttentionNumericPolicy::RowExactV1, false, "bf16", nullptr);
-  QwenForward slot1(ctx, weights, layers, cfg, 1024, libs, taps, false, true,
-                    false, std::nullopt, false, true, std::nullopt,
+  QwenForward slot1(ctx, weights, layers, cfg, 1024, libs, taps, false, true, std::nullopt, false, true, std::nullopt,
                     LinearNumericPolicy::RowExactPortableV1,
                     SamplingContract::PositionCoupledV1,
                     AttentionNumericPolicy::RowExactV1, false, "bf16", &slot0);
-  QwenForward slot2(ctx, weights, layers, cfg, 1024, libs, taps, false, true,
-                    false, std::nullopt, false, true, std::nullopt,
+  QwenForward slot2(ctx, weights, layers, cfg, 1024, libs, taps, false, true, std::nullopt, false, true, std::nullopt,
                     LinearNumericPolicy::RowExactPortableV1,
                     SamplingContract::PositionCoupledV1,
                     AttentionNumericPolicy::RowExactV1, false, "bf16", &slot0);
@@ -663,18 +660,15 @@ Json test_memory_squeeze_and_packed_batch(
               slot0.memory_plan().workspace_rows == 1024U,
           "secondary slot workspace_rows mismatch");
 
-  QwenForward solo0(ctx, weights, layers, cfg, 1024, libs, taps, false, true,
-                    false, std::nullopt, false, true, std::nullopt,
+  QwenForward solo0(ctx, weights, layers, cfg, 1024, libs, taps, false, true, std::nullopt, false, true, std::nullopt,
                     LinearNumericPolicy::RowExactPortableV1,
                     SamplingContract::PositionCoupledV1,
                     AttentionNumericPolicy::RowExactV1);
-  QwenForward solo1(ctx, weights, layers, cfg, 1024, libs, taps, false, true,
-                    false, std::nullopt, false, true, std::nullopt,
+  QwenForward solo1(ctx, weights, layers, cfg, 1024, libs, taps, false, true, std::nullopt, false, true, std::nullopt,
                     LinearNumericPolicy::RowExactPortableV1,
                     SamplingContract::PositionCoupledV1,
                     AttentionNumericPolicy::RowExactV1);
-  QwenForward solo2(ctx, weights, layers, cfg, 1024, libs, taps, false, true,
-                    false, std::nullopt, false, true, std::nullopt,
+  QwenForward solo2(ctx, weights, layers, cfg, 1024, libs, taps, false, true, std::nullopt, false, true, std::nullopt,
                     LinearNumericPolicy::RowExactPortableV1,
                     SamplingContract::PositionCoupledV1,
                     AttentionNumericPolicy::RowExactV1);

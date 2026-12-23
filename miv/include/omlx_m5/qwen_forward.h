@@ -230,7 +230,7 @@ struct QwenMoeRouteOverride {
   std::uint32_t n = 0, k = 0, capacity = 0;
 };
 // Diagnostic A/B on one exact weight and one installed profile. The override
-// is rejected off Apple M4 and cannot silently change another shape or width.
+// requires Apple10+ and cannot silently change another shape or width.
 struct QwenLinearRouteOverride {
   std::string object, format, choice;
   std::uint32_t n = 0, k = 0, capacity = 0;
@@ -462,7 +462,6 @@ public:
               const std::filesystem::path &library_directory,
               std::span<const std::uint32_t> feature_layers = {},
               bool inspect_routes = false, bool speculative = false,
-              bool enable_m4_short_routes = false,
               std::optional<QwenLinearRouteOverride> diagnostic_override = {},
               bool enable_attention_split = false,
               bool enable_batch = false,

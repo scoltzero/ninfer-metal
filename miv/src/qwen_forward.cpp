@@ -822,7 +822,7 @@ public:
   Impl(const MetalContext &context, const MaterializedModel &weights,
        const QwenLayerCatalog &layers, QwenModelConfig config, U32 max_context,
        const std::filesystem::path &libraries, std::span<const U32> taps,
-       bool inspect_routes, bool speculative, bool enable_m4_short_routes,
+       bool inspect_routes, bool speculative,
        std::optional<QwenLinearRouteOverride> diagnostic_override,
        bool enable_attention_split, bool enable_batch,
        std::optional<QwenMoeRouteOverride> moe_override,
@@ -854,8 +854,7 @@ public:
         feature_layers(taps.begin(), taps.end()),
         inspect_routes_enabled(inspect_routes),
         inspect_tensors_workspace(inspect_tensors_workspace),
-        speculative_enabled(speculative),
-        m4_short_routes(enable_m4_short_routes), linear_policy(linear_policy),
+        speculative_enabled(speculative), linear_policy(linear_policy),
         sampling_contract(sampling_contract),
         attention_policy(attention_policy),
         strict_two_pass_attn_(
@@ -879,9 +878,6 @@ public:
         attention_policy != omlx::m5::AttentionNumericPolicy::RowExactV1)
       throw std::invalid_argument("unknown Attention numeric policy");
     if (this->moe_override &&
-        context.capabilities().device.apple_gpu_family < 9)
-      throw std::invalid_argument("MoE A/B override requires Apple GPU family 9+");
-    if (this->moe_override &&
         (this->moe_override->object.empty() ||
          this->moe_override->format.empty() ||
          this->moe_override->layout.empty() || !this->moe_override->n ||
@@ -889,17 +885,10 @@ public:
          (this->moe_override->choice != "grouped" &&
           this->moe_override->choice != "fallback")))
       throw std::invalid_argument("MoE A/B override key/choice invalid");
-    if (this->diagnostic_override &&
-        context.capabilities().device.apple_gpu_family < 9)
-      throw std::invalid_argument(
-          "linear A/B override requires Apple GPU family 9+");
     const auto &c = this->config;
-    if (enable_attention_split &&
-        ((context.capabilities().device.apple_gpu_family < 9 &&
-          attention_policy == omlx::m5::AttentionNumericPolicy::Legacy) ||
-         c.full_attention_layers() == 0))
+    if (enable_attention_split && c.full_attention_layers() == 0)
       throw std::invalid_argument(
-          "split Attention diagnostic requires Apple GPU family 9+ Attention");
+          "split Attention diagnostic requires full-attention layers");
     if (std::string reason; !QwenForward::supports_config(c, &reason))
       throw std::invalid_argument("unsupported Qwen execution geometry: " +
                                   reason);
@@ -4138,9 +4127,8 @@ public:
       }
     }
     auto decision = resolve_linear_route(
-        w, n, k, t, context.capabilities().device_name, m4_short_routes,
-        diagnostic_override, linear_policy,
-        context.capabilities().device.apple_gpu_family);
+        w, n, k, t, context.capabilities().device, diagnostic_override,
+        linear_policy);
     diagnostic_override_matched |= decision.override_matched;
     Ref x_leg = x;
     const bool pretiled_inline_fwht =
@@ -6543,13 +6531,11 @@ public:
       return false;
     }
     auto d_gate = resolve_linear_route(
-        gate_w, n, k, t, context.capabilities().device_name, m4_short_routes,
-        diagnostic_override, linear_policy,
-        context.capabilities().device.apple_gpu_family);
+        gate_w, n, k, t, context.capabilities().device, diagnostic_override,
+        linear_policy);
     auto d_up = resolve_linear_route(
-        up_w, n, k, t, context.capabilities().device_name, m4_short_routes,
-        diagnostic_override, linear_policy,
-        context.capabilities().device.apple_gpu_family);
+        up_w, n, k, t, context.capabilities().device, diagnostic_override,
+        linear_policy);
     if (!d_gate.route.row_exact || !d_up.route.row_exact ||
         d_gate.route.function != d_up.route.function ||
         d_gate.route.bits == 3U ||
@@ -12246,8 +12232,7 @@ public:
              ? ".gdnf2.td"
              : ".gdnf3.td") +
         (t_domain_active() ? "1" : "0") + ".be" +
-        (batch_enabled ? "1" : "0") + ".m4sr" +
-        (m4_short_routes ? "1" : "0") + ".spec" +
+        (batch_enabled ? "1" : "0") + ".spec" +
         (speculative_enabled ? "1" : "0") + ".ir" +
         (inspect_routes_enabled ? "1" : "0") + ".itw" +
         (inspect_tensors_workspace ? "1" : "0") + ".sa" +
@@ -23870,7 +23855,6 @@ public:
   bool inspect_routes_enabled = false;
   bool inspect_tensors_workspace = false;
   bool speculative_enabled = false;
-  bool m4_short_routes = false;
   LinearNumericPolicy linear_policy = LinearNumericPolicy::Legacy;
   SamplingContract sampling_contract = SamplingContract::LegacyRejectionV1;
   omlx::m5::AttentionNumericPolicy attention_policy =
@@ -25920,7 +25904,7 @@ QwenForward::QwenForward(
     const MetalContext &context, const MaterializedModel &weights,
     const QwenLayerCatalog &layers, QwenModelConfig config, U32 max_context,
     const std::filesystem::path &libraries, std::span<const U32> feature_layers,
-    bool inspect_routes, bool speculative, bool enable_m4_short_routes,
+    bool inspect_routes, bool speculative,
     std::optional<QwenLinearRouteOverride> diagnostic_override,
     bool enable_attention_split, bool enable_batch,
     std::optional<QwenMoeRouteOverride> moe_override,
@@ -25935,7 +25919,7 @@ QwenForward::QwenForward(
     const MaterializedModel *engram_weights)
     : impl_(std::make_unique<Impl>(
           context, weights, layers, std::move(config), max_context, libraries,
-          feature_layers, inspect_routes, speculative, enable_m4_short_routes,
+          feature_layers, inspect_routes, speculative,
           std::move(diagnostic_override), enable_attention_split, enable_batch,
           std::move(moe_override), linear_policy, sampling_contract,
           attention_policy, inspect_tensors_workspace, kv_dtype,

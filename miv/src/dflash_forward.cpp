@@ -609,14 +609,14 @@ public:
   Impl(const MetalContext &ctx, const MaterializedModel &w,
        DFlash2ModelConfig c, U32 max, const MaterializedWeightView &emb,
        const MaterializedWeightView &head, const MetalBuffer &features,
-       const std::filesystem::path &directory, bool enable_m4_short_routes,
+       const std::filesystem::path &directory,
        LinearNumericPolicy linear_policy, SamplingContract sampling_contract,
        std::optional<std::filesystem::path> target_rotation_basis_path =
            std::nullopt)
       : context(ctx), weights(w), config(std::move(c)), max_context(max),
         embedding(emb), head(head), features{&features, 0, features.size()},
-        directory(directory), m4_short_routes(enable_m4_short_routes),
-        linear_policy(linear_policy), sampling_contract(sampling_contract) {
+        directory(directory), linear_policy(linear_policy),
+        sampling_contract(sampling_contract) {
     (void)sampling_contract_name(sampling_contract);
     const auto &cfg = config;
     max_w = dflash_wide_tree_enabled(cfg) ? 16U : 8U;
@@ -1265,8 +1265,7 @@ public:
            std::to_string(word(config.epsilon)) + ".th" +
            std::to_string(word(config.rope_theta)) + ".ctx" +
            std::to_string(max_context) + ".gc" + std::to_string(gpu_cores) +
-           ".lsk" + std::to_string(linear_split_k_target_slices) + ".m4sr" +
-           (m4_short_routes ? "1" : "0") + ".bf16nax" +
+           ".lsk" + std::to_string(linear_split_k_target_slices) + ".bf16nax" +
            (bf16_nax_enabled ? "1" : "0") + ".ic" +
            (config.is_causal ? "1" : "0") + ".gas" +
            std::to_string(draft_attn_splits) + ".gas8_" +
@@ -1495,9 +1494,8 @@ public:
       return;
     }
     const auto decision = resolve_linear_route(
-        w, n, k, e.profile.capacity, context.capabilities().device_name,
-        m4_short_routes, {}, linear_policy,
-        context.capabilities().device.apple_gpu_family);
+        w, n, k, e.profile.capacity, context.capabilities().device, {},
+        linear_policy);
     detail::forward::linear(e, w, x, y, n, k, sums_ref, get("zero"),
                             decision.route);
     e.record_weight(w, n, k, decision.route.family, decision.source,
@@ -1523,8 +1521,7 @@ public:
     }
     const U32 t = explicit_t.value_or(e.profile.capacity);
     const auto decision = resolve_linear_route(
-        w, n, k, t, context.capabilities().device_name, m4_short_routes, {},
-        linear_policy, context.capabilities().device.apple_gpu_family);
+        w, n, k, t, context.capabilities().device, {}, linear_policy);
     detail::forward::linear(e, w, x, y, n, k, sums_ref, get("zero"),
                             decision.route, explicit_t);
     e.record_weight(w, n, k, decision.route.family, decision.source,
@@ -1573,9 +1570,8 @@ public:
       return;
     }
     const auto decision = resolve_linear_route(
-        w, n, k, e.profile.capacity, context.capabilities().device_name,
-        m4_short_routes, {}, linear_policy,
-        context.capabilities().device.apple_gpu_family);
+        w, n, k, e.profile.capacity, context.capabilities().device, {},
+        linear_policy);
     Ref x_leg = x;
     const bool pretiled_inline_fwht =
         (w.layout == "mx_nax_tiled_bk128_v1" ||
@@ -2344,8 +2340,7 @@ public:
     if (!did_nax_head) {
       const auto head_route = resolve_linear_route(
           head, config.vocabulary_size, h, e.profile.capacity,
-          context.capabilities().device_name, m4_short_routes, {},
-          linear_policy, context.capabilities().device.apple_gpu_family);
+          context.capabilities().device, {}, linear_policy);
       detail::forward::linear(e, head, head_in, get("logits"),
                               config.vocabulary_size, h, get("sums"),
                               get("zero"), head_route.route);
@@ -3534,8 +3529,7 @@ public:
     if (!did_nax_head) {
       const auto head_route = resolve_linear_route(
           head, config.vocabulary_size, h, total_rows,
-          context.capabilities().device_name, m4_short_routes, {},
-          linear_policy, context.capabilities().device.apple_gpu_family);
+          context.capabilities().device, {}, linear_policy);
       detail::forward::linear(e, head, pb_head_in, pb_get("pb_logits"),
                               config.vocabulary_size, h, sums_ref, get("zero"),
                               head_route.route, total_rows);
@@ -3721,7 +3715,6 @@ public:
   MaterializedWeightView embedding, head;
   Ref features;
   std::filesystem::path directory;
-  bool m4_short_routes = false;
   LinearNumericPolicy linear_policy = LinearNumericPolicy::Legacy;
   SamplingContract sampling_contract = SamplingContract::LegacyRejectionV1;
   U64 keyed_sampling_offset = 0;
@@ -4174,13 +4167,11 @@ DFlashForward::DFlashForward(
     DFlash2ModelConfig config, U32 max_context,
     const MaterializedWeightView &embedding, const MaterializedWeightView &head,
     const MetalBuffer &features, const std::filesystem::path &directory,
-    bool enable_m4_short_routes, LinearNumericPolicy linear_policy,
-    SamplingContract sampling_contract,
+    LinearNumericPolicy linear_policy, SamplingContract sampling_contract,
     std::optional<std::filesystem::path> target_rotation_basis_path)
     : impl_(std::make_unique<Impl>(context, weights, std::move(config),
                                    max_context, embedding, head, features,
-                                   directory, enable_m4_short_routes,
-                                   linear_policy, sampling_contract,
+                                   directory, linear_policy, sampling_contract,
                                    std::move(target_rotation_basis_path))) {}
 DFlashForward::~DFlashForward() = default;
 const DFlash2ModelConfig &DFlashForward::config() const {

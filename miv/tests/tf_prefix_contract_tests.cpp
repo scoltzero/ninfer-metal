@@ -18,8 +18,8 @@ Json continuation(const std::filesystem::path &fixtures,const std::filesystem::p
  auto weights=materialize_model(artifact,plan_model_materialization(artifact,context),context);
  auto reference_weights=materialize_model(artifact,plan_model_materialization(artifact,reference_context),reference_context);
  auto layers=build_qwen_layer_catalog(artifact,config,2048,64);const std::array<U32,2> taps{0,1};
- QwenForward p(context,weights,layers,config,2048,libraries,taps,false,true,false,{},false,false,{},LinearNumericPolicy::RowExactPortableV1,SamplingContract::PositionCoupledV1,AttentionNumericPolicy::RowExactV1);
- QwenForward reference(reference_context,reference_weights,layers,config,2048,libraries,taps,false,true,false,{},false,false,{},LinearNumericPolicy::RowExactPortableV1,SamplingContract::PositionCoupledV1,AttentionNumericPolicy::RowExactV1);
+ QwenForward p(context,weights,layers,config,2048,libraries,taps,false,true, {},false,false,{},LinearNumericPolicy::RowExactPortableV1,SamplingContract::PositionCoupledV1,AttentionNumericPolicy::RowExactV1);
+ QwenForward reference(reference_context,reference_weights,layers,config,2048,libraries,taps,false,true, {},false,false,{},LinearNumericPolicy::RowExactPortableV1,SamplingContract::PositionCoupledV1,AttentionNumericPolicy::RowExactV1);
  p.bind_execution_identity(execution_identity_digest({{"model",execution_artifact_digest(artifact)},{"draft","fixture"},{"chunk",std::string(prefill_chunk_policy_id(SamplingContract::PositionCoupledV1))}}));
  const std::array<U32,3> suffix{37,43,53};U32 cases=0,negatives=0;
  for(U32 width:{1U,63U,64U,65U,127U,128U,129U,1023U,1024U,1025U}){

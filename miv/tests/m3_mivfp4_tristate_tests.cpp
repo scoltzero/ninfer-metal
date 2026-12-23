@@ -832,19 +832,19 @@ void verify_model_tristate_and_zero_ulp(const MetalContext &ctx,
   {
     QwenForward fwd_qmv(
         ctx, weights, catalog, bm.config, 256U, lib_dir, {}, false,
-        /*speculative=*/false, false, std::nullopt, false, false, std::nullopt,
+        /*speculative=*/false, std::nullopt, false, false, std::nullopt,
         LinearNumericPolicy::RowExactPortableV1,
         SamplingContract::PositionCoupledV1, AttentionNumericPolicy::RowExactV1,
         /*inspect_tensors_workspace=*/false);
     QwenForward fwd_spec_t1(
         ctx, weights, catalog, bm.config, 256U, lib_dir, {}, false,
-        /*speculative=*/true, false, std::nullopt, false, false, std::nullopt,
+        /*speculative=*/true, std::nullopt, false, false, std::nullopt,
         LinearNumericPolicy::RowExactPortableV1,
         SamplingContract::PositionCoupledV1, AttentionNumericPolicy::RowExactV1,
         /*inspect_tensors_workspace=*/true);
     QwenForward fwd_spec_verify8(
         ctx, weights, catalog, bm.config, 256U, lib_dir, {}, false,
-        /*speculative=*/true, false, std::nullopt, false, false, std::nullopt,
+        /*speculative=*/true, std::nullopt, false, false, std::nullopt,
         LinearNumericPolicy::RowExactPortableV1,
         SamplingContract::PositionCoupledV1, AttentionNumericPolicy::RowExactV1,
         /*inspect_tensors_workspace=*/true);
@@ -905,12 +905,12 @@ void verify_model_tristate_and_zero_ulp(const MetalContext &ctx,
     // Also exercise B=2 packed batch (`_m2` QMV / `moe9_mivfp4_*_bt` B=2)!
     QwenForward slot0(
         ctx, weights, catalog, bm.config, 256U, lib_dir, {}, false,
-        /*speculative=*/false, false, std::nullopt, false, /*enable_batch=*/true,
+        /*speculative=*/false, std::nullopt, false, /*enable_batch=*/true,
         std::nullopt, LinearNumericPolicy::RowExactPortableV1,
         SamplingContract::PositionCoupledV1, AttentionNumericPolicy::RowExactV1);
     QwenForward slot1(
         ctx, weights, catalog, bm.config, 256U, lib_dir, {}, false,
-        /*speculative=*/false, false, std::nullopt, false, /*enable_batch=*/true,
+        /*speculative=*/false, std::nullopt, false, /*enable_batch=*/true,
         std::nullopt, LinearNumericPolicy::RowExactPortableV1,
         SamplingContract::PositionCoupledV1, AttentionNumericPolicy::RowExactV1,
         false, "bf16", &slot0);
@@ -934,13 +934,13 @@ void verify_model_tristate_and_zero_ulp(const MetalContext &ctx,
     QwenPrefillOptions opts_bf16{.linear_mode = PrefillLinearMode::BFloat16};
     QwenPrefillOptions opts_auto{.linear_mode = PrefillLinearMode::Auto};
     QwenForward fwd_bf16(
-        ctx, weights, catalog, bm.config, 256U, lib_dir, {}, false, false, false,
+        ctx, weights, catalog, bm.config, 256U, lib_dir, {}, false, false,
         std::nullopt, false, false, std::nullopt,
         LinearNumericPolicy::RowExactPortableV1,
         SamplingContract::PositionCoupledV1, AttentionNumericPolicy::RowExactV1,
         false, "bf16", nullptr, true, 0U, nullptr, nullptr, opts_bf16);
     QwenForward fwd_auto_w4a8(
-        ctx, weights, catalog, bm.config, 256U, lib_dir, {}, false, false, false,
+        ctx, weights, catalog, bm.config, 256U, lib_dir, {}, false, false,
         std::nullopt, false, false, std::nullopt,
         LinearNumericPolicy::RowExactPortableV1,
         SamplingContract::PositionCoupledV1, AttentionNumericPolicy::RowExactV1,
@@ -1525,7 +1525,6 @@ void run_m5_ultra_microbenchmarks(const MetalContext &ctx,
 
 int main(int argc, char **argv) {
   try {
-    ::setenv("OMLX_M5_FORCE_NAX_APPLE10", "1", 0);
     const std::filesystem::path lib_dir =
         (argc > 1) ? std::filesystem::path(argv[1])
                    : std::filesystem::current_path() / "build/release/miv/metallib";

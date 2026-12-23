@@ -89,7 +89,9 @@ void test_ar_native(const std::filesystem::path &fixtures,
          "native AR request failed");
   const auto stats = engine->stats();
   expect(stats.backend_kind == "native" && !stats.artifact_id.empty() &&
-             !stats.route_table_id.empty() && stats.actual_t == 1 &&
+             !stats.route_table_id.empty() &&
+             stats.route_table_id.find(":m4-short") == std::string::npos &&
+             stats.actual_t == 1 &&
              stats.actual_m == 1 && stats.actual_k == 0 &&
              stats.kernel_family == "qwen_forward_a16_metal4" &&
              stats.model_execution_kind == "qwen_dense",
@@ -99,19 +101,7 @@ void test_ar_native(const std::filesystem::path &fixtures,
              stats.short_lane_calls == 0,
          "native AR did not execute every layer or read only selected tokens");
 
-  auto legacy_options = ar_options(fixtures, qwen_metallib);
-  legacy_options.path_overrides["m4_short_routes"] = "off";
-  auto legacy = Engine::create(legacy_options);
-  const auto legacy_tokens = emitted(collect(*legacy, legacy->submit(request)));
-  expect(legacy_tokens == first_tokens &&
-             legacy->stats().route_table_id.find(":m4-short-off") !=
-                 std::string::npos,
-         "forced legacy short route changed model output or identity");
-  legacy->shutdown();
-
-  if (omlx::m5::MetalContext::create()
-          .capabilities()
-          .profile.probe.apple_gpu_family >= 9) {
+  {
     auto split_options = ar_options(fixtures, qwen_metallib);
     split_options.path_overrides["attention_split_kv"] = "on";
     auto split = Engine::create(split_options);
@@ -121,16 +111,6 @@ void test_ar_native(const std::filesystem::path &fixtures,
                    "attention-split-diagnostic-") != std::string::npos,
            "P06 actual Engine split profile changed control output/route");
     split->shutdown();
-
-    auto short_on_options = ar_options(fixtures, qwen_metallib);
-    short_on_options.path_overrides["m4_short_routes"] = "on";
-    auto short_on = Engine::create(short_on_options);
-    expect(emitted(collect(*short_on, short_on->submit(request))) ==
-                   first_tokens &&
-               short_on->stats().route_table_id.find(":m4-short-on") !=
-                   std::string::npos,
-           "explicit m4_short_routes=on failed on Apple9+ GPU");
-    short_on->shutdown();
   }
 
   request.stop_token_seqs = {{first_tokens.front()}};
@@ -193,10 +173,7 @@ void test_real_dflash(const std::filesystem::path &fixtures,
          "real DFlash failed: " + first.back().error);
   expect(emitted(first) == baseline,
          "real DFlash greedy continuation differs from AR");
-  const bool gpu_capable = omlx::m5::MetalContext::create()
-                               .capabilities()
-                               .profile.probe.apple_gpu_family >= 9;
-  if (gpu_capable) {
+  {
     auto split_options = options;
     split_options.path_overrides["attention_split_kv"] = "on";
     auto split_engine = Engine::create(split_options);
@@ -225,12 +202,10 @@ void test_real_dflash(const std::filesystem::path &fixtures,
            "P04 K=0..7 request budget changed greedy continuation");
   }
   request.max_new_tokens = 24;
-  expect(stats.route_table_id.find(gpu_capable ? "selector-gpu-"
-                                               : "selector-cpu-pending-target") !=
-                 std::string::npos &&
-             (!gpu_capable ||
-              (stats.spec_host_read_bytes > 0 &&
-               stats.spec_host_read_bytes < stats.spec_rounds * 6000)),
+  expect(stats.route_table_id.find("selector-gpu-") != std::string::npos &&
+             stats.route_table_id.find(":m4-short") == std::string::npos &&
+             stats.spec_host_read_bytes > 0 &&
+             stats.spec_host_read_bytes < stats.spec_rounds * 6000,
          "P03 production selector route/readback mismatch");
   request.stop_token_seqs = {{baseline[4], baseline[5], baseline[6]}};
   auto stopped = collect(*engine, engine->submit(request));
@@ -253,7 +228,7 @@ void test_real_dflash(const std::filesystem::path &fixtures,
   expect(sampled.size() == 24 &&
              emitted(collect(*engine, engine->submit(request))) == sampled,
          "DFlash seeded sampling failed");
-  if (gpu_capable) {
+  {
     auto gpu_fresh = Engine::create(options);
     const auto new_tokens =
         emitted(collect(*gpu_fresh, gpu_fresh->submit(request)));

@@ -45,11 +45,9 @@ void check(const std::filesystem::path &root,
   std::vector<std::unique_ptr<QwenForward>> batch, serial;
   for (int i = 0; i < 8; ++i) {
     batch.push_back(std::make_unique<QwenForward>(
-        context, weights, layers, config, 1024, libs, taps, false, true,
-        false, std::nullopt, split_attention, true));
+        context, weights, layers, config, 1024, libs, taps, false, true, std::nullopt, split_attention, true));
     serial.push_back(std::make_unique<QwenForward>(
-        context, weights, layers, config, 1024, libs, taps, false, true,
-        false, std::nullopt, split_attention));
+        context, weights, layers, config, 1024, libs, taps, false, true, std::nullopt, split_attention));
   }
   const auto installed = context.registry_stats();
   std::vector<std::vector<std::uint32_t>> inputs;
@@ -134,7 +132,7 @@ void check_mive4_mive5_and_mivk_vf1(const std::filesystem::path &root,
 
     QwenForward legacy_a4(
         context, weights, layers, config, 1024, libs, {},
-        /*inspect_routes=*/false, /*speculative=*/false, false, std::nullopt,
+        /*inspect_routes=*/false, /*speculative=*/false, std::nullopt,
         /*enable_attention_split=*/true, false, std::nullopt,
         LinearNumericPolicy::Legacy, SamplingContract::LegacyRejectionV1,
         AttentionNumericPolicy::Legacy, false, "affine4_g128");
@@ -163,26 +161,26 @@ void check_mive4_mive5_and_mivk_vf1(const std::filesystem::path &root,
         .seed = 1,
         .contract = SamplingContract::PositionCoupledV1};
     QwenForward slot0(context, weights, layers, config, 1024, libs, taps, false,
-                      /*speculative=*/true, false, std::nullopt, false,
+                      /*speculative=*/true, std::nullopt, false,
                       /*enable_batch=*/true, std::nullopt,
                       LinearNumericPolicy::RowExactPortableV1,
                       SamplingContract::PositionCoupledV1,
                       AttentionNumericPolicy::RowExactV1);
     QwenForward slot1(context, weights, layers, config, 1024, libs, taps, false,
-                      /*speculative=*/true, false, std::nullopt, false,
+                      /*speculative=*/true, std::nullopt, false,
                       /*enable_batch=*/true, std::nullopt,
                       LinearNumericPolicy::RowExactPortableV1,
                       SamplingContract::PositionCoupledV1,
                       AttentionNumericPolicy::RowExactV1, false, "bf16",
                       &slot0);
     QwenForward solo0(context, weights, layers, config, 1024, libs, taps, false,
-                      /*speculative=*/true, false, std::nullopt, false,
+                      /*speculative=*/true, std::nullopt, false,
                       /*enable_batch=*/true, std::nullopt,
                       LinearNumericPolicy::RowExactPortableV1,
                       SamplingContract::PositionCoupledV1,
                       AttentionNumericPolicy::RowExactV1);
     QwenForward solo1(context, weights, layers, config, 1024, libs, taps, false,
-                      /*speculative=*/true, false, std::nullopt, false,
+                      /*speculative=*/true, std::nullopt, false,
                       /*enable_batch=*/true, std::nullopt,
                       LinearNumericPolicy::RowExactPortableV1,
                       SamplingContract::PositionCoupledV1,
@@ -310,26 +308,26 @@ void check_phase3_engine_regressions(const std::filesystem::path &fixtures,
   // must scatter both logits and target features without overlapping in-place race.
   {
     QwenForward slot0(context, weights, layers, config, 1024, libs, taps, false,
-                      /*speculative=*/true, false, std::nullopt, false,
+                      /*speculative=*/true, std::nullopt, false,
                       /*enable_batch=*/true, std::nullopt,
                       LinearNumericPolicy::RowExactPortableV1,
                       SamplingContract::PositionCoupledV1,
                       AttentionNumericPolicy::RowExactV1);
     QwenForward slot1(context, weights, layers, config, 1024, libs, taps, false,
-                      /*speculative=*/true, false, std::nullopt, false,
+                      /*speculative=*/true, std::nullopt, false,
                       /*enable_batch=*/true, std::nullopt,
                       LinearNumericPolicy::RowExactPortableV1,
                       SamplingContract::PositionCoupledV1,
                       AttentionNumericPolicy::RowExactV1, false, "bf16",
                       &slot0);
     QwenForward solo0(context, weights, layers, config, 1024, libs, taps, false,
-                      /*speculative=*/true, false, std::nullopt, false,
+                      /*speculative=*/true, std::nullopt, false,
                       /*enable_batch=*/true, std::nullopt,
                       LinearNumericPolicy::RowExactPortableV1,
                       SamplingContract::PositionCoupledV1,
                       AttentionNumericPolicy::RowExactV1);
     QwenForward solo1(context, weights, layers, config, 1024, libs, taps, false,
-                      /*speculative=*/true, false, std::nullopt, false,
+                      /*speculative=*/true, std::nullopt, false,
                       /*enable_batch=*/true, std::nullopt,
                       LinearNumericPolicy::RowExactPortableV1,
                       SamplingContract::PositionCoupledV1,
@@ -484,7 +482,7 @@ void check_phase3_engine_regressions(const std::filesystem::path &fixtures,
   // async steps are in flight; drain & invalidate stale handles on reset/restore.
   {
     QwenForward q(context, weights, layers, config, 1024, libs, taps, false,
-                  /*speculative=*/true, false, std::nullopt, true,
+                  /*speculative=*/true, std::nullopt, true,
                   /*enable_batch=*/true, std::nullopt,
                   LinearNumericPolicy::RowExactPortableV1,
                   SamplingContract::PositionCoupledV1,
@@ -564,14 +562,14 @@ void check_phase3_engine_regressions(const std::filesystem::path &fixtures,
   // MIVK-VF-2: RowExactV1 must block non-row-exact flash_nax_prefill / frag48.
   {
     QwenForward exact_off(context, weights, layers, config, 1024, libs, {},
-                          false, true, false, std::nullopt, true, false,
+                          false, true, std::nullopt, true, false,
                           std::nullopt,
                           LinearNumericPolicy::RowExactPortableV1,
                           SamplingContract::PositionCoupledV1,
                           AttentionNumericPolicy::RowExactV1, false, "bf16",
                           nullptr, /*enable_flash_nax_prefill=*/false);
     QwenForward exact_on(context, weights, layers, config, 1024, libs, {},
-                         false, true, false, std::nullopt, true, false,
+                         false, true, std::nullopt, true, false,
                          std::nullopt, LinearNumericPolicy::RowExactPortableV1,
                          SamplingContract::PositionCoupledV1,
                          AttentionNumericPolicy::RowExactV1, false, "bf16",
@@ -617,12 +615,12 @@ void check_phase3_engine_regressions(const std::filesystem::path &fixtures,
     long_cfg.max_position_embeddings = 8192;
     auto long_layers = build_qwen_layer_catalog(artifact, long_cfg, 8192, 64);
     QwenForward sync_q(context, weights, long_layers, long_cfg, 8192, libs, {},
-                       false, false, false, std::nullopt, true, false,
+                       false, false, std::nullopt, true, false,
                        std::nullopt, LinearNumericPolicy::RowExactPortableV1,
                        SamplingContract::PositionCoupledV1,
                        AttentionNumericPolicy::RowExactV1);
     QwenForward async_q(context, weights, long_layers, long_cfg, 8192, libs, {},
-                        false, false, false, std::nullopt, true, false,
+                        false, false, std::nullopt, true, false,
                         std::nullopt, LinearNumericPolicy::RowExactPortableV1,
                         SamplingContract::PositionCoupledV1,
                         AttentionNumericPolicy::RowExactV1);
@@ -717,12 +715,8 @@ int main(int argc, char **argv) {
     check_mive4_mive5_and_mivk_vf1(
         std::filesystem::path(argv[1]) / "affine", argv[2]);
     check_phase3_engine_regressions(argv[1], argv[2]);
-    if (MetalContext::create()
-            .capabilities()
-            .profile.probe.apple_gpu_family >= 9) {
-      check(std::filesystem::path(argv[1]) / "affine", argv[2], false, true);
-      check(std::filesystem::path(argv[1]) / "affine", argv[2], true, true);
-    }
+    check(std::filesystem::path(argv[1]) / "affine", argv[2], false, true);
+    check(std::filesystem::path(argv[1]) / "affine", argv[2], true, true);
     std::cout << "P10 B8 W1..8 logits/state/Replay matched serial\n";
     return 0;
   } catch (const std::exception &error) {

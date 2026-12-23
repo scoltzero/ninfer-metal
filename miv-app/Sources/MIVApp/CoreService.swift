@@ -623,9 +623,15 @@ final class CoreService: ObservableObject {
 
     private static func lastServerErrorDetail(in log: String) -> String? {
         for rawLine in log.split(separator: "\n", omittingEmptySubsequences: true).reversed() {
-            let line = String(rawLine)
+            let line = String(rawLine).trimmingCharacters(in: CharacterSet(charactersIn: "\r"))
             if let range = line.range(of: " - ERROR - ") {
                 let detail = String(line[range.upperBound...]).trimmingCharacters(in: .whitespacesAndNewlines)
+                if !detail.isEmpty {
+                    return detail
+                }
+            }
+            if line.hasPrefix("ninfer-metal-serve: ") {
+                let detail = String(line.dropFirst("ninfer-metal-serve: ".count)).trimmingCharacters(in: .whitespacesAndNewlines)
                 if !detail.isEmpty {
                     return detail
                 }

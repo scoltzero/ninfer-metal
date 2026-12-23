@@ -728,12 +728,7 @@ std::unique_ptr<LoadedModel> load_forward_model(const CliOptions &o,
   const auto attn_policy =
       coupled ? AttentionNumericPolicy::RowExactV1 : AttentionNumericPolicy::Legacy;
   const auto &cap = loaded->context->capabilities();
-  const bool apple9_or_newer = cap.profile.probe.apple_gpu_family >= 9;
-  const bool apple10_nax =
-      (cap.device_name.starts_with("Apple M5") ||
-       cap.profile.probe.apple_gpu_family >= 10) &&
-      cap.profile.probe.runtime_os_major >= 27 &&
-      cap.profile.probe.metal4_compiler && cap.profile.probe.tensor_api;
+  const bool apple10_nax = cap.device.nax_available;
   const bool affine4_kv = (o.kv_dtype == "affine4_g128");
   const bool flash_nax_eligible =
       loaded->config.hidden_size >= 1024 &&
@@ -765,7 +760,7 @@ std::unique_ptr<LoadedModel> load_forward_model(const CliOptions &o,
   loaded->forward = std::make_unique<QwenForward>(
       *loaded->context, *loaded->weights, *loaded->layers, loaded->config,
       max_context, loaded->metallib_dir, o.capture_layers, false, false,
-      cap.device_name == "Apple M4", std::nullopt, apple9_or_newer, false,
+      std::nullopt, cap.device.is_apple10_or_newer, false,
       std::nullopt, lin_policy, loaded->contract, attn_policy, false,
       o.kv_dtype, nullptr, enable_flash_nax_prefill, 0U, nullptr, nullptr,
       pf_opts, loaded->engram_weights ? &*loaded->engram_weights : nullptr);

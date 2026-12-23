@@ -1421,7 +1421,7 @@ int main(int argc, char **argv) {
     };
     DFlashForward draft(context, draft_weights, draft_config, 4096,
                         target.embedding_weight(), target.head_weight(),
-                        test_features, argv[3], false,
+                        test_features, argv[3],
                         row_exact ? LinearNumericPolicy::RowExactPortableV1
                                   : LinearNumericPolicy::Legacy,
                         contract);
@@ -1842,7 +1842,7 @@ int main(int argc, char **argv) {
 
       DFlashForward short_ctx_draft(
           context, draft_weights, draft_config, 2048, target.embedding_weight(),
-          target.head_weight(), test_features, argv[3], false,
+          target.head_weight(), test_features, argv[3],
           row_exact ? LinearNumericPolicy::RowExactPortableV1
                     : LinearNumericPolicy::Legacy,
           position ? SamplingContract::PositionCoupledV1
@@ -1865,7 +1865,7 @@ int main(int argc, char **argv) {
                                           : draft_config.sliding_window + 1;
       DFlashForward short_win_draft(
           context, draft_weights, alt_win_cfg, 4096, target.embedding_weight(),
-          target.head_weight(), test_features, argv[3], false,
+          target.head_weight(), test_features, argv[3],
           row_exact ? LinearNumericPolicy::RowExactPortableV1
                     : LinearNumericPolicy::Legacy,
           position ? SamplingContract::PositionCoupledV1
@@ -1891,7 +1891,7 @@ int main(int argc, char **argv) {
       ScopedEnv pro_cores("OMLX_M5_GPU_CORES", "20");
       DFlashForward pro_draft(
           context, draft_weights, draft_config, 256, target.embedding_weight(),
-          target.head_weight(), test_features, argv[3], false,
+          target.head_weight(), test_features, argv[3],
           row_exact ? LinearNumericPolicy::RowExactPortableV1
                     : LinearNumericPolicy::Legacy,
           position ? SamplingContract::PositionCoupledV1
@@ -1941,7 +1941,7 @@ int main(int argc, char **argv) {
       causal_cfg.is_causal = true;
       DFlashForward causal_draft(
           context, draft_weights, causal_cfg, 256, target.embedding_weight(),
-          target.head_weight(), test_features, argv[3], false,
+          target.head_weight(), test_features, argv[3],
           row_exact ? LinearNumericPolicy::RowExactPortableV1
                     : LinearNumericPolicy::Legacy,
           position ? SamplingContract::PositionCoupledV1
@@ -2138,10 +2138,10 @@ int main(int argc, char **argv) {
         const char *mode_tag =
             (chain_mode == 0) ? "gdy" : ((chain_mode == 1) ? "rej16" : "rej0");
         QwenForward ref_t(context, weights, layers, config, 256, argv[3], taps,
-                          false, true, false, {}, false, false, {}, pol,
+                          false, true, {}, false, false, {}, pol,
                           SamplingContract::PositionCoupledV1);
         QwenForward chn_t(context, weights, layers, config, 256, argv[3], taps,
-                          false, true, false, {}, false, false, {}, pol,
+                          false, true, {}, false, false, {}, pol,
                           SamplingContract::PositionCoupledV1);
         TargetGpuVerifier ref_v(context, ref_t.verification_logits_buffer(),
                                 draft_config.vocabulary_size, argv[3],
@@ -2153,11 +2153,11 @@ int main(int argc, char **argv) {
         c_cfg.is_causal = true;
         DFlashForward ref_d(context, draft_weights, c_cfg, 256,
                             ref_t.embedding_weight(), ref_t.head_weight(),
-                            ref_t.feature_history(), argv[3], false, pol,
+                            ref_t.feature_history(), argv[3], pol,
                             SamplingContract::PositionCoupledV1);
         DFlashForward chn_d(context, draft_weights, c_cfg, 256,
                             chn_t.embedding_weight(), chn_t.head_weight(),
-                            chn_t.feature_history(), argv[3], false, pol,
+                            chn_t.feature_history(), argv[3], pol,
                             SamplingContract::PositionCoupledV1);
 
         const auto df_hb = chn_d.handoff_buffers();
@@ -2722,12 +2722,7 @@ int main(int argc, char **argv) {
       const std::filesystem::path lib_dir(argv[3]);
       const std::filesystem::path nax_lib =
           lib_dir / "omlx_m5_attention_nax_prefill.metallib";
-      const auto &caps = context.capabilities();
-      const bool apple10_nax =
-          (caps.device_name.starts_with("Apple M5") ||
-           caps.profile.probe.apple_gpu_family >= 10) &&
-          caps.profile.probe.runtime_os_major >= 27 &&
-          caps.profile.probe.metal4_compiler && caps.profile.probe.tensor_api;
+      const bool apple10_nax = context.device_capability().nax_available;
       if (apple10_nax && std::filesystem::is_regular_file(nax_lib)) {
         context.register_library(
             {.key = "test.wi92b.dflash_forward",
@@ -2976,12 +2971,7 @@ int main(int argc, char **argv) {
       const std::filesystem::path lib_dir(argv[3]);
       const std::filesystem::path nax_lib =
           lib_dir / "omlx_m5_attention_nax_prefill.metallib";
-      const auto &caps = context.capabilities();
-      const bool apple10_nax =
-          (caps.device_name.starts_with("Apple M5") ||
-           caps.profile.probe.apple_gpu_family >= 10) &&
-          caps.profile.probe.runtime_os_major >= 27 &&
-          caps.profile.probe.metal4_compiler && caps.profile.probe.tensor_api;
+      const bool apple10_nax = context.device_capability().nax_available;
       if (apple10_nax && std::filesystem::is_regular_file(nax_lib)) {
         context.register_library(
             {.key = "test.wi64a.dflash_forward",

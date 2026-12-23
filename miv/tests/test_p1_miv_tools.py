@@ -32,8 +32,6 @@ if str(MIV_TESTS) not in sys.path:
     sys.path.insert(0, str(MIV_TESTS))
 
 import d1_quantization_parity
-import d2_real_layer_parity
-import d2_real_projection_parity
 
 
 def _bf16_bytes(values: np.ndarray) -> bytes:
@@ -791,39 +789,8 @@ def test_tool6_install_script_atomic_symlink_flip_on_macos(tmp_path: Path) -> No
 
 
 # ---------------------------------------------------------------------------
-# TEST-4: d2_real_layer_parity, d2_real_projection_parity, d1_quantization_parity
+# TEST-4: d1_quantization_parity
 # ---------------------------------------------------------------------------
-
-
-@pytest.mark.parametrize(
-    "mod",
-    [d2_real_layer_parity, d2_real_projection_parity],
-)
-def test_tool_test4_d2_parity_catches_scale_error_and_nan(mod) -> None:
-    expected = [0.25, -0.5, 0.75, 1.0]
-    sim, err = mod.verify_parity("ok", list(expected), expected)
-    assert sim == pytest.approx(1.0)
-    assert err == 0.0
-
-    # Global positive scaling preserves cosine == 1.0 but must fail max_abs_tol!
-    scaled = [2.0 * x for x in expected]
-    assert mod.cosine(scaled, expected) == pytest.approx(1.0)
-    with pytest.raises(AssertionError, match="max_abs_error"):
-        mod.verify_parity("scaled", scaled, expected)
-
-    # NaN in actual or expected (both index 0 and non-zero index) must fail.
-    with pytest.raises(AssertionError, match="non-finite"):
-        mod.verify_parity("nan_actual_0", [float("nan"), -0.5, 0.75, 1.0], expected)
-    with pytest.raises(AssertionError, match="non-finite"):
-        mod.verify_parity("nan_actual_mid", [0.25, -0.5, float("nan"), 1.0], expected)
-    with pytest.raises(AssertionError, match="non-finite"):
-        mod.verify_parity("nan_expected", expected, [0.25, float("nan"), 0.75, 1.0])
-    with pytest.raises(AssertionError, match="non-finite"):
-        mod.verify_parity("inf_actual", [0.25, float("inf"), 0.75, 1.0], expected)
-
-    # Length mismatch / empty must fail.
-    with pytest.raises(AssertionError, match="length mismatch"):
-        mod.verify_parity("truncated", expected[:2], expected)
 
 
 def test_tool_test4_d1_quantization_parity_catches_truncation_and_nan() -> None:

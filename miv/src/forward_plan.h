@@ -188,39 +188,6 @@ struct Fnv1a64 {
   }
 };
 
-// M4-only promotions measured on original 27B/35B slices. The owning Program
-// additionally checks the physical device; M5 keeps its existing route until
-// target-hardware qualification.
-inline bool qualified_m4_matrix_t8(const MaterializedWeightView &weight, U32 n,
-                                   U32 k, U32 capacity) {
-  if (capacity != 8)
-    return false;
-  return (weight.format == "oq_affine_q4_g64_bf16_v1" && n == 248320 &&
-          k == 5120) ||
-         (weight.format == "oq_affine_q5_g64_bf16_v1" && n == 5120 &&
-          k == 17408) ||
-         (weight.format == "oq_affine_q5_g128_bf16_v1" && n == 8192 &&
-          k == 2048) ||
-         (weight.format == "oq_affine_q6_g64_bf16_v1" && n == 8192 &&
-          k == 2048) ||
-         (weight.format == "oq_affine_q8_g64_bf16_v1" && n == 248320 &&
-          k == 2048) ||
-         (weight.format == "mxfp4_e2m1_g32_e8m0_v1" && n == 248320 &&
-          (k == 5120 || k == 2048));
-}
-
-inline bool qualified_m4_lane_t1(const MaterializedWeightView &weight, U32 n,
-                                 U32 k, U32 capacity) {
-  if (capacity != 1)
-    return false;
-  return (weight.format == "oq_affine_q4_g64_bf16_v1" && n == 248320 &&
-          k == 5120) ||
-         (weight.format == "oq_affine_q5_g64_bf16_v1" && n == 5120 &&
-          k == 17408) ||
-         (weight.format == "mxfp4_e2m1_g32_e8m0_v1" && n == 248320 &&
-          k == 5120);
-}
-
 struct ForwardStage {
   std::string name;
   U32 location = 0;
@@ -1220,10 +1187,9 @@ inline bool row_exact_routes_compatible(const ForwardLinearSelection &a,
 // Probe candidates outside the qualified table stay in isolated benchmarks.
 inline ForwardLinearDecision resolve_linear_route(
     const MaterializedWeightView &weight, U32 n, U32 k, U32 capacity,
-    std::string_view device_name, bool enable_m4_short_routes,
+    const DeviceCapability &device_cap,
     const std::optional<QwenLinearRouteOverride> &diagnostic_override = {},
-    LinearNumericPolicy numeric_policy = LinearNumericPolicy::Legacy,
-    std::optional<U32> apple_gpu_family = {}) {
+    LinearNumericPolicy numeric_policy = LinearNumericPolicy::Legacy) {
   if (numeric_policy != LinearNumericPolicy::Legacy &&
       numeric_policy != LinearNumericPolicy::RowExactPortableV1)
     throw std::invalid_argument("unknown Linear numeric policy");
@@ -1233,12 +1199,9 @@ inline ForwardLinearDecision resolve_linear_route(
     return {select_row_exact_linear_route(weight.format, n, k, capacity),
             "row_exact_portable_v1", "legacy_short_routes_not_row_exact", false};
   }
-  const bool override_supported =
-      apple_gpu_family ? (*apple_gpu_family >= 9)
-                       : (device_name.starts_with("Apple M4") ||
-                          device_name.starts_with("Apple M5"));
-  if (diagnostic_override && !override_supported)
-    throw std::invalid_argument("linear A/B override requires Apple GPU family 9+");
+  if (diagnostic_override && !device_cap.is_apple10_or_newer)
+    throw std::invalid_argument(
+        "linear A/B override requires Apple GPU family 10+");
   const bool matched =
       diagnostic_override && diagnostic_override->object == weight.name &&
       diagnostic_override->format == weight.format &&
@@ -1256,20 +1219,9 @@ inline ForwardLinearDecision resolve_linear_route(
         choice == "lane" && capacity == 8, choice == "matrix");
     return {std::move(route), "diagnostic_exact_override", {}, true};
   }
-  const bool m4 = device_name == "Apple M4";
-  const bool lane = m4 && enable_m4_short_routes &&
-                    qualified_m4_lane_t1(weight, n, k, capacity);
-  const bool matrix = m4 && enable_m4_short_routes &&
-                      qualified_m4_matrix_t8(weight, n, k, capacity);
   auto route =
-      select_linear_route(weight.format, n, k, capacity, lane, false, matrix);
-  if (lane || matrix)
-    return {std::move(route), "m4_qualified_shape", {}, false};
-  return {std::move(route), "baseline",
-          !m4                       ? "device_unqualified"
-          : !enable_m4_short_routes ? "m4_short_routes_disabled"
-                                    : "shape_or_width_unqualified",
-          false};
+      select_linear_route(weight.format, n, k, capacity, false, false, false);
+  return {std::move(route), "baseline", {}, false};
 }
 
 inline std::string select_grouped_expert_kernel(std::string_view format) {

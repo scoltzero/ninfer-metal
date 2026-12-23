@@ -368,7 +368,8 @@ Json run_h0_suite(const Options &o, const std::filesystem::path &kernel_dir,
   Json nax_sweep = Json::array();
   const bool legacy_nax_smoke_present =
       std::filesystem::is_regular_file(nax_metallib);
-  if (caps.apple_gpu_family >= 9 && legacy_nax_smoke_present) {
+  if (caps.apple_gpu_family >= omlx::m5::kMinSupportedAppleGpuFamily &&
+      legacy_nax_smoke_present) {
     struct NaxShape {
       std::uint32_t m;
       std::uint32_t n;
@@ -1108,11 +1109,10 @@ Json run_model_suite(const Options &o, const std::filesystem::path &kernel_dir) 
       artifact, config, o.max_context, 64,
       ext_engram_artifact ? &*ext_engram_artifact : nullptr);
 
-  const bool split_kv = config.full_attention_layers() > 0 &&
-                        context.capabilities().profile.probe.apple_gpu_family >= 9;
+  const bool split_kv = config.full_attention_layers() > 0;
   QwenForward forward(context, weights, layers, config, o.max_context,
                       kernel_dir, {}, /*inspect_routes=*/false,
-                      /*speculative=*/false, /*enable_m4_short_routes=*/false,
+                      /*speculative=*/false,
                       /*diagnostic_override=*/{},
                       /*enable_attention_split=*/split_kv,
                       /*enable_batch=*/false, /*moe_override=*/{},

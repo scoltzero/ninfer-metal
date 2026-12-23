@@ -118,7 +118,6 @@ public:
                 const MaterializedWeightView &head,
                 const MetalBuffer &target_features,
                 const std::filesystem::path &libraries,
-                bool enable_m4_short_routes = false,
                 LinearNumericPolicy linear_policy = LinearNumericPolicy::Legacy,
                 SamplingContract sampling_contract =
                     SamplingContract::LegacyRejectionV1,

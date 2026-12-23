@@ -77,24 +77,17 @@ struct DeviceCapability {
   bool nax_available = false;
   bool nax_i8_fp8_layout_available = false;
   bool nax_diagnostic_available = false;
-  bool force_nax_apple10_env = false;
 };
-
-// Single centralized reader for OMLX_M5_FORCE_NAX_APPLE10 (removed in Phase 2c).
-[[nodiscard]] bool force_nax_apple10_env_enabled() noexcept;
 
 [[nodiscard]] DeviceCapability
 resolve_device_capability(const MetalCapabilityProbe &probe,
                           std::string_view device_name,
-                          std::uint32_t probed_gpu_cores,
-                          bool force_nax_apple10_env = false) noexcept;
+                          std::uint32_t probed_gpu_cores) noexcept;
 
 // Validates that the physical GPU meets the Apple10+ (Apple M5 series or newer)
-// requirement. Throws std::runtime_error on pre-Apple10 devices (even if
-// OMLX_M5_FORCE_NAX_APPLE10=1 is set).
+// requirement. Throws std::runtime_error on pre-Apple10 devices.
 void validate_apple10_runtime_device(std::uint32_t apple_gpu_family,
-                                     std::string_view device_name,
-                                     bool force_nax_apple10_env = false);
+                                     std::string_view device_name);
 
 [[nodiscard]] MetalCapabilityProfile
 select_metal_capability_profile(MetalCapabilityProbe probe);

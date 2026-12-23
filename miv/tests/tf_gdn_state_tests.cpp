@@ -255,11 +255,11 @@ Json mode(const std::filesystem::path &fixtures,
   auto wb = materialize_model(artifact, plan_model_materialization(artifact, cb), cb);
   auto layers = build_qwen_layer_catalog(artifact, cfg, 2048, 64);
   const std::array<U32, 2> taps{0, 1};
-  QwenForward batch(ca, wa, layers, cfg, 2048, libs, taps, false, true, false,
+  QwenForward batch(ca, wa, layers, cfg, 2048, libs, taps, false, true,
                     {}, false, false, {}, LinearNumericPolicy::RowExactPortableV1,
                     SamplingContract::LegacyRejectionV1,
                     AttentionNumericPolicy::RowExactV1);
-  QwenForward solo(cb, wb, layers, cfg, 2048, libs, taps, false, true, false,
+  QwenForward solo(cb, wb, layers, cfg, 2048, libs, taps, false, true,
                    {}, false, false, {}, LinearNumericPolicy::RowExactPortableV1,
                    SamplingContract::LegacyRejectionV1,
                    AttentionNumericPolicy::RowExactV1);

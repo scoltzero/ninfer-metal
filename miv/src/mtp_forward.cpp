@@ -1542,8 +1542,7 @@ public:
        const MaterializedWeightView &hd_w,
        const MaterializedWeightView &tgt_final_norm,
        const MetalBuffer &tgt_trunk_hidden, float tgt_norm_offset,
-       const std::filesystem::path &libs, bool m4_short,
-       LinearNumericPolicy lin_pol, SamplingContract samp_contract,
+       const std::filesystem::path &libs, LinearNumericPolicy lin_pol, SamplingContract samp_contract,
        std::string_view kv_dtype, const QwenLayerCatalog *tgt_catalog,
        const MaterializedModel *tgt_weights,
        const MetalBuffer *shared_pf_trunk, const Impl *shared_kv_primary,
@@ -1557,7 +1556,7 @@ public:
         delegated_trunk_ref{shared_pf_trunk, 0,
                             shared_pf_trunk ? shared_pf_trunk->size() : 0},
         target_norm_offset(tgt_norm_offset), libraries(libs),
-        m4_short_routes(m4_short), linear_policy(lin_pol),
+        linear_policy(lin_pol),
         sampling_contract(samp_contract),
         kv_format(parse_kv_storage_format(kv_dtype)),
         gpu_cores(nax_estimate_gpu_cores(ctx.capabilities().device_name,
@@ -1857,7 +1856,7 @@ public:
                                            U32(config.head_dim));
     split_attn_ok =
         config.hidden_size >= 1024 &&
-        context.capabilities().device.apple_gpu_family >= 9 &&
+        context.capabilities().device.is_apple10_or_newer &&
         std::filesystem::is_regular_file(
             libraries / "omlx_m5_attention_split_kv.metallib");
 
@@ -3180,8 +3179,7 @@ public:
       return;
     }
     const auto decision = resolve_linear_route(
-        w, n, k, t, context.capabilities().device_name, m4_short_routes, {},
-        linear_policy, context.capabilities().device.apple_gpu_family);
+        w, n, k, t, context.capabilities().device, {}, linear_policy);
     Ref x_leg = x;
     if (w.has_fwht64()) {
       detail::forward::emit_fwht64_bf16(e, x, fwht_scratch, k, explicit_t);
@@ -4368,7 +4366,6 @@ public:
     sig.u64(delegated_trunk_ref.bytes);
     sig.u64(U64(priming_cap));
     sig.u64(U64(gpu_cores));
-    sig.u64(m4_short_routes ? 1ULL : 0ULL);
     sig.u64(bf16_nax_enabled ? 1ULL : 0ULL);
     sig.u64(kl32_enabled ? 1ULL : 0ULL);
     sig.u64(moe_nax_ws.active ? 1ULL : 0ULL);
@@ -5973,7 +5970,6 @@ public:
   Ref local_trunk_ref{}, delegated_trunk_ref{};
   float target_norm_offset = 0.0F;
   std::filesystem::path libraries;
-  bool m4_short_routes = false;
   LinearNumericPolicy linear_policy = LinearNumericPolicy::Legacy;
   SamplingContract sampling_contract = SamplingContract::LegacyRejectionV1;
   KvStorageFormat kv_format = KvStorageFormat::BFloat16;
@@ -6200,7 +6196,7 @@ MtpForward::MtpForward(
     const MaterializedWeightView &embedding, const MaterializedWeightView &head,
     const MaterializedWeightView &target_final_norm,
     const MetalBuffer &target_trunk_hidden, float target_norm_offset,
-    const std::filesystem::path &libraries, bool enable_m4_short_routes,
+    const std::filesystem::path &libraries,
     LinearNumericPolicy linear_policy, SamplingContract sampling_contract,
     std::string_view kv_dtype, const QwenLayerCatalog *target_catalog,
     const MaterializedModel *target_weights,
@@ -6211,7 +6207,7 @@ MtpForward::MtpForward(
     : impl_(std::make_unique<Impl>(
           context, mtp_weights, std::move(config), max_context, embedding, head,
           target_final_norm, target_trunk_hidden, target_norm_offset, libraries,
-          enable_m4_short_routes, linear_policy, sampling_contract, kv_dtype,
+          linear_policy, sampling_contract, kv_dtype,
           target_catalog, target_weights, shared_prefill_trunk,
           shared_kv_primary ? shared_kv_primary->impl_.get() : nullptr,
           shared_kv_pages, std::move(target_rotation_basis_path),
