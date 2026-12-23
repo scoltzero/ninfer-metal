@@ -2627,6 +2627,8 @@ if(OMLX_M5_BUILD_MLX_FIXTURES)
   add_dependencies(omlx_m5_tf_prefix_contract_tests omlx_m5_qwen_forward_resources omlx_m5_qwen_execution_fixture omlx_m5_dflash_execution_fixture)
   add_test(NAME omlx_m5_p08_tf_prefix COMMAND $<TARGET_FILE:omlx_m5_tf_prefix_contract_tests>
     "${CMAKE_CURRENT_BINARY_DIR}/fixtures/qwen-execution" "${CMAKE_CURRENT_BINARY_DIR}/fixtures/dflash-execution" "${OMLX_M5_METAL_OUTPUT_DIR}")
+  # Early TensorFold prototype exhaustive slow test (covered by p08_prefix); target kept for manual runs.
+  set_tests_properties(omlx_m5_p08_tf_prefix PROPERTIES DISABLED TRUE)
 
   add_executable(omlx_m5_tf_coupled_slots_tests tests/tf_coupled_slots_tests.cpp)
   target_include_directories(omlx_m5_tf_coupled_slots_tests PRIVATE ${OMLX_M5_THIRD_PARTY_INCLUDE_DIR})
@@ -2636,6 +2638,8 @@ if(OMLX_M5_BUILD_MLX_FIXTURES)
     "${CMAKE_CURRENT_BINARY_DIR}/fixtures/qwen-execution" "${CMAKE_CURRENT_BINARY_DIR}/fixtures/dflash-execution" "${OMLX_M5_METAL_OUTPUT_DIR}")
   add_test(NAME omlx_m5_p10_tf_native COMMAND $<TARGET_FILE:omlx_m5_tf_coupled_slots_tests>
     "${CMAKE_CURRENT_BINARY_DIR}/fixtures/qwen-execution" "${CMAKE_CURRENT_BINARY_DIR}/fixtures/dflash-execution" "${OMLX_M5_METAL_OUTPUT_DIR}" --batch-prototype)
+  # Early TensorFold prototype exhaustive slow tests (covered by p09_concurrency/p10_batch/qwen4_concurrency/serve_e2e); target kept for manual runs.
+  set_tests_properties(omlx_m5_p09_tf_slots omlx_m5_p10_tf_native PROPERTIES DISABLED TRUE)
 
   add_executable(omlx_m5_tf_batch_projection_tests tests/tf_batch_projection_tests.cpp)
   target_include_directories(omlx_m5_tf_batch_projection_tests PRIVATE ${OMLX_M5_THIRD_PARTY_INCLUDE_DIR})
@@ -2814,6 +2818,8 @@ if(OMLX_M5_BUILD_NAX_METALLIB AND
     endif()
     add_test(NAME omlx_m5_w4a4_nax COMMAND $<TARGET_FILE:omlx_m5_w4a4_nax_tests>
       "${OMLX_M5_METAL_OUTPUT_DIR}")
+    # W4A4 is a falsified/disabled non-production path; target kept for manual runs.
+    set_tests_properties(omlx_m5_w4a4_nax PROPERTIES DISABLED TRUE)
   endif()
   if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/mxfp4_w4a8_ab_microbench.metal" AND
      EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/mxfp4_w4a8_ab_microbench.mm")

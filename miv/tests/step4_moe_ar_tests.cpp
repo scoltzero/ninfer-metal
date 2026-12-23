@@ -202,14 +202,16 @@ Json test_pso_sram_and_moe_schedulers(const MetalContext &ctx,
                   2048, 256);
   (void)check_pso("position_sampling", "omlx_m5_position_argmax_stage1_64tg",
                   256, 256);
+  // Commit 895da65f moved float prob[256] (+1,024 B) into TG SRAM for 0 B spill (SV=0: 3,184 B).
   (void)check_pso("position_sampling", "omlx_m5_position_sample_logits_stage2",
-                  2048, 256);
+                  3584, 256);
   (void)check_pso("position_sampling",
                   "omlx_m5_position_sample_logits_feed_stage2", 512, 256);
-  (void)check_pso("vocab", "omlx_m5_sample_logits_feed", 2048, 256);
+  // Commit 895da65f moved sampling scratch into TG SRAM for 0 B spill (SV=0/SV=1: 2,160 B).
+  (void)check_pso("vocab", "omlx_m5_sample_logits_feed", 2304, 256);
   (void)check_pso("vocab", "omlx_m5_vocab_argmax_stage1_64tg", 256, 256);
-  (void)check_pso("vocab", "omlx_m5_sample_logits_stage2", 2048, 256);
-  (void)check_pso("vocab", "omlx_m5_sample_logits_feed_stage2", 2048, 256);
+  (void)check_pso("vocab", "omlx_m5_sample_logits_stage2", 2304, 256);
+  (void)check_pso("vocab", "omlx_m5_sample_logits_feed_stage2", 2304, 256);
 
   bool moe_nax_checked = false;
   if (std::filesystem::is_regular_file(libs / "omlx_m5_moe_nax.metallib")) {
@@ -351,7 +353,7 @@ Json test_pso_sram_and_moe_schedulers(const MetalContext &ctx,
     (void)check_pso(
         "moe_nax",
         "omlx_m5_moe11_mivfp4_gauss_q4_routed_down_v4_add_r4_mlp4_s4_k10_bt",
-        1200, 128);
+        1280, 128);
     if (std::filesystem::is_regular_file(libs /
                                          "omlx_m5_w4a8_moe_nax.metallib")) {
       for (const char *cb : {"mivfp4_gauss_coloc", "mivfp4_e2m1_coloc"}) {
@@ -1436,6 +1438,7 @@ Json test_async_ar_pipelining(const std::filesystem::path &qwen_fixtures,
   {
     SubmitRequest long_req = greedy_req;
     long_req.max_new_tokens = 96;
+    long_req.sampling.auto_generated_seed = true;
     std::vector<std::int32_t> long_sync;
     {
       ScopedEnv dis("OMLX_M5_DISABLE_ASYNC_AR", "1");
@@ -1445,11 +1448,13 @@ Json test_async_ar_pipelining(const std::filesystem::path &qwen_fixtures,
     }
 
     ScopedEnv en("OMLX_M5_DISABLE_ASYNC_AR", nullptr);
+    ScopedEnv no_lazy("OMLX_M5_DISABLE_Q4_S10_6D_LAZY_SLOTS", "1");
     auto eng = Engine::create(make_opts(primary_contract, 2));
     const auto rid0 = eng->submit(long_req);
     SubmitRequest req1 = greedy_req;
     req1.prompt_tokens = {9, 11, 13, 15, 17, 19}; // distinct short batchable prompt!
     req1.max_new_tokens = 16;
+    req1.sampling.auto_generated_seed = true;
 
     std::uint64_t rid1 = 0;
     bool submitted_req1 = false;
@@ -1797,21 +1802,38 @@ Json test_moe_bm64_and_2048_async_prefill(
 
     SubmitRequest req2080_b = req2080;
     req2080_b.prompt_tokens.back() = (req2080_b.prompt_tokens.back() + 3) % 250;
+    req2080.checkpoint_targets.push_back(PrefixCheckpointTarget{
+        .token_offset = 2048U,
+        .kind = PrefixCheckpointKind::SessionAnchor,
+        .pin = false,
+    });
 
+    auto make_2080_opts = [&](std::uint64_t cache_bytes) {
+      auto o = make_pf_opts(cache_bytes);
+      o.path_overrides["prefill_chunk_size"] = "2048";
+      return o;
+    };
     std::vector<std::int32_t> cold_b, warm_b;
     {
-      auto cold_eng = Engine::create(make_pf_opts(0));
+      auto cold_eng = Engine::create(make_2080_opts(0));
       cold_b = run_single_sync(*cold_eng, req2080_b);
       cold_eng->shutdown();
     }
     {
-      auto cached_eng = Engine::create(make_pf_opts(64ULL << 20));
+      auto cached_eng = Engine::create(make_2080_opts(64ULL << 20));
       (void)run_single_sync(*cached_eng, req2080);
+      const auto restored_before_b = cached_eng->stats().prefix_restored_tokens;
       warm_b = run_single_sync(*cached_eng, req2080_b);
       const auto st = cached_eng->stats();
+      const auto restored_b = st.prefix_restored_tokens - restored_before_b;
       cached_eng->shutdown();
-      require(warm_b == cold_b && st.prefix_restored_tokens == 2048U,
-              "2080 sparse 2048-anchor prefix hit diverged from cold 2048 prefill");
+      require(warm_b == cold_b && restored_b == 2048U,
+              "2080 sparse 2048-anchor prefix hit diverged from cold 2048 prefill (warm_eq_cold=" +
+                  std::to_string(warm_b == cold_b) + ", restored_b=" +
+                  std::to_string(restored_b) + ", restored_total=" +
+                  std::to_string(st.prefix_restored_tokens) + ", cold_len=" +
+                  std::to_string(cold_b.size()) + ", warm_len=" +
+                  std::to_string(warm_b.size()) + ")");
     }
   }
 

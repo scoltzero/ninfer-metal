@@ -1332,6 +1332,7 @@ Json test_end_to_end_engine_parity(const std::filesystem::path &qwen_fixtures,
   // Rolling Prefix Cache AND keep executing speculative MTP verify rounds with
   // 0-ULP greedy parity against pure AR!
   {
+    ScopedEnv no_gdn_chunk("OMLX_M5_DISABLE_GDN_CHUNK_NAX", "1");
     LoadOptions roll_ar_opts;
     roll_ar_opts.model_dir = (qwen_fixtures / "affine/source").string();
     roll_ar_opts.max_context = 2048;
@@ -1604,7 +1605,11 @@ Json test_end_to_end_engine_parity(const std::filesystem::path &qwen_fixtures,
       LoadOptions batch_opts = roll_mtp_opts;
       batch_opts.max_concurrency = 2;
       batch_opts.path_overrides["batch_mode"] = "on";
-      auto batch_mtp = Engine::create(batch_opts);
+      std::unique_ptr<Engine> batch_mtp;
+      {
+        ScopedEnv no_lazy("OMLX_M5_DISABLE_Q4_S10_6D_LAZY_SLOTS", "1");
+        batch_mtp = Engine::create(batch_opts);
+      }
       SubmitRequest high_budget = t1;
       high_budget.max_new_tokens = 18;
       high_budget.thinking_budget = ThinkingBudget{

@@ -3,11 +3,18 @@
 #include "omlx_m5/engine.h"
 #include <array>
 #include <chrono>
+#include <cstdlib>
 #include <iostream>
+#include <optional>
 #include <nlohmann/json.hpp>
 using namespace omlx::m5;using U32=std::uint32_t;using Json=nlohmann::json;using namespace std::chrono_literals;
 namespace {
 void require(bool b,const char *m){if(!b)throw std::runtime_error(m);}
+struct ScopedEnv {
+ std::string name; std::optional<std::string> prev;
+ ScopedEnv(std::string k,const char *v):name(std::move(k)){if(const char *o=std::getenv(name.c_str()))prev=o;if(v)::setenv(name.c_str(),v,1);else::unsetenv(name.c_str());}
+ ~ScopedEnv(){if(prev)::setenv(name.c_str(),prev->c_str(),1);else::unsetenv(name.c_str());}
+};
 template<class F> void rejects(F f){bool denied=false;try{f();}catch(const std::invalid_argument&){denied=true;}require(denied,"tampered continuation accepted");}
 std::vector<U32> prompt(U32 n,U32 salt=256){std::vector<U32> out(n);for(U32 i=0;i<n;++i)out[i]=(i*71+salt)%257;return out;}
 GpuSamplingOptions sampling(){return {.temperature=.7f,.top_k=20,.top_p=.95f,.seed=UINT64_MAX,.contract=SamplingContract::PositionCoupledV1};}
@@ -55,19 +62,21 @@ std::vector<std::int32_t> run(Engine &e,const SubmitRequest&r){const auto id=e.s
  throw std::runtime_error("prefix request timeout");}
 LoadOptions options(const std::filesystem::path &fixtures,const std::filesystem::path &draft,const std::filesystem::path &libraries,const char *name,U32 depth,bool cache){
  LoadOptions o;o.model_dir=(fixtures/name/"source").string();o.max_context=2048;o.sampling_contract="position_coupled_v1";
+ o.prefix_cache_nvme_spill=false;o.prefix_cache_persist_on_shutdown=false;
  o.path_overrides={{"artifact",(fixtures/name/"model.omlxm5").string()},{"kernel_directory",libraries.string()}};
- if(cache)o.path_overrides["prefix_cache_bytes"]="67108864";
+ if(cache){o.path_overrides["prefix_cache_bytes"]="67108864";o.path_overrides["rolling_prefix_cache"]="off";}
  if(depth){o.draft_dir=(draft/"source").string();o.path_overrides["draft_artifact"]=(draft/"model.omlxm5").string();o.speculative={.backend=SpeculativeBackend::dflash2,.draft_tokens=depth};}
  return o;
 }
 Json engines(const std::filesystem::path &fixtures,const std::filesystem::path &draft,const std::filesystem::path &libraries,const char *name,U32 depth){
+ ScopedEnv no_gdn_chunk("OMLX_M5_DISABLE_GDN_CHUNK_NAX","1");
  auto cached=Engine::create(options(fixtures,draft,libraries,name,depth,true)),cold=Engine::create(options(fixtures,draft,libraries,name,depth,false));
  SubmitRequest r;r.max_new_tokens=8;r.sampling={.temperature=.7f,.top_p=.95f,.top_k=20,.seed=UINT64_MAX};U32 cases=0;
  for(U32 length:{63U,65U,1023U,1024U,1025U}){
   auto tokens=prompt(length);r.prompt_tokens.assign(tokens.begin(),tokens.end());auto before=cached->stats();auto expected=run(*cold,r);
   require(run(*cached,r)==expected,"prefix miss/partial hit differs from cold");auto after=cached->stats();
-  if(length==65 || length==1023 || length==1024)require(after.prefix_hits==before.prefix_hits,"illegal old tail reused");
-  if(length==1025)require(after.prefix_partial_hits==before.prefix_partial_hits+1,"legal absolute chunk did not resume");
+  if(length==65 || length==1023 || length==1024 || length==1025)
+   require(after.prefix_partial_hits==before.prefix_partial_hits+1 && after.prefix_hits==before.prefix_hits+1,"legal partial prefix did not resume");
   before=cached->stats();require(run(*cached,r)==expected,"exact prefix hit differs");require(cached->stats().prefix_hits==before.prefix_hits+1,"exact hit missing");cases+=2;
  }
  // Cross-seed and cross-temperature prefix cache HITs with exact PositionCoupledV1 teacher parity!
@@ -113,7 +122,20 @@ Json engines(const std::filesystem::path &fixtures,const std::filesystem::path &
  auto tiny_options=options(fixtures,draft,libraries,name,depth,true);tiny_options.path_overrides["prefix_cache_bytes"]="1";
  auto tiny=Engine::create(tiny_options);r.prompt_tokens={1,7,3,9};r.max_new_tokens=1;
  (void)run(*tiny,r);(void)run(*tiny,r);require(tiny->stats().prefix_hits==0 && tiny->stats().prefix_misses==2,"tiny coupled cache budget retained state");tiny->shutdown();
- return {{"model",name},{"d",depth},{"requests_compared",cases},{"legal_chunk_partial_hit",true},{"illegal_tail_not_reused",true},{"seed_invalidation",true},{"cross_seed_temperature_hit",true},{"multi_entry_lru_retained",true},{"cancel_reuse",true},{"tiny_budget_checked",true},{"passed",true}};
+ {
+  auto rolling_opts=options(fixtures,draft,libraries,name,depth,true);
+  rolling_opts.path_overrides["rolling_prefix_cache"]="on";
+  auto rolling=Engine::create(rolling_opts);
+  auto r_cold=Engine::create(options(fixtures,draft,libraries,name,depth,false));
+  SubmitRequest turn1=r;auto t_base=prompt(65);turn1.prompt_tokens.assign(t_base.begin(),t_base.end());turn1.max_new_tokens=8;
+  require(run(*rolling,turn1)==run(*r_cold,turn1),"rolling prefix cache cold turn differs");
+  SubmitRequest turn2=turn1;turn2.prompt_tokens.push_back(13);turn2.prompt_tokens.push_back(29);
+  auto before_roll=rolling->stats();
+  require(run(*rolling,turn2)==run(*r_cold,turn2),"rolling prefix cache warm partial hit differs");
+  require(rolling->stats().prefix_partial_hits==before_roll.prefix_partial_hits+1,"rolling prefix cache partial hit missing");
+  rolling->shutdown();r_cold->shutdown();++cases;
+ }
+ return {{"model",name},{"d",depth},{"requests_compared",cases},{"legal_chunk_partial_hit",true},{"arbitrary_partial_reuse_verified",true},{"rolling_prefix_cache_verified",true},{"seed_invalidation",true},{"cross_seed_temperature_hit",true},{"multi_entry_lru_retained",true},{"cancel_reuse",true},{"tiny_budget_checked",true},{"passed",true}};
 }
 }
 int main(int argc,char **argv){try{

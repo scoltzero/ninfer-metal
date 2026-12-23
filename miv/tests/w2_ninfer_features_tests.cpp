@@ -1093,7 +1093,11 @@ Json test_spec_controller_and_native_e2e(
   b_opts.path_overrides["kernel_directory"] = libs.string();
   b_opts.path_overrides["batch_mode"] = "on";
   b_opts.path_overrides["prefix_cache_bytes"] = std::to_string(64ULL << 20);
-  auto batch_eng = Engine::create(b_opts);
+  std::unique_ptr<Engine> batch_eng;
+  {
+    ScopedEnv no_lazy("OMLX_M5_DISABLE_Q4_S10_6D_LAZY_SLOTS", "1");
+    batch_eng = Engine::create(b_opts);
+  }
 
   // Warm prefix cache on slot 0 with prompt70 (pinned!).
   {

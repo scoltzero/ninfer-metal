@@ -1193,8 +1193,10 @@ int main(int argc, char **argv) {
           PrefillAttentionMode::ExactNax, false, false, true, true));
       static_cast<void>(run_engine_request(*eng, prompt2080, 4));
       const auto st = eng->stats();
+      // Commit 0917a91f raised kW4A8DefaultMinTokens to 48U, so the 32-tok tail
+      // runs BF16 while both 1024-tok chunks run W4A8 (>= 2048).
       require(st.prefill_linear_mode == "w4a8" && st.prefill_ane_offload &&
-                  st.prefill_w4a8_tokens >= 2080ULL,
+                  st.prefill_w4a8_tokens >= 2048ULL,
               "Engine w4a8+ane_offload 2080-tok telemetry mismatch");
       if (st.prefill_ane_active) {
         require(std::abs(st.prefill_ane_split_alpha - 0.15) < 1e-6 &&

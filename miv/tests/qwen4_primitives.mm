@@ -4,7 +4,9 @@
 #include <algorithm>
 #include <array>
 #include <cmath>
+#include <cstdlib>
 #include <cstring>
+#include <string_view>
 #include <filesystem>
 #include <iostream>
 #include <stdexcept>
@@ -16,6 +18,14 @@ namespace {
 void require(bool ok, const char *message) {
   if (!ok)
     throw std::runtime_error(message);
+}
+
+size_t sv_sram_scale() {
+  const char *sv_env = std::getenv("MTL_SHADER_VALIDATION");
+  return (sv_env != nullptr && sv_env[0] != '\0' &&
+          std::string_view(sv_env) != "0")
+             ? 2u
+             : 1u;
 }
 
 struct MetalTest {
@@ -93,10 +103,11 @@ void test_router(MetalTest &m, const char *qwen, const char *moe) {
       require(std::equal(seen.begin(), seen.end(), order.end() - K),
               "wrong top-10 expert IDs");
     }
+    const size_t sram_scale = sv_sram_scale();
     for (auto bm : {8u, 32u, 64u}) {
       auto fn = [NSString stringWithFormat:@"omlx_m5_moe_bucket_512_bm%u", bm];
       auto b = m.pipeline(moe, fn);
-      require(b.staticThreadgroupMemoryLength <= 10240,
+      require(b.staticThreadgroupMemoryLength <= 10240u * sram_scale,
               "512-expert bucket exceeds 10 KiB");
       uint32_t max_tiles = (t * K + 7) / 8 + E;
       auto experts = m.buffer(max_tiles * 4), valid = m.buffer(max_tiles * 4),
@@ -233,7 +244,7 @@ void test_gdn(MetalTest &m, const char *gdn) {
   std::memcpy(s_opt.contents, s_init.contents, s_init.length);
 
   auto p_tb8 = m.pipeline(gdn, @"omlx_m5_qwen4_gdn_recurrent_tb8");
-  require(p_tb8.staticThreadgroupMemoryLength <= 10240,
+  require(p_tb8.staticThreadgroupMemoryLength <= 10240u * sv_sram_scale(),
           "qwen4_gdn_recurrent_tb8 exceeds 10 KiB SRAM");
   m.dispatch(p, @[ c_ref, a_buf, b_buf, a_log, dt_bias, s_ref, r_ref ],
              gdn_params, MTLSizeMake(32, GV, 1), MTLSizeMake(32, 1, 1));
@@ -604,7 +615,7 @@ void test_qsa_rope_and_yarn(MetalTest &m, const char *qwen) {
   // Verify GQA shared-KV qwen4_sparse_attention across 16 query heads / 2 KV heads.
   constexpr uint32_t QH = 16, KVH = 2, HD = 256, TOK = 2, PAGE = 16, CSTART = 65;
   auto p_qsa = m.pipeline(qwen, @"qwen4_sparse_attention");
-  require(p_qsa.staticThreadgroupMemoryLength <= 4096,
+  require(p_qsa.staticThreadgroupMemoryLength <= 4096u * sv_sram_scale(),
           "qwen4_sparse_attention exceeded 4 KiB TG SRAM");
   auto q_att = m.buffer(TOK * QH * HD * 2),
        g_att = m.buffer(TOK * QH * HD * 2),
@@ -863,7 +874,7 @@ void test_moe11_and_moe9_top10(MetalTest &m, const char *qwen, const char *moe) 
 
     auto p_r4 = m.pipeline(moe, @"omlx_m5_moe9_mivfp4_gauss_down_v2_r4_bt");
     auto p_r2 = m.pipeline(moe, @"omlx_m5_moe9_mivfp4_gauss_down_v2_r2_bt");
-    require(p_r2.staticThreadgroupMemoryLength <= 16384u,
+    require(p_r2.staticThreadgroupMemoryLength <= 16384u * sv_sram_scale(),
             "down_v2_r2_bt exceeded 16 KiB TG SRAM");
     const uint32_t flags = 4u | 8u | 16u; // routed_fwht | shared_fwht | qwen4_round
     const std::array<uint32_t, 9> dp{df, dh, df, df, 1u, de, dk, flags, 1u};

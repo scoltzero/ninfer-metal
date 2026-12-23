@@ -26,6 +26,24 @@ namespace {
 void require(bool value, const char *message) {
   if (!value) throw std::runtime_error(message);
 }
+struct ScopedEnv {
+  std::string name;
+  std::optional<std::string> previous;
+  ScopedEnv(std::string key, const char *value) : name(std::move(key)) {
+    if (const char *old = std::getenv(name.c_str()))
+      previous = std::string(old);
+    if (value != nullptr)
+      ::setenv(name.c_str(), value, 1);
+    else
+      ::unsetenv(name.c_str());
+  }
+  ~ScopedEnv() {
+    if (previous.has_value())
+      ::setenv(name.c_str(), previous->c_str(), 1);
+    else
+      ::unsetenv(name.c_str());
+  }
+};
 std::vector<std::uint32_t> prompt(std::size_t count, std::size_t salt = 256) {
   std::vector<std::uint32_t> tokens(count);
   for (std::size_t i = 0; i < count; ++i)
@@ -533,6 +551,7 @@ void engine_restore(const std::filesystem::path &fixtures,
   // share physical KV pages via cross-slot UMA CoW, run packed batch, match
   // cold oracle, and skip redundant warm tail saves before token 1.
   {
+    ScopedEnv no_lazy("OMLX_M5_DISABLE_Q4_S10_6D_LAZY_SLOTS", "1");
     auto b4_opts = options(fixtures, libraries, true);
     b4_opts.max_concurrency = 4;
     b4_opts.path_overrides["batch_mode"] = "on";
@@ -603,6 +622,90 @@ void engine_restore(const std::filesystem::path &fixtures,
             "P08 Dim E B=4 CoW unexpectedly saved unpinned warm unique tail");
     b4_eng->shutdown();
     b4_cold->shutdown();
+  }
+
+  // Deterministic regression test for #68: when a peer AR decode slot finishes
+  // inside prepare_batch_row() on the same advance_batch() tick as a sibling
+  // with a 9..64-token prefill tail, pending.size() drops to 1 and must NOT
+  // fall into prepare_gpu_batch() (which rejects >8 tokens).
+  {
+    ScopedEnv no_lazy("OMLX_M5_DISABLE_Q4_S10_6D_LAZY_SLOTS", "1");
+    auto reg_opts = options(fixtures, libraries, true);
+    reg_opts.max_concurrency = 2;
+    reg_opts.path_overrides["batch_mode"] = "on";
+    detail::NativeBackend backend(reg_opts);
+    backend.bind_owner(std::this_thread::get_id());
+    auto cold = Engine::create(options(fixtures, libraries, false));
+
+    const auto shared = prompt(512, 173);
+    SubmitRequest seed;
+    seed.prompt_tokens.assign(shared.begin(), shared.end());
+    seed.max_new_tokens = 2;
+    seed.pin_prefix = true;
+    {
+      auto seed_task = backend.start(
+          seed, std::make_shared<std::atomic<bool>>(false),
+          [](std::vector<std::int32_t>) {});
+      while (!seed_task->advance()) {
+      }
+      seed_task.reset();
+    }
+
+    SubmitRequest slot0_req;
+    slot0_req.prompt_tokens.assign(shared.begin(), shared.end());
+    for (auto t : prompt(2, 1401))
+      slot0_req.prompt_tokens.push_back(std::int32_t(t));
+    slot0_req.max_new_tokens = 2;
+    slot0_req.pin_prefix = false;
+
+    SubmitRequest slot1_req;
+    slot1_req.prompt_tokens.assign(shared.begin(), shared.end());
+    for (auto t : prompt(16, 1501))
+      slot1_req.prompt_tokens.push_back(std::int32_t(t));
+    slot1_req.max_new_tokens = 4;
+    slot1_req.pin_prefix = false;
+    const auto slot1_oracle = run(*cold, slot1_req);
+
+    std::vector<std::int32_t> slot0_out;
+    std::vector<std::int32_t> slot1_out;
+    auto slot0_task = backend.start(
+        slot0_req, std::make_shared<std::atomic<bool>>(false),
+        [&](std::vector<std::int32_t> c) {
+          slot0_out.insert(slot0_out.end(), c.begin(), c.end());
+        });
+    // Drive slot 0 until 1 token is emitted so its next prepare_batch_row() finishes.
+    for (int step = 0; step < 8 && slot0_out.empty(); ++step) {
+      auto done = slot0_task->advance();
+      require(!done.has_value(),
+              "P08 #68 regression slot0 finished before reaching final AR step");
+    }
+    require(slot0_out.size() == 1U,
+            "P08 #68 regression slot0 did not emit first token");
+
+    auto slot1_task = backend.start(
+        slot1_req, std::make_shared<std::atomic<bool>>(false),
+        [&](std::vector<std::int32_t> c) {
+          slot1_out.insert(slot1_out.end(), c.begin(), c.end());
+        });
+
+    const std::array<detail::BackendTask *, 2> lanes{slot0_task.get(),
+                                                     slot1_task.get()};
+    const auto batch_out = backend.advance_batch(lanes);
+    require(batch_out[0].has_value() &&
+                batch_out[0]->kind == EventKind::finished,
+            "P08 #68 regression slot0 did not finish on shared tick");
+    require(!batch_out[1].has_value() ||
+                batch_out[1]->kind != EventKind::failed,
+            "P08 #68 regression sibling >8-tok prefill tail failed when peer finished");
+    std::optional<detail::ExecutionResult> slot1_done = batch_out[1];
+    while (!slot1_done.has_value()) {
+      slot1_done = slot1_task->advance();
+    }
+    require(slot1_done->kind == EventKind::finished,
+            "P08 #68 regression slot1 did not finish cleanly");
+    require(slot1_out == slot1_oracle,
+            "P08 #68 regression slot1 output diverged from cold oracle");
+    cold->shutdown();
   }
 
   auto draft_options = options(fixtures, libraries, true);
@@ -1133,6 +1236,7 @@ void multiturn_engine_tests(const std::filesystem::path &fixtures,
   //     System Prompt (crossing 1024 on Wave 4 so packed prefill boundary fix
   //     is exercised end-to-end for BOTH AR and DFlash2!).
   for (bool b4_dflash : {false, true}) {
+    ScopedEnv no_lazy("OMLX_M5_DISABLE_Q4_S10_6D_LAZY_SLOTS", "1");
     auto b4 = Engine::create(make_opts(true, true, b4_dflash, 4));
     auto b4_cold = Engine::create(make_opts(false, false, b4_dflash, 1));
 
@@ -1259,6 +1363,7 @@ void regression_mivr1_and_mivr2(const std::filesystem::path &fixtures,
   // and LegacyRejectionV1 sampling must pass width=1 to NativeBatchSampler and
   // save the exact sampled token without poisoning SharedPrefixCache.
   {
+    ScopedEnv no_lazy("OMLX_M5_DISABLE_Q4_S10_6D_LAZY_SLOTS", "1");
     auto b4_opts = options(fixtures, libraries, true);
     b4_opts.max_concurrency = 4;
     b4_opts.path_overrides["batch_mode"] = "on";
@@ -2326,6 +2431,7 @@ void test_stage6b_inflight_prefix_share(
 
     // Concurrent cold-start launch: producer computes 1024 once, siblings fork mount.
     {
+      ScopedEnv no_lazy("OMLX_M5_DISABLE_Q4_S10_6D_LAZY_SLOTS", "1");
       auto eng = Engine::create(opts);
       std::vector<std::uint64_t> ids;
       for (std::size_t i = 0; i < 3; ++i) {

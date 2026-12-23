@@ -2121,6 +2121,26 @@ def test_p3_packer_hc_fwht64_eligibility_and_colocated_plane_specs() -> None:
         assert np.array_equal(du_m, u_m)
 
 
+def _verify_miv_dir_artifacts(
+    model_dir: Path, *, use_read_artifact: bool = False
+) -> tuple[dict[str, tuple[dict[str, Any], dict[str, Any]]], dict[str, dict[str, Any]], dict[str, Path]]:
+    """Verify `model.miv` plus optional `mtp.miv`/`engram.miv` and merge their objects."""
+    reader = m5_artifact.read_artifact if use_read_artifact else m5_artifact.verify_artifact
+    artifacts: dict[str, tuple[dict[str, Any], dict[str, Any]]] = {}
+    merged_objs: dict[str, dict[str, Any]] = {}
+    owners: dict[str, Path] = {}
+    for fname in ("model.miv", "mtp.miv", "engram.miv"):
+        fpath = model_dir / fname
+        if fname == "model.miv" or fpath.is_file():
+            summary, manifest = reader(fpath, verify_payload=True)
+            artifacts[fname] = (summary, manifest)
+            for obj in manifest["objects"]:
+                name = str(obj["name"])
+                merged_objs[name] = obj
+                owners[name] = fpath
+    return artifacts, merged_objs, owners
+
+
 def test_p3_encoder_quantize_qwen4_hc_optin_preserves_default_and_inject_q8(
     tmp_path: Path,
 ) -> None:
@@ -2142,8 +2162,8 @@ def test_p3_encoder_quantize_qwen4_hc_optin_preserves_default_and_inject_q8(
         nax_pretile=True,
         jobs=1,
     )
-    _, man_v1 = m5_artifact.verify_artifact(out_v1 / "model.miv", verify_payload=True)
-    for obj in man_v1["objects"]:
+    _, v1_objs, _ = _verify_miv_dir_artifacts(out_v1)
+    for obj in v1_objs.values():
         use = m5_artifact.infer_weight_use(obj["name"])
         if use in ("qwen4_hc_down", "qwen4_hc_up", "qwen4_hc_inject"):
             assert obj["format"] == "oq_affine_q8_g64_bf16_v1"
@@ -2176,10 +2196,11 @@ def test_p3_encoder_quantize_qwen4_hc_optin_preserves_default_and_inject_q8(
         keep_mtp_hc_q8=False,
         jobs=1,
     )
-    _, man_hc = m5_artifact.verify_artifact(out_hc / "model.miv", verify_payload=True)
+    hc_arts, hc_objs, _ = _verify_miv_dir_artifacts(out_hc)
+    assert "mtp.miv" in hc_arts
     hc_down_up_count = 0
     hc_inject_count = 0
-    for obj in man_hc["objects"]:
+    for obj in hc_objs.values():
         use = m5_artifact.infer_weight_use(obj["name"])
         if use in ("qwen4_hc_down", "qwen4_hc_up"):
             hc_down_up_count += 1
@@ -2192,8 +2213,11 @@ def test_p3_encoder_quantize_qwen4_hc_optin_preserves_default_and_inject_q8(
             assert obj.get("input_transform", "none") == "none"
     assert hc_down_up_count == 16  # 2 trunk layers * 4 + final_hc * 2 + mtp L0 * 4 + mtp_hc * 2
     assert hc_inject_count == 6
-    assert "qwen4_hc_down" in man_hc["format_features"]["fwht64_targets"]
-    assert "qwen4_hc_up" in man_hc["format_features"]["fwht64_targets"]
+    all_fwht_targets: set[str] = set()
+    for _, man in hc_arts.values():
+        all_fwht_targets.update(man.get("format_features", {}).get("fwht64_targets", ()))
+    assert "qwen4_hc_down" in all_fwht_targets
+    assert "qwen4_hc_up" in all_fwht_targets
 
 
 def test_p3_encoder_qwen4_default_single_pass_recipe_dry_run_snr_fallback_and_v1_compat(
@@ -2239,19 +2263,46 @@ def test_p3_encoder_qwen4_default_single_pass_recipe_dry_run_snr_fallback_and_v1
         preserve_mtp=True,
         jobs=2,
     )
-    summary_p3, man_p3 = m5_artifact.verify_artifact(out_p3 / "model.miv", verify_payload=True)
+    p3_arts, objs_p3, p3_owners = _verify_miv_dir_artifacts(out_p3)
+    _, man_p3 = p3_arts["model.miv"]
     p2 = dry_plan["pass2_artifact"]
-    assert len(man_p3["objects"]) == p2["object_count"]
-    assert len(man_p3["bindings"]) == p2["binding_count"]
-    assert summary_p3["payload_bytes"] == p2["base_payload_bytes"]
-    assert rep_p3["format_counts"] == p2["format_histogram"]
-    assert rep_p3["layout_counts"] == p2["layout_histogram"]
+    ple_meta_suffixes = (
+        ".ple.ple_embedding.layer_multipliers",
+        ".ple.ple_embedding.ngram_heads_offsets",
+        ".ple.ple_embedding.ngram_heads_vocab_sizes",
+        ".ple.ple_embedding.ngram_embedding.weight_scale",
+    )
+    model_obj_names = {str(o["name"]) for o in man_p3["objects"]}
+    engram_dup_bytes = 0
+    if "engram.miv" in p3_arts:
+        engram_man = p3_arts["engram.miv"][1]
+        overlap = {str(o["name"]) for o in engram_man["objects"]} & model_obj_names
+        assert all(n.endswith(ple_meta_suffixes) for n in overlap), (
+            f"unexpected model/engram object overlap: {sorted(overlap)}"
+        )
+        engram_dup_bytes = sum(
+            int(o["object_bytes"])
+            for o in engram_man["objects"]
+            if str(o["name"]) in overlap
+        )
+    assert len(objs_p3) == p2["object_count"]
+    assert sum(len(m["bindings"]) for _, m in p3_arts.values()) == p2["binding_count"]
+    comp_counts = p2["component_object_counts"]
+    assert len(p3_arts["mtp.miv"][1]["objects"]) == comp_counts["mtp"]
+    total_dedup_payload = sum(int(s["payload_bytes"]) for s, _ in p3_arts.values()) - engram_dup_bytes
+    assert abs(total_dedup_payload - int(p2["base_payload_bytes"])) <= 256 * len(p3_arts)
+    p3_fmt_hist: dict[str, int] = {}
+    p3_lay_hist: dict[str, int] = {}
+    for o in objs_p3.values():
+        p3_fmt_hist[str(o["format"])] = p3_fmt_hist.get(str(o["format"]), 0) + 1
+        p3_lay_hist[str(o["layout"])] = p3_lay_hist.get(str(o["layout"]), 0) + 1
+    assert p3_fmt_hist == p2["format_histogram"]
+    assert p3_lay_hist == p2["layout_histogram"]
     assert rep_p3["colocated_moe_pairs"] == 3
     assert rep_p3["hc_snr_fallbacks"] == []
     assert man_p3["format_features"]["colocated_moe_gate_up"] is True
     assert man_p3["format_features"]["qwen4_hc_quant"] == "mivfp4_fwht64"
 
-    objs_p3 = {o["name"]: o for o in man_p3["objects"]}
     trunk_hc_mivfp4 = 0
     mtp_hc_q8 = 0
     inject_q8 = 0
@@ -2330,26 +2381,34 @@ def test_p3_encoder_qwen4_default_single_pass_recipe_dry_run_snr_fallback_and_v1
         colocate_moe_gate_up=False,
         jobs=1,
     )
-    _, man_v1 = m5_artifact.verify_artifact(out_v1 / "model.miv", verify_payload=True)
+    v1_arts, objs_v1, v1_owners = _verify_miv_dir_artifacts(out_v1)
+    _, man_v1 = v1_arts["model.miv"]
     assert not man_v1["format_features"].get("colocated_moe_gate_up", False)
-    objs_v1 = {o["name"]: o for o in man_v1["objects"]}
     for g_name, u_name in expected_pairs:
         assert objs_v1[g_name]["layout"] == "mivfp4_expert_nax_lane_g64_v2"
         assert objs_v1[u_name]["layout"] == "mivfp4_expert_nax_lane_g64_v2"
+        g_p3_path = p3_owners[g_name]
+        u_p3_path = p3_owners[u_name]
+        g_v1_path = v1_owners[g_name]
+        u_v1_path = v1_owners[u_name]
+        g_p3_man = p3_arts[g_p3_path.name][1]
+        u_p3_man = p3_arts[u_p3_path.name][1]
+        g_v1_man = v1_arts[g_v1_path.name][1]
+        u_v1_man = v1_arts[u_v1_path.name][1]
         num_e, n_rows, _ = objs_p3[g_name]["shape"]
         pk = int(objs_p3[g_name]["padded_k"])
         for e_idx in (0, num_e - 1):
             for r_in_e in (0, n_rows - 1):
                 row = e_idx * n_rows + r_in_e
                 assert m5_artifact.decode_artifact_row(
-                    out_p3 / "model.miv", man_p3, g_name, row, 0, pk
+                    g_p3_path, g_p3_man, g_name, row, 0, pk
                 ) == m5_artifact.decode_artifact_row(
-                    out_v1 / "model.miv", man_v1, g_name, row, 0, pk
+                    g_v1_path, g_v1_man, g_name, row, 0, pk
                 )
                 assert m5_artifact.decode_artifact_row(
-                    out_p3 / "model.miv", man_p3, u_name, row, 0, pk
+                    u_p3_path, u_p3_man, u_name, row, 0, pk
                 ) == m5_artifact.decode_artifact_row(
-                    out_v1 / "model.miv", man_v1, u_name, row, 0, pk
+                    u_v1_path, u_v1_man, u_name, row, 0, pk
                 )
 
     # 4) Coupled-pair HC SNR fallback (< 18.0 dB): when either down or up in an
@@ -2508,10 +2567,10 @@ def test_p3_repack_qwen4_mini_trunk_mtp_roundtrip_coloc_and_auto_q8_guard(
     )
     # Add a synthetic miv_rotation_basis.safetensors to verify sidecar copying
     (src_miv_dir / "miv_rotation_basis.safetensors").write_bytes(b"SYNTHETIC_BASIS_STUB")
-    src_summary, src_manifest = m5_artifact.read_artifact(
-        src_miv_dir / "model.miv", verify_payload=True
+    src_arts, src_objs, src_owners = _verify_miv_dir_artifacts(
+        src_miv_dir, use_read_artifact=True
     )
-    src_objs = {o["name"]: o for o in src_manifest["objects"]}
+    assert "mtp.miv" in src_arts
 
     # Optional calibration cache testing --calib-dir activation & Hessian ingestion
     calib_dir = tmp_path / "calib_cache"
@@ -2564,8 +2623,11 @@ def test_p3_repack_qwen4_mini_trunk_mtp_roundtrip_coloc_and_auto_q8_guard(
         verify_output=True,
     )
     out_miv = out_p3_dir / "model.miv"
-    out_summary, out_manifest = m5_artifact.read_artifact(out_miv, verify_payload=True)
-    out_objs = {o["name"]: o for o in out_manifest["objects"]}
+    out_arts, out_objs, out_owners = _verify_miv_dir_artifacts(
+        out_p3_dir, use_read_artifact=True
+    )
+    out_summary, out_manifest = out_arts["model.miv"]
+    assert "mtp.miv" in out_arts
 
     # (c) Manifest CRC32, sidecars, and quantization report checks
     assert report["options"]["keep_mtp_hc_q8"] is True
@@ -2661,65 +2723,71 @@ def test_p3_repack_qwen4_mini_trunk_mtp_roundtrip_coloc_and_auto_q8_guard(
             "mtp.layers.0.mlp.switch_mlp.up_proj",
         ),
     ]
-    src_pay_off = int(src_summary["payload_offset"])
-    out_pay_off = int(out_summary["payload_offset"])
-    with (src_miv_dir / "model.miv").open("rb") as sf, out_miv.open("rb") as of:
-        for g_name, u_name in expected_moe_pairs:
-            g_out = out_objs[g_name]
-            u_out = out_objs[u_name]
-            g_src = src_objs[g_name]
-            u_src = src_objs[u_name]
+    for g_name, u_name in expected_moe_pairs:
+        g_out = out_objs[g_name]
+        u_out = out_objs[u_name]
+        g_src = src_objs[g_name]
+        u_src = src_objs[u_name]
+        g_src_path, g_src_man = src_owners[g_name], src_arts[src_owners[g_name].name][1]
+        u_src_path, u_src_man = src_owners[u_name], src_arts[src_owners[u_name].name][1]
+        g_out_path, g_out_man = out_owners[g_name], out_arts[out_owners[g_name].name][1]
+        u_out_path, u_out_man = out_owners[u_name], out_arts[out_owners[u_name].name][1]
+        g_src_pay_off = int(src_arts[g_src_path.name][0]["payload_offset"])
+        u_src_pay_off = int(src_arts[u_src_path.name][0]["payload_offset"])
+        g_out_pay_off = int(out_arts[g_out_path.name][0]["payload_offset"])
 
-            assert g_out["layout"] == "mivfp4_expert_gate_up_colocated_g64_v1"
-            assert u_out["layout"] == "mivfp4_expert_colocated_alias_v1"
-            assert u_out["colocated_with"] == g_name
-            assert u_out["object_bytes"] == 256
-            assert len(u_out["planes"]) == 1
-            assert u_out["planes"][0]["kind"] == "colocated_alias"
-            assert u_out["planes"][0]["bytes"] == 256
+        assert g_out["layout"] == "mivfp4_expert_gate_up_colocated_g64_v1"
+        assert u_out["layout"] == "mivfp4_expert_colocated_alias_v1"
+        assert u_out["colocated_with"] == g_name
+        assert u_out["object_bytes"] == 256
+        assert len(u_out["planes"]) == 1
+        assert u_out["planes"][0]["kind"] == "colocated_alias"
+        assert u_out["planes"][0]["bytes"] == 256
 
-            num_e, n_rows, _ = g_out["shape"]
-            pk = int(g_out["padded_k"])
-            g_out_p = {p["kind"]: p for p in g_out["planes"]}
-            g_src_p = {p["kind"]: p for p in g_src["planes"]}
-            u_src_p = {p["kind"]: p for p in u_src["planes"]}
+        num_e, n_rows, _ = g_out["shape"]
+        pk = int(g_out["padded_k"])
+        g_out_p = {p["kind"]: p for p in g_out["planes"]}
+        g_src_p = {p["kind"]: p for p in g_src["planes"]}
+        u_src_p = {p["kind"]: p for p in u_src["planes"]}
 
-            of.seek(out_pay_off + g_out_p["nax_codes"]["offset"])
+        with g_out_path.open("rb") as of:
+            of.seek(g_out_pay_off + g_out_p["nax_codes"]["offset"])
             col_codes = np.frombuffer(of.read(g_out_p["nax_codes"]["bytes"]), dtype=np.uint8)
-            of.seek(out_pay_off + g_out_p["nax_ms"]["offset"])
+            of.seek(g_out_pay_off + g_out_p["nax_ms"]["offset"])
             col_ms = np.frombuffer(of.read(g_out_p["nax_ms"]["bytes"]), dtype=np.uint32)
+        with g_src_path.open("rb") as gsf:
+            gsf.seek(g_src_pay_off + g_src_p["nax_codes"]["offset"])
+            orig_gc = np.frombuffer(gsf.read(g_src_p["nax_codes"]["bytes"]), dtype=np.uint8)
+            gsf.seek(g_src_pay_off + g_src_p["nax_ms"]["offset"])
+            orig_gm = np.frombuffer(gsf.read(g_src_p["nax_ms"]["bytes"]), dtype=np.uint32)
+        with u_src_path.open("rb") as usf:
+            usf.seek(u_src_pay_off + u_src_p["nax_codes"]["offset"])
+            orig_uc = np.frombuffer(usf.read(u_src_p["nax_codes"]["bytes"]), dtype=np.uint8)
+            usf.seek(u_src_pay_off + u_src_p["nax_ms"]["offset"])
+            orig_um = np.frombuffer(usf.read(u_src_p["nax_ms"]["bytes"]), dtype=np.uint32)
 
-            sf.seek(src_pay_off + g_src_p["nax_codes"]["offset"])
-            orig_gc = np.frombuffer(sf.read(g_src_p["nax_codes"]["bytes"]), dtype=np.uint8)
-            sf.seek(src_pay_off + u_src_p["nax_codes"]["offset"])
-            orig_uc = np.frombuffer(sf.read(u_src_p["nax_codes"]["bytes"]), dtype=np.uint8)
-            sf.seek(src_pay_off + g_src_p["nax_ms"]["offset"])
-            orig_gm = np.frombuffer(sf.read(g_src_p["nax_ms"]["bytes"]), dtype=np.uint32)
-            sf.seek(src_pay_off + u_src_p["nax_ms"]["offset"])
-            orig_um = np.frombuffer(sf.read(u_src_p["nax_ms"]["bytes"]), dtype=np.uint32)
+        dg_c, du_c, dg_m, du_m = m5_artifact.deinterleave_mivfp4_expert_gate_up_planes(
+            col_codes, col_ms, num_experts=num_e, expert_rows=n_rows, padded_k=pk
+        )
+        assert np.array_equal(dg_c.reshape(-1), orig_gc)
+        assert np.array_equal(du_c.reshape(-1), orig_uc)
+        assert np.array_equal(dg_m.reshape(-1), orig_gm)
+        assert np.array_equal(du_m.reshape(-1), orig_um)
 
-            dg_c, du_c, dg_m, du_m = m5_artifact.deinterleave_mivfp4_expert_gate_up_planes(
-                col_codes, col_ms, num_experts=num_e, expert_rows=n_rows, padded_k=pk
-            )
-            assert np.array_equal(dg_c.reshape(-1), orig_gc)
-            assert np.array_equal(du_c.reshape(-1), orig_uc)
-            assert np.array_equal(dg_m.reshape(-1), orig_gm)
-            assert np.array_equal(du_m.reshape(-1), orig_um)
-
-            # Verify 0-ULP decode_artifact_row parity on BOTH gate_proj and aliased up_proj
-            for e_idx in (0, num_e - 1):
-                for r_in_e in (0, 5, 19, n_rows - 1):
-                    row = e_idx * n_rows + r_in_e
-                    assert m5_artifact.decode_artifact_row(
-                        out_miv, out_manifest, g_name, row, 0, pk
-                    ) == m5_artifact.decode_artifact_row(
-                        src_miv_dir / "model.miv", src_manifest, g_name, row, 0, pk
-                    )
-                    assert m5_artifact.decode_artifact_row(
-                        out_miv, out_manifest, u_name, row, 0, pk
-                    ) == m5_artifact.decode_artifact_row(
-                        src_miv_dir / "model.miv", src_manifest, u_name, row, 0, pk
-                    )
+        # Verify 0-ULP decode_artifact_row parity on BOTH gate_proj and aliased up_proj
+        for e_idx in (0, num_e - 1):
+            for r_in_e in (0, 5, 19, n_rows - 1):
+                row = e_idx * n_rows + r_in_e
+                assert m5_artifact.decode_artifact_row(
+                    g_out_path, g_out_man, g_name, row, 0, pk
+                ) == m5_artifact.decode_artifact_row(
+                    g_src_path, g_src_man, g_name, row, 0, pk
+                )
+                assert m5_artifact.decode_artifact_row(
+                    u_out_path, u_out_man, u_name, row, 0, pk
+                ) == m5_artifact.decode_artifact_row(
+                    u_src_path, u_src_man, u_name, row, 0, pk
+                )
 
     # Verify shared_expert.{gate,up}_proj and switch_mlp.down_proj untouched
     for name, o in out_objs.items():
@@ -2759,9 +2827,9 @@ def test_p3_repack_qwen4_mini_trunk_mtp_roundtrip_coloc_and_auto_q8_guard(
             str(out_qmtp_dir),
         ]
     )
-    qmtp_miv = out_qmtp_dir / "model.miv"
-    _, qmtp_manifest = m5_artifact.read_artifact(qmtp_miv, verify_payload=True)
-    qmtp_objs = {o["name"]: o for o in qmtp_manifest["objects"]}
+    qmtp_arts, qmtp_objs, qmtp_owners = _verify_miv_dir_artifacts(
+        out_qmtp_dir, use_read_artifact=True
+    )
     qmtp_report = json.loads(
         (out_qmtp_dir / "model.miv.quantization.json").read_text(encoding="utf-8")
     )
@@ -2797,9 +2865,11 @@ def test_p3_repack_qwen4_mini_trunk_mtp_roundtrip_coloc_and_auto_q8_guard(
     try:
         mtp_sample_hc = "mtp.hyper_connection_mixer.input_mix_weight_up"
         mtp_bf16_w = m5_artifact._read_raw_float_or_fp8_f32(bf16_src_mtp, mtp_sample_hc + ".weight")
+        mtp_hc_path = qmtp_owners[mtp_sample_hc]
+        mtp_hc_man = qmtp_arts[mtp_hc_path.name][1]
         mtp_dec_row = np.asarray(
             m5_artifact.decode_artifact_row(
-                qmtp_miv, qmtp_manifest, mtp_sample_hc, 0, 0, mtp_bf16_w.shape[1]
+                mtp_hc_path, mtp_hc_man, mtp_sample_hc, 0, 0, mtp_bf16_w.shape[1]
             ),
             dtype=np.float32,
         )
@@ -2878,8 +2948,9 @@ def test_p3_repack_qwen4_mini_trunk_mtp_roundtrip_coloc_and_auto_q8_guard(
             str(out_trunk_only),
         ]
     )
-    _, man_trunk = m5_artifact.read_artifact(out_trunk_only / "model.miv", verify_payload=True)
-    trunk_objs = {o["name"]: o for o in man_trunk["objects"]}
+    _, trunk_objs, _ = _verify_miv_dir_artifacts(
+        out_trunk_only, use_read_artifact=True
+    )
     assert (
         trunk_objs["mtp.layers.0.mlp.switch_mlp.gate_proj"]["layout"]
         == "mivfp4_expert_nax_lane_g64_v2"

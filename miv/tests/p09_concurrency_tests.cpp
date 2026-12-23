@@ -22,6 +22,24 @@ namespace {
 void require(bool value, const char *why) {
   if (!value) throw std::runtime_error(why);
 }
+struct ScopedEnv {
+  std::string name;
+  std::optional<std::string> previous;
+  ScopedEnv(std::string key, const char *value) : name(std::move(key)) {
+    if (const char *old = std::getenv(name.c_str()))
+      previous = std::string(old);
+    if (value != nullptr)
+      ::setenv(name.c_str(), value, 1);
+    else
+      ::unsetenv(name.c_str());
+  }
+  ~ScopedEnv() {
+    if (previous.has_value())
+      ::setenv(name.c_str(), previous->c_str(), 1);
+    else
+      ::unsetenv(name.c_str());
+  }
+};
 LoadOptions options(const std::filesystem::path &fixtures,
                     const std::filesystem::path &libraries, int concurrency) {
   LoadOptions o;
@@ -105,7 +123,13 @@ void check_native(const std::filesystem::path &fixtures,
   serial_options.max_concurrency = 1;
   serial_options.path_overrides.erase("batch_mode");
   auto serial = Engine::create(serial_options);
-  auto parallel = Engine::create(o);
+  std::unique_ptr<Engine> parallel;
+  {
+    std::optional<ScopedEnv> no_lazy;
+    if (concurrency > 1)
+      no_lazy.emplace("OMLX_M5_DISABLE_Q4_S10_6D_LAZY_SLOTS", "1");
+    parallel = Engine::create(o);
+  }
   std::vector<SubmitRequest> inputs;
   for (int i = 0; i < concurrency; ++i) {
     auto input = request(11 + i, speculative ? 33 + i : 5 + i * 3,
@@ -216,6 +240,7 @@ void check_native(const std::filesystem::path &fixtures,
 void check_prefill_fairness(const std::filesystem::path &fixtures,
                             const std::filesystem::path &libraries,
                             bool batched = false) {
+  ScopedEnv no_lazy("OMLX_M5_DISABLE_Q4_S10_6D_LAZY_SLOTS", "1");
   auto o = options(fixtures, libraries, 2);
   o.max_context = 2048;
   o.path_overrides["batch_mode"] = batched ? "on" : "off";
@@ -248,6 +273,7 @@ void check_mivr13_decode_protect_and_short_prefill(
     const std::filesystem::path &fixtures,
     const std::filesystem::path &libraries,
     const std::filesystem::path &draft_fixture) {
+  ScopedEnv no_lazy("OMLX_M5_DISABLE_Q4_S10_6D_LAZY_SLOTS", "1");
   // (a) DFlash2 decode stream (first decode step produced_==0 is non-batchable!)
   // concurrent with a long 1030-token prefill must still be recognized as an
   // active decode stream (decode_slots) and flush in_flight_commit cleanly.
@@ -354,6 +380,7 @@ void check_queue_bound() {
 }
 void check_batch_compaction(const std::filesystem::path &fixtures,
                             const std::filesystem::path &libraries) {
+  ScopedEnv no_lazy("OMLX_M5_DISABLE_Q4_S10_6D_LAZY_SLOTS", "1");
   auto o = options(fixtures, libraries, 4);
   o.path_overrides["batch_mode"] = "on";
   auto serial_o = o;
@@ -392,6 +419,7 @@ void check_batch_compaction(const std::filesystem::path &fixtures,
 }
 void check_batch_prefix(const std::filesystem::path &fixtures,
                         const std::filesystem::path &libraries) {
+  ScopedEnv no_lazy("OMLX_M5_DISABLE_Q4_S10_6D_LAZY_SLOTS", "1");
   auto o = options(fixtures, libraries, 2);
   o.path_overrides["batch_mode"] = "on";
   o.path_overrides["prefix_cache_bytes"] = "67108864";
@@ -425,6 +453,7 @@ void check_batch_prefix(const std::filesystem::path &fixtures,
 void check_mive14_solo_ar_to_batch_transition(
     const std::filesystem::path &fixtures,
     const std::filesystem::path &libraries) {
+  ScopedEnv no_lazy("OMLX_M5_DISABLE_Q4_S10_6D_LAZY_SLOTS", "1");
   auto o = options(fixtures, libraries, 4);
   o.max_context = 2048;
   o.path_overrides["batch_mode"] = "on";
@@ -601,6 +630,7 @@ void check_fake() {
 }
 void check_warm_admission(const std::filesystem::path &fixtures,
                           const std::filesystem::path &libraries) {
+  ScopedEnv no_lazy("OMLX_M5_DISABLE_Q4_S10_6D_LAZY_SLOTS", "1");
   auto o = options(fixtures, libraries, 4);
   o.path_overrides["batch_mode"] = "on";
   o.path_overrides["prefix_cache_bytes"] = "67108864";
@@ -652,6 +682,7 @@ void check_warm_admission(const std::filesystem::path &fixtures,
 void check_warm_batch_anchor(const std::filesystem::path &fixtures,
                              const std::filesystem::path &libraries,
                              const std::filesystem::path &draft_fixture) {
+  ScopedEnv no_lazy("OMLX_M5_DISABLE_Q4_S10_6D_LAZY_SLOTS", "1");
   auto o = options(fixtures, libraries, 2);
   o.path_overrides["batch_mode"] = "on";
   o.path_overrides["prefix_cache_bytes"] = "67108864";

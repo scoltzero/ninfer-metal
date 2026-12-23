@@ -917,14 +917,55 @@ def test_layer_b_downscaled_real_bf16_nvfp4_fp8_snapshots_dry_run_and_encode(tmp
         )
         miv_file = out_dir / "model.miv"
         _, manifest = ma.read_artifact(miv_file, verify_payload=True)
-        assert len(manifest["objects"]) == dry_doc["pass2_artifact"]["object_count"], (
+        ple_meta_suffixes = (
+            ".ple.ple_embedding.layer_multipliers",
+            ".ple.ple_embedding.ngram_heads_offsets",
+            ".ple.ple_embedding.ngram_heads_vocab_sizes",
+            ".ple.ple_embedding.ngram_embedding.weight_scale",
+        )
+        model_obj_names = {str(o["name"]) for o in manifest["objects"]}
+        unique_emitted_objs = set(model_obj_names)
+        mtp_mode = dry_doc.get("features", {}).get("mtp_output_mode")
+        mtp_file = out_dir / "mtp.miv"
+        engram_file = out_dir / "engram.miv"
+        if has_mtp and mtp_mode == "separate":
+            assert mtp_file.is_file(), f"{snap_name}: expected separate mtp.miv"
+            _, mtp_manifest = ma.read_artifact(mtp_file, verify_payload=True)
+            expected_mtp_objs = dry_doc["pass2_artifact"]["component_object_counts"]["mtp"]
+            assert len(mtp_manifest["objects"]) == expected_mtp_objs, (
+                f"{snap_name}: mtp.miv expected {expected_mtp_objs} objects, "
+                f"got {len(mtp_manifest['objects'])}"
+            )
+            unique_emitted_objs.update(str(o["name"]) for o in mtp_manifest["objects"])
+            insp_bin = _find_inspect_materialization()
+            if insp_bin is not None:
+                mtp_doc = json.loads(
+                    subprocess.check_output(
+                        [str(insp_bin), str(mtp_file), "--components", "mtp", "--materialize", "--verify-resident"],
+                        text=True,
+                    )
+                )
+                assert mtp_doc["materialized"] is True
+                assert mtp_doc["view_checks"]["resident_bytes_verified"] is True
+        if engram_file.is_file():
+            _, engram_manifest = ma.read_artifact(engram_file, verify_payload=True)
+            engram_obj_names = {str(o["name"]) for o in engram_manifest["objects"]}
+            overlap = engram_obj_names & model_obj_names
+            assert all(n.endswith(ple_meta_suffixes) for n in overlap), (
+                f"{snap_name}: unexpected model/engram object overlap: {sorted(overlap)}"
+            )
+            unique_emitted_objs.update(engram_obj_names)
+        total_emitted_objs = len(unique_emitted_objs)
+        assert total_emitted_objs == dry_doc["pass2_artifact"]["object_count"], (
             f"{snap_name}: dry-run predicted {dry_doc['pass2_artifact']['object_count']} objects, "
-            f"actual encode emitted {len(manifest['objects'])}"
+            f"actual encode emitted {total_emitted_objs}"
         )
         assert manifest["model"]["skipped_non_text_count"] == 0
         if has_vis:
             assert (out_dir / "video_preprocessor_config.json").is_file()
-        _assert_cpp_materialization(miv_file, expect_vision=has_vis, expect_mtp=has_mtp)
+        _assert_cpp_materialization(
+            miv_file, expect_vision=has_vis, expect_mtp=(has_mtp and mtp_mode != "separate")
+        )
         assert rep["artifact_bytes"] > 0
 
 

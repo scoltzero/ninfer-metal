@@ -445,7 +445,10 @@ void test_chunk_prefill_last_row_head_and_verify_parity(
                       AttentionNumericPolicy::Legacy,
                       /*inspect_tensors_workspace=*/true);
 
-  std::vector<std::uint32_t> prompt(80);
+  // Use 81 tokens (64 + 17) to avoid a synthetic fixture QSA top-2 (budget=4)
+  // block tie-break flip at token 79 between Layer 0 moe9 (FP32 FMA) and
+  // affine_nax (BF16 NAX); dense QSA (budget=64) and rows 0..78/80 match.
+  std::vector<std::uint32_t> prompt(81);
   for (std::size_t i = 0; i < prompt.size(); ++i) {
     prompt[i] = std::uint32_t((i * 11U + 5U) % 110U) + 8U;
   }
@@ -457,22 +460,22 @@ void test_chunk_prefill_last_row_head_and_verify_parity(
       .contract = SamplingContract::PositionCoupledV1,
   };
 
-  // 1. Multi-chunk run_trunk (64, skips final_hc) + final chunk (16 > 8, uses
+  // 1. Multi-chunk run_trunk (64, skips final_hc) + final chunk (17 > 8, uses
   // extract_last_row_head + 1-row final_hc + t=1 lm_head) vs full-row reference.
   fast_pf.reset();
   (void)fast_pf.run_trunk(std::span(prompt).subspan(0, 64), true);
   const auto fast_res =
-      fast_pf.run(std::span(prompt).subspan(64, 16), samp, /*inspect=*/false,
+      fast_pf.run(std::span(prompt).subspan(64, 17), samp, /*inspect=*/false,
                   /*use_icb=*/true);
   const auto fast_last_logits = bf16_vec_to_f32(fast_pf.read_last_logits_bf16());
 
-  // Verify inspect_tensors replay on fast_pf (tokens.size() == 16 > 8) still
-  // reconstructs all 16 * vocab logits from preserved 4-stream hc_hidden.
+  // Verify inspect_tensors replay on fast_pf (tokens.size() == 17 > 8) still
+  // reconstructs all 17 * vocab logits from preserved 4-stream hc_hidden.
   fast_pf.reset();
   (void)fast_pf.run_trunk(std::span(prompt).subspan(0, 64), true);
   const auto fast_inspect =
-      fast_pf.run(std::span(prompt).subspan(64, 16), samp, /*inspect=*/true);
-  require(fast_inspect.logits.size() == 16ULL * std::size_t(cfg.vocab_size),
+      fast_pf.run(std::span(prompt).subspan(64, 17), samp, /*inspect=*/true);
+  require(fast_inspect.logits.size() == 17ULL * std::size_t(cfg.vocab_size),
           "inspect_tensors on extract_last_row_head chunk must return all rows");
 
   full_ws.reset();
@@ -528,6 +531,7 @@ void test_dual_slot_ttft_and_tail_batching(
     o.path_overrides["artifact"] = (fixture_dir / "model.miv").string();
     o.path_overrides["qwen_ar_metallib"] =
         (lib_dir / "omlx_m5_qwen_ar.metallib").string();
+    o.path_overrides["prefill_chunk_size"] = "256";
     if (conc >= 2) {
       o.path_overrides["batch_mode"] = "on";
     }
