@@ -1313,6 +1313,10 @@ StatsReport UdsSidecarBackend::stats() const {
   st.ple_resident_bytes = res.value("ple_resident_bytes", uint64_t{});
   st.ple_rows_read = res.value("ple_rows_read", uint64_t{});
   st.ple_read_bytes = res.value("ple_read_bytes", uint64_t{});
+  st.ple_disk_read_bytes = res.value("ple_disk_read_bytes", uint64_t{});
+  st.ple_cache_hits = res.value("ple_cache_hits", uint64_t{});
+  st.ple_cache_misses = res.value("ple_cache_misses", uint64_t{});
+  st.ple_cache_bytes = res.value("ple_cache_bytes", uint64_t{});
   if (const auto it = res.find("kv_dtype"); it != res.end() && it->is_string()) {
     st.kv_dtype = it->get<std::string>();
   }

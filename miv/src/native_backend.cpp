@@ -19055,6 +19055,10 @@ void NativeBackend::populate_stats(StatsReport &stats) const {
       stats.ple_resident_bytes += resident ? bytes : 0;
       stats.ple_rows_read += rows;
       stats.ple_read_bytes += rows * table.row_bytes();
+      stats.ple_disk_read_bytes += table.disk_bytes_read();
+      stats.ple_cache_hits += table.cache_hits();
+      stats.ple_cache_misses += table.cache_misses();
+      stats.ple_cache_bytes += table.cache_bytes();
     }
   }
   stats.cached_states_effective =

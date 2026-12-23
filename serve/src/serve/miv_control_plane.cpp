@@ -501,6 +501,10 @@ void add_runtime_settings(Json &model, const StatsReport &stats) {
     model["ple_resident_bytes"] = stats.ple_resident_bytes;
     model["ple_rows_read"] = stats.ple_rows_read;
     model["ple_read_bytes"] = stats.ple_read_bytes;
+    model["ple_disk_read_bytes"] = stats.ple_disk_read_bytes;
+    model["ple_cache_hits"] = stats.ple_cache_hits;
+    model["ple_cache_misses"] = stats.ple_cache_misses;
+    model["ple_cache_bytes"] = stats.ple_cache_bytes;
   }
   if (!stats.cached_states_effective.empty()) {
     model["cached_states_effective"] = stats.cached_states_effective;

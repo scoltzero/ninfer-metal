@@ -5,6 +5,8 @@
 #include <atomic>
 #include <cstddef>
 #include <cstdint>
+#include <memory>
+#include <mutex>
 #include <span>
 #include <string>
 #include <vector>
@@ -70,6 +72,17 @@ public:
   [[nodiscard]] std::uint64_t rows_read() const {
     return rows_read_.load(std::memory_order_relaxed);
   }
+  [[nodiscard]] std::uint64_t cache_hits() const noexcept {
+    return cache_hits_.load(std::memory_order_relaxed);
+  }
+  [[nodiscard]] std::uint64_t cache_misses() const noexcept {
+    return cache_misses_.load(std::memory_order_relaxed);
+  }
+  [[nodiscard]] std::uint64_t disk_bytes_read() const noexcept {
+    return disk_bytes_read_.load(std::memory_order_relaxed);
+  }
+  [[nodiscard]] std::uint64_t cache_capacity_rows() const noexcept;
+  [[nodiscard]] std::uint64_t cache_bytes() const noexcept;
   [[nodiscard]] bool is_mmap_active() const noexcept {
     return mmap_base_ != nullptr;
   }
@@ -80,7 +93,16 @@ public:
   bool from_external_engram = false;
 
 private:
+  struct RowCache;
+  RowCache *ensure_row_cache() const;
+
   mutable std::atomic<std::uint64_t> rows_read_{0};
+  mutable std::atomic<std::uint64_t> cache_hits_{0};
+  mutable std::atomic<std::uint64_t> cache_misses_{0};
+  mutable std::atomic<std::uint64_t> disk_bytes_read_{0};
+  mutable std::once_flag row_cache_once_;
+  mutable std::unique_ptr<RowCache> row_cache_;
+  mutable std::atomic<const RowCache *> row_cache_ptr_{nullptr};
   int fd_ = -1;
   const std::byte *mmap_base_ = nullptr;
   std::uint64_t mmap_file_offset_ = 0;

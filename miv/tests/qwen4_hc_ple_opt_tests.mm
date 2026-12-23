@@ -8765,29 +8765,107 @@ void test_row_interleaved_parity(const std::filesystem::path &metallib_dir,
     std::vector<std::uint32_t> hist;
     const auto rows = t_default.indices(toks, hist);
     require(rows.size() >= 40u, "expected >=40 PLE rows for GCD fanout");
+    require(t_default.cache_bytes() == 0ULL,
+            "expected lazy row cache zero allocation before first read");
     const auto raw_default = t_default.read_rows_interleaved(rows);
+    require(t_default.cache_bytes() > 0ULL && t_default.cache_misses() > 0ULL,
+            "expected cached pread path to allocate cache and record misses");
+    const auto unique_count = t_default.cache_misses();
+    require(t_default.disk_bytes_read() == unique_count * expected_row_bytes,
+            "unexpected initial disk_bytes_read()");
 
-    std::vector<std::byte> raw_pread;
+    // Second read must hit cache 100% with 0 additional misses / disk reads.
+    const auto misses_before_hit = t_default.cache_misses();
+    const auto disk_before_hit = t_default.disk_bytes_read();
+    const auto raw_hit = t_default.read_rows_interleaved(rows);
+    require(t_default.cache_misses() == misses_before_hit &&
+                t_default.disk_bytes_read() == disk_before_hit &&
+                t_default.cache_hits() >= rows.size(),
+            "expected second read to be 100% cache hit with 0 disk bytes");
+
+    // Fresh table: prefault_rows() warms cache so subsequent read has 0 misses.
     {
-      EnvGuard pread_only("OMLX_M5_PLE_INTERLEAVED_USE_MMAP", "0");
-      PleNgramTable t_pread(art, cfg, ple_prefix, &eng);
-      raw_pread = t_pread.read_rows_interleaved(rows);
+      PleNgramTable t_pref(art, cfg, ple_prefix, &eng);
+      require(t_pref.cache_bytes() == 0ULL, "expected 0 cache bytes on fresh table");
+      t_pref.prefault_rows(rows);
+      const auto m_after_pf = t_pref.cache_misses();
+      const auto d_after_pf = t_pref.disk_bytes_read();
+      require(m_after_pf > 0ULL && d_after_pf == m_after_pf * expected_row_bytes,
+              "expected prefault_rows to populate cache from disk");
+      const auto raw_after_pf = t_pref.read_rows_interleaved(rows);
+      require(t_pref.cache_misses() == m_after_pf &&
+                  t_pref.disk_bytes_read() == d_after_pf &&
+                  t_pref.cache_hits() == rows.size(),
+              "expected read after prefault_rows to have 0 misses/disk bytes");
+      require(std::memcmp(raw_default.data(), raw_after_pf.data(),
+                          raw_default.size()) == 0,
+              "prefault + cached read 0-bit mismatch in " + dir.string());
     }
 
-    EnvGuard mmap_on("OMLX_M5_PLE_INTERLEAVED_USE_MMAP", "1");
-    PleNgramTable t_mmap(art, cfg, ple_prefix, &eng);
-    const auto raw_mmap = t_mmap.read_rows_interleaved(rows);
+    // 8-thread concurrent read + prefault stress test (0-bit exact, race-free).
+    {
+      PleNgramTable t_conc(art, cfg, ple_prefix, &eng);
+      std::atomic<bool> failed{false};
+      std::vector<std::thread> threads;
+      threads.reserve(8u);
+      for (int tid = 0; tid < 8; ++tid) {
+        threads.emplace_back([&, tid]() {
+          try {
+            for (int iter = 0; iter < 4; ++iter) {
+              if (((tid + iter) & 1) != 0) {
+                t_conc.prefault_rows(rows);
+              }
+              const auto got = t_conc.read_rows_interleaved(rows);
+              if (got.size() != raw_default.size() ||
+                  std::memcmp(got.data(), raw_default.data(),
+                              raw_default.size()) != 0) {
+                failed.store(true, std::memory_order_relaxed);
+              }
+            }
+          } catch (...) {
+            failed.store(true, std::memory_order_relaxed);
+          }
+        });
+      }
+      for (auto &th : threads) {
+        th.join();
+      }
+      require(!failed.load(std::memory_order_relaxed),
+              "8-thread concurrent PLE cache stress failed in " + dir.string());
+    }
+
+    std::vector<std::byte> raw_pread_uncached;
+    {
+      EnvGuard no_cache("OMLX_M5_PLE_ROW_CACHE_MB", "0");
+      PleNgramTable t_pread(art, cfg, ple_prefix, &eng);
+      raw_pread_uncached = t_pread.read_rows_interleaved(rows);
+      require(t_pread.cache_bytes() == 0ULL,
+              "expected 0 cache bytes when OMLX_M5_PLE_ROW_CACHE_MB=0");
+    }
+
+    std::vector<std::byte> raw_mmap;
+    {
+      EnvGuard mmap_on("OMLX_M5_PLE_INTERLEAVED_USE_MMAP", "1");
+      PleNgramTable t_mmap(art, cfg, ple_prefix, &eng);
+      raw_mmap = t_mmap.read_rows_interleaved(rows);
+      require(t_mmap.cache_bytes() == 0ULL,
+              "expected 0 cache bytes when USE_MMAP=1");
+    }
+
     require(raw_default.size() == rows.size() * expected_row_bytes &&
-                raw_default.size() == raw_pread.size() &&
+                raw_default.size() == raw_hit.size() &&
+                raw_default.size() == raw_pread_uncached.size() &&
                 raw_default.size() == raw_mmap.size(),
             "row-interleaved buffer size mismatch");
-    require(std::memcmp(raw_default.data(), raw_pread.data(),
+    require(std::memcmp(raw_default.data(), raw_hit.data(),
                         raw_default.size()) == 0,
-            "default mmap vs ::pread 0-bit mismatch in " + dir.string());
+            "cached read vs cache hit 0-bit mismatch in " + dir.string());
+    require(std::memcmp(raw_default.data(), raw_pread_uncached.data(),
+                        raw_default.size()) == 0,
+            "cached pread vs uncached pread 0-bit mismatch in " + dir.string());
     require(std::memcmp(raw_default.data(), raw_mmap.data(),
                         raw_default.size()) == 0,
-            "default mmap vs explicit USE_MMAP=1 0-bit mismatch in " +
-                dir.string());
+            "cached pread vs USE_MMAP=1 0-bit mismatch in " + dir.string());
   };
 
   verify_table_io(ri_q4_dir, PleNgramTable::PleRowFormat::RowInterleavedQ4,

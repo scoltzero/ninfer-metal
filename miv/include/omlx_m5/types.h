@@ -809,7 +809,8 @@ struct StatsReport {
   std::string ple_format;
   std::string ple_artifact_file;
   std::uint64_t ple_table_bytes = 0, ple_resident_bytes = 0, ple_rows_read = 0,
-                ple_read_bytes = 0;
+                ple_read_bytes = 0, ple_disk_read_bytes = 0,
+                ple_cache_hits = 0, ple_cache_misses = 0, ple_cache_bytes = 0;
   std::string speculative_backend;
   std::uint32_t max_draft_tokens = 0;
   // Execution identity is independent of native transport and artifact size.

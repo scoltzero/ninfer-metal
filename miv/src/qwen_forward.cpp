@@ -10230,7 +10230,8 @@ public:
       // [MODEL:Qwen3.8-Flash-Next] Inline 0-ULP route_scores scaling in W4A8 down_scatter
       // to eliminate route_scores reload + 48*T*10*2560 BF16 multiplies in shared_combine.
       const bool w4a8_inline_q4_scores =
-          config.is_qwen4_exp && num_exp == 512U && h == 2560U &&
+          config.is_qwen4_exp &&
+          ((num_exp == 256U && h == 2048U) || (num_exp == 512U && h == 2560U)) &&
           (expert_output_weighted != nullptr) &&
           !detail::forward::env_flag_enabled("OMLX_M5_DISABLE_W4A8_INLINE_Q4_SCORES");
       if (emit_moe_w4a8_nax_ffn(
@@ -11688,7 +11689,29 @@ public:
           &q4_nax_fused_sgate);
     }
     if (!q4_nax_fused_router) {
-      linear(e, block.get("moe_router"), norm, router, num_exp, h, explicit_t);
+      const auto &rw = block.get("moe_router");
+      const TiledAffineWeight *rtw =
+          (config.is_qwen4_exp && t >= 64U && t <= 1024U &&
+           !has_bypass_lora(rw) && !is_overridden(rw) &&
+           (num_exp % 32U) == 0U && (h % 64U) == 0U && !rw.has_fwht64() &&
+           affine_nax_active() &&
+           has_optional_kernel(
+               "w4a8_nax",
+               "omlx_m5_w4a8_nax_qwen4_router_q8_g64_bm32_bn32_bns16") &&
+           !detail::forward::env_flag_enabled(
+               "OMLX_M5_DISABLE_Q4_ROUTER_T128"))
+              ? affine_nax_cache->find(rw.object_id)
+              : nullptr;
+      if (rtw != nullptr && rtw->bits == 8U && rtw->bn == 16U &&
+          rtw->group_size == 64U && rtw->n == num_exp && rtw->k == h) {
+        auto &rt_d = e.emit(
+            "w4a8_nax", "omlx_m5_w4a8_nax_qwen4_router_q8_g64_bm32_bn32_bns16",
+            {.width = U64(num_exp / 32U) * 128U, .height = (t + 31U) / 32U},
+            {.width = 128U}, {norm, rtw->codes, rtw->sb, router});
+        e.dynamic(rt_d, 4, words({t, num_exp, h, rtw->padded_n}), tok_w0);
+      } else {
+        linear(e, rw, norm, router, num_exp, h, explicit_t);
+      }
     }
     // [MODEL:Qwen4-35B-A3B] Guard Qwen3.5/3.6 E=256/K=8 post-topK-norm fuse_router_nax with !config.is_qwen4_exp
     const bool fuse_router_nax = !config.is_qwen4_exp && !q4_nax_fused_router &&
@@ -11864,8 +11887,28 @@ public:
     }
     if (has_sgate) {
       if (!q4_nax_fused_sgate) {
-        linear(e, block.get("moe_shared_gate"), norm, shared_gate, 1, h,
-               explicit_t);
+        const auto &sgw = block.get("moe_shared_gate");
+        const TiledAffineWeight *sgtw =
+            (config.is_qwen4_exp && t >= 64U && !has_bypass_lora(sgw) &&
+             !is_overridden(sgw) && (h % 64U) == 0U && !sgw.has_fwht64() &&
+             affine_nax_active() &&
+             has_optional_kernel(
+                 "w4a8_nax",
+                 "omlx_m5_w4a8_nax_qwen4_shared_gate_q8_g64_bns16") &&
+             !detail::forward::env_flag_enabled(
+                 "OMLX_M5_DISABLE_Q4_SHARED_GATE_DOT"))
+                ? affine_nax_cache->find(sgw.object_id)
+                : nullptr;
+        if (sgtw != nullptr && sgtw->bits == 8U && sgtw->bn == 16U &&
+            sgtw->group_size == 64U && sgtw->n == 1U && sgtw->k == h) {
+          auto &sg_d = e.emit(
+              "w4a8_nax", "omlx_m5_w4a8_nax_qwen4_shared_gate_q8_g64_bns16",
+              {.width = 128U, .height = (t + 3U) / 4U}, {.width = 128U},
+              {norm, sgtw->codes, sgtw->sb, shared_gate});
+          e.dynamic(sg_d, 4, words({t, h, sgtw->padded_n, 0U}), tok_w0);
+        } else {
+          linear(e, sgw, norm, shared_gate, 1, h, explicit_t);
+        }
       }
       if (wrote_expert_output) {
         if (config.is_qwen4_exp && !expert_output_weighted) {
@@ -12563,6 +12606,8 @@ public:
       key += ".q4eg4off";
     if (detail::forward::env_flag_enabled("OMLX_M5_DISABLE_Q4_S9_OUT_PROJ_W4A8"))
       key += ".q4upmix0";
+    if (detail::forward::env_flag_enabled("OMLX_M5_DISABLE_Q4_HC_DOWN_MIX_A8"))
+      key += ".q4hcdn0";
     if (detail::forward::env_flag_enabled("OMLX_M5_DISABLE_FN_S6_UP_MIX"))
       key += ".fnupmix0";
     if (detail::forward::env_flag_enabled("OMLX_M5_DISABLE_QMV_BN16_R1"))
@@ -26541,11 +26586,40 @@ QwenForwardResult QwenForward::run_trunk(std::span<const U32> tokens,
   std::vector<QwenStageTiming> sublayer_timings;
   if (profile_sublayers && use_icb && profile.icb &&
       !profile.sublayers.empty()) {
+    const char *dump_cat_env = std::getenv("OMLX_M5_DUMP_SUBLAYER_DISPATCHES");
+    const std::string_view dump_cat =
+        (dump_cat_env != nullptr) ? std::string_view(dump_cat_env)
+                                  : std::string_view{};
+    std::unordered_map<std::string, std::pair<double, std::uint64_t>> disp_agg;
     std::vector<QwenStageTiming> accum;
     std::unordered_map<std::string, std::size_t> cat_idx;
     for (const auto &span : profile.sublayers) {
       if (span.length == 0U)
         continue;
+      if (!dump_cat.empty() && !profile.debug_dispatch_meta.empty() &&
+          (dump_cat == "all" || dump_cat == span.category)) {
+        std::vector<MetalIcbSubrange> subr;
+        subr.reserve(span.length);
+        for (U32 k = 0U; k < span.length; ++k) {
+          subr.push_back({span.location + k, 1U});
+        }
+        const auto m = p.context.replay_icb_subranges_timed(*profile.icb, subr);
+        for (U32 k = 0U; k < span.length; ++k) {
+          const auto &dm = profile.debug_dispatch_meta[span.location + k];
+          const auto pos = dm.function.rfind('.');
+          const std::string fn =
+              (pos == std::string::npos) ? dm.function : dm.function.substr(pos + 1U);
+          const std::string key = span.category + ":" + fn +
+                                  ":g" + std::to_string(dm.grid.width) +
+                                  "x" + std::to_string(dm.grid.height) +
+                                  "x" + std::to_string(dm.grid.depth) +
+                                  ":t" + std::to_string(dm.threads.width);
+          auto &entry = disp_agg[key];
+          if (k < m.profile_gpu_ms.size())
+            entry.first += m.profile_gpu_ms[k];
+          entry.second += 1ULL;
+        }
+      }
       const auto m = p.context.replay_icb_range(*profile.icb, span.location,
                                                 span.length);
       sub.timing.gpu_ms += m.timing.gpu_ms;
@@ -26562,6 +26636,18 @@ QwenForwardResult QwenForward::run_trunk(std::span<const U32> tokens,
         slot.gpu_ms += m.timing.gpu_ms;
         slot.wall_ms += m.timing.wall_ms;
         slot.dispatch_count += m.dispatch_count;
+      }
+    }
+    if (!disp_agg.empty()) {
+      std::vector<std::pair<std::string, std::pair<double, std::uint64_t>>>
+          sorted(disp_agg.begin(), disp_agg.end());
+      std::sort(sorted.begin(), sorted.end(),
+                [](const auto &a, const auto &b) {
+                  return a.second.first > b.second.first;
+                });
+      for (const auto &[k, v] : sorted) {
+        std::fprintf(stderr, "DUMP_DISP %7.3f ms  (%3llud)  %s\n", v.first,
+                     static_cast<unsigned long long>(v.second), k.c_str());
       }
     }
     sublayer_timings = std::move(accum);

@@ -4668,21 +4668,6 @@ MetalSubmission MetalContext::replay_icb_with_async_host_stage(
         };
 
         id<MTL4CommandQueue> m4q = (id<MTL4CommandQueue>)state.metal4_queue;
-        id<MTLResidencySet> prof_res = profile.impl_->residency;
-        [prof_res requestResidency];
-        [m4q addResidencySet:prof_res];
-        struct ResidencyPinGuard {
-          id<MTL4CommandQueue> q;
-          id<MTLResidencySet> r;
-          ~ResidencyPinGuard() {
-            if (q != nil && r != nil) {
-              [q removeResidencySet:r];
-            }
-            if (r != nil) {
-              [r endResidency];
-            }
-          }
-        } residency_pin{m4q, prof_res};
         auto commit_l0 = submit_metal4_work_async_raw(
             state, @"omlx_m5.replay_icb_async_stage.l0", res,
             /*signal_shared_event=*/true, false,

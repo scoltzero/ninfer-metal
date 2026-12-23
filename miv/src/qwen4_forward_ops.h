@@ -1345,9 +1345,109 @@ void hc_read(Encoder &e, const MaterializedWeightView &nw,
     }
     return;
   }
-  if (!(use_w4a8 && !has_bypass_lora(down) &&
-        try_linear_w4a8_base(e, down, hc_normed, hc_down, rank, w,
-                             explicit_t))) {
+  const bool fuse_act_a8 =
+      use_w4a8 && (rank % 64U) == 0U && !has_bypass_lora(up_w) &&
+      can_w4a8_weight(up_w, w, rank) && a8_sa.buffer != nullptr &&
+      a8_ra.buffer != nullptr;
+  const bool fuse_mix_a8 =
+      use_w4a8 && mix_a8_fwht.has_value() && w4a8_nax_enabled_ &&
+      (h % 64U) == 0U && a8_qa.buffer != nullptr && a8_sa.buffer != nullptr &&
+      a8_ra.buffer != nullptr;
+  const U32 up_mix_mp = detail::forward::w4a8_nax_mp(t);
+  auto align256 = [](U64 bytes) -> U64 { return (bytes + 255ULL) & ~255ULL; };
+  const U64 qa_down_bytes = align256(U64(up_mix_mp) * U64(rank));
+  const U64 sa_down_bytes = align256(U64(rank / 64U) * U64(up_mix_mp) * 4ULL);
+  // [MODEL:Qwen4-35B-A3B] Fuse W4A8 up_w + qwen4_mix[_a8_g64] (WI9.5b).
+  // [MODEL:Qwen3.8-Flash-Next] Unlock 0-ULP W4A8 up_mix for H=2560, R=320, E=512 (WI6.2).
+  const bool up_mix_model_ok =
+      (h == 2048U && config.num_experts == 256 &&
+       !detail::forward::env_flag_enabled(
+           "OMLX_M5_DISABLE_Q4_S9_OUT_PROJ_W4A8")) ||
+      (h == 2560U && config.num_experts == 512 &&
+       !detail::forward::env_flag_enabled("OMLX_M5_DISABLE_FN_S6_UP_MIX"));
+  const TiledAffineWeight *up_mix_tw =
+      (fuse_act_a8 && config.is_qwen4_exp && up_mix_model_ok &&
+       streams == 4U && !inspect_tensors_workspace && affine_nax_active() &&
+       hc_up.buffer != nullptr && custom_hc_in.buffer != hc_up.buffer &&
+       hc_up.bytes >= qa_down_bytes + 2ULL * sa_down_bytes)
+          ? affine_nax_cache->find(up_w.object_id)
+          : nullptr;
+  const char *up_mix_fn =
+      (up_mix_tw != nullptr && up_mix_tw->n == w && up_mix_tw->k == rank &&
+       up_mix_tw->padded_n == w)
+          ? detail::forward::w4a8_nax_qwen4_up_mix_a8_kernel_name(*up_mix_tw)
+          : nullptr;
+  const bool use_up_mix =
+      up_mix_fn != nullptr && has_optional_kernel("w4a8_nax", up_mix_fn);
+
+  // [MODEL:Qwen4-35B-A3B] Fuse W4A8 hc_down + mix_activation + optional FWHT64 + A8 quant.
+  // Uses BM=32 (128t) for t<=1024 (2-pass Split-K SK=4 using free `norm` buffer when disjoint,
+  // else fused SK=1), falling back to unfused bm64 for t>1024.
+  const bool down_mix_enabled =
+      use_w4a8 && use_up_mix && !has_bypass_lora(down) &&
+      !inspect_tensors_workspace && config.is_qwen4_exp &&
+      !detail::forward::env_flag_enabled("OMLX_M5_DISABLE_Q4_HC_DOWN_MIX_A8") &&
+      affine_nax_active() && a8_qa.buffer != nullptr && a8_sa.buffer != nullptr;
+  const TiledAffineWeight *down_mix_tw =
+      down_mix_enabled ? affine_nax_cache->find(down.object_id) : nullptr;
+  const char *down_mix_fn =
+      (down_mix_tw != nullptr && down_mix_tw->n == rank &&
+       down_mix_tw->k == w && down_mix_tw->padded_n == rank)
+          ? detail::forward::w4a8_nax_hc_down_mix_a8_kernel_name(*down_mix_tw, t)
+          : nullptr;
+  const bool use_down_mix =
+      down_mix_fn != nullptr && has_optional_kernel("w4a8_nax", down_mix_fn) &&
+      ensure_a8_quant(e, hc_normed, w, explicit_t, down.has_fwht64());
+
+  bool down_mix_done = false;
+  if (use_down_mix) {
+    Ref qa_down{hc_up.buffer, hc_up.offset, qa_down_bytes};
+    Ref sa_down{hc_up.buffer, hc_up.offset + qa_down_bytes, sa_down_bytes};
+    Ref ra_down{hc_up.buffer, hc_up.offset + qa_down_bytes + sa_down_bytes,
+                sa_down_bytes};
+    auto refs_disjoint = [](Ref a, Ref b) noexcept {
+      if (a.buffer == nullptr || b.buffer == nullptr || a.buffer != b.buffer)
+        return true;
+      return (a.offset + a.bytes <= b.offset) ||
+             (b.offset + b.bytes <= a.offset);
+    };
+    const U32 sk = detail::forward::w4a8_nax_hc_down_sk();
+    const U64 partials_need = mul(mul(U64(sk), U64(t)), U64(rank) * 4ULL);
+    const char *sk_fn =
+        detail::forward::w4a8_nax_hc_down_sk_kernel_name(*down_mix_tw, t);
+    const char *red_fn =
+        detail::forward::w4a8_nax_hc_down_sk_reduce_kernel_name();
+    const bool use_down_sk =
+        sk > 1u && sk_fn != nullptr && (w / 64u) >= sk &&
+        has_optional_kernel("w4a8_nax", sk_fn) &&
+        has_optional_kernel("w4a8_nax", red_fn) &&
+        norm.buffer != nullptr && norm.bytes >= partials_need &&
+        refs_disjoint(norm, a8_qa) && refs_disjoint(norm, a8_sa) &&
+        refs_disjoint(norm, hc_up) && refs_disjoint(norm, hc_normed) &&
+        refs_disjoint(norm, hc_in_ref);
+    if (use_down_sk) {
+      Ref partials{norm.buffer, norm.offset, partials_need};
+      detail::forward::emit_w4a8_nax_hc_down_sk_mix_a8(
+          e, *down_mix_tw, a8_qa, a8_sa, partials, qa_down, sa_down, ra_down,
+          streams, sk, up_w.has_fwht64(), /*skip_ra=*/false, explicit_t,
+          up_mix_mp);
+      e.record_weight(down, rank, w, "affine_w4a8_nax_m5_v1", sk_fn, {},
+                      "w4a8_prefill_v1",
+                      "oq.w4a8.mivfp4_gauss_g64.hc_down_sk_mix_a8.v1", false,
+                      explicit_t);
+    } else {
+      detail::forward::emit_w4a8_nax_hc_down_mix_a8(
+          e, *down_mix_tw, a8_qa, a8_sa, qa_down, sa_down, ra_down, streams,
+          up_w.has_fwht64(), /*skip_ra=*/false, explicit_t, up_mix_mp);
+      e.record_weight(down, rank, w, "affine_w4a8_nax_m5_v1", down_mix_fn, {},
+                      "w4a8_prefill_v1",
+                      "oq.w4a8.mivfp4_gauss_g64.hc_down_mix_a8.v1", false,
+                      explicit_t);
+    }
+    down_mix_done = true;
+  } else if (!(use_w4a8 && !has_bypass_lora(down) &&
+               try_linear_w4a8_base(e, down, hc_normed, hc_down, rank, w,
+                                    explicit_t))) {
     const U32 sel_t = nax_effective_select_t(e, explicit_t);
     if (down.has_fwht64() && use_affine_nax_for_weight(down, sel_t) &&
         affine_nax_cache->find(down.object_id) != nullptr &&
@@ -1384,46 +1484,16 @@ void hc_read(Encoder &e, const MaterializedWeightView &nw,
       e.dynamic(g, 1, words({t, streams}), tok_w0);
     }
   }
-  const bool fuse_act_a8 =
-      use_w4a8 && (rank % 64U) == 0U && !has_bypass_lora(up_w) &&
-      can_w4a8_weight(up_w, w, rank) && a8_sa.buffer != nullptr &&
-      a8_ra.buffer != nullptr;
-  const bool fuse_mix_a8 =
-      use_w4a8 && mix_a8_fwht.has_value() && w4a8_nax_enabled_ &&
-      (h % 64U) == 0U && a8_qa.buffer != nullptr && a8_sa.buffer != nullptr &&
-      a8_ra.buffer != nullptr;
-  const U32 up_mix_mp = detail::forward::w4a8_nax_mp(t);
-  auto align256 = [](U64 bytes) -> U64 { return (bytes + 255ULL) & ~255ULL; };
-  const U64 qa_down_bytes = align256(U64(up_mix_mp) * U64(rank));
-  const U64 sa_down_bytes = align256(U64(rank / 64U) * U64(up_mix_mp) * 4ULL);
-  // [MODEL:Qwen4-35B-A3B] Fuse W4A8 up_w + qwen4_mix[_a8_g64] (WI9.5b).
-  // [MODEL:Qwen3.8-Flash-Next] Unlock 0-ULP W4A8 up_mix for H=2560, R=320, E=512 (WI6.2).
-  const bool up_mix_model_ok =
-      (h == 2048U && config.num_experts == 256 &&
-       !detail::forward::env_flag_enabled(
-           "OMLX_M5_DISABLE_Q4_S9_OUT_PROJ_W4A8")) ||
-      (h == 2560U && config.num_experts == 512 &&
-       !detail::forward::env_flag_enabled("OMLX_M5_DISABLE_FN_S6_UP_MIX"));
-  const TiledAffineWeight *up_mix_tw =
-      (fuse_act_a8 && config.is_qwen4_exp && up_mix_model_ok &&
-       streams == 4U && !inspect_tensors_workspace && affine_nax_active() &&
-       hc_up.buffer != nullptr && custom_hc_in.buffer != hc_up.buffer &&
-       hc_up.bytes >= qa_down_bytes + 2ULL * sa_down_bytes)
-          ? affine_nax_cache->find(up_w.object_id)
-          : nullptr;
-  const char *up_mix_fn =
-      (up_mix_tw != nullptr && up_mix_tw->n == w && up_mix_tw->k == rank &&
-       up_mix_tw->padded_n == w)
-          ? detail::forward::w4a8_nax_qwen4_up_mix_a8_kernel_name(*up_mix_tw)
-          : nullptr;
-  if (up_mix_fn != nullptr && has_optional_kernel("w4a8_nax", up_mix_fn)) {
+  if (use_up_mix) {
     Ref qa_down{hc_up.buffer, hc_up.offset, qa_down_bytes};
     Ref sa_down{hc_up.buffer, hc_up.offset + qa_down_bytes, sa_down_bytes};
     Ref ra_down{hc_up.buffer, hc_up.offset + qa_down_bytes + sa_down_bytes,
                 sa_down_bytes};
-    detail::forward::emit_qwen4_mix_activation_a8_g64(
-        e, hc_down, qa_down, sa_down, ra_down, rank, streams,
-        /*write_bf16=*/false, up_w.has_fwht64(), explicit_t, up_mix_mp);
+    if (!down_mix_done) {
+      detail::forward::emit_qwen4_mix_activation_a8_g64(
+          e, hc_down, qa_down, sa_down, ra_down, rank, streams,
+          /*write_bf16=*/false, up_w.has_fwht64(), explicit_t, up_mix_mp);
+    }
     const Ref dst_qa = fuse_mix_a8 ? a8_qa : zero;
     const Ref dst_sa = fuse_mix_a8 ? a8_sa : zero;
     const Ref dst_ra = fuse_mix_a8 ? a8_ra : zero;

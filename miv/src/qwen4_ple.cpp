@@ -1,8 +1,10 @@
 #include "omlx_m5/qwen4_ple.h"
 
 #include <algorithm>
+#include <array>
 #include <bit>
 #include <cerrno>
+#include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <exception>
@@ -56,10 +58,48 @@ bool ple_mmap_disabled() noexcept {
 bool ple_interleaved_use_mmap() noexcept {
   const char *env = std::getenv("OMLX_M5_PLE_INTERLEAVED_USE_MMAP");
   if (env == nullptr || env[0] == '\0')
-    return true;
+    return false;
   const std::string_view v(env);
-  return !(v == "0" || v == "false" || v == "FALSE" || v == "off" ||
-           v == "OFF");
+  return (v == "1" || v == "true" || v == "TRUE" || v == "on" || v == "ON");
+}
+
+std::uint64_t ple_row_cache_budget_mb() noexcept {
+  const char *env = std::getenv("OMLX_M5_PLE_ROW_CACHE_MB");
+  if (env == nullptr || env[0] == '\0')
+    return 256ULL;
+  char *end = nullptr;
+  const unsigned long long val = std::strtoull(env, &end, 10);
+  if (end == env || *end != '\0')
+    return 256ULL;
+  return static_cast<std::uint64_t>(std::min<unsigned long long>(val, 16384ULL));
+}
+
+std::uint64_t next_pow2_u64(std::uint64_t v) noexcept {
+  if (v <= 1ULL)
+    return 1ULL;
+  return std::bit_ceil(v);
+}
+
+std::uint64_t floor_pow2_u64(std::uint64_t v) noexcept {
+  if (v <= 1ULL)
+    return v;
+  return std::bit_floor(v);
+}
+
+const char *ple_format_tag(PleNgramTable::PleRowFormat fmt) noexcept {
+  switch (fmt) {
+  case PleNgramTable::PleRowFormat::RowInterleavedQ4:
+    return "q4";
+  case PleNgramTable::PleRowFormat::RowInterleavedQ6:
+    return "q6";
+  case PleNgramTable::PleRowFormat::RowInterleavedFp8:
+    return "fp8";
+  case PleNgramTable::PleRowFormat::Split3Q8:
+    return "q8_split3";
+  case PleNgramTable::PleRowFormat::Split3Q4:
+    return "q4_split3";
+  }
+  return "unknown";
 }
 
 bool artifact_has_object(const ArtifactModel &art,
@@ -275,9 +315,223 @@ void PleNgramTable::advise_rows(std::span<const uint64_t> rows) const {
   }
 }
 
+struct PleNgramTable::RowCache {
+  static constexpr std::size_t kWays = 4U;
+  static constexpr std::size_t kStripes = 1024U;
+  static constexpr std::uint64_t kEmptyTag =
+      std::numeric_limits<std::uint64_t>::max();
+  static constexpr std::uint64_t kMaxCacheRows = 2097152ULL; // 1 << 21
+
+  struct alignas(64) StripeLock {
+    std::mutex mu;
+  };
+
+  std::size_t row_bytes = 0;
+  std::size_t num_sets = 0;
+  std::size_t set_mask = 0;
+  std::uint64_t capacity_rows = 0;
+  std::uint64_t total_bytes = 0;
+  std::array<StripeLock, kStripes> locks;
+  std::vector<std::uint64_t> tags;
+  std::vector<std::uint8_t> victims;
+  std::vector<std::byte> payload;
+
+  RowCache(std::size_t rb, std::size_t sets)
+      : row_bytes(rb),
+        num_sets(sets),
+        set_mask(sets - 1U),
+        capacity_rows(static_cast<std::uint64_t>(sets) * kWays),
+        tags(sets * kWays, kEmptyTag),
+        victims(sets, 0U),
+        payload(sets * kWays * rb) {
+    total_bytes = static_cast<std::uint64_t>(tags.size()) * sizeof(std::uint64_t) +
+                  static_cast<std::uint64_t>(victims.size()) +
+                  static_cast<std::uint64_t>(payload.size());
+  }
+
+  [[nodiscard]] std::size_t set_index(std::uint64_t row_id) const noexcept {
+    std::uint64_t h = row_id * 0x9E3779B97F4A7C15ULL;
+    h ^= h >> 33U;
+    return static_cast<std::size_t>(h) & set_mask;
+  }
+
+  [[nodiscard]] bool lookup_copy(std::uint64_t row_id, std::byte *dst) {
+    const std::size_t s = set_index(row_id);
+    std::lock_guard<std::mutex> guard(locks[s & (kStripes - 1U)].mu);
+    const std::size_t base = s * kWays;
+    for (std::size_t w = 0; w < kWays; ++w) {
+      if (tags[base + w] == row_id) {
+        std::memcpy(dst, payload.data() + (base + w) * row_bytes, row_bytes);
+        return true;
+      }
+    }
+    return false;
+  }
+
+  [[nodiscard]] bool contains(std::uint64_t row_id) {
+    const std::size_t s = set_index(row_id);
+    std::lock_guard<std::mutex> guard(locks[s & (kStripes - 1U)].mu);
+    const std::size_t base = s * kWays;
+    for (std::size_t w = 0; w < kWays; ++w) {
+      if (tags[base + w] == row_id)
+        return true;
+    }
+    return false;
+  }
+
+  void insert(std::uint64_t row_id, const std::byte *src) {
+    const std::size_t s = set_index(row_id);
+    std::lock_guard<std::mutex> guard(locks[s & (kStripes - 1U)].mu);
+    const std::size_t base = s * kWays;
+    std::size_t victim = kWays;
+    for (std::size_t w = 0; w < kWays; ++w) {
+      if (tags[base + w] == row_id) {
+        victim = w;
+        break;
+      }
+      if (tags[base + w] == kEmptyTag && victim == kWays) {
+        victim = w;
+      }
+    }
+    if (victim == kWays) {
+      victim = victims[s] & (kWays - 1U);
+      victims[s] = static_cast<std::uint8_t>((victim + 1U) & (kWays - 1U));
+    }
+    tags[base + victim] = row_id;
+    std::memcpy(payload.data() + (base + victim) * row_bytes, src, row_bytes);
+  }
+};
+
+PleNgramTable::RowCache *PleNgramTable::ensure_row_cache() const {
+  if (!is_row_interleaved() || ple_interleaved_use_mmap() || shards.empty() ||
+      row_bytes_value == 0U || fd_ < 0) {
+    return nullptr;
+  }
+  std::call_once(row_cache_once_, [this]() {
+    const std::uint64_t budget_mb = ple_row_cache_budget_mb();
+    if (budget_mb == 0ULL)
+      return;
+    const std::uint64_t total_table_rows = shards.back().end_row;
+    if (total_table_rows == 0ULL)
+      return;
+    const std::uint64_t entry_bytes =
+        row_bytes_value + static_cast<std::uint64_t>(sizeof(std::uint64_t));
+    std::uint64_t max_rows = (budget_mb << 20U) / entry_bytes;
+    max_rows = std::min(max_rows, RowCache::kMaxCacheRows);
+    const std::uint64_t table_cap =
+        next_pow2_u64(std::max<std::uint64_t>(4ULL, total_table_rows));
+    max_rows = std::min(max_rows, table_cap);
+    if (max_rows < RowCache::kWays)
+      return;
+    const std::uint64_t num_sets = floor_pow2_u64(max_rows / RowCache::kWays);
+    if (num_sets == 0ULL)
+      return;
+    row_cache_ = std::make_unique<RowCache>(
+        static_cast<std::size_t>(row_bytes_value),
+        static_cast<std::size_t>(num_sets));
+    row_cache_ptr_.store(row_cache_.get(), std::memory_order_release);
+    if (total_table_rows >= 65536ULL) {
+      std::fprintf(
+          stderr,
+          "miv ple_row_cache: fmt=%s row_bytes=%llu capacity_rows=%llu "
+          "cache_mib=%.1f readers=32\n",
+          ple_format_tag(row_format),
+          static_cast<unsigned long long>(row_bytes_value),
+          static_cast<unsigned long long>(row_cache_->capacity_rows),
+          static_cast<double>(row_cache_->total_bytes) / (1024.0 * 1024.0));
+    }
+  });
+  return row_cache_.get();
+}
+
+std::uint64_t PleNgramTable::cache_capacity_rows() const noexcept {
+  const RowCache *c = row_cache_ptr_.load(std::memory_order_acquire);
+  return c ? c->capacity_rows : 0ULL;
+}
+
+std::uint64_t PleNgramTable::cache_bytes() const noexcept {
+  const RowCache *c = row_cache_ptr_.load(std::memory_order_acquire);
+  return c ? c->total_bytes : 0ULL;
+}
+
 void PleNgramTable::prefault_rows(std::span<const std::uint64_t> rows) const {
   if (rows.empty())
     return;
+  if (is_row_interleaved() && !ple_interleaved_use_mmap() && fd_ >= 0) {
+    RowCache *cache = ensure_row_cache();
+    if (cache == nullptr)
+      return;
+    const size_t rb = static_cast<size_t>(row_bytes_value);
+    std::vector<uint64_t> uniq(rows.begin(), rows.end());
+    std::sort(uniq.begin(), uniq.end());
+    uniq.erase(std::unique(uniq.begin(), uniq.end()), uniq.end());
+    struct MissItem {
+      uint64_t offset;
+      uint64_t row_id;
+    };
+    std::vector<MissItem> misses;
+    misses.reserve(uniq.size());
+    for (uint64_t rid : uniq) {
+      const auto s = std::ranges::upper_bound(shards, rid, {}, &Shard::end_row);
+      if (s == shards.end())
+        continue;
+      if (!cache->contains(rid)) {
+        const uint64_t local = rid - s->first_row;
+        misses.push_back({s->code_offset + local * rb, rid});
+      }
+    }
+    if (misses.empty())
+      return;
+    std::sort(misses.begin(), misses.end(),
+              [](const MissItem &a, const MissItem &b) {
+                return a.offset < b.offset;
+              });
+#if defined(__APPLE__)
+    if (misses.size() >= 4U) {
+      constexpr size_t kMinChunk = 2U;
+      constexpr size_t kMaxWorkers = 32U;
+      const size_t workers = std::min<size_t>(
+          kMaxWorkers, (misses.size() + kMinChunk - 1U) / kMinChunk);
+      const size_t chunk = (misses.size() + workers - 1U) / workers;
+      struct PrefCtx {
+        int fd;
+        size_t rb;
+        RowCache *cache;
+        const MissItem *misses;
+        size_t n;
+        size_t chunk;
+      } ctx{fd_, rb, cache, misses.data(), misses.size(), chunk};
+      dispatch_apply_f(
+          workers, dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), &ctx,
+          [](void *raw, size_t w) {
+            auto *c = static_cast<PrefCtx *>(raw);
+            const size_t begin = w * c->chunk;
+            if (begin >= c->n)
+              return;
+            const size_t end = std::min(c->n, begin + c->chunk);
+            std::vector<std::byte> tmp(c->rb);
+            for (size_t idx = begin; idx < end; ++idx) {
+              try {
+                read_at(c->fd, c->misses[idx].offset, tmp);
+                c->cache->insert(c->misses[idx].row_id, tmp.data());
+              } catch (...) {
+              }
+            }
+          });
+      cache_misses_.fetch_add(misses.size(), std::memory_order_relaxed);
+      disk_bytes_read_.fetch_add(misses.size() * rb, std::memory_order_relaxed);
+      return;
+    }
+#endif
+    std::vector<std::byte> tmp(rb);
+    for (const auto &m : misses) {
+      read_at(fd_, m.offset, tmp);
+      cache->insert(m.row_id, tmp.data());
+    }
+    cache_misses_.fetch_add(misses.size(), std::memory_order_relaxed);
+    disk_bytes_read_.fetch_add(misses.size() * rb, std::memory_order_relaxed);
+    return;
+  }
   if (mmap_base_ == nullptr || mmap_size_ == 0U) {
     advise_rows(rows);
     return;
@@ -459,14 +713,187 @@ void PleNgramTable::read_rows_interleaved_into(
     throw std::invalid_argument(
         "row-interleaved PLE destination span too small");
   }
-  if (rows.size() >= 16U &&
-      !(skip_advise && mmap_base_ != nullptr && ple_interleaved_use_mmap())) {
-    advise_rows(rows);
-  }
+  const bool use_mmap = (mmap_base_ != nullptr) && ple_interleaved_use_mmap();
+  RowCache *cache = use_mmap ? nullptr : ensure_row_cache();
+
   struct RowReq {
     uint64_t offset;
+    uint64_t row_id;
     size_t out_idx;
   };
+  if (cache != nullptr && fd_ >= 0) {
+    std::vector<RowReq> reqs;
+    reqs.reserve(rows.size());
+    for (size_t i = 0; i < rows.size(); ++i) {
+      const auto shard =
+          std::ranges::upper_bound(shards, rows[i], {}, &Shard::end_row);
+      if (shard == shards.end())
+        throw std::out_of_range("PLE row outside shards");
+      const uint64_t local = rows[i] - shard->first_row;
+      reqs.push_back({shard->code_offset + local * rb, rows[i], i});
+    }
+
+    std::vector<RowReq> misses;
+    std::uint64_t hits = 0;
+#if defined(__APPLE__)
+    if (reqs.size() >= 64U) {
+      constexpr size_t kMinChunk = 32U;
+      constexpr size_t kMaxLookupWorkers = 16U;
+      const size_t workers = std::min<size_t>(
+          kMaxLookupWorkers, (reqs.size() + kMinChunk - 1U) / kMinChunk);
+      const size_t chunk = (reqs.size() + workers - 1U) / workers;
+      std::vector<std::vector<RowReq>> worker_misses(workers);
+      std::vector<std::uint64_t> worker_hits(workers, 0ULL);
+      struct LookupCtx {
+        RowCache *cache;
+        size_t rb;
+        std::byte *dst_base;
+        const RowReq *reqs;
+        size_t n;
+        size_t chunk;
+        std::vector<RowReq> *worker_misses;
+        std::uint64_t *worker_hits;
+      } lctx{cache, rb, dest.data(), reqs.data(), reqs.size(), chunk,
+             worker_misses.data(), worker_hits.data()};
+      dispatch_apply_f(
+          workers, dispatch_get_global_queue(QOS_CLASS_USER_INTERACTIVE, 0),
+          &lctx, [](void *raw, size_t w) {
+            auto *c = static_cast<LookupCtx *>(raw);
+            const size_t begin = w * c->chunk;
+            if (begin >= c->n)
+              return;
+            const size_t end = std::min(c->n, begin + c->chunk);
+            auto &ml = c->worker_misses[w];
+            std::uint64_t lh = 0;
+            for (size_t idx = begin; idx < end; ++idx) {
+              const auto &r = c->reqs[idx];
+              if (c->cache->lookup_copy(r.row_id,
+                                        c->dst_base + r.out_idx * c->rb)) {
+                ++lh;
+              } else {
+                ml.push_back(r);
+              }
+            }
+            c->worker_hits[w] = lh;
+          });
+      size_t total_miss = 0;
+      for (size_t w = 0; w < workers; ++w) {
+        hits += worker_hits[w];
+        total_miss += worker_misses[w].size();
+      }
+      misses.reserve(total_miss);
+      for (size_t w = 0; w < workers; ++w) {
+        misses.insert(misses.end(), worker_misses[w].begin(),
+                      worker_misses[w].end());
+      }
+    } else
+#endif
+    {
+      misses.reserve(reqs.size());
+      for (const auto &r : reqs) {
+        if (cache->lookup_copy(r.row_id, dest.data() + r.out_idx * rb)) {
+          ++hits;
+        } else {
+          misses.push_back(r);
+        }
+      }
+    }
+
+    if (misses.empty()) {
+      rows_read_.fetch_add(rows.size(), std::memory_order_relaxed);
+      cache_hits_.fetch_add(hits, std::memory_order_relaxed);
+      return;
+    }
+
+    std::sort(misses.begin(), misses.end(),
+              [](const RowReq &a, const RowReq &b) {
+                return (a.offset < b.offset) ||
+                       (a.offset == b.offset && a.out_idx < b.out_idx);
+              });
+    struct UniqueMiss {
+      uint64_t offset;
+      uint64_t row_id;
+      size_t first_out;
+      size_t dup_begin;
+      size_t dup_count;
+    };
+    std::vector<UniqueMiss> groups;
+    std::vector<size_t> dup_outs;
+    groups.reserve(misses.size());
+    for (size_t i = 0; i < misses.size();) {
+      size_t j = i + 1;
+      while (j < misses.size() && misses[j].offset == misses[i].offset)
+        ++j;
+      const size_t dup_begin = dup_outs.size();
+      for (size_t k = i + 1; k < j; ++k)
+        dup_outs.push_back(misses[k].out_idx);
+      groups.push_back({misses[i].offset, misses[i].row_id, misses[i].out_idx,
+                        dup_begin, dup_outs.size() - dup_begin});
+      i = j;
+    }
+
+    const auto fetch_miss = [&](const UniqueMiss &g) {
+      std::byte *dst = dest.data() + g.first_out * rb;
+      read_at(fd_, g.offset, std::span<std::byte>(dst, rb));
+      cache->insert(g.row_id, dst);
+      for (size_t k = 0; k < g.dup_count; ++k) {
+        std::memcpy(dest.data() + dup_outs[g.dup_begin + k] * rb, dst, rb);
+      }
+    };
+
+#if defined(__APPLE__)
+    if (groups.size() >= 4U) {
+      constexpr size_t kMinChunk = 2U;
+      constexpr size_t kMaxWorkers = 32U;
+      const size_t workers = std::min<size_t>(
+          kMaxWorkers, (groups.size() + kMinChunk - 1U) / kMinChunk);
+      const size_t chunk = (groups.size() + workers - 1U) / workers;
+      std::vector<std::exception_ptr> errors(workers);
+      struct ApplyCtx {
+        const decltype(fetch_miss) *fn;
+        const UniqueMiss *groups;
+        size_t n_groups;
+        size_t chunk;
+        std::exception_ptr *errors;
+      } ctx{&fetch_miss, groups.data(), groups.size(), chunk, errors.data()};
+      dispatch_apply_f(
+          workers, dispatch_get_global_queue(QOS_CLASS_USER_INTERACTIVE, 0),
+          &ctx, [](void *raw, size_t w) {
+            auto *c = static_cast<ApplyCtx *>(raw);
+            const size_t begin = w * c->chunk;
+            if (begin >= c->n_groups)
+              return;
+            const size_t end = std::min(c->n_groups, begin + c->chunk);
+            try {
+              for (size_t idx = begin; idx < end; ++idx) {
+                (*c->fn)(c->groups[idx]);
+              }
+            } catch (...) {
+              c->errors[w] = std::current_exception();
+            }
+          });
+      for (const auto &err : errors) {
+        if (err)
+          std::rethrow_exception(err);
+      }
+    } else
+#endif
+    {
+      for (const auto &g : groups)
+        fetch_miss(g);
+    }
+
+    rows_read_.fetch_add(rows.size(), std::memory_order_relaxed);
+    cache_hits_.fetch_add(hits, std::memory_order_relaxed);
+    cache_misses_.fetch_add(groups.size(), std::memory_order_relaxed);
+    disk_bytes_read_.fetch_add(groups.size() * rb, std::memory_order_relaxed);
+    return;
+  }
+
+  // Fallback path: explicit USE_MMAP=1 or OMLX_M5_PLE_ROW_CACHE_MB=0.
+  if (rows.size() >= 16U && !(skip_advise && use_mmap)) {
+    advise_rows(rows);
+  }
   std::vector<RowReq> reqs;
   reqs.reserve(rows.size());
   for (size_t i = 0; i < rows.size(); ++i) {
@@ -475,7 +902,7 @@ void PleNgramTable::read_rows_interleaved_into(
     if (shard == shards.end())
       throw std::out_of_range("PLE row outside shards");
     const uint64_t local = rows[i] - shard->first_row;
-    reqs.push_back({shard->code_offset + local * rb, i});
+    reqs.push_back({shard->code_offset + local * rb, rows[i], i});
   }
   std::sort(reqs.begin(), reqs.end(), [](const RowReq &a, const RowReq &b) {
     return (a.offset < b.offset) ||
@@ -502,7 +929,7 @@ void PleNgramTable::read_rows_interleaved_into(
     i = j;
   }
 
-  const bool use_mmap = (mmap_base_ != nullptr) && ple_interleaved_use_mmap();
+  std::atomic<std::uint64_t> pread_groups{0};
   const auto fetch_group = [&](const UniqueGroup &g) {
     std::byte *dst = dest.data() + g.first_out * rb;
     if (use_mmap && g.offset >= mmap_file_offset_ &&
@@ -510,6 +937,7 @@ void PleNgramTable::read_rows_interleaved_into(
       std::memcpy(dst, mmap_base_ + (g.offset - mmap_file_offset_), rb);
     } else if (fd_ >= 0) {
       read_at(fd_, g.offset, std::span<std::byte>(dst, rb));
+      pread_groups.fetch_add(1ULL, std::memory_order_relaxed);
     } else if (mmap_base_ != nullptr && g.offset >= mmap_file_offset_ &&
                g.offset - mmap_file_offset_ + rb <= mmap_size_) {
       std::memcpy(dst, mmap_base_ + (g.offset - mmap_file_offset_), rb);
@@ -523,8 +951,8 @@ void PleNgramTable::read_rows_interleaved_into(
 
 #if defined(__APPLE__)
   if (groups.size() >= 16U) {
-    constexpr size_t kMinChunk = 4U;
-    constexpr size_t kMaxWorkers = 16U;
+    constexpr size_t kMinChunk = 2U;
+    constexpr size_t kMaxWorkers = 32U;
     const size_t workers = std::min<size_t>(
         kMaxWorkers, (groups.size() + kMinChunk - 1U) / kMinChunk);
     const size_t chunk = (groups.size() + workers - 1U) / workers;
@@ -557,12 +985,18 @@ void PleNgramTable::read_rows_interleaved_into(
         std::rethrow_exception(err);
     }
     rows_read_.fetch_add(rows.size(), std::memory_order_relaxed);
+    disk_bytes_read_.fetch_add(
+        pread_groups.load(std::memory_order_relaxed) * rb,
+        std::memory_order_relaxed);
     return;
   }
 #endif
   for (const auto &g : groups)
     fetch_group(g);
   rows_read_.fetch_add(rows.size(), std::memory_order_relaxed);
+  disk_bytes_read_.fetch_add(
+      pread_groups.load(std::memory_order_relaxed) * rb,
+      std::memory_order_relaxed);
 }
 
 std::vector<std::byte>
