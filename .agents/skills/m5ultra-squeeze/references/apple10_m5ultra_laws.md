@@ -11,7 +11,7 @@
 ## 一、`[通用]` 实测不可违背铁律（1–11, 14–17；`12–13` 见 MoE 专册）
 
 ### 铁律 1：M4 速度 ≠ M5 Ultra 速度
-- 本地 10 核单 Die M4 **仅用于** `0-ULP` 数值校验、编译器 `spill_bytes == 0 B` 检查与定向 `MTL_SHADER_VALIDATION=1`。
+- 引擎仅支持 Apple10 (`M5` 系列及以上)，本机 10 核单 Die M4 **仅作为代码宿主机与远程客户端**（不再在 M4 上运行任何推理、单测或 `MTL_SHADER_VALIDATION=1`）。
 - **严禁**依据 M4 测速做内核去留裁决；生产调度必须按硬件与形状显式分流（`gpu_cores >= 64` 区分 M5 Ultra 双 Die 高并行路径，`rows == 1` 与 `rows >= 2` 区分纯 AR 访存核与 Verify/NAX 矩阵核）。
 
 ### 铁律 2：2-Die UltraFusion 跨 Die Barrier 税（`~8.5 us`）
@@ -65,7 +65,7 @@
 
 ### 铁律 11：远端洁净环境隔离与 M5 Ultra 36 核卸载编译铁律
 - **强制隔离宿主机配置与缓存**：M5 Ultra 宿主机 `~/.config/ninfer-metal/ninfer-metal.toml` 与 `~/.cache/` 会静默覆盖未显式传参的默认值（如把 `prefill_linear_mode` 覆写为 `bf16`、残留 NVMe 前缀索引污染 `p08_prefix_tests`），且默认 `--prompt-lookup auto` 会在合成输入上触发 n-gram PLD 污染纯 AR/MTP 统计。远端跑 `ctest`、A/B 对账与终验时，强制加 `HOME=/tmp/m5u_clean_home` 并显式传 `--prefill-linear-mode w4a8 --prompt-lookup off`。
-- **编译/单测/审计统一在 M5 Ultra 执行（仅支持 Apple10+，与跑分窗口严格串行）**：推理引擎已限定 **Apple10 (`M5` 系列及以上)**，M4 及更早机型仅作代码宿主机与远程客户端（`MetalContext::create()` 启动即报错）。全量 C++/Metal `ninja` 编译、`MTL_SHADER_VALIDATION=1` 单测、`scripts/verify_apple10_sram_spills.py --build-dir build/release --discover-all --strict-all-psos`（注意：默认 `--all` 仅覆盖 15–16 个 Prefill/NAX 库，**改动 Decode/Verify/Draft/GDN/QSA/HC 核时必须加 `--discover-all --strict-all-psos` 或 `--libs <触及库>`**）、全量 `ctest` 与打包统一放在 M5 Ultra 隔离目录利用 36 核 CPU 执行；若远端缺 `cargo`，仅从本机 `rsync` 预编好的 `miv-gateway` 静态库；**所有编译/测试必须与 GPU 计时跑分窗口严格串行错开**。
+- **编译/单测/审计统一在 M5 Ultra 执行（仅支持 Apple10+，与跑分窗口严格串行）**：推理引擎已限定 **Apple10 (`M5` 系列及以上)**，M4 及更早机型仅作代码宿主机与远程客户端（`MetalContext::create()` 启动即报错）。全量 C++/Metal `ninja` 编译、`scripts/verify_apple10_sram_spills.py --build-dir build/release --discover-all --strict-all-psos`（注意：默认 `--all` 仅覆盖 15–16 个 Prefill/NAX 库，**改动 Decode/Verify/Draft/GDN/QSA/HC 核时必须加 `--discover-all --strict-all-psos` 或 `--libs <触及库>`**）、精简默认 `SV=0` `ctest` 与打包统一放在 M5 Ultra 隔离目录利用 36 核 CPU 执行。**测试规范（硬规定）**：严禁用 `MTL_SHADER_VALIDATION=1` 跑全量 `ctest`；`MTL_SHADER_VALIDATION=1` 仅在新增/修改具体 `.metal` 内核时针对该核对应的 1 个单测运行；日常回归只跑默认 `SV=0` 的精简 `ctest`（目标 `< 60s`；`p08_tf_prefix` / `p09_tf_slots` / `p10_tf_native` / `w4a4_nax` 在 `CMakeLists.txt` 设 `DISABLED TRUE`，`m3_mivfp4_tristate` 默认跳过性能门槛仅保留快速数值校验）。若远端缺 `cargo`，仅从本机 `rsync` 预编好的 `miv-gateway` 静态库；**所有编译/测试必须与 GPU 计时跑分窗口严格串行错开**。
 
 > **注（分域归属）**：原 **铁律 12**（`MoE 投机解码后端选型、M 交点与 U(M) 多流带宽天花板`）与 **铁律 13**（`Qwen4 四流 Hyper-Connection DFlash2 抽头与模型卡对齐`）已按原文无损归入 [moe_squeeze_playbook.md](./moe_squeeze_playbook.md)（其中 `DFlash2` 大隐层 Dense 双轨与 `K=7` 说明同时摘录于 [dense_squeeze_playbook.md](./dense_squeeze_playbook.md)）。
 

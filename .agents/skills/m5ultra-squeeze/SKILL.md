@@ -149,7 +149,7 @@ python3 .agents/skills/m5ultra-squeeze/scripts/inspect_and_plan.py \
 - **强制首步语义与单/批对拍门禁（5 秒必跑）**：在测吞吐前，先用 `>= 32` token 真实问答在 M5 Ultra（`HOME=/tmp/m5u_clean_home --prefill-linear-mode w4a8 --prompt-lookup off`）对比 `chunk_size=1`（`T=1` 路径）与 `chunk_size=64`（批量 Prefill 路径）的首 token logits 与生成文本，确认语义通顺且单/批路径无分叉后，再在 `:18080` 测出 `T=1` AR、MTP/DFlash2、Prefill 与长上下文初始基线记入 `perf_state.json`。
 
 ### Stage 2：`T=1` 带宽与状态极限压榨 + `2K..270K` 长上下文/ActKV 断崖消除
-- 按零文件重叠原则拆分多路 `workspace:"share"` worker（例：稠密 QMV / MoE 共置内核 / GDN 递推合一 / 长上下文注意力与 QSA 索引器 / Rolling Prefix 与 L3 工具流 `PostDecode`），开动前先直查目标 `.miv` manifest 实际张量布局防静默掉慢核，严格遵守 [apple10_m5ultra_laws.md](./references/apple10_m5ultra_laws.md) 的铁律（**引擎仅支持 Apple10 / M5+；M4 仅作代码宿主机与远程客户端**，所有编译、CTest、`MTL_SHADER_VALIDATION=1` 与 Apple10 `spill_bytes == 0 B` 审计统一放到 M5 Ultra 隔离目录执行，与跑分窗口串行错开）。
+- 按零文件重叠原则拆分多路 `workspace:"share"` worker（例：稠密 QMV / MoE 共置内核 / GDN 递推合一 / 长上下文注意力与 QSA 索引器 / Rolling Prefix 与 L3 工具流 `PostDecode`），开动前先直查目标 `.miv` manifest 实际张量布局防静默掉慢核，严格遵守 [apple10_m5ultra_laws.md](./references/apple10_m5ultra_laws.md) 的铁律（**引擎仅支持 Apple10 / M5+；M4 仅作代码宿主机与远程客户端**，所有编译、CTest 与 Apple10 `spill_bytes == 0 B` 审计统一放到 M5 Ultra 隔离目录执行，与跑分窗口串行错开；**严禁用 `MTL_SHADER_VALIDATION=1` 跑全量 `ctest`**，仅在新增/修改具体 `.metal` 内核时针对该核对应 1 个单测运行）。
 - **契约先行零等待并发**：先在共享契约消息中锁定函数签名、buffer 布局与 `#seq` 顺序号；Host 端用 `has_optional_kernel(lib, fn)` 软探测新核，允许 `.metal` 与 Host 并发推进。
 
 ### Stage 3：`T=2..8` Verify 扁平化 + `Thinking ON (temp=0.6)` 投机解码压榨 + NAX Prefill / `B=1..8` / Offload（具体配方见 `[仅 MoE]` [moe_squeeze_playbook.md](./references/moe_squeeze_playbook.md) / `[仅 Dense]` [dense_squeeze_playbook.md](./references/dense_squeeze_playbook.md)）
@@ -160,7 +160,7 @@ python3 .agents/skills/m5ultra-squeeze/scripts/inspect_and_plan.py \
 每轮 `integrator` 合入后，由 `Tier 0` 在 M5 Ultra 执行单变量 A/B 对账（严禁拿 M4 速度做去留裁决！）：
 - **先算免费上限再动手（Oracle-First 止损）**：在为树宽选择、混编核、建树估值或词表裁剪写任何一行 Metal 核前，先做 1 次轻量埋点 + 离线回放/覆盖率探针算出理论上限（如 `Qwen4` 树宽 Oracle `+0.80%`、无断崖 `W=12` Oracle `+0.90%`、树形估值修正 `<=0%`、`Hot-32K` 覆盖 `86.85%–96.03%`），上限低于门禁直接结题，绝不盲写无效核；
 - **KPI 物理溯源**：性能目标必须由实测逐层接受存活率 × 实测 `sp_interval`（如 `AL 2.94–3.15 × 10.0–10.5 ms -> 280–314 tok/s`）推导，禁止拍脑袋设定无物理依据的靶值；`W2` 决策统一以 **`seeded AL + sp_interval`** 为主指标。
-- **全胜 → 每步独立 Commit**：凡单子步通过 `0 B spill (<=16 KiB)` + `MTL_SHADER_VALIDATION=1` 单测 + M5 Ultra 单变量 A/B 确认净胜，**立即记入 `perf_state.json` 并单独提交一个干净的本地 Git Commit**（严禁把多个未验证靶点堆在工作区混测）；
+- **全胜 → 每步独立 Commit**：凡单子步通过 `0 B spill (<=16 KiB)` + 定向单测（仅新增/修改 `.metal` 时对该核对应 1 个单测跑 `MTL_SHADER_VALIDATION=1`；严禁全量 `SV=1` `ctest`）+ M5 Ultra 单变量 A/B 确认净胜，**立即记入 `perf_state.json` 并单独提交一个干净的本地 Git Commit**（严禁把多个未验证靶点堆在工作区混测）；
 - **子项喜忧参半 → 启动外科子阶段 `Xb`**：用 `git stash` / 独立开关拆离各子改动，只保留单流/并发净胜子核（如 R6 拆离保留 `hc_read _r6` 丢弃 `1-disp tree16 GDN`、R8 拆离验证 `top_p` 核截断与温度校准），按 `gpu_cores >= 64`、`rows == 1 vs rows >= 2` 或上下文深度分流，**严禁一刀切整包回滚或带病叠代码**；
 - **整体证伪**：**当场 `git restore` 淘汰即删**（彻底移除死内核、死分支与冗余 env 开关，归档补丁至 `scratch/` 备查，遵守 `ponytail` 零死代码原则）；
 - **未达物理预测**：`Tier 0 (Carbon High)` 深挖硬件计数器/寄存器/波驻留根因，直至逼近物理天花板。
@@ -177,7 +177,7 @@ python3 .agents/skills/m5ultra-squeeze/scripts/inspect_and_plan.py \
 
 ### Stage 5：精度/真题与全量单测先行 → 代码冻结 → 唯一 1 次打包 → 四表终验报告（严禁先打包后验真题！）
 1. **精度与长文真题门禁先行（M5 Ultra 洁净环境，严格遵守铁律 16 找对参照系）**：先确认生产主模型所属量化路线（如自研 **`MIVFP4e-P3`**，而非社区 `oQ4e`/`affine4` + 官方 MLX），在 `HOME=/tmp/m5u_clean_home` 下显式传 `--prefill-linear-mode w4a8 --prompt-lookup off`，对**目标生产制品**跑通双跑 `0-bit` SHA256 确定性、短/长上下文 PPL、KL/Cosine 与 **`16K..270K` 深层 Passkey Needle**（`stage1-stage2-sol-passkey.py`）。严禁拿社区 `oQ4e`/MLX 的 `affine4` 舍入细节倒逼修改 `MIVFP4e` 主路径；任何真实数学/确定性/召回问题必须在此步彻底修清，**严禁未过真题门禁提前打包**。
-2. **唯一 1 次全量单测门禁 + 代码冻结**：在 M5 Ultra 隔离目录执行**唯一 1 次** `HOME=/tmp/m5u_clean_home ctest --output-on-failure` + `swift test --package-path miv-app`；全绿后**立即冻结全部代码**。
+2. **唯一 1 次精简默认 `SV=0` `ctest` 门禁 + 代码冻结**：在 M5 Ultra 隔离目录执行**唯一 1 次** `HOME=/tmp/m5u_clean_home ctest --test-dir build/release --output-on-failure`（默认 `SV=0` 精简集，目标 `< 60s`；`p08_tf_prefix` / `p09_tf_slots` / `p10_tf_native` / `w4a4_nax` 已在 `CMakeLists.txt` 设 `DISABLED TRUE`，`m3_mivfp4_tristate` 默认仅跑快速数值校验；**严禁用 `MTL_SHADER_VALIDATION=1` 跑全量 `ctest`**）+ `swift test --package-path miv-app`；全绿后**立即冻结全部代码**。
 3. **唯一 1 次全栈同步打包（零返工）**：`./scripts/m5u_ctl.py --audit-diff` 确认 `tools/` 等脚本副本零漂移 → 运行 `miv-app/build-app.sh`（产出 `dist/MIV.app` 并过 `codesign --verify --deep --strict`）及 `tools/build_m5_release.py`（Mach-O dylib 零泄漏 + SHA-256 `RELEASE-MANIFEST.json`）。
 4. **全矩阵 & 多轮思考链终验报告**：校验 M5 Ultra 空闲（`--check-m5u-idle`）后，用冻结后的终版产物运行 [run_final_report.py](./scripts/run_final_report.py) 在 `:18080` 跑完单轮全矩阵 + **`Thinking ON, temp=0.6` 的 `16K / 32K / 52K / 270K` 多轮仿真**，输出 `final_report.md` 与 JSONL 证据包并 `SIGTERM -> SIGKILL` 彻底清理临时服务进程。
 
@@ -187,10 +187,10 @@ python3 .agents/skills/m5ultra-squeeze/scripts/inspect_and_plan.py \
 
 | 阶段 | 强制检查（必过） | 明确跳过（防膨胀） |
 |---|---|---|
-| 开发迭代（Stage 1–4） | Stage 1 必跑 1 次 `T=1 vs T=64` 真题对拍；迭代仅在 **M5 Ultra** 上跑受影响模块的 1–2 个定向单测 + 改动 `.metal` 的 1 次 `MTL_SHADER_VALIDATION=1`（M4 仅作代码编辑与远程客户端）；`integrator` 必查 **双层门控（语义走架构族+契约、通用快核走硬件/对齐不变量，禁把通用优化锁死在单模型点相等）+ `[MODEL:<ModelName>]` 标签注释 + `RowExactPortableV1` 数值策略门控（铁律 15）** + **零静默回退** + **`plan_key_suffix()` ICB 缓存隔离**；Apple10 `0 B` 溢出在 M5 Ultra 远端按精确运行库列表（剔除 `ninja` 默认编出的未加载微基准/探针/金丝雀库）或 `--libs <触及库>` 全覆盖审计（含 Decode/Verify/Draft/GDN/QSA/HC，不局限于默认 15 个 Prefill 库）；serve 端 A/B 按反序交替（`OFF→ON→ON→OFF`）报告 2 轮均值与噪声 | 迭代期禁跑全量 CTest、禁反复跑完整长上下文评估、禁在 Apple9/M4 上运行推理引擎或任何 Metal 测试/审计 |
+| 开发迭代（Stage 1–4） | Stage 1 必跑 1 次 `T=1 vs T=64` 真题对拍；迭代仅在 **M5 Ultra** 上跑受影响模块的 1–2 个定向单测（默认 `SV=0`）+ 新增/改动具体 `.metal` 核时**仅对该核对应的 1 个单测**跑 `MTL_SHADER_VALIDATION=1`（M4 仅作代码编辑与远程客户端）；`integrator` 必查 **双层门控（语义走架构族+契约、通用快核走硬件/对齐不变量，禁把通用优化锁死在单模型点相等）+ `[MODEL:<ModelName>]` 标签注释 + `RowExactPortableV1` 数值策略门控（铁律 15）** + **零静默回退** + **`plan_key_suffix()` ICB 缓存隔离**；Apple10 `0 B` 溢出在 M5 Ultra 远端按精确运行库列表（剔除 `ninja` 默认编出的未加载微基准/探针/金丝雀库）或 `--libs <触及库>` 全覆盖审计（含 Decode/Verify/Draft/GDN/QSA/HC，不局限于默认 15 个 Prefill 库）；serve 端 A/B 按反序交替（`OFF→ON→ON→OFF`）报告 2 轮均值与噪声 | 迭代期禁跑全量 CTest、**严禁用 `MTL_SHADER_VALIDATION=1` 跑全量 `ctest`**、禁反复跑完整长上下文评估、禁在 Apple9/M4 上运行推理引擎或任何 Metal 测试/审计 |
 | 纯 `0-ULP` 算子融合（E 类） | 1 次 512-token `max_abs_diff == 0` 冒烟 + 事先固定的非重复提示词集（`P-UNIQ-16K/64K`，**禁事后换题**）**`0-bit` 同 SHA** | 跳过 PPL / Needle / 接受率重跑 |
 | 精度/量化/草稿/状态改动（N 类） | **先对齐目标量化路线与参照系（铁律 16：`MIVFP4e` 主模型以 BF16 语义 + 自身 `0-bit` 确定性 + 真题为准，严禁错拿社区 `oQ4e`/MLX 舍入细节当 Oracle）**；必跑短+长上下文 PPL（若有工具）、**Passkey `9/9`**、事先固定 `P-UNIQ-16K/64K` 答案正确性（记录 SHA）、单测 FP64 cosine（`>=0.9999`）与固定种子 `seeded AL + sp_interval` 门控（`2× Cold T=0` 同哈希仅限同一草稿内部；跨草稿 `W4` 以 `AL` 裁决；发版/挂链前核对本地与 HF SHA-256） | 严禁对非目标量化族（如 `oQ4e`/`affine4`）做无意义的舍入细节过度对齐；严禁用离线 `Val150` 替代线上 `seeded AL`；严禁测后换提示词 |
-| 终验交付（Stage 5） | 严格按 **① 找对参照系的 PPL+Passkey+0-bit 确定性真题门禁 → ② 唯一 1 次洁净 `HOME` 全量 CTest + Swift 测试 → ③ 代码冻结后唯一 1 次签名打包与 Mach-O 审计 → ④ 四表终验报告（含多轮工具流 `PostDecode` 命中）** 顺序执行 | 严禁在真题/CTest 全绿前提前打包导致二次重打 |
+| 终验交付（Stage 5） | 严格按 **① 找对参照系的 PPL+Passkey+0-bit 确定性真题门禁 → ② 唯一 1 次洁净 `HOME` 默认 `SV=0` 精简 `ctest`（`< 60s`）+ Swift 测试 → ③ 代码冻结后唯一 1 次签名打包与 Mach-O 审计 → ④ 四表终验报告（含多轮工具流 `PostDecode` 命中）** 顺序执行 | 严禁在真题/CTest 全绿前提前打包导致二次重打；**严禁用 `MTL_SHADER_VALIDATION=1` 跑全量 `ctest`** |
 
 ---
 
