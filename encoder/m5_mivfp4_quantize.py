@@ -3743,8 +3743,16 @@ def plan_mivfp4_encode(
     plan_features: dict[str, Any] = {
         "colocated_moe_gate_up": bool(coloc_gate_to_up),
         "expert_closed_loop": bool(closed_loop and expert_closed_loop),
-        "mtp_output_mode": eff_mtp_mode,
-        "ple_output_mode": eff_ple_mode,
+        "mtp_output_mode": (
+            "embedded"
+            if (route == "transcode" and eff_mtp_mode == "separate")
+            else eff_mtp_mode
+        ),
+        "ple_output_mode": (
+            "embedded"
+            if (route == "transcode" and eff_ple_mode == "separate")
+            else eff_ple_mode
+        ),
     }
     if hc_mivfp4_fwht64 and is_qwen4:
         plan_features["qwen4_hc_quant"] = hc_quant_mode
