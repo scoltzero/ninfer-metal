@@ -970,7 +970,7 @@ parse_linear_route_ab(const LoadOptions &options,
   const auto entry = options.path_overrides.find("linear_route_ab");
   if (entry == options.path_overrides.end())
     return {};
-  if (capabilities.profile.probe.apple_gpu_family < 9)
+  if (capabilities.device.apple_gpu_family < 9)
     throw std::invalid_argument("linear_route_ab requires Apple9+ GPU");
   std::array<std::string_view, 6> fields;
   std::string_view text = entry->second;
@@ -1011,7 +1011,7 @@ parse_moe_route_ab(const LoadOptions &options,
   const auto entry = options.path_overrides.find("moe_route_ab");
   if (entry == options.path_overrides.end())
     return {};
-  if (capabilities.profile.probe.apple_gpu_family < 9)
+  if (capabilities.device.apple_gpu_family < 9)
     throw std::invalid_argument("moe_route_ab requires Apple9+ GPU");
   std::array<std::string_view, 7> fields;
   std::string_view text = entry->second;
@@ -2020,7 +2020,7 @@ public:
     }
     const auto &capabilities = context.capabilities();
     const bool apple9_or_newer =
-        capabilities.profile.probe.apple_gpu_family >= 9;
+        capabilities.device.apple_gpu_family >= 9;
     bool enable_m4_short_routes = capabilities.device_name == "Apple M4";
     if (const auto it = options.path_overrides.find("m4_short_routes");
         it != options.path_overrides.end()) {
@@ -2601,12 +2601,7 @@ public:
         sampling_contract == SamplingContract::PositionCoupledV1;
     const auto flash_nax_override =
         options.path_overrides.find("flash_nax_prefill");
-    const bool apple10_nax =
-        (capabilities.device_name.starts_with("Apple M5") ||
-         capabilities.profile.probe.apple_gpu_family >= 10) &&
-        capabilities.profile.probe.runtime_os_major >= 27 &&
-        capabilities.profile.probe.metal4_compiler &&
-        capabilities.profile.probe.tensor_api;
+    const bool nax_ready = capabilities.device.nax_available;
     const bool real_model_prefill_eligible =
         config.hidden_size >= 1024 && config.full_attention_layers() > 0 &&
         (affine4_kv
@@ -2639,7 +2634,7 @@ public:
         !flash_nax_explicit_off &&
         (config.hidden_size >= 1024
              ? (real_model_prefill_eligible &&
-                (apple10_nax || flash_nax_explicit_on))
+                (nax_ready || flash_nax_explicit_on))
              : (!coupled && flash_nax_explicit_on));
     PrefillWorkspaceMode workspace_mode = PrefillWorkspaceMode::Performance;
     if (const auto ws_it = options.path_overrides.find("prefill_workspace_mode");
@@ -2744,15 +2739,7 @@ public:
 
       const bool has_quantized_trunk =
           (mivfp4_count > 0 || mxfp4_count > 0 || oq_affine_count > 0);
-      const bool force_apple10 = [] {
-        const char *env = std::getenv("OMLX_M5_FORCE_NAX_APPLE10");
-        return env != nullptr && std::string_view(env) == "1";
-      }();
-      const bool nax_hw_eligible =
-          (force_apple10 || apple10_nax) &&
-          capabilities.profile.probe.runtime_os_major >= 27 &&
-          capabilities.profile.probe.metal4_compiler &&
-          capabilities.profile.probe.tensor_api;
+      const bool nax_hw_eligible = capabilities.device.nax_available;
       const bool w4a8_disabled_env = [] {
         const char *env = std::getenv("OMLX_M5_DISABLE_W4A8_NAX");
         return env != nullptr && std::string_view(env) == "1";
@@ -3759,7 +3746,7 @@ public:
         capabilities.device_name == "Apple M4"
             ? "m4"
             : "apple" +
-                  std::to_string(capabilities.profile.probe.apple_gpu_family);
+                  std::to_string(capabilities.device.apple_gpu_family);
     if (enable_attention_split)
       route_table_id += ":attention-split-diagnostic-" + gpu_family_tag;
     if (coupled)
@@ -11202,7 +11189,7 @@ public:
           return std::nullopt;
         }
         const bool cpu_sel =
-            owner_.context.capabilities().profile.probe.apple_gpu_family < 9;
+            owner_.context.capabilities().device.apple_gpu_family < 9;
         const bool tokens_only = dflash_tokens_only();
         pending_proposal_ =
             pending_cost_->measure(RoundCostRecorder::draft, [&] {
@@ -13577,7 +13564,7 @@ private:
     flush_pending_post_ttft_prefix_save();
     const bool pt_on = phase_timing::enabled();
     const bool cpu_sel =
-        owner_.context.capabilities().profile.probe.apple_gpu_family < 9;
+        owner_.context.capabilities().device.apple_gpu_family < 9;
     const bool has_tree_controls =
         controls_ &&
         (request_.sampling.has_penalties() ||
@@ -17667,7 +17654,7 @@ NativeBackend::advance_batch(std::span<BackendTask *const> tasks,
         df_idxs.push_back(s);
     }
     const bool cpu_sel =
-        owner.context.capabilities().profile.probe.apple_gpu_family < 9;
+        owner.context.capabilities().device.apple_gpu_family < 9;
     const U32 df_ctx_cap = std::min<U32>(U32(options_.max_context), 1024U);
     const std::uint32_t qwen4_packed_max_tokens =
         (owner.config.hidden_size <= 2048 ||

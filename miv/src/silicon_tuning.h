@@ -90,28 +90,25 @@ inline SiliconTuningConfig
 resolve_silicon_tuning(const MetalContext &context,
                        const std::filesystem::path &json_override = {}) {
   const auto &caps = context.capabilities();
-  const std::uint32_t family = caps.profile.probe.apple_gpu_family;
-  std::uint32_t cores = probe_host_agx_gpu_cores();
-  const std::string_view dev = caps.device_name;
-
-  if (cores == 0) {
-    if (dev.find("Ultra") != std::string_view::npos)
-      cores = 64;
-    else if (dev.find("Max") != std::string_view::npos)
-      cores = 40;
-    else if (dev.find("Pro") != std::string_view::npos)
-      cores = 20;
-    else
-      cores = 10;
+  const auto &dev_cap = caps.device;
+  const std::uint32_t family = dev_cap.apple_gpu_family;
+  std::uint32_t cores = dev_cap.gpu_cores;
+  const bool forced_cores =
+      (std::getenv("OMLX_M5_GPU_CORES") != nullptr);
+  if (forced_cores) {
+    if (const char *env = std::getenv("OMLX_M5_GPU_CORES"); env && *env) {
+      const auto parsed = std::strtoul(env, nullptr, 10);
+      if (parsed > 0 && parsed <= 512) {
+        cores = static_cast<std::uint32_t>(parsed);
+      }
+    }
   }
 
   SiliconTuningConfig cfg;
   cfg.gpu_cores = cores;
   cfg.apple_gpu_family = family;
 
-  const bool forced_cores =
-      (std::getenv("OMLX_M5_GPU_CORES") != nullptr);
-  if (!forced_cores && family < 10 && !dev.starts_with("Apple M5")) {
+  if (!forced_cores && !dev_cap.is_apple10_or_newer) {
     cfg.profile_id = "apple-m4-dev";
     cfg.nominal_bandwidth_gbs = 120.0;
     cfg.bandwidth_scale_vs_ultra = 0.10;

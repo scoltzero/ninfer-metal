@@ -769,13 +769,8 @@ public:
       const char *dis_n32 = std::getenv("OMLX_M5_DISABLE_Q4_ZRAM_N32");
       const bool n32_allowed =
           !(dis_n32 != nullptr && std::string_view(dis_n32) == "1");
-      const auto &cap_probe = context.capabilities().profile.probe;
-      const char *force_a10 = std::getenv("OMLX_M5_FORCE_NAX_APPLE10");
-      const bool apple10_ok =
-          cap_probe.apple_gpu_family >= 10 ||
-          context.capabilities().device_name.starts_with("Apple M5") ||
-          (force_a10 != nullptr && std::string_view(force_a10) == "1");
-      if (n32_allowed && apple10_ok) {
+      const bool has_nax_layout = device_has_nax_layout(context);
+      if (n32_allowed && has_nax_layout) {
         if (const auto *tw = affine_nax_head_cache->find(head.object_id);
             tw && tw->n == 248320u && tw->padded_n == 248320u && tw->k == h &&
             tw->k >= 64u && (tw->k % 64u) == 0u && tw->bits == 4u &&
@@ -1015,28 +1010,28 @@ public:
       const bool use_gqa4_t16_nax =
           use_gqa4_t4 && !config.is_causal && config.head_dim == 128U &&
           max_w > 8U && max_w <= 16U &&
-          nax_apple10_eligible(context, directory,
-                               "omlx_m5_attention_nax_prefill.metallib",
-                               nullptr) &&
+          nax_library_available(context, directory,
+                                "omlx_m5_attention_nax_prefill.metallib",
+                                nullptr) &&
           dflash_q27b_s9_draft16_enabled() &&
           std::getenv("OMLX_M5_DRAFT_ATTN_SPLITS") == nullptr &&
           !disable_gqa4_t16_nax;
-      // [MODEL:Qwen4-35B-A3B] Stage 9 WI9.2b: B=1 GQA=8 T<=8 Apple10 NAX split-KV
+      // [MODEL:Qwen4-35B-A3B] Stage 9 WI9.2b: B=1 GQA=8 T<=8 NAX split-KV
       // reads K/V once per KV head across all 8 Q heads (4x KV BW reduction).
       const bool use_gqa8_t8_nax =
           (gqa == 8U) && config.head_dim == 128U && config.sliding_window > 64U &&
-          nax_apple10_eligible(context, directory,
-                               "omlx_m5_attention_nax_prefill.metallib",
-                               "OMLX_M5_DISABLE_Q4_S9_DFLASH_B1") &&
+          nax_library_available(context, directory,
+                                "omlx_m5_attention_nax_prefill.metallib",
+                                "OMLX_M5_DISABLE_Q4_S9_DFLASH_B1") &&
           std::getenv("OMLX_M5_DRAFT_ATTN_SPLITS") == nullptr &&
           !dflash_b1_gqa8_nax_disabled();
-      // [MODEL:Qwen3.8-Flash-Next] Stage 6 (WI6.4a): B=1 GQA=4 T<=8 Apple10 NAX
+      // [MODEL:Qwen3.8-Flash-Next] Stage 6 (WI6.4a): B=1 GQA=4 T<=8 NAX
       // split-KV reads K/V once per KV head across all 4 Q heads (2x KV BW reduction).
       const bool use_gqa4_t8_nax =
           (gqa == 4U) && config.head_dim == 128U && config.sliding_window > 64U &&
-          nax_apple10_eligible(context, directory,
-                               "omlx_m5_attention_nax_prefill.metallib",
-                               "OMLX_M5_DISABLE_FN_S6_DF2_GQA4_T8") &&
+          nax_library_available(context, directory,
+                                "omlx_m5_attention_nax_prefill.metallib",
+                                "OMLX_M5_DISABLE_FN_S6_DF2_GQA4_T8") &&
           std::getenv("OMLX_M5_DRAFT_ATTN_SPLITS") == nullptr &&
           !dflash_b1_gqa4_t8_nax_disabled();
       if (splits > 0U) {
@@ -1502,7 +1497,7 @@ public:
     const auto decision = resolve_linear_route(
         w, n, k, e.profile.capacity, context.capabilities().device_name,
         m4_short_routes, {}, linear_policy,
-        context.capabilities().profile.probe.apple_gpu_family);
+        context.capabilities().device.apple_gpu_family);
     detail::forward::linear(e, w, x, y, n, k, sums_ref, get("zero"),
                             decision.route);
     e.record_weight(w, n, k, decision.route.family, decision.source,
@@ -1529,7 +1524,7 @@ public:
     const U32 t = explicit_t.value_or(e.profile.capacity);
     const auto decision = resolve_linear_route(
         w, n, k, t, context.capabilities().device_name, m4_short_routes, {},
-        linear_policy, context.capabilities().profile.probe.apple_gpu_family);
+        linear_policy, context.capabilities().device.apple_gpu_family);
     detail::forward::linear(e, w, x, y, n, k, sums_ref, get("zero"),
                             decision.route, explicit_t);
     e.record_weight(w, n, k, decision.route.family, decision.source,
@@ -1580,7 +1575,7 @@ public:
     const auto decision = resolve_linear_route(
         w, n, k, e.profile.capacity, context.capabilities().device_name,
         m4_short_routes, {}, linear_policy,
-        context.capabilities().profile.probe.apple_gpu_family);
+        context.capabilities().device.apple_gpu_family);
     Ref x_leg = x;
     const bool pretiled_inline_fwht =
         (w.layout == "mx_nax_tiled_bk128_v1" ||
@@ -2350,7 +2345,7 @@ public:
       const auto head_route = resolve_linear_route(
           head, config.vocabulary_size, h, e.profile.capacity,
           context.capabilities().device_name, m4_short_routes, {},
-          linear_policy, context.capabilities().profile.probe.apple_gpu_family);
+          linear_policy, context.capabilities().device.apple_gpu_family);
       detail::forward::linear(e, head, head_in, get("logits"),
                               config.vocabulary_size, h, get("sums"),
                               get("zero"), head_route.route);
@@ -3398,7 +3393,7 @@ public:
                                       config.vocabulary_size, 0U,
                                       config.vocabulary_size};
     if (want_multispan && vspan.tail_n > 0U &&
-        affine_nax_apple10_or_forced(e)) {
+        e.metal_context().capabilities().device.nax_i8_fp8_layout_available) {
       if (const auto *tw = affine_nax_head_cache->find(head.object_id);
           tw && tw->n == 248320U && tw->k == h && tw->bits == 4u &&
           tw->bn == 32u && tw->group_size == 64u && tw->split_k == 2u &&
@@ -3540,7 +3535,7 @@ public:
       const auto head_route = resolve_linear_route(
           head, config.vocabulary_size, h, total_rows,
           context.capabilities().device_name, m4_short_routes, {},
-          linear_policy, context.capabilities().profile.probe.apple_gpu_family);
+          linear_policy, context.capabilities().device.apple_gpu_family);
       detail::forward::linear(e, head, pb_head_in, pb_get("pb_logits"),
                               config.vocabulary_size, h, sums_ref, get("zero"),
                               head_route.route, total_rows);

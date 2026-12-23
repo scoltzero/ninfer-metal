@@ -869,23 +869,23 @@ void hc_read(Encoder &e, const MaterializedWeightView &nw,
            flags | (fuse_bt_tap ? tap_flags : 0u), U32(eff_k(up_w)), all_bt_tgs,
            inj_in_off, inj_out_off, word(float(config.rms_norm_eps)),
            sync_slot});
-      // [MODEL:Qwen3.8-Flash-Next] Prefer Apple10 NAX BM=8 1-dispatch HC mega-kernel for T==2..8.
+      // [MODEL:Qwen3.8-Flash-Next] Prefer NAX BM=8 1-dispatch HC mega-kernel for T==2..8.
       const bool use_flash_hc_nax_bm8 =
           is_qwen38_flash_next && rank == 320U && pure_miv_fwht && t >= 2u &&
           t <= 8u && hc_fwht.bytes >= 208896ULL &&
           (!can_fuse_tap_base || can_fuse_mean_tap_base) &&
-          affine_nax_apple10_or_forced(e) &&
+          e.metal_context().capabilities().device.nax_i8_fp8_layout_available &&
           !detail::forward::env_flag_enabled("OMLX_M5_DISABLE_FLASH_HC_NAX_BM8");
       const char *nax_hc_fn =
           can_fuse_mean_tap_base
               ? "omlx_m5_qwen4_hc_all_mivfp4_fwht_mean_tap_nax_bm8_t256"
               : "omlx_m5_qwen4_hc_all_mivfp4_fwht_nax_bm8_t256";
-      // [MODEL:Qwen4-35B-A3B] Apple10 NAX BM=8 1-dispatch HC mega-kernel for H=2048, R=256, T=2..8.
+      // [MODEL:Qwen4-35B-A3B] NAX BM=8 1-dispatch HC mega-kernel for H=2048, R=256, T=2..8.
       const bool use_q4_35b_hc_nax_bm8 =
           is_qwen4_35b_a3b && rank == 256U &&
           (pure_miv_fwht || mixed_miv_fwht_down_q8_nax_up) && t >= 2u &&
           t <= 8u && hc_fwht.bytes >= 165888ULL &&
-          affine_nax_apple10_or_forced(e) &&
+          e.metal_context().capabilities().device.nax_i8_fp8_layout_available &&
           !detail::forward::env_flag_enabled("OMLX_M5_DISABLE_Q4_S9_HC_NAX_BM8");
       const char *q4_nax_hc_fn_base =
           pure_miv_fwht
@@ -993,13 +993,13 @@ void hc_read(Encoder &e, const MaterializedWeightView &nw,
         *inj_slot = next_inj;
       return;
     }
-    // [MODEL:Qwen3.8-Flash-Next] WI6.8a: 1-dispatch Apple10 NAX BM=16 HC mega-kernel for T=9..16.
+    // [MODEL:Qwen3.8-Flash-Next] WI6.8a: 1-dispatch NAX BM=16 HC mega-kernel for T=9..16.
     const bool use_flash_hc_nax_bm16 =
         is_qwen38_flash_next && rank == 320U && pure_miv_fwht && t >= 9u &&
         t <= 16u && (!deferred || hc_src.buffer != hc_dst.buffer) &&
         hc_all_bt_enabled() && hc_all_mivfp4_bt_t512_eligible() &&
         (!can_fuse_tap_base || can_fuse_mean_tap_base) &&
-        affine_nax_apple10_or_forced(e) &&
+        e.metal_context().capabilities().device.nax_i8_fp8_layout_available &&
         !detail::forward::env_flag_enabled("OMLX_M5_DISABLE_FLASH_HC_NAX_BM8") &&
         !detail::forward::fn_s6_m16_hc_disabled();
     if (use_flash_hc_nax_bm16) {
@@ -1052,7 +1052,7 @@ void hc_read(Encoder &e, const MaterializedWeightView &nw,
       }
     }
     // [MODEL:Qwen4-35B-A3B] Stage 5A (P1-2) & Stage 5.5 (Step 3.3 R3B):
-    // Apple10 NAX 1-dispatch HC mega-kernel for T=9..32:
+    // NAX 1-dispatch HC mega-kernel for T=9..32:
     //   - T=9..16: true BM=16 (1x weight read, 0 extra barriers; rollback OMLX_M5_DISABLE_Q4_S10_HC_NAX_BM16=1)
     //   - T=17..32 (or BM16 rollback): chunked BM=32
     const bool use_q4_35b_hc_nax_wide =
@@ -1060,7 +1060,7 @@ void hc_read(Encoder &e, const MaterializedWeightView &nw,
         (pure_miv_fwht || mixed_miv_fwht_down_q8_nax_up) && t >= 9u &&
         t <= 32u && (!deferred || hc_src.buffer != hc_dst.buffer) &&
         hc_all_bt_enabled() && hc_all_mivfp4_bt_t512_eligible() &&
-        affine_nax_apple10_or_forced(e) &&
+        e.metal_context().capabilities().device.nax_i8_fp8_layout_available &&
         !detail::forward::env_flag_enabled("OMLX_M5_DISABLE_Q4_S9_HC_NAX_BM8") &&
         (detail::forward::q4_s10_wide_verify_enabled() ||
          compiling_tree_verify_);

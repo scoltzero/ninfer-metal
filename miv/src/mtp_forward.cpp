@@ -1857,7 +1857,7 @@ public:
                                            U32(config.head_dim));
     split_attn_ok =
         config.hidden_size >= 1024 &&
-        context.capabilities().profile.probe.apple_gpu_family >= 9 &&
+        context.capabilities().device.apple_gpu_family >= 9 &&
         std::filesystem::is_regular_file(
             libraries / "omlx_m5_attention_split_kv.metallib");
 
@@ -3181,7 +3181,7 @@ public:
     }
     const auto decision = resolve_linear_route(
         w, n, k, t, context.capabilities().device_name, m4_short_routes, {},
-        linear_policy, context.capabilities().profile.probe.apple_gpu_family);
+        linear_policy, context.capabilities().device.apple_gpu_family);
     Ref x_leg = x;
     if (w.has_fwht64()) {
       detail::forward::emit_fwht64_bf16(e, x, fwht_scratch, k, explicit_t);
@@ -4425,7 +4425,9 @@ public:
     if (qwen4_index_env_enabled("OMLX_M5_DISABLE_INDEX_BT_FUSED")) {
       s4_flags += ".idxbt0";
     }
-    if (qwen4_qsa_gqa12_bt_enabled(gpu_cores, qwen4_qsa_is_apple10(context))) {
+    if (qwen4_qsa_gqa12_bt_enabled(
+            gpu_cores,
+            context.capabilities().device.nax_i8_fp8_layout_available)) {
       s4_flags += ".gqa12bt1";
     } else {
       s4_flags += ".gqa12bt0";
@@ -5131,8 +5133,8 @@ public:
             : true;
     const bool bf16_allow_gqa12_mma =
         qwen4_index_env_enabled("OMLX_M5_QSA_BF16_GQA12_MMA");
-    const bool gqa12_enable_bt =
-        qwen4_qsa_gqa12_bt_enabled(gpu_cores, qwen4_qsa_is_apple10(context));
+    const bool gqa12_enable_bt = qwen4_qsa_gqa12_bt_enabled(
+        gpu_cores, context.capabilities().device.nax_i8_fp8_layout_available);
 
     struct PendingMtpMerge {
       U32 b = 0U;

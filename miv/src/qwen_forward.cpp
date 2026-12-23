@@ -879,7 +879,7 @@ public:
         attention_policy != omlx::m5::AttentionNumericPolicy::RowExactV1)
       throw std::invalid_argument("unknown Attention numeric policy");
     if (this->moe_override &&
-        context.capabilities().profile.probe.apple_gpu_family < 9)
+        context.capabilities().device.apple_gpu_family < 9)
       throw std::invalid_argument("MoE A/B override requires Apple GPU family 9+");
     if (this->moe_override &&
         (this->moe_override->object.empty() ||
@@ -890,12 +890,12 @@ public:
           this->moe_override->choice != "fallback")))
       throw std::invalid_argument("MoE A/B override key/choice invalid");
     if (this->diagnostic_override &&
-        context.capabilities().profile.probe.apple_gpu_family < 9)
+        context.capabilities().device.apple_gpu_family < 9)
       throw std::invalid_argument(
           "linear A/B override requires Apple GPU family 9+");
     const auto &c = this->config;
     if (enable_attention_split &&
-        ((context.capabilities().profile.probe.apple_gpu_family < 9 &&
+        ((context.capabilities().device.apple_gpu_family < 9 &&
           attention_policy == omlx::m5::AttentionNumericPolicy::Legacy) ||
          c.full_attention_layers() == 0))
       throw std::invalid_argument(
@@ -2218,9 +2218,7 @@ public:
     cache_blend_kernels_ready_ =
         affine4_planar_ok &&
         std::filesystem::is_regular_file(libraries / "omlx_m5_cache_blend.metallib") &&
-        context.capabilities().profile.probe.runtime_os_major >= 27 &&
-        context.capabilities().profile.probe.metal4_compiler &&
-        context.capabilities().profile.probe.tensor_api;
+        context.capabilities().device.metal4_runtime_ready;
 
     // Module 4b / WP 3C: Graded Dual-ANE Collaboration (`compact_int8` + `ultra_fp16_swiglu`).
     // Mode resolution & legacy precedence:
@@ -2300,10 +2298,8 @@ public:
           eff_max_alpha = 0.35;
         }
       }
-      const bool is_apple10 =
-          (silicon_tuning.apple_gpu_family >= 10U ||
-           context.capabilities().device_name.starts_with("Apple M5") ||
-           detail::forward::env_flag_enabled("OMLX_M5_FORCE_NAX_APPLE10"));
+      const bool has_nax_layout =
+          context.capabilities().device.nax_i8_fp8_layout_available;
 
       if (!shared_primary_ && req_ane_mode != PrefillAneMode::Off) {
         if (c.mla_attention_layers() > 0 ||
@@ -2335,7 +2331,7 @@ public:
               const bool ultra_sku = (effective_gpu_cores >= 64U);
               const U32 req_chunk = eff_ane_chunk;
               const bool fp16_swiglu_eligible =
-                  (ultra_sku || (is_apple10 && effective_gpu_cores >= 8U)) &&
+                  (ultra_sku || (has_nax_layout && effective_gpu_cores >= 8U)) &&
                   workspace_rows_ >= req_chunk &&
                   (c.num_experts > 0 || c.intermediate_size >= 4096);
               target_mode = fp16_swiglu_eligible ? PrefillAneMode::UltraFp16SwiGlu
@@ -3572,13 +3568,12 @@ public:
   bool t_domain_active() const noexcept {
     if (compiling_verify_exact_t1_)
       return false;
-    const bool apple10 =
-        context.capabilities().device_name.starts_with("Apple M5") ||
-        context.capabilities().profile.probe.apple_gpu_family >= 10;
+    const bool has_nax_layout =
+        context.capabilities().device.nax_i8_fp8_layout_available;
     return t_domain_dispatch_enabled(
         (!speculative_enabled || config.is_qwen4_exp ||
          q27b_tdom_t1_enabled()) &&
-        h >= 1024U && apple10);
+        h >= 1024U && has_nax_layout);
   }
 
   bool resolve_pretiled_mxfp4_t1(const MaterializedWeightView &w, U32 t,
@@ -4145,7 +4140,7 @@ public:
     auto decision = resolve_linear_route(
         w, n, k, t, context.capabilities().device_name, m4_short_routes,
         diagnostic_override, linear_policy,
-        context.capabilities().profile.probe.apple_gpu_family);
+        context.capabilities().device.apple_gpu_family);
     diagnostic_override_matched |= decision.override_matched;
     Ref x_leg = x;
     const bool pretiled_inline_fwht =
@@ -6550,11 +6545,11 @@ public:
     auto d_gate = resolve_linear_route(
         gate_w, n, k, t, context.capabilities().device_name, m4_short_routes,
         diagnostic_override, linear_policy,
-        context.capabilities().profile.probe.apple_gpu_family);
+        context.capabilities().device.apple_gpu_family);
     auto d_up = resolve_linear_route(
         up_w, n, k, t, context.capabilities().device_name, m4_short_routes,
         diagnostic_override, linear_policy,
-        context.capabilities().profile.probe.apple_gpu_family);
+        context.capabilities().device.apple_gpu_family);
     if (!d_gate.route.row_exact || !d_up.route.row_exact ||
         d_gate.route.function != d_up.route.function ||
         d_gate.route.bits == 3U ||
@@ -12513,7 +12508,7 @@ public:
     }
     if (detail::forward::qwen4_qsa_gqa12_bt_enabled(
             silicon_tuning.gpu_cores,
-            detail::forward::qwen4_qsa_is_apple10(context))) {
+            context.capabilities().device.nax_i8_fp8_layout_available)) {
       key += ".gqa12bt1";
     } else {
       key += ".gqa12bt0";
@@ -14456,7 +14451,7 @@ public:
           const bool gqa12_enable_bt =
               detail::forward::qwen4_qsa_gqa12_bt_enabled(
                   silicon_tuning.gpu_cores,
-                  detail::forward::qwen4_qsa_is_apple10(context));
+                  context.capabilities().device.nax_i8_fp8_layout_available);
 
           struct PendingMerge {
             U32 b_idx = 0U;
@@ -15466,8 +15461,7 @@ public:
         (!blocks.empty() && blocks.front().operands.contains("mlp_down") &&
          affine_nax_active() &&
          is_mivfp4_bits(affine_nax_bits(blocks.front().get("mlp_down").format)) &&
-         (context.capabilities().profile.probe.apple_gpu_family >= 10 ||
-          context.capabilities().device_name.starts_with("Apple M5")) &&
+         context.capabilities().device.nax_i8_fp8_layout_available &&
          [] {
            const char *d = std::getenv("OMLX_M5_DISABLE_MIVFP4_M2_NAX");
            return !(d != nullptr && std::string_view(d) == "1");

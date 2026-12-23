@@ -16,9 +16,7 @@ bool affine_lane_fusion_compatible(const AffineLaneGeometry &a,const AffineLaneG
   return a.n && b.n && a.k==b.k && a.split_k==b.split_k && a.layout_id==b.layout_id;
 }
 bool affine_lane_m5_diagnostic_eligible(const MetalContext &ctx) {
-  const auto &c=ctx.capabilities();const auto &p=c.profile.probe;
-  return (c.device_name.starts_with("Apple M5") || p.apple_gpu_family>=10) &&
-         p.runtime_os_major>=26 && p.metal4_compiler && p.tensor_api;
+  return ctx.capabilities().device.nax_diagnostic_available;
 }
 struct AffineLaneWeight::Impl {
   AffineLaneGeometry geometry;

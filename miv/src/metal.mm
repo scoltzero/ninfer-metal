@@ -1,6 +1,11 @@
 #import <Foundation/Foundation.h>
 #import <Metal/Metal.h>
 
+#if defined(__APPLE__)
+#include <CoreFoundation/CoreFoundation.h>
+#include <IOKit/IOKitLib.h>
+#endif
+
 #include "omlx_m5/metal.h"
 
 #include <CommonCrypto/CommonDigest.h>
@@ -48,9 +53,45 @@ std::uint32_t probe_apple_gpu_family(id<MTLDevice> device) {
   return 0;
 }
 
-bool force_nax_apple10_env_enabled() noexcept {
-  const char *env = std::getenv("OMLX_M5_FORCE_NAX_APPLE10");
-  return env != nullptr && std::string_view(env) == "1";
+std::uint32_t probe_agx_gpu_cores_once() noexcept {
+#if defined(__APPLE__)
+  static const std::uint32_t cached = []() noexcept -> std::uint32_t {
+    CFMutableDictionaryRef matching = IOServiceMatching("AGXAccelerator");
+    if (!matching) {
+      return 0;
+    }
+    io_iterator_t iter = 0;
+    if (IOServiceGetMatchingServices(kIOMainPortDefault, matching, &iter) !=
+        KERN_SUCCESS) {
+      return 0;
+    }
+    std::uint32_t cores = 0;
+    while (io_object_t service = IOIteratorNext(iter)) {
+      CFTypeRef prop = IORegistryEntryCreateCFProperty(
+          service, CFSTR("gpu-core-count"), kCFAllocatorDefault, 0);
+      if (prop) {
+        if (CFGetTypeID(prop) == CFNumberGetTypeID()) {
+          int val = 0;
+          if (CFNumberGetValue(static_cast<CFNumberRef>(prop), kCFNumberIntType,
+                               &val) &&
+              val > 0) {
+            cores = static_cast<std::uint32_t>(val);
+          }
+        }
+        CFRelease(prop);
+      }
+      IOObjectRelease(service);
+      if (cores > 0) {
+        break;
+      }
+    }
+    IOObjectRelease(iter);
+    return cores;
+  }();
+  return cached;
+#else
+  return 0;
+#endif
 }
 
 NSString *to_ns_string(const std::string &value) {
@@ -424,8 +465,9 @@ public:
     @autoreleasepool {
       capabilities.device_name = ns_string([device name]);
       const std::uint32_t detected_family = probe_apple_gpu_family(device);
+      const bool force_env = force_nax_apple10_env_enabled();
       validate_apple10_runtime_device(detected_family, capabilities.device_name,
-                                      force_nax_apple10_env_enabled());
+                                      force_env);
 
       queue = [device newCommandQueue];
       shared_event = [device newSharedEvent];
@@ -536,13 +578,17 @@ public:
         probe.native_tensorops_runtime =
             *options.native_tensorops_runtime_override;
         probe.native_tensorops_source = "injected";
-      } else if (probe.apple_gpu_family >= 10 && metal4_control_plane) {
+      } else if (probe.apple_gpu_family >= kMinSupportedAppleGpuFamily &&
+                 metal4_control_plane) {
         probe.native_tensorops_runtime = true;
         probe.native_tensorops_source = "apple10_metal4_probe";
       }
       capabilities.metal4_nax_runtime = probe.native_tensorops_runtime;
       capabilities.nax_capability_source = probe.native_tensorops_source;
       capabilities.profile = select_metal_capability_profile(std::move(probe));
+      capabilities.device = resolve_device_capability(
+          capabilities.profile.probe, capabilities.device_name,
+          probe_agx_gpu_cores_once(), force_env);
     }
 
     if (queue == nil || shared_event == nil) {
@@ -1156,6 +1202,10 @@ MetalContext::~MetalContext() = default;
 
 const MetalCapabilities &MetalContext::capabilities() const {
   return impl_->state->capabilities;
+}
+
+const DeviceCapability &MetalContext::device_capability() const {
+  return impl_->state->capabilities.device;
 }
 
 std::uint64_t MetalContext::current_allocated_bytes() const {

@@ -521,12 +521,69 @@ void test_apple10_fail_fast_gate() {
   omlx::m5::MetalContext::validate_supported_device();
 }
 
+void test_unified_device_capability() {
+  omlx::m5::MetalCapabilityProbe probe;
+  probe.runtime_os_major = 27;
+  probe.metal4_compiler = true;
+  probe.tensor_api = true;
+
+  probe.apple_gpu_family = 9;
+  const auto a9 =
+      omlx::m5::resolve_device_capability(probe, "Apple M4", 10, false);
+  expect(a9.apple_gpu_family == 9 && !a9.is_apple10_or_newer &&
+             !a9.nax_available && !a9.nax_i8_fp8_layout_available &&
+             !a9.nax_diagnostic_available && a9.gpu_cores == 10 &&
+             a9.silicon_tier == omlx::m5::AppleSiliconTier::Base,
+         "Apple9 capability mismatch");
+
+  const auto a9_forced =
+      omlx::m5::resolve_device_capability(probe, "Apple M4", 10, true);
+  expect(!a9_forced.is_apple10_or_newer && a9_forced.force_nax_apple10_env &&
+             a9_forced.nax_i8_fp8_layout_available && a9_forced.nax_available,
+         "Apple9 forced capability mismatch");
+
+  probe.apple_gpu_family = 10;
+  const auto a10 =
+      omlx::m5::resolve_device_capability(probe, "Apple M5 Ultra", 80, false);
+  expect(a10.apple_gpu_family == 10 && a10.is_apple10_or_newer &&
+             a10.metal4_runtime_ready && a10.nax_available &&
+             a10.nax_i8_fp8_layout_available && a10.nax_diagnostic_available &&
+             a10.gpu_cores == 80 &&
+             a10.silicon_tier == omlx::m5::AppleSiliconTier::Ultra,
+         "Apple10 Ultra capability mismatch");
+
+  probe.runtime_os_major = 26;
+  const auto a10_os26 =
+      omlx::m5::resolve_device_capability(probe, "Apple M5 Max", 40, false);
+  expect(a10_os26.is_apple10_or_newer && !a10_os26.metal4_runtime_ready &&
+             a10_os26.metal4_diagnostic_ready && !a10_os26.nax_available &&
+             a10_os26.nax_diagnostic_available &&
+             a10_os26.silicon_tier == omlx::m5::AppleSiliconTier::Max,
+         "Apple10 macOS 26 diagnostic capability mismatch");
+
+  probe.runtime_os_major = 27;
+  probe.apple_gpu_family = 11;
+  const auto a11 =
+      omlx::m5::resolve_device_capability(probe, "Apple M6 Pro", 0, false);
+  expect(a11.is_apple10_or_newer && a11.nax_available && a11.gpu_cores == 20 &&
+             a11.silicon_tier == omlx::m5::AppleSiliconTier::Pro,
+         "Apple11 name-fallback capability mismatch");
+
+  auto ctx = omlx::m5::MetalContext::create();
+  const auto &live = ctx.device_capability();
+  expect(live.apple_gpu_family >= 10 && live.is_apple10_or_newer &&
+             live.nax_available && live.nax_i8_fp8_layout_available &&
+             live.gpu_cores >= 8,
+         "live DeviceCapability invalid on Apple10+ host");
+}
+
 } // namespace
 
 int main() {
   try {
     test_capability_adapter();
     test_apple10_fail_fast_gate();
+    test_unified_device_capability();
     test_registry_and_command_plan();
     test_registry_lifetime();
     std::cout << "B1.1 Metal registry tests passed\n";

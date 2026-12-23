@@ -24,6 +24,7 @@ struct MetalCapabilities {
   bool metal4_nax_runtime = false;
   std::string nax_capability_source = "unverified";
   MetalCapabilityProfile profile;
+  DeviceCapability device;
 };
 
 struct GpuTiming {
@@ -456,6 +457,7 @@ public:
   ~MetalContext();
 
   [[nodiscard]] const MetalCapabilities &capabilities() const;
+  [[nodiscard]] const DeviceCapability &device_capability() const;
   [[nodiscard]] std::uint64_t current_allocated_bytes() const;
   [[nodiscard]] std::uint64_t context_allocated_bytes() const noexcept;
   // Test-only ownership probe; does not retain the registry or expose data.

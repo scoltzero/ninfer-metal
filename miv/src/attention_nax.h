@@ -107,10 +107,8 @@ inline bool flash_nax_prefill_runtime_eligible(
     return false;
   if (page_tokens < 32u || (page_tokens % 32u) != 0u)
     return false;
-  const auto &c = ctx.capabilities();
-  const auto &p = c.profile.probe;
-  return (c.device_name.starts_with("Apple M5") || p.apple_gpu_family >= 10) &&
-         p.runtime_os_major >= 27 && p.metal4_compiler && p.tensor_api &&
+  const auto &dev = ctx.capabilities().device;
+  return dev.nax_available &&
          std::filesystem::is_regular_file(
              libs / "omlx_m5_attention_nax_prefill.metallib");
 }
@@ -124,15 +122,7 @@ inline bool affine4_kv_runtime_eligible(
       kv_heads == 0u || (query_heads % kv_heads) != 0u ||
       (query_heads / kv_heads) > 16u)
     return false;
-  const auto &c = ctx.capabilities();
-  const auto &p = c.profile.probe;
-  // Planar attention_affine4.metal append/FOSCAR/causal kernels use portable
-  // Metal 4 matmul2d + get_multidimensional_index (Apple9 M4 & Apple10 M5),
-  // matching Sage2/MInference/CacheBlend planar KV layout. Apple10-only
-  // Frag16x16 Flash-Prefill kernels remain gated by
-  // flash_nax_prefill_runtime_eligible().
-  (void)c;
-  return p.runtime_os_major >= 27 && p.metal4_compiler && p.tensor_api &&
+  return ctx.capabilities().device.nax_available &&
          std::filesystem::is_regular_file(
              libs / "omlx_m5_attention_affine4.metallib");
 }

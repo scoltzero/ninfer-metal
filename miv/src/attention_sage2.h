@@ -54,8 +54,7 @@ inline bool sage2_runtime_eligible(
       (query_heads % kv_heads) != 0u || (query_heads / kv_heads) > 16u) {
     return false;
   }
-  const auto &p = ctx.capabilities().profile.probe;
-  return p.runtime_os_major >= 27 && p.metal4_compiler && p.tensor_api &&
+  return ctx.capabilities().device.nax_available &&
          std::filesystem::is_regular_file(
              libs / "omlx_m5_attention_sage2.metallib");
 }

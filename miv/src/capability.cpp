@@ -1,5 +1,6 @@
 #include "omlx_m5/capability.h"
 
+#include <cstdlib>
 #include <stdexcept>
 #include <utility>
 
@@ -17,6 +18,59 @@ std::string_view to_string(MetalExecutionRoute route) {
     return "native_tensorops";
   }
   return "unavailable";
+}
+
+bool force_nax_apple10_env_enabled() noexcept {
+  const char *env = std::getenv("OMLX_M5_FORCE_NAX_APPLE10");
+  return env != nullptr && std::string_view(env) == "1";
+}
+
+DeviceCapability
+resolve_device_capability(const MetalCapabilityProbe &probe,
+                          std::string_view device_name,
+                          std::uint32_t probed_gpu_cores,
+                          bool force_nax_apple10_env) noexcept {
+  DeviceCapability cap;
+  cap.apple_gpu_family = probe.apple_gpu_family;
+  cap.force_nax_apple10_env = force_nax_apple10_env;
+  cap.is_apple10_or_newer =
+      (probe.apple_gpu_family >= kMinSupportedAppleGpuFamily);
+  cap.metal4_runtime_ready =
+      (probe.runtime_os_major >= 27 && probe.metal4_compiler &&
+       probe.tensor_api);
+  cap.metal4_diagnostic_ready =
+      (probe.runtime_os_major >= 26 && probe.metal4_compiler &&
+       probe.tensor_api);
+  const bool nax_arch = cap.is_apple10_or_newer || force_nax_apple10_env;
+  cap.nax_i8_fp8_layout_available = nax_arch;
+  cap.nax_available = nax_arch && cap.metal4_runtime_ready;
+  cap.nax_diagnostic_available = nax_arch && cap.metal4_diagnostic_ready;
+
+  std::uint32_t cores = probed_gpu_cores;
+  if (cores == 0) {
+    if (device_name.find("Ultra") != std::string_view::npos) {
+      cores = 64;
+    } else if (device_name.find("Max") != std::string_view::npos) {
+      cores = 40;
+    } else if (device_name.find("Pro") != std::string_view::npos) {
+      cores = 20;
+    } else if (!device_name.empty()) {
+      cores = 10;
+    }
+  }
+  cap.gpu_cores = cores;
+  if (cores >= 48) {
+    cap.silicon_tier = AppleSiliconTier::Ultra;
+  } else if (cores >= 28) {
+    cap.silicon_tier = AppleSiliconTier::Max;
+  } else if (cores >= 14) {
+    cap.silicon_tier = AppleSiliconTier::Pro;
+  } else if (cores > 0) {
+    cap.silicon_tier = AppleSiliconTier::Base;
+  } else {
+    cap.silicon_tier = AppleSiliconTier::Unknown;
+  }
+  return cap;
 }
 
 void validate_apple10_runtime_device(std::uint32_t apple_gpu_family,

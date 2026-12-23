@@ -65,8 +65,8 @@ inline bool make_tiled_affine_row_slice(const TiledAffineWeight &tw,
 
 inline bool affine_nax_runtime_eligible(const MetalContext &ctx,
                                         const std::filesystem::path &libs) {
-  return nax_apple10_eligible(ctx, libs, "omlx_m5_affine_nax.metallib",
-                              "OMLX_M5_DISABLE_AFFINE_NAX");
+  return nax_library_available(ctx, libs, "omlx_m5_affine_nax.metallib",
+                               "OMLX_M5_DISABLE_AFFINE_NAX");
 }
 
 inline constexpr bool is_mivfp4_bits(U32 bits) noexcept {
@@ -277,13 +277,7 @@ inline U32 affine_nax_mp(U32 t) { return ((t + 7u) / 8u) * 8u; }
 
 [[nodiscard]] inline bool
 affine_nax_apple10_or_forced(const Encoder &e) noexcept {
-  const auto &cap = e.metal_context().capabilities();
-  if (cap.profile.probe.apple_gpu_family >= 10 ||
-      cap.device_name.starts_with("Apple M5")) {
-    return true;
-  }
-  const char *env = std::getenv("OMLX_M5_FORCE_NAX_APPLE10");
-  return env != nullptr && std::string_view(env) == "1";
+  return e.metal_context().capabilities().device.nax_i8_fp8_layout_available;
 }
 
 class AffineNaxCache {
@@ -1177,9 +1171,7 @@ inline bool affine_nax_mivfp4_narrow_eligible(const TiledAffineWeight &tw) {
   if (!affine_nax_mivfp4_narrow_eligible(tw)) {
     return false;
   }
-  const auto &cap = e.metal_context().capabilities();
-  if (!(cap.profile.probe.apple_gpu_family >= 10 ||
-        cap.device_name.starts_with("Apple M5"))) {
+  if (!e.metal_context().capabilities().device.nax_i8_fp8_layout_available) {
     return false;
   }
   if (const char *dis = std::getenv("OMLX_M5_DISABLE_MIVFP4_ZRAM");
@@ -1286,9 +1278,7 @@ inline bool affine_nax_q4_zram_n32_eligible(const Encoder &e,
                                             U32 row_offset = 0u,
                                             U32 out_stride = 0u,
                                             U32 slice_n = 0u) {
-  const auto &cap = e.metal_context().capabilities();
-  if (!(cap.profile.probe.apple_gpu_family >= 10 ||
-        cap.device_name.starts_with("Apple M5"))) {
+  if (!e.metal_context().capabilities().device.nax_i8_fp8_layout_available) {
     return false;
   }
   if (const char *dis = std::getenv("OMLX_M5_DISABLE_Q4_ZRAM_N32");

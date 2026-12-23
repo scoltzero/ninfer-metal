@@ -23,17 +23,10 @@ inline bool qwen4_index_env_bool(const char *name, bool default_value) {
   return std::strcmp(v, "0") != 0;
 }
 
-inline bool qwen4_qsa_is_apple10(const MetalContext &context) noexcept {
-  const auto &caps = context.capabilities();
-  return caps.profile.probe.apple_gpu_family >= 10U ||
-         caps.device_name.starts_with("Apple M5") ||
-         qwen4_index_env_enabled("OMLX_M5_FORCE_NAX_APPLE10");
-}
-
 inline bool qwen4_qsa_gqa12_bt_enabled(U32 gpu_cores,
-                                       bool is_apple10 = false) noexcept {
+                                       bool nax_layout_available = false) noexcept {
   return qwen4_index_env_bool("OMLX_M5_QSA_GQA12_ENABLE_BT",
-                              is_apple10 || gpu_cores >= 64U);
+                              nax_layout_available || gpu_cores >= 64U);
 }
 
 inline U32 qwen4_qsa_mma_target_tgs(U32 gpu_cores, U32 t, bool high_occ,
@@ -1006,8 +999,9 @@ inline std::vector<U64> emit_qwen4_sparse_attention_hd256(
   const bool bf16_allow_gqa12_mma =
       qwen4_index_env_enabled("OMLX_M5_QSA_BF16_GQA12_MMA");
   const bool gqa12_kv_eligible = (kv_mode != 0U) || bf16_allow_gqa12_mma;
-  const bool gqa12_enable_bt =
-      qwen4_qsa_gqa12_bt_enabled(gpu_cores, qwen4_qsa_is_apple10(e.metal_context()));
+  const bool gqa12_enable_bt = qwen4_qsa_gqa12_bt_enabled(
+      gpu_cores,
+      e.metal_context().capabilities().device.nax_i8_fp8_layout_available);
   const bool gqa12_token_eligible =
       (t == 1U) ||
       (gqa12_enable_bt &&
