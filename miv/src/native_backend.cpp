@@ -18456,6 +18456,19 @@ NativeBackend::advance_batch(std::span<BackendTask *const> tasks,
         std::vector<PendingItem> active_pending;
         active_pending.reserve(pending.size());
         for (auto &item : pending) {
+          const std::size_t non_packed_max_tokens =
+              item.task->pending_verify_ ? 32U : 8U;
+          if (item.task->pending_prefill_ &&
+              item.task->pending_input_.size() > non_packed_max_tokens) {
+            // prepare_batch_row() only staged pending_input_/flags for prefill
+            // without mutating offset_ or program state; hand off cleanly to
+            // the non_batchable prefill loop below instead of exceeding
+            // QwenForward::prepare_batch()'s 8-token non-verify width limit.
+            item.task->pending_input_.clear();
+            item.task->pending_prefill_ = false;
+            non_batchable.push_back(item.index);
+            continue;
+          }
           try {
             auto prep = item.task->prepare_gpu_batch();
             calls.push_back(prep.invocation());

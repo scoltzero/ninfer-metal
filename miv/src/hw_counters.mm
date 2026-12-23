@@ -1046,6 +1046,7 @@ profile_compute_copy_counters(const std::filesystem::path &smoke_metallib,
             id<MTL4CommandBuffer> cb = [device newCommandBuffer];
             [cb beginCommandBufferWithAllocator:alloc4];
             id<MTL4ComputeCommandEncoder> enc = [cb computeCommandEncoder];
+            if (enc != nil) enc.label = @"omlx_m5.hw_counters.metal4";
             [enc setComputePipelineState:pso];
             [arg_table setAddress:src.gpuAddress atIndex:0];
             [arg_table setAddress:dst.gpuAddress atIndex:1];
@@ -1562,6 +1563,7 @@ profile_dispatch_gap_counters(const std::filesystem::path &smoke_metallib,
             id<MTL4CommandBuffer> cb = [device newCommandBuffer];
             [cb beginCommandBufferWithAllocator:alloc4];
             id<MTL4ComputeCommandEncoder> enc = [cb computeCommandEncoder];
+            if (enc != nil) enc.label = @"omlx_m5.hw_counters.metal4";
             [enc setComputePipelineState:pso4];
             const NSUInteger base = run * chain_length * 2U;
             for (std::uint32_t d = 0; d < chain_length; ++d) {
@@ -1815,6 +1817,7 @@ profile_nax_qmm_counters(const std::filesystem::path &nax_metallib,
         id<MTL4CommandBuffer> cb = [device newCommandBuffer];
         [cb beginCommandBufferWithAllocator:alloc4];
         id<MTL4ComputeCommandEncoder> enc = [cb computeCommandEncoder];
+        if (enc != nil) enc.label = @"omlx_m5.hw_counters.metal4";
         [enc setComputePipelineState:pso];
         [at setAddress:w_buf.gpuAddress atIndex:0];
         [at setAddress:s_buf.gpuAddress atIndex:1];

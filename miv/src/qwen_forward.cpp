@@ -1730,8 +1730,11 @@ public:
             config.shared_expert_intermediate_size > 0
                 ? U32(config.shared_expert_intermediate_size)
                 : 0U;
+        const U32 hc_k = (config.is_qwen4_exp && config.hc_count > 1)
+                             ? U32(config.hc_count) * h
+                             : 0U;
         const U32 max_k = std::max(
-            {h, f, dense_f, q_out, gv, shared_f_cap, mla_q_lat, mla_kv_rank, mla_v});
+            {h, f, dense_f, q_out, gv, shared_f_cap, hc_k, mla_q_lat, mla_kv_rank, mla_v});
         const U64 f16_norm_bytes = mul(mul(max_mp, h), 2u);
         const U64 f16_bytes = mul(mul(max_mp, max_k), 2u);
         const U64 rs_bytes = mul(max_mp, 4u);
@@ -1865,8 +1868,11 @@ public:
             config.shared_expert_intermediate_size > 0
                 ? U32(config.shared_expert_intermediate_size)
                 : 0U;
+        const U32 hc_k = (config.is_qwen4_exp && config.hc_count > 1)
+                             ? U32(config.hc_count) * h
+                             : 0U;
         const U32 max_k = std::max(
-            {h, f, dense_f, q_out, gv, shared_f_cap, mla_q_lat, mla_kv_rank, mla_v});
+            {h, f, dense_f, q_out, gv, shared_f_cap, hc_k, mla_q_lat, mla_kv_rank, mla_v});
         const U64 xs_bytes = mul(mul(max_mp, max_k / 64u), 4u);
         auto xs_buf =
             std::make_unique<MetalBuffer>(context.make_private_buffer(xs_bytes));
@@ -1884,8 +1890,11 @@ public:
             config.shared_expert_intermediate_size > 0
                 ? U32(config.shared_expert_intermediate_size)
                 : 0U;
+        const U32 hc_k = (config.is_qwen4_exp && config.hc_count > 1)
+                             ? U32(config.hc_count) * h
+                             : 0U;
         const U32 max_k = std::max(
-            {h, f, dense_f, q_out, gv, shared_f_cap, mla_q_lat, mla_kv_rank, mla_v});
+            {h, f, dense_f, q_out, gv, shared_f_cap, hc_k, mla_q_lat, mla_kv_rank, mla_v});
         const U64 fw_bytes = mul(mul(workspace_rows_, max_k), 2ULL);
         auto fw_buf = std::make_unique<MetalBuffer>(
             context.make_private_buffer(fw_bytes));
