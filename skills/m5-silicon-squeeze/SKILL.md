@@ -50,9 +50,10 @@ Never hardcode personal paths, LAN IPs, or usernames into scripts or docs. Confi
 | `M5_PROD_PORT` | `8080` | Production server port monitored by idle checks (never killed or modified) |
 
 **Non-negotiable guardrails:**
-1. **Clean isolation**: Run `ctest`, A/B benchmarks, and final verification with `HOME=/tmp/m5_clean_home` (preventing host `~/.config/ninfer-metal/ninfer-metal.toml` or stale prefix caches from polluting defaults) and explicit `--prefill-linear-mode w4a8 --prompt-lookup off`.
-2. **Idle silicon check**: Before every GPU timing window, run `./scripts/m5_ctl.py --check-idle` (`active_requests == 0`, GPU/CPU background load `< 5%`, temp port free). Serialize builds/audits away from benchmark windows.
-3. **Never alter or bypass** accuracy, determinism, or Apple10 `0 B` spill gates; never `git push` unless explicitly asked by the user.
+1. **Apple10+ only engine**: The inference engine requires **Apple10 (`MTLGPUFamilyApple10+`, Apple M5 series or newer)** and fails fast on Apple9/M4 or older GPUs. Older Macs (such as M4) serve **only as code hosts and remote clients** (`MIV.app` External mode / HTTP client scripts) — run **all** engine builds, CTests, `MTL_SHADER_VALIDATION=1` runs, Metal audits, and benchmarks on Apple10/M5 hardware.
+2. **Clean isolation**: Run `ctest`, A/B benchmarks, and final verification with `HOME=/tmp/m5_clean_home` (preventing host `~/.config/ninfer-metal/ninfer-metal.toml` or stale prefix caches from polluting defaults) and explicit `--prefill-linear-mode w4a8 --prompt-lookup off`.
+3. **Idle silicon check**: Before every GPU timing window, run `./scripts/m5_ctl.py --check-idle` (`active_requests == 0`, GPU/CPU background load `< 5%`, temp port free). Serialize builds/audits away from benchmark windows.
+4. **Never alter or bypass** accuracy, determinism, or Apple10 `0 B` spill gates; never `git push` unless explicitly asked by the user.
 
 ---
 

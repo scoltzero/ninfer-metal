@@ -5,6 +5,19 @@ Official releases: [GitHub Releases](https://github.com/scoltzero/ninfer-metal/r
 
 ---
 
+## [Unreleased]
+
+> **Breaking Change — System Requirements**: The **`ninfer-metal` / `ninfer-metal-serve`** inference engine now supports **Apple10 (`MTLGPUFamilyApple10+`, Apple M5 series and newer)** on `macOS 27+` (`arm64`) **only** and fails fast at startup on Apple9 and older GPUs (`M1–M4`). Pre-Apple10 Macs remain supported **as remote clients only** (via `MIV.app` External mode or HTTP client scripts).
+>
+> **升级说明 / Cache Compatibility**: 升级后第一次请求会重建 SSD prefix cache（`OMLX_M5_EXECUTION_SOURCE_ID` 随源码变更使旧 `.kvsc` 失效并自动淘汰重建）。 / **First request after upgrade rebuilds the SSD prefix cache.**
+
+### Removed / Changed
+- **Apple10+ only engine**: Added fail-fast device check (`apple_gpu_family >= 10`) at `MetalContext::create()`, rejecting `OMLX_M5_FORCE_NAX_APPLE10=1` on pre-Apple10 GPUs.
+- **Removed Apple9/M4 kernel fallbacks & host dead code**: Deleted Apple9 fallback branches from Apple10 NAX kernels, unified device-capability queries in `capability.{h,cpp}` / `nax_common.h`, and removed `m4_short_routes` / `qualified_m4_*`, `OMLX_M5_FORCE_NAX_APPLE10`, `apple-m4-dev`, `:m4-short-off`, `.m4sr0`, MTP `sig.u64(0ULL)`, and retired `d2_*` scripts/tests.
+- **`MIV.app` Managed Locally exit message**: Fixed `CoreService.lastServerErrorDetail(in:)` to parse raw `ninfer-metal-serve: ` stderr lines so pre-Apple10 launch failures surface the exact Apple10 requirement message in the UI.
+
+---
+
 ## [v0.2.2] — 2026-12-20
 
 Concurrency latency, desktop resilience, catalog identity, and menubar monitoring release — eliminating cold `B=4`/`B=8` TTFT barriers with progressive streaming slot expansion & UMA headroom braking, hardening startup model resilience, upgrading the Flagship Downloads catalog to 3-tier identity matching, adding real-time **Network Activity (`NET`)** menubar monitoring, and shipping the official **`MIV-v0.2.2-macos-arm64.dmg`** alongside the standalone core bundle.

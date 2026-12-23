@@ -1,9 +1,11 @@
-# miv (`m5rt`) — Apple10 (M5) Native Metal 4 & NAX Inference Runtime
+# miv (`m5rt`) — Apple10+ (M5+) Native Metal 4 & NAX Inference Runtime
+
+> **Device Requirement**: The `miv` / `ninfer-metal-serve` inference engine supports **Apple10 (`MTLGPUFamilyApple10+`, Apple M5 series and newer)** on `macOS 27+` only and fails fast on Apple9 and older GPUs. M4 and older Macs are supported **as remote clients only** (via `MIV.app` External mode or HTTP client scripts). Historical M4 slice experiments and `m4_short_routes` noted below have been removed from the runtime.
 
 Qwen3.8-Flash-Next experimental support includes native text generation, Lightning MTP, and SSD-backed Engram lookup. Hardware measurements, reference accuracy, and launch options are in the [Qwen4 validation report](../docs/benchmarks/qwen4_exp_engram.md).
 
 > **Latest Qualified Capabilities (Zero Python / Zero MLX Runtime)**:
-> - **UMA 2-Tier KV Acceleration (`ActKV-Lite` + `KVMem`) & 512K / 1M Ultra-Long Context** verified end-to-end on physical **Apple M5 Ultra (80-GPU / 256 GiB)** (`Qwen3.8-27B-MIVFP4e` + `DFlash2` / `Native MTP`: **`36/36` NIAH 100%** across 512K & 1M, flat **`2,019–2,260 tok/s`** linear `O(N)` streaming prefill, `O(1)` **`18.73–22.58 GiB`** bounded UMA with `13.4×` physical/logical pool decoupling, **`160.6–171.3 tok/s`** 1M DFlash2 & **`138.3 tok/s`** 1M MTP Turn 2, **`6.32×–8.98×`** multi-session NVMe switchback TTFT) and **16 GiB Apple M4** (`Qwen3.5-0.8B` `524K` `78.8×` decoupled streaming at **`0.70 GiB`** UMA, `3/3` NIAH; **`48.9×`** multi-session NVMe TTFT). See [`../docs/benchmarks/kv_accel_512k_1m_benchmarks.md`](../docs/benchmarks/kv_accel_512k_1m_benchmarks.md).
+> - **UMA 2-Tier KV Acceleration (`ActKV-Lite` + `KVMem`) & 512K / 1M Ultra-Long Context** verified end-to-end on physical **Apple M5 Ultra (80-GPU / 256 GiB)** (`Qwen3.8-27B-MIVFP4e` + `DFlash2` / `Native MTP`: **`36/36` NIAH 100%** across 512K & 1M, flat **`2,019–2,260 tok/s`** linear `O(N)` streaming prefill, `O(1)` **`18.73–22.58 GiB`** bounded UMA with `13.4×` physical/logical pool decoupling, **`160.6–171.3 tok/s`** 1M DFlash2 & **`138.3 tok/s`** 1M MTP Turn 2, **`6.32×–8.98×`** multi-session NVMe switchback TTFT) *(historical pre-Apple10-only check also tested `Qwen3.5-0.8B` on 16 GiB Apple M4)*. See [`../docs/benchmarks/kv_accel_512k_1m_benchmarks.md`](../docs/benchmarks/kv_accel_512k_1m_benchmarks.md).
 > - **Historical Bringup Baseline (`v0.8.0-m5rt.4`, 2026-11-21)**: Qualified on physical **Apple M5 Ultra 64-core GPU / 96 GiB (`apple-m5-ultra-64gpu`, macOS `27.2.1`)** with `15` Mach-O executables (incl. `omlx_m5_hw_counter_probe`), `43` precompiled `.metallib` libraries, and 100% `AR == DFlash2 == Batch` exact parity. See [`../docs/versions/README.md`](../docs/versions/README.md) and [`../docs/versions/v0.8.0-m5rt.4-full-ninfer-squeeze-64gpu/WALKTHROUGH.md`](../docs/versions/v0.8.0-m5rt.4-full-ninfer-squeeze-64gpu/WALKTHROUGH.md).
 
 ## KV Acceleration (`ActKV-Lite` / `KVMem`) & 512K / 1M Ultra-Long Context (`miv/`)
@@ -14,7 +16,7 @@ Qwen3.8-Flash-Next experimental support includes native text generation, Lightni
 - **P2 `KVMem` (`src/nvme_kv_tier.{h,cpp}`, `src/shared_prefix_cache.h`)**: Session-level `SharedPrefixCache` NVMe offload/restore (Full-Attn KV + GDN `uma_slab` + MTP checkpoint, CRC32 verified, atomic writes, LRU quota) + page-level multi-threaded ARM **NEON SDOT Quest** per-dimension `int8` cold-page screening & recall.
 - **Decoupled Physical/Logical `KvPagePool` & Streaming Prefill (`src/kv_page_pool.cpp`)**: Decouples physical UMA pool pages (`kv_physical_pool_pages`) from logical context pages (`kv_logical_max_pages`) with `PrefillChunk` streaming eviction for linear `O(N)` prefill and `O(1)` UMA memory.
 - **Tiered `Dynamic YaRN` & 48-Bit `2π` RoPE (`kernels/rope_yarn_common.h`)**: `<= orig_max` forced to `1.0×` native lossless (`0-ULP` parity), `2.0×` (`512K`), `4.0×` (`1M`); NTK-by-parts over `rotary_dim` (`64` on Qwen3.8); fast-math-immune 48-bit `2π` angle reduction (`freq_over_2pi_hi/lo`); deterministic 64-bit `rope_scaling_tier_hash` cross-tier cache isolation; `Native MTP` YaRN inheritance (`omlx_m5_mtp_qk_norm_rope_yarn`) with `< 2 GiB` Compute ICB safety; `DFlash2` `> 256K` sliding-window local position re-anchoring (`omlx_m5_draft_cache_reanchor_rope`).
-- **Apple10 Audit & Tests**: All 8 modified/new `.metallib` libraries pass `scripts/verify_apple10_sram_spills.py --all` (`<= 15,872 B` static TG SRAM, **`0 B` register spill**, `MTL_SHADER_VALIDATION=1` clean); CTest suites `omlx_m5_kv_arch_adapter`, `omlx_m5_kv_page_pool_actkv`, `omlx_m5_nvme_kv_tier`, and `omlx_m5_kv_accel_runtime` (**`11/11` suites**) pass 100% on both M4 and M5 Ultra.
+- **Apple10 Audit & Tests**: All 8 modified/new `.metallib` libraries pass `scripts/verify_apple10_sram_spills.py --all` (`<= 15,872 B` static TG SRAM, **`0 B` register spill**, `MTL_SHADER_VALIDATION=1` clean); CTest suites `omlx_m5_kv_arch_adapter`, `omlx_m5_kv_page_pool_actkv`, `omlx_m5_nvme_kv_tier`, and `omlx_m5_kv_accel_runtime` (**`11/11` suites**) pass 100% on M5 Ultra *(Apple10+ only)*.
 
 ## Historical Pre-Silicon Software Qualification (M4 Baseline)
 
@@ -37,12 +39,11 @@ ReplaySSM state cases. Full 27B/35B residency, NAX qualification and M5 Ultra
 performance remain open. Run `../tools/reproduce_execution_repairs.sh` for the
 current-machine checks.
 
-The M4 slice qualification added two bounded improvements: T=8 SIMD-group
+The historical M4 slice qualification added two bounded improvements: T=8 SIMD-group
 quantized matrix and T=1 lane candidates for measured 27B/35B weight shapes,
 and incremental DFlash2 context projection with sliding K/V storage. The
-production short-T route defaults on only when the device name is exactly
-`Apple M4` and the format/shape gate matches; `m4_short_routes=on/off` is a
-diagnostic override. On the real 27B Q4 head slice, paired T=8 GPU time fell
+`m4_short_routes` override and Apple9/M4 host paths have since been removed;
+the engine now requires Apple10 (`M5` series or newer). On the real 27B Q4 head slice, paired T=8 GPU time fell
 from 353 to 74 ms, while its candidate wall time remains about 74 ms versus
 about 19 ms for the separately measured same-weight MLX operator. With the real
 DFlash2 companion and synthetic target features at context 2048, hot-round GPU

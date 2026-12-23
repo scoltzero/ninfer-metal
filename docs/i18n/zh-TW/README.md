@@ -23,7 +23,7 @@
 
 ---
 
-**`ninfer-metal`**（核心代號 **`miv`**）是一款針對 **Apple M5 系列**（`M5 / M5 Pro / M5 Max / M5 Ultra`，`MTLGPUFamilyApple10+`，`macOS 27+`）打造的零 Python、零 MLX 本地端大型語言模型推論引擎，以純 C++20、Objective-C++ 與 **Metal 4 / NAX** 撰寫。不同於把所有模型強行塞進單一通用算子路徑的做法，`miv` 將自研 **`MIVFP4e`** 權重編碼與按計算架構及幾何規格專屬設計的 Metal 4 微核心深度整合，將 Apple Silicon 推向其物理頻寬與算力天花板。
+**`ninfer-metal`**（核心代號 **`miv`**）是一款**僅支援 Apple10（`MTLGPUFamilyApple10+`，Apple M5 系列及更新裝置、`macOS 27+`）**的零 Python、零 MLX 本地端大型語言模型推論引擎，以純 C++20、Objective-C++ 與 **Metal 4 / NAX** 撰寫。M4 及更早的舊裝置（Apple9 以下）**僅可作為遠端用戶端使用**（透過 `MIV.app` External 模式或 HTTP 用戶端腳本），推論引擎於舊裝置啟動時會立即報錯退出。不同於把所有模型強行塞進單一通用算子路徑的做法，`miv` 將自研 **`MIVFP4e`** 權重編碼與按計算架構及幾何規格專屬設計的 Metal 4 微核心深度整合，將 Apple Silicon 推向其物理頻寬與算力天花板。
 
 - **零依賴裸金屬核心（`miv/`）**：原生 Mach-O 執行檔與預編譯 Metal 4 `.metallib` 著色器僅連結 Apple 系統框架——執行期零 Python、零 MLX、零 Xcode、零 Homebrew 依賴。
 - **依架構與幾何量身打造的微核心**：按計算架構與幾何物理隔離的 Metal 4 NAX、Compute ICB 與 Dual-ANE 微核心（`SIMD QMV`、`0-ULP` Verify、`INT8×INT8 W4A8`、`GDN`、`QSA`、`4-Stream HC`、`PLE`），全面維持所有 `.metallib` `0 B` AGX 暫存器溢出（register spill）。
@@ -97,7 +97,7 @@ python3 encoder/m5_mivfp4_quantize.py --source /path/to/bf16-or-fp8 --output-dir
 | **[`scoltzero/Qwen3.6-35B-A3B-MIVFP4e`](https://huggingface.co/scoltzero/Qwen3.6-35B-A3B-MIVFP4e)** | 3:1 GDN + GQA 混合 MoE（`256×8`）· `MIVFP4e`（`19.51 GiB`，無損 VLM 塔） | 官方 HF 鏡像或透過 `encoder/` 自 [`Qwen/Qwen3.6-35B-A3B`](https://huggingface.co/Qwen/Qwen3.6-35B-A3B) 編碼 | M5 Ultra 實測驗證（`1,086` 載荷物件、Native MTP `208.9 tok/s`）；KVMem/YaRN 未單獨掃描 |
 | **[`OsaurusAI/Qwen3.6-35B-A3B-mxfp4`](https://huggingface.co/OsaurusAI/Qwen3.6-35B-A3B-mxfp4)** · **[`Jundot/Qwen3.6-35B-A3B-oQ4e-mtp`](https://huggingface.co/Jundot/Qwen3.6-35B-A3B-oQ4e-mtp)** | 3:1 GDN + GQA 混合 MoE（`256×8`）· `MXFP4` / `oQ4e` | `packer/m5_artifact.py convert --nax-pretile` | M5 Ultra 實測驗證（MXFP4 下 B=1 `216.4 tok/s`、B=8 AR `846.3 tok/s`） |
 | **[`Qwen/Qwen3.6-27B`](https://huggingface.co/Qwen/Qwen3.6-27B)** | 3:1 GDN + GQA Dense（`27B`）· `BF16` → `MIVFP4e` | `encoder/` 或 `packer/` | 歷史 B0–B3 稠密混合架構驗證 |
-| **[`mlx-community/Qwen3.5-0.8B-MLX-4bit`](https://huggingface.co/mlx-community/Qwen3.5-0.8B-MLX-4bit)** · **[`Qwen3.5-4B-MLX-4bit`](https://huggingface.co/mlx-community/Qwen3.5-4B-MLX-4bit)** | 3:1 GDN + GQA Dense · `oQ` 4-bit 仿射（`g64`） | `packer/m5_artifact.py convert --nax-pretile` | `0.8B` 於 16 GiB M4 上驗證通過（`524K` `4.0×` Dynamic YaRN + `kvmem_actkv`、`78.8×` 頁池解耦、`48.9×` NVMe TTFT、`3/3` NIAH） |
+| **[`mlx-community/Qwen3.5-0.8B-MLX-4bit`](https://huggingface.co/mlx-community/Qwen3.5-0.8B-MLX-4bit)** · **[`Qwen3.5-4B-MLX-4bit`](https://huggingface.co/mlx-community/Qwen3.5-4B-MLX-4bit)** | 3:1 GDN + GQA Dense · `oQ` 4-bit 仿射（`g64`） | `packer/m5_artifact.py convert --nax-pretile` | *歷史驗證（改為 Apple10+ 限定前）：*`0.8B` 曾於 16 GiB M4 上驗證通過（`524K` `4.0×` Dynamic YaRN + `kvmem_actkv`、`78.8×` 頁池解耦、`48.9×` NVMe TTFT、`3/3` NIAH）；現行引擎僅支援 Apple10（M5+） |
 | **Qwen3 / Qwen2.5, Llama 3 / 3.1 / 3.2 / 3.3, Mistral / Mixtral** | 通用純注意力 GQA + SwiGLU（Dense 與 MoE `2..256` 專家，`head_dim` `64/128/256`） | `encoder/`（`BF16/FP16/FP8 → MIVFP4e`）或 `packer/`（`oQ3–q8`、`MXFP4`、`BF16/FP16`） | 通用 Path A 主線基底（`PureFullAttentionAdapter` 已通過 GPU 測試） |
 | **旗艦模型的社群 `oQ4e` / `MXFP4` / `NVFP4` 版本** | 例如 `Jundot/Qwen3.8-27B-oQ4e-mtp`、`mlx-community/Qwen3.8-27B-mxfp4`、`RedHatAI/Qwen3.8-27B-MXFP4`、`nvidia/Qwen3.8-27B-NVFP4` | `oQ`：直接執行 `packer/ convert`（`[oq_requant_forbidden]`）；`MXFP4/NVFP4`：透過 `packer/ transcode-mivfp4` 快速無損/高保真轉碼 | 皆於 M5 Ultra 完成 `1K–256K` 預填與 `B=1/4` `0-ULP` AR/MTP/DFlash2 驗證 |
 
