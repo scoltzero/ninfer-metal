@@ -1046,10 +1046,14 @@ public:
           index_scores_cap_tokens_ = std::min<U32>(
               max_context,
               std::max<U32>(16384U, U32(c.indexer_budget) + ratio));
+          const U64 score_elem_b =
+              detail::forward::q4_index_bf16_scores_enabled(c, workspace_rows_)
+                  ? 2ULL
+                  : 4ULL;
           const U64 tier_bytes = mul(
               mul(U64(workspace_rows_),
                   std::max<U64>(1ULL, U64(index_scores_cap_tokens_ / ratio))),
-              4ULL);
+              score_elem_b);
           const U64 decode_floor_bytes = mul(
               mul(U64(std::min<U32>(workspace_rows_, 32U)),
                   std::max<U64>(1ULL, U64(max_context / ratio))),
@@ -2082,7 +2086,9 @@ public:
          detail::forward::env_flag_enabled("OMLX_M5_ENABLE_Q4_TREE_FIXTURE_TEST")) &&
         speculative_enabled && !inspect_tensors_workspace &&
         !detail::forward::env_flag_enabled("OMLX_M5_DISABLE_Q4_S10_SPEC_TREE") &&
-        !qwen4_needs_cpu_ple_staging() && (workspace_rows_ >= 16U) &&
+        (!qwen4_needs_cpu_ple_staging() ||
+         !detail::forward::env_flag_enabled("OMLX_M5_DISABLE_Q4_TREE_MMAP_PLE")) &&
+        (workspace_rows_ >= 16U) &&
         (c.linear_attention_layers() > 0) && (c.full_attention_layers() > 0) &&
         (c.linear_conv_kernel_dim == 4) && (c.linear_key_head_dim == 128) &&
         (c.linear_value_head_dim == 128) && (c.linear_num_key_heads > 0) &&
@@ -3115,52 +3121,14 @@ public:
       buffers.push_back(std::move(mph_buf));
     }
 
-    for (U32 capacity : {1U, 2U, 4U, 8U, 12U, 16U, 24U, 32U}) {
-      if (capacity > workspace_rows_ || capacity > max_context)
-        break;
-      profiles.push_back(compile(capacity, false));
-      ensure_profile_icb(context, profiles.back());
-    }
-    const U32 final_capacity = std::min(max_context, workspace_rows_);
-    if (final_capacity <= 32U &&
-        (profiles.empty() || profiles.back().capacity < final_capacity)) {
-      profiles.push_back(compile(final_capacity, false));
-      ensure_profile_icb(context, profiles.back());
-    }
-    rebuild_prefill_profiles_gt32();
-    if (batch_enabled) {
-      for (U32 capacity : {1U, 2U, 4U, 8U}) {
-        if (capacity <= workspace_rows_ && capacity <= max_context) {
-          batch_profiles.push_back(compile(capacity, false, false, 0, true));
-          ensure_profile_icb(context, batch_profiles.back());
-        }
-      }
-      const U32 batch_tail = std::min({max_context, workspace_rows_, 8U});
-      if (batch_profiles.empty() || batch_profiles.back().capacity < batch_tail) {
-        batch_profiles.push_back(compile(batch_tail, false, false, 0, true));
-        ensure_profile_icb(context, batch_profiles.back());
-      }
-    }
-    if (1U <= workspace_rows_ && 1U <= max_context) {
-      verify_parity_t1_profiles.push_back(
-          compile(1U, false, false, 0U, false, {}, {}, {}, {}, false, {},
-                  std::nullopt, {}, nullptr, /*verify_exact_t1=*/true));
-      ensure_profile_icb(context, verify_parity_t1_profiles.back());
+    defer_secondary_solo_icbs_ =
+        (shared_primary_ != nullptr) &&
+        !detail::forward::env_flag_enabled("OMLX_M5_DISABLE_LAZY_SECONDARY_ICBS");
+    secondary_solo_profiles_compiled_ = !defer_secondary_solo_icbs_;
+    if (secondary_solo_profiles_compiled_) {
+      compile_solo_profiles();
     }
     if (speculative_enabled) {
-      for (U32 capacity :
-           {1U, 2U, 3U, 4U, 5U, 6U, 8U, 12U, 16U, 24U, 32U}) {
-        if (capacity > workspace_rows_ || capacity > max_context)
-          break;
-        verify_profiles.push_back(compile(capacity, true));
-        ensure_profile_icb(context, verify_profiles.back());
-      }
-      const U32 verify_tail = std::min({max_context, workspace_rows_, 32U});
-      if (verify_profiles.empty() ||
-          verify_profiles.back().capacity < verify_tail) {
-        verify_profiles.push_back(compile(verify_tail, true));
-        ensure_profile_icb(context, verify_profiles.back());
-      }
       if (config.linear_attention_layers() > 0 ||
           feature_history.buffer != nullptr) {
         commit_profile = compile_commit();
@@ -3168,7 +3136,7 @@ public:
         has_commit_profile = true;
       }
       if (tree_verify_enabled_ && is_qwen4_tree_verify_) {
-        if (!split_attention_enabled) {
+        if (!split_attention_enabled && !defer_secondary_solo_icbs_) {
           for (U32 capacity : {4U, 6U, 8U, 12U, 16U}) {
             if (capacity > workspace_rows_ || capacity > max_context)
               break;
@@ -3200,52 +3168,8 @@ public:
       ensure_profile_icb(context, inspect_norm_profile);
       ensure_profile_icb(context, inspect_head_chunk_profile);
     }
-    if (split_attention_enabled) {
-      const U32 max_active_env = effective_kv_capacity_tokens();
-      const std::vector<U32> envelopes = build_split_envelopes();
-      for (U32 capacity :
-           {1U, 2U, 3U, 4U, 5U, 6U, 8U, 12U, 16U, 24U, 32U}) {
-        if (capacity > workspace_rows_ || capacity > max_active_env)
-          break;
-        for (const U32 envelope : envelopes) {
-          if (envelope < capacity)
-            continue;
-          if (capacity == 1U) {
-            split_verify_parity_t1_profiles.push_back(compile(
-                1U, false, true, envelope, false, {}, {}, {}, {}, false, {},
-                std::nullopt, {}, nullptr, /*verify_exact_t1=*/true));
-            ensure_profile_icb(context,
-                               split_verify_parity_t1_profiles.back());
-          }
-          if (capacity <= 8U && capacity != 3U && capacity != 5U &&
-              capacity != 6U) {
-            split_profiles.push_back(compile(capacity, false, true, envelope));
-            ensure_profile_icb(context, split_profiles.back());
-            if (batch_enabled) {
-              split_batch_profiles.push_back(
-                  compile(capacity, false, true, envelope, true));
-              ensure_profile_icb(context, split_batch_profiles.back());
-            }
-          }
-          if (speculative_enabled) {
-            split_verify_profiles.push_back(
-                compile(capacity, true, true, envelope));
-            ensure_profile_icb(context, split_verify_profiles.back());
-            const bool compile_this_tree =
-                tree_verify_enabled_ &&
-                (is_qwen4_tree_verify_
-                     ? (capacity == 4U || capacity == 6U || capacity == 8U ||
-                        capacity == 12U || capacity == 16U)
-                     : (capacity == 16U));
-            if (compile_this_tree) {
-              split_tree_verify_profiles.push_back(compile(
-                  capacity, true, true, envelope, false, {}, {}, {}, {}, false, {},
-                  std::nullopt, {}, nullptr, false, {}, {}, /*tree_verify=*/true));
-              ensure_profile_icb(context, split_tree_verify_profiles.back());
-            }
-          }
-        }
-      }
+    if (secondary_solo_profiles_compiled_) {
+      compile_split_solo_profiles();
     }
     if (!shared_primary_) {
       delegated_sampler_profile = compile_single_sampler();
@@ -8722,6 +8646,10 @@ public:
             "OMLX_M5_DISABLE_Q4_S10_INDEXER_BM64")) {
       (void)has_optional_kernel("attention_sage2",
                                 "qwen4_index_scores_bm64_nax");
+      if (detail::forward::q4_index_bf16_scores_enabled(config, t)) {
+        (void)has_optional_kernel("attention_sage2",
+                                  "qwen4_index_scores_bm64_nax_bf16");
+      }
     }
     // [MODEL:Qwen4-35B-A3B] Stage 5 Work Item 1A: 0-ULP bit-exact 8-query shared
     // pooled-key QSA indexer for M=2..8 (identical FP accumulation order to T=1
@@ -13728,7 +13656,7 @@ public:
     }
     if (ple_tokens.buffer != nullptr &&
         std::ranges::any_of(blocks,
-                            [](const Block &b) { return b.ple_resident; })) {
+                            [](const Block &b) { return b.ple != nullptr; })) {
       auto &pt = e.emit(
           "qwen_forward", "qwen4_commit_tree_tokens_slot", {.width = 32U},
           {.width = 32U}, {token_ids, ple_tokens, tree_accepted_path_buf_},
@@ -24105,12 +24033,332 @@ public:
     return envelopes;
   }
 
+  bool defer_secondary_solo_icbs_ = false;
+  bool secondary_solo_profiles_compiled_ = true;
+
+  static bool has_profile_entry(const std::vector<Profile> &vec, U32 capacity,
+                                bool split, U32 envelope) noexcept {
+    return std::any_of(vec.begin(), vec.end(), [&](const Profile &p) {
+      return p.capacity == capacity && p.split_attention == split &&
+             (!split || p.context_envelope == envelope);
+    });
+  }
+
+  static void insert_profile_sorted(std::vector<Profile> &vec, Profile &&prof) {
+    auto it = std::find_if(vec.begin(), vec.end(), [&](const Profile &cur) {
+      if (cur.capacity != prof.capacity) {
+        return cur.capacity > prof.capacity;
+      }
+      return cur.context_envelope > prof.context_envelope;
+    });
+    vec.insert(it, std::move(prof));
+  }
+
+  [[nodiscard]] U32 pick_split_envelope(U32 min_env) const {
+    for (const U32 env : build_split_envelopes()) {
+      if (env >= min_env) {
+        return env;
+      }
+    }
+    return 0U;
+  }
+
+  [[nodiscard]] bool can_lazily_compile_verify_profile(U32 count,
+                                                       U32 active_pos) const {
+    if (!speculative_enabled ||
+        !context.capabilities().profile.compute_icb_eligible || count == 0U ||
+        count > 32U || count > workspace_rows_ || count > max_context) {
+      return false;
+    }
+    if (!split_attention_enabled) {
+      return true;
+    }
+    return count <= effective_kv_capacity_tokens() &&
+           pick_split_envelope(active_pos + count) != 0U;
+  }
+
+  void ensure_single_solo_profile(U32 tokens, bool verify, bool batch,
+                                  bool parity_t1, U32 active_pos) {
+    if (secondary_solo_profiles_compiled_ || tokens == 0U) {
+      return;
+    }
+    if (!verify && !batch && !parity_t1 && tokens > 32U) {
+      ensure_secondary_solo_profiles_compiled();
+      return;
+    }
+    const bool use_split =
+        split_attention_enabled &&
+        (parity_t1 ? (tokens == 1U) : (verify ? (tokens <= 32U) : (tokens <= 8U)));
+    const U32 max_cap =
+        std::min(workspace_rows_,
+                 use_split ? effective_kv_capacity_tokens() : max_context);
+    if (tokens > max_cap) {
+      return;
+    }
+
+    U32 cap = 0U;
+    if (parity_t1) {
+      cap = 1U;
+    } else if (verify) {
+      for (const U32 c : {1U, 2U, 3U, 4U, 5U, 6U, 8U, 12U, 16U, 24U, 32U}) {
+        if (c > max_cap)
+          break;
+        if (c >= tokens) {
+          cap = c;
+          break;
+        }
+      }
+      if (cap == 0U && !use_split) {
+        const U32 verify_tail = std::min({max_context, workspace_rows_, 32U});
+        if (tokens <= verify_tail) {
+          cap = verify_tail;
+        }
+      }
+    } else if (batch || use_split) {
+      for (const U32 c : {1U, 2U, 4U, 8U}) {
+        if (c > max_cap)
+          break;
+        if (c >= tokens) {
+          cap = c;
+          break;
+        }
+      }
+      if (cap == 0U && !use_split) {
+        const U32 batch_tail = std::min({max_context, workspace_rows_, 8U});
+        if (tokens <= batch_tail) {
+          cap = batch_tail;
+        }
+      }
+    } else {
+      for (const U32 c : {1U, 2U, 4U, 8U, 12U, 16U, 24U, 32U}) {
+        if (c > max_cap)
+          break;
+        if (c >= tokens) {
+          cap = c;
+          break;
+        }
+      }
+      if (cap == 0U) {
+        const U32 final_cap = std::min(max_context, workspace_rows_);
+        if (final_cap <= 32U && tokens <= final_cap) {
+          cap = final_cap;
+        }
+      }
+    }
+    if (cap == 0U) {
+      return;
+    }
+
+    auto &vec =
+        parity_t1
+            ? (use_split ? split_verify_parity_t1_profiles
+                         : verify_parity_t1_profiles)
+            : (verify ? (use_split ? split_verify_profiles : verify_profiles)
+                      : (batch ? (use_split ? split_batch_profiles
+                                            : batch_profiles)
+                               : (use_split ? split_profiles : profiles)));
+
+    if (use_split) {
+      const U32 env = pick_split_envelope(std::max(cap, active_pos + tokens));
+      if (env == 0U) {
+        return;
+      }
+      if (std::any_of(vec.begin(), vec.end(), [&](const Profile &p) {
+            return tokens <= p.capacity &&
+                   active_pos + tokens <= p.context_envelope;
+          })) {
+        return;
+      }
+      Profile prof =
+          parity_t1
+              ? compile(1U, false, true, env, false, {}, {}, {}, {}, false, {},
+                        std::nullopt, {}, nullptr, /*verify_exact_t1=*/true)
+              : compile(cap, verify, true, env, batch);
+      ensure_profile_icb(context, prof);
+      insert_profile_sorted(vec, std::move(prof));
+      return;
+    }
+    if (std::any_of(vec.begin(), vec.end(),
+                    [&](const Profile &p) { return tokens <= p.capacity; })) {
+      return;
+    }
+    Profile prof =
+        parity_t1
+            ? compile(1U, false, false, 0U, false, {}, {}, {}, {}, false, {},
+                      std::nullopt, {}, nullptr, /*verify_exact_t1=*/true)
+            : compile(cap, verify, false, 0U, batch);
+    ensure_profile_icb(context, prof);
+    insert_profile_sorted(vec, std::move(prof));
+  }
+
+  void ensure_single_tree_verify_profile(U32 count, U32 active_pos) {
+    if (!speculative_enabled || !tree_verify_enabled_ ||
+        !is_qwen4_tree_verify_ || !defer_secondary_solo_icbs_) {
+      return;
+    }
+    if (split_attention_enabled) {
+      if (std::any_of(split_tree_verify_profiles.begin(),
+                      split_tree_verify_profiles.end(), [&](const Profile &p) {
+                        return p.capacity == count &&
+                               active_pos + count <= p.context_envelope;
+                      })) {
+        return;
+      }
+      const U32 env = pick_split_envelope(std::max(count, active_pos + count));
+      if (env == 0U || count > workspace_rows_ ||
+          count > effective_kv_capacity_tokens()) {
+        return;
+      }
+      Profile prof = compile(
+          count, true, true, env, false, {}, {}, {}, {}, false, {},
+          std::nullopt, {}, nullptr, false, {}, {}, /*tree_verify=*/true);
+      ensure_profile_icb(context, prof);
+      insert_profile_sorted(split_tree_verify_profiles, std::move(prof));
+      return;
+    }
+    if (std::any_of(tree_verify_profiles.begin(), tree_verify_profiles.end(),
+                    [&](const Profile &p) { return p.capacity == count; })) {
+      return;
+    }
+    if (count > workspace_rows_ || count > max_context) {
+      return;
+    }
+    Profile prof = compile(
+        count, true, false, 0U, false, {}, {}, {}, {}, false, {},
+        std::nullopt, {}, nullptr, false, {}, {}, /*tree_verify=*/true);
+    ensure_profile_icb(context, prof);
+    insert_profile_sorted(tree_verify_profiles, std::move(prof));
+  }
+
+  void compile_solo_profiles() {
+    auto add_non_split = [&](std::vector<Profile> &vec, U32 cap, bool ver,
+                             bool bat, bool parity_t1 = false) {
+      if (has_profile_entry(vec, cap, false, 0U))
+        return;
+      Profile prof =
+          parity_t1
+              ? compile(1U, false, false, 0U, false, {}, {}, {}, {}, false, {},
+                        std::nullopt, {}, nullptr, /*verify_exact_t1=*/true)
+              : compile(cap, ver, false, 0U, bat);
+      ensure_profile_icb(context, prof);
+      insert_profile_sorted(vec, std::move(prof));
+    };
+    for (U32 capacity : {1U, 2U, 4U, 8U, 12U, 16U, 24U, 32U}) {
+      if (capacity > workspace_rows_ || capacity > max_context)
+        break;
+      add_non_split(profiles, capacity, false, false);
+    }
+    const U32 final_capacity = std::min(max_context, workspace_rows_);
+    if (final_capacity <= 32U &&
+        (profiles.empty() || profiles.back().capacity < final_capacity)) {
+      add_non_split(profiles, final_capacity, false, false);
+    }
+    rebuild_prefill_profiles_gt32();
+    if (batch_enabled) {
+      for (U32 capacity : {1U, 2U, 4U, 8U}) {
+        if (capacity <= workspace_rows_ && capacity <= max_context) {
+          add_non_split(batch_profiles, capacity, false, true);
+        }
+      }
+      const U32 batch_tail = std::min({max_context, workspace_rows_, 8U});
+      if (batch_profiles.empty() || batch_profiles.back().capacity < batch_tail) {
+        add_non_split(batch_profiles, batch_tail, false, true);
+      }
+    }
+    if (1U <= workspace_rows_ && 1U <= max_context) {
+      add_non_split(verify_parity_t1_profiles, 1U, false, false, true);
+    }
+    if (speculative_enabled) {
+      for (U32 capacity :
+           {1U, 2U, 3U, 4U, 5U, 6U, 8U, 12U, 16U, 24U, 32U}) {
+        if (capacity > workspace_rows_ || capacity > max_context)
+          break;
+        add_non_split(verify_profiles, capacity, true, false);
+      }
+      const U32 verify_tail = std::min({max_context, workspace_rows_, 32U});
+      if (verify_profiles.empty() ||
+          verify_profiles.back().capacity < verify_tail) {
+        add_non_split(verify_profiles, verify_tail, true, false);
+      }
+    }
+  }
+
+  void compile_split_solo_profiles() {
+    if (!split_attention_enabled) {
+      return;
+    }
+    auto add_split = [&](std::vector<Profile> &vec, U32 cap, U32 env, bool ver,
+                         bool bat, bool parity_t1 = false, bool tree = false) {
+      if (has_profile_entry(vec, cap, true, env))
+        return;
+      Profile prof =
+          parity_t1
+              ? compile(1U, false, true, env, false, {}, {}, {}, {}, false, {},
+                        std::nullopt, {}, nullptr, /*verify_exact_t1=*/true)
+              : (tree ? compile(cap, true, true, env, false, {}, {}, {}, {},
+                                false, {}, std::nullopt, {}, nullptr, false, {},
+                                {}, /*tree_verify=*/true)
+                      : compile(cap, ver, true, env, bat));
+      ensure_profile_icb(context, prof);
+      insert_profile_sorted(vec, std::move(prof));
+    };
+    const U32 max_active_env = effective_kv_capacity_tokens();
+    const std::vector<U32> envelopes = build_split_envelopes();
+    const bool need_split_tree =
+        tree_verify_enabled_ &&
+        !(is_qwen4_tree_verify_ && defer_secondary_solo_icbs_) &&
+        split_tree_verify_profiles.empty();
+    for (U32 capacity :
+         {1U, 2U, 3U, 4U, 5U, 6U, 8U, 12U, 16U, 24U, 32U}) {
+      if (capacity > workspace_rows_ || capacity > max_active_env)
+        break;
+      for (const U32 envelope : envelopes) {
+        if (envelope < capacity)
+          continue;
+        if (capacity == 1U) {
+          add_split(split_verify_parity_t1_profiles, 1U, envelope, false, false,
+                    true);
+        }
+        if (capacity <= 8U && capacity != 3U && capacity != 5U &&
+            capacity != 6U) {
+          add_split(split_profiles, capacity, envelope, false, false);
+          if (batch_enabled) {
+            add_split(split_batch_profiles, capacity, envelope, false, true);
+          }
+        }
+        if (speculative_enabled) {
+          add_split(split_verify_profiles, capacity, envelope, true, false);
+          const bool compile_this_tree =
+              need_split_tree &&
+              (is_qwen4_tree_verify_
+                   ? (capacity == 4U || capacity == 6U || capacity == 8U ||
+                      capacity == 12U || capacity == 16U)
+                   : (capacity == 16U));
+          if (compile_this_tree) {
+            add_split(split_tree_verify_profiles, capacity, envelope, true,
+                      false, false, true);
+          }
+        }
+      }
+    }
+  }
+
+  void ensure_secondary_solo_profiles_compiled() {
+    if (secondary_solo_profiles_compiled_) {
+      return;
+    }
+    secondary_solo_profiles_compiled_ = true;
+    compile_solo_profiles();
+    compile_split_solo_profiles();
+  }
+
   void compile_tree_verify_profiles() {
     if (!speculative_enabled || !tree_verify_enabled_) {
       return;
     }
     if (is_qwen4_tree_verify_) {
-      if (!split_attention_enabled && tree_verify_profiles.empty()) {
+      if (!split_attention_enabled && !defer_secondary_solo_icbs_ &&
+          tree_verify_profiles.empty()) {
         for (U32 capacity : {4U, 6U, 8U, 12U, 16U}) {
           if (capacity > workspace_rows_ || capacity > max_context)
             break;
@@ -24129,6 +24377,9 @@ public:
         q4_gdn_flush_profile = compile_q4_gdn_flush();
         ensure_profile_icb(context, q4_gdn_flush_profile);
         has_q4_gdn_flush_profile = true;
+      }
+      if (defer_secondary_solo_icbs_) {
+        return;
       }
     } else if (!has_tree_commit_profile) {
       tree_commit_profile = compile_tree_commit();
@@ -25321,7 +25572,8 @@ public:
     }
     require_no_async_in_flight("ensure_index_scores_capacity");
     U32 target = max_context;
-    for (const U32 tier : {16384U, 65536U, max_context}) {
+    for (const U32 tier :
+         {16384U, 65536U, 131072U, 262144U, 524288U, max_context}) {
       const U32 clamped = std::min(tier, max_context);
       if (clamped >= required_end_pos) {
         target = clamped;
@@ -25332,10 +25584,14 @@ public:
       return;
     }
     const U32 ratio = U32(std::max(1, config.indexer_compress_ratio));
+    const U64 score_elem_b =
+        detail::forward::q4_index_bf16_scores_enabled(config, workspace_rows_)
+            ? 2ULL
+            : 4ULL;
     const U64 tier_bytes =
         mul(mul(U64(workspace_rows_),
                 std::max<U64>(1ULL, U64(target / ratio))),
-            4ULL);
+            score_elem_b);
     const U64 decode_floor_bytes =
         mul(mul(U64(std::min<U32>(workspace_rows_, 32U)),
                 std::max<U64>(1ULL, U64(max_context / ratio))),
@@ -26784,6 +27040,7 @@ QwenProfileDescription describe_profile(const Profile &profile, bool verify) {
 
 QwenProfileDescription QwenForward::inspect_profile(U32 tokens,
                                                     bool verify) const {
+  const_cast<Impl *>(impl_.get())->ensure_secondary_solo_profiles_compiled();
   const auto &profiles =
       impl_->split_attention_enabled && tokens <= (verify ? 32U : 8U)
           ? (verify ? impl_->split_verify_profiles : impl_->split_profiles)
@@ -26801,6 +27058,7 @@ QwenProfileDescription QwenForward::inspect_profile(U32 tokens,
 
 QwenProfileDescription
 QwenForward::inspect_split_profile(U32 tokens, U32 context, bool verify) const {
+  const_cast<Impl *>(impl_.get())->ensure_secondary_solo_profiles_compiled();
   if (!impl_->split_attention_enabled || !tokens || context < tokens ||
       context > impl_->max_context)
     throw std::invalid_argument("Qwen split profile inspection unavailable");
@@ -26849,11 +27107,13 @@ QwenPreparedStep QwenForward::prepare_batch(std::span<const U32> tokens,
       std::any_of(tokens.begin(), tokens.end(),
                   [&](U32 id) { return id >= p.v; }))
     throw std::invalid_argument("Qwen batch token/context/sampling invalid");
+  const U32 active_pos = p.current_active_kv_tokens();
+  p.ensure_single_solo_profile(U32(tokens.size()), verify, /*batch=*/!verify,
+                               /*parity_t1=*/false, active_pos);
   auto &profiles = p.split_attention_enabled
                        ? (verify ? p.split_verify_profiles
                                  : p.split_batch_profiles)
                        : (verify ? p.verify_profiles : p.batch_profiles);
-  const U32 active_pos = p.current_active_kv_tokens();
   p.upload_position_ramps(p.attention_positions, p.active_kv_positions,
                           U32(tokens.size()), p.next_position, active_pos);
   const auto found = std::find_if(
@@ -27071,6 +27331,9 @@ bool QwenForward::can_enqueue_verify(std::size_t count,
     return false;
   }
   const U32 active_pos = p.current_active_kv_tokens();
+  if (!p.secondary_solo_profiles_compiled_) {
+    return p.can_lazily_compile_verify_profile(U32(count), active_pos);
+  }
   const auto &profiles =
       p.split_attention_enabled ? p.split_verify_profiles : p.verify_profiles;
   const auto found = std::find_if(
@@ -27101,6 +27364,9 @@ QwenForward::enqueue_verify(std::span<const U32> tokens,
         "Qwen async verify token/context/sampling invalid");
   }
   const U32 active_pos = p.current_active_kv_tokens();
+  p.ensure_single_solo_profile(U32(tokens.size()), /*verify=*/true,
+                               /*batch=*/false, /*parity_t1=*/false,
+                               active_pos);
   auto &profiles =
       p.split_attention_enabled ? p.split_verify_profiles : p.verify_profiles;
   auto found = std::find_if(
@@ -27299,6 +27565,8 @@ QwenForwardResult QwenForward::execute(std::span<const U32> tokens,
   if (selected_profile == nullptr) {
     const bool use_parity_t1 =
         !verify && verify_parity_t1 && tokens.size() == 1U;
+    p.ensure_single_solo_profile(U32(tokens.size()), verify, /*batch=*/false,
+                                 use_parity_t1, active_start_pos);
     auto &profiles =
         use_parity_t1
             ? (p.split_attention_enabled ? p.split_verify_parity_t1_profiles
@@ -27746,7 +28014,8 @@ bool QwenForward::supports_tree_verify() const noexcept {
                                                    : p.tree_verify_profiles;
     return p.has_q4_light_tree_commit_profile && p.has_q4_gdn_flush_profile &&
            p.q4_light_tree_commit_profile.icb.has_value() &&
-           p.q4_gdn_flush_profile.icb.has_value() && !vprofs.empty();
+           p.q4_gdn_flush_profile.icb.has_value() &&
+           (p.defer_secondary_solo_icbs_ || !vprofs.empty());
   }
   return p.has_tree_commit_profile && p.tree_commit_profile.icb.has_value() &&
          !p.split_tree_verify_profiles.empty();
@@ -32056,6 +32325,7 @@ QwenForward::prepare_verify_gpu_tokens(U32 count,
                                        U32 *out_capacity,
                                        bool allow_ple_staging) {
   auto &p = *impl_;
+  p.ensure_kv_awake();
   p.execution_started = true;
   p.state_dirty_ = true;
   if (p.pending_verify)
@@ -32068,6 +32338,8 @@ QwenForward::prepare_verify_gpu_tokens(U32 count,
         "Qwen GPU-token verify count/context/sampling invalid");
   }
   const U32 active_pos = p.current_active_kv_tokens();
+  p.ensure_single_solo_profile(count, /*verify=*/true, /*batch=*/false,
+                               /*parity_t1=*/false, active_pos);
   auto &profiles =
       p.split_attention_enabled ? p.split_verify_profiles : p.verify_profiles;
   auto found = std::find_if(
@@ -32164,6 +32436,46 @@ void QwenForward::stage_ple_from_gpu_tokens(U32 count, U32 position) {
   p.stage_ple(std::span<const U32>(toks.data(), count), position);
 }
 
+void QwenForward::stage_ple_tree_from_gpu_tokens(U32 count, U32 position) {
+  auto &p = *impl_;
+  if (count == 0U || count > 16U) {
+    throw std::invalid_argument(
+        "stage_ple_tree_from_gpu_tokens count out of range");
+  }
+  if (!p.qwen4_needs_cpu_ple_staging()) {
+    return;
+  }
+  if (!p.tree_rows_buf_.buffer) {
+    throw std::logic_error("tree_rows_buf_ uninitialized for tree PLE stage");
+  }
+  struct SpecTreeRowHost {
+    U32 anc_mask;
+    U16 parent;
+    U16 depth;
+  };
+  static_assert(sizeof(SpecTreeRowHost) == 8U);
+  std::array<U32, 16> toks{};
+  std::array<SpecTreeRowHost, 16> rows{};
+  std::array<U16, 16> parents{};
+  const auto raw_toks = p.token_ids.buffer->view(0, U64(count) * 4ULL);
+  std::memcpy(toks.data(), raw_toks.data(), U64(count) * 4ULL);
+  const auto raw_rows =
+      p.tree_rows_buf_.buffer->view(0, U64(count) * sizeof(SpecTreeRowHost));
+  std::memcpy(rows.data(), raw_rows.data(),
+              U64(count) * sizeof(SpecTreeRowHost));
+  const U32 fallback_tok =
+      p.config.eos_token_id >= 0 ? U32(p.config.eos_token_id) : 0U;
+  for (U32 i = 0; i < count; ++i) {
+    if (toks[i] >= p.v) {
+      toks[i] = fallback_tok;
+    }
+    parents[i] = rows[i].parent;
+  }
+  p.stage_ple_tree(std::span<const U32>(toks.data(), count),
+                   std::span<const U16>(parents.data(), count), position,
+                   /*skip_advise=*/true);
+}
+
 PackedPleAnchorHint QwenForward::capture_ple_anchor_hint(U32 anchor) const {
   const auto &p = *impl_;
   PackedPleAnchorHint hint{};
@@ -32229,7 +32541,8 @@ void QwenForward::prefault_ple_anchor_hints(
 MetalIcbProfile *
 QwenForward::prepare_tree_verify_gpu_tokens(const GpuSamplingOptions &sampling,
                                             U32 *out_capacity,
-                                            U32 target_width) {
+                                            U32 target_width,
+                                            bool allow_ple_staging) {
   auto &p = *impl_;
   p.ensure_kv_awake();
   p.execution_started = true;
@@ -32243,13 +32556,14 @@ QwenForward::prepare_tree_verify_gpu_tokens(const GpuSamplingOptions &sampling,
   }
   if (!p.speculative_enabled || !supports_tree_verify() ||
       p.ar_in_flight_count_ != 0U || p.prefill_in_flight_count_ != 0U ||
-      p.qwen4_needs_cpu_ple_staging() ||
+      (!allow_ple_staging && p.qwen4_needs_cpu_ple_staging()) ||
       count > p.max_context - p.next_position ||
       !p.valid_sampling_options(sampling, /*is_verify=*/true)) {
     throw std::invalid_argument(
         "Qwen GPU-token tree verify count/context/sampling invalid");
   }
   const U32 active_pos = p.current_active_kv_tokens();
+  p.ensure_single_tree_verify_profile(count, active_pos);
   auto &profiles = p.split_attention_enabled ? p.split_tree_verify_profiles
                                              : p.tree_verify_profiles;
   auto found = std::find_if(
@@ -32263,6 +32577,12 @@ QwenForward::prepare_tree_verify_gpu_tokens(const GpuSamplingOptions &sampling,
   if (found == profiles.end() || !found->icb.has_value())
     throw std::out_of_range("Qwen async tree verify ICB profile unavailable");
   auto &profile = *found;
+  if (p.qwen4_needs_cpu_ple_staging() &&
+      (!profile.ple_first_dispatch_index.has_value() ||
+       *profile.ple_first_dispatch_index == 0U)) {
+    throw std::out_of_range(
+        "Qwen async tree verify PLE split index unavailable");
+  }
 
   p.last_trace_tokens = 0U;
   for (const auto &patch : profile.patches) {

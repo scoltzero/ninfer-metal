@@ -4074,7 +4074,9 @@ public:
                        SlotBuildState::Unbuilt);
     slot_states[0] = SlotBuildState::Ready;
     configured_memory_budget_bytes = options.memory_budget_bytes;
-    pso_primed = !lazy_secondary_slots || (options.max_concurrency <= 1);
+    pso_primed =
+        (program != nullptr) || !lazy_secondary_slots ||
+        (options.max_concurrency <= 1);
     desired_total_slots =
         lazy_secondary_slots ? 1U : std::size_t(std::max(1, options.max_concurrency));
 
@@ -5419,7 +5421,7 @@ public:
       return;
     }
     const std::size_t n_threads =
-        std::min<std::size_t>(2U, slot_states.size() - 1U);
+        std::min<std::size_t>(4U, slot_states.size() - 1U);
     slot_builder_threads.reserve(n_threads);
     for (std::size_t i = 0; i < n_threads; ++i) {
       slot_builder_threads.emplace_back([this] { slot_builder_worker_loop(); });
@@ -13544,7 +13546,8 @@ private:
         (program().kv_page_pool() != nullptr)
             ? program().kv_page_pool()->capacity_tokens()
             : max_context_u32;
-    if (owner_.active_occupied_count() == 1U && slot_ >= 1U) {
+    if (owner_.active_occupied_count() == 1U && slot_ >= 1U &&
+        remaining_new_tokens >= 2U && !cpu_sel && !has_tree_controls) {
       owner_.ensure_slot_tree_ready_on_owner(slot_);
     }
     auto *tree_bridge = this->tree_bridge();
@@ -13575,10 +13578,14 @@ private:
           const char *v = std::getenv("OMLX_M5_Q4_TREE_ALLOW_EXPLICIT_SEED");
           return v != nullptr && std::string_view(v) == "1";
         }();
+    const bool tree_ple_async_chain =
+        ple_staging_needed && is_q4_tree && !program().has_sparse_cold_kv() &&
+        !owner_.disable_ple_async_chain && q4_s10_mmap_ple_overlap_enabled();
     const bool can_tree_spec =
         owner_.active_occupied_count() == 1U &&
         (!use_verify_parity_t1() || allow_explicit_seed_q4_tree) &&
-        !cpu_sel && !has_tree_controls && !ple_staging_needed &&
+        !cpu_sel && !has_tree_controls &&
+        (!ple_staging_needed || tree_ple_async_chain) &&
         !owner_.disable_spec_chain && tree_bridge != nullptr &&
         tree_bridge->profile.icb.has_value() &&
         program().supports_tree_verify() && draft() != nullptr &&
@@ -13751,8 +13758,8 @@ private:
       std::uint32_t qwen_cap = eff_tree_rows;
       MetalIcbProfile *verify_icb = cost.measure(RoundCostRecorder::verify, [&] {
         return with_page_pressure([&] {
-          return program().prepare_tree_verify_gpu_tokens(sampling_, &qwen_cap,
-                                                          eff_tree_rows);
+          return program().prepare_tree_verify_gpu_tokens(
+              sampling_, &qwen_cap, eff_tree_rows, tree_ple_async_chain);
         });
       });
       struct TreeVerifyAbortGuard {
@@ -13918,16 +13925,51 @@ private:
           owner_.gpu_arbiter == nullptr ||
           owner_.gpu_arbiter->registered_model_count() <= 1U;
       const bool run_ahead_pipeline =
-          !program().has_sparse_cold_kv() &&
+          !tree_ple_async_chain && !program().has_sparse_cold_kv() &&
           is_q4_tree && !q4_s10_r7_draft_ahead_disabled() &&
           draft()->supports_tree_draft_ahead();
       // [MODEL:Qwen4-35B-A3B] Stage 9-1(a): hardware GPU timestamps for CB1 ICB batch.
-      const bool want_cb1_ts = is_q4_tree && !q4_s10_cb1_gpu_ts_disabled();
+      const bool want_cb1_ts =
+          !tree_ple_async_chain && is_q4_tree && !q4_s10_cb1_gpu_ts_disabled();
       MetalSubmission batch_sub{};
       double ahead_prev_gpu_ms = 0.0;
       std::uint64_t ahead_prev_dispatches = 0;
       std::uint32_t ahead_prev_rows = 0U;
-      if (run_ahead_pipeline) {
+      if (tree_ple_async_chain) {
+        const std::uint32_t ple_split_idx =
+            program().prepared_verify_ple_split_index().value_or(0U);
+        std::array<MetalIcbProfile *, 3> pre_arr{};
+        std::size_t pre_count = 0U;
+        if (commit_icb != nullptr) {
+          pre_arr[pre_count++] = commit_icb;
+        }
+        pre_arr[pre_count++] = draft_prep.icb;
+        pre_arr[pre_count++] = &(*tree_bridge->profile.icb);
+        std::array<MetalIcbProfile *, 1> post_arr{select_prep.icb};
+        auto &prog_ref = program();
+        std::function<void()> on_sub_fn;
+        if (commit_icb == nullptr && q4_s10_mmap_ple_overlap_enabled()) {
+          const auto anchor_hint = prog_ref.capture_ple_anchor_hint(anchor_);
+          if (anchor_hint.prior_len > 0U) {
+            on_sub_fn = [&prog_ref, anchor_hint]() {
+              const std::array<PackedPleAnchorHint, 1> hints{anchor_hint};
+              prog_ref.prefault_ple_anchor_hints(hints);
+            };
+          }
+        }
+        batch_sub = owner_.context.replay_icb_batch_with_async_host_stage(
+            std::span<MetalIcbProfile *const>(pre_arr.data(), pre_count),
+            *verify_icb, ple_split_idx, post_arr,
+            [&]() {
+              prog_ref.stage_ple_tree_from_gpu_tokens(eff_tree_rows,
+                                                      base_rope_pos);
+            },
+            std::move(on_sub_fn));
+        {
+          std::scoped_lock lock(backend_.stats_mutex_);
+          ++backend_.backend_stats_.spec_ple_async_chain_rounds;
+        }
+      } else if (run_ahead_pipeline) {
         auto pend_main =
             (commit_icb != nullptr)
                 ? owner_.context.replay_icb_batch_async(

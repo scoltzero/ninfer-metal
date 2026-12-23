@@ -4031,19 +4031,19 @@ kernel void qwen4_index_scores_nax(
 //   - Apple10 fast path reduces 4 heads via simd_shuffle_xor in registers
 //     (zero TG SRAM writes, zero barriers inside the 4-part loop).
 // ============================================================================
-[[max_total_threads_per_threadgroup(128)]]
-kernel void qwen4_index_scores_bm64_nax(
-    device const bfloat *query [[buffer(0)]],
-    device const bfloat *pooled [[buffer(1)]],
-    device float *scores [[buffer(2)]],
-    device const uint *pages [[buffer(3)]],
-    constant QsaIndexScoresNaxParams &p [[buffer(4)]],
-    uint tid [[thread_index_in_threadgroup]],
-    uint lane [[thread_index_in_simdgroup]],
-    uint sg [[simdgroup_index_in_threadgroup]],
-    uint3 tg [[threadgroup_position_in_grid]],
-    uint3 tpg [[threadgroups_per_grid]]) {
-  threadgroup qsa_rtb::QsaIndexScoresBm64Tg tg_mem;
+template <bool Bf16>
+__attribute__((always_inline)) inline void qwen4_index_scores_bm64_nax_impl(
+    device const bfloat *query,
+    device const bfloat *pooled,
+    device float *scores,
+    device const uint *pages,
+    constant QsaIndexScoresNaxParams &p,
+    threadgroup qsa_rtb::QsaIndexScoresBm64Tg &tg_mem,
+    uint tid,
+    uint lane,
+    uint sg,
+    uint3 tg,
+    uint3 tpg) {
   const uint max_blocks_clean = p.max_blocks & 0x7FFFFFFFu;
   if (p.rows == 0u || p.nh != 4u || p.d != 128u || p.ratio == 0u ||
       max_blocks_clean == 0u) {
@@ -4190,25 +4190,53 @@ kernel void qwen4_index_scores_bm64_nax(
             if (count_t > p.topk && b_col < count_t) {
               val = precise::divide(val, float4(sqrt_d));
               uint4 bits = as_type<uint4>(val);
-              if (mask_evicted) {
-                const uint ev4 = (evicted_mask >> w_col) & 0xFu;
-                if (ev4 & 1u) bits.x = 0xFF800000u;
-                if (ev4 & 2u) bits.y = 0xFF800000u;
-                if (ev4 & 4u) bits.z = 0xFF800000u;
-                if (ev4 & 8u) bits.w = 0xFF800000u;
-              }
-              device uint *out_u = reinterpret_cast<device uint *>(
-                  scores + ulong(t_glob) * ulong(max_blocks_clean) +
-                  ulong(b_col));
-              if (row_aligned4 &&
-                  ((reinterpret_cast<ulong>(out_u) & 15ul) == 0ul) &&
-                  (b_col + 4u <= count_t)) {
-                *reinterpret_cast<device uint4 *>(out_u) = bits;
+              if (Bf16) {
+                const uint4 rne = select(bits + ((bits >> 16u) & 1u) + 0x7FFFu,
+                                         bits, bits >= uint4(0x7F7F8000u));
+                ushort4 out16 =
+                    ushort4(ushort(rne.x >> 16u), ushort(rne.y >> 16u),
+                            ushort(rne.z >> 16u), ushort(rne.w >> 16u));
+                if (mask_evicted) {
+                  const uint ev4 = (evicted_mask >> w_col) & 0xFu;
+                  if (ev4 & 1u) out16.x = 0xFF80u;
+                  if (ev4 & 2u) out16.y = 0xFF80u;
+                  if (ev4 & 4u) out16.z = 0xFF80u;
+                  if (ev4 & 8u) out16.w = 0xFF80u;
+                }
+                device ushort *out_s =
+                    reinterpret_cast<device ushort *>(scores) +
+                    ulong(t_glob) * ulong(max_blocks_clean) + ulong(b_col);
+                if (row_aligned4 &&
+                    ((reinterpret_cast<ulong>(out_s) & 7ul) == 0ul) &&
+                    (b_col + 4u <= count_t)) {
+                  *reinterpret_cast<device ushort4 *>(out_s) = out16;
+                } else {
+                  if (b_col + 0u < count_t) out_s[0] = out16.x;
+                  if (b_col + 1u < count_t) out_s[1] = out16.y;
+                  if (b_col + 2u < count_t) out_s[2] = out16.z;
+                  if (b_col + 3u < count_t) out_s[3] = out16.w;
+                }
               } else {
-                if (b_col + 0u < count_t) out_u[0] = bits.x;
-                if (b_col + 1u < count_t) out_u[1] = bits.y;
-                if (b_col + 2u < count_t) out_u[2] = bits.z;
-                if (b_col + 3u < count_t) out_u[3] = bits.w;
+                if (mask_evicted) {
+                  const uint ev4 = (evicted_mask >> w_col) & 0xFu;
+                  if (ev4 & 1u) bits.x = 0xFF800000u;
+                  if (ev4 & 2u) bits.y = 0xFF800000u;
+                  if (ev4 & 4u) bits.z = 0xFF800000u;
+                  if (ev4 & 8u) bits.w = 0xFF800000u;
+                }
+                device uint *out_u = reinterpret_cast<device uint *>(
+                    scores + ulong(t_glob) * ulong(max_blocks_clean) +
+                    ulong(b_col));
+                if (row_aligned4 &&
+                    ((reinterpret_cast<ulong>(out_u) & 15ul) == 0ul) &&
+                    (b_col + 4u <= count_t)) {
+                  *reinterpret_cast<device uint4 *>(out_u) = bits;
+                } else {
+                  if (b_col + 0u < count_t) out_u[0] = bits.x;
+                  if (b_col + 1u < count_t) out_u[1] = bits.y;
+                  if (b_col + 2u < count_t) out_u[2] = bits.z;
+                  if (b_col + 3u < count_t) out_u[3] = bits.w;
+                }
               }
             }
           } else {
@@ -4248,9 +4276,20 @@ kernel void qwen4_index_scores_bm64_nax(
                   }
                   bits = as_type<uint>(precise::divide(sum, sqrt_d));
                 }
-                reinterpret_cast<device uint *>(
-                    scores + ulong(t_glob) * ulong(max_blocks_clean))[blk] =
-                    bits;
+                if (Bf16) {
+                  const uint rne =
+                      (bits >= 0x7F7F8000u)
+                          ? bits
+                          : (bits + ((bits >> 16u) & 1u) + 0x7FFFu);
+                  const ushort s16 = is_ev ? ushort(0xFF80u) : ushort(rne >> 16u);
+                  reinterpret_cast<device ushort *>(
+                      scores)[ulong(t_glob) * ulong(max_blocks_clean) + blk] =
+                      s16;
+                } else {
+                  reinterpret_cast<device uint *>(
+                      scores + ulong(t_glob) * ulong(max_blocks_clean))[blk] =
+                      bits;
+                }
               }
             }
           }
@@ -4262,6 +4301,40 @@ kernel void qwen4_index_scores_bm64_nax(
       threadgroup_barrier(mem_flags::mem_threadgroup);
     }
   }
+}
+
+[[max_total_threads_per_threadgroup(128)]]
+kernel void qwen4_index_scores_bm64_nax(
+    device const bfloat *query [[buffer(0)]],
+    device const bfloat *pooled [[buffer(1)]],
+    device float *scores [[buffer(2)]],
+    device const uint *pages [[buffer(3)]],
+    constant QsaIndexScoresNaxParams &p [[buffer(4)]],
+    uint tid [[thread_index_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]],
+    uint sg [[simdgroup_index_in_threadgroup]],
+    uint3 tg [[threadgroup_position_in_grid]],
+    uint3 tpg [[threadgroups_per_grid]]) {
+  threadgroup qsa_rtb::QsaIndexScoresBm64Tg tg_mem;
+  qwen4_index_scores_bm64_nax_impl<false>(query, pooled, scores, pages, p,
+                                          tg_mem, tid, lane, sg, tg, tpg);
+}
+
+[[max_total_threads_per_threadgroup(128)]]
+kernel void qwen4_index_scores_bm64_nax_bf16(
+    device const bfloat *query [[buffer(0)]],
+    device const bfloat *pooled [[buffer(1)]],
+    device float *scores [[buffer(2)]],
+    device const uint *pages [[buffer(3)]],
+    constant QsaIndexScoresNaxParams &p [[buffer(4)]],
+    uint tid [[thread_index_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]],
+    uint sg [[simdgroup_index_in_threadgroup]],
+    uint3 tg [[threadgroup_position_in_grid]],
+    uint3 tpg [[threadgroups_per_grid]]) {
+  threadgroup qsa_rtb::QsaIndexScoresBm64Tg tg_mem;
+  qwen4_index_scores_bm64_nax_impl<true>(query, pooled, scores, pages, p,
+                                         tg_mem, tid, lane, sg, tg, tpg);
 }
 
 [[max_total_threads_per_threadgroup(128)]]

@@ -44,6 +44,10 @@ public:
   [[nodiscard]] std::vector<std::uint64_t>
   indices(std::span<const std::uint32_t> tokens,
           std::vector<std::uint32_t> &history) const;
+  [[nodiscard]] std::vector<std::uint64_t>
+  tree_indices(std::span<const std::uint32_t> tokens,
+               std::span<const std::uint16_t> parents,
+               std::span<const std::uint32_t> prior_history) const;
   [[nodiscard]] PackedRows read_rows(std::span<const std::uint64_t> rows) const;
   void read_rows_interleaved_into(std::span<const std::uint64_t> rows,
                                   std::span<std::byte> dest,

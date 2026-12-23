@@ -828,6 +828,8 @@ public:
   [[nodiscard]] std::optional<std::uint32_t>
   prepared_verify_ple_split_index() const noexcept;
   void stage_ple_from_gpu_tokens(std::uint32_t count, std::uint32_t position);
+  void stage_ple_tree_from_gpu_tokens(std::uint32_t count,
+                                      std::uint32_t position);
   [[nodiscard]] PackedPleAnchorHint
   capture_ple_anchor_hint(std::uint32_t anchor) const;
   void prefault_ple_anchor_hints(
@@ -835,7 +837,8 @@ public:
   [[nodiscard]] MetalIcbProfile *
   prepare_tree_verify_gpu_tokens(const GpuSamplingOptions &sampling = {},
                                  std::uint32_t *out_capacity = nullptr,
-                                 std::uint32_t target_width = 16U);
+                                 std::uint32_t target_width = 16U,
+                                 bool allow_ple_staging = false);
   [[nodiscard]] QwenForwardResult
   finish_prepared_verify(std::uint32_t count, MetalSubmission submission);
 

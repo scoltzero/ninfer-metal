@@ -4751,7 +4751,51 @@ void test_ple_mmap_vs_pread(const std::filesystem::path &fixture_dir) {
           "PLE mmap vs pread scales mismatch");
   require(packed_mmap.biases == packed_pread.biases,
           "PLE mmap vs pread biases mismatch");
-  std::cout << "[PASS] PleNgramTable true mmap + MADV_WILLNEED == pread fallback ("
+
+  // Verify PleNgramTable::tree_indices matches path-by-path linear indices()
+  // across empty prior, non-empty prior with EOS reset, and branching trees.
+  {
+    const uint32_t eos_id =
+        cfg.eos_token_id >= 0 ? uint32_t(cfg.eos_token_id) : 0u;
+    const std::vector<std::vector<uint32_t>> priors = {
+        {},
+        {5u, 17u},
+        {9u, eos_id, 13u, 21u},
+    };
+    const std::array<uint32_t, 10> tree_toks = {
+        11u, 19u, 23u, 7u, eos_id, 29u, 31u, 37u, 41u, 43u};
+    const std::array<uint16_t, 10> tree_pars = {
+        0u, 0u, 1u, 0u, 3u, 4u, 1u, 2u, 6u, 5u};
+    const size_t heads =
+        size_t(cfg.ngram_size - 1) * size_t(cfg.heads_per_ngram);
+    for (const auto &prior : priors) {
+      const auto got =
+          mmap_table.tree_indices(tree_toks, tree_pars, prior);
+      require(got.size() == tree_toks.size() * heads,
+              "unexpected tree_indices output size");
+      for (size_t r = 0; r < tree_toks.size(); ++r) {
+        std::vector<uint32_t> path;
+        for (size_t c = r;; ) {
+          path.push_back(tree_toks[c]);
+          if (c == 0)
+            break;
+          c = tree_pars[c];
+        }
+        std::reverse(path.begin(), path.end());
+        std::vector<uint32_t> full;
+        full.insert(full.end(), prior.begin(), prior.end());
+        full.insert(full.end(), path.begin(), path.end());
+        std::vector<uint32_t> hist;
+        const auto ref_all = mmap_table.indices(full, hist);
+        const size_t ref_off = (full.size() - 1u) * heads;
+        for (size_t h_i = 0; h_i < heads; ++h_i) {
+          require(got[r * heads + h_i] == ref_all[ref_off + h_i],
+                  "PleNgramTable::tree_indices parity mismatch vs indices()");
+        }
+      }
+    }
+  }
+  std::cout << "[PASS] PleNgramTable true mmap + MADV_WILLNEED == pread fallback + tree_indices ("
             << rows_mmap.size() << " rows, " << mmap_table.shards.size()
             << " shards, 0-byte diff)\n";
 }

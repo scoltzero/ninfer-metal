@@ -104,6 +104,28 @@ void stage_ple(std::span<const U32> tokens, U32 position,
       ->write(std::as_bytes(tokens), U64(position) * 4);
 }
 
+void stage_ple_tree(std::span<const U32> tokens, std::span<const U16> parents,
+                    U32 position, bool skip_advise = true) {
+  if (!ple_tokens.buffer || tokens.empty() ||
+      std::ranges::none_of(blocks, [](const Block &b) {
+        return b.ple && !b.ple_resident;
+      }))
+    return;
+  const U32 context = U32(config.ngram_size - 1);
+  const U32 n = std::min(position, context);
+  std::vector<U32> raw_prior(n);
+  if (n > 0U) {
+    auto bytes = ple_tokens.buffer->view(U64(position - n) * 4ULL, U64(n) * 4ULL);
+    std::memcpy(raw_prior.data(), bytes.data(), bytes.size());
+  }
+  for (const auto &block : blocks) {
+    if (!block.ple || block.ple_resident)
+      continue;
+    auto rows = block.ple->tree_indices(tokens, parents, raw_prior);
+    stage_ple_block_rows(block, rows, skip_advise);
+  }
+}
+
 void stage_ple_packed(std::span<const PackedSlotSlice> slices) {
   if (slices.empty() || std::ranges::none_of(blocks, [](const Block &b) {
         return b.ple && !b.ple_resident;

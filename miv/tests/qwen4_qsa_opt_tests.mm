@@ -7643,6 +7643,13 @@ void test_qwen4_select_ballot_parity(MetalEnv &m) {
     const auto cfg35 = make_cfg(2048, 256);
     const auto cfg_fn = make_cfg(2560, 512);
     ::unsetenv("OMLX_M5_DISABLE_Q4_S10_SELECT_BALLOT");
+    ::unsetenv("OMLX_M5_DISABLE_Q4_INDEX_BF16_SCORES");
+    require(last_kernel(cfg35, true, 64u) ==
+                "qwen4_index_select_ballot_bf16_kv_accel",
+            "BF16 score route must route Qwen4-35B kv_accel t>=64 to ballot_bf16");
+    require(last_kernel(cfg35, false, 64u) == "qwen4_index_select_ballot_bf16",
+            "BF16 score route must route Qwen4-35B non-kv_accel t>=64 to ballot_bf16");
+    ::setenv("OMLX_M5_DISABLE_Q4_INDEX_BF16_SCORES", "1", 1);
     require(last_kernel(cfg35, true, 64u) ==
                 "qwen4_index_select_ballot_kv_accel",
             "Stage 2B must route Qwen4-35B kv_accel prefill to ballot");
@@ -7656,6 +7663,91 @@ void test_qwen4_select_ballot_parity(MetalEnv &m) {
     require(last_kernel(cfg35, false, 64u) == "qwen4_index_select",
             "Stage 2B rollback must restore qwen4_index_select");
     ::unsetenv("OMLX_M5_DISABLE_Q4_S10_SELECT_BALLOT");
+    ::unsetenv("OMLX_M5_DISABLE_Q4_INDEX_BF16_SCORES");
+  }
+
+  // Verify BF16 ballot select 0-bit parity vs FP32 ballot select on BF16-rounded scores.
+  {
+    auto p_bf16_kv = m.pipe("omlx_m5_qwen_forward.metallib",
+                            @"qwen4_index_select_ballot_bf16_kv_accel");
+    auto p_bf16 = m.pipe("omlx_m5_qwen_forward.metallib",
+                         @"qwen4_index_select_ballot_bf16");
+    auto run_bf16_case = [&](uint32_t rows, uint32_t count, int regime,
+                             bool kv_accel) {
+      const uint32_t start =
+          (count * RATIO >= rows) ? (count * RATIO - rows) : 0u;
+      const uint32_t num_pages = (count + BPP - 1u) / BPP + 1u;
+      auto scores_f32 = m.buf(size_t(rows) * size_t(count) * 4u);
+      auto scores_bf16 = m.buf(size_t(rows) * size_t(count) * 2u);
+      auto pages_b = m.buf(size_t(num_pages) * 4u);
+      auto sel_ref = m.buf(size_t(rows) * TOPK * 4u);
+      auto sel_got = m.buf(size_t(rows) * TOPK * 4u);
+      auto ps_ref = m.buf(size_t(num_pages) * 4u);
+      auto ps_got = m.buf(size_t(num_pages) * 4u);
+      auto *f32 = static_cast<uint32_t *>(scores_f32.contents);
+      auto *bf16 = static_cast<uint16_t *>(scores_bf16.contents);
+      auto *pg = static_cast<uint32_t *>(pages_b.contents);
+      std::mt19937 rng(0xBF16u + count * 13u + uint32_t(regime));
+      std::uniform_real_distribution<float> u01(0.0f, 1.0f);
+      for (uint32_t lp = 0; lp < num_pages; ++lp) {
+        pg[lp] = (regime == 2 && (lp % 5u) != 0u)
+                     ? 0xFFFFFFFFu
+                     : ((regime == 5 && (lp % 4u) == 1u) ? 0xFFFFFFFFu : lp);
+      }
+      for (size_t i = 0; i < size_t(rows) * size_t(count); ++i) {
+        float v = (regime == 3) ? float((i * 3u) % 4u)
+                                : ((u01(rng) < 0.02f) ? (15.0f + u01(rng) * 25.0f)
+                                                      : (0.01f + u01(rng) * 11.99f));
+        uint32_t u = 0;
+        std::memcpy(&u, &v, 4);
+        const uint16_t b = uint16_t(u >> 16u);
+        bf16[i] = b;
+        f32[i] = uint32_t(b) << 16u;
+      }
+      std::memset(sel_ref.contents, 0xCC, size_t(rows) * TOPK * 4u);
+      std::memset(sel_got.contents, 0xCC, size_t(rows) * TOPK * 4u);
+      std::memset(ps_ref.contents, 0, size_t(num_pages) * 4u);
+      std::memset(ps_got.contents, 0, size_t(num_pages) * 4u);
+      const uint32_t params[10] = {rows, start, 4u, 128u, RATIO, TOPK, count,
+                                   64u, 0u, 0u};
+      const uint32_t kv_cfg[2] = {PAGE_TOKENS, (regime == 5) ? 1u : 0u};
+      auto run_one = [&](id<MTLComputePipelineState> pso, id<MTLBuffer> sc_buf,
+                         id<MTLBuffer> sel_buf, id<MTLBuffer> ps_buf) {
+        id<MTLCommandBuffer> cb = [m.queue commandBuffer];
+        id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
+        [enc setComputePipelineState:pso];
+        [enc setBuffer:sc_buf offset:0 atIndex:0];
+        [enc setBuffer:sel_buf offset:0 atIndex:1];
+        if (kv_accel) {
+          [enc setBuffer:pages_b offset:0 atIndex:2];
+          [enc setBuffer:ps_buf offset:0 atIndex:3];
+          [enc setBytes:params length:sizeof(params) atIndex:4];
+          [enc setBytes:kv_cfg length:sizeof(kv_cfg) atIndex:5];
+        } else {
+          [enc setBytes:params length:sizeof(params) atIndex:2];
+        }
+        [enc dispatchThreadgroups:MTLSizeMake(1, rows, 1)
+            threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+        [enc endEncoding];
+        [cb commit];
+        [cb waitUntilCompleted];
+      };
+      run_one(kv_accel ? p_new_kv : p_new, scores_f32, sel_ref, ps_ref);
+      run_one(kv_accel ? p_bf16_kv : p_bf16, scores_bf16, sel_got, ps_got);
+      require(std::memcmp(sel_ref.contents, sel_got.contents,
+                          size_t(rows) * TOPK * 4u) == 0,
+              "BF16 ballot select mismatch vs FP32 ballot select");
+      if (kv_accel && regime == 5) {
+        require(std::memcmp(ps_ref.contents, ps_got.contents,
+                            size_t(num_pages) * 4u) == 0,
+                "BF16 ballot page_scores mismatch vs FP32 ballot");
+      }
+    };
+    run_bf16_case(8u, 1024u, 0, true);
+    run_bf16_case(8u, 4096u, 2, true);
+    run_bf16_case(4u, 8192u, 3, true);
+    run_bf16_case(8u, 16384u, 5, true);
+    run_bf16_case(8u, 4096u, 0, false);
   }
 
   std::cout << "[PASS] Stage-2B Ballot Top-512 select (0-bit byte-exact "

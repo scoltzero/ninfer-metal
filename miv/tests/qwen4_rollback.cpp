@@ -1072,7 +1072,8 @@ void exercise_wsc_mmap_packed_ple_and_uma_ledger(
             "mmap post-rollback packed decode BF16 logits diverged from serial");
   }
 
-  // 2. Tier-aligned auto PLE residency policy (resolve_auto_ple_residency & Engine).
+  // 2. Auto PLE residency policy: default SSD offload (mmap + PleRowCache),
+  // plus opt-in HWM resident promotion (OMLX_M5_PLE_AUTO_PROMOTE_RESIDENT=1).
   {
     constexpr std::uint64_t kGiB = 1ULL << 30;
     constexpr std::uint64_t kRealPleBytes = 32000153600ULL; // ~29.80 GiB
@@ -1086,8 +1087,21 @@ void exercise_wsc_mmap_packed_ple_and_uma_ledger(
         .peer_model_count = 0U,
         .high_watermark_ratio = 0.90,
     };
+    unsetenv("OMLX_M5_PLE_AUTO_PROMOTE_RESIDENT");
+    require(!resolve_auto_ple_residency(m5_ultra_b2_256k),
+            "default auto PLE residency must select SSD offload (mmap)");
+
+    struct ScopedAutoPromoteGuard {
+      ScopedAutoPromoteGuard() {
+        setenv("OMLX_M5_PLE_AUTO_PROMOTE_RESIDENT", "1", 1);
+      }
+      ~ScopedAutoPromoteGuard() {
+        unsetenv("OMLX_M5_PLE_AUTO_PROMOTE_RESIDENT");
+      }
+    } auto_promote_guard;
+
     require(resolve_auto_ple_residency(m5_ultra_b2_256k),
-            "256 GiB M5 Ultra B=2 256K single-model must select resident PLE");
+            "opt-in 256 GiB M5 Ultra B=2 256K single-model must select resident PLE");
 
     auto m5_ultra_b4_256k = m5_ultra_b2_256k;
     m5_ultra_b4_256k.max_concurrency = 4U;
@@ -1189,40 +1203,59 @@ void exercise_wsc_mmap_packed_ple_and_uma_ledger(
       return opts;
     };
 
-    auto opts_auto_res = make_eng_opts("auto", 2);
-    opts_auto_res.path_overrides["physical_memory_override_bytes"] =
+    auto opts_auto_default = make_eng_opts("auto", 2);
+    opts_auto_default.path_overrides["physical_memory_override_bytes"] =
         std::to_string(256ULL * kGiB);
-    auto eng_auto_res = Engine::create(opts_auto_res);
-    require(eng_auto_res->stats().ple_residency_effective == "resident",
-            "Engine auto residency with 256 GiB override & B=2 must resolve resident");
-    eng_auto_res->shutdown();
+    auto eng_auto_default = Engine::create(opts_auto_default);
+    require(eng_auto_default->stats().ple_residency_effective == "mmap",
+            "Engine default auto residency must resolve to SSD offload (mmap)");
+    eng_auto_default->shutdown();
 
-    auto opts_auto_b8 = make_eng_opts("auto", 8);
-    opts_auto_b8.path_overrides["physical_memory_override_bytes"] =
-        std::to_string(256ULL * kGiB);
-    auto eng_auto_b8 = Engine::create(opts_auto_b8);
-    require(eng_auto_b8->stats().ple_residency_effective == "resident",
-            "Engine auto residency with 256 GiB override & B=8 must resolve resident");
-    eng_auto_b8->shutdown();
+    {
+      struct ScopedAutoPromoteGuard {
+        ScopedAutoPromoteGuard() {
+          setenv("OMLX_M5_PLE_AUTO_PROMOTE_RESIDENT", "1", 1);
+        }
+        ~ScopedAutoPromoteGuard() {
+          unsetenv("OMLX_M5_PLE_AUTO_PROMOTE_RESIDENT");
+        }
+      } eng_promote_guard;
 
-    auto opts_auto_ctx = make_eng_opts("auto", 2);
-    opts_auto_ctx.max_context = 524288U;
-    opts_auto_ctx.rope_scaling_mode = RopeScalingMode::dynamic_yarn;
-    opts_auto_ctx.path_overrides["physical_memory_override_bytes"] =
-        std::to_string(256ULL * kGiB);
-    auto eng_auto_ctx = Engine::create(opts_auto_ctx);
-    require(eng_auto_ctx->stats().ple_residency_effective == "resident",
-            "Engine auto residency with 512K max_context fitting 256 GiB must select resident");
-    eng_auto_ctx->shutdown();
+      auto opts_auto_res = make_eng_opts("auto", 2);
+      opts_auto_res.path_overrides["physical_memory_override_bytes"] =
+          std::to_string(256ULL * kGiB);
+      auto eng_auto_res = Engine::create(opts_auto_res);
+      require(eng_auto_res->stats().ple_residency_effective == "resident",
+              "Engine opt-in auto residency with 256 GiB override & B=2 must resolve resident");
+      eng_auto_res->shutdown();
 
-    auto opts_auto_peer = make_eng_opts("auto", 2);
-    opts_auto_peer.path_overrides["physical_memory_override_bytes"] =
-        std::to_string(256ULL * kGiB);
-    opts_auto_peer.path_overrides["peer_model_count"] = "1";
-    auto eng_auto_peer = Engine::create(opts_auto_peer);
-    require(eng_auto_peer->stats().ple_residency_effective == "mmap",
-            "Engine auto residency with peer_model_count=1 must fall back to mmap");
-    eng_auto_peer->shutdown();
+      auto opts_auto_b8 = make_eng_opts("auto", 8);
+      opts_auto_b8.path_overrides["physical_memory_override_bytes"] =
+          std::to_string(256ULL * kGiB);
+      auto eng_auto_b8 = Engine::create(opts_auto_b8);
+      require(eng_auto_b8->stats().ple_residency_effective == "resident",
+              "Engine opt-in auto residency with 256 GiB override & B=8 must resolve resident");
+      eng_auto_b8->shutdown();
+
+      auto opts_auto_ctx = make_eng_opts("auto", 2);
+      opts_auto_ctx.max_context = 524288U;
+      opts_auto_ctx.rope_scaling_mode = RopeScalingMode::dynamic_yarn;
+      opts_auto_ctx.path_overrides["physical_memory_override_bytes"] =
+          std::to_string(256ULL * kGiB);
+      auto eng_auto_ctx = Engine::create(opts_auto_ctx);
+      require(eng_auto_ctx->stats().ple_residency_effective == "resident",
+              "Engine opt-in auto residency with 512K max_context fitting 256 GiB must select resident");
+      eng_auto_ctx->shutdown();
+
+      auto opts_auto_peer = make_eng_opts("auto", 2);
+      opts_auto_peer.path_overrides["physical_memory_override_bytes"] =
+          std::to_string(256ULL * kGiB);
+      opts_auto_peer.path_overrides["peer_model_count"] = "1";
+      auto eng_auto_peer = Engine::create(opts_auto_peer);
+      require(eng_auto_peer->stats().ple_residency_effective == "mmap",
+              "Engine opt-in auto residency with peer_model_count=1 must fall back to mmap");
+      eng_auto_peer->shutdown();
+    }
 
     auto arb_res = std::make_shared<UmaMemoryArbiter>(512ULL << 20, 0.85, 0.75);
     auto opts_res_led = make_eng_opts("resident", 2);
@@ -2394,19 +2427,27 @@ int main(int argc, char **argv) {
           plan_model_materialization(artifact, ctx, {.ple_residency = "resident"});
       require(res_plan.resident_bytes > mmap_plan.resident_bytes,
               "expected resident PLE plan to exceed mmap plan");
+      const auto auto_default = plan_model_materialization(
+          artifact, ctx,
+          {.ple_residency = "auto",
+           .physical_memory_override_bytes = 256ULL << 30});
+      require(auto_default.resident_bytes == mmap_plan.resident_bytes,
+              "expected default auto residency to select mmap SSD offload");
+      setenv("OMLX_M5_PLE_AUTO_PROMOTE_RESIDENT", "1", 1);
       const auto auto_hi = plan_model_materialization(
           artifact, ctx,
           {.ple_residency = "auto",
            .physical_memory_override_bytes = 256ULL << 30});
       require(auto_hi.resident_bytes == res_plan.resident_bytes,
-              "expected auto residency on 256 GiB host to select resident");
+              "expected opt-in auto residency on 256 GiB host to select resident");
       const auto auto_budget = plan_model_materialization(
           artifact, ctx,
           {.ple_residency = "auto",
            .memory_budget_bytes = mmap_plan.resident_bytes + 256ULL,
            .physical_memory_override_bytes = 256ULL << 30});
+      unsetenv("OMLX_M5_PLE_AUTO_PROMOTE_RESIDENT");
       require(auto_budget.resident_bytes == mmap_plan.resident_bytes,
-              "expected auto residency with tight memory budget to fall back to mmap");
+              "expected opt-in auto residency with tight memory budget to fall back to mmap");
     }
     require(exercise(argv[1], argv[2], "mmap") ==
                 exercise(argv[1], argv[2], "resident"),

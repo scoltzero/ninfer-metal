@@ -657,6 +657,47 @@ PleNgramTable::indices(std::span<const uint32_t> tokens,
   return out;
 }
 
+std::vector<uint64_t> PleNgramTable::tree_indices(
+    std::span<const uint32_t> tokens, std::span<const uint16_t> parents,
+    std::span<const uint32_t> prior_history) const {
+  if (tokens.size() != parents.size()) {
+    throw std::invalid_argument("PLE tree_indices tokens/parents size mismatch");
+  }
+  const size_t context = multipliers_.size() - 1;
+  const size_t prior_n = prior_history.size();
+  std::vector<uint64_t> out;
+  out.reserve(tokens.size() * offsets_.size());
+  for (size_t tok = 0; tok < tokens.size(); ++tok) {
+    uint64_t hash = uint64_t(tokens[tok]) * uint64_t(multipliers_.front());
+    bool at_eos = false;
+    size_t cur = tok;
+    size_t hist_lag = 0;
+    for (size_t lag = 1; lag <= context; ++lag) {
+      uint32_t tk;
+      if (cur > 0) {
+        const size_t par = size_t(parents[cur]);
+        cur = (par < tokens.size()) ? par : 0;
+        tk = !at_eos ? tokens[cur] : eos_;
+      } else {
+        ++hist_lag;
+        tk = (hist_lag <= prior_n && !at_eos)
+                 ? prior_history[prior_n - hist_lag]
+                 : eos_;
+      }
+      if (tk == eos_) {
+        at_eos = true;
+      }
+      hash ^= uint64_t(tk) * uint64_t(multipliers_[lag]);
+      for (size_t head = (lag - 1) * heads_per_order_;
+           head < lag * heads_per_order_; ++head) {
+        const int64_t r = std::bit_cast<int64_t>(hash) % sizes_[head];
+        out.push_back(offsets_[head] + (r < 0 ? r + sizes_[head] : r));
+      }
+    }
+  }
+  return out;
+}
+
 PleNgramTable::PackedRows
 PleNgramTable::read_rows(std::span<const uint64_t> rows) const {
   if (is_row_interleaved()) {

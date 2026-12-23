@@ -45,6 +45,17 @@ inline U32 qwen4_qsa_mma_target_tgs(U32 gpu_cores, U32 t, bool high_occ,
   return std::max<U32>(16U, cores);
 }
 
+inline bool q4_index_bf16_scores_enabled(const QwenModelConfig &config,
+                                         U32 t) noexcept {
+  return config.is_qwen4_exp && config.hidden_size == 2048 &&
+         config.num_experts == 256 && t >= 64U &&
+         !qwen4_index_env_enabled("OMLX_M5_DISABLE_Q4_PREFILL_RTB") &&
+         !qwen4_index_env_enabled("OMLX_M5_DISABLE_Q4_S9_EXACT_G4") &&
+         !qwen4_index_env_enabled("OMLX_M5_DISABLE_Q4_S10_INDEXER_BM64") &&
+         !qwen4_index_env_enabled("OMLX_M5_DISABLE_Q4_S10_SELECT_BALLOT") &&
+         !qwen4_index_env_enabled("OMLX_M5_DISABLE_Q4_INDEX_BF16_SCORES");
+}
+
 struct QsaShardSelectScratch {
   Ref hist{};
   Ref meta{};
@@ -505,16 +516,26 @@ inline U64 emit_qwen4_index(Encoder &e, const QwenModelConfig &config,
         rope_dyn(prep, 6);
       }
       // [MODEL:Qwen4-35B-A3B] Stage 2A (WI-P2a): BM=64 zero-Q-SRAM NAX indexer.
+      // BF16 (2 B/score) halves index_scores DRAM traffic & UMA at 128K-1M.
       const bool use_q4_bm64_idx =
           config.is_qwen4_exp && config.hidden_size == 2048 &&
           config.num_experts == 256 && t >= 64U &&
           !qwen4_index_env_enabled("OMLX_M5_DISABLE_Q4_S10_INDEXER_BM64");
+      const bool use_q4_select_ballot =
+          config.is_qwen4_exp && config.hidden_size == 2048 &&
+          config.num_experts == 256 && t >= 16U &&
+          !qwen4_index_env_enabled("OMLX_M5_DISABLE_Q4_S10_SELECT_BALLOT");
+      const bool use_q4_bf16_scores =
+          use_q4_bm64_idx && use_q4_select_ballot &&
+          q4_index_bf16_scores_enabled(config, t);
       if (use_q4_bm64_idx) {
         const U32 m_tiles = std::max<U32>(1U, (t + 63U) / 64U);
         const U32 block_tiles = std::max<U32>(1U, (active_blocks + 31U) / 32U);
         const U32 x_groups = qwen4_index_bm64_grid_x(m_tiles, block_tiles);
         auto &scores_nax = e.emit(
-            "attention_sage2", "qwen4_index_scores_bm64_nax",
+            "attention_sage2",
+            use_q4_bf16_scores ? "qwen4_index_scores_bm64_nax_bf16"
+                               : "qwen4_index_scores_bm64_nax",
             {.width = U64(x_groups) * 128ULL, .height = m_tiles},
             {.width = 128U}, {index_query, pooled, index_scores, qsa_pages});
         e.dynamic(scores_nax, 4,
@@ -538,16 +559,13 @@ inline U64 emit_qwen4_index(Encoder &e, const QwenModelConfig &config,
       }
 
       // [MODEL:Qwen4-35B-A3B] Stage 2B (WI-P2b): single-pass Ballot Top-512
-      // candidate-compaction select for prefill (t >= 16), bit-exact to
-      // qwen4_index_select_kv_accel with identical page_scores semantics.
-      const bool use_q4_select_ballot =
-          config.is_qwen4_exp && config.hidden_size == 2048 &&
-          config.num_experts == 256 && t >= 16U &&
-          !qwen4_index_env_enabled("OMLX_M5_DISABLE_Q4_S10_SELECT_BALLOT");
+      // candidate-compaction select for prefill (t >= 16).
       auto &select = e.emit(
           "qwen_forward",
-          use_q4_select_ballot ? "qwen4_index_select_ballot_kv_accel"
-                               : "qwen4_index_select_kv_accel",
+          use_q4_bf16_scores
+              ? "qwen4_index_select_ballot_bf16_kv_accel"
+              : (use_q4_select_ballot ? "qwen4_index_select_ballot_kv_accel"
+                                      : "qwen4_index_select_kv_accel"),
           {.width = 256, .height = t}, {.width = 256},
           {index_scores, index_selected, qsa_pages, page_scores_ref});
       const U64 off = e.dynamic(select, 4, params, tw, pw);
@@ -860,6 +878,11 @@ inline U64 emit_qwen4_index(Encoder &e, const QwenModelConfig &config,
     rope_dyn(prep, 6);
   }
 
+  const bool use_q4_select_ballot =
+      config.is_qwen4_exp && config.hidden_size == 2048 &&
+      config.num_experts == 256 && t >= 16U &&
+      !qwen4_index_env_enabled("OMLX_M5_DISABLE_Q4_S10_SELECT_BALLOT");
+  bool use_q4_bf16_scores = false;
   if (t >= 16U && nh == 4U && d == 128U && route_b_allowed) {
     const U32 eff_page_tokens = std::max<U32>(1U, page_tokens);
     // [MODEL:Qwen4-35B-A3B] Stage 2A (WI-P2a): BM=64 zero-Q-SRAM NAX indexer.
@@ -867,12 +890,16 @@ inline U64 emit_qwen4_index(Encoder &e, const QwenModelConfig &config,
         config.is_qwen4_exp && config.hidden_size == 2048 &&
         config.num_experts == 256 && t >= 64U &&
         !qwen4_index_env_enabled("OMLX_M5_DISABLE_Q4_S10_INDEXER_BM64");
+    use_q4_bf16_scores = use_q4_bm64_idx && use_q4_select_ballot &&
+                         q4_index_bf16_scores_enabled(config, t);
     if (use_q4_bm64_idx) {
       const U32 m_tiles = std::max<U32>(1U, (t + 63U) / 64U);
       const U32 block_tiles = std::max<U32>(1U, (active_blocks + 31U) / 32U);
       const U32 x_groups = qwen4_index_bm64_grid_x(m_tiles, block_tiles);
       auto &scores_nax = e.emit(
-          "attention_sage2", "qwen4_index_scores_bm64_nax",
+          "attention_sage2",
+          use_q4_bf16_scores ? "qwen4_index_scores_bm64_nax_bf16"
+                             : "qwen4_index_scores_bm64_nax",
           {.width = U64(x_groups) * 128ULL, .height = m_tiles},
           {.width = 128U}, {index_query, pooled, index_scores, pooled});
       e.dynamic(scores_nax, 4,
@@ -902,16 +929,14 @@ inline U64 emit_qwen4_index(Encoder &e, const QwenModelConfig &config,
   }
 
   // [MODEL:Qwen4-35B-A3B] Stage 2B (WI-P2b): single-pass Ballot Top-512.
-  const bool use_q4_select_ballot =
-      config.is_qwen4_exp && config.hidden_size == 2048 &&
-      config.num_experts == 256 && t >= 16U &&
-      !qwen4_index_env_enabled("OMLX_M5_DISABLE_Q4_S10_SELECT_BALLOT");
-  auto &select =
-      e.emit("qwen_forward",
-             use_q4_select_ballot ? "qwen4_index_select_ballot"
-                                  : "qwen4_index_select",
-             {.width = 256, .height = t}, {.width = 256},
-             {index_scores, index_selected});
+  auto &select = e.emit(
+      "qwen_forward",
+      use_q4_bf16_scores
+          ? "qwen4_index_select_ballot_bf16"
+          : (use_q4_select_ballot ? "qwen4_index_select_ballot"
+                                  : "qwen4_index_select"),
+      {.width = 256, .height = t}, {.width = 256},
+      {index_scores, index_selected});
   return e.dynamic(select, 2, params, tw, pw);
 }
 
