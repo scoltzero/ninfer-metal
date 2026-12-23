@@ -91,15 +91,7 @@ static_assert(sizeof(W4A4MoeDownTgStorage) == 9264ul,
 static_assert(sizeof(W4A4MoeDownTgStorage) <= kW4A4MoeHighOccSramBytes,
               "W4A4MoeDownTgStorage exceeds 10.0 KiB");
 
-inline bool w4a4_moe_has_apple10_layout() {
-  constexpr auto desc = matmul2d_descriptor(
-      16, 32, 32, false, true, false,
-      matmul2d_descriptor::mode::multiply_accumulate);
-  matmul2d<desc, execution_simdgroup> op;
-  auto b = op.get_right_input_cooperative_tensor<int8_t, int8_t, int32_t>();
-  return (int(b.get_multidimensional_index(ushort(2u))[0]) -
-          int(b.get_multidimensional_index(ushort(0u))[0])) == 2;
-}
+
 
 inline float w4a4_moe_e8m0_safe(uchar code) {
   if (code == 255u) return 0.0f;
@@ -245,7 +237,6 @@ inline void moe_mxfp4_w4a4_nax_swiglu_bm64_out64_impl(
   const ulong c_stride = ulong(p.padded_k >> 1u);
   const ulong s_stride = ulong(p.padded_k >> 5u);
 
-  if (w4a4_moe_has_apple10_layout()) {
     constexpr auto desc16_m = matmul2d_descriptor(
         16, 32, 32, false, true, false,
         matmul2d_descriptor::mode::multiply);
@@ -769,127 +760,8 @@ inline void moe_mxfp4_w4a4_nax_swiglu_bm64_out64_impl(
           mid_qa, mid_sa, p.n, apply_fwht64, lane, sg);
     }
     return;
-  }
+  
 
-  // Portable Apple9 fallback
-  const uint tid = sg * 32u + lane;
-  const bool is_up = ((sg & 1u) != 0u);
-  const uint w_row = sg * 16u + (lane >> 1u);
-  const uint w_col_in32 = (sg >> 1u) * 16u + (lane >> 1u);
-  const uint r_st = tid >> 1u;
-  const uint col32 = tid & 1u;
-  const uint c_l = tid & 31u;
-  const uint stripe4 = (tid >> 5u) * 4u;
-  const uint ws_g_row = ((c_l >> 4u) * 32u) + (c_l & 15u);
-  const uint ws_u_row = ws_g_row + 16u;
-  const uint rb_8ceil = (valid_rows + 7u) & ~7u;
-
-  for (uint r4 = 0u; r4 < 4u; ++r4) {
-    bfloat4 s0 = bfloat4(bfloat(0.0f));
-    bfloat4 s1 = bfloat4(bfloat(0.0f));
-    for (uint hn = 0u; hn < kPasses; ++hn) {
-      const uint tg_n0 = tg_n0_base + hn * 32u;
-      const uint w_col = tg_n0 + w_col_in32;
-      const uint col = tg_n0 + c_l;
-      const bool col_live = (col < p.n);
-      float4 g_acc = float4(0.0f);
-      float4 u_acc = float4(0.0f);
-
-      for (uint kb = 0u; kb < k_blocks; ++kb) {
-        const uint blk128 = kb >> 1u;
-        const uint half64 = kb & 1u;
-        const uint sub32 = half64 * 2u + col32;
-        const uint tok = tg_mem.tg_tok[r_st];
-
-        uint4 raw_a = uint4(0u);
-        float sa_v = 0.0f;
-        if (tok != 0xFFFFFFFFu) {
-          const ulong ai = ulong(tok >> 4u) * ulong(k_tiles128) + ulong(blk128);
-          const ulong rm = ulong(tok & 15u);
-          raw_a = reinterpret_cast<device const uint4 *>(a_codes + ai * 1024ul + rm * 64ul)[sub32];
-          sa_v = 0.5f * w4a4_moe_e8m0_safe(a_scales[ai * 64ul + rm * 4ul + ulong(sub32)]);
-        }
-        uint4 raw_w = uint4(0u);
-        float sw_v = 0.0f;
-        if (w_col < p.n) {
-          const ulong w_exp_row = ulong(expert) * ulong(p.n) + ulong(w_col);
-          const ulong c_off = w_exp_row * c_stride + ulong(kb * 2u + col32) * 16ul;
-          const ulong s_off = w_exp_row * s_stride + ulong(kb * 2u + col32);
-          if (!is_up) {
-            raw_w = *reinterpret_cast<device const uint4 *>(g_codes + c_off);
-            sw_v = 0.5f * w4a4_moe_e8m0_safe(g_scales[s_off]);
-          } else {
-            raw_w = *reinterpret_cast<device const uint4 *>(u_codes + c_off);
-            sw_v = 0.5f * w4a4_moe_e8m0_safe(u_scales[s_off]);
-          }
-        }
-        uint4 au0, au1, wu0, wu1;
-        w4a4_moe_unpack_lut_sh_u4(raw_a, 0u, mxfp4_lut, au0, au1);
-        w4a4_moe_unpack_lut_sh_u4(raw_w, 0u, mxfp4_lut, wu0, wu1);
-
-        threadgroup_barrier(mem_flags::mem_threadgroup);
-        *reinterpret_cast<threadgroup uint4 *>(tg_mem.kloop.As_i8 + r_st * kW4A4MoeStride + col32 * 32u + 0u) = au0;
-        *reinterpret_cast<threadgroup uint4 *>(tg_mem.kloop.As_i8 + r_st * kW4A4MoeStride + col32 * 32u + 16u) = au1;
-        *reinterpret_cast<threadgroup uint4 *>(tg_mem.kloop.Ws_i8 + w_row * kW4A4MoeStride + col32 * 32u + 0u) = wu0;
-        *reinterpret_cast<threadgroup uint4 *>(tg_mem.kloop.Ws_i8 + w_row * kW4A4MoeStride + col32 * 32u + 16u) = wu1;
-        if (col32 == 0u) { tg_mem.kloop.Sa0_s[r_st] = sa_v; tg_mem.kloop.Sw0_s[w_row] = sw_v; }
-        else             { tg_mem.kloop.Sa1_s[r_st] = sa_v; tg_mem.kloop.Sw1_s[w_row] = sw_v; }
-        threadgroup_barrier(mem_flags::mem_threadgroup);
-
-        if (col_live && r4 * 16u + stripe4 < valid_rows) {
-          const float swg0 = tg_mem.kloop.Sw0_s[ws_g_row], swg1 = tg_mem.kloop.Sw1_s[ws_g_row];
-          const float swu0 = tg_mem.kloop.Sw0_s[ws_u_row], swu1 = tg_mem.kloop.Sw1_s[ws_u_row];
-          const uint wg_off = ws_g_row * kW4A4MoeStride;
-          const uint wu_off = ws_u_row * kW4A4MoeStride;
-          for (uint rr = 0u; rr < 4u; ++rr) {
-            const uint r_l = r4 * 16u + stripe4 + rr;
-            if (r_l < valid_rows) {
-              int32_t dg0 = 0, dg1 = 0, du0 = 0, du1 = 0;
-              const uint a_off = r_l * kW4A4MoeStride;
-              for (uint k = 0u; k < 32u; ++k) {
-                const int32_t a0 = int32_t(tg_mem.kloop.As_i8[a_off + k]);
-                const int32_t a1 = int32_t(tg_mem.kloop.As_i8[a_off + 32u + k]);
-                dg0 += a0 * int32_t(tg_mem.kloop.Ws_i8[wg_off + k]);
-                dg1 += a1 * int32_t(tg_mem.kloop.Ws_i8[wg_off + 32u + k]);
-                du0 += a0 * int32_t(tg_mem.kloop.Ws_i8[wu_off + k]);
-                du1 += a1 * int32_t(tg_mem.kloop.Ws_i8[wu_off + 32u + k]);
-              }
-              const float sa0 = tg_mem.kloop.Sa0_s[r_l], sa1 = tg_mem.kloop.Sa1_s[r_l];
-              g_acc[rr] = fma(sa0 * swg0, float(dg0), fma(sa1 * swg1, float(dg1), g_acc[rr]));
-              u_acc[rr] = fma(sa0 * swu0, float(du0), fma(sa1 * swu1, float(du1), u_acc[rr]));
-            }
-          }
-        }
-      }
-      bfloat4 sv4 = bfloat4(bfloat(0.0f));
-      for (uint rr = 0u; rr < 4u; ++rr) {
-        const uint rm = r4 * 16u + stripe4 + rr;
-        const bfloat sv = (col_live && rm < valid_rows)
-            ? bfloat(nax_silu_f32(float(bfloat(g_acc[rr]))) * float(bfloat(u_acc[rr])))
-            : bfloat(0.0f);
-        sv4[rr] = sv;
-        if constexpr (!OutputA4) {
-          if (col_live && rm < rb_8ceil) {
-            mid_bf16[ulong(rb + rm) * p.n + col] = sv;
-          }
-        }
-      }
-      if (hn == 0u) s0 = sv4; else s1 = sv4;
-    }
-    if constexpr (OutputA4) {
-      const bool apply_fwht64 = ((p.reserved >> 31u) == 0u);
-      threadgroup_barrier(mem_flags::mem_threadgroup);
-      for (uint rr = 0u; rr < 4u; ++rr) {
-        tg_mem.SwiBuf[(stripe4 + rr) * kW4A4MoeEpiStride + c_l] = s0[rr];
-        tg_mem.SwiBuf[(stripe4 + rr) * kW4A4MoeEpiStride + 32u + c_l] = s1[rr];
-      }
-      threadgroup_barrier(mem_flags::mem_threadgroup);
-      w4a4_moe_swiglu_epilogue_a4_phase<4u>(
-          tg_mem.SwiBuf, rb, r4 * 16u, valid_rows, rb_8ceil, tg_n0_base,
-          mid_qa, mid_sa, p.n, apply_fwht64, lane, sg);
-      threadgroup_barrier(mem_flags::mem_threadgroup);
-    }
-  }
 }
 
 // ============================================================================
@@ -938,7 +810,6 @@ inline void moe_mxfp4_w4a4_nax_down_scatter_bm64_bn64_impl(
   const ulong w_c_stride = ulong(p.padded_k >> 1u);
   const ulong w_s_stride = ulong(p.padded_k >> 5u);
 
-  if (w4a4_moe_has_apple10_layout()) {
     constexpr auto desc16_m = matmul2d_descriptor(
         16, 32, 32, false, true, false,
         matmul2d_descriptor::mode::multiply);
@@ -1282,78 +1153,8 @@ inline void moe_mxfp4_w4a4_nax_down_scatter_bm64_bn64_impl(
       }
     }
     return;
-  }
+  
 
-  // Portable Apple9 fallback
-  const uint c_l = tid & 63u;
-  const uint r_base = (tid >> 6u) * 32u;
-  const uint col = tg_n0 + c_l;
-  const bool col_live = (col < p.n);
-  const uint r_st = tid >> 1u;
-  const uint col32 = tid & 1u;
-
-  for (uint r4 = 0u; r4 < 8u; ++r4) {
-    float4 acc_a9 = float4(0.0f);
-    for (uint kb = 0u; kb < k_blocks; ++kb) {
-      const uint w_col = tg_n0 + r_st;
-      uint4 raw_a = uint4(0u);
-      float sa_v = 0.0f;
-      if (r_st < valid_rows) {
-        const ulong row_idx = ulong(rb + r_st);
-        raw_a = *reinterpret_cast<device const uint4 *>(
-            mid_qa + row_idx * mid_c_stride + ulong(kb) * 64ul + ulong(col32) * 16ul);
-        sa_v = 0.5f * w4a4_moe_e8m0_safe(mid_sa[row_idx * mid_s_stride + ulong(kb * 2u + col32)]);
-      }
-      uint4 raw_w = uint4(0u);
-      float sw_v = 0.0f;
-      if (w_col < p.n) {
-        const ulong w_exp_row = ulong(expert) * ulong(p.n) + ulong(w_col);
-        raw_w = *reinterpret_cast<device const uint4 *>(
-            d_codes + w_exp_row * w_c_stride + ulong(kb * 2u + col32) * 16ul);
-        sw_v = 0.5f * w4a4_moe_e8m0_safe(d_scales[w_exp_row * w_s_stride + ulong(kb * 2u + col32)]);
-      }
-      uint4 au0, au1, wu0, wu1;
-      w4a4_moe_unpack_lut_sh_u4(raw_a, 0u, mxfp4_lut, au0, au1);
-      w4a4_moe_unpack_lut_sh_u4(raw_w, 0u, mxfp4_lut, wu0, wu1);
-
-      threadgroup_barrier(mem_flags::mem_threadgroup);
-      *reinterpret_cast<threadgroup uint4 *>(tg_mem.As_i8 + r_st * kW4A4MoeStride + col32 * 32u + 0u) = au0;
-      *reinterpret_cast<threadgroup uint4 *>(tg_mem.As_i8 + r_st * kW4A4MoeStride + col32 * 32u + 16u) = au1;
-      *reinterpret_cast<threadgroup uint4 *>(tg_mem.Ws_i8 + r_st * kW4A4MoeStride + col32 * 32u + 0u) = wu0;
-      *reinterpret_cast<threadgroup uint4 *>(tg_mem.Ws_i8 + r_st * kW4A4MoeStride + col32 * 32u + 16u) = wu1;
-      if (col32 == 0u) { tg_mem.Sa0_s[r_st] = sa_v; tg_mem.Sw0_s[r_st] = sw_v; }
-      else             { tg_mem.Sa1_s[r_st] = sa_v; tg_mem.Sw1_s[r_st] = sw_v; }
-      threadgroup_barrier(mem_flags::mem_threadgroup);
-
-      if (col_live && r_base + r4 * 4u < valid_rows) {
-        const float sw0 = tg_mem.Sw0_s[c_l], sw1 = tg_mem.Sw1_s[c_l];
-        const uint w_off = c_l * kW4A4MoeStride;
-        for (uint rr = 0u; rr < 4u; ++rr) {
-          const uint r_l = r_base + r4 * 4u + rr;
-          if (r_l < valid_rows) {
-            int32_t d0 = 0, d1 = 0;
-            const uint a_off = r_l * kW4A4MoeStride;
-            for (uint k = 0u; k < 32u; ++k) {
-              d0 += int32_t(tg_mem.As_i8[a_off + k]) * int32_t(tg_mem.Ws_i8[w_off + k]);
-              d1 += int32_t(tg_mem.As_i8[a_off + 32u + k]) * int32_t(tg_mem.Ws_i8[w_off + 32u + k]);
-            }
-            acc_a9[rr] = fma(tg_mem.Sa0_s[r_l] * sw0, float(d0),
-                             fma(tg_mem.Sa1_s[r_l] * sw1, float(d1), acc_a9[rr]));
-          }
-        }
-      }
-    }
-    if (col_live) {
-      for (uint rr = 0u; rr < 4u; ++rr) {
-        const uint rm = r_base + r4 * 4u + rr;
-        if (rm < valid_rows) {
-          const uint assign = tile_assign[rb + rm];
-          const float score = float(route_scores[assign]);
-          expert_output[ulong(assign) * p.n + col] = bfloat(acc_a9[rr] * score);
-        }
-      }
-    }
-  }
 }
 
 } // namespace

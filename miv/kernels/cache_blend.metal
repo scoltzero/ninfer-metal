@@ -740,21 +740,6 @@ kernel void omlx_m5_gdn_extract_transition_m_c64(
 
   threadgroup bfloat *my_work = tg_mem.work + sg * (kValSgDim * kWorkPad);
 
-  // Check Apple10 16x16x32 cooperative tensor lane layout at compile time on Apple10.
-  bool is_apple10 = false;
-  {
-    constexpr auto desc_chk = matmul2d_descriptor(
-        16, 32, 16, false, true, true,
-        matmul2d_descriptor::mode::multiply_accumulate);
-    matmul2d<desc_chk, execution_simdgroup> chk_op;
-    auto ct_chk =
-        chk_op.template get_left_input_cooperative_tensor<bfloat, bfloat, float>();
-    const auto c0 = ct_chk.get_multidimensional_index(ushort(0u));
-    const auto c2 = ct_chk.get_multidimensional_index(ushort(2u));
-    is_apple10 = (int(c2[0]) - int(c0[0]) == 2) && (int(c2[1]) == int(c0[1]));
-  }
-
-  if (is_apple10) {
     const ushort2 lc = nax_apple10_lane_coord(ushort(lane));
     const uint fm = uint(lc.x);
     const uint fn = uint(lc.y);
@@ -939,67 +924,7 @@ kernel void omlx_m5_gdn_extract_transition_m_c64(
       simdgroup_barrier(mem_flags::mem_threadgroup);
     }
     return;
-  }
-
-  // Portable Apple9 (M4) zero-spill FP32 SIMD fallback (exact same recurrence math).
-  for (uint c = 0u; c * blend_detail::kChunkSize < params.tokens; ++c) {
-    const uint t0 = c * blend_detail::kChunkSize;
-    const uint clen = min(blend_detail::kChunkSize, params.tokens - t0);
-    device const bfloat *ws_nk =
-        qk_ws +
-        (ulong(c) * ulong(params.key_heads) + ulong(hk)) *
-            blend_detail::kQkPairBfloats;
-    device const uchar *ctrl_raw =
-        ctrl_ws +
-        (ulong(c) * ulong(params.value_heads) + ulong(hv)) *
-            blend_detail::kCtrlStrideBytes;
-    device const bfloat *ctrl_solve =
-        reinterpret_cast<device const bfloat *>(ctrl_raw);
-    device const float *ctrl_pref =
-        reinterpret_cast<device const float *>(ctrl_raw + blend_detail::kCtrlPrefByteOff);
-    device const float *ctrl_suff =
-        reinterpret_cast<device const float *>(ctrl_raw + blend_detail::kCtrlSuffByteOff);
-    const float decay_last =
-        reinterpret_cast<device const float *>(ctrl_raw + blend_detail::kCtrlMetaByteOff)[0];
-
-    for (uint dv = 0u; dv < kValSgDim; ++dv) {
-      device float *m_row = m_sg + ulong(dv) * blend_detail::kKeyDim;
-      for (uint r = 0u; r < clen; ++r) {
-        device const bfloat *nk_r = ws_nk + ulong(r) * blend_detail::kKeyDim;
-        float acc = 0.0f;
-        for (uint k = lane; k < blend_detail::kKeyDim; k += 32u) {
-          acc = fma(float(nk_r[k]), float(bfloat(m_row[k])), acc);
-        }
-        const float pred = simd_sum(acc);
-        if (lane == 0u) {
-          my_work[dv * kWorkPad + r] = bfloat(-ctrl_pref[r] * pred);
-        }
-      }
-      simdgroup_barrier(mem_flags::mem_threadgroup);
-      for (int r_i = int(clen) - 1; r_i >= 0; --r_i) {
-        const uint r = uint(r_i);
-        float acc = 0.0f;
-        for (uint j = lane; j <= r; j += 32u) {
-          acc = fma(float(ctrl_solve[r * blend_detail::kChunkSize + j]),
-                    float(my_work[dv * kWorkPad + j]), acc);
-        }
-        const float delta = simd_sum(acc);
-        simdgroup_barrier(mem_flags::mem_threadgroup);
-        if (lane == 0u) {
-          my_work[dv * kWorkPad + r] = bfloat(ctrl_suff[r] * delta);
-        }
-        simdgroup_barrier(mem_flags::mem_threadgroup);
-      }
-      for (uint k = lane; k < blend_detail::kKeyDim; k += 32u) {
-        float val = m_row[k] * decay_last;
-        for (uint r = 0u; r < clen; ++r) {
-          val = fma(float(my_work[dv * kWorkPad + r]),
-                    float(ws_nk[ulong(r) * blend_detail::kKeyDim + k]), val);
-        }
-        m_row[k] = val;
-      }
-    }
-  }
+  
 }
 
 // Pack FP32 [Hv, 128, 128] operator (M_C or B_C) into BF16 or FP8 E4M3 + per-row FP16 scale.

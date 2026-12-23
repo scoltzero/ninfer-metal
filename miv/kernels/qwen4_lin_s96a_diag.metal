@@ -30,18 +30,6 @@ struct AffineNaxHybridConcat4Params {
   uint sb_layout_mask;
 };
 
-inline bool affine_has_apple10_nax_layout() {
-  constexpr auto desc = matmul2d_descriptor(
-      16, 32, 16, false, true, /*relaxed_precision=*/true,
-      matmul2d_descriptor::mode::multiply_accumulate);
-  matmul2d<desc, execution_simdgroup> gemm_op;
-  auto ct_a =
-      gemm_op.template get_left_input_cooperative_tensor<bfloat, bfloat, float>();
-  const auto c0 = ct_a.get_multidimensional_index(ushort(0u));
-  const auto c2 = ct_a.get_multidimensional_index(ushort(2u));
-  return (int(c2[0]) - int(c0[0]) == 2) && (int(c2[1]) == int(c0[1]));
-}
-
 template <uint Codebook, uint NumThreads>
 inline void affine_mivfp4_init_lut2(threadgroup half2 *lut2, uint tid) {
   #pragma clang loop unroll(full)
@@ -105,132 +93,6 @@ inline void affine_nax_mma_bm8_bf16(
   c = float4(ct_c[0], ct_c[1], ct_c[2], ct_c[3]);
 }
 
-template <uint BN_STORED, uint SK, bool IsQ8>
-inline void s96a_bm8_apple9_fallback(
-    device const bfloat *x,
-    device const uchar *codes,
-    device const uint *sb_buf,
-    device bfloat *y,
-    uint part_n,
-    uint k,
-    uint rows,
-    uint tile_n,
-    uint out_col_base,
-    uint out_stride,
-    uint sb_stride_n,
-    threadgroup float *parts,
-    threadgroup const half2 *miv_lut,
-    uint lane,
-    uint sg,
-    uint rb) {
-  constexpr uint kBK = 64u;
-  const uint local_n0 = tile_n * 16u;
-  if (rb >= rows || local_n0 >= part_n) return;
-
-  const uint groups = k / kBK;
-  const uint g0 = (sg * groups) / SK;
-  const uint g1 = ((sg + 1u) * groups) / SK;
-
-  const uint q = lane & 3u;
-  const uint c8 = lane >> 2u;
-  const uint stored_tile_n = local_n0 / BN_STORED;
-  const uint rn_base = local_n0 % BN_STORED;
-  const ulong tbase = ulong(stored_tile_n) * ulong(groups);
-  const ulong g_sb_stride =
-      (sb_stride_n != 0u) ? ulong(sb_stride_n) : ulong(BN_STORED);
-
-  #pragma clang loop unroll(disable)
-  for (uint rr = 0u; rr < 8u; ++rr) {
-    const uint row = rb + rr;
-    float acc0 = 0.0f;
-    float acc1 = 0.0f;
-    if (row < rows) {
-      #pragma clang loop unroll(disable)
-      for (uint g = g0; g < g1; ++g) {
-        device const bfloat *xr = x + ulong(row) * k + g * kBK + q * 4u;
-        bfloat4 bx0 = *reinterpret_cast<device const bfloat4 *>(xr + 0u);
-        bfloat4 bx1 = *reinterpret_cast<device const bfloat4 *>(xr + 16u);
-        bfloat4 bx2 = *reinterpret_cast<device const bfloat4 *>(xr + 32u);
-        bfloat4 bx3 = *reinterpret_cast<device const bfloat4 *>(xr + 48u);
-        float xr_sum = 0.0f;
-        if constexpr (IsQ8) {
-          const float4 sx = float4(bx0) + float4(bx1) + float4(bx2) + float4(bx3);
-          xr_sum = (sx.x + sx.y) + (sx.z + sx.w);
-          xr_sum += simd_shuffle_xor(xr_sum, ushort(1u));
-          xr_sum += simd_shuffle_xor(xr_sum, ushort(2u));
-        }
-        #pragma clang loop unroll(disable)
-        for (uint hc = 0u; hc < 2u; ++hc) {
-          const uint col_off = c8 + hc * 8u;
-          const uint rn = rn_base + col_off;
-          const bool has_w = (local_n0 + col_off < part_n);
-          const ulong sb_idx =
-              (sb_stride_n != 0u)
-                  ? (ulong(g) * g_sb_stride + local_n0 + col_off)
-                  : ((tbase + ulong(g)) * ulong(BN_STORED) + rn);
-          float p_dot = 0.0f;
-          float c_val = 0.0f;
-          if constexpr (IsQ8) {
-            const uint4 u =
-                has_w ? reinterpret_cast<device const uint4 *>(
-                            codes + (tbase + ulong(g)) * (ulong(BN_STORED) * 64ul) +
-                            ulong(rn) * 64ul)[q]
-                      : uint4(0u);
-            p_dot = dot(float4(bx0), float4(affine_zram_q8_unpack4(u.x))) +
-                    dot(float4(bx1), float4(affine_zram_q8_unpack4(u.y))) +
-                    dot(float4(bx2), float4(affine_zram_q8_unpack4(u.z))) +
-                    dot(float4(bx3), float4(affine_zram_q8_unpack4(u.w)));
-            p_dot += simd_shuffle_xor(p_dot, ushort(1u));
-            p_dot += simd_shuffle_xor(p_dot, ushort(2u));
-            const uint sb_u = has_w ? sb_buf[sb_idx] : 0u;
-            const vec<bfloat, 2> sp = as_type<vec<bfloat, 2>>(sb_u);
-            c_val = fma(float(sp[0]), p_dot, float(sp[1]) * xr_sum);
-          } else {
-            const uint2 u =
-                has_w ? reinterpret_cast<device const uint2 *>(
-                            codes + (tbase + ulong(g)) * (ulong(BN_STORED) * 32ul) +
-                            ulong(rn) * 32ul)[q]
-                      : uint2(0u);
-            const uint ms = has_w ? sb_buf[sb_idx] : 0u;
-            const float ss = omlx_m5_mivfp4_super_scale_f32(ms);
-            p_dot = dot(float4(bx0), float4(affine_zram_mivfp4_unpack4(u.x, ss * float(half((ms >> 16u) & 0xFu)), miv_lut)));
-            p_dot += dot(float4(bx1), float4(affine_zram_mivfp4_unpack4(u.x >> 16u, ss * float(half((ms >> 20u) & 0xFu)), miv_lut)));
-            p_dot += dot(float4(bx2), float4(affine_zram_mivfp4_unpack4(u.y, ss * float(half((ms >> 24u) & 0xFu)), miv_lut)));
-            p_dot += dot(float4(bx3), float4(affine_zram_mivfp4_unpack4(u.y >> 16u, ss * float(half((ms >> 28u) & 0xFu)), miv_lut)));
-            p_dot += simd_shuffle_xor(p_dot, ushort(1u));
-            p_dot += simd_shuffle_xor(p_dot, ushort(2u));
-            c_val = p_dot;
-          }
-          if (hc == 0u) acc0 += c_val;
-          else acc1 += c_val;
-        }
-      }
-    }
-    if constexpr (SK > 1u) {
-      threadgroup_barrier(mem_flags::mem_threadgroup);
-      if (sg > 0u) {
-        parts[((sg - 1u) * 2u + 0u) * 32u + lane] = acc0;
-        parts[((sg - 1u) * 2u + 1u) * 32u + lane] = acc1;
-      }
-      threadgroup_barrier(mem_flags::mem_threadgroup);
-      if (sg == 0u) {
-        for (uint s = 1u; s < SK; ++s) {
-          acc0 += parts[((s - 1u) * 2u + 0u) * 32u + lane];
-          acc1 += parts[((s - 1u) * 2u + 1u) * 32u + lane];
-        }
-      }
-    }
-    if (sg == 0u && q == 0u && row < rows) {
-      if (local_n0 + c8 < part_n) {
-        y[ulong(row) * out_stride + out_col_base + c8] = bfloat(acc0);
-      }
-      if (local_n0 + c8 + 8u < part_n) {
-        y[ulong(row) * out_stride + out_col_base + c8 + 8u] = bfloat(acc1);
-      }
-    }
-  }
-}
-
 template <uint BN_STORED, uint SK>
 inline void s96a_mivfp4_zram_bm8_core(
     device const bfloat *x,
@@ -249,12 +111,6 @@ inline void s96a_mivfp4_zram_bm8_core(
     uint lane,
     uint sg,
     uint rb) {
-  if (!affine_has_apple10_nax_layout()) {
-    s96a_bm8_apple9_fallback<BN_STORED, SK, false>(
-        x, codes, sb_tiled, y, part_n, k, rows, tile_n, out_col_base,
-        out_stride, sb_stride_n, parts, miv_lut, lane, sg, rb);
-    return;
-  }
   constexpr uint kBK = 64u;
   const uint local_n0 = tile_n * 16u;
   if (rb >= rows || local_n0 >= part_n) return;
@@ -383,12 +239,6 @@ inline void s96a_q8_zram_bm8_core(
     uint lane,
     uint sg,
     uint rb) {
-  if (!affine_has_apple10_nax_layout()) {
-    s96a_bm8_apple9_fallback<BN_STORED, SK, true>(
-        x, codes, sb_buf, y, part_n, k, rows, tile_n, out_col_base,
-        out_stride, sb_stride_n, parts, nullptr, lane, sg, rb);
-    return;
-  }
   constexpr uint kBK = 64u;
   const uint local_n0 = tile_n * 16u;
   if (rb >= rows || local_n0 >= part_n) return;

@@ -71,7 +71,6 @@ constant constexpr uint kValSgDim = 16u;
 
 constant constexpr uint kDvSlice16 = 16u;
 constant constexpr uint kDvSlice32 = 32u;
-constant constexpr uint kRhsPad32 = 64u; // exact 4.0 KiB per [32x64] tile in dv32 Apple9 fallback
 
 constant constexpr ulong kQkPairBfloats =
     2ul * ulong(kChunkSize) * ulong(kKeyDim);
@@ -104,12 +103,6 @@ static_assert(sizeof(GdnPrepareTgStorage) <= kApple10MaxPrefillTgSramBytes,
               "GdnPrepareTgStorage exceeds 16,384 B!");
 
 // IEEE FP16 (`half`) vs FP32 (`float`) GDN state load/store helpers for P4a-2:
-inline float gdn_nax_load_state1(device const float *ptr) { return *ptr; }
-inline float gdn_nax_load_state1(device const half *ptr) { return float(*ptr); }
-inline void gdn_nax_store_state1(device float *ptr, float v) { *ptr = v; }
-inline void gdn_nax_store_state1(device half *ptr, float v) {
-  *ptr = half(clamp(v, -65504.0f, 65504.0f));
-}
 inline float4 gdn_nax_load_state4(device const float *ptr) {
   return *reinterpret_cast<device const float4 *>(ptr);
 }
@@ -150,18 +143,7 @@ struct GdnMegaTgStorage {
 static_assert(sizeof(GdnMegaTgStorage) <= kApple10MaxPrefillTgSramBytes,
               "GdnMegaTgStorage exceeds 16,384 B!");
 
-GDN_NAX_ALWAYS_INLINE
-inline bool gdn_has_apple10_nax_layout() {
-  constexpr auto desc = matmul2d_descriptor(
-      16, 32, 16, false, true, /*relaxed_precision=*/true,
-      matmul2d_descriptor::mode::multiply_accumulate);
-  matmul2d<desc, execution_simdgroup> gemm_op;
-  auto ct_a =
-      gemm_op.template get_left_input_cooperative_tensor<bfloat, bfloat, float>();
-  const auto c0 = ct_a.get_multidimensional_index(ushort(0u));
-  const auto c2 = ct_a.get_multidimensional_index(ushort(2u));
-  return (int(c2[0]) - int(c0[0]) == 2) && (int(c2[1]) == int(c0[1]));
-}
+
 
 GDN_NAX_ALWAYS_INLINE
 inline vec<bfloat, 8> gdn_load_frag_dev_bf16(
@@ -779,7 +761,6 @@ inline void gdn_chunk_prepare_c64_impl(
   threadgroup float *tg_G = tg_f32 + 3072u;
   threadgroup float *tg_beta = tg_f32 + 3136u;
 
-  const bool is_apple10 = gdn_has_apple10_nax_layout();
   const ushort2 lc = nax_apple10_lane_coord(ushort(lane));
   const uint fm = uint(lc.x);
   const uint fn = uint(lc.y);
@@ -788,7 +769,6 @@ inline void gdn_chunk_prepare_c64_impl(
   // 3. Pass A: Compute raw QK^T [16x64]/SG -> emit ctrl_pref, ctrl_suff, ctrl_meta, ctrl_mqk.
   {
     vec<float, 8> qkt0(0.0f), qkt1(0.0f), qkt2(0.0f), qkt3(0.0f);
-    if (is_apple10) {
       for (uint k0 = 0u; k0 < kKeyDim; k0 += 16u) {
         const vec<bfloat, 8> a = gdn_load_frag_tg_bf16<kKeyDim>(
             tg_buf + r_sg_base * kKeyDim + k0, fm, fn);
@@ -804,7 +784,7 @@ inline void gdn_chunk_prepare_c64_impl(
         nax_mma_16x32x16_nt<bfloat>(qkt2, qkt3, a, b2, b3);
       }
       threadgroup_barrier(mem_flags::mem_threadgroup);
-    }
+    
 
     for (uint rep = 0u; rep < repeat; ++rep) {
       const uint hv = hk * repeat + rep;
@@ -829,7 +809,6 @@ inline void gdn_chunk_prepare_c64_impl(
       }
       threadgroup_barrier(mem_flags::mem_threadgroup);
 
-      if (is_apple10) {
         #define PREP_WRITE_MQK_TILE(COL_BASE, VEC)                             \
           do {                                                                 \
             for (uint h = 0u; h < 2u; ++h) {                                   \
@@ -851,31 +830,13 @@ inline void gdn_chunk_prepare_c64_impl(
         PREP_WRITE_MQK_TILE(32u, qkt2);
         PREP_WRITE_MQK_TILE(48u, qkt3);
         #undef PREP_WRITE_MQK_TILE
-      } else {
-        for (uint row = r_sg_base; row < r_sg_base + 16u; ++row) {
-          for (uint col = 0u; col < kChunkSize; ++col) {
-            float m_val = 0.0f;
-            if (row >= col && row < clen && col < clen) {
-              const float4 q4 = float4(*reinterpret_cast<device const bfloat4 *>(
-                  ws_nq + row * kKeyDim + lane * 4u));
-              const float4 k4 = float4(*reinterpret_cast<device const bfloat4 *>(
-                  ws_nk + col * kKeyDim + lane * 4u));
-              const float dp = simd_sum(dot(q4, k4));
-              m_val = exp(min(0.0f, tg_G[row] - tg_G[col])) * dp;
-            }
-            if (lane == 0u) {
-              gdn_store_ctrl(ctrl_mqk, row * kChunkSize + col, m_val);
-            }
-          }
-        }
-      }
+      
       threadgroup_barrier(mem_flags::mem_threadgroup);
     }
   }
 
   // 4. Pass B: Compute raw KK^T [16x64]/SG, then solve (I_64 + L)^-1 * diag(beta).
   vec<float, 8> kkt0(0.0f), kkt1(0.0f), kkt2(0.0f), kkt3(0.0f);
-  if (is_apple10) {
     for (uint r = sg; r < kChunkSize; r += 4u) {
       const uint row_off = r * kKeyDim;
       *reinterpret_cast<threadgroup bfloat4 *>(tg_buf + row_off + lane * 4u) =
@@ -897,7 +858,7 @@ inline void gdn_chunk_prepare_c64_impl(
       nax_mma_16x32x16_nt<bfloat>(kkt2, kkt3, a, b2, b3);
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
-  }
+  
 
   for (uint rep = 0u; rep < repeat; ++rep) {
     const uint hv = hk * repeat + rep;
@@ -915,7 +876,6 @@ inline void gdn_chunk_prepare_c64_impl(
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
 
-    if (is_apple10) {
       #define PREP_STORE_L_TILE(COL_BASE, VEC)                                 \
         do {                                                                   \
           for (uint h = 0u; h < 2u; ++h) {                                     \
@@ -945,31 +905,7 @@ inline void gdn_chunk_prepare_c64_impl(
       PREP_STORE_L_TILE(32u, kkt2);
       PREP_STORE_L_TILE(48u, kkt3);
       #undef PREP_STORE_L_TILE
-    } else {
-      for (uint row = r_sg_base; row < r_sg_base + 16u; ++row) {
-        for (uint col = 0u; col < kChunkSize; ++col) {
-          float l_val = 0.0f;
-          if (row > col && row < clen) {
-            const float4 k_r = float4(*reinterpret_cast<device const bfloat4 *>(
-                ws_nk + row * kKeyDim + lane * 4u));
-            const float4 k_c = float4(*reinterpret_cast<device const bfloat4 *>(
-                ws_nk + col * kKeyDim + lane * 4u));
-            l_val = tg_beta[row] * exp(min(0.0f, tg_G[row] - tg_G[col])) *
-                    simd_sum(dot(k_r, k_c));
-          }
-          if (lane == 0u) {
-            if (row < kHalfChunk && col < kHalfChunk) {
-              tg_slot0[row * kHalfChunk + col] = l_val;
-            } else if (row >= kHalfChunk && col >= kHalfChunk) {
-              tg_slot1[(row - kHalfChunk) * kHalfChunk + (col - kHalfChunk)] =
-                  l_val;
-            } else if (row >= kHalfChunk && col < kHalfChunk) {
-              tg_slot2[(row - kHalfChunk) * kHalfChunk + col] = l_val;
-            }
-          }
-        }
-      }
-    }
+    
     threadgroup_barrier(mem_flags::mem_threadgroup);
 
     // In-place exact 2x2 block FP32 inversion of (I_64 + L) directly in tg_slot0/tg_slot1.
@@ -1152,7 +1088,6 @@ inline void gdn_chunk_recurrence_c64_impl(
   const uint v_head_col_base = 2u * key_width + hv * kValDim;
   device float *state_sg = state + ulong(out_sg_col_base) * ulong(kKeyDim);
 
-  const bool is_apple10 = gdn_has_apple10_nax_layout();
   const ushort2 lc = nax_apple10_lane_coord(ushort(lane));
   const uint fm = uint(lc.x);
   const uint fn = uint(lc.y);
@@ -1237,7 +1172,6 @@ inline void gdn_chunk_recurrence_c64_impl(
       threadgroup_barrier(mem_flags::mem_threadgroup);
     }
 
-    if (is_apple10) {
       // 1. rhs = V - pref * (nk @ S_sg^T), overwrite my_work[dv][r] in-place.
       for (uint rb = 0u; rb < 4u; ++rb) {
         const uint r_base = rb * 16u;
@@ -1478,99 +1412,7 @@ inline void gdn_chunk_recurrence_c64_impl(
         }
       }
       threadgroup_barrier(mem_flags::mem_threadgroup);
-    } else {
-      // Apple9 portable fallback (0 B spills).
-      device bfloat *tmp_out =
-          (EpilogueMode == 1u) ? out_bf16 : reinterpret_cast<device bfloat *>(out_f16);
-      for (uint dv = 0u; dv < kValSgDim; ++dv) {
-        device float *s_row = state_sg + ulong(dv) * kKeyDim;
-        for (uint r = 0u; r < clen; ++r) {
-          float acc = 0.0f;
-          for (uint k = lane; k < kKeyDim; k += 32u) {
-            acc = fma(float(ws_nk[r * kKeyDim + k]), float(bfloat(s_row[k])), acc);
-          }
-          const float pred = simd_sum(acc);
-          if (lane == 0u) {
-            const float v_val = float(my_work[dv * kChunkSize + r]);
-            my_work[dv * kChunkSize + r] = bfloat(fma(-ctrl_pref[r], pred, v_val));
-          }
-        }
-        simdgroup_barrier(mem_flags::mem_threadgroup);
-        for (int r_i = int(clen) - 1; r_i >= 0; --r_i) {
-          const uint r = uint(r_i);
-          float acc = 0.0f;
-          for (uint j = lane; j <= r; j += 32u) {
-            acc = fma(float(ctrl_solve[r * kChunkSize + j]),
-                      float(my_work[dv * kChunkSize + j]), acc);
-          }
-          const float delta = simd_sum(acc);
-          simdgroup_barrier(mem_flags::mem_threadgroup);
-          if (lane == 0u) {
-            my_work[dv * kChunkSize + r] = bfloat(delta);
-          }
-          simdgroup_barrier(mem_flags::mem_threadgroup);
-        }
-        for (uint r = 0u; r < clen; ++r) {
-          float acc_h = 0.0f;
-          for (uint k = lane; k < kKeyDim; k += 32u) {
-            acc_h = fma(float(ws_nq[r * kKeyDim + k]), float(bfloat(s_row[k])), acc_h);
-          }
-          float h_val = simd_sum(acc_h) * ctrl_pref[r];
-          float acc_m = 0.0f;
-          for (uint j = lane; j <= r; j += 32u) {
-            acc_m = fma(float(ctrl_mqk[r * kChunkSize + j]),
-                        float(my_work[dv * kChunkSize + j]), acc_m);
-          }
-          h_val += simd_sum(acc_m);
-          if (lane == 0u) {
-            tmp_out[ulong(t0 + r) * ulong(value_width) + ulong(out_sg_col_base + dv)] =
-                bfloat(h_val);
-          }
-        }
-        for (uint k = lane; k < kKeyDim; k += 32u) {
-          float val = s_row[k] * decay_last;
-          for (uint r = 0u; r < clen; ++r) {
-            val = fma(float(bfloat(ctrl_suff[r] * float(my_work[dv * kChunkSize + r]))),
-                      float(ws_nk[r * kKeyDim + k]), val);
-          }
-          s_row[k] = val;
-        }
-      }
-      threadgroup_barrier(mem_flags::mem_device | mem_flags::mem_threadgroup);
-      const uint f0 = lane, f1 = lane + 32u, f2 = lane + 64u, f3 = lane + 96u;
-      const float nw0 = float(norm_weight[f0]), nw1 = float(norm_weight[f1]);
-      const float nw2 = float(norm_weight[f2]), nw3 = float(norm_weight[f3]);
-      for (uint r = sg; r < clen; r += 8u) {
-        const ulong head_row_off =
-            ulong(t0 + r) * ulong(value_width) + ulong(hv * kValDim);
-        device const bfloat *src_r = tmp_out + head_row_off;
-        const float v0 = float(src_r[f0]), v1 = float(src_r[f1]);
-        const float v2 = float(src_r[f2]), v3 = float(src_r[f3]);
-        float sq = fma(v0, v0, 0.0f);
-        sq = fma(v1, v1, sq);
-        sq = fma(v2, v2, sq);
-        sq = fma(v3, v3, sq);
-        const float inv = rsqrt(simd_sum(sq) / 128.0f + params.epsilon);
-        device const bfloat *z_row = z + head_row_off;
-        const float g0 = float(z_row[f0]), g1 = float(z_row[f1]);
-        const float g2 = float(z_row[f2]), g3 = float(z_row[f3]);
-        const bfloat o0 = bfloat((v0 * inv * nw0) * g0 / (1.0f + exp(-g0)));
-        const bfloat o1 = bfloat((v1 * inv * nw1) * g1 / (1.0f + exp(-g1)));
-        const bfloat o2 = bfloat((v2 * inv * nw2) * g2 / (1.0f + exp(-g2)));
-        const bfloat o3 = bfloat((v3 * inv * nw3) * g3 / (1.0f + exp(-g3)));
-        if constexpr (EpilogueMode == 1u) {
-          device bfloat *dst = out_bf16 + head_row_off;
-          dst[f0] = o0; dst[f1] = o1; dst[f2] = o2; dst[f3] = o3;
-        } else {
-          device half *dst = out_f16 + head_row_off;
-          dst[f0] = half(clamp(float(o0), -65504.0f, 65504.0f));
-          dst[f1] = half(clamp(float(o1), -65504.0f, 65504.0f));
-          dst[f2] = half(clamp(float(o2), -65504.0f, 65504.0f));
-          dst[f3] = half(clamp(float(o3), -65504.0f, 65504.0f));
-        }
-      }
-      threadgroup_barrier(mem_flags::mem_threadgroup);
-    }
+    
   }
 
   if constexpr (EpilogueMode == 2u) {
@@ -1587,164 +1429,7 @@ inline void gdn_chunk_recurrence_c64_impl(
   }
 }
 
-// ============================================================================
-// WP3.3 Stage 2 `dv16_flex` Core (`9.00 KiB` SRAM, 0 B spills -> 3 TGs/core!)
-// Handles ANY (hv, dv0, dv_valid <= 16): exact K_dv=8 (16) AND K_dv=10 (12..13)!
-// ============================================================================
-template <bool FuseConv, bool RoundConv = false, typename ParamsT,
-          typename StateT = float>
-GDN_NAX_ALWAYS_INLINE
-inline void gdn_chunk_recurrence_dv16_task_apple9(
-    device const bfloat *qkv_or_conv,
-    device const bfloat *conv_weight,
-    device const bfloat *history,
-    device const bfloat *qk_ws,
-    device const uchar *ctrl_ws,
-    device StateT *state,
-    device bfloat *out_bf16,
-    constant ParamsT &params,
-    threadgroup GdnDv16TgStorage &tg_mem,
-    uint lane,
-    uint sg,
-    uint hv,
-    uint dv0,
-    uint dv_valid) {
-  const uint tid = sg * 32u + lane;
-  const uint repeat = params.value_heads / params.key_heads;
-  const uint hk = hv / repeat;
-  const uint key_width = params.key_heads * kKeyDim;
-  const uint value_width = params.value_heads * kValDim;
-  const uint out_tg_col_base = hv * kValDim + dv0;
-  const uint v_tg_col_base = 2u * key_width + out_tg_col_base;
-  threadgroup bfloat *tg_bf16 = tg_mem.bf16;
-  threadgroup bfloat *tg_rhs_hi = tg_bf16;
-  threadgroup bfloat *tg_rhs_lo = tg_bf16 + 256u;
-  threadgroup bfloat *tg_delta_hi = tg_bf16 + 512u;
-  threadgroup bfloat *tg_delta_lo = tg_bf16 + 768u;
-  threadgroup bfloat *tg_V = tg_bf16 + 4096u;
 
-  for (uint c = 0u; c * kChunkSize < params.tokens; ++c) {
-    const uint t0 = c * kChunkSize;
-    const uint clen = min(kChunkSize, params.tokens - t0);
-    device const bfloat *ws_nk =
-        qk_ws + (ulong(c) * ulong(params.key_heads) + ulong(hk)) * kQkPairBfloats;
-    device const bfloat *ws_nq = ws_nk + ulong(kChunkSize) * ulong(kKeyDim);
-    device const uchar *ctrl_raw =
-        ctrl_ws + (ulong(c) * ulong(params.value_heads) + ulong(hv)) * kCtrlStrideBytes;
-    device const bfloat *ctrl_solve =
-        reinterpret_cast<device const bfloat *>(ctrl_raw);
-    device const bfloat *ctrl_mqk =
-        reinterpret_cast<device const bfloat *>(ctrl_raw + kCtrlMqkByteOff);
-    device const float *ctrl_pref =
-        reinterpret_cast<device const float *>(ctrl_raw + kCtrlPrefByteOff);
-    device const float *ctrl_suff =
-        reinterpret_cast<device const float *>(ctrl_raw + kCtrlSuffByteOff);
-    const float decay_last =
-        reinterpret_cast<device const float *>(ctrl_raw + kCtrlMetaByteOff)[0];
-
-    if constexpr (FuseConv) {
-      gdn_stage_conv_silu_v_slice<kDvSlice16, RoundConv>(
-          qkv_or_conv, conv_weight, history, t0, clen, v_tg_col_base, dv_valid,
-          params.conv_width, params.conv_kernel, tg_V, tid);
-      threadgroup_barrier(mem_flags::mem_threadgroup);
-    }
-
-    for (uint dv_l = sg; dv_l < dv_valid; dv_l += 4u) {
-      device StateT *s_row = state + ulong(out_tg_col_base + dv_l) * kKeyDim;
-      const uint sg_off = sg * kChunkSize;
-      for (uint r = 0u; r < clen; ++r) {
-        float acc_hi = 0.0f;
-        float acc_lo = 0.0f;
-        for (uint k = lane; k < kKeyDim; k += 32u) {
-          const float nk_v = float(ws_nk[r * kKeyDim + k]);
-          const float s_f = gdn_nax_load_state1(s_row + k);
-          const bfloat s_hi = bfloat(s_f);
-          acc_hi = fma(nk_v, float(s_hi), acc_hi);
-          if constexpr (sizeof(StateT) == 4u) {
-            acc_lo = fma(nk_v, float(bfloat(s_f - float(s_hi))), acc_lo);
-          }
-        }
-        const float pred = simd_sum(acc_hi) + simd_sum(acc_lo);
-        if (lane == 0u) {
-          const float v_val =
-              FuseConv
-                  ? float(tg_V[r * 16u + dv_l])
-                  : float(qkv_or_conv[ulong(t0 + r) * ulong(params.conv_width) +
-                                      ulong(v_tg_col_base + dv_l)]);
-          bfloat r_hi, r_lo;
-          gdn_split_bf16(fma(-ctrl_pref[r], pred, v_val), r_hi, r_lo);
-          tg_rhs_hi[sg_off + r] = r_hi;
-          tg_rhs_lo[sg_off + r] = r_lo;
-        }
-      }
-      simdgroup_barrier(mem_flags::mem_threadgroup);
-      for (uint r = 0u; r < clen; ++r) {
-        float acc0 = 0.0f, acc1 = 0.0f, acc2 = 0.0f;
-        for (uint j = lane; j <= r; j += 32u) {
-          const ulong c_idx = ulong(r) * kChunkSize + j;
-          const float a_hi = float(ctrl_solve[c_idx]);
-          const float a_lo = float(ctrl_solve[kCtrlResidualElements + c_idx]);
-          const float b_hi = float(tg_rhs_hi[sg_off + j]);
-          const float b_lo = float(tg_rhs_lo[sg_off + j]);
-          acc0 = fma(a_hi, b_hi, acc0);
-          acc1 = fma(a_lo, b_hi, acc1);
-          acc2 = fma(a_hi, b_lo, acc2);
-        }
-        const float d = (simd_sum(acc0) + simd_sum(acc1)) + simd_sum(acc2);
-        if (lane == 0u) {
-          bfloat d_hi, d_lo;
-          gdn_split_bf16(d, d_hi, d_lo);
-          tg_delta_hi[sg_off + r] = d_hi;
-          tg_delta_lo[sg_off + r] = d_lo;
-        }
-      }
-      simdgroup_barrier(mem_flags::mem_threadgroup);
-      for (uint r = 0u; r < clen; ++r) {
-        float acc_h_hi = 0.0f, acc_h_lo = 0.0f;
-        for (uint k = lane; k < kKeyDim; k += 32u) {
-          const float nq_v = float(ws_nq[r * kKeyDim + k]);
-          const float s_f = gdn_nax_load_state1(s_row + k);
-          const bfloat s_hi = bfloat(s_f);
-          acc_h_hi = fma(nq_v, float(s_hi), acc_h_hi);
-          if constexpr (sizeof(StateT) == 4u) {
-            acc_h_lo = fma(nq_v, float(bfloat(s_f - float(s_hi))), acc_h_lo);
-          }
-        }
-        float h_val = (simd_sum(acc_h_hi) + simd_sum(acc_h_lo)) * ctrl_pref[r];
-        float acc_m0 = 0.0f, acc_m1 = 0.0f, acc_m2 = 0.0f;
-        for (uint j = lane; j <= r; j += 32u) {
-          const ulong c_idx = ulong(r) * kChunkSize + j;
-          const float m_hi = float(ctrl_mqk[c_idx]);
-          const float m_lo = float(ctrl_mqk[kCtrlResidualElements + c_idx]);
-          const float d_hi = float(tg_delta_hi[sg_off + j]);
-          const float d_lo = float(tg_delta_lo[sg_off + j]);
-          acc_m0 = fma(m_hi, d_hi, acc_m0);
-          acc_m1 = fma(m_lo, d_hi, acc_m1);
-          acc_m2 = fma(m_hi, d_lo, acc_m2);
-        }
-        h_val = ((h_val + simd_sum(acc_m0)) + simd_sum(acc_m1)) + simd_sum(acc_m2);
-        if (lane == 0u) {
-          out_bf16[ulong(t0 + r) * ulong(value_width) + ulong(out_tg_col_base + dv_l)] =
-              bfloat(h_val);
-        }
-      }
-      for (uint k = lane; k < kKeyDim; k += 32u) {
-        float val = gdn_nax_load_state1(s_row + k) * decay_last;
-        for (uint r = 0u; r < clen; ++r) {
-          const float d_f =
-              float(tg_delta_hi[sg_off + r]) + float(tg_delta_lo[sg_off + r]);
-          bfloat ds_hi, ds_lo;
-          gdn_split_bf16(ctrl_suff[r] * d_f, ds_hi, ds_lo);
-          const float nk_v = float(ws_nk[r * kKeyDim + k]);
-          val = fma(float(ds_hi), nk_v, val);
-          val = fma(float(ds_lo), nk_v, val);
-        }
-        gdn_nax_store_state1(s_row + k, val);
-      }
-    }
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-  }
-}
 
 template <bool FuseConv, bool RoundConv = false, typename ParamsT,
           typename StateT = float>
@@ -2175,127 +1860,7 @@ inline void gdn_chunk_recurrence_dv16_task(
   }
 }
 
-// ============================================================================
-// WP3.3 Stage 2 `dv32_flex` Core (`16.00 KiB` SRAM, 0 B spills -> 2 TGs/core!)
-// Handles ANY (hv, dv0, dv_valid <= 32): exact K_dv=4 (32) AND K_dv=5 (25..26)!
-// ============================================================================
-template <bool FuseConv, bool RoundConv = false, typename ParamsT,
-          typename StateT = float>
-GDN_NAX_ALWAYS_INLINE
-inline void gdn_chunk_recurrence_dv32_task_apple9(
-    device const bfloat *qkv_or_conv,
-    device const bfloat *conv_weight,
-    device const bfloat *history,
-    device const bfloat *qk_ws,
-    device const uchar *ctrl_ws,
-    device StateT *state,
-    device bfloat *out_bf16,
-    constant ParamsT &params,
-    threadgroup GdnDv32TgStorage &tg_mem,
-    uint lane,
-    uint sg,
-    uint hv,
-    uint dv0,
-    uint dv_valid) {
-  const uint tid = sg * 32u + lane;
-  const uint repeat = params.value_heads / params.key_heads;
-  const uint hk = hv / repeat;
-  const uint key_width = params.key_heads * kKeyDim;
-  const uint value_width = params.value_heads * kValDim;
-  const uint out_tg_col_base = hv * kValDim + dv0;
-  const uint v_tg_col_base = 2u * key_width + out_tg_col_base;
-  threadgroup bfloat *tg_bf16 = tg_mem.bf16;
-  threadgroup bfloat *tg_rhsT = tg_bf16;
-  threadgroup bfloat *tg_deltaT = tg_bf16 + 2048u;
-  threadgroup bfloat *tg_V = tg_bf16 + 4096u;
 
-  for (uint c = 0u; c * kChunkSize < params.tokens; ++c) {
-    const uint t0 = c * kChunkSize;
-    const uint clen = min(kChunkSize, params.tokens - t0);
-    device const bfloat *ws_nk =
-        qk_ws + (ulong(c) * ulong(params.key_heads) + ulong(hk)) * kQkPairBfloats;
-    device const bfloat *ws_nq = ws_nk + ulong(kChunkSize) * ulong(kKeyDim);
-    device const uchar *ctrl_raw =
-        ctrl_ws + (ulong(c) * ulong(params.value_heads) + ulong(hv)) * kCtrlStrideBytes;
-    device const bfloat *ctrl_solve =
-        reinterpret_cast<device const bfloat *>(ctrl_raw);
-    device const bfloat *ctrl_mqk =
-        reinterpret_cast<device const bfloat *>(ctrl_raw + kCtrlMqkByteOff);
-    device const float *ctrl_pref =
-        reinterpret_cast<device const float *>(ctrl_raw + kCtrlPrefByteOff);
-    device const float *ctrl_suff =
-        reinterpret_cast<device const float *>(ctrl_raw + kCtrlSuffByteOff);
-    const float decay_last =
-        reinterpret_cast<device const float *>(ctrl_raw + kCtrlMetaByteOff)[0];
-
-    if constexpr (FuseConv) {
-      gdn_stage_conv_silu_v_slice<kDvSlice32, RoundConv>(
-          qkv_or_conv, conv_weight, history, t0, clen, v_tg_col_base, dv_valid,
-          params.conv_width, params.conv_kernel, tg_V, tid);
-      threadgroup_barrier(mem_flags::mem_threadgroup);
-    }
-
-    for (uint dv_l = sg; dv_l < dv_valid; dv_l += 4u) {
-      device StateT *s_row = state + ulong(out_tg_col_base + dv_l) * kKeyDim;
-      for (uint r = 0u; r < clen; ++r) {
-        float acc = 0.0f;
-        for (uint k = lane; k < kKeyDim; k += 32u) {
-          acc = fma(float(ws_nk[r * kKeyDim + k]),
-                    float(bfloat(gdn_nax_load_state1(s_row + k))), acc);
-        }
-        const float pred = simd_sum(acc);
-        if (lane == 0u) {
-          const float v_val =
-              FuseConv
-                  ? float(tg_V[r * 32u + dv_l])
-                  : float(qkv_or_conv[ulong(t0 + r) * ulong(params.conv_width) +
-                                      ulong(v_tg_col_base + dv_l)]);
-          tg_rhsT[dv_l * kRhsPad32 + r] = bfloat(fma(-ctrl_pref[r], pred, v_val));
-        }
-      }
-      simdgroup_barrier(mem_flags::mem_threadgroup);
-      for (uint r = 0u; r < clen; ++r) {
-        float acc = 0.0f;
-        for (uint j = lane; j <= r; j += 32u) {
-          acc = fma(float(ctrl_solve[r * kChunkSize + j]),
-                    float(tg_rhsT[dv_l * kRhsPad32 + j]), acc);
-        }
-        const float d = simd_sum(acc);
-        if (lane == 0u) {
-          tg_deltaT[dv_l * kRhsPad32 + r] = bfloat(d);
-        }
-      }
-      simdgroup_barrier(mem_flags::mem_threadgroup);
-      for (uint r = 0u; r < clen; ++r) {
-        float acc_h = 0.0f;
-        for (uint k = lane; k < kKeyDim; k += 32u) {
-          acc_h = fma(float(ws_nq[r * kKeyDim + k]),
-                      float(bfloat(gdn_nax_load_state1(s_row + k))), acc_h);
-        }
-        float h_val = simd_sum(acc_h) * ctrl_pref[r];
-        float acc_m = 0.0f;
-        for (uint j = lane; j <= r; j += 32u) {
-          acc_m = fma(float(ctrl_mqk[r * kChunkSize + j]),
-                      float(tg_deltaT[dv_l * kRhsPad32 + j]), acc_m);
-        }
-        h_val += simd_sum(acc_m);
-        if (lane == 0u) {
-          out_bf16[ulong(t0 + r) * ulong(value_width) + ulong(out_tg_col_base + dv_l)] =
-              bfloat(h_val);
-        }
-      }
-      for (uint k = lane; k < kKeyDim; k += 32u) {
-        float val = gdn_nax_load_state1(s_row + k) * decay_last;
-        for (uint r = 0u; r < clen; ++r) {
-          val = fma(float(bfloat(ctrl_suff[r] * float(tg_deltaT[dv_l * kRhsPad32 + r]))),
-                    float(ws_nk[r * kKeyDim + k]), val);
-        }
-        gdn_nax_store_state1(s_row + k, val);
-      }
-    }
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-  }
-}
 
 template <bool FuseConv, bool RoundConv = false, typename ParamsT,
           typename StateT = float>
@@ -2315,12 +1880,6 @@ inline void gdn_chunk_recurrence_dv32_task(
     uint hv,
     uint dv0,
     uint dv_valid) {
-  if (!gdn_has_apple10_nax_layout()) {
-    gdn_chunk_recurrence_dv32_task_apple9<FuseConv, RoundConv, ParamsT, StateT>(
-        qkv_or_conv, conv_weight, history, qk_ws, ctrl_ws, state, out_bf16,
-        params, tg_mem, lane, sg, hv, dv0, dv_valid);
-    return;
-  }
 
   const uint tid = sg * 32u + lane;
   const uint hk = hv / (params.value_heads / params.key_heads);
@@ -2807,26 +2366,6 @@ inline void gdn_chunk_recurrence_dv16_flex_impl(
     return;
   }
   const uint stride = max(1u, tgs_per_grid.x);
-  if (!gdn_has_apple10_nax_layout()) {
-    for (uint task = tg.x; task < params.total_tasks; task += stride) {
-      const uint hv = task / k_dv;
-      if (hv >= params.value_heads) {
-        break;
-      }
-      const uint s = task - hv * k_dv;
-      const uint dv0 = (s * kValDim) / k_dv;
-      const uint dv1 = ((s + 1u) * kValDim) / k_dv;
-      const uint dv_valid = dv1 - dv0;
-      if (task != tg.x) {
-        threadgroup_barrier(mem_flags::mem_threadgroup);
-      }
-      gdn_chunk_recurrence_dv16_task_apple9<FuseConv, RoundConv,
-                                            GdnChunkFlexParams, StateT>(
-          qkv_or_conv, conv_weight, history, qk_ws, ctrl_ws, state, out_bf16,
-          params, tg_mem, lane, sg, hv, dv0, dv_valid);
-    }
-    return;
-  }
   const ushort2 lc = nax_apple10_lane_coord(ushort(lane));
   const uint fm = uint(lc.x);
   const uint fn = uint(lc.y);
