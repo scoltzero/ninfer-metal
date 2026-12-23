@@ -95,7 +95,7 @@ def collect(client: Client, request_id: int) -> tuple[list[int], dict]:
 
 def test_pipelined_jsonl_and_reconnect(daemon: Path) -> None:
     """Verify (a) multi-line JSONL in a single sendall() and transient disconnect survival."""
-    with tempfile.TemporaryDirectory(prefix="omlx-mseries-pipeline-") as temporary:
+    with tempfile.TemporaryDirectory(prefix="omlx-mseries-pipeline-", dir="/tmp") as temporary:
         socket_path = Path(temporary) / "provider.sock"
         process = subprocess.Popen(
             [str(daemon), "--socket", str(socket_path)],
@@ -176,7 +176,7 @@ def test_pipelined_jsonl_and_reconnect(daemon: Path) -> None:
 
 def test_dual_connection_subscribe_and_cancel(daemon: Path) -> None:
     """Verify (b) concurrent dual-connection subscribe_events push streaming + non-blocking control + cancel."""
-    with tempfile.TemporaryDirectory(prefix="omlx-mseries-dualconn-") as temporary:
+    with tempfile.TemporaryDirectory(prefix="omlx-mseries-dualconn-", dir="/tmp") as temporary:
         socket_path = Path(temporary) / "provider.sock"
         process = subprocess.Popen(
             [str(daemon), "--socket", str(socket_path)],
@@ -304,7 +304,7 @@ def test_dual_connection_subscribe_and_cancel(daemon: Path) -> None:
 
 def test_stale_socket_recovery_and_signals(daemon: Path) -> None:
     """Verify (c) active socket protection, stale-socket recovery after SIGKILL, and clean SIGTERM unlink."""
-    with tempfile.TemporaryDirectory(prefix="omlx-mseries-stale-") as temporary:
+    with tempfile.TemporaryDirectory(prefix="omlx-mseries-stale-", dir="/tmp") as temporary:
         socket_path = Path(temporary) / "provider.sock"
         proc1 = subprocess.Popen(
             [str(daemon), "--socket", str(socket_path)],
@@ -386,7 +386,7 @@ def run_session(
     check_request_controls: bool = False,
 ) -> list[int] | None:
     controlled_tokens = None
-    with tempfile.TemporaryDirectory(prefix="omlx-mseries-sidecar-") as temporary:
+    with tempfile.TemporaryDirectory(prefix="omlx-mseries-sidecar-", dir="/tmp") as temporary:
         socket_path = Path(temporary) / "provider.sock"
         process = subprocess.Popen(
             [str(daemon), "--socket", str(socket_path)],
@@ -585,7 +585,7 @@ def test_lora_cli_and_spi_hot_reload(daemon: Path) -> None:
     assert bad_cli.returncode != 0
     assert "merge" in bad_cli.stderr and "bypass" in bad_cli.stderr, bad_cli.stderr
 
-    with tempfile.TemporaryDirectory(prefix="omlx-mseries-lora-") as temporary:
+    with tempfile.TemporaryDirectory(prefix="omlx-mseries-lora-", dir="/tmp") as temporary:
         temp_path = Path(temporary)
         fake_home = temp_path / "home"
         fake_home.mkdir()

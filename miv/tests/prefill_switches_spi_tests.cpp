@@ -636,8 +636,9 @@ void test_sidecar_daemon_describe_and_96_modes(const std::string &daemon_path) {
         "options_schema.prefill_ane_mode mismatch");
 
   // 2) Live UDS daemon: hello + all 96 combinations + legacy shim
-  const auto sock_path =
-      std::filesystem::temp_directory_path() /
+  // Keep UDS path under /tmp so long $TMPDIR values do not exceed macOS 104-byte sun_path.
+  const std::filesystem::path sock_path =
+      std::filesystem::path("/tmp") /
       ("m5spi_" + std::to_string(::getpid()) + ".sock");
   std::error_code ec;
   std::filesystem::remove(sock_path, ec);

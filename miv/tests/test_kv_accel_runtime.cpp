@@ -1934,7 +1934,10 @@ void test_mseries_backendd_uds_spi_contract_and_passthrough(
           "options_schema.rope_scaling_mode options mismatch");
 
   // 2) Live UDS daemon: test all 4 modes + all 10 runtime stats + validation errors.
-  const auto sock_path = tmp_root / "kv_accel_spi.sock";
+  // Keep UDS path under /tmp so long $TMPDIR values do not exceed macOS 104-byte sun_path.
+  const std::filesystem::path sock_path =
+      std::filesystem::path("/tmp") /
+      ("miv_kv_spi_" + std::to_string(::getpid()) + ".sock");
   std::error_code ec;
   std::filesystem::remove(sock_path, ec);
 
