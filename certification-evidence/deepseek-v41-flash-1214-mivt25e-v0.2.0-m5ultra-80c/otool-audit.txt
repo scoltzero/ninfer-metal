@@ -1,0 +1,199 @@
+# DeepSeek-V4.1-Flash-1214 MIVT2.5e Certification Audit (Stage S5)
+git_commit: 81cb3ca2f3915020de69c56486cb9ed969a725e6 (working tree dirty: S3-B..S5 uncommitted)
+core_id: deepseek-v41-flash-1214-mivt25e
+core_version: 0.2.0
+core_abi_version: 1
+kernel_bundle_id: sha256:0f10fe9d1a3f2b64e1d11c6d864ebe4aa7d09cb76cc6d7014d128da7ee99eeb7
+hardware_fingerprint: Apple M5 Ultra (80c GPU/NAX, applegpu_g17d, 256 GiB, macOS 27.2.1 26B131)
+
+## 1. Apple10 Four-Layer Zero-Spill Certification (M5 Ultra)
+### 1a. 24 Production Metallibs (--all)
+- libraries_audited: 24
+- total_kernels: 2031
+- total_psos_checked: 4062
+- agx_inspected_psos: 4062
+- max_spill_bytes: 0
+- max_tg_sram_bytes: 16384
+- prefill_zero_spill_psos: 1410
+- deepseek_mivt_spills: 0
+- prod24_passed: True (note: --all --strict-all-psos reports 492 legacy non-DeepSeek zero_spill_enforced=false kernels in Qwen libs)
+- layer4_shader_validation_passed: True
+- metal-lipo -archs apple10_archive_final.metallib: air64_v27 air64_v29 applegpu_g17d
+
+### 1b. 8 DeepSeek-V4.1 + MIVT Metallibs (--strict-all-psos)
+- libraries_audited: 8
+- total_kernels: 144
+- total_psos_checked: 288
+- agx_inspected_psos: 288
+- unfiltered_max_spill_bytes: 0
+- max_tg_sram_bytes: 10384
+- passed: True
+- layer4_shader_validation_passed: True
+
+## 2. Production .metallib SHA-256 Manifest (M5 Ultra, 49 files, sorted by filename)
+5e5d647034dd3524db022aae852816e0ff6fbbbe8ec5fec9924995726e30b9c2  omlx_m5_affine_nax.metallib
+0a9d3a0051609df950334a2569640c410f38a30881f2ab0ff765c426de12e00c  omlx_m5_ane_pack_unpack.metallib
+67fc89c460d1d1f4b6e886ffd02843809824f3ac7723253e199e00a30a431c50  omlx_m5_attention_affine4.metallib
+7e1f9df09e884e2fbce3f0dbc5a69bb591d3cf89fcaf444be66c54c9119ed3e6  omlx_m5_attention_exact.metallib
+fb8130f8df2c3fa282991865222bba7997324135ff9f34561d060eaa12bb8f0c  omlx_m5_attention_minference.metallib
+a149ddcd5bc225e196981d145a4abe36d19daad662a6b086af724757ffddc30c  omlx_m5_attention_nax_prefill.metallib
+f07fbf1c6914327d10a769851fab4ce4d5f54558bc0cb4eb5ad3b26f8e95f6d4  omlx_m5_attention_page_score.metallib
+fbd97ce125ae94bca78232536887ddb959bdba97eda39ffcaf473f2606cc2862  omlx_m5_attention_postprocess.metallib
+5efaac72c0a41748a5b7cc25683403bdab8b8a658e8afeeb3a364ac64c969a60  omlx_m5_attention_sage2.metallib
+ad9e2293ca6e6b6ce94f6df39b621c324fadfbb51b38175e4a8f18ba92714994  omlx_m5_attention_split_kv.metallib
+e07860b4f8d968decf70e593e55efb23127462af54be2cd70b026e5659c5ae05  omlx_m5_bf16_nax.metallib
+3f264232988e8c4adfb3f81de436236c745651d71031403c73d39194e8cf4c8f  omlx_m5_bounded_batch.metallib
+91afaf8b620dc6f3465acdb775657c8dd46ce13026e31f406ec9584df5e6f6bf  omlx_m5_cache_blend.metallib
+1abad0f708e09846c6330b334d1ce9e43ab842b14cd2dbca2a3a1e6fc0f28c9d  omlx_m5_deepseek_v41_backend.metallib
+373523f04fdfed4753e29b85fab84e220399bc0fffe8efebff1aa7d97f5dbcd9  omlx_m5_deepseek_v41_engram.metallib
+da2dbdb5357f086dd0e979e2bee2d970887c45076a8f05830343eb0c50809193  omlx_m5_deepseek_v41_hc.metallib
+98f68217e0064a2c1ab255d864c4ee113426dba4e4e8debb4bd56bcb284bacff  omlx_m5_deepseek_v41_mla_csa2.metallib
+c641a5985214e2c8ecfecd8fc3a13953777db1054163e8a2d28fe566f642eb7a  omlx_m5_deepseek_v41_moe_gate.metallib
+76be219208ca2fce75f9085ac06413d21bcab81341270c3443fc5c0031c9a253  omlx_m5_dflash2_program.metallib
+e8571de3177e0e90716f25611fe5674a1df46c4ccb95f642cac138fc26674abf  omlx_m5_dflash_forward.metallib
+0c1dd4f8308e27be8c94e780e544703d78f31df171721b706a8177d7dd022eaa  omlx_m5_gdn_chunk_nax.metallib
+abb51af47e702cdbce59a3d583f768c6eefce049cd93fe5aa664e502e465fa3d  omlx_m5_gdn_layer.metallib
+76dda97065d71551e4be9233e5bac1e8163a6cf5ac2759e4a8d5f90fe06cb55d  omlx_m5_lora.metallib
+053345ec686c04c6ffddf529a8bdd0d0e0b9aed612d859f56090ccf6b6dd2273  omlx_m5_mivt_moe_decode.metallib
+f8a394dc900b522212297dc64028b163d42a56a6d98e54f4157ecc7489aef7fc  omlx_m5_mivt_verify_nax.metallib
+a70fd2a2a79c7c5bff1a96710a866ba8b625ea249563058759b0c5d7df374621  omlx_m5_mivt_wxa8_nax.metallib
+eefb2f91f088caa0a02067fdf374505e75c50d2ea7c2aea39861093ca848e1e4  omlx_m5_mla_attention.metallib
+07709b0ef148026818752662fe344f20e0801df63021a737b1ff8a685e5a9d62  omlx_m5_mlp.metallib
+229e4506a28a0875a7c0af02affdb380f7e91e8bf68334556c462d9575074dce  omlx_m5_moe.metallib
+477e75ba0a806929c9c74606fb89b59b3ba9e82dbc0d52ea77c16abc4b33386c  omlx_m5_moe_nax.metallib
+21592bc8ecd2c0497adcedf5478b87658c67ac3b65b7255d8c2fcc8406d8ee44  omlx_m5_mtp_forward.metallib
+73a2f6be39bb0d167c38748dbac3000cadd067fbd080cffc72aa993e847facb0  omlx_m5_mxfp4_nax.metallib
+5e1e703bfe64bc71cce9a96b968ae77745e68fb139a689fbc862de05bd874b3f  omlx_m5_mxfp4_small_t.metallib
+7a9bbb819448e4c19c040eb6b21c73ab3673459761b9402c5d5d1bcb74efbced  omlx_m5_position_sampling.metallib
+a5b82654204100ff2d95c7bdbdae81015164d6cd6442c683e51253ec93a8b900  omlx_m5_qmm_broad.metallib
+3a4ad5ac548a6d114034e987db7ed8412e1ea4e119665d15fb75284413c1b53c  omlx_m5_qmm_small_t.metallib
+d7e80d71a72c7f96d95d30666782d01e06c497789617a3ec4788f757448bacee  omlx_m5_qmv_t1.metallib
+40f8bda6b3b6aa8790aa4de7e9d2f9bd3141c7e18042346503e00f767380ba18  omlx_m5_quantized_matrix.metallib
+fc8e75fc70fc05aec187031cf04b6b4299666feb3e52ffb0483d98088ae7cb49  omlx_m5_qwen_ar.metallib
+c7749ee2cd4e8d49f4ae72c2e420a23295138657af61663b166a2a8276e97b6b  omlx_m5_qwen_forward.metallib
+750ddee9fca6472acd775e17e930265553d62b199115de2d26124269115c60bd  omlx_m5_qwen_vision.metallib
+332fdb48c14d3d8f18f4a72d96b49a4932447b339806bfa837992b995a39f03c  omlx_m5_rmsnorm_projection.metallib
+226108403d7557876583eeb26cd0eaff35517b0db7d8e16e60e44151b22cb72b  omlx_m5_row_exact.metallib
+a2e97cf6b2b28fa7e7b730cc110d14ef8a94e9ca741560558ca7df97a0724f11  omlx_m5_target_verify_gpu.metallib
+2c36a7a14243f063ca70d15bd6a3472497664058745a1b5997adc43030418a5f  omlx_m5_vocab.metallib
+a515814f70d1275656890ac13fb4abf13a75834ef817347d0f661670f02df533  omlx_m5_w4a4_moe_nax.metallib
+b49216c6d178e5332fa55105f9009e0dc8f2a43f55d048eddb440bda8cf1b5b3  omlx_m5_w4a4_nax.metallib
+e985fe75ff44b02f0c92b68a33c901be9f89cab343ea79edc52800ae518ad4e6  omlx_m5_w4a8_moe_nax.metallib
+727f499cf9b2ff9df176982297902736db5620527318b41bdbfe93db8b74e380  omlx_m5_w4a8_nax.metallib
+
+## 3. Clean-Mac otool -L Audit (M5 Ultra)
+=== otool -L build/release/serve/ninfer-metal-serve ===
+build/release/serve/ninfer-metal-serve:
+	/System/Library/Frameworks/Accelerate.framework/Versions/A/Accelerate (compatibility version 1.0.0, current version 4.0.0)
+	/System/Library/Frameworks/CoreGraphics.framework/Versions/A/CoreGraphics (compatibility version 64.0.0, current version 2050.2.3)
+	/System/Library/Frameworks/ImageIO.framework/Versions/A/ImageIO (compatibility version 1.0.0, current version 1.0.0)
+	/System/Library/Frameworks/IOSurface.framework/Versions/A/IOSurface (compatibility version 1.0.0, current version 1.0.0)
+	/System/Library/Frameworks/Foundation.framework/Versions/C/Foundation (compatibility version 300.0.0, current version 5027.2.9)
+	/System/Library/Frameworks/IOKit.framework/Versions/A/IOKit (compatibility version 1.0.0, current version 275.0.0)
+	/System/Library/Frameworks/Metal.framework/Versions/A/Metal (compatibility version 1.0.0, current version 384.7.0)
+	/System/Library/Frameworks/Security.framework/Versions/A/Security (compatibility version 1.0.0, current version 62460.61.3)
+	/System/Library/Frameworks/SystemConfiguration.framework/Versions/A/SystemConfiguration (compatibility version 1.0.0, current version 1453.61.1)
+	/System/Library/Frameworks/CoreFoundation.framework/Versions/A/CoreFoundation (compatibility version 150.0.0, current version 5027.2.9)
+	/usr/lib/libiconv.2.dylib (compatibility version 7.0.0, current version 7.0.0)
+	/usr/lib/libc++.1.dylib (compatibility version 1.0.0, current version 2200.32.0)
+	/usr/lib/libSystem.B.dylib (compatibility version 1.0.0, current version 1359.40.3)
+	/usr/lib/libobjc.A.dylib (compatibility version 1.0.0, current version 228.0.0)
+=== otool -L build/release/miv/mseries_backendd ===
+build/release/miv/mseries_backendd:
+	/System/Library/Frameworks/Accelerate.framework/Versions/A/Accelerate (compatibility version 1.0.0, current version 4.0.0)
+	/System/Library/Frameworks/CoreGraphics.framework/Versions/A/CoreGraphics (compatibility version 64.0.0, current version 2050.2.3)
+	/System/Library/Frameworks/ImageIO.framework/Versions/A/ImageIO (compatibility version 1.0.0, current version 1.0.0)
+	/System/Library/Frameworks/IOSurface.framework/Versions/A/IOSurface (compatibility version 1.0.0, current version 1.0.0)
+	/System/Library/Frameworks/CoreFoundation.framework/Versions/A/CoreFoundation (compatibility version 150.0.0, current version 5027.2.9)
+	/System/Library/Frameworks/Foundation.framework/Versions/C/Foundation (compatibility version 300.0.0, current version 5027.2.9)
+	/System/Library/Frameworks/IOKit.framework/Versions/A/IOKit (compatibility version 1.0.0, current version 275.0.0)
+	/System/Library/Frameworks/Metal.framework/Versions/A/Metal (compatibility version 1.0.0, current version 384.7.0)
+	/usr/lib/libc++.1.dylib (compatibility version 1.0.0, current version 2200.32.0)
+	/usr/lib/libSystem.B.dylib (compatibility version 1.0.0, current version 1359.40.3)
+	/usr/lib/libobjc.A.dylib (compatibility version 1.0.0, current version 228.0.0)
+=== otool -L build/release/miv/omlx_m5_dsv41_stage7_tests ===
+build/release/miv/omlx_m5_dsv41_stage7_tests:
+	/System/Library/Frameworks/Foundation.framework/Versions/C/Foundation (compatibility version 300.0.0, current version 5027.2.9)
+	/System/Library/Frameworks/Metal.framework/Versions/A/Metal (compatibility version 1.0.0, current version 384.7.0)
+	/System/Library/Frameworks/Accelerate.framework/Versions/A/Accelerate (compatibility version 1.0.0, current version 4.0.0)
+	/System/Library/Frameworks/CoreGraphics.framework/Versions/A/CoreGraphics (compatibility version 64.0.0, current version 2050.2.3)
+	/System/Library/Frameworks/ImageIO.framework/Versions/A/ImageIO (compatibility version 1.0.0, current version 1.0.0)
+	/System/Library/Frameworks/IOSurface.framework/Versions/A/IOSurface (compatibility version 1.0.0, current version 1.0.0)
+	/System/Library/Frameworks/CoreFoundation.framework/Versions/A/CoreFoundation (compatibility version 150.0.0, current version 5027.2.9)
+	/System/Library/Frameworks/IOKit.framework/Versions/A/IOKit (compatibility version 1.0.0, current version 275.0.0)
+	/usr/lib/libc++.1.dylib (compatibility version 1.0.0, current version 2200.32.0)
+	/usr/lib/libSystem.B.dylib (compatibility version 1.0.0, current version 1359.40.3)
+	/usr/lib/libobjc.A.dylib (compatibility version 1.0.0, current version 228.0.0)
+=== otool -L build/release/miv/omlx_m5_prefill_sram_spill_audit_tests ===
+build/release/miv/omlx_m5_prefill_sram_spill_audit_tests:
+	/System/Library/Frameworks/Foundation.framework/Versions/C/Foundation (compatibility version 300.0.0, current version 5027.2.9)
+	/System/Library/Frameworks/Metal.framework/Versions/A/Metal (compatibility version 1.0.0, current version 384.7.0)
+	/usr/lib/libc++.1.dylib (compatibility version 1.0.0, current version 2200.32.0)
+	/usr/lib/libSystem.B.dylib (compatibility version 1.0.0, current version 1359.40.3)
+	/System/Library/Frameworks/CoreFoundation.framework/Versions/A/CoreFoundation (compatibility version 150.0.0, current version 5027.2.9)
+	/usr/lib/libobjc.A.dylib (compatibility version 1.0.0, current version 228.0.0)
+
+## 4. Clean-Mac otool -L Audit (M4 Worktree)
+=== otool -L build/release/serve/ninfer-metal-serve ===
+build/release/serve/ninfer-metal-serve:
+	/System/Library/Frameworks/Accelerate.framework/Versions/A/Accelerate (compatibility version 1.0.0, current version 4.0.0)
+	/System/Library/Frameworks/CoreGraphics.framework/Versions/A/CoreGraphics (compatibility version 64.0.0, current version 2050.1.6)
+	/System/Library/Frameworks/ImageIO.framework/Versions/A/ImageIO (compatibility version 1.0.0, current version 1.0.0)
+	/System/Library/Frameworks/IOSurface.framework/Versions/A/IOSurface (compatibility version 1.0.0, current version 1.0.0)
+	/System/Library/Frameworks/Foundation.framework/Versions/C/Foundation (compatibility version 300.0.0, current version 5027.1.8)
+	/System/Library/Frameworks/IOKit.framework/Versions/A/IOKit (compatibility version 1.0.0, current version 275.0.0)
+	/System/Library/Frameworks/Metal.framework/Versions/A/Metal (compatibility version 1.0.0, current version 383.1.0)
+	/System/Library/Frameworks/Security.framework/Versions/A/Security (compatibility version 1.0.0, current version 62460.40.78)
+	/System/Library/Frameworks/SystemConfiguration.framework/Versions/A/SystemConfiguration (compatibility version 1.0.0, current version 1453.40.1)
+	/System/Library/Frameworks/CoreFoundation.framework/Versions/A/CoreFoundation (compatibility version 150.0.0, current version 5027.1.8)
+	/usr/lib/libiconv.2.dylib (compatibility version 7.0.0, current version 7.0.0)
+	/usr/lib/libc++.1.dylib (compatibility version 1.0.0, current version 2200.32.0)
+	/usr/lib/libSystem.B.dylib (compatibility version 1.0.0, current version 1359.40.3)
+	/usr/lib/libobjc.A.dylib (compatibility version 1.0.0, current version 228.0.0)
+=== otool -L build/release/miv/mseries_backendd ===
+build/release/miv/mseries_backendd:
+	/System/Library/Frameworks/Accelerate.framework/Versions/A/Accelerate (compatibility version 1.0.0, current version 4.0.0)
+	/System/Library/Frameworks/CoreGraphics.framework/Versions/A/CoreGraphics (compatibility version 64.0.0, current version 2050.1.6)
+	/System/Library/Frameworks/ImageIO.framework/Versions/A/ImageIO (compatibility version 1.0.0, current version 1.0.0)
+	/System/Library/Frameworks/IOSurface.framework/Versions/A/IOSurface (compatibility version 1.0.0, current version 1.0.0)
+	/System/Library/Frameworks/CoreFoundation.framework/Versions/A/CoreFoundation (compatibility version 150.0.0, current version 5027.1.8)
+	/System/Library/Frameworks/Foundation.framework/Versions/C/Foundation (compatibility version 300.0.0, current version 5027.1.8)
+	/System/Library/Frameworks/IOKit.framework/Versions/A/IOKit (compatibility version 1.0.0, current version 275.0.0)
+	/System/Library/Frameworks/Metal.framework/Versions/A/Metal (compatibility version 1.0.0, current version 383.1.0)
+	/usr/lib/libc++.1.dylib (compatibility version 1.0.0, current version 2200.32.0)
+	/usr/lib/libSystem.B.dylib (compatibility version 1.0.0, current version 1359.40.3)
+	/usr/lib/libobjc.A.dylib (compatibility version 1.0.0, current version 228.0.0)
+=== otool -L build/release/miv/omlx_m5_dsv41_stage7_tests ===
+build/release/miv/omlx_m5_dsv41_stage7_tests:
+	/System/Library/Frameworks/Foundation.framework/Versions/C/Foundation (compatibility version 300.0.0, current version 5027.1.8)
+	/System/Library/Frameworks/Metal.framework/Versions/A/Metal (compatibility version 1.0.0, current version 383.1.0)
+	/System/Library/Frameworks/Accelerate.framework/Versions/A/Accelerate (compatibility version 1.0.0, current version 4.0.0)
+	/System/Library/Frameworks/CoreGraphics.framework/Versions/A/CoreGraphics (compatibility version 64.0.0, current version 2050.1.6)
+	/System/Library/Frameworks/ImageIO.framework/Versions/A/ImageIO (compatibility version 1.0.0, current version 1.0.0)
+	/System/Library/Frameworks/IOSurface.framework/Versions/A/IOSurface (compatibility version 1.0.0, current version 1.0.0)
+	/System/Library/Frameworks/CoreFoundation.framework/Versions/A/CoreFoundation (compatibility version 150.0.0, current version 5027.1.8)
+	/System/Library/Frameworks/IOKit.framework/Versions/A/IOKit (compatibility version 1.0.0, current version 275.0.0)
+	/usr/lib/libc++.1.dylib (compatibility version 1.0.0, current version 2200.32.0)
+	/usr/lib/libSystem.B.dylib (compatibility version 1.0.0, current version 1359.40.3)
+	/usr/lib/libobjc.A.dylib (compatibility version 1.0.0, current version 228.0.0)
+=== otool -L build/release/miv/omlx_m5_prefill_sram_spill_audit_tests ===
+build/release/miv/omlx_m5_prefill_sram_spill_audit_tests:
+	/System/Library/Frameworks/Foundation.framework/Versions/C/Foundation (compatibility version 300.0.0, current version 5027.1.8)
+	/System/Library/Frameworks/Metal.framework/Versions/A/Metal (compatibility version 1.0.0, current version 383.1.0)
+	/usr/lib/libc++.1.dylib (compatibility version 1.0.0, current version 2200.32.0)
+	/usr/lib/libSystem.B.dylib (compatibility version 1.0.0, current version 1359.40.3)
+	/System/Library/Frameworks/CoreFoundation.framework/Versions/A/CoreFoundation (compatibility version 150.0.0, current version 5027.1.8)
+	/usr/lib/libobjc.A.dylib (compatibility version 1.0.0, current version 228.0.0)
+
+## 5. Regression & Stability Summary (Post Engram I/O Pool UAF Fix)
+- M4 CTest (`ctest -R "dsv41|prefill_sram_spill|serve_e2e"`): 8/8 passed
+- M4 `MTL_SHADER_VALIDATION=1` `omlx_m5_dsv41_stage7_tests --mode unit`: passed (includes 200-step / 10,350-row Engram mixed-width stress, 0 mismatches)
+- M5U `omlx_m5_dsv41_stage6_tests`: passed
+- M5U `omlx_m5_dsv41_stage6_serve_tests`: passed
+- M5U `MTL_SHADER_VALIDATION=1` `omlx_m5_dsv41_stage7_tests --mode unit`: 5/5 consecutive passes (0 crashes, 200 steps / 10,350 rows / 0 mismatches each)
+- M5U 763B `perf-gate`: passed (`phys=195.62 GiB, comp=0, swap=0`)
+- M5U 763B `passkey` (`32K/32K_dup/128K/256K`): 4/4 (100%) hit, 32K/32K_dup bit-exact (`phys=189.09 GiB, swap=0`)
+- M5U 763B `kl-eval` (Option A 368-doc, 73,973 tokens, `--chunk-size 256`): `aya=0.090983 (+0.000834)`, `code=0.032158 (-0.000364)`, `top1=0.922418` (`phys=189.27 GiB`)
+- M5U 763B `toolcall` (24r + dup): 24/24 valid, round-24 dup bit-exact (`phys=188.38 GiB, swap=0`)
+- M5U 763B `smoke763b`: passed, bit-identical to S4 (`T=0` & `T=0.6 PositionCoupledV1`, `phys=193.48 GiB, comp=0, swap=0`)
+- M5U 763B `ninfer-metal-serve` symmetric cold-start 24r + B=4 + NvmeKvTier soak (S4 artifact, zero shader changes): passed (`startup=52.52s`, `prefix_hit=96.39%/98.50%`, `B=4=98.04%`, `NVMe restore=98.79%`, `peak_rss=191.73 GiB`, `comp=0, swap=0`)

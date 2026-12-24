@@ -213,6 +213,8 @@ class Workspace:
                     preserve_mtp=str(params.get("preserve_mtp", "false")).lower() == "true",
                     sensitivity_model_path=params.get("sensitivity_model_path", ""),
                     dflash2_quant=params.get("dflash2_quant", "q8"),
+                    engram_format=params.get("engram_format", "fp8"),
+                    resume=str(params.get("resume", "false")).lower() == "true",
                 )
             if op == "start":
                 raw_fwht = params.get("fwht64", None)
@@ -226,6 +228,8 @@ class Workspace:
                     sensitivity_model_path=params.get("sensitivity_model_path", ""),
                     dflash2_model_path=params.get("dflash2_model_path", ""),
                     dflash2_quant=str(params.get("dflash2_quant") or "q8"),
+                    engram_format=str(params.get("engram_format") or "fp8"),
+                    resume=bool(params.get("resume", False)),
                 )
                 return {"success": True, "task": task.to_dict()}
             if op == "cancel" and await manager.cancel_quantization(tail[0]):

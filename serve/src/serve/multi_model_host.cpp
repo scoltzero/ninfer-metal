@@ -2,6 +2,7 @@
 
 #include "nvme_kv_tier.h"
 #include "omlx_m5/artifact.h"
+#include "omlx_m5/deepseek_v41_runtime_policy.h"
 #include "omlx_m5/engine.h"
 #include "omlx_m5/materialization.h"
 #include "omlx_m5/model_config.h"
@@ -19,6 +20,7 @@
 #include <fstream>
 #include <iomanip>
 #include <iostream>
+#include <limits>
 #include <sstream>
 #include <stdexcept>
 #include <string>
@@ -233,7 +235,9 @@ double estimate_prefix_cache_weight(const std::filesystem::path &model_dir,
                                     std::uint64_t artifact_bytes) noexcept {
   const double slots = static_cast<double>(std::max<std::int32_t>(1, max_concurrency));
   const double elem_bytes =
-      (kv_dtype == "affine4_g128") ? 0.5625 : 2.0; // bf16=2B, affine4~0.5625B
+      (kv_dtype == "affine4_g128" || kv_dtype == "fp4")
+          ? 0.5625
+          : 2.0; // bf16=2B, affine4/fp4~0.5625B
 
   if (const auto cfg = try_read_model_config_json(model_dir)) {
     const std::uint32_t layers = read_positive_u32(*cfg, "num_hidden_layers");
@@ -252,7 +256,18 @@ double estimate_prefix_cache_weight(const std::filesystem::path &model_dir,
     }
     if (layers > 0U && kv_heads > 0U && head_dim > 0U) {
       std::uint32_t full_layers = layers;
-      if (const auto lt = cfg->find("layer_types");
+      if (const auto kv_src = cfg->find("kv_source_layer_ids");
+          kv_src != cfg->end() && kv_src->is_array() && !kv_src->empty()) {
+        std::unordered_set<std::int64_t> owners;
+        for (const auto &entry : *kv_src) {
+          if (entry.is_number_integer()) {
+            owners.insert(entry.get<std::int64_t>());
+          }
+        }
+        if (!owners.empty()) {
+          full_layers = static_cast<std::uint32_t>(owners.size());
+        }
+      } else if (const auto lt = cfg->find("layer_types");
           lt != cfg->end() && lt->is_array() && !lt->empty()) {
         std::uint32_t count = 0U;
         for (const auto &entry : *lt) {
@@ -997,7 +1012,46 @@ MultiModelHost::load_model(const ModelServeConfig &model_cfg,
        ple_art_bytes > 0ULL)
           ? base_art_bytes
           : resident_est_bytes;
-  (void)evict_idle_unpinned_for_target(initial_est_bytes, model_id,
+
+  std::optional<QwenModelConfig> pre_parsed_cfg;
+  dsv41::DeepSeekV41RuntimePolicy pre_dsv41_policy{};
+  {
+    std::error_code cfg_ec;
+    const auto cfg_json_path = model_dir / "config.json";
+    if (std::filesystem::is_regular_file(cfg_json_path, cfg_ec)) {
+      try {
+        pre_parsed_cfg = load_qwen_model_config(cfg_json_path);
+        if (pre_parsed_cfg->is_deepseek_v41) {
+          const std::uint64_t arbiter_budget =
+              (uma_arbiter_ != nullptr &&
+               uma_arbiter_->total_budget_bytes() > 0ULL)
+                  ? uma_arbiter_->total_budget_bytes()
+                  : detect_physical_memory_bytes();
+          pre_dsv41_policy = dsv41::DeepSeekV41RuntimePolicy::resolve(
+              *pre_parsed_cfg, arbiter_budget, model_cfg.kv_dtype,
+              resolved_ple_residency,
+              static_cast<std::uint32_t>(
+                  std::max<std::int32_t>(1, model_cfg.max_concurrency)),
+              static_cast<std::uint32_t>(
+                  std::max<std::int32_t>(1, model_cfg.max_context)),
+              model_cfg.kv_accel_mode);
+        }
+      } catch (...) {
+      }
+    }
+  }
+
+  std::uint64_t evict_target_bytes = initial_est_bytes;
+  if (pre_dsv41_policy.applicable || initial_est_bytes >= (128ULL << 30)) {
+    static_cast<void>(
+        trim_idle_caches(std::numeric_limits<std::uint64_t>::max()));
+    static_cast<void>(clear_all_hot_caches(/*include_pinned=*/false));
+    static_cast<void>(clear_all_vision_caches());
+    evict_target_bytes = initial_est_bytes +
+                         pre_dsv41_policy.engram_page_cache_reserve_bytes +
+                         (4ULL << 30);
+  }
+  (void)evict_idle_unpinned_for_target(evict_target_bytes, model_id,
                                        "lru_capacity_eviction");
 
   ModelTransitionState initial_state{
@@ -1015,7 +1069,34 @@ MultiModelHost::load_model(const ModelServeConfig &model_cfg,
   set_transition_state(initial_state);
   emit_load_progress_stderr(initial_state);
 
+  std::uint64_t sidecar_engram_reserve = 0ULL;
   try {
+    if (initial_est_bytes >= (64ULL << 30)) {
+      omlx::m5::UmaGuardTier preflight_tier = omlx::m5::UmaGuardTier::Balanced;
+      if (uma_arbiter_ != nullptr) {
+        const auto pf_snap = uma_arbiter_->snapshot();
+        if (pf_snap.host_guard_enabled) {
+          preflight_tier = pf_snap.tier;
+        }
+      }
+      const omlx::m5::HostLoadPreflightRequest pf_req{
+          .required_metal_bytes = initial_est_bytes + (4ULL << 30),
+          .engram_page_cache_reserve_bytes =
+              pre_dsv41_policy.applicable
+                  ? pre_dsv41_policy.engram_page_cache_reserve_bytes
+                  : 0ULL,
+          .is_deepseek_v41 = pre_dsv41_policy.applicable,
+          .guard_tier = preflight_tier,
+          .own_already_allocated_bytes = total_resident_memory_bytes(),
+      };
+      const auto preflight = omlx::m5::run_host_load_preflight(pf_req);
+      if (!preflight.ok) {
+        throw std::runtime_error(preflight.summary);
+      }
+      if (!preflight.summary.empty()) {
+        std::cerr << "[ninfer-serve] " << preflight.summary << '\n';
+      }
+    }
     const auto resolve_tokenizer_file = [&](const char *filename) {
       const auto primary = model_dir / filename;
       std::error_code ec;
@@ -1050,27 +1131,86 @@ MultiModelHost::load_model(const ModelServeConfig &model_cfg,
           resolution.resolved_artifact_path;
     }
 
+    // [MODEL:DeepSeek-V4.1-Flash] Apply WI6.1 UMA/KV/SharedPinned/NvmeKvTier
+    // defaults (default FP4 KV, 4 GiB prefix floor, 10 GiB elastic max,
+    // 12-16 GiB Engram mmap reserve on UmaMemoryArbiter when sidecar).
+    dsv41::DeepSeekV41RuntimePolicy dsv41_policy{};
+    {
+      std::error_code cfg_ec;
+      const auto cfg_json_path = model_dir / "config.json";
+      if (std::filesystem::is_regular_file(cfg_json_path, cfg_ec)) {
+        try {
+          const auto parsed_cfg = load_qwen_model_config(cfg_json_path);
+          if (parsed_cfg.is_deepseek_v41) {
+            const std::uint64_t arbiter_budget =
+                (uma_arbiter_ != nullptr) ? uma_arbiter_->total_budget_bytes()
+                                          : 0ULL;
+            dsv41_policy = dsv41::DeepSeekV41RuntimePolicy::resolve(
+                parsed_cfg, arbiter_budget, load_options.kv_dtype,
+                resolved_ple_residency,
+                static_cast<std::uint32_t>(
+                    std::max(1, load_options.max_concurrency)),
+                static_cast<std::uint32_t>(
+                    std::max(1, load_options.max_context)),
+                load_options.kv_accel_mode);
+            if (dsv41_policy.applicable) {
+              if (load_options.kv_dtype != "bf16" &&
+                  dsv41_policy.effective_kv_dtype == "fp4") {
+                load_options.kv_dtype = "fp4";
+              }
+              if (load_options.kvmem_disk_gb <= 0.0) {
+                load_options.kvmem_disk_gb = dsv41_policy.default_kvmem_disk_gb;
+              }
+              if (dsv41_policy.enable_nvme_kv_tier &&
+                  load_options.kv_accel_mode == KvAccelMode::off &&
+                  (!load_options.kvmem_disk_path.empty() ||
+                   !load_options.kvmem_volumes.empty())) {
+                load_options.kv_accel_mode = KvAccelMode::kvmem;
+              }
+              if (resolution.use_sidecar && uma_arbiter_ != nullptr &&
+                  dsv41_policy.engram_page_cache_reserve_bytes > 0ULL) {
+                sidecar_engram_reserve =
+                    dsv41_policy.engram_page_cache_reserve_bytes;
+                uma_arbiter_->set_engram_page_cache_reserve_bytes(
+                    uma_arbiter_->engram_page_cache_reserve_bytes() +
+                    sidecar_engram_reserve);
+              }
+            }
+          }
+        } catch (...) {
+        }
+      }
+    }
+
     const ModelScaleProfile scale_profile =
         estimate_model_scale_profile(model_dir, initial_est_bytes);
     const double prefix_cache_weight = estimate_prefix_cache_weight(
         model_dir, load_options.kv_dtype, load_options.max_concurrency,
         initial_est_bytes);
-    const double effective_prefix_cache_gb =
+    double effective_prefix_cache_gb =
         resolve_effective_prefix_cache_gb(model_cfg);
+    if (dsv41_policy.applicable && !model_cfg.prefix_cache_gb_explicit &&
+        !model_cfg.prefix_cache_gb.has_value()) {
+      effective_prefix_cache_gb = dsv41_policy.prefix_cache_gb;
+    }
     const bool auto_prefix_budget =
         !model_cfg.prefix_cache_gb_explicit &&
         !model_cfg.prefix_cache_gb.has_value() &&
         shared_prefix_cache_budget_gb_.load(std::memory_order_relaxed) <= 0.0 &&
         model_cfg.rolling_prefix_cache.value_or(false) &&
         effective_prefix_cache_gb > 0.0;
-    if (!model_cfg.prefix_cache_gb_explicit &&
-        effective_prefix_cache_gb > 0.0) {
+    if ((!model_cfg.prefix_cache_gb_explicit || dsv41_policy.applicable) &&
+        effective_prefix_cache_gb > 0.0 &&
+        !load_options.path_overrides.contains("prefix_cache_bytes")) {
       const auto bytes = static_cast<std::uint64_t>(
           effective_prefix_cache_gb * static_cast<double>(1ULL << 30));
       load_options.path_overrides["prefix_cache_bytes"] = std::to_string(bytes);
     }
-    const double effective_elastic_gb =
+    double effective_elastic_gb =
         resolve_effective_prefix_cache_elastic_max_gb(model_cfg);
+    if (dsv41_policy.applicable && !model_cfg.prefix_cache_elastic_max_gb.has_value()) {
+      effective_elastic_gb = dsv41_policy.prefix_cache_elastic_max_gb;
+    }
     if (uma_arbiter_ != nullptr && effective_prefix_cache_gb > 0.0) {
       if (effective_elastic_gb < 0.0) {
         load_options.path_overrides["prefix_cache_strict_cap"] = "0";
@@ -1119,7 +1259,8 @@ MultiModelHost::load_model(const ModelServeConfig &model_cfg,
       }
       std::cerr << pfx_log.str();
     }
-    load_options.prefix_cache_nvme_spill = model_cfg.prefix_cache_nvme_spill;
+    load_options.prefix_cache_nvme_spill =
+        model_cfg.prefix_cache_nvme_spill || dsv41_policy.enable_nvme_kv_tier;
     load_options.prefix_cache_persist_on_shutdown =
         model_cfg.prefix_cache_persist_on_shutdown;
     if (!resolution.use_sidecar) {
@@ -1251,6 +1392,7 @@ MultiModelHost::load_model(const ModelServeConfig &model_cfg,
     inst.max_context = load_options.max_context;
     inst.max_concurrency = load_options.max_concurrency;
     inst.allocated_budget_bytes = budget_bytes;
+    inst.sidecar_engram_reserve_bytes = sidecar_engram_reserve;
     inst.lora_adapter = load_options.lora_adapter;
     inst.lora_mode = load_options.lora_mode;
     inst.configured_ane_mode = effective_load_prefill_ane_mode(load_options);
@@ -1290,6 +1432,12 @@ MultiModelHost::load_model(const ModelServeConfig &model_cfg,
     });
     return added;
   } catch (const std::exception &ex) {
+    if (sidecar_engram_reserve > 0ULL && uma_arbiter_ != nullptr) {
+      const std::uint64_t cur =
+          uma_arbiter_->engram_page_cache_reserve_bytes();
+      uma_arbiter_->set_engram_page_cache_reserve_bytes(
+          cur > sidecar_engram_reserve ? (cur - sidecar_engram_reserve) : 0ULL);
+    }
     ModelTransitionState failed{
         .id = model_id,
         .api_alias = model_cfg.api_alias,
@@ -1307,6 +1455,12 @@ MultiModelHost::load_model(const ModelServeConfig &model_cfg,
     emit_load_progress_stderr(failed);
     throw;
   } catch (...) {
+    if (sidecar_engram_reserve > 0ULL && uma_arbiter_ != nullptr) {
+      const std::uint64_t cur =
+          uma_arbiter_->engram_page_cache_reserve_bytes();
+      uma_arbiter_->set_engram_page_cache_reserve_bytes(
+          cur > sidecar_engram_reserve ? (cur - sidecar_engram_reserve) : 0ULL);
+    }
     ModelTransitionState failed{
         .id = model_id,
         .api_alias = model_cfg.api_alias,
@@ -1648,8 +1802,16 @@ bool MultiModelHost::unload_model(std::string_view model_id, bool force) {
     last_scheduler_hint_.erase(victim->id);
   }
   const std::string unloaded_id = victim->id;
+  const std::uint64_t release_engram_reserve =
+      victim->sidecar_engram_reserve_bytes;
   victim.reset();
   if (uma_arbiter_ != nullptr) {
+    if (release_engram_reserve > 0ULL) {
+      const std::uint64_t cur =
+          uma_arbiter_->engram_page_cache_reserve_bytes();
+      uma_arbiter_->set_engram_page_cache_reserve_bytes(
+          cur > release_engram_reserve ? (cur - release_engram_reserve) : 0ULL);
+    }
     if (child_pid > 0) {
       uma_arbiter_->unregister_child_pid(child_pid);
     }

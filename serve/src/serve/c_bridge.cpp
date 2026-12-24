@@ -752,7 +752,44 @@ void normalize_thinking_and_effort_kwargs(
   if (eff_it == extra_kwargs.end()) {
     return;
   }
-  if (eff_it->is_null() || !eff_it->is_string()) {
+  if (eff_it->is_null()) {
+    extra_kwargs.erase("reasoning_effort");
+    return;
+  }
+  auto parse_ascii_int = [](std::string_view sv) -> std::optional<int> {
+    if (sv.empty()) {
+      return std::nullopt;
+    }
+    int val = 0;
+    const auto *beg = sv.data();
+    const auto *end = beg + sv.size();
+    const auto [ptr, ec] = std::from_chars(beg, end, val);
+    if (ec == std::errc{} && ptr == end) {
+      return val;
+    }
+    return std::nullopt;
+  };
+  if (caps.reasoning_effort.supports_numeric_range &&
+      eff_it->is_number_integer()) {
+    const std::int64_t val = eff_it->get<std::int64_t>();
+    if (val <= 0 && caps.reasoning_effort.numeric_min >= 1) {
+      extra_kwargs["enable_thinking"] = false;
+      extra_kwargs.erase("reasoning_effort");
+      return;
+    }
+    const int lo = caps.reasoning_effort.numeric_min;
+    const int hi = caps.reasoning_effort.numeric_max > lo
+                       ? caps.reasoning_effort.numeric_max
+                       : 100;
+    const int clamped =
+        static_cast<int>(std::clamp<std::int64_t>(val, lo, hi));
+    extra_kwargs["reasoning_effort"] = clamped;
+    if (out_effective_effort != nullptr) {
+      *out_effective_effort = std::to_string(clamped);
+    }
+    return;
+  }
+  if (!eff_it->is_string()) {
     extra_kwargs.erase("reasoning_effort");
     return;
   }
@@ -761,6 +798,25 @@ void normalize_thinking_and_effort_kwargs(
   if (raw.empty()) {
     extra_kwargs.erase("reasoning_effort");
     return;
+  }
+  if (caps.reasoning_effort.supports_numeric_range) {
+    if (const auto parsed = parse_ascii_int(raw); parsed.has_value()) {
+      if (*parsed <= 0 && caps.reasoning_effort.numeric_min >= 1) {
+        extra_kwargs["enable_thinking"] = false;
+        extra_kwargs.erase("reasoning_effort");
+        return;
+      }
+      const int lo = caps.reasoning_effort.numeric_min;
+      const int hi = caps.reasoning_effort.numeric_max > lo
+                         ? caps.reasoning_effort.numeric_max
+                         : 100;
+      const int clamped = std::clamp(*parsed, lo, hi);
+      extra_kwargs["reasoning_effort"] = clamped;
+      if (out_effective_effort != nullptr) {
+        *out_effective_effort = std::to_string(clamped);
+      }
+      return;
+    }
   }
   if (raw == "none" || raw == "off" || raw == "disabled") {
     extra_kwargs["enable_thinking"] = false;
@@ -1623,7 +1679,8 @@ std::string flatten_message_content_to_text(const OrderedJson &msg) {
 
 OrderedJson normalize_system_messages_for_template(
     const OrderedJson &messages,
-    std::vector<std::size_t> *cache_control_indices = nullptr) {
+    std::vector<std::size_t> *cache_control_indices = nullptr,
+    bool preserve_mid_conversation_system = false) {
   if (!messages.is_array()) {
     return messages;
   }
@@ -1635,7 +1692,8 @@ OrderedJson normalize_system_messages_for_template(
       continue;
     }
     const std::string &role = msg.at("role").get_ref<const std::string &>();
-    if (role == "developer" || (role == "system" && i > 0) ||
+    if (role == "developer" ||
+        (role == "system" && i > 0 && !preserve_mid_conversation_system) ||
         (role == "system" && system_message_has_volatile_noise(msg))) {
       needs_normalize = true;
       break;
@@ -1715,6 +1773,14 @@ OrderedJson normalize_system_messages_for_template(
             leading_system += text;
             has_leading_system = true;
           }
+        } else if (role == "system" && preserve_mid_conversation_system) {
+          flush_deferred_reminders();
+          OrderedJson kept = msg;
+          kept["content"] = text;
+          if (is_marked) {
+            tail_marked.push_back(tail.size());
+          }
+          tail.push_back(std::move(kept));
         } else if (keep) {
           std::string wrapped =
               "<system-reminder>\n" + text + "\n</system-reminder>";
@@ -1810,7 +1876,11 @@ OrderedJson repair_messages_for_template(
     }
   }
 
-  msgs = normalize_system_messages_for_template(msgs, cache_control_indices);
+  const bool preserve_mid_sys =
+      chat_template != nullptr &&
+      chat_template->metadata().preserves_mid_conversation_system;
+  msgs = normalize_system_messages_for_template(msgs, cache_control_indices,
+                                                preserve_mid_sys);
 
   bool continue_final = request_continue_final || has_partial_final;
   if (!continue_final && is_anthropic && !msgs.empty() &&
@@ -2756,8 +2826,12 @@ struct MivStreamHandle {
   std::thread push_thread;
   // Per-API-key in-flight accounting for /health `models[].clients`.
   std::unique_ptr<MivClientLease> client_lease;
+  std::optional<std::uint64_t> last_prefix_restored_tokens;
 
   void note_event(const TokenEvent &ev) noexcept {
+    if (ev.request_stats.has_value()) {
+      last_prefix_restored_tokens = ev.request_stats->prefix_restored_tokens;
+    }
     if (client_lease == nullptr) {
       return;
     }
@@ -2767,10 +2841,13 @@ struct MivStreamHandle {
       const char *reason = ev.kind == EventKind::finished  ? "finished"
                            : ev.kind == EventKind::aborted ? "aborted"
                                                            : "failed";
-      client_lease->finish(reason, ev.request_stats.has_value(),
-                           ev.request_stats.has_value()
-                               ? ev.request_stats->prefix_restored_tokens
-                               : 0U);
+      const bool has_cached =
+          ev.request_stats.has_value() || last_prefix_restored_tokens.has_value();
+      const std::uint64_t cached =
+          ev.request_stats.has_value()
+              ? ev.request_stats->prefix_restored_tokens
+              : last_prefix_restored_tokens.value_or(0ULL);
+      client_lease->finish(reason, has_cached, cached);
     }
   }
 
@@ -3917,7 +3994,7 @@ int32_t miv_bridge_list_loaded_models_metadata_json(
       const std::string &tmpl = meta.template_source;
 
       std::string tool_parser;
-      if (mt.starts_with("deepseek_v41")) {
+      if (mt.starts_with("deepseek_v41") || meta.uses_deepseek_v41_dsml) {
         tool_parser = "deepseek_v41";
       } else if (tmpl.find("｜DSML｜") != std::string::npos ||
                  tmpl.find("|DSML|") != std::string::npos) {
@@ -3976,7 +4053,7 @@ int32_t miv_bridge_list_loaded_models_metadata_json(
       }
 
       Json reasoning_parser = nullptr;
-      if (mt.starts_with("deepseek_v41")) {
+      if (mt.starts_with("deepseek_v41") || meta.uses_deepseek_v41_dsml) {
         reasoning_parser = "deepseek_v41";
       } else if (mt.starts_with("deepseek_v4")) {
         reasoning_parser = "deepseek_v4";
@@ -4216,12 +4293,20 @@ int32_t miv_bridge_render_chat_template(
     // same protocol-to-template effort mapping as the actual prompt path.
     const auto &meta = model->chat_template->metadata();
     const auto effort = kwargs.find("reasoning_effort");
-    const bool known_native_effort = effort != kwargs.end() && effort->is_string() &&
-        meta.thinking.mode == ThinkingControlMode::TemplateNative &&
-        std::find(meta.thinking.reasoning_effort.levels.begin(),
-                  meta.thinking.reasoning_effort.levels.end(),
-                  effort->get_ref<const std::string &>()) !=
-            meta.thinking.reasoning_effort.levels.end();
+    const bool known_native_effort =
+        effort != kwargs.end() &&
+        ((effort->is_string() &&
+          meta.thinking.mode == ThinkingControlMode::TemplateNative &&
+          std::find(meta.thinking.reasoning_effort.levels.begin(),
+                    meta.thinking.reasoning_effort.levels.end(),
+                    effort->get_ref<const std::string &>()) !=
+              meta.thinking.reasoning_effort.levels.end()) ||
+         (effort->is_number_integer() &&
+          meta.thinking.reasoning_effort.supports_numeric_range &&
+          effort->get<std::int64_t>() >=
+              meta.thinking.reasoning_effort.numeric_min &&
+          effort->get<std::int64_t>() <=
+              meta.thinking.reasoning_effort.numeric_max));
     if (!known_native_effort) {
       normalize_thinking_and_effort_kwargs(meta.thinking, kwargs);
     }
@@ -4958,9 +5043,6 @@ int32_t miv_bridge_record_assistant_turn(
       return MIV_BRIDGE_ERR_INVALID_ARG;
     }
     const auto im_end_id = target->tokenizer->lookup_token_id("<|im_end|>");
-    if (!im_end_id.has_value()) {
-      return MIV_BRIDGE_OK;
-    }
     std::vector<std::int32_t> turn_tokens;
     turn_tokens.reserve(
         (prompt_tokens_len - pregen_checkpoint_offset) + emitted_tokens_len + 4U);
@@ -4969,14 +5051,28 @@ int32_t miv_bridge_record_assistant_turn(
                        prompt_tokens + prompt_tokens_len);
     turn_tokens.insert(turn_tokens.end(), emitted_tokens,
                        emitted_tokens + emitted_tokens_len);
-    if (!turn_tokens.empty() && turn_tokens.back() == *im_end_id) {
-      for (const int id : target->tokenizer->encode("\n")) {
-        turn_tokens.push_back(static_cast<std::int32_t>(id));
+    if (im_end_id.has_value()) {
+      if (!turn_tokens.empty() && turn_tokens.back() == *im_end_id) {
+        for (const int id : target->tokenizer->encode("\n")) {
+          turn_tokens.push_back(static_cast<std::int32_t>(id));
+        }
+      } else {
+        for (const int id : target->tokenizer->encode("<|im_end|>\n")) {
+          turn_tokens.push_back(static_cast<std::int32_t>(id));
+        }
+      }
+    } else if (target->chat_template != nullptr &&
+               target->chat_template->metadata().uses_deepseek_v41_dsml) {
+      const auto ds_eos_id =
+          target->tokenizer->lookup_token_id("<｜end▁of▁sentence｜>");
+      if (!ds_eos_id.has_value()) {
+        return MIV_BRIDGE_OK;
+      }
+      if (turn_tokens.empty() || turn_tokens.back() != *ds_eos_id) {
+        turn_tokens.push_back(*ds_eos_id);
       }
     } else {
-      for (const int id : target->tokenizer->encode("<|im_end|>\n")) {
-        turn_tokens.push_back(static_cast<std::int32_t>(id));
-      }
+      return MIV_BRIDGE_OK;
     }
 
     OrderedJson assistant_msg = OrderedJson{

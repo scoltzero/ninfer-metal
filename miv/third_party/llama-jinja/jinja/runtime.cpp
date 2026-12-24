@@ -290,18 +290,8 @@ value object_literal::execute_impl(context& ctx) {
     return obj;
 }
 
-value binary_expression::execute_impl(context& ctx) {
-    value left_val = left->execute(ctx);
-
-    // Logical operators
-    if (op.value == "and") {
-        return left_val->as_bool() ? right->execute(ctx) : std::move(left_val);
-    } else if (op.value == "or") {
-        return left_val->as_bool() ? std::move(left_val) : right->execute(ctx);
-    }
-
-    // Equality operators
-    value right_val = right->execute(ctx);
+static value eval_binary_values(const token& op, const value& left_val, const value& right_val,
+                                context& ctx) {
     if (op.value == "==") {
         return mk_val<value_bool>(*left_val == *right_val);
     } else if (op.value == "!=") {
@@ -440,6 +430,36 @@ value binary_expression::execute_impl(context& ctx) {
 
     throw std::runtime_error("Unknown operator \"" + op.value + "\" between " + left_val->type() +
                              " and " + right_val->type());
+}
+
+value binary_expression::execute_impl(context& ctx) {
+    value left_val = left->execute(ctx);
+
+    // Logical operators
+    if (op.value == "and") {
+        return left_val->as_bool() ? right->execute(ctx) : std::move(left_val);
+    } else if (op.value == "or") {
+        return left_val->as_bool() ? std::move(left_val) : right->execute(ctx);
+    }
+
+    value right_val = right->execute(ctx);
+    return eval_binary_values(op, left_val, right_val, ctx);
+}
+
+value chained_comparison_expression::execute_impl(context& ctx) {
+    if (operands.empty() || ops.size() + 1 != operands.size()) {
+        throw std::runtime_error("Invalid chained comparison expression");
+    }
+    value cur_left = operands[0]->execute(ctx);
+    for (size_t i = 0; i < ops.size(); ++i) {
+        value cur_right = operands[i + 1]->execute(ctx);
+        value cmp       = eval_binary_values(ops[i], cur_left, cur_right, ctx);
+        if (!cmp->as_bool()) {
+            return mk_val<value_bool>(false);
+        }
+        cur_left = std::move(cur_right);
+    }
+    return mk_val<value_bool>(true);
 }
 
 static value try_builtin_func(context& ctx, const std::string& name, value& input,
@@ -944,8 +964,21 @@ value call_statement::execute_impl(context& ctx) {
     func_args args(call_ctx);
 
     for (const auto& arg_expr : call_expr->args) {
-        auto arg_val = arg_expr->execute(ctx);
-        args.push_back(arg_val);
+        if (auto* kw_spread = cast_stmt<kwarg_spread_expression>(arg_expr)) {
+            value spread_obj = kw_spread->argument->execute(ctx);
+            if (!is_val<value_object>(spread_obj)) {
+                throw std::runtime_error("Argument after ** must be a mapping, got " +
+                                         spread_obj->type());
+            }
+            for (const auto& [k, v] : spread_obj->as_ordered_object()) {
+                if (!is_val<value_string>(k)) {
+                    throw std::runtime_error("Keywords must be strings, got " + k->type());
+                }
+                args.push_back(mk_val<value_kwarg>(k->as_string().str(), v));
+            }
+        } else {
+            args.push_back(arg_expr->execute(ctx));
+        }
     }
 
     return callee_func->invoke(args);
@@ -1071,8 +1104,21 @@ value call_expression::execute_impl(context& ctx) {
     // gather arguments
     func_args args(ctx);
     for (auto& arg_stmt : this->args) {
-        auto arg_val = arg_stmt->execute(ctx);
-        args.push_back(arg_val);
+        if (auto* kw_spread = cast_stmt<kwarg_spread_expression>(arg_stmt)) {
+            value spread_obj = kw_spread->argument->execute(ctx);
+            if (!is_val<value_object>(spread_obj)) {
+                throw std::runtime_error("Argument after ** must be a mapping, got " +
+                                         spread_obj->type());
+            }
+            for (const auto& [k, v] : spread_obj->as_ordered_object()) {
+                if (!is_val<value_string>(k)) {
+                    throw std::runtime_error("Keywords must be strings, got " + k->type());
+                }
+                args.push_back(mk_val<value_kwarg>(k->as_string().str(), v));
+            }
+        } else {
+            args.push_back(arg_stmt->execute(ctx));
+        }
     }
     // execute callee
     value callee_val = callee->execute(ctx);

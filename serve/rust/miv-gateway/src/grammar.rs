@@ -687,6 +687,26 @@ pub fn build_tool_choice_constraint(
     }
 
     match tool_parser {
+        Some("deepseek_v41") => {
+            let invoke_alts: Vec<String> = allowed
+                .iter()
+                .map(|t| lark_quote(&format!("<｜DSML｜ invoke name=\"{}\">", t.name)))
+                .collect();
+            let lark = format!(
+                "start: WS calls_block WS\n\
+                 calls_block: \"<｜DSML｜ calls>\" WS invoke_call+ \"</｜DSML｜ calls>\"\n\
+                 invoke_call: invoke_open WS param* \"</｜DSML｜ invoke>\" WS\n\
+                 invoke_open: {}\n\
+                 param: param_open param_val WS\n\
+                 param_open: \"<｜DSML｜ parameter name=\\\"\" PARAM_NAME \"\\\" \" param_bool\n\
+                 param_bool: \"string=\\\"true\\\">\" | \"string=\\\"false\\\">\"\n\
+                 param_val[suffix=\"</｜DSML｜ parameter>\", lazy]: /.*/s\n\
+                 PARAM_NAME: /[A-Za-z0-9_.\\-]+/\n\
+                 WS: /[ \\t\\r\\n]*/\n",
+                invoke_alts.join(" | ")
+            );
+            Some(Constraint::EbnfGrammar(lark))
+        }
         Some("qwen3_coder") => {
             let fn_alts: Vec<String> = allowed
                 .iter()
@@ -762,7 +782,12 @@ mod tests {
         build_parser_factory_from_token_bytes(words, vocab_size, eos_id).expect("factory")
     }
 
-    fn accepts_text(factory: &ParserFactory, constraint: &Constraint, text: &str) -> bool {
+    fn accepts_text_eos(
+        factory: &ParserFactory,
+        eos_id: u32,
+        constraint: &Constraint,
+        text: &str,
+    ) -> bool {
         let Ok(mut matcher) = new_sglang_constraint_matcher(factory, constraint) else {
             return false;
         };
@@ -783,7 +808,19 @@ mod tests {
         }
         matcher
             .compute_mask()
-            .is_ok_and(|vob| vob.is_allowed(128))
+            .is_ok_and(|vob| vob.is_allowed(eos_id))
+    }
+
+    fn accepts_text(factory: &ParserFactory, constraint: &Constraint, text: &str) -> bool {
+        accepts_text_eos(factory, 128, constraint, text)
+    }
+
+    fn utf8_test_factory() -> ParserFactory {
+        let mut words: Vec<Vec<u8>> = (0u8..=255u8).map(|b| vec![b]).collect();
+        let eos_id = words.len() as u32;
+        words.push("<｜end▁of▁sentence｜>".as_bytes().to_vec());
+        let vocab_size = words.len() as u32;
+        build_parser_factory_from_token_bytes(words, vocab_size, eos_id).expect("utf8 factory")
     }
 
     #[test]
@@ -835,6 +872,31 @@ mod tests {
         });
         assert!(build_tool_choice_constraint(MESSAGES_PATH, &anth_any, Some("qwen25")).is_some());
         assert!(build_tool_choice_constraint(CHAT_PATH, &body_req, Some("mistral")).is_none());
+
+        let utf8_factory = utf8_test_factory();
+        let dsv41_c = build_tool_choice_constraint(CHAT_PATH, &body_req, Some("deepseek_v41"))
+            .expect("deepseek_v41 constraint");
+        assert!(accepts_text_eos(
+            &utf8_factory,
+            256,
+            &dsv41_c,
+            "<｜DSML｜ calls>\n\
+             <｜DSML｜ invoke name=\"write_file\">\n\
+             <｜DSML｜ parameter name=\"code\" string=\"true\">print(1)</｜DSML｜ parameter>\n\
+             </｜DSML｜ invoke>\n\
+             </｜DSML｜ calls>"
+        ));
+        assert!(!accepts_text_eos(&utf8_factory, 256, &dsv41_c, "Plain answer without tool"));
+        assert!(!accepts_text_eos(
+            &utf8_factory,
+            256,
+            &dsv41_c,
+            "<｜DSML｜ calls>\n\
+             <｜DSML｜ invoke name=\"read_file\">\n\
+             <｜DSML｜ parameter name=\"path\" string=\"true\">/tmp/a</｜DSML｜ parameter>\n\
+             </｜DSML｜ invoke>\n\
+             </｜DSML｜ calls>"
+        ));
     }
 
     #[test]

@@ -640,6 +640,140 @@ void test_bundled_companions_and_q3_pretiled() {
   std::filesystem::remove_all(dir);
 }
 
+void test_deepseek_v41_config_and_mivt_topology_isolation() {
+  using namespace omlx::m5;
+  const auto dir = std::filesystem::temp_directory_path() /
+                   ("omlx-m5-b4-dsv41-" + std::to_string(::getpid()));
+  std::filesystem::remove_all(dir);
+  std::filesystem::create_directories(dir);
+  struct Cleanup {
+    std::filesystem::path d;
+    ~Cleanup() { std::filesystem::remove_all(d); }
+  } cleanup{dir};
+
+  std::ostringstream cfg_json;
+  cfg_json << R"({
+    "model_type": "deepseek_v41",
+    "quantization_config": {
+      "quant_method": "fp8",
+      "activation_scheme": "dynamic",
+      "weight_block_size": [32, 32],
+      "scale_fmt": "ue8m0",
+      "expert_dtype": "fp4"
+    },
+    "text_config": {
+      "model_type": "deepseek_v41_text",
+      "hidden_size": 5120,
+      "num_hidden_layers": 40,
+      "moe_intermediate_size": 2304,
+      "vocab_size": 129280,
+      "num_attention_heads": 64,
+      "num_key_value_heads": 1,
+      "head_dim": 512,
+      "qk_rope_head_dim": 64,
+      "q_lora_rank": 1280,
+      "o_lora_rank": 1024,
+      "o_groups": 8,
+      "swiglu_limit": 7.0,
+      "sliding_window": 4096,
+      "n_routed_experts": 384,
+      "num_experts_per_tok": 6,
+      "moe_topk_method": "noaux_tc",
+      "hc_mult": 4,
+      "hc_sinkhorn_iters": 20,
+      "hc_eps": 1e-6,
+      "compress_ratios": [1,2,4,1,2,4,1,2,4,1,2,4,1,2,4,1,2,4,1,2,1,2,4,1,2,4,1,2,4,1,2,4,1,2,4,1,2,4,1,2,1,2,4],
+      "compress_rope_theta": 10000.0,
+      "kv_source_layer_ids": [2, 8, 14, 20],
+      "index_source_layer_ids": [2, 8, 14, 20, 24, 28, 32, 36],
+      "index_n_heads": 32,
+      "index_head_dim": 128,
+      "index_topk": 2048,
+      "candidate_source_layer_id": 14,
+      "candidate_topk_blocks": 64,
+      "candidate_block_size": 64,
+      "engram_layer_ids": [1, 14],
+      "engram_num_embeddings": [384006168, 384016682],
+      "engram_max_ngram_size": 3,
+      "engram_vocab_size": 129280,
+      "engram_n_heads": 8,
+      "engram_head_dim": 128,
+      "engram_pad_token_id": 0,
+      "engram_compressed_vocab_size": 128000,
+      "num_nextn_predict_layers": 3,
+      "dspark_block_size": 8,
+      "dspark_noise_token_id": 129200,
+      "dspark_target_layer_ids": [1, 14, 39],
+      "dspark_markov_rank": 256,
+      "dspark_n_routed_experts": 128,
+      "dspark_num_experts_per_tok": 4,
+      "max_position_embeddings": 262144,
+      "rope_theta": 1000000.0,
+      "rope_scaling": {
+        "type": "yarn",
+        "factor": 8.0,
+        "beta_fast": 32.0,
+        "beta_slow": 1.0,
+        "original_max_position_embeddings": 4096
+      }
+    },
+    "vision_config": {
+      "hidden_size": 1024,
+      "intermediate_size": 2816,
+      "num_hidden_layers": 32,
+      "num_attention_heads": 16,
+      "patch_size": 14,
+      "downsample_ratio": 3,
+      "max_image_tokens": 1024,
+      "min_pixels": 295936,
+      "out_hidden_size": 5120
+    },
+    "image_token_id": 129100,
+    "vision_start_token_id": 129101,
+    "vision_end_token_id": 129102
+  })";
+  const auto cfg_path = dir / "config.json";
+  {
+    std::ofstream out(cfg_path);
+    out << cfg_json.str();
+  }
+  const auto cfg = load_qwen_model_config(cfg_path);
+  expect(cfg.is_deepseek_v41 && !cfg.is_qwen4_exp && !cfg.is_mla,
+         "DeepSeek-V4.1 flags must stay mutually isolated from Qwen4/V3-MLA");
+  expect(cfg.head_dim == 512 && cfg.num_experts == 384 &&
+             cfg.num_experts_per_token == 6 && cfg.o_lora_rank == 1024 &&
+             cfg.o_groups == 8 && cfg.hc_mult == 4 &&
+             cfg.compress_ratios.size() == 43U &&
+             cfg.engram_num_embeddings.size() == 2U &&
+             cfg.engram_num_embeddings[0] == 384006168LL &&
+             cfg.engram_num_embeddings[1] == 384016682LL &&
+             cfg.vision_config.depth == 32 &&
+             cfg.vision_config.num_heads == 16 &&
+             cfg.vision_config.downsample_ratio == 3 &&
+             cfg.vision_config.max_image_tokens == 1024 &&
+             cfg.official_scale_fmt == "ue8m0" &&
+             cfg.official_expert_dtype == "fp4",
+         "DeepSeek-V4.1 parsed config fields mismatch");
+
+  expect(to_string(QwenQuantProfile::mivt) == "mivt",
+         "QwenQuantProfile::mivt to_string mismatch");
+
+  // Signature isolation check: Qwen descriptor signature is unaffected by DeepSeek-V4.1 support,
+  // and setting is_deepseek_v41 + topology_family produces a distinct topology profile catalog.
+  auto qwen_desc = topology(true);
+  const auto cat_qwen_1 = compile_topology_profiles(qwen_desc);
+  auto dsv41_desc = qwen_desc;
+  dsv41_desc.quant_profile = QwenQuantProfile::mivt;
+  dsv41_desc.is_deepseek_v41 = true;
+  dsv41_desc.topology_family = "deepseek_v41_ced_moe384_engram_v1";
+  dsv41_desc.hc_count = 4U;
+  const auto cat_dsv41 = compile_topology_profiles(dsv41_desc);
+  expect(cat_qwen_1.topology().signature != cat_dsv41.topology().signature &&
+             cat_dsv41.stats().finite &&
+             cat_dsv41.profile(0).key.quant_profile == QwenQuantProfile::mivt,
+         "DeepSeek-V4.1 MIVT topology isolation/profile mismatch");
+}
+
 } // namespace
 
 int main() {
@@ -648,6 +782,7 @@ int main() {
     test_selection_and_fallback();
     test_moe_and_bounded_input();
     test_bundled_companions_and_q3_pretiled();
+    test_deepseek_v41_config_and_mivt_topology_isolation();
     std::cout << "B4.2 exact topology profile tests passed\n";
     return 0;
   } catch (const std::exception &error) {

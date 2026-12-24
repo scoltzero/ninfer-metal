@@ -584,11 +584,17 @@ void EngineRouter::dispatch_event(TokenEvent event) {
                 .kind = EventKind::tokens,
             });
           }
-          state->events.push_back(TokenEvent{
+          TokenEvent fin_ev{
               .request_id = event.request_id,
               .kind = EventKind::finished,
               .finish_reason = "stop",
-          });
+          };
+          if (state->prefix_restored_tokens.has_value()) {
+            fin_ev.request_stats = RequestStats{
+                .prefix_restored_tokens = *state->prefix_restored_tokens,
+            };
+          }
+          state->events.push_back(std::move(fin_ev));
           state->local_stopped = true;
           state->closed = true;
           if (!state->metric_finalized) {

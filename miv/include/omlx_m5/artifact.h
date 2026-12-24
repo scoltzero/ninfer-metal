@@ -28,9 +28,12 @@ inline constexpr std::uint64_t kPayloadAlignment = 16384;
 inline constexpr std::uint64_t kLegacyPayloadAlignment = 4096;
 inline constexpr std::uint32_t kArtifactFlagFwht64 = 0x00000001U;
 inline constexpr std::uint32_t kArtifactFlagNaxLaneV2 = 0x00000002U;
+// [MODEL:DeepSeek-V4.1-Flash] Flags for MIVT Trellis and Row-Interleaved Engram.
+inline constexpr std::uint32_t kArtifactFlagMivtTrellis = 0x00000004U;
 inline constexpr std::uint32_t kArtifactFlagEngramRowInterleaved = 0x00000008U;
 inline constexpr std::uint32_t kArtifactValidFlagsMask =
-    kArtifactFlagFwht64 | kArtifactFlagNaxLaneV2 | kArtifactFlagEngramRowInterleaved;
+    kArtifactFlagFwht64 | kArtifactFlagNaxLaneV2 | kArtifactFlagMivtTrellis |
+    kArtifactFlagEngramRowInterleaved;
 
 [[nodiscard]] constexpr bool is_mivfp4_format(std::string_view format) noexcept {
   return format == "mivfp4_e2m1_g64_s16_v1" ||
@@ -42,6 +45,18 @@ is_mivfp4_nax_v2_layout(std::string_view layout) noexcept {
   return layout == "mivfp4_nax_lane_g64_v2" ||
          layout == "mivfp4_expert_nax_lane_g64_v2" ||
          layout == "mivfp4_expert_gate_up_colocated_g64_v1";
+}
+
+// [MODEL:DeepSeek-V4.1-Flash] MIVT SyAv trellis and row-interleaved Engram.
+[[nodiscard]] constexpr bool is_mivt_format(std::string_view format) noexcept {
+  return format == "mivt_syav_t2_v1" || format == "mivt_syav_t2p5_v1" ||
+         format == "mivt_syav_t3_v1";
+}
+
+[[nodiscard]] constexpr bool
+is_engram_row_format(std::string_view format) noexcept {
+  return format == "engram_fp8_e4m3_ue8m0_row_v1" ||
+         format == "engram_affine_q6_g64_row_v1";
 }
 
 struct ArtifactPlane {
@@ -70,6 +85,21 @@ struct ArtifactObject {
 
   [[nodiscard]] bool has_fwht64() const noexcept {
     return input_transform == "fwht64";
+  }
+
+  // [MODEL:DeepSeek-V4.1-Flash] MIVT orthogonal RHT-64 / RHT-256 transform helpers.
+  [[nodiscard]] bool has_rht() const noexcept {
+    return input_transform == "rht64" || input_transform == "rht256";
+  }
+
+  [[nodiscard]] std::uint64_t rht_block_size() const noexcept {
+    if (input_transform == "rht256") {
+      return 256ULL;
+    }
+    if (input_transform == "rht64") {
+      return 64ULL;
+    }
+    return 0ULL;
   }
 };
 
@@ -143,8 +173,12 @@ public:
   // The caller owns the duplicated descriptor. It refers to the validated
   // inode.
   [[nodiscard]] int duplicate_file_descriptor() const;
+  [[nodiscard]] int open_nocache_descriptor() const;
   void read_plane_chunk(const ArtifactPlane &plane, std::uint64_t offset,
                         std::span<std::byte> out) const;
+  void read_plane_chunk_from_fd(int fd, const ArtifactPlane &plane,
+                                std::uint64_t offset,
+                                std::span<std::byte> out) const;
   [[nodiscard]] const std::vector<ArtifactObject> &objects() const;
   [[nodiscard]] const std::vector<ArtifactBinding> &bindings() const;
   [[nodiscard]] const ArtifactObject &object(std::uint32_t id) const;

@@ -660,6 +660,8 @@ class OQManager:
         preserve_mtp: bool = False,
         sensitivity_model_path: str = "",
         dflash2_quant: str = "q8",
+        engram_format: str = "fp8",
+        resume: bool = False,
     ) -> dict:
         return self._mivfp4_mgr().estimate(
             model_path=model_path,
@@ -668,6 +670,8 @@ class OQManager:
             preserve_mtp=preserve_mtp,
             sensitivity_model_path=sensitivity_model_path,
             dflash2_quant=dflash2_quant,
+            engram_format=engram_format,
+            resume=resume,
         )
 
     async def start_mivfp4_quantization(
@@ -680,6 +684,8 @@ class OQManager:
         sensitivity_model_path: str = "",
         dflash2_model_path: str = "",
         dflash2_quant: str = "q8",
+        engram_format: str = "fp8",
+        resume: bool = False,
     ) -> QuantTask:
         return await self._mivfp4_mgr().start_job(
             model_path=model_path,
@@ -690,6 +696,8 @@ class OQManager:
             sensitivity_model_path=sensitivity_model_path,
             dflash2_model_path=dflash2_model_path,
             dflash2_quant=dflash2_quant,
+            engram_format=engram_format,
+            resume=resume,
         )
 
     @property

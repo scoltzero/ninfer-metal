@@ -53,6 +53,9 @@ SHIPPED_TOOLS = (
     "m5_artifact.py",
     "m5_mivfp4_quantize.py",
     "m5_mivfp4_metal.py",
+    "m5_mivt_quantize.py",
+    "m5_mivt_metal.py",
+    "export_dsv41_engram_hash_table.py",
     "m5_hw_trace_stats.py",
     "download_b0_models.py",
 )
@@ -78,6 +81,14 @@ REQUIRED_NAX_METALLIBS = (
     "omlx_m5_attention_minference.metallib",
     "omlx_m5_cache_blend.metallib",
     "omlx_m5_ane_pack_unpack.metallib",
+    "omlx_m5_deepseek_v41_backend.metallib",
+    "omlx_m5_deepseek_v41_engram.metallib",
+    "omlx_m5_deepseek_v41_hc.metallib",
+    "omlx_m5_deepseek_v41_mla_csa2.metallib",
+    "omlx_m5_deepseek_v41_moe_gate.metallib",
+    "omlx_m5_mivt_moe_decode.metallib",
+    "omlx_m5_mivt_verify_nax.metallib",
+    "omlx_m5_mivt_wxa8_nax.metallib",
 )
 
 FORBIDDEN_DYLIB_PREFIXES = (
@@ -96,6 +107,7 @@ PROVIDER_SUPPORTED_TOPOLOGIES = [
     "pure_gqa_swiglu",
     "deepseek_mla_moe",
     "deepseek_mla_dense",
+    "deepseek_v41_ced_moe384_engram_v1",
 ]
 
 PROVIDER_SUPPORTED_MODEL_TYPES = [
@@ -111,6 +123,8 @@ PROVIDER_SUPPORTED_MODEL_TYPES = [
     "qwen3_6_moe",
     "qwen3_8",
     "qwen3_8_moe",
+    "deepseek_v41",
+    "deepseek_v4",
 ]
 
 PROVIDER_SUPPORTED_DRAFT_ARCHITECTURES = ["DFlash2DraftModel"]
@@ -167,6 +181,7 @@ PROVIDER_ARTIFACT_EXTENSIONS = [".miv", ".omlxm5"]
 PROVIDER_CONVERTER = {
     "entrypoint": "tools/m5_artifact.py",
     "encoder_entrypoint": "tools/m5_mivfp4_quantize.py",
+    "mivt_encoder_entrypoint": "tools/m5_mivt_quantize.py",
     "subcommand": "convert",
     "transcode_subcommand": "transcode-mivfp4",
     "output_filename": "model.miv",
@@ -178,6 +193,7 @@ PROVIDER_CONVERTER = {
         "mxfp4-pack-quantized",
         "mivfp4",
         "mivfp4e",
+        "mivt25e",
         "transcode-mivfp4",
     ],
     "supported_dflash2_quant_modes": ["q8", "mivfp4", "bf16"],

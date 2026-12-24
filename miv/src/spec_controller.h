@@ -141,6 +141,11 @@ struct SpecControllerConfig {
   // [MODEL:Qwen3.8-Flash-Next] Distinguishes DFlash2 from embedded 1L MTP.
   bool draft_is_dflash2 = false;
   bool draft_narrow_vocab = false;
+  // [MODEL:DeepSeek-V4.1] DSpark 3L MTP dynamic K in {3, 4, 5}.
+  bool is_deepseek_v41_dspark = false;
+  // [MODEL:DeepSeek-V4.1] S6-B deterministic ConfidenceCut threshold.
+  double dsv41_confidence_threshold = 0.60;
+  bool dsv41_use_confidence_cut = true;
 };
 
 struct SpecSlotQuery {
@@ -420,6 +425,7 @@ public:
   static constexpr double kQwen4_35bS9HighTempPrior = 0.65;
   static constexpr std::uint32_t kQwen4_35bAntiLockProbeInterval = 24U;
   static constexpr double kQwen4_35bSmoothAlpha = 0.06;
+  static constexpr double kDsv41SmoothAlpha = 0.18;
   // [MODEL:Qwen3.8-Flash-Next] Stage 5C Phase B.3 post-NAX-HC DFlash2 calibration on M5 Ultra (80c):
   // - Live verify_profiles 20K B=1 GPU curve at M={0,1..8}:
   //   {1.000, 1.000, 1.318, 1.430, 1.590, 1.740, 1.862, 1.981, 2.099} (8.014..16.819 ms).
@@ -445,7 +451,16 @@ public:
   explicit AdaptiveSpecController(const SpecControllerConfig &cfg = {})
       : cfg_(cfg), slots_(std::max<std::size_t>(1, cfg.max_slots)) {
     const bool is_moe = cfg_.num_experts > 0 && cfg_.experts_per_token > 0;
-    if (cfg_.is_qwen4_exp) {
+    if (cfg_.is_deepseek_v41_dspark) {
+      ema_ar_base_ms_ = 16.5;
+      ema_draft_base_ms_ = 2.6;
+      ema_draft_tok_ms_ = 0.08;
+      ema_commit_ms_ = 0.45;
+      dsv41_verify_ema_ms_ = {17.2, 17.2, 24.0, 27.2, 30.4,
+                              33.6, 36.8, 40.0, 43.2};
+      dsv41_verify_observed_.fill(false);
+      dsv41_any_verify_observed_ = false;
+    } else if (cfg_.is_qwen4_exp) {
       if (cfg_.hidden_size <= 2048U) {
         // [MODEL:Qwen4-35B-A3B] Post-Stage-5/6B calibrated M5 Ultra 16K priors for
         // h=2048, E=256 (35B-A3B): Pure AR ~5.15 ms, BF16 DFlash2 host round
@@ -790,6 +805,76 @@ public:
     // (gpu_cores <= 20), tighten to B <= 2 so B >= 3 uses bandwidth-aware gating.
     const bool small_fixture = cfg_.hidden_size < 512;
     const bool is_moe = cfg_.num_experts > 0 && cfg_.experts_per_token > 0;
+
+    // [MODEL:DeepSeek-V4.1] S3-C DSpark 3L MTP dynamic K in {3, 4, 5} (M in {4, 5, 6}).
+    // Never gates to K=0; uses smooth survival + measured verify_ema[M] + 2% hysteresis
+    // + +1 probe every 12 rounds when tail survival >= 0.50.
+    if (cfg_.is_deepseek_v41_dspark && cfg_.mode == SpecSearchMode::Auto &&
+        queries.size() == 1U) {
+      const auto &q = queries[0];
+      const std::uint32_t limit = std::min<std::uint32_t>(q.max_k, 5U);
+      if (limit <= 3U) {
+        out[0].k = limit;
+        return out;
+      }
+      auto &st = slots_[std::min(q.slot, slots_.size() - 1U)];
+      if (st.observed_rounds == 0U && !st.temp_seeded && q.temperature >= 0.0F) {
+        const double prior = (q.temperature <= 0.25F)
+                                 ? 0.90
+                                 : ((q.temperature >= 0.50F) ? 0.65 : 0.75);
+        seed_survival_prior(st, prior);
+        st.temp_seeded = true;
+      }
+      const std::uint32_t warm_rounds =
+          std::min<std::uint32_t>(cfg_.warmup_rounds, 2U);
+      if (st.observed_rounds < warm_rounds) {
+        const std::uint32_t warm_k =
+            (q.temperature >= 0.50F) ? std::min<std::uint32_t>(limit, 4U) : limit;
+        st.last_b1_k = warm_k;
+        st.rounds_below_max_k = 0U;
+        out[0].k = warm_k;
+        return out;
+      }
+      auto goodput_for_k = [&](std::uint32_t k) -> double {
+        const double e_toks = expected_tokens_smooth(q.slot, k);
+        const double draft_ms =
+            ema_draft_base_ms_ + ema_draft_tok_ms_ * double(k);
+        const std::size_t m_idx =
+            std::min<std::size_t>(k + 1U, dsv41_verify_ema_ms_.size() - 1U);
+        const double ver_ms = dsv41_verify_ema_ms_[m_idx];
+        const double tot_ms = std::max(0.05, draft_ms + ver_ms + ema_commit_ms_);
+        return e_toks / tot_ms;
+      };
+      const std::uint32_t last_k =
+          std::clamp<std::uint32_t>(st.last_b1_k, 3U, limit);
+      const double last_gp = goodput_for_k(last_k);
+      std::uint32_t best_k = last_k;
+      double best_gp = last_gp;
+      for (std::uint32_t cand : {3U, 4U, 5U}) {
+        if (cand > limit) continue;
+        const double gp = goodput_for_k(cand);
+        if (gp > best_gp) {
+          best_gp = gp;
+          best_k = cand;
+        }
+      }
+      std::uint32_t chosen =
+          (best_k != last_k && best_gp > last_gp * 1.02) ? best_k : last_k;
+      if (chosen < limit) {
+        ++st.rounds_below_max_k;
+        if (st.rounds_below_max_k >= 12U &&
+            st.smooth_survival[chosen - 1U] >= 0.50) {
+          chosen += 1U;
+          st.rounds_below_max_k = 0U;
+          out[0].probe = true;
+        }
+      } else {
+        st.rounds_below_max_k = 0U;
+      }
+      st.last_b1_k = chosen;
+      out[0].k = chosen;
+      return out;
+    }
 
     // [MODEL:Qwen4-35B-A3B] Stage 5 Work Item 3: B=1 dynamic draft depth
     // K in {3, 4, 5, 7} (exact verify ICB buckets M in {4, 5, 6, 8}; never K=6
@@ -1497,13 +1582,17 @@ public:
       // [MODEL:Qwen3.8-Flash-Next] Enabled for B=1 DFlash2 dynamic K as well.
       // [MODEL:Qwen3.8-27B] Enabled up to kMaxExtendedDepth=15 for K in {7,11,15}.
       const bool dflash_dyn =
-          is_qwen4_35b_a3b() || is_qwen38_flash_next_dflash2() || q27b_dyn;
+          is_qwen4_35b_a3b() || is_qwen38_flash_next_dflash2() || q27b_dyn ||
+          cfg_.is_deepseek_v41_dspark;
       if (dflash_dyn) {
+        const double smooth_alpha = cfg_.is_deepseek_v41_dspark
+                                        ? kDsv41SmoothAlpha
+                                        : kQwen4_35bSmoothAlpha;
         for (std::size_t j = 0; j < observed_positions; ++j) {
           const double hit = (accepted_proposals >= j + 1U) ? 1.0 : 0.0;
           st.smooth_survival[j] =
-              (1.0 - kQwen4_35bSmoothAlpha) * st.smooth_survival[j] +
-              kQwen4_35bSmoothAlpha * hit;
+              (1.0 - smooth_alpha) * st.smooth_survival[j] +
+              smooth_alpha * hit;
           if (j > 0 && st.smooth_survival[j] > st.smooth_survival[j - 1]) {
             st.smooth_survival[j] = st.smooth_survival[j - 1];
           }
@@ -1517,8 +1606,8 @@ public:
             const double proj = st.smooth_survival[j - 1U] * r_tail;
             st.smooth_survival[j] = std::min(
                 st.smooth_survival[j - 1U],
-                (1.0 - kQwen4_35bSmoothAlpha) * st.smooth_survival[j] +
-                    kQwen4_35bSmoothAlpha * proj);
+                (1.0 - smooth_alpha) * st.smooth_survival[j] +
+                    smooth_alpha * proj);
           }
         }
       }
@@ -1534,7 +1623,8 @@ public:
       const double adv_floor = is_qwen38_flash_next_dflash2()
                                    ? kFlashNextDflashAdversarialPos0Floor
                                    : kQwen4_35bAdversarialPos0Floor;
-      if (dflash_dyn && st.in_gated_backoff && accepted_proposals >= 1U) {
+      if (!cfg_.is_deepseek_v41_dspark && dflash_dyn && st.in_gated_backoff &&
+          accepted_proposals >= 1U) {
         st.survival[0] = std::max(st.survival[0], adv_floor + 0.02);
         if (accepted_proposals >= 2U) {
           st.survival[1] = std::max(st.survival[1], 0.18);
@@ -1547,6 +1637,25 @@ public:
     const std::uint32_t eff_m =
         batch_total_m > 0 ? batch_total_m : (depth_k + 1u);
     if (verify_ms > 0.01 && std::isfinite(verify_ms)) {
+      if (cfg_.is_deepseek_v41_dspark) {
+        const std::uint32_t m_clamped = std::clamp<std::uint32_t>(eff_m, 1U, 6U);
+        if (!dsv41_any_verify_observed_) {
+          const double ref_mult = std::max(0.1, dsv41_verify_cost_mult(m_clamped));
+          for (std::uint32_t mp = 1U; mp <= 6U; ++mp) {
+            dsv41_verify_ema_ms_[mp] = std::max(
+                0.05, verify_ms * (dsv41_verify_cost_mult(mp) / ref_mult));
+          }
+          dsv41_verify_ema_ms_[0] = dsv41_verify_ema_ms_[1];
+          dsv41_any_verify_observed_ = true;
+          dsv41_verify_observed_[m_clamped] = true;
+        } else if (!dsv41_verify_observed_[m_clamped]) {
+          dsv41_verify_ema_ms_[m_clamped] = verify_ms;
+          dsv41_verify_observed_[m_clamped] = true;
+        } else {
+          dsv41_verify_ema_ms_[m_clamped] =
+              0.75 * dsv41_verify_ema_ms_[m_clamped] + 0.25 * verify_ms;
+        }
+      }
       const double cost_mult = verify_cost_multiplier(eff_m, active_slots);
       const double implied_ar = verify_ms / std::max(1.0, cost_mult);
       ema_ar_base_ms_ = 0.80 * ema_ar_base_ms_ + 0.20 * implied_ar;
@@ -1617,7 +1726,211 @@ public:
     return std::max(0.05, draft_ms + verify_ms + commit_ms);
   }
 
+  [[nodiscard]] double dsv41_verify_ema_ms(std::uint32_t m) const noexcept {
+    return dsv41_verify_ema_ms_[std::min<std::size_t>(m, 8U)];
+  }
+
+  // [MODEL:DeepSeek-V4.1] S6-B cost-aware ConfidenceCut: combines exact draft
+  // top-1 softmax cumulative reach with calibrated EMA acceptance and measured
+  // verify_ms(M) to maximize E[tokens] / (draft_ms + verify_ms(M)), while
+  // cutting decisively on low-confidence tails so wasted expert reads drop.
+  // Reads zero wall clock during selection (uses only observed round EMAs and
+  // draft softmax confidences).
+  [[nodiscard]] std::uint32_t choose_dsv41_confidence_depth(
+      std::size_t slot_idx, std::span<const float> conf_probs,
+      std::uint32_t max_k) const noexcept {
+    const std::uint32_t cap = std::max<std::uint32_t>(1U, max_k);
+    const auto &st = slots_[std::min(slot_idx, slots_.size() - 1U)];
+    if (conf_probs.empty()) {
+      return std::clamp<std::uint32_t>(st.dsv41_acc_depth, 1U, cap);
+    }
+    const std::uint32_t n = std::min<std::uint32_t>(
+        {static_cast<std::uint32_t>(conf_probs.size()), cap, 8U});
+    const double hard_reach_floor =
+        std::clamp(cfg_.dsv41_confidence_threshold * 0.70, 0.25, 0.65);
+    const double step_floor =
+        std::clamp(cfg_.dsv41_confidence_threshold * 0.93, 0.45, 0.75);
+    double reach = 1.0;
+    std::uint32_t best_k = 1U;
+    double best_goodput = 0.0;
+    for (std::uint32_t i = 0U; i < n; ++i) {
+      const float pf = conf_probs[i];
+      if (!std::isfinite(pf) || pf <= 0.0F) {
+        break;
+      }
+      const double p_step = static_cast<double>(std::min(1.0F, pf));
+      reach *= p_step;
+      if (i > 0U && (p_step < step_floor || reach < hard_reach_floor)) {
+        break;
+      }
+      const std::uint32_t k = i + 1U;
+      double expected_toks = 1.0;
+      double r_acc = 1.0;
+      for (std::uint32_t j = 0U; j < k; ++j) {
+        const double pj =
+            static_cast<double>(std::clamp(conf_probs[j], 0.0F, 1.0F));
+        r_acc *= pj;
+        const double s_j = std::clamp(
+            0.90 * r_acc * st.dsv41_conf_calib_ema +
+                0.10 * st.dsv41_pos_accept_ema[j],
+            0.0, 1.0);
+        expected_toks += s_j;
+      }
+      const double cost_ms = std::max(
+          0.1, st.dsv41_draft_ema_ms + dsv41_verify_ema_ms(k + 1U));
+      const double goodput = expected_toks / cost_ms;
+      if (k == 1U || goodput > best_goodput * 1.005) {
+        best_goodput = goodput;
+        best_k = k;
+      }
+    }
+    return best_k;
+  }
+
+  [[nodiscard]] std::uint32_t choose_dsv41_confidence_depth(
+      std::span<const float> conf_probs, std::uint32_t max_k) const noexcept {
+    return choose_dsv41_confidence_depth(0U, conf_probs, max_k);
+  }
+
+  // [MODEL:DeepSeek-V4.1] S6-B deterministic ContextCopy vs DSpark arbitration
+  // comparing expected tokens/ms using the measured verify_ms(M) curve.
+  [[nodiscard]] bool allow_dsv41_context_copy(
+      std::size_t slot_idx, std::uint32_t copy_len, std::uint32_t match_len,
+      std::uint32_t required_block) const noexcept {
+    if (required_block == 0U || copy_len < required_block) {
+      return false;
+    }
+    const auto &st = slots_[std::min(slot_idx, slots_.size() - 1U)];
+    if (st.dsv41_cc_cooldown > 0U) {
+      return false;
+    }
+    if (st.dsv41_cc_rounds < 2U || match_len >= 24U) {
+      return true;
+    }
+    const double eff_len = static_cast<double>(std::min<std::uint32_t>(copy_len, 7U));
+    const double cc_toks = 1.0 + eff_len * st.dsv41_cc_accept_ema;
+    const double cc_gp = cc_toks / std::max(0.1, 0.02 + dsv41_verify_ema_ms(copy_len + 1U));
+    const double ds_k = static_cast<double>(std::clamp<std::uint32_t>(st.dsv41_acc_depth, 1U, 5U));
+    const double ds_toks = 1.0 + ds_k * st.dsv41_dspark_accept_ema;
+    const double ds_gp = ds_toks / std::max(0.1, st.dsv41_draft_ema_ms +
+                                                      dsv41_verify_ema_ms(static_cast<std::uint32_t>(ds_k) + 1U));
+    return cc_gp >= ds_gp * 0.92;
+  }
+
+  // [MODEL:DeepSeek-V4.1] S6-B round feedback (updates EMA curves for cost-aware K).
+  void observe_dsv41_hybrid_round(
+      std::size_t slot_idx, bool used_context_copy, std::uint32_t drafted,
+      std::uint32_t accepted, std::uint32_t max_depth,
+      double draft_ms_round = 0.0, double verify_ms_round = 0.0,
+      std::span<const float> conf_probs = {}) noexcept {
+    auto &st = slots_[std::min(slot_idx, slots_.size() - 1U)];
+    const std::uint32_t cap = std::max<std::uint32_t>(1U, max_depth);
+    st.dsv41_acc_depth = std::min<std::uint32_t>(cap, accepted + 1U);
+    if (verify_ms_round > 0.01 && std::isfinite(verify_ms_round)) {
+      const std::uint32_t m_clamped =
+          std::clamp<std::uint32_t>(drafted + 1U, 1U, 8U);
+      if (!dsv41_any_verify_observed_) {
+        const double ref_mult = std::max(0.1, dsv41_hybrid_verify_cost_mult(m_clamped));
+        for (std::uint32_t mp = 1U; mp <= 8U; ++mp) {
+          dsv41_verify_ema_ms_[mp] = std::max(
+              0.05, verify_ms_round * (dsv41_hybrid_verify_cost_mult(mp) / ref_mult));
+        }
+        dsv41_verify_ema_ms_[0] = dsv41_verify_ema_ms_[1];
+        dsv41_any_verify_observed_ = true;
+        dsv41_verify_observed_[m_clamped] = true;
+      } else {
+        if (!dsv41_verify_observed_[m_clamped]) {
+          dsv41_verify_ema_ms_[m_clamped] = verify_ms_round;
+          dsv41_verify_observed_[m_clamped] = true;
+        } else {
+          dsv41_verify_ema_ms_[m_clamped] =
+              0.85 * dsv41_verify_ema_ms_[m_clamped] + 0.15 * verify_ms_round;
+        }
+        for (std::uint32_t mp = m_clamped + 1U; mp <= 8U; ++mp) {
+          if (!dsv41_verify_observed_[mp] &&
+              dsv41_verify_ema_ms_[mp] < dsv41_verify_ema_ms_[mp - 1U] + 1.5) {
+            dsv41_verify_ema_ms_[mp] = dsv41_verify_ema_ms_[mp - 1U] + 1.5;
+          }
+        }
+        for (std::uint32_t mp = m_clamped; mp > 1U; --mp) {
+          const std::uint32_t lo = mp - 1U;
+          if (!dsv41_verify_observed_[lo] &&
+              dsv41_verify_ema_ms_[lo] > dsv41_verify_ema_ms_[mp] - 1.5) {
+            dsv41_verify_ema_ms_[lo] =
+                std::max(0.05, dsv41_verify_ema_ms_[mp] - 1.5);
+          }
+        }
+        dsv41_verify_ema_ms_[0] = dsv41_verify_ema_ms_[1];
+      }
+    }
+    const double rate =
+        (drafted > 0U) ? (static_cast<double>(accepted) / static_cast<double>(drafted))
+                       : 0.0;
+    if (used_context_copy) {
+      ++st.dsv41_cc_rounds;
+      st.dsv41_cc_accept_ema = 0.75 * st.dsv41_cc_accept_ema + 0.25 * rate;
+      if (accepted == 0U) {
+        if (++st.dsv41_cc_zero_streak >= 4U) {
+          st.dsv41_cc_zero_streak = 0U;
+          st.dsv41_cc_cooldown = 8U;
+        }
+      } else {
+        st.dsv41_cc_zero_streak = 0U;
+      }
+    } else {
+      st.dsv41_dspark_accept_ema =
+          0.75 * st.dsv41_dspark_accept_ema + 0.25 * rate;
+      if (draft_ms_round > 0.01 && std::isfinite(draft_ms_round)) {
+        st.dsv41_draft_ema_ms =
+            0.85 * st.dsv41_draft_ema_ms + 0.15 * draft_ms_round;
+      }
+      const std::uint32_t track_n = std::min<std::uint32_t>(drafted, 8U);
+      for (std::uint32_t j = 0U; j < track_n; ++j) {
+        const double hit = (accepted >= j + 1U) ? 1.0 : 0.0;
+        st.dsv41_pos_accept_ema[j] =
+            0.85 * st.dsv41_pos_accept_ema[j] + 0.15 * hit;
+        if (j > 0U && st.dsv41_pos_accept_ema[j] > st.dsv41_pos_accept_ema[j - 1U]) {
+          st.dsv41_pos_accept_ema[j] = st.dsv41_pos_accept_ema[j - 1U];
+        }
+      }
+      if (!conf_probs.empty() && drafted > 0U) {
+        const std::uint32_t cn =
+            std::min<std::uint32_t>({drafted, static_cast<std::uint32_t>(conf_probs.size()), 8U});
+        double pred = 0.0;
+        double r_acc = 1.0;
+        for (std::uint32_t j = 0U; j < cn; ++j) {
+          r_acc *= static_cast<double>(std::clamp(conf_probs[j], 0.0F, 1.0F));
+          pred += r_acc;
+        }
+        if (pred > 0.25) {
+          const double ratio = std::clamp(static_cast<double>(accepted) / pred, 0.55, 1.10);
+          st.dsv41_conf_calib_ema =
+              std::clamp(0.85 * st.dsv41_conf_calib_ema + 0.15 * ratio, 0.55, 1.10);
+        }
+      }
+      if (st.dsv41_cc_cooldown > 0U) {
+        --st.dsv41_cc_cooldown;
+      } else if (st.dsv41_cc_accept_ema < st.dsv41_dspark_accept_ema - 0.15) {
+        // Slowly relax EMA back toward neutral so later verbatim spans can re-probe.
+        st.dsv41_cc_accept_ema =
+            std::min(0.70, st.dsv41_cc_accept_ema + 0.02);
+      }
+    }
+  }
+
 private:
+  static double dsv41_hybrid_verify_cost_mult(std::uint32_t m) noexcept {
+    return (m <= 1U) ? 1.0 : (1.21 + 0.186 * double(m - 1U));
+  }
+  static double dsv41_verify_cost_mult(std::uint32_t m) noexcept {
+    if (m <= 1U) return 1.0;
+    constexpr double kE = 384.0;
+    constexpr double kTopK = 6.0;
+    constexpr double kRho = 0.78;
+    const double u_m =
+        kE * (1.0 - std::pow(1.0 - kTopK / kE, 1.0 + kRho * double(m - 1U)));
+    return 0.40 + 0.60 * (u_m / kTopK);
+  }
   // [MODEL:Qwen4-35B-A3B] Explicit geometry gate (h=2048, E=256) isolating
   // 35B-A3B parallel BM=8 DFlash2 tuning from Qwen3.8-Flash-Next (h=2560, E=512)
   // and Qwen3.8-27B dense (h=5120).
@@ -1671,6 +1984,17 @@ private:
     std::uint32_t rounds_below_max_k = 0;
     std::uint32_t backoff_interval = 8;
     std::uint32_t backoff_remaining = 0;
+    // [MODEL:DeepSeek-V4.1] S6-B isolated state (never read by Qwen paths).
+    std::uint32_t dsv41_acc_depth = 5U;
+    double dsv41_draft_ema_ms = 2.85;
+    double dsv41_cc_accept_ema = 0.85;
+    double dsv41_dspark_accept_ema = 0.70;
+    double dsv41_conf_calib_ema = 1.0;
+    std::array<double, 8> dsv41_pos_accept_ema{
+        0.82, 0.72, 0.63, 0.55, 0.48, 0.42, 0.36, 0.30};
+    std::uint32_t dsv41_cc_rounds = 0U;
+    std::uint32_t dsv41_cc_cooldown = 0U;
+    std::uint32_t dsv41_cc_zero_streak = 0U;
   };
 
   static void seed_survival_prior(SlotState &st, double step_prior) noexcept {
@@ -1707,6 +2031,15 @@ private:
     st.rounds_below_max_k = 0;
     st.backoff_interval = 8;
     st.backoff_remaining = 0;
+    st.dsv41_acc_depth = 5U;
+    st.dsv41_draft_ema_ms = 2.85;
+    st.dsv41_cc_accept_ema = 0.85;
+    st.dsv41_dspark_accept_ema = 0.70;
+    st.dsv41_conf_calib_ema = 1.0;
+    st.dsv41_pos_accept_ema = {0.82, 0.72, 0.63, 0.55, 0.48, 0.42, 0.36, 0.30};
+    st.dsv41_cc_rounds = 0U;
+    st.dsv41_cc_cooldown = 0U;
+    st.dsv41_cc_zero_streak = 0U;
   }
 
   [[nodiscard]] double evaluate_batch_goodput(
@@ -1726,6 +2059,10 @@ private:
   double ema_draft_tok_ms_ = 0.35;
   double ema_commit_ms_ = 0.85;
   double kv_unit_base_ms_ = 0.085;
+  std::array<double, 9> dsv41_verify_ema_ms_{
+      16.5, 16.5, 19.3, 22.1, 25.0, 31.2, 37.2, 42.5, 47.8};
+  std::array<bool, 9> dsv41_verify_observed_{};
+  bool dsv41_any_verify_observed_ = false;
 };
 
 } // namespace omlx::m5::detail

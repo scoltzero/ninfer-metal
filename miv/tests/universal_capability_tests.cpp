@@ -1893,17 +1893,18 @@ void test_supports_config_and_backendd_describe(
           "--describe missing architecture_capabilities");
   const auto &ac = desc.at("architecture_capabilities");
   require(ac.at("topologies") ==
-              Json::array({"gdn_hybrid_gqa", "pure_gqa_swiglu", "dflash2_draft"}),
+              Json::array({"gdn_hybrid_gqa", "pure_gqa_swiglu", "dflash2_draft",
+                           "deepseek_v41_ced_moe384_engram_v1"}),
           "topologies mismatch");
   require(!ac.at("model_type_whitelist_enforced").get<bool>(),
           "model_type_whitelist_enforced must be false");
   require(ac.at("attn_output_gate") == Json::array({true, false}),
           "attn_output_gate mismatch");
   require(ac.at("qk_norm") == Json::array({true, false}), "qk_norm mismatch");
-  require(ac.at("head_dims") == Json::array({64, 128, 256}),
+  require(ac.at("head_dims") == Json::array({64, 128, 256, 512}),
           "head_dims mismatch");
   require(ac.at("moe").at("min_experts").get<int>() == 2 &&
-              ac.at("moe").at("max_experts").get<int>() == 256 &&
+              ac.at("moe").at("max_experts").get<int>() == 512 &&
               ac.at("moe").at("min_top_k").get<int>() == 1 &&
               ac.at("moe").at("max_top_k").get<int>() == 8 &&
               ac.at("moe").at("shared_expert").get<std::string>() == "optional",

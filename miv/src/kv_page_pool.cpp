@@ -62,6 +62,9 @@ KvStorageFormat parse_kv_storage_format(std::string_view name) {
     return KvStorageFormat::BFloat16;
   if (name == "affine4_g128" || name == "affine4")
     return KvStorageFormat::Affine4Group128;
+  // [MODEL:DeepSeek-V4.1-Flash] Official CSA2 native FP4 Main KV.
+  if (name == "fp4" || name == "fp4_e2m1_e4m3" || name == "official_fp4_kv")
+    return KvStorageFormat::Fp4E2M1E4M3;
   throw std::invalid_argument("unsupported KV storage format: " +
                               std::string(name));
 }
@@ -82,6 +85,14 @@ U64 kv_page_bytes(KvStorageFormat format, U32 page_tokens, U32 kv_heads,
     const U64 head_bytes = checked_add(
         checked_mul(page_tokens, vec_bytes), sizeof(KvAffine4PageSummary));
     return checked_mul(kv_heads, head_bytes);
+  }
+  case KvStorageFormat::Fp4E2M1E4M3: {
+    if ((head_dim % 16) != 0)
+      throw std::invalid_argument(
+          "Fp4E2M1E4M3 KV requires head_dim divisible by 16");
+    // Per vector: E2M1 packed nibbles (head_dim / 2) + E4M3 per-16 scale (head_dim / 16).
+    const U64 vec_bytes = U64(head_dim / 2) + U64(head_dim / 16);
+    return checked_mul(checked_mul(page_tokens, kv_heads), vec_bytes);
   }
   }
   throw std::invalid_argument("unknown KV storage format");

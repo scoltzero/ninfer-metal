@@ -190,3 +190,24 @@ def test_release_bundles_canonical_packer_and_encoder_standalone(tmp_path: Path)
         assert hasattr(mod.ma, "write_dflash2_artifact")
     finally:
         sys.modules.pop(spec.name, None)
+
+
+def test_deepseek_v41_mivt25e_release_and_ui_routing():
+    assert "deepseek_v41_ced_moe384_engram_v1" in build_m5_release.PROVIDER_SUPPORTED_TOPOLOGIES
+    assert "deepseek_v41" in build_m5_release.PROVIDER_SUPPORTED_MODEL_TYPES
+    assert "mivt25e" in build_m5_release.PROVIDER_CONVERTER["supported_quant_modes"]
+    assert build_m5_release.PROVIDER_CONVERTER["mivt_encoder_entrypoint"] == "tools/m5_mivt_quantize.py"
+    assert "m5_mivt_quantize.py" in build_m5_release.SHIPPED_TOOLS
+    assert "m5_mivt_metal.py" in build_m5_release.SHIPPED_TOOLS
+    assert build_m5_release.resolve_shipped_tool_source("m5_mivt_quantize.py") == ENCODER_DIR / "m5_mivt_quantize.py"
+
+    import m5_mivt_quantize as _mvt  # type: ignore
+    import omlx.admin.mivfp4_manager as _mivfp4_manager  # type: ignore
+
+    assert _mivfp4_manager._is_deepseek_v41_config({"model_type": "deepseek_v41"}) is True
+    assert _mivfp4_manager._is_deepseek_v41_config({"model_type": "qwen3_5"}) is False
+    assert _mivfp4_manager._normalize_engram_format("q6") == "q6"
+    assert _mivfp4_manager._normalize_engram_format("bad") == "fp8"
+    assert callable(_mvt.estimate_mivt_job)
+    assert issubclass(_mvt.MivtCancelledError, RuntimeError)
+

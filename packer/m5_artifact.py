@@ -40,8 +40,12 @@ VERSION_V2 = 2
 DEFAULT_ARTIFACT_VERSION = VERSION_V2
 FLAG_FWHT64 = 0x1
 FLAG_NAX_LANE_V2 = 0x2
+# [MODEL:DeepSeek-V4.1-Flash] Flags for MIVT Trellis and Row-Interleaved Engram.
+FLAG_MIVT_TRELLIS = 0x4
 FLAG_ENGRAM_ROW_INTERLEAVED = 0x8
-VALID_V2_FLAGS_MASK = FLAG_FWHT64 | FLAG_NAX_LANE_V2 | FLAG_ENGRAM_ROW_INTERLEAVED
+VALID_V2_FLAGS_MASK = (
+    FLAG_FWHT64 | FLAG_NAX_LANE_V2 | FLAG_MIVT_TRELLIS | FLAG_ENGRAM_ROW_INTERLEAVED
+)
 HEADER_BYTES = 64
 PAYLOAD_ALIGNMENT = 16384
 LEGACY_PAYLOAD_ALIGNMENT = 4096
@@ -125,6 +129,18 @@ _MIVFP4_E2M1_THRESH = np.array(
 _MIVFP4_GAUSS_THRESH = np.array(
     [0.5, 2.0, 4.0, 6.0, 8.5, 11.5, 15.5], dtype=np.float32
 )
+
+# [MODEL:DeepSeek-V4.1-Flash] MIVT SyAv trellis & Row-Interleaved Engram constants.
+_MIVT_SYAV_CENTRE = np.float32(32347.0 / 256.0)
+_MIVT_SYAV_K = (0x229C08B7, 0x1721C301, 0x1CBE79B1, 0xEF93FDED)
+_MIVT_FORMATS: dict[str, tuple[int, int, float]] = {
+    "mivt_syav_t2_v1": (8, 16, 0.01878814958035946),
+    "mivt_syav_t2p5_v1": (10, 20, 0.020539404824376106),
+    "mivt_syav_t3_v1": (12, 24, 0.02089974470436573),
+}
+_MIVT_LAYOUTS = ("mivt_tile16_q4_v1", "mivt_expert_tile16_q4_v1")
+_ENGRAM_ROW_FORMATS = ("engram_fp8_e4m3_ue8m0_row_v1", "engram_affine_q6_g64_row_v1")
+_ENGRAM_ROW_LAYOUT = "engram_row_interleaved_v1"
 
 
 def _build_f8_e4m3fn_lut() -> np.ndarray:
@@ -337,6 +353,10 @@ def discover_moe_expert_groups(
     stacked_ex_re = re.compile(
         r"^(?P<mlp>.+\.mlp)\.experts\.(?P<proj>gate_up_proj|gate_proj|up_proj|down_proj)(?:\.(?P<suf>weight|weight_packed))?$"
     )
+    # [MODEL:DeepSeek-V4.1-Flash] Unstacked `ffn.experts.<eid>.w{1,2,3}.weight` + `.scale`
+    dsv41_unstacked_re = re.compile(
+        r"^(?P<ffn>(?:.+\.)?ffn)\.experts\.(?P<eid>\d+)\.(?P<proj>w1|w2|w3)\.weight$"
+    )
 
     def _classify_mod(mod: str, w_suf: str | None) -> tuple[str, tuple[int, ...], str, list[str]]:
         w_name = f"{mod}.{w_suf}" if w_suf else mod
@@ -351,6 +371,7 @@ def discover_moe_expert_groups(
             ".weight_global_scale",
             ".weight_shape",
             ".scales",
+            ".scale",
             ".biases",
             *_IGNORED_RUNTIME_SCALE_SUFFIXES,
         ):
@@ -371,9 +392,15 @@ def discover_moe_expert_groups(
             st = tensors.get(mod + ".scales") or tensors[mod + ".weight_scale"]
             return "affine", tuple(int(d) for d in st.shape), wt.dtype, s_names
         if wt.dtype in ("U8", "I8", "U32") and (
-            (mod + ".scales") in tensors or (mod + ".weight_scale") in tensors
+            (mod + ".scales") in tensors
+            or (mod + ".weight_scale") in tensors
+            or (mod + ".scale") in tensors
         ):
-            st = tensors.get(mod + ".scales") or tensors[mod + ".weight_scale"]
+            st = (
+                tensors.get(mod + ".scales")
+                or tensors.get(mod + ".weight_scale")
+                or tensors[mod + ".scale"]
+            )
             k = int(wt.shape[-1]) * (8 if wt.dtype == "U32" else 2)
             is_nv = st.dtype in _FP8_DTYPES or int(st.shape[-1]) * 16 == k
             return ("nvfp4" if is_nv else "mxfp4"), (*wt.shape[:-1], k), wt.dtype, s_names
@@ -381,11 +408,22 @@ def discover_moe_expert_groups(
 
     # Group unstacked experts: (mlp, proj) -> {eid: (mod, qkind, shape, wdtype, src_names)}
     unstacked: dict[tuple[str, str], dict[int, tuple[str, str, tuple[int, ...], str, list[str]]]] = {}
+    dsv41_unstacked: dict[tuple[str, str], dict[int, tuple[str, str, tuple[int, ...], str, list[str]]]] = {}
     stacked_candidates: list[str] = []
     for tname in tensors:
-        if ".mlp.experts." not in tname or tname.endswith(
-            ("_scale_inv", "_scale", ".scales", ".biases", "_shape")
+        if (
+            (".mlp.experts." not in tname and ".ffn.experts." not in tname and not tname.startswith("ffn.experts."))
+            or tname.endswith(("_scale_inv", "_scale", ".scales", ".scale", ".biases", "_shape"))
         ):
+            continue
+        m_ds = dsv41_unstacked_re.match(tname)
+        if m_ds is not None:
+            ffn = m_ds.group("ffn")
+            eid = int(m_ds.group("eid"))
+            proj = m_ds.group("proj")
+            mod = f"{ffn}.experts.{eid}.{proj}"
+            qkind, shp, wdt, s_names = _classify_mod(mod, "weight")
+            dsv41_unstacked.setdefault((ffn, proj), {})[eid] = (mod, qkind, shp, wdt, s_names)
             continue
         m = unstacked_re.match(tname)
         if m is not None:
@@ -484,6 +522,28 @@ def discover_moe_expert_groups(
                 "source_tensors": s_names,
             }
 
+    for (ffn, proj), by_eid in sorted(dsv41_unstacked.items()):
+        eids = sorted(by_eid.keys())
+        if not eids:
+            continue
+        _, qkind, first_shp, wdt, _ = by_eid[eids[0]]
+        if len(first_shp) != 2:
+            continue
+        all_mods = [by_eid[e][0] for e in eids]
+        all_srcs: list[str] = []
+        for e in eids:
+            all_srcs.extend(by_eid[e][4])
+        canon = f"{ffn}.experts.{proj}"
+        groups[canon] = {
+            "mode": "unstacked",
+            "part": {"w1": "gate", "w3": "up", "w2": "down"}[proj],
+            "raw_shape": (len(eids), int(first_shp[0]), int(first_shp[1])),
+            "weight_dtype": wdt,
+            "quant_kind": qkind,
+            "expert_modules": all_mods,
+            "source_tensors": all_srcs,
+        }
+
     return groups
 
 KNOWN_MODEL_TYPE_HINTS = frozenset(
@@ -510,6 +570,7 @@ KNOWN_MODEL_TYPE_HINTS = frozenset(
         "deepseek_v3",
         "deepseek_v32",
         "deepseek_v41",
+        "deepseek_v41_text",
         "deepseek_mla",
     }
 )
@@ -517,6 +578,8 @@ KNOWN_MODEL_TYPE_HINTS = frozenset(
 _NON_TEXT_TENSOR_PREFIXES = (
     "visual.",
     "model.visual.",
+    "vision.",
+    "model.vision.",
     "vision_tower.",
     "model.vision_tower.",
     "vision_model.",
@@ -535,6 +598,7 @@ _NON_TEXT_TENSOR_PREFIXES = (
 
 _NON_TEXT_TENSOR_INFIXES = (
     ".visual.",
+    ".vision.",
     ".vision_tower.",
     ".vision_model.",
     ".multi_modal_projector.",
@@ -571,6 +635,8 @@ _FP8_DTYPES = frozenset(
 
 
 def _is_non_text_tensor_name(name: str) -> bool:
+    if name in ("image_start", "image_end", "image_newline"):
+        return True
     if name.startswith(_NON_TEXT_TENSOR_PREFIXES):
         return True
     probe = "." + name if not name.startswith(".") else name
@@ -652,9 +718,46 @@ def file_sha256_if_present(path: Path) -> str:
 
 def infer_weight_use(name: str) -> str:
     probe = name if name.startswith(".") else "." + name
-    if name.endswith("embed_tokens"):
+    # [MODEL:DeepSeek-V4.1-Flash] Match DeepSeek-V4.1 names before generic tail checks.
+    if ".engram.embed" in probe:
+        return "deepseek_engram_embed"
+    if ".engram." in probe:
+        return "deepseek_engram"
+    if ".ffn.experts.w1" in probe:
+        return "moe_expert_gate"
+    if ".ffn.experts.w3" in probe:
+        return "moe_expert_up"
+    if ".ffn.experts.w2" in probe:
+        return "moe_expert_down"
+    if ".ffn.shared_experts.w1" in probe:
+        return "moe_shared_expert_gate"
+    if ".ffn.shared_experts.w3" in probe:
+        return "moe_shared_expert_up"
+    if ".ffn.shared_experts.w2" in probe:
+        return "moe_shared_expert_down"
+    if probe.endswith(".ffn.gate"):
+        return "moe_router"
+    if ".attn.compressor." in probe:
+        return "deepseek_compressor"
+    if ".attn.indexer." in probe:
+        return "deepseek_indexer"
+    if ".attn.wq_a" in probe:
+        return "mla_q_a"
+    if ".attn.wq_b" in probe:
+        return "mla_q_b"
+    if ".attn.wkv" in probe:
+        return "mla_kv_a"
+    if ".attn.wo_a" in probe:
+        return "deepseek_o_a"
+    if ".attn.wo_b" in probe:
+        return "attention_o"
+    if ".markov_head.embed" in probe:
+        return "mtp_markov_embed"
+    if ".markov_head.head" in probe:
+        return "mtp_markov_head"
+    if name in ("embed", "embed.weight") or name.endswith(("embed_tokens", ".embed")):
         return "embedding"
-    if name.endswith("lm_head"):
+    if name in ("head", "head.weight") or name.endswith(("lm_head", ".head")):
         return "lm_head"
     if ".mlp.switch_mlp.gate_proj" in probe or ".mlp.experts.gate_proj" in probe:
         return "moe_expert_gate"
@@ -791,36 +894,202 @@ def is_fwht64_eligible(
     return False
 
 
-def fwht64_f32_inplace(x: np.ndarray) -> np.ndarray:
-    """Exact normalized block-orthogonal Sylvester FWHT-64 (H_64 = (1/8) * H_tilde_64).
-
-    Applies 6 vectorized float32 butterfly passes along the last axis (K % 64 == 0).
-    """
+def fwht_f32_inplace(x: np.ndarray, block_size: int) -> np.ndarray:
+    """Normalized Sylvester FWHT of power-of-two `block_size` along the last axis."""
+    if block_size <= 0 or (block_size & (block_size - 1)) != 0:
+        raise ValueError(f"fwht block_size must be power of two, got {block_size}")
     if x.dtype != np.float32:
-        raise ValueError(f"fwht64_f32_inplace requires float32, got {x.dtype}")
-    if x.ndim == 0 or x.shape[-1] == 0 or (x.shape[-1] % 64) != 0:
+        raise ValueError(f"fwht_f32_inplace requires float32, got {x.dtype}")
+    if x.ndim == 0 or x.shape[-1] == 0 or (x.shape[-1] % block_size) != 0:
         raise ValueError(
-            f"fwht64_f32_inplace requires last axis divisible by 64, got {x.shape}"
+            f"fwht_f32_inplace requires last axis divisible by {block_size}, got {x.shape}"
         )
     orig_shape = x.shape
-    if x.flags["C_CONTIGUOUS"]:
-        work = x
-    else:
-        work = np.ascontiguousarray(x, dtype=np.float32)
-    y = work.reshape(-1, 64)
-    tmp = np.empty((y.shape[0], 32), dtype=np.float32)
-    for h in (1, 2, 4, 8, 16, 32):
-        blocks = 64 // (2 * h)
+    work = x if x.flags["C_CONTIGUOUS"] else np.ascontiguousarray(x, dtype=np.float32)
+    y = work.reshape(-1, block_size)
+    tmp = np.empty((y.shape[0], block_size // 2), dtype=np.float32)
+    h = 1
+    while h < block_size:
+        blocks = block_size // (2 * h)
         v = y.reshape(-1, blocks, 2, h)
         a = tmp.reshape(-1, blocks, h)
         b = v[:, :, 1, :]
         np.copyto(a, v[:, :, 0, :])
         np.add(a, b, out=v[:, :, 0, :])
         np.subtract(a, b, out=v[:, :, 1, :])
-    y *= np.float32(0.125)
+        h <<= 1
+    y *= np.float32(1.0 / math.sqrt(float(block_size)))
     if work is not x:
         np.copyto(x, work.reshape(orig_shape))
     return x
+
+
+def fwht64_f32_inplace(x: np.ndarray) -> np.ndarray:
+    """Exact normalized block-orthogonal Sylvester FWHT-64 (H_64 = (1/8) * H_tilde_64)."""
+    return fwht_f32_inplace(x, 64)
+
+
+def decode_syav_tile_u8(words_u32: np.ndarray, format_id: str) -> np.ndarray:
+    """Decode SyAv uint32 words [..., W] -> raw uint8 codes [..., 16, 16]."""
+    if format_id not in _MIVT_FORMATS:
+        raise ValueError(f"unsupported MIVT format: {format_id!r}")
+    ks, w_words, _ = _MIVT_FORMATS[format_id]
+    arr = np.asarray(words_u32, dtype=np.uint32)
+    if arr.shape[-1] != w_words:
+        raise ValueError(f"expected {w_words} uint32 words per tile, got {arr.shape[-1]}")
+    prefix = arr.shape[:-1]
+    flat = arr.reshape(-1, w_words)
+    out = np.empty((flat.shape[0], 16, 16), dtype=np.uint8)
+    mask32 = np.uint64(0xFFFFFFFF)
+    for q in range(64):
+        rl = q >> 2
+        ql = q & 3
+        bit_pos = q * ks
+        wi = bit_pos >> 5
+        bo = bit_pos & 31
+        w0 = flat[:, wi].astype(np.uint64)
+        if bo == 0:
+            raw_win = w0
+        else:
+            w1 = flat[:, (wi + 1) % w_words].astype(np.uint64)
+            raw_win = ((w0 >> np.uint64(bo)) | (w1 << np.uint64(32 - bo))) & mask32
+        state16 = raw_win & np.uint64(0xFFFF)
+        r1 = (state16 * np.uint64(_MIVT_SYAV_K[ql])) & mask32
+        d = (((r1 & np.uint64(0x87878787)) * np.uint64(0x11)) + r1) & mask32
+        c0 = ql * 4
+        for j in range(4):
+            out[:, rl, c0 + j] = ((d >> np.uint64(j * 8)) & np.uint64(0xFF)).astype(np.uint8)
+    return out.reshape(*prefix, 16, 16)
+
+
+def pack_mivt_planes(
+    tile_words_u32: np.ndarray,
+    rscale_f16: np.ndarray,
+    isign_bits: np.ndarray,
+    osign_bits: np.ndarray,
+    shape: tuple[int, ...] | list[int],
+    padded_k: int,
+    format_id: str,
+) -> list[tuple[str, np.ndarray]]:
+    """Pack MIVT SyAv tile words into uint4-coalesced BK=64 tile-group planes."""
+    if format_id not in _MIVT_FORMATS:
+        raise ValueError(f"unsupported MIVT format: {format_id!r}")
+    _, w_words, _ = _MIVT_FORMATS[format_id]
+    if len(shape) not in (2, 3):
+        raise ValueError(f"MIVT shape must be rank 2 or 3, got {shape}")
+    if padded_k <= 0 or (padded_k % 64) != 0:
+        raise ValueError(f"MIVT padded_k must be a positive multiple of 64, got {padded_k}")
+    e_count = int(shape[0]) if len(shape) == 3 else 1
+    n_dim = int(shape[-2])
+    padded_n = align_up(n_dim, 16)
+    nt = padded_n // 16
+    kt = padded_k // 16
+    words_arr = np.asarray(tile_words_u32, dtype="<u4").reshape(e_count, nt, kt, w_words)
+    # Coalesced layout [E, nt, kt//4, W//4, 4_sub_kt, 4_u32] for 16-byte uint4 loads
+    coalesced = np.ascontiguousarray(
+        words_arr.reshape(e_count, nt, kt // 4, 4, w_words // 4, 4).transpose(0, 1, 2, 4, 3, 5),
+        dtype="<u4",
+    )
+    rscale_arr = np.ascontiguousarray(rscale_f16, dtype="<f2").reshape(e_count, padded_n)
+    isign_arr = np.ascontiguousarray(isign_bits, dtype=np.uint8).reshape(e_count, padded_k // 8)
+    osign_arr = np.ascontiguousarray(osign_bits, dtype=np.uint8).reshape(e_count, padded_n // 8)
+    return [
+        ("tq_words", coalesced),
+        ("tq_rscale", rscale_arr),
+        ("tq_isign", isign_arr),
+        ("tq_osign", osign_arr),
+    ]
+
+
+def pack_engram_fp8_row_interleaved(
+    weight_u8: np.ndarray,
+    scale_u8: np.ndarray,
+) -> np.ndarray:
+    """Pack F8_E4M3 [rows, K] + F8_E8M0 [rows, K//32] into row-interleaved uint8."""
+    w = np.asarray(weight_u8, dtype=np.uint8)
+    s = np.asarray(scale_u8, dtype=np.uint8)
+    if w.ndim != 2 or s.ndim != 2 or w.shape[0] != s.shape[0]:
+        raise ValueError(f"Engram FP8 shape mismatch: w={w.shape}, s={s.shape}")
+    rows, k = w.shape
+    if k == 0 or (k % 32) != 0 or s.shape[1] != k // 32:
+        raise ValueError(f"Engram FP8 requires K % 32 == 0, got w={w.shape}, s={s.shape}")
+    out = np.empty((rows, k + k // 32), dtype=np.uint8)
+    out[:, :k] = w
+    out[:, k:] = s
+    return np.ascontiguousarray(out)
+
+
+def pack_engram_q6_row_interleaved(
+    codes_u8: np.ndarray,
+    scales_bf16_u16: np.ndarray,
+    biases_bf16_u16: np.ndarray,
+) -> np.ndarray:
+    """Pack uint8 Q6 codes [rows, K] + BF16 (scale, bias) [rows, K//64] into 208 B/256-dim row-interleaved."""
+    c = np.asarray(codes_u8, dtype=np.uint8)
+    sc = np.asarray(scales_bf16_u16, dtype="<u2")
+    bi = np.asarray(biases_bf16_u16, dtype="<u2")
+    rows, k = c.shape
+    if k == 0 or (k % 64) != 0 or sc.shape != (rows, k // 64) or bi.shape != sc.shape:
+        raise ValueError(f"Engram Q6 shape mismatch: c={c.shape}, sc={sc.shape}, bi={bi.shape}")
+    g64 = k // 64
+    base4 = (c[:, 0::2] & np.uint8(0x0F)) | ((c[:, 1::2] & np.uint8(0x0F)) << np.uint8(4))
+    h = (c >> np.uint8(4)) & np.uint8(0x03)
+    hi2 = (
+        h[:, 0::4]
+        | (h[:, 1::4] << np.uint8(2))
+        | (h[:, 2::4] << np.uint8(4))
+        | (h[:, 3::4] << np.uint8(6))
+    )
+    sb_u16 = np.empty((rows, g64, 2), dtype="<u2")
+    sb_u16[:, :, 0] = sc
+    sb_u16[:, :, 1] = bi
+    sb_u8 = sb_u16.view(np.uint8).reshape(rows, g64 * 4)
+    out = np.empty((rows, k // 2 + k // 4 + g64 * 4), dtype=np.uint8)
+    out[:, : k // 2] = base4
+    out[:, k // 2 : k // 2 + k // 4] = hi2
+    out[:, k // 2 + k // 4 :] = sb_u8
+    return np.ascontiguousarray(out)
+
+
+def decode_engram_row_interleaved_f32(
+    raw_rows: np.ndarray,
+    logical_k: int,
+    format_id: str,
+) -> np.ndarray:
+    """Reference CPU decode of row-interleaved Engram rows -> float32 [..., logical_k]."""
+    arr = np.asarray(raw_rows, dtype=np.uint8)
+    leading = arr.shape[:-1]
+    flat = arr.reshape(-1, arr.shape[-1])
+    if format_id == "engram_fp8_e4m3_ue8m0_row_v1":
+        if flat.shape[1] != logical_k + logical_k // 32:
+            raise ValueError("Engram FP8 row width mismatch")
+        w_u8 = flat[:, :logical_k]
+        s_u8 = flat[:, logical_k:]
+        if np.any(s_u8 == np.uint8(0xFF)):
+            raise ValueError("Engram FP8 E8M0 NaN scale is not accepted")
+        vals = _F8_E4M3FN_LUT[w_u8].reshape(-1, logical_k // 32, 32)
+        sc = _E8M0_LUT[s_u8][:, :, None]
+        out = (vals * sc).reshape(*leading, logical_k)
+        if np.any(~np.isfinite(out)):
+            raise ValueError("Engram FP8 decode produced non-finite value")
+        return np.ascontiguousarray(out, dtype=np.float32)
+    if format_id == "engram_affine_q6_g64_row_v1":
+        g64 = logical_k // 64
+        if flat.shape[1] != logical_k // 2 + logical_k // 4 + g64 * 4:
+            raise ValueError("Engram Q6 row width mismatch")
+        base4 = flat[:, : logical_k // 2]
+        hi2 = flat[:, logical_k // 2 : logical_k // 2 + logical_k // 4]
+        codes = np.empty((flat.shape[0], logical_k), dtype=np.uint8)
+        codes[:, 0::2] = base4 & np.uint8(0x0F)
+        codes[:, 1::2] = base4 >> np.uint8(4)
+        for i in range(4):
+            codes[:, i::4] |= ((hi2 >> np.uint8(2 * i)) & np.uint8(0x03)) << np.uint8(4)
+        sb = flat[:, logical_k // 2 + logical_k // 4 :].view("<u2").reshape(flat.shape[0], g64, 2)
+        sc = _bf16_u16_to_float32(sb[:, :, 0])[:, :, None]
+        bi = _bf16_u16_to_float32(sb[:, :, 1])[:, :, None]
+        out = (codes.reshape(-1, g64, 64).astype(np.float32) * sc + bi).reshape(*leading, logical_k)
+        return np.ascontiguousarray(out, dtype=np.float32)
+    raise ValueError(f"unsupported Engram format: {format_id!r}")
 
 
 def _permute_pi64_q8(arr: np.ndarray) -> np.ndarray:
@@ -2194,13 +2463,17 @@ def _compute_v2_flags_and_features(
         obj.get("layout") in (*_AFFINE_NAX_V2_LAYOUTS, *_MIVFP4_NAX_V2_LAYOUTS)
         for obj in objects
     )
-    has_row_interleaved = any(
-        obj.get("layout") == _ENGRAM_ROW_INTERLEAVED_LAYOUT for obj in objects
+    has_mivt = any(obj.get("format") in _MIVT_FORMATS for obj in objects)
+    has_engram_row = any(
+        obj.get("layout") == _ENGRAM_ROW_INTERLEAVED_LAYOUT
+        or obj.get("format") in _ENGRAM_ROW_FORMATS
+        for obj in objects
     )
     flags = (
         (FLAG_FWHT64 if has_fwht else 0)
         | (FLAG_NAX_LANE_V2 if has_lane_v2 else 0)
-        | (FLAG_ENGRAM_ROW_INTERLEAVED if has_row_interleaved else 0)
+        | (FLAG_MIVT_TRELLIS if has_mivt else 0)
+        | (FLAG_ENGRAM_ROW_INTERLEAVED if has_engram_row else 0)
     )
     targets: list[str] = []
     if has_fwht:
@@ -2237,6 +2510,16 @@ def _compute_v2_flags_and_features(
     if mivfp4_fmts:
         features["mivfp4_formats"] = mivfp4_fmts
         features["canonical_pad64"] = True
+    mivt_fmts = sorted(
+        {str(obj["format"]) for obj in objects if obj.get("format") in _MIVT_FORMATS}
+    )
+    if mivt_fmts:
+        features["mivt_formats"] = mivt_fmts
+    engram_fmts = sorted(
+        {str(obj["format"]) for obj in objects if obj.get("format") in _ENGRAM_ROW_FORMATS}
+    )
+    if engram_fmts:
+        features["engram_row_formats"] = engram_fmts
     return flags, features
 
 
@@ -2344,6 +2627,8 @@ class MappedShard:
 
 
 def _is_qwen4_raw_config(config: dict[str, Any]) -> bool:
+    if _is_deepseek_v41_raw_config(config):
+        return False
     text_cfg = config.get("text_config") if isinstance(config.get("text_config"), dict) else config
     hc = text_cfg.get("hc_count")
     hc_multi = isinstance(hc, int) and not isinstance(hc, bool) and hc > 1
@@ -2352,6 +2637,13 @@ def _is_qwen4_raw_config(config: dict[str, Any]) -> bool:
         or text_cfg.get("model_type") in ("qwen4_exp", "qwen4_exp_text", "qwen4", "qwen4_text", "qwen4_moe", "qwen4_moe_text")
         or hc_multi
     )
+
+
+def _is_deepseek_v41_raw_config(raw_config: dict[str, Any]) -> bool:
+    text_cfg = raw_config.get("text_config") if isinstance(raw_config.get("text_config"), dict) else raw_config
+    mt = str(raw_config.get("model_type") or "").strip().lower()
+    tmt = str(text_cfg.get("model_type") or "").strip().lower()
+    return mt in ("deepseek_v41", "deepseek_v41_text") or tmt in ("deepseek_v41", "deepseek_v41_text")
 
 
 _BARE_HF_EXPERT_WEIGHT_RE = re.compile(
@@ -2690,7 +2982,8 @@ def classify_component_name(name: str, *, is_dflash2: bool = False) -> str:
         return "speculative"
     if _is_mtp_object_name(name):
         return "mtp"
-    if ".ple_embedding.ngram_embedding.shards." in ("." + name):
+    # [MODEL:DeepSeek-V4.1-Flash] Route Engram SSD embedding tables to ple_ngram.
+    if ".ple_embedding.ngram_embedding.shards." in ("." + name) or ".engram.embed" in ("." + name):
         return "ple_ngram"
     if _is_non_text_tensor_name(name):
         return "vision"
@@ -2885,6 +3178,7 @@ def resolve_source_plan(
         active_tensors[n] = canonical_tensors[n]
 
     # Structural backbone prefix discovery (zero hardcoded prefix list)
+    is_dsv41 = _is_deepseek_v41_raw_config(raw_config)
     text_only_names = [
         n
         for n in sorted(canonical_tensors)
@@ -2893,6 +3187,10 @@ def resolve_source_plan(
     backbone_prefix = ""
     embed_mod_found: str | None = None
     for n in text_only_names:
+        if is_dsv41 and n == "embed.weight":
+            embed_mod_found = "embed"
+            backbone_prefix = ""
+            break
         for suf in (".weight", ".weight_packed"):
             if n.endswith("embed_tokens" + suf):
                 mod_cand = n[: -len(suf)]
@@ -3022,6 +3320,7 @@ def resolve_source_plan(
             ".weight_scale_2",
             ".weight_global_scale",
             ".scales",
+            ".scale",
             ".biases",
             ".weight_shape",
         )
@@ -3042,7 +3341,11 @@ def resolve_source_plan(
                 sc_key = (
                     (mod + ".scales")
                     if (mod + ".scales") in active_tensors
-                    else ((mod + ".weight_scale") if (mod + ".weight_scale") in active_tensors else "")
+                    else (
+                        (mod + ".weight_scale")
+                        if (mod + ".weight_scale") in active_tensors
+                        else ((mod + ".scale") if (mod + ".scale") in active_tensors else "")
+                    )
                 )
                 if has_biases and not sc_key:
                     unclassified_tensors.append(name)
@@ -3056,6 +3359,7 @@ def resolve_source_plan(
                     ".weight_scale_2",
                     ".weight_global_scale",
                     ".scales",
+                    ".scale",
                     ".biases",
                     ".weight_shape",
                 ):
@@ -3149,7 +3453,14 @@ def resolve_source_plan(
                 not _is_non_text_tensor_name(name)
                 and name.endswith(".bias")
                 and not name.endswith(
-                    (".dt_bias", ".e_score_correction_bias", ".mlp.gate.bias", ".mlp.gate.bias_vl")
+                    (
+                        ".dt_bias",
+                        ".e_score_correction_bias",
+                        ".mlp.gate.bias",
+                        ".mlp.gate.bias_vl",
+                        ".ffn.gate.bias",
+                        ".ffn.gate.bias_vl",
+                    )
                 )
             ):
                 unclassified_tensors.append(name)
@@ -3170,6 +3481,8 @@ def resolve_source_plan(
     lm_head_module: str | None = None
     if not is_dflash2:
         cand_heads: list[str] = []
+        if is_dsv41:
+            cand_heads.append("head")
         if backbone_prefix:
             cand_heads.append(backbone_prefix + "lm_head")
             if backbone_prefix.endswith("model."):
@@ -3184,7 +3497,7 @@ def resolve_source_plan(
                 if (
                     not _is_mtp_object_name(mod)
                     and not _is_non_text_tensor_name(mod)
-                    and (mod == "lm_head" or mod.endswith(".lm_head"))
+                    and (mod == "lm_head" or mod.endswith(".lm_head") or (is_dsv41 and mod == "head"))
                 ):
                     lm_head_module = mod
                     break
@@ -3259,6 +3572,114 @@ def resolve_source_plan(
                     "attn_kind": "sliding_attention",
                     "norm_kind": "rmsnorm",
                     "mlp_kind": "dense",
+                    "slots": l_slots,
+                }
+            )
+    elif eff_complete and is_dsv41:
+        # [MODEL:DeepSeek-V4.1-Flash] Complete DeepSeek-V4.1 slot verification.
+        if "embed.weight" in direct_tensors:
+            global_slots["embed_tokens_tensor"] = "embed.weight"
+            global_slots["embed_tokens"] = "embed"
+        else:
+            missing_slots.append(
+                {
+                    "layer": None,
+                    "slot": "embed",
+                    "expected": "embed.weight",
+                    "candidates": _cands_for_prefix(""),
+                }
+            )
+        if "norm.weight" in direct_tensors:
+            global_slots["final_norm"] = "norm.weight"
+        else:
+            missing_slots.append(
+                {
+                    "layer": None,
+                    "slot": "final_norm",
+                    "expected": "norm.weight",
+                    "candidates": _cands_for_prefix(""),
+                }
+            )
+        if lm_head_module is not None:
+            global_slots["lm_head"] = lm_head_module
+        else:
+            missing_slots.append(
+                {
+                    "layer": None,
+                    "slot": "head",
+                    "expected": "head.weight",
+                    "candidates": _cands_for_prefix(""),
+                }
+            )
+        n_layers = _opt_int(text_cfg, "num_hidden_layers")
+        kv_src_ids = set(int(x) for x in (text_cfg.get("kv_source_layer_ids") or []))
+        idx_src_ids = set(int(x) for x in (text_cfg.get("index_source_layer_ids") or []))
+        eng_ids = set(int(x) for x in (text_cfg.get("engram_layer_ids") or []))
+        comp_ratios = text_cfg.get("compress_ratios") or []
+        for l_idx in range(n_layers):
+            lp = f"layers.{l_idx}."
+            l_slots: dict[str, str] = {}
+
+            def _ds_req_lin(sk: str, mk: str) -> None:
+                if mk in linear_modules:
+                    l_slots[sk] = mk
+                else:
+                    missing_slots.append(
+                        {
+                            "layer": l_idx,
+                            "slot": sk,
+                            "expected": mk + ".weight",
+                            "candidates": _cands_for_prefix(lp),
+                        }
+                    )
+
+            def _ds_req_dir(sk: str, tk: str) -> None:
+                if tk in direct_tensors:
+                    l_slots[sk] = tk
+                else:
+                    missing_slots.append(
+                        {
+                            "layer": l_idx,
+                            "slot": sk,
+                            "expected": tk,
+                            "candidates": _cands_for_prefix(lp),
+                        }
+                    )
+
+            _ds_req_dir("attn_norm", lp + "attn_norm.weight")
+            _ds_req_dir("ffn_norm", lp + "ffn_norm.weight")
+            for site in ("attn", "ffn"):
+                for leaf in ("base", "fn", "scale"):
+                    _ds_req_dir(f"hc_{site}_{leaf}", lp + f"hc_{site}_{leaf}")
+            for proj in ("wq_a", "wq_b", "wkv", "wo_a", "wo_b"):
+                _ds_req_lin(f"attn.{proj}", lp + f"attn.{proj}")
+            for dn in ("q_norm.weight", "kv_norm.weight", "attn_sink"):
+                _ds_req_dir(f"attn.{dn}", lp + f"attn.{dn}")
+            if l_idx in kv_src_ids:
+                _ds_req_dir("attn.compressor.norm", lp + "attn.compressor.norm.weight")
+                _ds_req_lin("attn.compressor.wkv", lp + "attn.compressor.wkv")
+                if l_idx < len(comp_ratios) and int(comp_ratios[l_idx]) > 1:
+                    _ds_req_lin("attn.compressor.wgate", lp + "attn.compressor.wgate")
+            if l_idx in idx_src_ids:
+                _ds_req_lin("attn.indexer.weights_proj", lp + "attn.indexer.weights_proj")
+                _ds_req_lin("attn.indexer.wq_b", lp + "attn.indexer.wq_b")
+            if l_idx in eng_ids:
+                _ds_req_lin("engram.embed", lp + "engram.embed")
+                _ds_req_lin("engram.wkv", lp + "engram.wkv")
+                _ds_req_dir("engram.q_weight", lp + "engram.q_weight")
+                _ds_req_dir("engram.k_weight", lp + "engram.k_weight")
+            _ds_req_lin("moe.router", lp + "ffn.gate")
+            for p_name in ("w1", "w2", "w3"):
+                _ds_req_lin(f"moe.expert_{p_name}", lp + f"ffn.experts.{p_name}")
+                _ds_req_lin(f"moe.shared_{p_name}", lp + f"ffn.shared_experts.{p_name}")
+            layers_plan.append(
+                {
+                    "layer_index": l_idx,
+                    "prefix": lp,
+                    "attn_kind": "deepseek_v41_csa2_mla",
+                    "norm_kind": "sinkhorn_hyper_connection",
+                    "mlp_kind": "moe",
+                    "has_engram": l_idx in eng_ids,
                     "slots": l_slots,
                 }
             )
@@ -3798,6 +4219,7 @@ def _plan_repack_layers(
             "entries": entries,
         }
 
+    is_dsv41 = _is_deepseek_v41_raw_config(raw_config)
     qtable = _quantization_table(raw_config)
     quant_method = str(
         qtable.get("quant_method") or qtable.get("format") or ""
@@ -3807,22 +4229,47 @@ def _plan_repack_layers(
     has_4bit_packed_model = any(
         n.endswith(".weight_packed") for n in active_tensors
     ) or any(
-        (n.endswith(".scales") or n.endswith(".weight_scale"))
+        (n.endswith(".scales") or n.endswith(".weight_scale") or n.endswith(".scale"))
         and (
-            (n[: -len(".scales")] if n.endswith(".scales") else n[: -len(".weight_scale")]) + ".biases"
+            n[: -len(".scales")]
+            if n.endswith(".scales")
+            else (
+                n[: -len(".weight_scale")]
+                if n.endswith(".weight_scale")
+                else n[: -len(".scale")]
+            )
         )
+        + ".biases"
         not in active_tensors
         and (
-            (n[: -len(".scales")] if n.endswith(".scales") else n[: -len(".weight_scale")]) + ".weight"
+            (
+                n[: -len(".scales")]
+                if n.endswith(".scales")
+                else (
+                    n[: -len(".weight_scale")]
+                    if n.endswith(".weight_scale")
+                    else n[: -len(".scale")]
+                )
+            )
+            + ".weight"
         )
         in active_tensors
         and active_tensors[
-            (n[: -len(".scales")] if n.endswith(".scales") else n[: -len(".weight_scale")]) + ".weight"
+            (
+                n[: -len(".scales")]
+                if n.endswith(".scales")
+                else (
+                    n[: -len(".weight_scale")]
+                    if n.endswith(".weight_scale")
+                    else n[: -len(".scale")]
+                )
+            )
+            + ".weight"
         ].dtype
         in ("U8", "I8", "U32")
         for n in active_tensors
     )
-    eff_allow_fp8_q8 = bool(allow_fp8_q8 or has_4bit_packed_model)
+    eff_allow_fp8_q8 = bool(allow_fp8_q8 or has_4bit_packed_model or is_dsv41)
 
     consumed: set[str] = set()
 
@@ -3865,27 +4312,59 @@ def _plan_repack_layers(
             fmt = "mivfp4_e2m1_g64_s16_v1"
             base_lay = "mivfp4_expert_rowsplit_g64_v1"
             ver_eff = max(VERSION_V2, artifact_version)
+            target_lay, did_pt = _target_layout_for_object(
+                canon_mod,
+                fmt,
+                base_lay,
+                raw_shp,
+                nax_pretile=nax_pretile,
+                artifact_version=ver_eff,
+                is_embedding=False,
+            )
+        elif qkind == "mxfp4" and is_dsv41:
+            # [MODEL:DeepSeek-V4.1-Flash] Target MIVT SyAv trellis for DeepSeek-V4.1 routed experts (t3 on MTP).
+            fmt = "mivt_syav_t3_v1" if _is_mtp_object_name(canon_mod) else "mivt_syav_t2p5_v1"
+            target_lay = "mivt_expert_tile16_q4_v1"
+            did_pt = True
         elif qkind == "mxfp4":
             fmt = "mxfp4_e2m1_g32_e8m0_v1"
             base_lay = "mx_expert_rowsplit_k128_v1"
             ver_eff = artifact_version
+            target_lay, did_pt = _target_layout_for_object(
+                canon_mod,
+                fmt,
+                base_lay,
+                raw_shp,
+                nax_pretile=nax_pretile,
+                artifact_version=ver_eff,
+                is_embedding=False,
+            )
         elif qkind in ("fp8", "float"):
             fmt = "oq_affine_q8_g64_bf16_v1"
             base_lay = "oq_expert_rowsplit_k128_v1"
             ver_eff = max(VERSION_V2, artifact_version)
+            target_lay, did_pt = _target_layout_for_object(
+                canon_mod,
+                fmt,
+                base_lay,
+                raw_shp,
+                nax_pretile=nax_pretile,
+                artifact_version=ver_eff,
+                is_embedding=False,
+            )
         else:
             fmt = "oq_affine_q4_g64_bf16_v1"
             base_lay = "oq_expert_rowsplit_k128_v1"
             ver_eff = artifact_version
-        target_lay, did_pt = _target_layout_for_object(
-            canon_mod,
-            fmt,
-            base_lay,
-            raw_shp,
-            nax_pretile=nax_pretile,
-            artifact_version=ver_eff,
-            is_embedding=False,
-        )
+            target_lay, did_pt = _target_layout_for_object(
+                canon_mod,
+                fmt,
+                base_lay,
+                raw_shp,
+                nax_pretile=nax_pretile,
+                artifact_version=ver_eff,
+                is_embedding=False,
+            )
         cat = "companion_mtp" if _is_mtp_object_name(canon_mod) else ("nax_pretile" if did_pt else "rowsplit_or_direct")
         cat_counts[cat] += 1
         tensor_cat_counts[cat] += len(src_names)
@@ -3909,7 +4388,16 @@ def _plan_repack_layers(
         info = active_tensors[tname]
         if (
             tname.endswith(".bias")
-            and not tname.endswith(".dt_bias")
+            and not tname.endswith(
+                (
+                    ".dt_bias",
+                    ".e_score_correction_bias",
+                    ".mlp.gate.bias",
+                    ".mlp.gate.bias_vl",
+                    ".ffn.gate.bias",
+                    ".ffn.gate.bias_vl",
+                )
+            )
             and not _is_non_text_tensor_name(tname)
         ):
             consumed.add(tname)
@@ -3952,7 +4440,7 @@ def _plan_repack_layers(
             )
             continue
         if (
-            tname.endswith((".weight_scale_inv", ".weight_scale_2", ".weight_global_scale"))
+            tname.endswith((".weight_scale_inv", ".weight_scale_2", ".weight_global_scale", ".scale"))
             or info.dtype in _FP8_DTYPES
         ):
             mod_base = (
@@ -3961,6 +4449,7 @@ def _plan_repack_layers(
                 .removesuffix(".weight_global_scale")
                 .removesuffix(".weight_scale")
                 .removesuffix(".scales")
+                .removesuffix(".scale")
                 .removesuffix(".weight")
             )
             has_nvfp4_packed = (
@@ -3970,11 +4459,12 @@ def _plan_repack_layers(
             sc_cand = (
                 active_tensors.get(mod_base + ".weight_scale")
                 or active_tensors.get(mod_base + ".scales")
+                or active_tensors.get(mod_base + ".scale")
             )
             if has_nvfp4_packed and sc_cand is not None and (
-                sc_cand.dtype in _FP8_DTYPES or sc_cand.dtype == "U8"
+                sc_cand.dtype in _FP8_DTYPES or sc_cand.dtype in ("U8", "F8_E8M0")
             ):
-                # NVFP4 module handled below in packed / quantized module loops
+                # NVFP4 / MXFP4 module handled below in packed / quantized module loops
                 continue
             related = [
                 cand
@@ -3984,6 +4474,7 @@ def _plan_repack_layers(
                     ".weight_scale",
                     ".weight_scale_2",
                     ".weight_global_scale",
+                    ".scale",
                     *_IGNORED_RUNTIME_SCALE_SUFFIXES,
                 )
                 if (cand := mod_base + suffix) in active_tensors and cand not in consumed
@@ -3997,28 +4488,34 @@ def _plan_repack_layers(
                 and w_cand_info.dtype in _FP8_DTYPES
                 and len(w_cand_info.shape) in (2, 3)
             ):
-                # Mixed NVFP4/MXFP4 + FP8 (or explicit fp8->q8): promote sensitive FP8 layers to isomorphic oq_affine_q8_g64_bf16_v1!
                 logical_shape = tuple(int(d) for d in w_cand_info.shape)
-                fmt = "oq_affine_q8_g64_bf16_v1"
-                base_lay = "oq_rowsplit_k128_v1" if len(logical_shape) == 2 else "oq_expert_rowsplit_k128_v1"
                 use = infer_weight_use(mod_base)
                 is_mtp = _is_mtp_object_name(mod_base)
-                target_lay, did_pt = _target_layout_for_object(
-                    mod_base,
-                    fmt,
-                    base_lay,
-                    logical_shape,
-                    nax_pretile=nax_pretile,
-                    artifact_version=max(VERSION_V2, artifact_version),
-                    is_embedding=(use == "embedding"),
-                )
-                if (
-                    target_lay == base_lay
-                    and nax_pretile
-                    and len(logical_shape) == 2
-                    and use not in ("embedding", "moe_router", "moe_shared_gate", "qwen4_hc_inject")
-                ):
-                    target_lay, did_pt = "oq_nax_lane_g64_v2", True
+                if use == "deepseek_engram_embed":
+                    # [MODEL:DeepSeek-V4.1-Flash] Keep Engram embeddings in native row-interleaved FP8+UE8M0 for SSD pread.
+                    fmt = "engram_fp8_e4m3_ue8m0_row_v1"
+                    target_lay = "engram_row_interleaved_v1"
+                    did_pt = False
+                else:
+                    # Mixed NVFP4/MXFP4 + FP8 (or explicit fp8->q8): promote sensitive FP8 layers to isomorphic oq_affine_q8_g64_bf16_v1!
+                    fmt = "oq_affine_q8_g64_bf16_v1"
+                    base_lay = "oq_rowsplit_k128_v1" if len(logical_shape) == 2 else "oq_expert_rowsplit_k128_v1"
+                    target_lay, did_pt = _target_layout_for_object(
+                        mod_base,
+                        fmt,
+                        base_lay,
+                        logical_shape,
+                        nax_pretile=nax_pretile,
+                        artifact_version=max(VERSION_V2, artifact_version),
+                        is_embedding=(use == "embedding"),
+                    )
+                    if (
+                        target_lay == base_lay
+                        and nax_pretile
+                        and len(logical_shape) == 2
+                        and use not in ("embedding", "moe_router", "moe_shared_gate", "qwen4_hc_inject")
+                    ):
+                        target_lay, did_pt = "oq_nax_lane_g64_v2", True
                 cat = "companion_mtp" if is_mtp else ("nax_pretile" if did_pt else "rowsplit_or_direct")
                 cat_counts[cat] += 1
                 tensor_cat_counts[cat] += len(related or [tname])
@@ -4473,7 +4970,7 @@ def _plan_repack_layers(
                 ".ple_embedding.ngram_heads_vocab_sizes",
             )
         )
-        if not ple_scale and tname.endswith((".scales", ".biases", ".weight_scale", ".weight_shape")):
+        if not ple_scale and tname.endswith((".scales", ".scale", ".biases", ".weight_scale", ".weight_shape")):
             _record_blocker(
                 tname,
                 info.shape,
@@ -4541,7 +5038,7 @@ def _plan_repack_layers(
             }
         )
 
-    if first_blocker is None and quant_method in (
+    blocked_qmethods = {
         "awq",
         "gptq",
         "fp8",
@@ -4552,7 +5049,11 @@ def _plan_repack_layers(
         "hqq",
         "exl2",
         "marlin",
-    ):
+    }
+    if eff_allow_fp8_q8 or is_dsv41:
+        # [MODEL:DeepSeek-V4.1-Flash] Mixed FP8/FP4 checkpoints convert FP8->Q8 (or row-FP8 for Engram) cleanly.
+        blocked_qmethods.discard("fp8")
+    if first_blocker is None and quant_method in blocked_qmethods:
         sample_name = next(iter(sorted(active_tensors)), "<config>")
         sample_shape = list(active_tensors[sample_name].shape) if sample_name in active_tensors else []
         _record_blocker(
@@ -4604,9 +5105,10 @@ def _evaluate_graph_capability_gate(
     root_mt = str(raw_config.get("model_type") or "").strip()
     text_mt = str((raw_config.get("text_config") or {}).get("model_type") or "").strip()
     is_dflash2 = config_layout == "dflash2"
+    is_dsv41 = _is_deepseek_v41_raw_config(raw_config)
     hint_matched = (
         True
-        if is_dflash2 and root_mt.lower() == "qwen3"
+        if (is_dflash2 and root_mt.lower() == "qwen3") or is_dsv41
         else (
             root_mt.lower() in KNOWN_MODEL_TYPE_HINTS
             or text_mt.lower() in KNOWN_MODEL_TYPE_HINTS
@@ -4818,13 +5320,16 @@ def _evaluate_graph_capability_gate(
         return base_gate
 
     # --- Architecture Detection & Blockers (checked on ALL non-DFlash2 checkpoints) ---
-    # 1. MLA (DeepSeek-V2 / V3 / R1 / V4.1 Multi-head Latent Attention) — natively supported!
-    is_mla = any(
-        text_cfg.get(k) is not None or raw_config.get(k) is not None
-        for k in _MLA_CONFIG_KEYS
-    ) or any(
-        any(f".{marker}." in ("." + tname) or ("." + tname).endswith(f".{marker}") for marker in _MLA_TENSOR_MARKERS)
-        for tname in active_names
+    # 1. MLA (DeepSeek-V2 / V3 / R1 Multi-head Latent Attention) — isolated from DeepSeek-V4.1!
+    is_mla = (not is_dsv41) and (
+        any(
+            text_cfg.get(k) is not None or raw_config.get(k) is not None
+            for k in _MLA_CONFIG_KEYS
+        )
+        or any(
+            any(f".{marker}." in ("." + tname) or ("." + tname).endswith(f".{marker}") for marker in _MLA_TENSOR_MARKERS)
+            for tname in active_names
+        )
     )
     base_gate["is_mla"] = is_mla
 
@@ -4856,7 +5361,7 @@ def _evaluate_graph_capability_gate(
             )
 
     # 3. Unknown layer_types / hidden_act / additive .bias
-    is_qwen4 = (
+    is_qwen4 = (not is_dsv41) and (
         root_mt in ("qwen4_exp", "qwen4_exp_text", "qwen4", "qwen4_text", "qwen4_moe", "qwen4_moe_text")
         or text_mt in ("qwen4_exp_text", "qwen4_text", "qwen4_moe_text", "qwen4", "qwen4_moe")
         or _opt_int(text_cfg, "hc_count", default=1) > 1
@@ -4883,6 +5388,8 @@ def _evaluate_graph_capability_gate(
             and not tname.endswith(".e_score_correction_bias")
             and not tname.endswith(".mlp.gate.bias")
             and not tname.endswith(".mlp.gate.bias_vl")
+            and not tname.endswith(".ffn.gate.bias")
+            and not tname.endswith(".ffn.gate.bias_vl")
         ):
             return _fail(
                 "unsupported_linear_bias",
@@ -4890,6 +5397,224 @@ def _evaluate_graph_capability_gate(
                 blocker_tensor=tname,
                 blocker_shape=tensors[tname].shape,
             )
+
+    # [MODEL:DeepSeek-V4.1-Flash] Dedicated DeepSeek-V4.1 (CED + CSA2 + Sinkhorn HC + Engram + DSpark MTP) gate.
+    if is_dsv41:
+        base_gate["topology"] = "deepseek_v41_ced_moe384_engram_v1"
+        if not require_complete_model and "num_hidden_layers" not in text_cfg:
+            base_gate["eligible"] = True
+            base_gate["reason"] = "ok"
+            return base_gate
+        n_layers = _opt_int(text_cfg, "num_hidden_layers")
+        if n_layers <= 0:
+            return _fail(
+                "invalid_num_hidden_layers",
+                f"Missing or non-positive num_hidden_layers={text_cfg.get('num_hidden_layers')!r} in config.json",
+            )
+        h = _opt_int(text_cfg, "hidden_size")
+        if h <= 0 or (not allow_canonical_pad64 and (h < 64 or (h % 64) != 0)):
+            return _fail(
+                "invalid_hidden_size",
+                f"Unsupported DeepSeek-V4.1 hidden_size={h}; requires >= 64 and divisible by 64",
+            )
+        vocab = _opt_int(text_cfg, "vocab_size")
+        if vocab <= 0:
+            return _fail(
+                "invalid_vocab_size",
+                f"Missing or non-positive vocab_size={text_cfg.get('vocab_size')!r} in config.json",
+            )
+        num_experts = _opt_int(text_cfg, "n_routed_experts", "num_experts", "num_local_experts", default=0)
+        base_gate["num_experts"] = num_experts
+        if num_experts < 2 or num_experts > 512:
+            return _fail(
+                "invalid_moe_geometry",
+                f"Unsupported DeepSeek-V4.1 routed expert count {num_experts}; expected 2..512",
+            )
+        top_k = _opt_int(text_cfg, "num_experts_per_tok", "num_experts_per_token", "top_k", default=0)
+        base_gate["num_experts_per_tok"] = top_k
+        if top_k < 1 or top_k > 16 or top_k > num_experts:
+            return _fail(
+                "invalid_moe_geometry",
+                f"Unsupported DeepSeek-V4.1 num_experts_per_tok={top_k} for n_routed_experts={num_experts}",
+            )
+        moe_inter = _opt_int(text_cfg, "moe_intermediate_size", "intermediate_size", default=0)
+        base_gate["intermediate_size"] = moe_inter
+        if moe_inter <= 0 or (not allow_canonical_pad64 and (moe_inter < 64 or (moe_inter % 64) != 0)):
+            return _fail(
+                "invalid_intermediate_size",
+                f"Unsupported DeepSeek-V4.1 moe_intermediate_size={moe_inter}; requires >= 64 and divisible by 64",
+            )
+        q_heads = _opt_int(text_cfg, "num_attention_heads")
+        kv_heads = _opt_int(text_cfg, "num_key_value_heads", default=1)
+        head_dim = _opt_int(text_cfg, "head_dim", default=0)
+        base_gate["head_dim"] = head_dim
+        if q_heads <= 0 or kv_heads <= 0 or (q_heads % kv_heads) != 0:
+            return _fail(
+                "invalid_attention_heads",
+                f"Invalid DeepSeek-V4.1 head counts: num_attention_heads={q_heads}, num_key_value_heads={kv_heads}",
+            )
+        if head_dim <= 0 or (head_dim % 64) != 0:
+            return _fail(
+                "unsupported_head_dim",
+                f"Unsupported DeepSeek-V4.1 head_dim={head_dim}; requires positive multiple of 64",
+            )
+        qk_rope_head_dim = _opt_int(text_cfg, "qk_rope_head_dim", default=0)
+        if qk_rope_head_dim < 2 or (qk_rope_head_dim % 2) != 0 or qk_rope_head_dim > head_dim:
+            return _fail(
+                "invalid_rope_parameters",
+                f"Invalid DeepSeek-V4.1 qk_rope_head_dim={qk_rope_head_dim} for head_dim={head_dim}",
+            )
+        q_lora_rank = _opt_int(text_cfg, "q_lora_rank", default=0)
+        o_lora_rank = _opt_int(text_cfg, "o_lora_rank", default=0)
+        o_groups = _opt_int(text_cfg, "o_groups", default=0)
+        if q_lora_rank <= 0 or o_lora_rank <= 0 or o_groups <= 0 or (q_heads % o_groups) != 0:
+            return _fail(
+                "invalid_mla_geometry",
+                f"Invalid DeepSeek-V4.1 projection ranks: q_lora_rank={q_lora_rank}, o_lora_rank={o_lora_rank}, o_groups={o_groups}, q_heads={q_heads}",
+            )
+        hc_mult = _opt_int(text_cfg, "hc_mult", default=1)
+        if hc_mult < 2:
+            return _fail(
+                "invalid_hyper_connections",
+                f"DeepSeek-V4.1 requires hc_mult >= 2, got {hc_mult}",
+            )
+        comp_ratios = text_cfg.get("compress_ratios")
+        if (
+            not isinstance(comp_ratios, list)
+            or len(comp_ratios) < n_layers
+            or any(not _is_strict_int(r) or int(r) < 0 for r in comp_ratios)
+        ):
+            return _fail(
+                "invalid_compress_ratios",
+                f"DeepSeek-V4.1 requires compress_ratios list of non-negative ints with len >= {n_layers}",
+            )
+        kv_src_raw = text_cfg.get("kv_source_layer_ids") or []
+        idx_src_raw = text_cfg.get("index_source_layer_ids") or []
+        eng_raw = text_cfg.get("engram_layer_ids") or []
+        for field_name, id_list in (
+            ("kv_source_layer_ids", kv_src_raw),
+            ("index_source_layer_ids", idx_src_raw),
+            ("engram_layer_ids", eng_raw),
+        ):
+            if not isinstance(id_list, list) or any(
+                not _is_strict_int(x) or not (0 <= int(x) < n_layers) for x in id_list
+            ):
+                return _fail(
+                    "invalid_deepseek_v41_layer_ids",
+                    f"DeepSeek-V4.1 {field_name}={id_list!r} must contain layer indices in 0..{n_layers - 1}",
+                )
+        kv_src_ids = {int(x) for x in kv_src_raw}
+        idx_src_ids = {int(x) for x in idx_src_raw}
+        eng_ids = {int(x) for x in eng_raw}
+
+        ds_suffix_set: set[str] = set()
+        ds_module_set: set[str] = set()
+        for n in text_names:
+            pos = 0
+            while True:
+                ds_suffix_set.add(n[pos:])
+                dot = n.find(".", pos)
+                if dot < 0:
+                    break
+                pos = dot + 1
+            for suf in (".weight", ".weight_packed"):
+                if n.endswith(suf):
+                    mod_name = n[: -len(suf)]
+                    mpos = 0
+                    while True:
+                        ds_module_set.add(mod_name[mpos:])
+                        mdot = mod_name.find(".", mpos)
+                        if mdot < 0:
+                            break
+                        mpos = mdot + 1
+                    break
+
+        if "embed.weight" not in ds_suffix_set:
+            return _fail("missing_required_tensor", "Missing required DeepSeek-V4.1 tensor 'embed.weight'")
+        if "norm.weight" not in ds_suffix_set:
+            return _fail("missing_required_tensor", "Missing required DeepSeek-V4.1 tensor 'norm.weight'")
+        if not base_gate["tie_word_embeddings"] and "head" not in ds_module_set:
+            return _fail("missing_required_tensor", "Missing required DeepSeek-V4.1 tensor 'head.weight'")
+
+        for l_idx in range(n_layers):
+            for req_t in (
+                f"layers.{l_idx}.attn_norm.weight",
+                f"layers.{l_idx}.ffn_norm.weight",
+                f"layers.{l_idx}.attn.q_norm.weight",
+                f"layers.{l_idx}.attn.kv_norm.weight",
+                f"layers.{l_idx}.attn.attn_sink",
+            ):
+                if req_t not in ds_suffix_set:
+                    return _fail("missing_required_tensor", f"Missing required DeepSeek-V4.1 tensor '{req_t}'")
+            for site in ("attn", "ffn"):
+                for leaf in ("base", "fn", "scale"):
+                    hc_t = f"layers.{l_idx}.hc_{site}_{leaf}"
+                    if hc_t not in ds_suffix_set:
+                        return _fail("missing_required_tensor", f"Missing required DeepSeek-V4.1 HC tensor '{hc_t}'")
+            for proj in ("wq_a", "wq_b", "wkv", "wo_a", "wo_b"):
+                mod_k = f"layers.{l_idx}.attn.{proj}"
+                if mod_k not in ds_module_set:
+                    return _fail("missing_required_tensor", f"Missing required DeepSeek-V4.1 attention projection '{mod_k}'")
+            if l_idx in kv_src_ids:
+                if f"layers.{l_idx}.attn.compressor.norm.weight" not in ds_suffix_set:
+                    return _fail(
+                        "missing_required_tensor",
+                        f"Missing required DeepSeek-V4.1 compressor tensor 'layers.{l_idx}.attn.compressor.norm.weight'",
+                    )
+                if f"layers.{l_idx}.attn.compressor.wkv" not in ds_module_set:
+                    return _fail(
+                        "missing_required_tensor",
+                        f"Missing required DeepSeek-V4.1 compressor projection 'layers.{l_idx}.attn.compressor.wkv'",
+                    )
+                if int(comp_ratios[l_idx]) > 1 and f"layers.{l_idx}.attn.compressor.wgate" not in ds_module_set:
+                    return _fail(
+                        "missing_required_tensor",
+                        f"Missing required DeepSeek-V4.1 compressor projection 'layers.{l_idx}.attn.compressor.wgate'",
+                    )
+            if l_idx in idx_src_ids:
+                for idx_mod in ("weights_proj", "wq_b"):
+                    if f"layers.{l_idx}.attn.indexer.{idx_mod}" not in ds_module_set:
+                        return _fail(
+                            "missing_required_tensor",
+                            f"Missing required DeepSeek-V4.1 indexer projection 'layers.{l_idx}.attn.indexer.{idx_mod}'",
+                        )
+            if l_idx in eng_ids:
+                for eng_mod in ("embed", "wkv"):
+                    if f"layers.{l_idx}.engram.{eng_mod}" not in ds_module_set:
+                        return _fail(
+                            "missing_required_tensor",
+                            f"Missing required DeepSeek-V4.1 Engram projection 'layers.{l_idx}.engram.{eng_mod}'",
+                        )
+                for eng_dir in ("q_weight", "k_weight"):
+                    if f"layers.{l_idx}.engram.{eng_dir}" not in ds_suffix_set:
+                        return _fail(
+                            "missing_required_tensor",
+                            f"Missing required DeepSeek-V4.1 Engram tensor 'layers.{l_idx}.engram.{eng_dir}'",
+                        )
+            if f"layers.{l_idx}.ffn.gate" not in ds_module_set:
+                return _fail("missing_required_tensor", f"Missing required MoE router 'layers.{l_idx}.ffn.gate'")
+            for w_proj in ("w1", "w2", "w3"):
+                if f"layers.{l_idx}.ffn.shared_experts.{w_proj}" not in ds_module_set:
+                    return _fail(
+                        "missing_required_tensor",
+                        f"Missing required MoE shared_expert projection 'layers.{l_idx}.ffn.shared_experts.{w_proj}'",
+                    )
+                has_stacked = f"layers.{l_idx}.ffn.experts.{w_proj}" in ds_module_set
+                has_unstacked = f"layers.{l_idx}.ffn.experts.0.{w_proj}" in ds_module_set
+                if not (has_stacked or has_unstacked):
+                    return _fail(
+                        "missing_required_tensor",
+                        f"Missing required MoE expert projection 'layers.{l_idx}.ffn.experts.{w_proj}'",
+                    )
+
+        base_gate["full_attention_layers"] = n_layers
+        base_gate["linear_attention_layers"] = 0
+        base_gate["has_shared_expert"] = True
+        base_gate["has_hyper_connections"] = True
+        base_gate["has_engram"] = bool(eng_ids)
+        base_gate["eligible"] = True
+        base_gate["reason"] = "ok"
+        return base_gate
 
     # Minimal low-level container fixture bypass (when write_artifact is called on synthetic
     # shard unit-test stubs that omit num_hidden_layers; inspect_source_checkpoint always sets
@@ -5481,6 +6206,15 @@ def _detect_profile_from_headers(
 ) -> str:
     if _is_dflash2_config(raw_config):
         return "dflash2_bf16"
+    if _is_deepseek_v41_raw_config(raw_config):
+        # [MODEL:DeepSeek-V4.1-Flash] Mixed FP8 + MXFP4-style I8/UE8M0 checkpoint profile.
+        active_dsv = {n: info for n, info in tensors.items() if not _is_non_text_tensor_name(n)}
+        has_fp8_or_fp4 = any(
+            info.dtype in _FP8_DTYPES
+            or (n.endswith(".scale") and info.dtype in ("F8_E8M0", *_FP8_DTYPES))
+            for n, info in active_dsv.items()
+        )
+        return "deepseek_v41_fp8_fp4_mixed" if has_fp8_or_fp4 else "direct_bf16"
     active = {n: info for n, info in tensors.items() if not _is_non_text_tensor_name(n)}
     qtable = _quantization_table(raw_config)
     mode = str(qtable.get("mode") or qtable.get("quant_method") or "").strip().lower()
@@ -8527,6 +9261,41 @@ def _expected_plane_bytes(record: dict) -> dict[str, int] | None:
     logical_k = int(record["shape"][-1])
     padded_k = int(record.get("padded_k", 0))
     layout = record.get("layout")
+    if fmt in _ENGRAM_ROW_FORMATS:
+        if (
+            layout != _ENGRAM_ROW_LAYOUT
+            or len(record["shape"]) != 2
+            or padded_k != logical_k
+        ):
+            raise ValueError("invalid engram row-interleaved layout")
+        if fmt == "engram_fp8_e4m3_ue8m0_row_v1":
+            if (logical_k % 32) != 0:
+                raise ValueError("engram_fp8_e4m3_ue8m0_row_v1 requires K % 32 == 0")
+            row_bytes = logical_k + logical_k // 32
+        else:
+            if (logical_k % 64) != 0:
+                raise ValueError("engram_affine_q6_g64_row_v1 requires K % 64 == 0")
+            row_bytes = logical_k // 2 + logical_k // 4 + (logical_k // 64) * 4
+        return {"data": rows * row_bytes}
+    if fmt in _MIVT_FORMATS:
+        if len(record["shape"]) not in (2, 3):
+            raise ValueError("artifact mivt shape must be rank 2 or 3")
+        inp_tf = record.get("input_transform", "none")
+        req_k = 256 if inp_tf == "rht256" else 64
+        if padded_k < align_up(logical_k, req_k) or (padded_k % req_k) != 0:
+            raise ValueError(f"invalid MIVT padded_k={padded_k} for K={logical_k}, transform={inp_tf}")
+        e_count = int(record["shape"][0]) if len(record["shape"]) == 3 else 1
+        n_dim = int(record["shape"][-2])
+        padded_n = align_up(n_dim, 16)
+        nt = padded_n // 16
+        kt = padded_k // 16
+        _, w_words, _ = _MIVT_FORMATS[fmt]
+        return {
+            "tq_words": e_count * nt * kt * w_words * 4,
+            "tq_rscale": e_count * padded_n * 2,
+            "tq_isign": e_count * (padded_k // 8),
+            "tq_osign": e_count * (padded_n // 8),
+        }
     is_v21_pad64 = fmt in _MIVFP4_FORMATS or layout == "oq_nax_lane_g64_v2"
     if fmt in _ENGRAM_ROW_INTERLEAVED_FORMATS or layout == _ENGRAM_ROW_INTERLEAVED_LAYOUT:
         if (
@@ -8684,7 +9453,7 @@ def _validate_object_contract(
     if not _is_lower_hex(record.get("object_sha256"), 64):
         raise ValueError("artifact object checksum metadata is invalid")
     input_transform = record.get("input_transform", "none")
-    if not isinstance(input_transform, str) or input_transform not in ("none", "fwht64"):
+    if not isinstance(input_transform, str) or input_transform not in ("none", "fwht64", "rht64", "rht256"):
         raise ValueError(f"unsupported artifact input_transform: {input_transform!r}")
     fmt_id = record.get("format", "")
     layout_id = record.get("layout", "")
@@ -8694,6 +9463,21 @@ def _validate_object_contract(
         and (container_version != VERSION_V2 or input_transform != "none")
     ):
         raise ValueError("compact g32 embedding requires an untransformed v2 matrix")
+    if fmt_id in _ENGRAM_ROW_FORMATS and (container_version < VERSION_V2 or input_transform != "none"):
+        raise ValueError("engram_row_interleaved requires an untransformed v2 matrix")
+    if input_transform in ("rht64", "rht256"):
+        rht_b = 256 if input_transform == "rht256" else 64
+        if container_version < VERSION_V2:
+            raise ValueError("input_transform=rht requires container version 2")
+        pk_val = int(record.get("padded_k", 0))
+        if (
+            fmt_id.startswith("direct_")
+            or len(record.get("shape", [])) < 2
+            or int(record["shape"][-1]) <= 0
+            or pk_val < rht_b
+            or (pk_val % rht_b) != 0
+        ):
+            raise ValueError("invalid geometry for input_transform=rht")
     if input_transform == "fwht64":
         if container_version < VERSION_V2:
             raise ValueError("input_transform=fwht64 requires container version 2")
@@ -8710,10 +9494,10 @@ def _validate_object_contract(
         elif int(record["shape"][-1]) < 64 or (int(record["shape"][-1]) % 64) != 0:
             raise ValueError("invalid geometry for input_transform=fwht64")
     if (
-        (layout_id in _AFFINE_NAX_V2_LAYOUTS or fmt_id in _MIVFP4_FORMATS)
+        (layout_id in _AFFINE_NAX_V2_LAYOUTS or fmt_id in _MIVFP4_FORMATS or fmt_id in _MIVT_FORMATS or fmt_id in _ENGRAM_ROW_FORMATS)
         and container_version < VERSION_V2
     ):
-        raise ValueError("v2 NAX lane / mivfp4 layout requires container version 2")
+        raise ValueError("v2 NAX lane / mivfp4 / mivt / engram layout requires container version 2")
     expected = _expected_plane_bytes(record)
     planes = record["planes"]
     kinds = [plane.get("kind") for plane in planes]
@@ -8722,7 +9506,13 @@ def _validate_object_contract(
     if expected is not None:
         is_expert = len(record["shape"]) > 2
         allowed_layouts = (
-            (
+            (_ENGRAM_ROW_LAYOUT,)
+            if fmt_id in _ENGRAM_ROW_FORMATS
+            else ("mivt_expert_tile16_q4_v1",)
+            if (is_expert and fmt_id in _MIVT_FORMATS)
+            else ("mivt_tile16_q4_v1",)
+            if fmt_id in _MIVT_FORMATS
+            else (
                 "mivfp4_expert_nax_lane_g64_v2",
                 "mivfp4_expert_rowsplit_g64_v1",
                 _MIVFP4_COLOCATED_LAYOUT,
@@ -9367,6 +10157,91 @@ def decode_artifact_row(
                 bias = _bf16_to_float(biases[group * 2 : group * 2 + 2])
                 values.append(scale * code + bias)
             return _finalize(values)
+        if record["format"] in _ENGRAM_ROW_FORMATS:
+            row_bytes = planes["data"]["bytes"] // row_count
+            raw_row = np.frombuffer(read_plane("data", row * row_bytes, row_bytes), dtype=np.uint8)
+            decoded = decode_engram_row_interleaved_f32(raw_row, logical_k, record["format"])
+            return decoded[start : start + count].tolist()
+        if record["format"] in _MIVT_FORMATS:
+            ks, w_words, unit_val = _MIVT_FORMATS[record["format"]]
+            del ks
+            n_dim = int(record["shape"][-2])
+            padded_n = align_up(n_dim, 16)
+            nt = padded_n // 16
+            kt = padded_k // 16
+            e_idx = row // n_dim
+            r_in_e = row % n_dim
+            tn = r_in_e // 16
+            r_local = r_in_e % 16
+            kt_groups = kt // 4
+            w_groups = w_words // 4
+            inp_tf = record.get("input_transform", "none")
+            unrot_mivt = logical_unrotated and inp_tf in ("rht64", "rht256")
+            rht_b = 256 if inp_tf == "rht256" else 64
+            rht_start = (start // rht_b) * rht_b if unrot_mivt else start
+            rht_end = (((start + count + rht_b - 1) // rht_b) * rht_b) if unrot_mivt else (start + count)
+            tk_begin = rht_start // 16
+            tk_end = (rht_end + 15) // 16
+            rscale_raw = np.frombuffer(
+                read_plane("tq_rscale", (e_idx * padded_n + tn * 16) * 2, 16 * 2),
+                dtype="<f2",
+            ).astype(np.float32)
+
+            def _read_tile_u32(tk_val: int) -> np.ndarray:
+                g = tk_val // 4
+                sub = tk_val % 4
+                words_list: list[np.ndarray] = []
+                for q4 in range(w_groups):
+                    u32_idx = ((((e_idx * nt + tn) * kt_groups + g) * w_groups + q4) * 4 + sub) * 4
+                    words_list.append(
+                        np.frombuffer(read_plane("tq_words", u32_idx * 4, 16), dtype="<u4")
+                    )
+                return np.concatenate(words_list)
+
+            tiles_u8 = np.stack(
+                [decode_syav_tile_u8(_read_tile_u32(tk), record["format"]) for tk in range(tk_begin, tk_end)],
+                axis=0,
+            )
+            # tiles_u8 shape [num_tk, 16, 16] -> [16, num_tk * 16]
+            panel_u8 = tiles_u8.transpose(1, 0, 2).reshape(16, (tk_end - tk_begin) * 16)
+            if not unrot_mivt:
+                c0 = start - tk_begin * 16
+                c1 = c0 + count
+                row_f32 = (
+                    rscale_raw[r_local]
+                    * np.float32(unit_val)
+                    * (panel_u8[r_local, c0:c1].astype(np.float32) - _MIVT_SYAV_CENTRE)
+                )
+                return row_f32.tolist()
+
+            sub_c0 = rht_start - tk_begin * 16
+            sub_c1 = rht_end - tk_begin * 16
+            panel_f32 = (
+                rscale_raw[:, None]
+                * np.float32(unit_val)
+                * (panel_u8[:, sub_c0:sub_c1].astype(np.float32) - _MIVT_SYAV_CENTRE)
+            )
+            fwht_f32_inplace(panel_f32, rht_b)
+            col_off = start - rht_start
+            slice_16 = np.ascontiguousarray(panel_f32[:, col_off : col_off + count].T, dtype=np.float32)
+            fwht_f32_inplace(slice_16, 16)
+            isign_bytes = np.frombuffer(
+                read_plane("tq_isign", e_idx * (padded_k // 8), padded_k // 8),
+                dtype=np.uint8,
+            )
+            osign_bytes = np.frombuffer(
+                read_plane("tq_osign", e_idx * (padded_n // 8), padded_n // 8),
+                dtype=np.uint8,
+            )
+            osign_val = -1.0 if ((osign_bytes[r_in_e >> 3] >> (r_in_e & 7)) & 1) else 1.0
+            cols_idx = np.arange(start, start + count, dtype=np.int64)
+            isign_vals = np.where(
+                ((isign_bytes[cols_idx >> 3] >> (cols_idx & 7)) & 1) != 0,
+                np.float32(-1.0),
+                np.float32(1.0),
+            )
+            return (slice_16[:, r_local] * np.float32(osign_val) * isign_vals).tolist()
+
         if record["format"] == "mxfp4_e2m1_g32_e8m0_v1":
             if record.get("layout") == "mx_nax_tiled_bk128_v1":
                 if (
@@ -12028,6 +12903,22 @@ def _format_registry_for_objects(object_records: list[dict]) -> dict[str, dict]:
                 "super_scale": "BF16",
                 "sub_scale": "U4",
             }
+        elif format_id in _MIVT_FORMATS:
+            ks, w_words, unit_val = _MIVT_FORMATS[format_id]
+            registry[format_id] = {
+                "code": "SYAV",
+                "ks": ks,
+                "words_per_tile": w_words,
+                "unit": unit_val,
+                "centre": float(_MIVT_SYAV_CENTRE),
+                "rscale": "F16",
+            }
+        elif format_id in _ENGRAM_ROW_FORMATS:
+            registry[format_id] = (
+                {"code": "F8_E4M3FN", "group_size": 32, "scale": "F8_E8M0"}
+                if format_id == "engram_fp8_e4m3_ue8m0_row_v1"
+                else {"code_bits": 6, "group_size": 64, "scale": "BF16", "bias": "BF16"}
+            )
         else:
             raise ValueError(f"unsupported format registry entry {format_id}")
     return registry

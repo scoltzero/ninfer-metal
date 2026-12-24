@@ -34,7 +34,9 @@ enum class KvArchAdapterKind : std::uint8_t {
   full_attention = 0,       // Pure Full-Attn (e.g. Llama/Qwen2.5/Qwen3/Mistral)
   hybrid_gdn_full_attn = 1, // Hybrid GDN (linear_attention) + Full-Attn
   qwen4_qsa_hybrid = 3,
-  mla_latent = 2, // DeepSeek MLA latent cache (c_kv + k_pe)
+  mla_latent = 2,           // DeepSeek MLA latent cache (c_kv + k_pe)
+  // [MODEL:DeepSeek-V4.1-Flash] 4-layer shared CSA2 Main KV (FP4/BF16) + 8-layer FP8 Indexer.
+  deepseek_v41_csa2 = 4,
 };
 
 namespace kv_accel_detail {
@@ -123,6 +125,8 @@ kv_arch_adapter_kind_to_string(KvArchAdapterKind kind) noexcept {
     return "qwen4_qsa_hybrid";
   case KvArchAdapterKind::mla_latent:
     return "mla_latent";
+  case KvArchAdapterKind::deepseek_v41_csa2:
+    return "deepseek_v41_csa2";
   }
   return "full_attention";
 }
@@ -144,6 +148,9 @@ try_parse_kv_arch_adapter_kind(std::string_view value) noexcept {
   }
   if (kv_accel_detail::ascii_iequals(value, "mla_latent")) {
     return KvArchAdapterKind::mla_latent;
+  }
+  if (kv_accel_detail::ascii_iequals(value, "deepseek_v41_csa2")) {
+    return KvArchAdapterKind::deepseek_v41_csa2;
   }
   return std::nullopt;
 }
@@ -824,6 +831,69 @@ private:
   std::uint32_t page_tokens_ = kDefaultKvPageTokens;
   std::uint32_t kv_lora_rank_ = 0;
   std::uint32_t qk_rope_head_dim_ = 0;
+  std::vector<KvLayerPolicy> policies_;
+  std::vector<std::uint32_t> evictable_;
+  std::vector<std::uint32_t> exempt_;
+};
+
+// [MODEL:DeepSeek-V4.1-Flash] 4-layer shared CSA2 Main KV (FP4 E2M1+E4M3 default,
+// or BF16 fallback) + 8-layer FP8 Indexer geometry (~1.7 KiB/tok FP4).
+class DeepSeekV41Csa2Adapter final : public KvArchitectureAdapter {
+public:
+  explicit DeepSeekV41Csa2Adapter(
+      const QwenModelConfig &config,
+      std::uint32_t page_tokens = kDefaultKvPageTokens);
+
+  [[nodiscard]] KvArchAdapterKind kind() const noexcept override;
+  [[nodiscard]] std::string_view name() const noexcept override;
+  [[nodiscard]] std::uint32_t total_layers() const noexcept override;
+  [[nodiscard]] std::uint32_t page_tokens() const noexcept override;
+  [[nodiscard]] const std::vector<KvLayerPolicy> &
+  layer_policies() const noexcept override;
+  [[nodiscard]] const KvLayerPolicy &
+  layer_policy(std::uint32_t layer_index) const override;
+  [[nodiscard]] std::span<const std::uint32_t>
+  evictable_layers() const noexcept override;
+  [[nodiscard]] std::span<const std::uint32_t>
+  exempt_layers() const noexcept override;
+  [[nodiscard]] bool has_recurrent_state() const noexcept override;
+  [[nodiscard]] bool uses_latent_kv_pages() const noexcept override;
+  [[nodiscard]] bool allows_intra_session_cold_kv_recall() const noexcept override;
+  [[nodiscard]] bool never_backtrack_recurrent_on_recall() const noexcept override;
+  [[nodiscard]] bool
+  supports_storage_format(KvStorageFormat format) const noexcept override;
+  [[nodiscard]] bool
+  supports_kv_dtype(std::string_view kv_dtype) const noexcept override;
+  [[nodiscard]] std::uint64_t
+  kv_page_bytes_per_layer(KvStorageFormat format) const override;
+  [[nodiscard]] std::uint64_t
+  kv_page_bytes_all_evictable_layers(KvStorageFormat format) const override;
+  [[nodiscard]] std::uint32_t
+  recommend_budget_tokens(std::uint32_t max_context,
+                          std::uint64_t memory_budget_bytes = 0) const noexcept override;
+  [[nodiscard]] KvAccelResolution
+  resolve(const KvAccelSupportQuery &query) const override;
+
+  [[nodiscard]] std::uint32_t index_owner_layer_count() const noexcept {
+    return index_owner_layer_count_;
+  }
+  [[nodiscard]] std::uint32_t head_dim() const noexcept { return head_dim_; }
+  [[nodiscard]] double
+  effective_bytes_per_token(KvStorageFormat format) const noexcept;
+  [[nodiscard]] std::uint64_t
+  estimated_session_kv_bytes(KvStorageFormat format,
+                             std::uint32_t tokens) const noexcept;
+  [[nodiscard]] static bool
+  is_actkv_recommended(KvStorageFormat format, std::uint32_t max_context,
+                       std::uint32_t max_concurrency) noexcept;
+
+private:
+  std::uint32_t page_tokens_ = kDefaultKvPageTokens;
+  std::uint32_t head_dim_ = 512;
+  std::uint32_t index_owner_layer_count_ = 0;
+  std::uint32_t index_head_dim_ = 64;
+  std::uint32_t sliding_window_ = 128;
+  std::vector<std::uint32_t> owner_compress_ratios_;
   std::vector<KvLayerPolicy> policies_;
   std::vector<std::uint32_t> evictable_;
   std::vector<std::uint32_t> exempt_;

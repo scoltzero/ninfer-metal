@@ -123,10 +123,61 @@ using HostMemorySampler = std::function<HostMemoryStats()>;
 
 [[nodiscard]] HostMemoryStats sample_host_memory_stats() noexcept;
 
+struct ExternalProcessMemoryInfo {
+  std::int32_t pid = 0;
+  std::string name;
+  std::uint64_t phys_footprint_bytes = 0;
+};
+
+struct HostLoadPreflightRequest {
+  std::uint64_t required_metal_bytes = 0;
+  std::uint64_t engram_page_cache_reserve_bytes = 0;
+  std::uint64_t recommended_wired_limit_bytes = 0;
+  bool is_deepseek_v41 = false;
+  UmaGuardTier guard_tier = UmaGuardTier::Balanced;
+  std::uint64_t own_already_allocated_bytes = 0;
+  std::uint64_t max_safe_compressed_bytes = 16ULL << 30;
+};
+
+struct HostLoadPreflightResult {
+  bool ok = true;
+  bool wired_limit_insufficient = false;
+  bool host_headroom_insufficient = false;
+  bool os_pressure_high = false;
+  bool swap_or_compressor_stressed = false;
+  std::uint64_t total_ram_bytes = 0;
+  std::uint64_t live_wired_limit_bytes = 0;
+  std::uint64_t required_wired_limit_bytes = 0;
+  std::uint64_t recommended_wired_limit_mb = 0;
+  std::uint64_t estimated_available_headroom_bytes = 0;
+  std::uint64_t headroom_deficit_bytes = 0;
+  std::uint64_t compressed_bytes = 0;
+  std::uint64_t external_processes_bytes = 0;
+  std::vector<ExternalProcessMemoryInfo> top_external_processes;
+  std::string summary;
+};
+
+[[nodiscard]] std::vector<ExternalProcessMemoryInfo>
+sample_top_external_memory_processes(
+    std::size_t max_count = 8U,
+    std::uint64_t min_bytes = 256ULL << 20,
+    const std::vector<std::int32_t> &exclude_pids = {}) noexcept;
+
+[[nodiscard]] HostLoadPreflightResult evaluate_host_load_preflight(
+    const HostLoadPreflightRequest &req, const HostMemoryStats &stats,
+    const std::vector<ExternalProcessMemoryInfo> &external_procs = {}) noexcept;
+
+[[nodiscard]] HostLoadPreflightResult run_host_load_preflight(
+    const HostLoadPreflightRequest &req,
+    const std::vector<std::int32_t> &exclude_pids = {}) noexcept;
+
 struct UmaHostGuardConfig {
   bool enabled = false;
   UmaGuardTier tier = UmaGuardTier::Balanced;
   std::optional<std::uint64_t> custom_ceiling_bytes;
+  // [MODEL:DeepSeek-V4.1-Flash] Protects mmap Engram OS file page cache from
+  // being counted in reclaimable_file (`external_bytes + inactive_bytes`).
+  std::uint64_t engram_page_cache_reserve_bytes = 0;
   HostMemorySampler sampler; // empty => real sample_host_memory_stats()
 };
 
@@ -150,6 +201,7 @@ struct UmaMemorySnapshot {
   std::uint64_t own_graphics_footprint_bytes = 0;
   std::uint64_t release_credit_bytes = 0;
   std::uint64_t host_free_headroom_bytes = 0;
+  std::uint64_t engram_page_cache_reserve_bytes = 0;
   UmaPressureLevel pressure_level = UmaPressureLevel::Ok;
   int os_pressure_level = 0;
   bool host_guard_enabled = false;
@@ -225,6 +277,9 @@ public:
 
   // Configures the host-level 3-ceiling dynamic guard & hysteresis.
   void configure_host_guard(UmaHostGuardConfig config);
+  void set_engram_page_cache_reserve_bytes(std::uint64_t bytes) noexcept;
+  [[nodiscard]] std::uint64_t
+  engram_page_cache_reserve_bytes() const noexcept;
   void register_child_pid(std::int32_t pid) noexcept;
   void unregister_child_pid(std::int32_t pid) noexcept;
   [[nodiscard]] std::vector<std::int32_t> tracked_pids() const;
@@ -298,6 +353,7 @@ private:
     std::uint64_t own_graphics_footprint_bytes = 0;
     std::uint64_t release_credit_bytes = 0;
     std::uint64_t host_free_headroom_bytes = 0;
+    std::uint64_t engram_page_cache_reserve_bytes = 0;
     UmaPressureLevel pressure_level = UmaPressureLevel::Ok;
     int os_pressure_level = 0;
     UmaGuardTier tier = UmaGuardTier::Balanced;
@@ -336,6 +392,7 @@ private:
   std::function<void(UmaPressureLevel, int)> pressure_callback_;
 
   std::atomic<int> os_pressure_level_{0};
+  std::atomic<std::uint64_t> engram_page_cache_reserve_bytes_{0};
   mutable std::atomic<UmaPressureLevel> last_pressure_level_{UmaPressureLevel::Ok};
 
   std::mutex monitor_mu_;

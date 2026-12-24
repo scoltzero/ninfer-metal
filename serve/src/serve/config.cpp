@@ -807,8 +807,9 @@ void validate_sidecar_override(const SidecarModelOverride &ov,
       *ov.cached_states != "int8")
     throw std::invalid_argument("cached_states must be exact or int8");
   if (ov.kv_dtype.has_value() && *ov.kv_dtype != "bf16" &&
-      *ov.kv_dtype != "affine4_g128") {
-    throw std::invalid_argument("--kv-dtype must be bf16 or affine4_g128");
+      *ov.kv_dtype != "affine4_g128" && *ov.kv_dtype != "fp4") {
+    throw std::invalid_argument(
+        "--kv-dtype must be bf16, affine4_g128, or fp4");
   }
   if (ov.draft_policy.has_value() && !ov.draft_policy->empty() &&
       *ov.draft_policy != "auto" && *ov.draft_policy != "v1" &&
@@ -892,8 +893,10 @@ void validate_model_config(const ModelServeConfig &model_cfg) {
     throw std::invalid_argument("ple_residency must be auto, resident or mmap");
   if (model_cfg.cached_states != "exact" && model_cfg.cached_states != "int8")
     throw std::invalid_argument("cached_states must be exact or int8");
-  if (model_cfg.kv_dtype != "bf16" && model_cfg.kv_dtype != "affine4_g128") {
-    throw std::invalid_argument("--kv-dtype must be bf16 or affine4_g128");
+  if (model_cfg.kv_dtype != "bf16" && model_cfg.kv_dtype != "affine4_g128" &&
+      model_cfg.kv_dtype != "fp4") {
+    throw std::invalid_argument(
+        "--kv-dtype must be bf16, affine4_g128, or fp4");
   }
   if (!model_cfg.draft_policy.empty() && model_cfg.draft_policy != "auto" &&
       model_cfg.draft_policy != "v1" && model_cfg.draft_policy != "v2") {
@@ -972,8 +975,10 @@ void validate_serve_config(const ServeConfig &config) {
     throw std::invalid_argument("ple_residency must be auto, resident or mmap");
   if (config.cached_states != "exact" && config.cached_states != "int8")
     throw std::invalid_argument("cached_states must be exact or int8");
-  if (config.kv_dtype != "bf16" && config.kv_dtype != "affine4_g128") {
-    throw std::invalid_argument("--kv-dtype must be bf16 or affine4_g128");
+  if (config.kv_dtype != "bf16" && config.kv_dtype != "affine4_g128" &&
+      config.kv_dtype != "fp4") {
+    throw std::invalid_argument(
+        "--kv-dtype must be bf16, affine4_g128, or fp4");
   }
   if (!config.draft_policy.empty() && config.draft_policy != "auto" &&
       config.draft_policy != "v1" && config.draft_policy != "v2") {
@@ -1308,7 +1313,8 @@ void apply_model_override(ModelServeConfig &m, const ServeConfig &config,
         if (!ov->draft_artifact.has_value()) {
           m.draft_artifact.clear();
         }
-        if (!ov->draft_tokens.has_value() && m.draft_tokens > 4) {
+        if (!ov->draft_tokens.has_value() &&
+            m.draft_tokens > static_cast<int>(kMaxMtpDraftTokens)) {
           m.draft_tokens = 0;
         }
       }
@@ -2576,7 +2582,7 @@ void resolve_auto_speculative(ModelServeConfig &model_cfg) {
     model_cfg.spec_backend_auto = false;
     model_cfg.draft_dir.clear();
     model_cfg.draft_artifact.clear();
-    if (model_cfg.draft_tokens > 4) {
+    if (model_cfg.draft_tokens > static_cast<int>(kMaxMtpDraftTokens)) {
       model_cfg.draft_tokens = 0;
     }
   };
@@ -5753,7 +5759,7 @@ LoadOptions to_load_options(const ModelServeConfig &model_cfg) {
   case SpeculativeBackend::mtp:
     if (opts.speculative.draft_tokens > kMaxMtpDraftTokens) {
       throw std::invalid_argument(
-          "MTP requires draft_tokens in [0, 4] (0 = auto)");
+          "MTP requires draft_tokens in [0, 5] (0 = auto)");
     }
     break;
   case SpeculativeBackend::dflash:
@@ -5987,7 +5993,7 @@ std::string format_help_string() {
          "(default: auto)\n"
       << "  --cached-states exact|int8       Cached GDN recurrent state format "
          "(default: exact; opt-in int8 on Qwen4-35B-A3B)\n"
-      << "  --kv-dtype bf16|affine4_g128     KV cache storage format (default: "
+      << "  --kv-dtype bf16|affine4_g128|fp4 KV cache storage format (default: "
          "bf16)\n"
       << "  --spec-backend auto|none|mtp|dflash2\n"
       << "                                   Speculative decoding backend "

@@ -95,7 +95,13 @@ bool mivfp4_format(std::string_view format) {
          format == "mivfp4_gauss_g64_s16_v1";
 }
 
+// [MODEL:DeepSeek-V4.1-Flash] Identify MIVT and row-interleaved Engram formats.
+bool mivt_profile_format(std::string_view format) {
+  return is_mivt_format(format);
+}
+
 QwenQuantProfile classify_quant_profile(const ArtifactModel &artifact) {
+  std::uint64_t mivt_count = 0;
   std::uint64_t mivfp4_count = 0;
   std::uint64_t mxfp4_count = 0;
   std::uint64_t oq_count = 0;
@@ -104,7 +110,9 @@ QwenQuantProfile classify_quant_profile(const ArtifactModel &artifact) {
     if (classify_model_component(object.name) != ModelComponent::text) {
       continue;
     }
-    if (mivfp4_format(object.format)) {
+    if (mivt_profile_format(object.format)) {
+      ++mivt_count;
+    } else if (mivfp4_format(object.format)) {
       ++mivfp4_count;
     } else if (object.format == "mxfp4_e2m1_g32_e8m0_v1") {
       ++mxfp4_count;
@@ -113,6 +121,9 @@ QwenQuantProfile classify_quant_profile(const ArtifactModel &artifact) {
     } else if (direct_format(object.format)) {
       ++direct_count;
     }
+  }
+  if (mivt_count > 0) {
+    return QwenQuantProfile::mivt;
   }
   if (mivfp4_count > 0) {
     return QwenQuantProfile::mivfp4;
@@ -130,6 +141,7 @@ QwenQuantProfile classify_quant_profile(const ArtifactModel &artifact) {
 void validate_profile_format(QwenQuantProfile /*profile*/,
                              std::string_view format) {
   if (direct_format(format) || oq_format(format) || mivfp4_format(format) ||
+      is_mivt_format(format) || is_engram_row_format(format) ||
       format == "mxfp4_e2m1_g32_e8m0_v1") {
     return;
   }
@@ -145,7 +157,11 @@ std::string topology_signature(const QwenTopologyDescriptor &topology) {
   hash.add_integer(topology.top_k);
   hash.add_integer(topology.max_context);
   hash.add_integer(topology.kv_page_tokens);
-  if (topology.hc_count > 1) {
+  if (topology.is_deepseek_v41 || !topology.topology_family.empty()) {
+    hash.add("deepseek_v41");
+    hash.add(topology.topology_family);
+    hash.add_integer(topology.hc_count);
+  } else if (topology.hc_count > 1) {
     hash.add("qwen4_exp");
     hash.add_integer(topology.hc_count);
     hash.add_integer(topology.indexer_budget);
@@ -305,6 +321,8 @@ std::string_view to_string(QwenQuantProfile value) {
     return "mxfp4";
   case QwenQuantProfile::mivfp4:
     return "mivfp4";
+  case QwenQuantProfile::mivt:
+    return "mivt";
   }
   throw std::invalid_argument("unknown Qwen quantization profile");
 }
@@ -366,10 +384,15 @@ QwenTopologyDescriptor describe_qwen_topology(const ArtifactModel &artifact,
       .top_k = static_cast<std::uint32_t>(config.num_experts_per_token),
       .max_context = max_context,
       .kv_page_tokens = kv_page_tokens,
-      .hc_count = static_cast<std::uint32_t>(config.hc_count),
+      .hc_count = static_cast<std::uint32_t>(
+          config.is_deepseek_v41 ? config.hc_mult : config.hc_count),
       .indexer_budget = static_cast<std::uint32_t>(config.indexer_budget),
       .gdn_gate_sigmoid = config.gdn_gate_sigmoid,
       .ple_layer_ids = config.ple_layer_ids,
+      .is_deepseek_v41 = config.is_deepseek_v41,
+      .topology_family = config.is_deepseek_v41
+                             ? "deepseek_v41_ced_moe384_engram_v1"
+                             : std::string{},
   };
   if ((result.architecture == QwenArchitecture::moe && result.top_k == 0) ||
       (result.architecture == QwenArchitecture::dense && result.top_k != 0)) {

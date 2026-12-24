@@ -1,5 +1,6 @@
 #pragma once
 
+#include <array>
 #include <cstdint>
 #include <filesystem>
 #include <string>
@@ -56,6 +57,51 @@ struct QwenModelConfig {
   std::int32_t qk_nope_head_dim = 0;
   std::int32_t qk_rope_head_dim = 0;
   std::int32_t v_head_dim = 0;
+  // [MODEL:DeepSeek-V4.1-Flash] Isolated CED + CSA2 + Sinkhorn HC + Engram +
+  // DSpark MTP geometry & quantization fields.
+  bool is_deepseek_v41 = false;
+  std::int32_t o_lora_rank = 0;
+  std::int32_t o_groups = 0;
+  double swiglu_limit = 0.0;
+  std::int32_t sliding_window = 0;
+  std::string moe_topk_method;
+  std::vector<std::int32_t> compress_ratios;
+  double compress_rope_theta = 0.0;
+  std::vector<std::int32_t> kv_source_layer_ids;
+  std::vector<std::int32_t> index_source_layer_ids;
+  std::int32_t index_n_heads = 0;
+  std::int32_t index_head_dim = 0;
+  std::int32_t index_topk = 0;
+  std::int32_t candidate_source_layer_id = -1;
+  std::int32_t candidate_topk_blocks = 0;
+  std::int32_t candidate_block_size = 0;
+  std::int32_t hc_mult = 1;
+  std::int32_t hc_sinkhorn_iters = 0;
+  double hc_eps = 1.0e-6;
+  std::vector<std::int32_t> engram_layer_ids;
+  std::vector<std::int64_t> engram_num_embeddings;
+  std::int32_t engram_max_ngram_size = 0;
+  std::int64_t engram_vocab_size = 0;
+  std::int32_t engram_n_heads = 0;
+  std::int32_t engram_head_dim = 0;
+  std::int32_t engram_pad_token_id = -1;
+  std::int32_t engram_compressed_vocab_size = 0;
+  std::int32_t num_nextn_predict_layers = 0;
+  std::int32_t dspark_block_size = 0;
+  std::int32_t dspark_noise_token_id = -1;
+  std::vector<std::int32_t> dspark_target_layer_ids;
+  std::int32_t dspark_markov_rank = 0;
+  std::int32_t dspark_n_routed_experts = 0;
+  std::int32_t dspark_num_experts_per_tok = 0;
+  std::string rope_scaling_type;
+  double rope_scaling_factor = 1.0;
+  double rope_yarn_beta_fast = 32.0;
+  double rope_yarn_beta_slow = 1.0;
+  std::int32_t rope_original_max_position_embeddings = 0;
+  std::array<std::int32_t, 2> official_fp8_block_size{0, 0};
+  std::string official_scale_fmt;
+  std::string official_expert_dtype;
+  bool has_official_fp4_kv = false;
   std::int32_t vocab_size = 0;
   std::int32_t num_attention_heads = 0;
   std::int32_t num_key_value_heads = 0;

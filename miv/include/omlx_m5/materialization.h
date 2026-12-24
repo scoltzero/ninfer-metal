@@ -43,9 +43,16 @@ struct AutoPleResidencyInputs {
 [[nodiscard]] bool
 resolve_auto_ple_residency(const AutoPleResidencyInputs &inputs) noexcept;
 
+// [MODEL:DeepSeek-V4.1-Flash] Cap single-expert-tensor ICB plane span at
+// 1.5 GiB (384 experts -> e.g. [0..191] and [192..383] segments < 2 GiB).
+inline constexpr std::uint64_t kDefaultExpertIcbSliceThresholdBytes =
+    1536ULL << 20;
+
 struct MaterializationOptions {
   std::vector<ModelComponent> components{ModelComponent::text};
   std::uint64_t max_segment_bytes = 0;
+  std::uint64_t expert_slice_threshold_bytes =
+      kDefaultExpertIcbSliceThresholdBytes;
   std::uint64_t plane_alignment = 256;
   bool require_verified_payload = true;
   std::string ple_residency = "auto";
@@ -73,6 +80,10 @@ struct WeightPlanePlacement {
   std::uint64_t offset = 0;
   std::uint64_t bytes = 0;
   std::uint64_t alignment = 0;
+  // [MODEL:DeepSeek-V4.1-Flash] Non-zero for expert-range sub-sliced planes.
+  std::uint64_t source_plane_offset = 0;
+  std::uint32_t expert_begin = 0;
+  std::uint32_t expert_count = 0;
 };
 
 struct ModelMaterializationPlan {
@@ -127,6 +138,13 @@ struct MaterializedBindingView {
   MaterializedWeightView weight;
 };
 
+// [MODEL:DeepSeek-V4.1-Flash] Range-sliced expert segment view (<= 1.5 GiB).
+struct MaterializedExpertSliceView {
+  std::uint32_t expert_begin = 0;
+  std::uint32_t expert_count = 0;
+  MaterializedWeightView weight;
+};
+
 struct MaterializationStats {
   std::uint64_t selected_object_count = 0;
   std::uint64_t selected_binding_count = 0;
@@ -163,6 +181,11 @@ public:
   [[nodiscard]] MaterializedWeightView expert_row_view(std::uint32_t object_id,
                                                        std::uint64_t expert,
                                                        std::uint64_t row) const;
+  // [MODEL:DeepSeek-V4.1-Flash] Access <= 1.5 GiB sub-sliced expert ranges.
+  [[nodiscard]] std::uint64_t
+  expert_slice_count(std::uint32_t object_id) const;
+  [[nodiscard]] MaterializedExpertSliceView
+  expert_slice_view(std::uint32_t object_id, std::uint64_t slice_index) const;
   [[nodiscard]] MaterializedBindingView
   binding_view(std::string_view name) const;
 

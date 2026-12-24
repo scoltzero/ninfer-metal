@@ -6,8 +6,12 @@ final class QuantizationScreenVM {
     // Form state (MIVFP4 Quantize / Transcode / DFlash2 card)
     var selectedModelPath: String = ""
     var sensitivityModelPath: String = ""
-    /// MIVFP4 target format: "mivfp4e" or "mivfp4" (oQ quantization removed).
+    /// Target format: "mivfp4e", "mivt25e" (256 GiB tier <= 205 GB), or "mivfp4".
     var quantTarget: String = "mivfp4e"
+    /// DeepSeek-V4.1 Engram precision mode: "fp8" (0-ULP default) or "q6" (-40 GB SSD).
+    var engramFormat: String = "fp8"
+    /// Resume MIVT quantization from existing `.mivt_resume` staging directory.
+    var mivtResume: Bool = false
     /// Explicit encoder rotation toggles (both ON by default).
     var mivfp4ClosedLoop: Bool = true
     var mivfp4Fwht64: Bool = true
@@ -31,7 +35,18 @@ final class QuantizationScreenVM {
     var mivfp4Tier: String {
         if isSelectedTranscode { return "transcode" }
         if isSelectedDFlash2 { return "dflash2_\(dflash2Quant)" }
+        if quantTarget == "mivt25e" { return "mivt25e" }
         return quantTarget == "mivfp4" ? "mivfp4" : "mivfp4e"
+    }
+    var isSelectedDeepSeekV41: Bool {
+        if inspectedCapabilities[selectedModelPath]?.isDeepseekV41 == true {
+            return true
+        }
+        if mivfp4Estimate?.isDeepseekV41 == true {
+            return true
+        }
+        return selectedModelPath.localizedCaseInsensitiveContains("deepseek-v4")
+            || selectedModelPath.localizedCaseInsensitiveContains("deepseek_v4")
     }
     var isTargetMIVFP4: Bool { true }
 
@@ -312,6 +327,11 @@ final class QuantizationScreenVM {
     func handleSourceSelectionChanged(client: ModelToolsClient) {
         sensitivityModelPath = ""
         companionDFlash2Path = selectedSourceInfo?.dflash2CompanionPath ?? ""
+        if selectedSourceInfo?.mivfp4RecommendedTier == "mivt25e" || isSelectedDeepSeekV41 {
+            quantTarget = "mivt25e"
+        } else if quantTarget == "mivt25e" {
+            quantTarget = "mivfp4e"
+        }
         if !selectedModelPath.isEmpty && selectedSourceInfo == nil {
             inspectExternalFolder(path: selectedModelPath, client: client)
         }
@@ -549,6 +569,8 @@ final class QuantizationScreenVM {
         let closedLoop = isSelectedQuantizableMain ? mivfp4ClosedLoop : false
         let sens = isSelectedQuantizableMain ? sensitivityModelPath : ""
         let dfq = dflash2Quant
+        let egf = engramFormat
+        let res = mivtResume
         mivfp4EstimateDebounceTask = Task { [weak self] in
             try? await Task.sleep(for: .milliseconds(250))
             if Task.isCancelled { return }
@@ -559,7 +581,9 @@ final class QuantizationScreenVM {
                     closedLoop: closedLoop,
                     preserveMtp: false,
                     sensitivityModelPath: sens,
-                    dflash2Quant: dfq
+                    dflash2Quant: dfq,
+                    engramFormat: egf,
+                    resume: res
                 )
                 guard let self, !Task.isCancelled, self.selectedModelPath == path else { return }
                 self.mivfp4Estimate = est
@@ -590,7 +614,9 @@ final class QuantizationScreenVM {
             preserveMtp: false,
             sensitivityModelPath: isSelectedQuantizableMain ? sensitivityModelPath : "",
             dflash2ModelPath: effCompanion,
-            dflash2Quant: dflash2Quant
+            dflash2Quant: dflash2Quant,
+            engramFormat: (quantTarget == "mivt25e" || isSelectedDeepSeekV41) ? engramFormat : nil,
+            resume: (quantTarget == "mivt25e" || isSelectedDeepSeekV41) ? mivtResume : nil
         )
         let displayName = sourceInfo?.name ?? URL(fileURLWithPath: selectedModelPath).lastPathComponent
         let tierLabel: String

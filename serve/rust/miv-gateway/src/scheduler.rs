@@ -1740,4 +1740,101 @@ mod tests {
         assert_eq!(without_id.instance_id, 0);
         assert_eq!(without_id.id, "qwen4");
     }
+
+    #[tokio::test]
+    async fn deepseek_v41_parsers_and_24_turn_parallel_tool_streaming() {
+        let rf = smg::reasoning_parser::ParserFactory::new();
+        let tf = smg::tool_parser::ParserFactory::new();
+        assert_eq!(
+            map_reasoning_parser_name(Some("deepseek_v41"), |n| rf.registry().has_parser(n)),
+            "deepseek_v41"
+        );
+        assert_eq!(
+            map_tool_parser_name(Some("deepseek_v41"), |n| tf.registry().has_parser(n)),
+            "deepseek_v41"
+        );
+
+        let tools = vec![
+            Tool {
+                tool_type: "function".to_string(),
+                function: Function {
+                    name: "read_file".to_string(),
+                    description: None,
+                    parameters: serde_json::json!({"type": "object", "properties": {"path": {"type": "string"}}}),
+                    strict: None,
+                },
+            },
+            Tool {
+                tool_type: "function".to_string(),
+                function: Function {
+                    name: "run_cmd".to_string(),
+                    description: None,
+                    parameters: serde_json::json!({"type": "object", "properties": {"cmd": {"type": "string"}, "timeout": {"type": "integer"}}}),
+                    strict: None,
+                },
+            },
+        ];
+
+        for turn in 0..24 {
+            let mut rp = rf
+                .registry()
+                .create_parser("deepseek_v41")
+                .expect("deepseek_v41 reasoning parser");
+            let mut tp = tf
+                .registry()
+                .create_parser("deepseek_v41")
+                .expect("deepseek_v41 tool parser");
+
+            let full_turn = format!(
+                "<think>step {turn} reasoning</think>\n\n\
+                 <｜DSML｜ calls>\n\
+                 <｜DSML｜ invoke name=\"read_file\">\n\
+                 <｜DSML｜ parameter name=\"path\" string=\"true\">file_{turn}.txt</｜DSML｜ parameter>\n\
+                 </｜DSML｜ invoke>\n\
+                 <｜DSML｜ invoke name=\"run_cmd\">\n\
+                 <｜DSML｜ parameter name=\"cmd\" string=\"true\">echo {turn}</｜DSML｜ parameter>\n\
+                 <｜DSML｜ parameter name=\"timeout\" string=\"false\">10</｜DSML｜ parameter>\n\
+                 </｜DSML｜ invoke>\n\
+                 </｜DSML｜ calls>"
+            );
+            let mut normal_stream = String::new();
+            let mut reason_stream = String::new();
+            let mut cursor = 0usize;
+            while cursor < full_turn.len() {
+                let mut end = (cursor + 7).min(full_turn.len());
+                while end < full_turn.len() && !full_turn.is_char_boundary(end) {
+                    end += 1;
+                }
+                let piece = &full_turn[cursor..end];
+                let r = rp.parse_reasoning_streaming_incremental(piece).unwrap();
+                reason_stream.push_str(&r.reasoning_text);
+                normal_stream.push_str(&r.normal_text);
+                cursor = end;
+            }
+            assert_eq!(reason_stream, format!("step {turn} reasoning"));
+            assert!(normal_stream.contains("<｜DSML｜ calls>"));
+
+            let parsed_tp = tp
+                .parse_incremental(&normal_stream, &tools)
+                .await
+                .unwrap();
+            let mut distinct_indices: std::collections::HashSet<usize> = parsed_tp
+                .calls
+                .iter()
+                .map(|c| c.tool_index)
+                .collect();
+            if let Some(rest) = tp.get_unstreamed_tool_args() {
+                for c in rest {
+                    distinct_indices.insert(c.tool_index);
+                }
+            }
+            let tool_names: Vec<&str> = parsed_tp
+                .calls
+                .iter()
+                .filter_map(|c| c.name.as_deref())
+                .collect();
+            assert_eq!(distinct_indices.len(), 2, "turn {turn} expected 2 parallel DSML invokes");
+            assert_eq!(tool_names, vec!["read_file", "run_cmd"], "turn {turn} tool names mismatch");
+        }
+    }
 }

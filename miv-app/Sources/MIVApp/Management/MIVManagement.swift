@@ -378,6 +378,15 @@ enum MIVManagement {
         return (est.staticCeilingGB, metalCapGB, max(1, targetMB))
     }
 
+    static func deepseekV41WiredLimitRecommendationMB(
+        totalGB: Double = physicalMemoryGB,
+        metalCapGB: Double = metalRecommendedMaxWorkingSetGB()
+    ) -> (recommendedGB: Double, currentCapGB: Double, targetMB: Int)? {
+        guard totalGB >= 240.0 && totalGB <= 264.0 else { return nil }
+        guard metalCapGB > 0.0 && metalCapGB < 249.5 else { return nil }
+        return (250.0, metalCapGB, 256000)
+    }
+
     static func buildWiredLimitAdminAppleScript(targetMB: Int) -> String {
         let clamped = max(0, targetMB)
         return "do shell script \"/usr/sbin/sysctl -w iogpu.wired_limit_mb=\(clamped)\" with administrator privileges"

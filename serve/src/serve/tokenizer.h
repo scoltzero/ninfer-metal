@@ -81,6 +81,7 @@ enum class BpeSplit : std::uint8_t {
   LetterMarkDigit1,
   LetterDigit3,
   LetterDigit1,
+  DeepSeekV3,
 };
 
 struct BpePipeline {

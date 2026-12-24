@@ -25,6 +25,10 @@ struct QwenVisionConfig {
   std::int32_t out_hidden_size = 0;
   double norm_eps = 1e-6;
   bool use_postshuffle_norm = false;
+  // [MODEL:DeepSeek-V4.1-Flash] Optional DeepSeek-V4.1 ViT parameters.
+  std::int32_t downsample_ratio = 0;
+  std::int32_t max_image_tokens = 0;
+  double rope_theta = 10000.0;
 
   // Language/vision boundary token IDs
   std::int32_t image_token_id = -1;

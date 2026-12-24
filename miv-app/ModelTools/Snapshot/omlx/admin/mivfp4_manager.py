@@ -29,6 +29,64 @@ logger = logging.getLogger(__name__)
 
 _DFLASH2_QUANT_MODES = ("q8", "mivfp4", "bf16")
 _DEFAULT_DFLASH2_QUANT = "q8"
+_DEFAULT_ENGRAM_FORMAT = "fp8"
+
+
+def _normalize_engram_format(value: str | None) -> str:
+    norm = str(value or "").strip().lower()
+    if norm in ("fp8", "q6"):
+        return norm
+    return _DEFAULT_ENGRAM_FORMAT
+
+
+def _is_deepseek_v41_config(cfg: dict[str, Any]) -> bool:
+    if not isinstance(cfg, dict):
+        return False
+    tc = cfg.get("text_config") or cfg
+    mt = str(tc.get("model_type") or cfg.get("model_type") or "").lower()
+    archs = " ".join(str(a).lower() for a in (cfg.get("architectures") or []))
+    if "deepseek_v41" in mt or "deepseek_v4" in mt or "deepseekv41" in archs or "deepseekv4" in archs:
+        return True
+    return bool(tc.get("kv_source_layer_ids") and (tc.get("engram_vocab_size") or tc.get("engram_num_layers")))
+
+
+def _host_physical_ram_bytes() -> int:
+    try:
+        import os
+
+        return int(os.sysconf("SC_PHYS_PAGES")) * int(os.sysconf("SC_PAGE_SIZE"))
+    except Exception:
+        return 0
+
+
+def _ensure_mivt_tools_importable() -> Any:
+    """Locate bundled (`ModelTools/miv_tools`) or monorepo (`encoder/` + `packer/`) MIVT quantizer."""
+    here = Path(__file__).resolve()
+    single_dirs = [here.parents[2] / "miv_tools"]
+    for cand in single_dirs:
+        if (cand / "m5_artifact.py").is_file() and (cand / "m5_mivt_quantize.py").is_file():
+            if str(cand) not in sys.path:
+                sys.path.insert(0, str(cand))
+            import m5_mivt_quantize as mvt  # type: ignore
+
+            return mvt
+
+    repo_roots = [
+        here.parents[4] if len(here.parents) > 4 else here.parents[-1],
+        here.parents[3],
+        here.parents[5] if len(here.parents) > 5 else here.parents[-1],
+    ]
+    for root in repo_roots:
+        packer_dir = root / "packer"
+        encoder_dir = root / "encoder"
+        if (packer_dir / "m5_artifact.py").is_file() and (encoder_dir / "m5_mivt_quantize.py").is_file():
+            for d in (str(encoder_dir), str(packer_dir)):
+                if d not in sys.path:
+                    sys.path.insert(0, d)
+            import m5_mivt_quantize as mvt  # type: ignore
+
+            return mvt
+    raise RuntimeError("MIVT quantizer tool (m5_mivt_quantize.py) not found")
 
 
 def _normalize_dflash2_quant(value: str | None) -> str:
@@ -87,16 +145,28 @@ def _ensure_miv_tools_importable() -> tuple[Any, Any]:
 
 
 def classify_source_for_ui(model_path: str | Path) -> dict[str, Any]:
-    """Return UI-ready MIVFP4 source classification dict for a model directory."""
+    """Return UI-ready MIVFP4/MIVT2.5e source classification dict for a model directory."""
     try:
         _, mq = _ensure_miv_tools_importable()
         cls = mq.classify_mivfp4_source(model_path)
+        cfg_path = Path(model_path).expanduser() / "config.json"
+        is_dsv41 = False
+        if cfg_path.is_file():
+            try:
+                is_dsv41 = _is_deepseek_v41_config(json.loads(cfg_path.read_text(encoding="utf-8")))
+            except Exception:
+                is_dsv41 = False
+        rec_tier = cls.recommended_tier
+        if is_dsv41 and cls.kind != "oq_affine":
+            ram_b = _host_physical_ram_bytes()
+            rec_tier = "mivt25e" if (ram_b <= 0 or ram_b <= 272 * (1 << 30)) else "mivfp4e"
         return {
             "mivfp4_source_kind": cls.kind,
-            "mivfp4_recommended_tier": cls.recommended_tier,
-            "mivfp4_allow_quantize": cls.allow_mivfp4,
+            "mivfp4_recommended_tier": rec_tier,
+            "mivfp4_allow_quantize": cls.allow_mivfp4 or is_dsv41,
             "mivfp4_allow_transcode": cls.allow_transcode,
             "mivfp4_reason": cls.reason,
+            "is_deepseek_v41": is_dsv41,
         }
     except Exception as exc:
         return {
@@ -167,7 +237,9 @@ def inspect_model_capability(model_path: str) -> dict[str, Any]:
 
     archs = [str(a) for a in (cfg.get("architectures") or [])]
     is_draft = bool(cfg.get("dflash_config") or "DFlash2DraftModel" in archs)
+    is_dsv41 = _is_deepseek_v41_config(cfg)
     out["is_draft"] = is_draft
+    out["is_deepseek_v41"] = is_dsv41
 
     # Check for existing native .miv / .omlxm5 artifact
     miv_files = [
@@ -226,6 +298,9 @@ def inspect_model_capability(model_path: str) -> dict[str, Any]:
             out["source_kind"] = "dflash2"
             if has_safetensors:
                 out["can_repack"] = True
+        elif pack_tier.lower() in ("mivt25e", "mivt2.5e"):
+            out["format_label"] = "MIVT2.5e"
+            out["source_kind"] = "mivt25e"
         elif pack_tier.lower() == "mivfp4e":
             out["format_label"] = "MIVFP4e"
             out["source_kind"] = "mivfp4e"
@@ -347,7 +422,11 @@ def inspect_model_capability(model_path: str) -> dict[str, Any]:
 
     if cls.kind == "fp8":
         out["format_label"] = "FP8"
-        if blocker_code in ("unsupported_model_type", "unsupported_architecture"):
+        if is_dsv41:
+            out["status"] = "needs_quantize"
+            out["can_quantize"] = True
+            out["reason"] = "DeepSeek-V4.1 支持量化为 MIVT2.5e (256 GiB 档 · <= 205 GB) 或 MIVFP4e (512 GiB 档)"
+        elif blocker_code in ("unsupported_model_type", "unsupported_architecture"):
             out["status"] = "unsupported"
             out["can_quantize"] = False
             out["reason"] = blocker_reason or "不支持的模型架构"
@@ -395,8 +474,50 @@ class MIVFP4Manager:
         dflash2_quant: str = _DEFAULT_DFLASH2_QUANT,
         quantize_qwen4_hc: str = "auto",
         keep_mtp_hc_q8: bool = True,
+        engram_format: str = _DEFAULT_ENGRAM_FORMAT,
+        resume: bool = False,
     ) -> dict[str, Any]:
         _, mq = _ensure_miv_tools_importable()
+        norm_tier = str(tier or "mivfp4e").strip().lower()
+        eff_engram = _normalize_engram_format(engram_format)
+        cfg: dict[str, Any] = {}
+        cfg_p = Path(model_path).expanduser() / "config.json"
+        if cfg_p.is_file():
+            try:
+                cfg = json.loads(cfg_p.read_text(encoding="utf-8"))
+            except Exception:
+                cfg = {}
+        is_dsv41 = _is_deepseek_v41_config(cfg)
+        if norm_tier in ("mivt25e", "mivt2.5e", "t2p5") or (is_dsv41 and norm_tier in ("mivfp4e", "mivt25e")):
+            mvt = _ensure_mivt_tools_importable()
+            mivt_tier = "A" if norm_tier in ("mivt25e", "mivt2.5e", "t2p5") else "B"
+            est = mvt.estimate_mivt_job(
+                model_path,
+                tier=mivt_tier,
+                engram_format=eff_engram,
+                with_mtp=True,
+            )
+            res_b = int(est["total_resident_bytes"])
+            disk_b = int(est["total_disk_bytes"])
+            return {
+                "source_kind": "fp8",
+                "recommended_tier": str(est.get("recommended_tier") or "mivt25e"),
+                "effective_tier": "mivt25e" if mivt_tier == "A" else "mivfp4e",
+                "effective_bpw": float(est.get("effective_bpw") or 2.55),
+                "output_size_bytes": disk_b,
+                "output_size_formatted": f"{disk_b / 1e9:.1f} GB",
+                "memory_streaming_bytes": res_b,
+                "memory_streaming_formatted": f"{res_b / (1 << 30):.1f} GiB",
+                "dflash2_quant": _normalize_dflash2_quant(dflash2_quant),
+                "engram_format": eff_engram,
+                "model_miv_bytes": int(est["model_miv_bytes"]),
+                "mtp_miv_bytes": int(est["mtp_miv_bytes"]),
+                "engram_miv_bytes": int(est["engram_miv_bytes"]),
+                "t3_ratio_pct": float(est["t3_ratio_pct"]),
+                "t2p5_ratio_pct": float(est["t2p5_ratio_pct"]),
+                "is_deepseek_v41": True,
+            }
+
         eff_df_q = _normalize_dflash2_quant(dflash2_quant)
         est = mq.estimate_mivfp4_job(
             model_path,
@@ -426,17 +547,23 @@ class MIVFP4Manager:
         keep_mtp_hc_q8: bool = True,
         hc_snr_fallback_db: float = 18.0,
         colocate_moe_gate_up: Optional[bool] = None,
+        engram_format: str = _DEFAULT_ENGRAM_FORMAT,
+        resume: bool = False,
     ) -> QuantTask:
         _, mq = _ensure_miv_tools_importable()
         source = Path(model_path).expanduser()
         if not source.is_dir() or not (source / "config.json").is_file():
             raise ValueError(f"Model not found: {model_path}")
 
+        with (source / "config.json").open("r", encoding="utf-8") as fh:
+            cfg = json.load(fh)
+        is_dsv41 = _is_deepseek_v41_config(cfg)
         eff_df_q = _normalize_dflash2_quant(dflash2_quant)
+        eff_engram = _normalize_engram_format(engram_format)
         cls = mq.classify_mivfp4_source(source)
         if cls.kind == "oq_affine":
             raise ValueError(cls.reason)
-        if cls.kind not in (
+        if not is_dsv41 and cls.kind not in (
             "full_precision",
             "fp8",
             "mxfp4",
@@ -448,33 +575,37 @@ class MIVFP4Manager:
             raise ValueError(cls.reason or f"Unsupported source checkpoint: {model_path}")
 
         is_dflash2_src = cls.kind == "dflash2"
-        is_transcode_src = cls.kind in ("mxfp4", "nvfp4", "mxfp4_fp8", "nvfp4_fp8")
+        is_transcode_src = (not is_dsv41) and cls.kind in ("mxfp4", "nvfp4", "mxfp4_fp8", "nvfp4_fp8")
+        norm_tier = str(tier or "mivfp4e").strip().lower()
+        is_mivt_job = (not is_dflash2_src) and (norm_tier in ("mivt25e", "mivt2.5e", "t2p5") or (is_dsv41 and norm_tier in ("mivfp4e", "mivt25e")))
         if is_dflash2_src:
             eff_tier = f"dflash2_{eff_df_q}"
+        elif is_mivt_job:
+            eff_tier = "mivt25e" if norm_tier in ("mivt25e", "mivt2.5e", "t2p5") else "mivfp4e"
         else:
             eff_tier = "transcode" if is_transcode_src else tier
         if eff_tier == "transcode" and not is_transcode_src:
             raise ValueError("快速无损转码仅适用于 MXFP4 / NVFP4（含 +FP8 混合）源模型；全精度或纯 FP8 模型请选择 MIVFP4e 或 MIVFP4。")
-        if eff_tier in ("mivfp4e", "mivfp4") and is_transcode_src:
+        if not is_mivt_job and eff_tier in ("mivfp4e", "mivfp4") and is_transcode_src:
             eff_tier = "transcode"
 
         source_size = _safetensors_size(source)
         if source_size == 0:
             raise ValueError(f"No .safetensors files found in {model_path}")
 
-        with (source / "config.json").open("r", encoding="utf-8") as fh:
-            cfg = json.load(fh)
-
         model_name, output_base = _source_model_names(source)
         if is_dflash2_src:
             suffix = f"-{eff_df_q}"
+        elif is_mivt_job:
+            suffix = "-MIVT2.5e" if eff_tier == "mivt25e" else "-mivfp4e"
         else:
             suffix = "-mivfp4e" if (eff_tier == "mivfp4e" or cls.kind.endswith("_fp8")) else "-mivfp4"
             if preserve_mtp:
                 suffix += "-mtp"
         output_name = f"{output_base}{suffix}"
         output_path = self._output_dir / output_name
-        if output_path.exists():
+        resume_stage_exists = (output_path / ".mivt_resume").is_dir() and not (output_path / "model.miv").is_file()
+        if output_path.exists() and not (is_mivt_job and resume and resume_stage_exists):
             raise ValueError(
                 f"Output directory already exists: {output_path}. Delete it first via the Models tab."
             )
@@ -494,6 +625,8 @@ class MIVFP4Manager:
         task_id = f"mivfp4-{uuid.uuid4()}"
         if is_dflash2_src:
             bpw_level = 16.0 if eff_df_q == "bf16" else (8.5 if eff_df_q == "q8" else 4.5)
+        elif is_mivt_job and eff_tier == "mivt25e":
+            bpw_level = 2.55
         else:
             bpw_level = 4.7 if eff_tier == "mivfp4e" else 4.5
         task = QuantTask(
@@ -510,7 +643,7 @@ class MIVFP4Manager:
             hadamard=(True if fwht64 is None else bool(fwht64)),
         )
         task.progress_meta = {
-            "engine": "mivfp4",
+            "engine": "mivt" if is_mivt_job else "mivfp4",
             "tier": eff_tier,
             "closed_loop": bool(closed_loop and not is_dflash2_src),
             "fwht64": fwht64,
@@ -520,6 +653,9 @@ class MIVFP4Manager:
             "colocate_moe_gate_up": colocate_moe_gate_up,
             "dflash2_model_path": eff_dflash2,
             "dflash2_quant": eff_df_q,
+            "engram_format": eff_engram,
+            "resume": bool(resume),
+            "is_mivt": bool(is_mivt_job),
             "source_repo": model_name,
         }
         self._tasks[task_id] = task
@@ -538,6 +674,9 @@ class MIVFP4Manager:
         colocate_moe_gate_up = meta.get("colocate_moe_gate_up", None)
         dflash2_path = str(meta.get("dflash2_model_path") or "")
         dflash2_quant = _normalize_dflash2_quant(meta.get("dflash2_quant"))
+        is_mivt_job = bool(meta.get("is_mivt", False))
+        engram_format = _normalize_engram_format(meta.get("engram_format"))
+        resume_job = bool(meta.get("resume", False))
         source_repo = str(meta.get("source_repo") or task.model_name)
 
         try:
@@ -570,24 +709,54 @@ class MIVFP4Manager:
                         task.progress_meta = {**meta, **cb_meta}
                     task.progress = float(pct)
 
-                await asyncio.to_thread(
-                    mq.quantize_to_mivfp4,
-                    task.model_path,
-                    task.output_path,
-                    source_repo,
-                    tier=eff_tier,
-                    closed_loop=closed_loop,
-                    fwht64=fwht64,
-                    quantize_qwen4_hc=quantize_qwen4_hc,
-                    keep_mtp_hc_q8=keep_mtp_hc_q8,
-                    hc_snr_fallback_db=hc_snr_fallback_db,
-                    colocate_moe_gate_up=colocate_moe_gate_up,
-                    preserve_mtp=task.preserve_mtp,
-                    sensitivity_model_path=task.sensitivity_model_path or None,
-                    dflash2_dir=dflash2_path or None,
-                    dflash2_quant=dflash2_quant,
-                    progress_cb=_cb,
-                )
+                if is_mivt_job:
+                    mvt = _ensure_mivt_tools_importable()
+                    mivt_tier = "A" if eff_tier == "mivt25e" else "B"
+
+                    def _mivt_cb(payload: dict[str, Any]) -> None:
+                        done_n = int(payload.get("completed_objects") or 0)
+                        tot_n = max(1, int(payload.get("total_objects") or 1))
+                        cur_obj = str(payload.get("current_object") or "")
+                        eta_s = float(payload.get("eta_s") or 0.0)
+                        detail = f"Tile Beam {done_n}/{tot_n}"
+                        if cur_obj:
+                            detail += f" · {cur_obj}"
+                        if eta_s > 0.0:
+                            detail += f" (ETA {int(eta_s)}s)"
+                        _cb("quantizing", float(payload.get("progress") or 5.0), detail, payload)
+
+                    try:
+                        await asyncio.to_thread(
+                            mvt.quantize_deepseek_v41_to_mivt,
+                            task.model_path,
+                            task.output_path,
+                            tier=mivt_tier,
+                            engram_format=engram_format,
+                            resume=resume_job,
+                            progress_cb=_mivt_cb,
+                            cancel_check=lambda: task_id in self._cancelled,
+                        )
+                    except mvt.MivtCancelledError as exc:
+                        raise _QuantCancelled(str(exc)) from exc
+                else:
+                    await asyncio.to_thread(
+                        mq.quantize_to_mivfp4,
+                        task.model_path,
+                        task.output_path,
+                        source_repo,
+                        tier=eff_tier,
+                        closed_loop=closed_loop,
+                        fwht64=fwht64,
+                        quantize_qwen4_hc=quantize_qwen4_hc,
+                        keep_mtp_hc_q8=keep_mtp_hc_q8,
+                        hc_snr_fallback_db=hc_snr_fallback_db,
+                        colocate_moe_gate_up=colocate_moe_gate_up,
+                        preserve_mtp=task.preserve_mtp,
+                        sensitivity_model_path=task.sensitivity_model_path or None,
+                        dflash2_dir=dflash2_path or None,
+                        dflash2_quant=dflash2_quant,
+                        progress_cb=_cb,
+                    )
 
                 if task_id in self._cancelled:
                     return
@@ -603,7 +772,8 @@ class MIVFP4Manager:
                         await res
         except (asyncio.CancelledError, _QuantCancelled):
             task.status = QuantStatus.CANCELLED
-            shutil.rmtree(Path(task.output_path), ignore_errors=True)
+            if not is_mivt_job and not resume_job:
+                shutil.rmtree(Path(task.output_path), ignore_errors=True)
         except Exception as exc:
             if task_id not in self._cancelled:
                 task.status = QuantStatus.FAILED

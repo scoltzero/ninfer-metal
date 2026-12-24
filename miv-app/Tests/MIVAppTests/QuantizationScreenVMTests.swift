@@ -117,4 +117,65 @@ final class QuantizationScreenVMTests: XCTestCase {
         XCTAssertEqual(packObj["dflash2_quant"] as? String, "mivfp4")
         XCTAssertEqual(packObj["target_format"] as? String, "nax_pretile")
     }
+
+    @MainActor func testDeepSeekV41MIVT25eRoutingAndSnakeCaseEncoding() throws {
+        let vm = QuantizationScreenVM()
+        vm.selectedModelPath = "/models/DeepSeek-V4.1-Flash-1214"
+        vm.inspectedCapabilities["/models/DeepSeek-V4.1-Flash-1214"] = MIVModelCapabilityDTO(
+            path: "/models/DeepSeek-V4.1-Flash-1214",
+            status: "needs_quantize",
+            isDraft: false,
+            formatLabel: "FP8",
+            sourceKind: "fp8",
+            canQuantize: true,
+            canRepack: false,
+            hasMiv: false,
+            reason: "",
+            isDeepseekV41: true
+        )
+        XCTAssertTrue(vm.isSelectedDeepSeekV41)
+        vm.quantTarget = "mivt25e"
+        vm.engramFormat = "q6"
+        vm.mivtResume = true
+        XCTAssertEqual(vm.mivfp4Tier, "mivt25e")
+        XCTAssertTrue(vm.mivfp4CanStart)
+
+        let encoder = JSONEncoder()
+        encoder.keyEncodingStrategy = .convertToSnakeCase
+        let req = MIVFP4StartRequest(
+            modelPath: vm.selectedModelPath,
+            tier: vm.mivfp4Tier,
+            closedLoop: true,
+            fwht64: true,
+            preserveMtp: false,
+            sensitivityModelPath: "",
+            dflash2ModelPath: "",
+            dflash2Quant: "q8",
+            engramFormat: vm.engramFormat,
+            resume: vm.mivtResume
+        )
+        let obj = try XCTUnwrap(
+            JSONSerialization.jsonObject(with: try encoder.encode(req)) as? [String: Any]
+        )
+        XCTAssertEqual(obj["tier"] as? String, "mivt25e")
+        XCTAssertEqual(obj["engram_format"] as? String, "q6")
+        XCTAssertEqual(obj["resume"] as? Bool, true)
+    }
+
+    func testDeepSeekV41WiredLimitRecommendationFor256GiBHost() throws {
+        let low = try XCTUnwrap(
+            MIVManagement.deepseekV41WiredLimitRecommendationMB(totalGB: 256.0, metalCapGB: 192.0)
+        )
+        XCTAssertEqual(low.targetMB, 256000)
+        XCTAssertEqual(low.recommendedGB, 250.0)
+
+        let balanced = try XCTUnwrap(
+            MIVManagement.deepseekV41WiredLimitRecommendationMB(totalGB: 256.0, metalCapGB: 243.0)
+        )
+        XCTAssertEqual(balanced.targetMB, 256000)
+
+        XCTAssertNil(
+            MIVManagement.deepseekV41WiredLimitRecommendationMB(totalGB: 256.0, metalCapGB: 250.0)
+        )
+    }
 }

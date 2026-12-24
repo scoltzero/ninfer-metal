@@ -59,6 +59,14 @@ const std::vector<std::string> kAllPrefillLibs = {
     "omlx_m5_gdn_chunk_nax.metallib",
     "omlx_m5_cache_blend.metallib",
     "omlx_m5_ane_pack_unpack.metallib",
+    "omlx_m5_deepseek_v41_backend.metallib",
+    "omlx_m5_deepseek_v41_engram.metallib",
+    "omlx_m5_deepseek_v41_hc.metallib",
+    "omlx_m5_deepseek_v41_mla_csa2.metallib",
+    "omlx_m5_deepseek_v41_moe_gate.metallib",
+    "omlx_m5_mivt_moe_decode.metallib",
+    "omlx_m5_mivt_verify_nax.metallib",
+    "omlx_m5_mivt_wxa8_nax.metallib",
 };
 
 struct AgxSpillInfo {
@@ -111,6 +119,17 @@ AgxSpillInfo inspect_agx_runtime_state(id<MTLComputePipelineState> pso) {
 
 std::uint64_t expected_tg_sram_cap(std::string_view lib_name,
                                    std::string_view fn_name) {
+  if (lib_name == "omlx_m5_mivt_moe_decode.metallib")
+    return 8U * 1024U;
+  if (lib_name == "omlx_m5_mivt_verify_nax.metallib")
+    return kApple10GlobalMaxTgSram;
+  if (lib_name == "omlx_m5_mivt_wxa8_nax.metallib" ||
+      lib_name == "omlx_m5_deepseek_v41_backend.metallib" ||
+      lib_name == "omlx_m5_deepseek_v41_engram.metallib" ||
+      lib_name == "omlx_m5_deepseek_v41_hc.metallib" ||
+      lib_name == "omlx_m5_deepseek_v41_mla_csa2.metallib" ||
+      lib_name == "omlx_m5_deepseek_v41_moe_gate.metallib")
+    return kWp31Out64MaxTgSram;
   if (fn_name.starts_with("omlx_m5_moe_bucket_512_"))
     return 10U * 1024U;
   if (lib_name == "omlx_m5_w4a8_nax.metallib" ||
@@ -1195,6 +1214,922 @@ bool run_smoke_dispatches(id<MTLDevice> dev,
                     [enc dispatchThreadgroups:MTLSizeMake((2U * kDieN) / 128U, kMp / 16U, 1U)
                         threadsPerThreadgroup:MTLSizeMake(128U, 1U, 1U)];
                   });
+  }
+
+  // 9. DeepSeek-V4.1 WP2 / RowExact / MIVT decode Layer 4 live smoke.
+  if (id<MTLLibrary> lib = load_lib("omlx_m5_deepseek_v41_backend.metallib")) {
+    auto run_ds_smoke = [&](const char *fn_name,
+                            MTLSize grid,
+                            MTLSize tg,
+                            auto &&encode_fn) {
+      id<MTLComputePipelineState> pso = make_pso(lib, fn_name);
+      if (!pso) {
+        return;
+      }
+      id<MTLCommandBuffer> cb = [queue commandBuffer];
+      id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
+      [enc setComputePipelineState:pso];
+      encode_fn(enc);
+      [enc dispatchThreadgroups:grid threadsPerThreadgroup:tg];
+      [enc endEncoding];
+      [cb commit];
+      [cb waitUntilCompleted];
+      if (cb.status != MTLCommandBufferStatusCompleted || cb.error != nil) {
+        failures.emplace_back(
+            std::string("Layer 4 smoke: execution failed for ") + fn_name +
+            ": " +
+            (cb.error ? cb.error.localizedDescription.UTF8String : "unknown"));
+      } else {
+        executed.push_back(fn_name);
+      }
+    };
+
+    struct Dsv41Q8GemvParamsHost {
+      std::uint32_t n_per_group;
+      std::uint32_t group_in;
+      std::uint32_t o_groups;
+      std::uint32_t groups_per_row;
+      std::uint32_t q8_out_k;
+    } q8_p{16U, 64U, 1U, 1U, 64U};
+    id<MTLBuffer> q8_x = make_zero_buf(64ULL * sizeof(float));
+    id<MTLBuffer> q8_c = make_zero_buf(16ULL * 64ULL);
+    id<MTLBuffer> q8_s = make_zero_buf(16ULL * 2ULL);
+    id<MTLBuffer> q8_b = make_zero_buf(16ULL * 2ULL);
+    id<MTLBuffer> q8_y = make_zero_buf(16ULL * sizeof(float));
+    run_ds_smoke("dsv41_q8_g64_gemv_f32", MTLSizeMake(4U, 1U, 1U),
+                 MTLSizeMake(128U, 1U, 1U),
+                 [&](id<MTLComputeCommandEncoder> enc) {
+                   [enc setBuffer:q8_x offset:0 atIndex:0];
+                   [enc setBuffer:q8_c offset:0 atIndex:1];
+                   [enc setBuffer:q8_s offset:0 atIndex:2];
+                   [enc setBuffer:q8_b offset:0 atIndex:3];
+                   [enc setBuffer:q8_y offset:0 atIndex:4];
+                   [enc setBytes:&q8_p length:sizeof(q8_p) atIndex:5];
+                 });
+
+    struct Dsv41Q8SmallMParamsHost {
+      std::uint32_t n_per_group;
+      std::uint32_t group_in;
+      std::uint32_t o_groups;
+      std::uint32_t groups_per_row;
+      std::uint32_t q8_out_k;
+      std::uint32_t rows;
+      std::uint32_t y_stride;
+    } q8sm_p{16U, 64U, 1U, 1U, 64U, 2U, 16U};
+    id<MTLBuffer> q8sm_x = make_zero_buf(2ULL * 64ULL * sizeof(float));
+    id<MTLBuffer> q8sm_y = make_zero_buf(2ULL * 16ULL * sizeof(float));
+    run_ds_smoke("dsv41_q8_g64_gemv_smallm_f32", MTLSizeMake(4U, 1U, 1U),
+                 MTLSizeMake(128U, 1U, 1U),
+                 [&](id<MTLComputeCommandEncoder> enc) {
+                   [enc setBuffer:q8sm_x offset:0 atIndex:0];
+                   [enc setBuffer:q8_c offset:0 atIndex:1];
+                   [enc setBuffer:q8_s offset:0 atIndex:2];
+                   [enc setBuffer:q8_b offset:0 atIndex:3];
+                   [enc setBuffer:q8sm_y offset:0 atIndex:4];
+                   [enc setBytes:&q8sm_p length:sizeof(q8sm_p) atIndex:5];
+                 });
+
+    struct Dsv41Mivfp4SmallMParamsHost {
+      std::uint32_t n;
+      std::uint32_t k;
+      std::uint32_t padded_k;
+      std::uint32_t bn;
+      std::uint32_t padded_n;
+      std::uint32_t rows;
+    } m4sm_p{16U, 64U, 64U, 16U, 16U, 2U};
+    id<MTLBuffer> m4sm_x = make_zero_buf(2ULL * 64ULL * sizeof(float));
+    id<MTLBuffer> m4sm_c = make_zero_buf(16ULL * 32ULL);
+    id<MTLBuffer> m4sm_ms = make_zero_buf(16ULL * sizeof(std::uint32_t));
+    id<MTLBuffer> m4sm_y = make_zero_buf(2ULL * 16ULL * sizeof(float));
+    run_ds_smoke("dsv41_mivfp4_nax_v2_gemv_smallm_f32", MTLSizeMake(4U, 1U, 1U),
+                 MTLSizeMake(128U, 1U, 1U),
+                 [&](id<MTLComputeCommandEncoder> enc) {
+                   [enc setBuffer:m4sm_x offset:0 atIndex:0];
+                   [enc setBuffer:m4sm_c offset:0 atIndex:1];
+                   [enc setBuffer:m4sm_ms offset:0 atIndex:2];
+                   [enc setBuffer:m4sm_y offset:0 atIndex:3];
+                   [enc setBytes:&m4sm_p length:sizeof(m4sm_p) atIndex:4];
+                 });
+
+    struct Dsv41Mivfp4SwigluSmallMParamsHost {
+      std::uint32_t n;
+      std::uint32_t k;
+      std::uint32_t padded_k;
+      std::uint32_t bn;
+      std::uint32_t padded_n;
+      std::uint32_t rows;
+      float swiglu_limit;
+    } swism_p{16U, 64U, 64U, 16U, 16U, 2U, 10.0f};
+    run_ds_smoke("dsv41_mivfp4_nax_v2_gate_up_swiglu_smallm_f32",
+                 MTLSizeMake(4U, 1U, 1U), MTLSizeMake(128U, 1U, 1U),
+                 [&](id<MTLComputeCommandEncoder> enc) {
+                   [enc setBuffer:m4sm_x offset:0 atIndex:0];
+                   [enc setBuffer:m4sm_c offset:0 atIndex:1];
+                   [enc setBuffer:m4sm_ms offset:0 atIndex:2];
+                   [enc setBuffer:m4sm_c offset:0 atIndex:3];
+                   [enc setBuffer:m4sm_ms offset:0 atIndex:4];
+                   [enc setBuffer:m4sm_y offset:0 atIndex:5];
+                   [enc setBytes:&swism_p length:sizeof(swism_p) atIndex:6];
+                 });
+
+    // S3-B NAX SmallM & deterministic Split-K reducer smokes (Layer 4 Shader Validation)
+    struct Dsv41Q8SmallMNaxParamsHost {
+      std::uint32_t n_per_group;
+      std::uint32_t group_in;
+      std::uint32_t o_groups;
+      std::uint32_t groups_per_row;
+      std::uint32_t q8_out_k;
+      std::uint32_t rows;
+      std::uint32_t y_stride;
+      std::uint32_t split_k;
+    } q8nax_p{16U, 64U, 1U, 1U, 64U, 2U, 16U, 1U};
+    run_ds_smoke("dsv41_q8_g64_nax_smallm_f32", MTLSizeMake(1U, 1U, 1U),
+                 MTLSizeMake(128U, 1U, 1U),
+                 [&](id<MTLComputeCommandEncoder> enc) {
+                   [enc setBuffer:q8sm_x offset:0 atIndex:0];
+                   [enc setBuffer:q8_c offset:0 atIndex:1];
+                   [enc setBuffer:q8_s offset:0 atIndex:2];
+                   [enc setBuffer:q8_b offset:0 atIndex:3];
+                   [enc setBuffer:q8sm_y offset:0 atIndex:4];
+                   [enc setBytes:&q8nax_p length:sizeof(q8nax_p) atIndex:5];
+                 });
+    run_ds_smoke("dsv41_q8_g64_nax_m32_bn64_smallm_f32",
+                 MTLSizeMake(1U, 1U, 1U), MTLSizeMake(128U, 1U, 1U),
+                 [&](id<MTLComputeCommandEncoder> enc) {
+                   [enc setBuffer:q8sm_x offset:0 atIndex:0];
+                   [enc setBuffer:q8_c offset:0 atIndex:1];
+                   [enc setBuffer:q8_s offset:0 atIndex:2];
+                   [enc setBuffer:q8_b offset:0 atIndex:3];
+                   [enc setBuffer:q8sm_y offset:0 atIndex:4];
+                   [enc setBytes:&q8nax_p length:sizeof(q8nax_p) atIndex:5];
+                 });
+
+    struct Dsv41Mivfp4SmallMNaxParamsHost {
+      std::uint32_t n;
+      std::uint32_t k;
+      std::uint32_t padded_k;
+      std::uint32_t bn;
+      std::uint32_t padded_n;
+      std::uint32_t rows;
+      std::uint32_t split_k;
+    } m4nax_p{16U, 64U, 64U, 16U, 16U, 2U, 1U};
+    run_ds_smoke("dsv41_mivfp4_nax_v2_smallm_nax_f32", MTLSizeMake(1U, 1U, 1U),
+                 MTLSizeMake(128U, 1U, 1U),
+                 [&](id<MTLComputeCommandEncoder> enc) {
+                   [enc setBuffer:m4sm_x offset:0 atIndex:0];
+                   [enc setBuffer:m4sm_c offset:0 atIndex:1];
+                   [enc setBuffer:m4sm_ms offset:0 atIndex:2];
+                   [enc setBuffer:m4sm_y offset:0 atIndex:3];
+                   [enc setBytes:&m4nax_p length:sizeof(m4nax_p) atIndex:4];
+                 });
+    run_ds_smoke("dsv41_mivfp4_nax_v2_smallm_nax_bn64_f32",
+                 MTLSizeMake(1U, 1U, 1U), MTLSizeMake(128U, 1U, 1U),
+                 [&](id<MTLComputeCommandEncoder> enc) {
+                   [enc setBuffer:m4sm_x offset:0 atIndex:0];
+                   [enc setBuffer:m4sm_c offset:0 atIndex:1];
+                   [enc setBuffer:m4sm_ms offset:0 atIndex:2];
+                   [enc setBuffer:m4sm_y offset:0 atIndex:3];
+                   [enc setBytes:&m4nax_p length:sizeof(m4nax_p) atIndex:4];
+                 });
+
+    struct Dsv41Mivfp4SwigluSmallMNaxParamsHost {
+      std::uint32_t n;
+      std::uint32_t k;
+      std::uint32_t padded_k;
+      std::uint32_t bn;
+      std::uint32_t padded_n;
+      std::uint32_t rows;
+      std::uint32_t split_k;
+      float swiglu_limit;
+    } swinax_p{16U, 64U, 64U, 16U, 16U, 2U, 1U, 10.0f};
+    run_ds_smoke("dsv41_mivfp4_nax_v2_gate_up_swiglu_smallm_nax_f32",
+                 MTLSizeMake(1U, 1U, 1U), MTLSizeMake(128U, 1U, 1U),
+                 [&](id<MTLComputeCommandEncoder> enc) {
+                   [enc setBuffer:m4sm_x offset:0 atIndex:0];
+                   [enc setBuffer:m4sm_c offset:0 atIndex:1];
+                   [enc setBuffer:m4sm_ms offset:0 atIndex:2];
+                   [enc setBuffer:m4sm_c offset:0 atIndex:3];
+                   [enc setBuffer:m4sm_ms offset:0 atIndex:4];
+                   [enc setBuffer:m4sm_y offset:0 atIndex:5];
+                   [enc setBuffer:m4sm_y offset:0 atIndex:6];
+                   [enc setBytes:&swinax_p length:sizeof(swinax_p) atIndex:7];
+                 });
+
+    struct Dsv41SplitKReduceParamsHost {
+      std::uint32_t count;
+      std::uint32_t split_k;
+    } red_p{32U, 2U};
+    id<MTLBuffer> red_part = make_zero_buf(2ULL * 32ULL * sizeof(float));
+    run_ds_smoke("dsv41_splitk_reduce_f32", MTLSizeMake(1U, 1U, 1U),
+                 MTLSizeMake(256U, 1U, 1U),
+                 [&](id<MTLComputeCommandEncoder> enc) {
+                   [enc setBuffer:red_part offset:0 atIndex:0];
+                   [enc setBuffer:m4sm_y offset:0 atIndex:1];
+                   [enc setBytes:&red_p length:sizeof(red_p) atIndex:2];
+                 });
+
+    struct Dsv41SplitKReduceSwigluParamsHost {
+      std::uint32_t count;
+      std::uint32_t split_k;
+      float swiglu_limit;
+    } redsw_p{32U, 2U, 10.0f};
+    run_ds_smoke("dsv41_splitk_reduce_swiglu_f32", MTLSizeMake(1U, 1U, 1U),
+                 MTLSizeMake(256U, 1U, 1U),
+                 [&](id<MTLComputeCommandEncoder> enc) {
+                   [enc setBuffer:red_part offset:0 atIndex:0];
+                   [enc setBuffer:red_part offset:0 atIndex:1];
+                   [enc setBuffer:m4sm_y offset:0 atIndex:2];
+                   [enc setBytes:&redsw_p length:sizeof(redsw_p) atIndex:3];
+                 });
+
+    // S3-C Fast Draft (zero-copy MTP MQA Split-KV & fused Markov Head) smokes (Layer 4)
+    {
+      struct S3cSplitKvParamsHost {
+        std::uint32_t bsz, seq_len, heads, head_dim, rope_dim, win_size, start_pos;
+        std::uint32_t comp_k, max_compress_len, is_fp4, record_bytes, disable_sink;
+        std::uint32_t inverse_rope, num_splits;
+        float softmax_scale;
+      } mtp_skv_p{1U, 2U, 4U, 512U, 64U, 8U, 4U, 4U, 0U, 0U, 0U, 0U, 1U, 2U, 0.044194f};
+      id<MTLBuffer> ms_q = make_zero_buf(2ULL * 4ULL * 512ULL * sizeof(float));
+      id<MTLBuffer> ms_win = make_zero_buf(8ULL * 512ULL * sizeof(float));
+      id<MTLBuffer> ms_kvc = make_zero_buf(2ULL * 512ULL * sizeof(float));
+      id<MTLBuffer> ms_lse = make_zero_buf(2ULL * 4ULL * 2ULL * 2ULL * sizeof(float));
+      id<MTLBuffer> ms_acc = make_zero_buf(2ULL * 4ULL * 2ULL * 512ULL * sizeof(float));
+      run_ds_smoke("dsv41_mtp_mqa_splitkv_f32", MTLSizeMake(2U, 2U, 1U),
+                   MTLSizeMake(128U, 1U, 1U),
+                   [&](id<MTLComputeCommandEncoder> enc) {
+                     [enc setBuffer:ms_q offset:0 atIndex:0];
+                     [enc setBuffer:ms_win offset:0 atIndex:1];
+                     [enc setBuffer:ms_kvc offset:0 atIndex:2];
+                     [enc setBuffer:ms_lse offset:0 atIndex:3];
+                     [enc setBuffer:ms_acc offset:0 atIndex:4];
+                     [enc setBytes:&mtp_skv_p length:sizeof(mtp_skv_p) atIndex:5];
+                   });
+
+      struct S3cMarkovHeadPartParamsHost {
+        std::uint32_t vocab, rank, padded_k, groups_per_row, step_idx, rows_per_tg;
+        std::uint32_t write_bf16, do_argmax;
+      } mk_hp{64U, 64U, 64U, 1U, 0U, 64U, 1U, 1U};
+      id<MTLBuffer> mk_x = make_zero_buf(64ULL * sizeof(float));
+      id<MTLBuffer> mk_c = make_zero_buf(64ULL * 64ULL);
+      id<MTLBuffer> mk_sb = make_zero_buf(64ULL * 2ULL);
+      id<MTLBuffer> mk_base = make_zero_buf(64ULL * sizeof(float));
+      id<MTLBuffer> mk_bf16 = make_zero_buf(64ULL * 2ULL);
+      id<MTLBuffer> mk_ps = make_zero_buf(64ULL * sizeof(float));
+      id<MTLBuffer> mk_pi = make_zero_buf(64ULL * sizeof(std::uint32_t));
+      id<MTLBuffer> mk_pl = make_zero_buf(64ULL * sizeof(float));
+      id<MTLBuffer> mk_tok = make_zero_buf(16ULL * sizeof(std::int32_t));
+      id<MTLBuffer> mk_conf = make_zero_buf(16ULL * sizeof(float));
+      run_ds_smoke("dsv41_markov_head_add_argmax_part_f32", MTLSizeMake(1U, 1U, 1U),
+                   MTLSizeMake(128U, 1U, 1U),
+                   [&](id<MTLComputeCommandEncoder> enc) {
+                     [enc setBuffer:mk_x offset:0 atIndex:0];
+                     [enc setBuffer:mk_c offset:0 atIndex:1];
+                     [enc setBuffer:mk_sb offset:0 atIndex:2];
+                     [enc setBuffer:mk_sb offset:0 atIndex:3];
+                     [enc setBuffer:mk_base offset:0 atIndex:4];
+                     [enc setBuffer:mk_bf16 offset:0 atIndex:5];
+                     [enc setBuffer:mk_ps offset:0 atIndex:6];
+                     [enc setBuffer:mk_pi offset:0 atIndex:7];
+                     [enc setBuffer:mk_pl offset:0 atIndex:8];
+                     [enc setBytes:&mk_hp length:sizeof(mk_hp) atIndex:9];
+                   });
+
+      struct S3cMarkovArgmaxReduceParamsHost {
+        std::uint32_t num_tgs, step_idx, write_draft_tok;
+      } mk_rp{1U, 0U, 1U};
+      run_ds_smoke("dsv41_markov_argmax_reduce_f32", MTLSizeMake(1U, 1U, 1U),
+                   MTLSizeMake(256U, 1U, 1U),
+                   [&](id<MTLComputeCommandEncoder> enc) {
+                     [enc setBuffer:mk_ps offset:0 atIndex:0];
+                     [enc setBuffer:mk_pi offset:0 atIndex:1];
+                     [enc setBuffer:mk_pl offset:0 atIndex:2];
+                     [enc setBuffer:mk_tok offset:0 atIndex:3];
+                     [enc setBuffer:mk_conf offset:0 atIndex:4];
+                     [enc setBytes:&mk_rp length:sizeof(mk_rp) atIndex:5];
+                   });
+    }
+
+    struct Dsv41HcMixProjParamsHost {
+      std::uint32_t rows;
+      std::uint32_t mix_hc;
+      std::uint32_t hc_dim;
+      float norm_eps;
+    } hcmix_p{1U, 4U, 16U, 1e-6f};
+    id<MTLBuffer> hcmix_h = make_zero_buf(16ULL * sizeof(float));
+    id<MTLBuffer> hcmix_fn = make_zero_buf(4ULL * 16ULL * sizeof(float));
+    id<MTLBuffer> hcmix_part = make_zero_buf(4ULL * 4ULL * 2ULL * sizeof(float));
+    run_ds_smoke("dsv41_hc_mix_proj_splitk_f32", MTLSizeMake(4U, 1U, 4U),
+                 MTLSizeMake(128U, 1U, 1U),
+                 [&](id<MTLComputeCommandEncoder> enc) {
+                   [enc setBuffer:hcmix_h offset:0 atIndex:0];
+                   [enc setBuffer:hcmix_fn offset:0 atIndex:1];
+                   [enc setBuffer:hcmix_part offset:0 atIndex:2];
+                   [enc setBytes:&hcmix_p length:sizeof(hcmix_p) atIndex:3];
+                 });
+    {
+      Dsv41HcMixProjParamsHost hmp_p{2U, 24U, 16U, 1e-6f};
+      id<MTLBuffer> hmp_h = make_zero_buf(2ULL * 16ULL * sizeof(float));
+      id<MTLBuffer> hmp_fn = make_zero_buf(24ULL * 16ULL * sizeof(float));
+      id<MTLBuffer> hmp_part = make_zero_buf(2ULL * 24ULL * 4ULL * 2ULL * sizeof(float));
+      run_ds_smoke("dsv41_hc_mix_proj_prefill_f32", MTLSizeMake(2U, 4U, 1U),
+                   MTLSizeMake(128U, 1U, 1U),
+                   [&](id<MTLComputeCommandEncoder> enc) {
+                     [enc setBuffer:hmp_h offset:0 atIndex:0];
+                     [enc setBuffer:hmp_fn offset:0 atIndex:1];
+                     [enc setBuffer:hmp_part offset:0 atIndex:2];
+                     [enc setBytes:&hmp_p length:sizeof(hmp_p) atIndex:3];
+                   });
+      struct S3dDirectLinParamsHost {
+        std::uint32_t rows, n, k, is_f32;
+        float out_scale;
+      } dlp_p{9U, 18U, 16U, 1U, 1.0f};
+      id<MTLBuffer> dlp_x = make_zero_buf(9ULL * 16ULL * sizeof(float));
+      id<MTLBuffer> dlp_w = make_zero_buf(18ULL * 16ULL * sizeof(float));
+      id<MTLBuffer> dlp_y = make_zero_buf(9ULL * 18ULL * sizeof(float));
+      run_ds_smoke("dsv41_direct_linear_prefill_f32", MTLSizeMake(3U, 2U, 1U),
+                   MTLSizeMake(128U, 1U, 1U),
+                   [&](id<MTLComputeCommandEncoder> enc) {
+                     [enc setBuffer:dlp_x offset:0 atIndex:0];
+                     [enc setBuffer:dlp_w offset:0 atIndex:1];
+                     [enc setBuffer:dlp_y offset:0 atIndex:2];
+                     [enc setBytes:&dlp_p length:sizeof(dlp_p) atIndex:3];
+                   });
+    }
+
+    struct Dsv41HcSplitSinkhornSplitKParamsHost {
+      std::uint32_t n;
+      std::uint32_t hc_mult;
+      std::uint32_t mix_hc;
+      std::uint32_t hc_dim;
+      std::uint32_t sinkhorn_iters;
+      float eps;
+      float norm_eps;
+    } hcsk_p{1U, 2U, 4U, 16U, 2U, 1e-6f, 1e-6f};
+    id<MTLBuffer> hcsk_sc = make_zero_buf(4ULL * sizeof(float));
+    id<MTLBuffer> hcsk_bs = make_zero_buf(16ULL * sizeof(float));
+    id<MTLBuffer> hcsk_pre = make_zero_buf(2ULL * sizeof(float));
+    id<MTLBuffer> hcsk_post = make_zero_buf(2ULL * sizeof(float));
+    id<MTLBuffer> hcsk_comb = make_zero_buf(4ULL * sizeof(float));
+    run_ds_smoke("dsv41_hc_split_sinkhorn_splitk_f32", MTLSizeMake(1U, 1U, 1U),
+                 MTLSizeMake(32U, 1U, 1U),
+                 [&](id<MTLComputeCommandEncoder> enc) {
+                   [enc setBuffer:hcmix_part offset:0 atIndex:0];
+                   [enc setBuffer:hcsk_sc offset:0 atIndex:1];
+                   [enc setBuffer:hcsk_bs offset:0 atIndex:2];
+                   [enc setBuffer:hcsk_pre offset:0 atIndex:3];
+                   [enc setBuffer:hcsk_post offset:0 atIndex:4];
+                   [enc setBuffer:hcsk_comb offset:0 atIndex:5];
+                   [enc setBytes:&hcsk_p length:sizeof(hcsk_p) atIndex:6];
+                 });
+
+    struct Dsv41HcPostVec4ParamsHost {
+      std::uint32_t n;
+      std::uint32_t d;
+      std::uint32_t hc_mult;
+    } hcp4_p{1U, 16U, 2U};
+    id<MTLBuffer> hcp4_xs = make_zero_buf(16ULL * sizeof(float));
+    id<MTLBuffer> hcp4_res = make_zero_buf(2ULL * 16ULL * sizeof(float));
+    id<MTLBuffer> hcp4_out = make_zero_buf(2ULL * 16ULL * sizeof(float));
+    run_ds_smoke("dsv41_hc_post_vec4_f32", MTLSizeMake(1U, 1U, 1U),
+                 MTLSizeMake(32U, 1U, 1U),
+                 [&](id<MTLComputeCommandEncoder> enc) {
+                   [enc setBuffer:hcp4_xs offset:0 atIndex:0];
+                   [enc setBuffer:hcp4_res offset:0 atIndex:1];
+                   [enc setBuffer:hcsk_post offset:0 atIndex:2];
+                   [enc setBuffer:hcsk_comb offset:0 atIndex:3];
+                   [enc setBuffer:hcp4_out offset:0 atIndex:4];
+                   [enc setBytes:&hcp4_p length:sizeof(hcp4_p) atIndex:5];
+                 });
+
+    struct Dsv41Mivfp4SwigluGemvParamsHost {
+      std::uint32_t n;
+      std::uint32_t k;
+      std::uint32_t padded_k;
+      std::uint32_t bn;
+      std::uint32_t padded_n;
+      float swiglu_limit;
+    } swi_p{16U, 64U, 64U, 16U, 16U, 10.0f};
+    id<MTLBuffer> swi_x = make_zero_buf(64ULL * sizeof(float));
+    id<MTLBuffer> swi_c = make_zero_buf(16ULL * 32ULL);
+    id<MTLBuffer> swi_ms = make_zero_buf(16ULL * sizeof(std::uint32_t));
+    id<MTLBuffer> swi_y = make_zero_buf(16ULL * sizeof(float));
+    run_ds_smoke("dsv41_mivfp4_nax_v2_gate_up_swiglu_gemv_f32",
+                 MTLSizeMake(4U, 1U, 1U), MTLSizeMake(128U, 1U, 1U),
+                 [&](id<MTLComputeCommandEncoder> enc) {
+                   [enc setBuffer:swi_x offset:0 atIndex:0];
+                   [enc setBuffer:swi_c offset:0 atIndex:1];
+                   [enc setBuffer:swi_ms offset:0 atIndex:2];
+                   [enc setBuffer:swi_c offset:0 atIndex:3];
+                   [enc setBuffer:swi_ms offset:0 atIndex:4];
+                   [enc setBuffer:swi_y offset:0 atIndex:5];
+                   [enc setBytes:&swi_p length:sizeof(swi_p) atIndex:6];
+                 });
+
+    struct Dsv41Csa2SplitKvParamsHost {
+      std::uint32_t bsz;
+      std::uint32_t seq_len;
+      std::uint32_t heads;
+      std::uint32_t head_dim;
+      std::uint32_t rope_dim;
+      std::uint32_t win_size;
+      std::uint32_t start_pos;
+      std::uint32_t comp_k;
+      std::uint32_t max_compress_len;
+      std::uint32_t is_fp4;
+      std::uint32_t record_bytes;
+      std::uint32_t disable_sink;
+      std::uint32_t inverse_rope;
+      std::uint32_t num_splits;
+      float softmax_scale;
+    } csa_p{1U, 1U, 2U, 64U, 16U, 4U, 0U, 2U, 4U, 1U, 36U, 0U, 0U, 2U, 0.125f};
+    id<MTLBuffer> csa_q = make_zero_buf(2ULL * 64ULL * sizeof(float));
+    id<MTLBuffer> csa_win = make_zero_buf(4ULL * 64ULL * sizeof(float));
+    id<MTLBuffer> csa_cmp = make_zero_buf(4ULL * 36ULL);
+    id<MTLBuffer> csa_idx = make_zero_buf(2ULL * sizeof(std::int32_t));
+    id<MTLBuffer> csa_kvc = make_zero_buf(64ULL * sizeof(float));
+    id<MTLBuffer> csa_lse = make_zero_buf(4ULL * 2ULL * sizeof(float));
+    id<MTLBuffer> csa_pacc = make_zero_buf(4ULL * 64ULL * sizeof(float));
+    id<MTLBuffer> csa_sink = make_zero_buf(2ULL * sizeof(float));
+    id<MTLBuffer> csa_invf = make_zero_buf(8ULL * sizeof(float));
+    id<MTLBuffer> csa_out = make_zero_buf(2ULL * 64ULL * sizeof(float));
+    run_ds_smoke("dsv41_csa2_sparse_attn_splitkv_f32",
+                 MTLSizeMake(2U, 2U, 1U), MTLSizeMake(32U, 1U, 1U),
+                 [&](id<MTLComputeCommandEncoder> enc) {
+                   [enc setBuffer:csa_q offset:0 atIndex:0];
+                   [enc setBuffer:csa_win offset:0 atIndex:1];
+                   [enc setBuffer:csa_cmp offset:0 atIndex:2];
+                   [enc setBuffer:csa_idx offset:0 atIndex:3];
+                   [enc setBuffer:csa_kvc offset:0 atIndex:4];
+                   [enc setBuffer:csa_lse offset:0 atIndex:5];
+                   [enc setBuffer:csa_pacc offset:0 atIndex:6];
+                   [enc setBytes:&csa_p length:sizeof(csa_p) atIndex:7];
+                 });
+    run_ds_smoke("dsv41_csa2_sparse_attn_reduce_f32",
+                 MTLSizeMake(2U, 1U, 1U), MTLSizeMake(32U, 1U, 1U),
+                 [&](id<MTLComputeCommandEncoder> enc) {
+                   [enc setBuffer:csa_lse offset:0 atIndex:0];
+                   [enc setBuffer:csa_pacc offset:0 atIndex:1];
+                   [enc setBuffer:csa_sink offset:0 atIndex:2];
+                   [enc setBuffer:csa_invf offset:0 atIndex:3];
+                   [enc setBuffer:csa_out offset:0 atIndex:4];
+                   [enc setBytes:&csa_p length:sizeof(csa_p) atIndex:5];
+                 });
+
+    struct Dsv41CopyParamsHost {
+      std::uint32_t count;
+    } cp_p{64U};
+    run_ds_smoke("dsv41_copy_f32", MTLSizeMake(1U, 1U, 1U),
+                 MTLSizeMake(256U, 1U, 1U),
+                 [&](id<MTLComputeCommandEncoder> enc) {
+                   [enc setBuffer:q8_x offset:0 atIndex:0];
+                   [enc setBuffer:swi_x offset:0 atIndex:1];
+                   [enc setBytes:&cp_p length:sizeof(cp_p) atIndex:2];
+                 });
+
+    // RowExact MIVT smoke (t2p5 gate/up + t3 down, nt=4, kt_groups=1 -> n=64, k=64).
+    struct Dsv41MivtRowExactGateUpParamsHost {
+      std::uint32_t rows;
+      std::uint32_t top_k;
+      std::uint32_t nt;
+      std::uint32_t kt_groups;
+      std::uint32_t n_dim;
+      std::uint32_t padded_k;
+      std::uint64_t expert_stride_u32;
+      std::uint32_t osign_stride_bytes;
+      std::uint32_t w2_isign_stride_bytes;
+      std::uint32_t inter_blocks;
+      std::uint32_t fmt13_id;
+      float swiglu_limit;
+    } re_gu_p{1U, 1U, 4U, 1U, 64U, 64U, 4ULL * 1ULL * 6ULL * 16ULL, 8U, 0U, 1U, 1U, 10.0f};
+    struct Dsv41MivtRowExactDownParamsHost {
+      std::uint32_t rows;
+      std::uint32_t top_k;
+      std::uint32_t nt;
+      std::uint32_t kt_groups;
+      std::uint32_t n_dim;
+      std::uint32_t padded_k;
+      std::uint64_t expert_stride_u32;
+      std::uint32_t osign_stride_bytes;
+      std::uint32_t mid_xsum_blocks;
+      std::uint32_t fmt2_id;
+      std::uint32_t has_shared;
+      std::uint32_t has_residual;
+    } re_dn_p{1U, 1U, 4U, 1U, 64U, 64U, 4ULL * 1ULL * 6ULL * 16ULL, 8U, 1U, 2U, 1U, 1U};
+    id<MTLBuffer> re_words = make_zero_buf(4ULL * 6ULL * 16ULL * sizeof(std::uint32_t));
+    id<MTLBuffer> re_rscale = make_zero_buf(64ULL * 2ULL);
+    id<MTLBuffer> re_sign = make_zero_buf(8ULL);
+    id<MTLBuffer> re_x = make_zero_buf(64ULL * sizeof(float));
+    id<MTLBuffer> re_xsum = make_zero_buf(4ULL * sizeof(float));
+    id<MTLBuffer> re_eids = make_zero_buf(4ULL * sizeof(std::uint32_t));
+    id<MTLBuffer> re_rw = make_zero_buf(4ULL * sizeof(float));
+    id<MTLBuffer> re_mid = make_zero_buf(64ULL * sizeof(float));
+    id<MTLBuffer> re_mid_xs = make_zero_buf(4ULL * sizeof(float));
+    id<MTLBuffer> re_sh = make_zero_buf(64ULL * sizeof(float));
+    id<MTLBuffer> re_out = make_zero_buf(64ULL * sizeof(float));
+    run_ds_smoke("dsv41_mivt_row_exact_gate_up_f32",
+                 MTLSizeMake(1U, 1U, 1U), MTLSizeMake(128U, 1U, 1U),
+                 [&](id<MTLComputeCommandEncoder> enc) {
+                   [enc setBuffer:re_words offset:0 atIndex:0];
+                   [enc setBuffer:re_rscale offset:0 atIndex:1];
+                   [enc setBuffer:re_sign offset:0 atIndex:2];
+                   [enc setBuffer:re_words offset:0 atIndex:3];
+                   [enc setBuffer:re_rscale offset:0 atIndex:4];
+                   [enc setBuffer:re_sign offset:0 atIndex:5];
+                   [enc setBuffer:re_sign offset:0 atIndex:6];
+                   [enc setBuffer:re_x offset:0 atIndex:7];
+                   [enc setBuffer:re_xsum offset:0 atIndex:8];
+                   [enc setBuffer:re_eids offset:0 atIndex:9];
+                   [enc setBuffer:re_mid offset:0 atIndex:10];
+                   [enc setBuffer:re_mid_xs offset:0 atIndex:11];
+                   [enc setBytes:&re_gu_p length:sizeof(re_gu_p) atIndex:12];
+                 });
+    run_ds_smoke("dsv41_mivt_row_exact_down_f32",
+                 MTLSizeMake(4U, 1U, 1U), MTLSizeMake(32U, 1U, 1U),
+                 [&](id<MTLComputeCommandEncoder> enc) {
+                   [enc setBuffer:re_words offset:0 atIndex:0];
+                   [enc setBuffer:re_rscale offset:0 atIndex:1];
+                   [enc setBuffer:re_sign offset:0 atIndex:2];
+                   [enc setBuffer:re_mid offset:0 atIndex:3];
+                   [enc setBuffer:re_mid_xs offset:0 atIndex:4];
+                   [enc setBuffer:re_eids offset:0 atIndex:5];
+                   [enc setBuffer:re_rw offset:0 atIndex:6];
+                   [enc setBuffer:re_sh offset:0 atIndex:7];
+                   [enc setBuffer:re_x offset:0 atIndex:8];
+                   [enc setBuffer:re_out offset:0 atIndex:9];
+                   [enc setBytes:&re_dn_p length:sizeof(re_dn_p) atIndex:10];
+                 });
+
+    struct Dsv41MarkovGatherParamsHost {
+      std::uint32_t rank;
+      std::uint32_t padded_k;
+      std::uint32_t step_idx;
+    } mk_g_p{64U, 64U, 0U};
+    struct Dsv41MarkovAddArgmaxParamsHost {
+      std::uint32_t vocab;
+      std::uint32_t step_idx;
+      std::uint32_t write_bf16;
+      std::uint32_t do_argmax;
+      std::uint32_t write_draft_tok;
+    } mk_a_p{64U, 0U, 1U, 1U, 1U};
+    id<MTLBuffer> mk_codes = make_zero_buf(64ULL);
+    id<MTLBuffer> mk_sb = make_zero_buf(8ULL * 2ULL);
+    id<MTLBuffer> mk_tok = make_zero_buf(16ULL * sizeof(std::int32_t));
+    id<MTLBuffer> mk_conf = make_zero_buf(16ULL * sizeof(float));
+    id<MTLBuffer> mk_out = make_zero_buf(64ULL * sizeof(float));
+    id<MTLBuffer> mk_bf16 = make_zero_buf(64ULL * 2ULL);
+    run_ds_smoke("dsv41_markov_step_gather_f32", MTLSizeMake(1U, 1U, 1U),
+                 MTLSizeMake(64U, 1U, 1U),
+                 [&](id<MTLComputeCommandEncoder> enc) {
+                   [enc setBuffer:mk_codes offset:0 atIndex:0];
+                   [enc setBuffer:mk_sb offset:0 atIndex:1];
+                   [enc setBuffer:mk_sb offset:0 atIndex:2];
+                   [enc setBuffer:mk_tok offset:0 atIndex:3];
+                   [enc setBuffer:mk_tok offset:0 atIndex:4];
+                   [enc setBuffer:mk_out offset:0 atIndex:5];
+                   [enc setBytes:&mk_g_p length:sizeof(mk_g_p) atIndex:6];
+                 });
+    run_ds_smoke("dsv41_markov_add_argmax_f32", MTLSizeMake(1U, 1U, 1U),
+                 MTLSizeMake(256U, 1U, 1U),
+                 [&](id<MTLComputeCommandEncoder> enc) {
+                   [enc setBuffer:mk_out offset:0 atIndex:0];
+                   [enc setBuffer:mk_out offset:0 atIndex:1];
+                   [enc setBuffer:mk_bf16 offset:0 atIndex:2];
+                   [enc setBuffer:mk_tok offset:0 atIndex:3];
+                   [enc setBuffer:mk_conf offset:0 atIndex:4];
+                   [enc setBytes:&mk_a_p length:sizeof(mk_a_p) atIndex:5];
+                 });
+
+    struct Dsv41VerifyRingCopyParamsHost {
+      std::uint32_t hd;
+      std::uint32_t win_size;
+      std::uint32_t start_pos;
+      std::uint32_t idx_begin;
+      std::uint32_t idx_end;
+      std::uint32_t restore;
+      std::uint32_t backup_stride;
+    } vrc_p{64U, 8U, 0U, 0U, 2U, 0U, 64U};
+    struct Dsv41VerifyCompReconstructParamsHost {
+      std::uint32_t hd;
+      std::uint32_t ratio;
+      std::uint32_t sp;
+      std::uint32_t new_pos;
+    } vcr_p{64U, 4U, 2U, 3U};
+    id<MTLBuffer> vr_ring = make_zero_buf(8ULL * 64ULL * sizeof(float));
+    id<MTLBuffer> vr_bak = make_zero_buf(4ULL * 64ULL * sizeof(float));
+    id<MTLBuffer> vc_st = make_zero_buf(4ULL * 64ULL * sizeof(float));
+    run_ds_smoke("dsv41_verify_win_ring_copy_f32", MTLSizeMake(2U, 1U, 1U),
+                 MTLSizeMake(256U, 1U, 1U),
+                 [&](id<MTLComputeCommandEncoder> enc) {
+                   [enc setBuffer:vr_ring offset:0 atIndex:0];
+                   [enc setBuffer:vr_bak offset:0 atIndex:1];
+                   [enc setBytes:&vrc_p length:sizeof(vrc_p) atIndex:2];
+                 });
+    run_ds_smoke("dsv41_verify_comp_reconstruct_f32", MTLSizeMake(3U, 1U, 1U),
+                 MTLSizeMake(256U, 1U, 1U),
+                 [&](id<MTLComputeCommandEncoder> enc) {
+                   [enc setBuffer:vc_st offset:0 atIndex:0];
+                   [enc setBuffer:vc_st offset:0 atIndex:1];
+                   [enc setBuffer:vr_bak offset:0 atIndex:2];
+                   [enc setBuffer:vr_bak offset:0 atIndex:3];
+                   [enc setBuffer:vc_st offset:0 atIndex:4];
+                   [enc setBuffer:vc_st offset:0 atIndex:5];
+                   [enc setBytes:&vcr_p length:sizeof(vcr_p) atIndex:6];
+                 });
+  }
+
+  if (id<MTLLibrary> mivt_lib = load_lib("omlx_m5_mivt_moe_decode.metallib")) {
+    auto run_mivt_smoke = [&](const char *fn_name, MTLSize grid, MTLSize tg,
+                              auto &&encode_fn) {
+      id<MTLComputePipelineState> pso = make_pso(mivt_lib, fn_name);
+      if (!pso) {
+        return;
+      }
+      id<MTLCommandBuffer> cb = [queue commandBuffer];
+      id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
+      [enc setComputePipelineState:pso];
+      encode_fn(enc);
+      [enc dispatchThreadgroups:grid threadsPerThreadgroup:tg];
+      [enc endEncoding];
+      [cb commit];
+      [cb waitUntilCompleted];
+      if (cb.status != MTLCommandBufferStatusCompleted || cb.error != nil) {
+        failures.emplace_back(
+            std::string("Layer 4 smoke: execution failed for ") + fn_name +
+            ": " +
+            (cb.error ? cb.error.localizedDescription.UTF8String : "unknown"));
+      } else {
+        executed.push_back(fn_name);
+      }
+    };
+    struct MivtDecodeGateUpParamsHost {
+      std::uint32_t num_active;
+      std::uint32_t nt;
+      std::uint32_t kt;
+      std::uint32_t kt_groups;
+      std::uint32_t n_dim;
+      std::uint32_t padded_k;
+      std::uint64_t expert_stride_u32;
+      std::uint32_t osign_stride_bytes;
+      std::uint32_t w2_isign_stride_bytes;
+      std::uint32_t inter_blocks;
+      float swiglu_limit;
+    } gu_p{1U, 4U, 4U, 1U, 64U, 64U, 4ULL * 1ULL * 6ULL * 16ULL, 8U, 0U, 1U, 10.0f};
+    struct MivtDecodeDownParamsHost {
+      std::uint32_t top_k;
+      std::uint32_t nt;
+      std::uint32_t kt;
+      std::uint32_t kt_groups;
+      std::uint32_t n_dim;
+      std::uint32_t padded_k;
+      std::uint64_t expert_stride_u32;
+      std::uint32_t osign_stride_bytes;
+      std::uint32_t mid_xsum_blocks;
+      std::uint32_t has_shared;
+      std::uint32_t has_residual;
+    } dn_p{1U, 4U, 4U, 1U, 64U, 64U, 4ULL * 1ULL * 6ULL * 16ULL, 8U, 1U, 1U, 1U};
+    id<MTLBuffer> mv_words = make_zero_buf(4ULL * 6ULL * 16ULL * sizeof(std::uint32_t));
+    id<MTLBuffer> mv_rscale = make_zero_buf(64ULL * 2ULL);
+    id<MTLBuffer> mv_sign = make_zero_buf(8ULL);
+    id<MTLBuffer> mv_x = make_zero_buf(64ULL * sizeof(float));
+    id<MTLBuffer> mv_xs = make_zero_buf(4ULL * sizeof(float));
+    id<MTLBuffer> mv_eid = make_zero_buf(4ULL * sizeof(std::uint32_t));
+    id<MTLBuffer> mv_rw = make_zero_buf(4ULL * sizeof(float));
+    id<MTLBuffer> mv_mid = make_zero_buf(64ULL * sizeof(float));
+    id<MTLBuffer> mv_mxs = make_zero_buf(4ULL * sizeof(float));
+    id<MTLBuffer> mv_sh = make_zero_buf(64ULL * sizeof(float));
+    id<MTLBuffer> mv_out = make_zero_buf(64ULL * sizeof(float));
+    run_mivt_smoke("omlx_m5_mivt_moe_gate_up_swiglu_decode_v3_t2p5",
+                   MTLSizeMake(1U, 1U, 1U), MTLSizeMake(256U, 1U, 1U),
+                   [&](id<MTLComputeCommandEncoder> enc) {
+                     [enc setBuffer:mv_words offset:0 atIndex:0];
+                     [enc setBuffer:mv_rscale offset:0 atIndex:1];
+                     [enc setBuffer:mv_sign offset:0 atIndex:2];
+                     [enc setBuffer:mv_words offset:0 atIndex:3];
+                     [enc setBuffer:mv_rscale offset:0 atIndex:4];
+                     [enc setBuffer:mv_sign offset:0 atIndex:5];
+                     [enc setBuffer:mv_sign offset:0 atIndex:6];
+                     [enc setBuffer:mv_x offset:0 atIndex:7];
+                     [enc setBuffer:mv_xs offset:0 atIndex:8];
+                     [enc setBuffer:mv_eid offset:0 atIndex:9];
+                     [enc setBuffer:mv_mid offset:0 atIndex:10];
+                     [enc setBuffer:mv_mxs offset:0 atIndex:11];
+                     [enc setBytes:&gu_p length:sizeof(gu_p) atIndex:12];
+                   });
+    run_mivt_smoke("omlx_m5_mivt_moe_down_reduce_decode_v3_t3",
+                   MTLSizeMake(4U, 1U, 1U), MTLSizeMake(192U, 1U, 1U),
+                   [&](id<MTLComputeCommandEncoder> enc) {
+                     [enc setBuffer:mv_words offset:0 atIndex:0];
+                     [enc setBuffer:mv_rscale offset:0 atIndex:1];
+                     [enc setBuffer:mv_sign offset:0 atIndex:2];
+                     [enc setBuffer:mv_mid offset:0 atIndex:3];
+                     [enc setBuffer:mv_mxs offset:0 atIndex:4];
+                     [enc setBuffer:mv_eid offset:0 atIndex:5];
+                     [enc setBuffer:mv_rw offset:0 atIndex:6];
+                     [enc setBuffer:mv_sh offset:0 atIndex:7];
+                     [enc setBuffer:mv_x offset:0 atIndex:8];
+                     [enc setBuffer:mv_out offset:0 atIndex:9];
+                     [enc setBytes:&dn_p length:sizeof(dn_p) atIndex:10];
+                   });
+  }
+
+  if (id<MTLLibrary> ver_lib = load_lib("omlx_m5_mivt_verify_nax.metallib")) {
+    auto run_ver_smoke = [&](const char *fn_name, MTLSize grid, MTLSize tg,
+                             auto &&encode_fn) {
+      id<MTLComputePipelineState> pso = make_pso(ver_lib, fn_name);
+      if (!pso) {
+        return;
+      }
+      id<MTLCommandBuffer> cb = [queue commandBuffer];
+      id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
+      [enc setComputePipelineState:pso];
+      encode_fn(enc);
+      [enc dispatchThreadgroups:grid threadsPerThreadgroup:tg];
+      [enc endEncoding];
+      [cb commit];
+      [cb waitUntilCompleted];
+      if (cb.status != MTLCommandBufferStatusCompleted || cb.error != nil) {
+        failures.emplace_back(
+            std::string("Layer 4 smoke: execution failed for ") + fn_name +
+            ": " +
+            (cb.error ? cb.error.localizedDescription.UTF8String : "unknown"));
+      } else {
+        executed.push_back(fn_name);
+      }
+    };
+    struct MivtVerifyGemmParamsHost {
+      std::uint32_t n;
+      std::uint32_t k;
+      std::uint32_t padded_k;
+      std::uint32_t n_tiles_n;
+      std::uint32_t kt_groups;
+      std::uint64_t expert_stride_u32;
+      std::uint32_t osign_stride_bytes;
+      std::uint32_t w2_isign_stride_bytes;
+      std::uint32_t inter_blocks;
+      std::uint32_t total_tiles;
+      std::uint32_t has_route_weights;
+      float swiglu_limit;
+    };
+    MivtVerifyGemmParamsHost vg_p{64U, 64U, 64U, 1U, 1U, 4ULL * 1ULL * 5ULL * 16ULL,
+                                  8U, 0U, 1U, 1U, 0U, 10.0f};
+    MivtVerifyGemmParamsHost vd_p{64U, 64U, 64U, 1U, 1U, 4ULL * 1ULL * 6ULL * 16ULL,
+                                  8U, 0U, 1U, 1U, 1U, 10.0f};
+    id<MTLBuffer> vv_words = make_zero_buf(4ULL * 6ULL * 16ULL * sizeof(std::uint32_t));
+    id<MTLBuffer> vv_rscale = make_zero_buf(64ULL * 2ULL);
+    id<MTLBuffer> vv_sign = make_zero_buf(8ULL);
+    id<MTLBuffer> vv_x = make_zero_buf(8ULL * 64ULL * sizeof(float));
+    id<MTLBuffer> vv_xs = make_zero_buf(8ULL * sizeof(float));
+    id<MTLBuffer> vv_te = make_zero_buf(sizeof(std::uint32_t));
+    id<MTLBuffer> vv_vr = make_zero_buf(sizeof(std::uint32_t));
+    static_cast<std::uint32_t *>(vv_vr.contents)[0] = 6U;
+    id<MTLBuffer> vv_assign = make_zero_buf(8ULL * sizeof(std::uint32_t));
+    id<MTLBuffer> vv_mid = make_zero_buf(8ULL * 64ULL * sizeof(float));
+    id<MTLBuffer> vv_mxs = make_zero_buf(8ULL * sizeof(float));
+    id<MTLBuffer> vv_rw = make_zero_buf(8ULL * sizeof(float));
+    id<MTLBuffer> vv_out = make_zero_buf(8ULL * 64ULL * sizeof(float));
+    run_ver_smoke("omlx_m5_mivt_verify_gate_up_swiglu_v4_bm8_t2p5",
+                  MTLSizeMake(1U, 1U, 1U), MTLSizeMake(256U, 1U, 1U),
+                  [&](id<MTLComputeCommandEncoder> enc) {
+                    [enc setBuffer:vv_words offset:0 atIndex:0];
+                    [enc setBuffer:vv_rscale offset:0 atIndex:1];
+                    [enc setBuffer:vv_sign offset:0 atIndex:2];
+                    [enc setBuffer:vv_words offset:0 atIndex:3];
+                    [enc setBuffer:vv_rscale offset:0 atIndex:4];
+                    [enc setBuffer:vv_sign offset:0 atIndex:5];
+                    [enc setBuffer:vv_sign offset:0 atIndex:6];
+                    [enc setBuffer:vv_x offset:0 atIndex:7];
+                    [enc setBuffer:vv_xs offset:0 atIndex:8];
+                    [enc setBuffer:vv_te offset:0 atIndex:9];
+                    [enc setBuffer:vv_vr offset:0 atIndex:10];
+                    [enc setBuffer:vv_assign offset:0 atIndex:11];
+                    [enc setBuffer:vv_mid offset:0 atIndex:12];
+                    [enc setBuffer:vv_mxs offset:0 atIndex:13];
+                    [enc setBytes:&vg_p length:sizeof(vg_p) atIndex:14];
+                  });
+    run_ver_smoke("omlx_m5_mivt_verify_down_v4_bm8_t3",
+                  MTLSizeMake(1U, 1U, 1U), MTLSizeMake(256U, 1U, 1U),
+                    [&](id<MTLComputeCommandEncoder> enc) {
+                    [enc setBuffer:vv_words offset:0 atIndex:0];
+                    [enc setBuffer:vv_rscale offset:0 atIndex:1];
+                    [enc setBuffer:vv_sign offset:0 atIndex:2];
+                    [enc setBuffer:vv_mid offset:0 atIndex:3];
+                    [enc setBuffer:vv_mxs offset:0 atIndex:4];
+                    [enc setBuffer:vv_rw offset:0 atIndex:5];
+                    [enc setBuffer:vv_te offset:0 atIndex:6];
+                    [enc setBuffer:vv_vr offset:0 atIndex:7];
+                    [enc setBuffer:vv_assign offset:0 atIndex:8];
+                    [enc setBuffer:vv_out offset:0 atIndex:9];
+                    [enc setBytes:&vd_p length:sizeof(vd_p) atIndex:10];
+                  });
+  }
+
+  if (id<MTLLibrary> wx_lib = load_lib("omlx_m5_mivt_wxa8_nax.metallib")) {
+    auto run_wx_smoke = [&](const char *fn_name, MTLSize grid, MTLSize tg,
+                            auto &&encode_fn) {
+      id<MTLComputePipelineState> pso = make_pso(wx_lib, fn_name);
+      if (!pso) {
+        return;
+      }
+      id<MTLCommandBuffer> cb = [queue commandBuffer];
+      id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
+      [enc setComputePipelineState:pso];
+      encode_fn(enc);
+      [enc dispatchThreadgroups:grid threadsPerThreadgroup:tg];
+      [enc endEncoding];
+      [cb commit];
+      [cb waitUntilCompleted];
+      if (cb.status != MTLCommandBufferStatusCompleted || cb.error != nil) {
+        failures.emplace_back(
+            std::string("Layer 4 smoke: execution failed for ") + fn_name +
+            ": " +
+            (cb.error ? cb.error.localizedDescription.UTF8String : "unknown"));
+      } else {
+        executed.push_back(fn_name);
+      }
+    };
+    struct S3dWxA8GemmParamsHost {
+      std::uint32_t n;
+      std::uint32_t k;
+      std::uint32_t padded_k;
+      std::uint32_t mp;
+      std::uint32_t mid_mp;
+      std::uint32_t n_tiles_n;
+      std::uint32_t kt_groups;
+      std::uint64_t expert_stride_u32;
+      std::uint32_t osign_stride_bytes;
+      std::uint32_t w2_isign_stride_bytes;
+      std::uint32_t total_tiles;
+      std::uint32_t has_route_weights;
+      float swiglu_limit;
+    };
+    S3dWxA8GemmParamsHost wg_p{64U, 64U, 64U, 64U, 64U, 1U, 1U,
+                               4ULL * 1ULL * 5ULL * 16ULL, 8U, 8U, 1U, 0U, 10.0f};
+    S3dWxA8GemmParamsHost wd_p{64U, 64U, 64U, 64U, 64U, 1U, 1U,
+                               4ULL * 1ULL * 6ULL * 16ULL, 8U, 8U, 1U, 1U, 10.0f};
+    id<MTLBuffer> wx_qa = make_zero_buf(64ULL * 64ULL);
+    id<MTLBuffer> wx_sa = make_zero_buf(64ULL * sizeof(float));
+    id<MTLBuffer> wx_xs = make_zero_buf(64ULL * sizeof(float));
+    id<MTLBuffer> wx_words = make_zero_buf(4ULL * 6ULL * 16ULL * sizeof(std::uint32_t));
+    id<MTLBuffer> wx_rs = make_zero_buf(64ULL * 2ULL);
+    id<MTLBuffer> wx_sg = make_zero_buf(8ULL);
+    id<MTLBuffer> wx_te = make_zero_buf(sizeof(std::uint32_t));
+    id<MTLBuffer> wx_vr64 = make_zero_buf(sizeof(std::uint32_t));
+    static_cast<std::uint32_t *>(wx_vr64.contents)[0] = 64U;
+    id<MTLBuffer> wx_vr16 = make_zero_buf(sizeof(std::uint32_t));
+    static_cast<std::uint32_t *>(wx_vr16.contents)[0] = 16U;
+    id<MTLBuffer> wx_ta = make_zero_buf(64ULL * sizeof(std::uint32_t));
+    for (std::uint32_t i = 0; i < 64U; ++i) {
+      static_cast<std::uint32_t *>(wx_ta.contents)[i] = i;
+    }
+    id<MTLBuffer> wx_mqa = make_zero_buf(64ULL * 64ULL);
+    id<MTLBuffer> wx_msa = make_zero_buf(64ULL * sizeof(float));
+    id<MTLBuffer> wx_mra = make_zero_buf(64ULL * sizeof(float));
+    id<MTLBuffer> wx_rw = make_zero_buf(64ULL * sizeof(float));
+    id<MTLBuffer> wx_out = make_zero_buf(64ULL * 64ULL * sizeof(float));
+
+    for (const auto &it : std::vector<std::pair<const char *, id<MTLBuffer>>>{
+             {"omlx_m5_mivt_wxa8_nax_v2_gate_up_swiglu_bm64_t2p5", wx_vr64},
+             {"omlx_m5_mivt_wxa8_nax_v2_gate_up_swiglu_bm16_t2p5", wx_vr16}}) {
+      run_wx_smoke(it.first, MTLSizeMake(1U, 1U, 1U), MTLSizeMake(128U, 1U, 1U),
+                   [&](id<MTLComputeCommandEncoder> enc) {
+                     [enc setBuffer:wx_qa offset:0 atIndex:0];
+                     [enc setBuffer:wx_sa offset:0 atIndex:1];
+                     [enc setBuffer:wx_xs offset:0 atIndex:2];
+                     [enc setBuffer:wx_words offset:0 atIndex:3];
+                     [enc setBuffer:wx_rs offset:0 atIndex:4];
+                     [enc setBuffer:wx_sg offset:0 atIndex:5];
+                     [enc setBuffer:wx_words offset:0 atIndex:6];
+                     [enc setBuffer:wx_rs offset:0 atIndex:7];
+                     [enc setBuffer:wx_sg offset:0 atIndex:8];
+                     [enc setBuffer:wx_sg offset:0 atIndex:9];
+                     [enc setBuffer:wx_te offset:0 atIndex:10];
+                     [enc setBuffer:it.second offset:0 atIndex:11];
+                     [enc setBuffer:wx_ta offset:0 atIndex:12];
+                     [enc setBuffer:wx_mqa offset:0 atIndex:13];
+                     [enc setBuffer:wx_msa offset:0 atIndex:14];
+                     [enc setBuffer:wx_mra offset:0 atIndex:15];
+                     [enc setBytes:&wg_p length:sizeof(wg_p) atIndex:16];
+                   });
+    }
+    for (const auto &it : std::vector<std::pair<const char *, id<MTLBuffer>>>{
+             {"omlx_m5_mivt_wxa8_nax_v2_down_scatter_bm64_t3", wx_vr64},
+             {"omlx_m5_mivt_wxa8_nax_v2_down_scatter_bm16_t3", wx_vr16}}) {
+      run_wx_smoke(it.first, MTLSizeMake(1U, 1U, 1U), MTLSizeMake(128U, 1U, 1U),
+                   [&](id<MTLComputeCommandEncoder> enc) {
+                     [enc setBuffer:wx_mqa offset:0 atIndex:0];
+                     [enc setBuffer:wx_msa offset:0 atIndex:1];
+                     [enc setBuffer:wx_mra offset:0 atIndex:2];
+                     [enc setBuffer:wx_rw offset:0 atIndex:3];
+                     [enc setBuffer:wx_words offset:0 atIndex:4];
+                     [enc setBuffer:wx_rs offset:0 atIndex:5];
+                     [enc setBuffer:wx_sg offset:0 atIndex:6];
+                     [enc setBuffer:wx_te offset:0 atIndex:7];
+                     [enc setBuffer:it.second offset:0 atIndex:8];
+                     [enc setBuffer:wx_out offset:0 atIndex:9];
+                     [enc setBytes:&wd_p length:sizeof(wd_p) atIndex:10];
+                   });
+    }
   }
 
   smoke_report = {{"executed_kernels", executed},

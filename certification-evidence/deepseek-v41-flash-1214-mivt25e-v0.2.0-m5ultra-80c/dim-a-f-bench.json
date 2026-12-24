@@ -1,0 +1,218 @@
+{
+  "git_commit": "81cb3ca2f3915020de69c56486cb9ed969a725e6",
+  "core_id": "deepseek-v41-flash-1214-mivt25e",
+  "core_version": "0.2.0",
+  "core_abi_version": 1,
+  "kernel_bundle_id": "sha256:0f10fe9d1a3f2b64e1d11c6d864ebe4aa7d09cb76cc6d7014d128da7ee99eeb7",
+  "hardware_fingerprint": {
+    "chip": "Apple M5 Ultra",
+    "agx_io_class": "AGXAcceleratorG17X",
+    "architecture_name": "applegpu_g17d",
+    "gpu_cores": 80,
+    "system_memory_gib": 256.0,
+    "macos": "27.2.1",
+    "macos_build": "26B131",
+    "xcode": "Xcode 27.2 Build version 27B52",
+    "iogpu_wired_limit_mb": 256000
+  },
+  "schema": "certification-dim-a-f-bench-v1",
+  "model_artifact_summary": {
+    "model_dir": "/Users/scoltc/repo/models/DeepSeek-V4.1-Flash-1214-MIVT2.5e",
+    "tier": "A",
+    "model_miv_bytes": 198935499776,
+    "mtp_miv_bytes": 5572566784,
+    "total_resident_bytes": 204508066560,
+    "engram_miv_ssd_bytes": 202758048848,
+    "routed_format_counts": {
+      "mivt_syav_t2_v1": 0,
+      "mivt_syav_t2p5_v1": 42,
+      "mivt_syav_t3_v1": 78
+    },
+    "pair_consistency_ok": true,
+    "wo_a_format": "q8",
+    "rot_block": 64,
+    "w2_ldlq": false,
+    "ldlq_damp_ratio": 0.05
+  },
+  "roofline_reference": {
+    "active_weight_gb": 9.723,
+    "total_read_2k_gb": 9.726,
+    "roofline_100pct_tok_s": 110.06,
+    "target_85pct_tok_s": 93.55,
+    "target_75pct_tok_s": 82.54
+  },
+  "perf_gate_763b": {
+    "b1_ar_decode_ms": 1100.353792,
+    "b1_ar_decode_tok_s": 58.16311123322779,
+    "b1_mtp_accept_rate": 0.5897435897435898,
+    "b1_mtp_draft_accepted": 46,
+    "b1_mtp_draft_proposed": 78,
+    "b1_mtp_eff_tok_s": 89.7545685864269,
+    "b2_total_decode_tok_s": 82.91146629810379,
+    "b4_total_decode_tok_s": 144.45640765451074,
+    "cold_prefill": [
+      {
+        "prefill_ms": 1569.816875,
+        "prefill_tok_s": 1304.6107686923674,
+        "prompt_len": 2048
+      },
+      {
+        "prefill_ms": 5601.562709,
+        "prefill_tok_s": 1462.4490388794468,
+        "prompt_len": 8192
+      },
+      {
+        "prefill_ms": 22664.007042,
+        "prefill_tok_s": 1445.8167057253247,
+        "prompt_len": 32768
+      },
+      {
+        "prefill_ms": 94186.863125,
+        "prefill_tok_s": 1391.6165763589336,
+        "prompt_len": 131072
+      }
+    ],
+    "compressions_delta": 0,
+    "engram_metal_bytes": 0,
+    "kv_cache_bytes": 430727168,
+    "kv_cache_mode": "bf16",
+    "mode": "perf-gate",
+    "phys_footprint_gib": 195.61842612177134,
+    "swapins_delta": 0,
+    "weight_resident_bytes": 204507230976,
+    "weight_resident_gb": 204.507230976
+  },
+  "smoke763b_profile": {
+    "ar_decode_ms": 303.398083,
+    "mtp_decode_ms": 349.499625,
+    "mtp_draft_accepted": 7,
+    "mtp_draft_proposed": 35,
+    "load_seconds": 49.566589125,
+    "phys_footprint_gib": 193.47715886682272,
+    "weight_resident_bytes": 204507230976,
+    "compressions_delta": 0,
+    "swapins_delta": 0
+  },
+  "stage6_uma_and_nvme_kv_tier": {
+    "steady_state_phys_footprint_gib": 190.62585440278053,
+    "peak_phys_footprint_gib": 191.1345980465412,
+    "trim_cache_ms": 0.06225,
+    "engram_page_cache_reserve_gib": 16.0,
+    "engram_metal_resident_bytes": 0,
+    "nvme_128k_rotation": {
+      "all_sub_100ms_p50": true,
+      "num_sessions": 12,
+      "payload_bytes_per_session": 272944333,
+      "read_max_ms": 24.061791,
+      "read_p50_ms": 20.63075,
+      "write_max_ms": 43.691667,
+      "write_p50_ms": 22.922
+    }
+  },
+  "serve_http_24r_multiturn": {
+    "port": 18089,
+    "kv_dtype": "fp4",
+    "spec_backend": "mtp",
+    "draft_tokens": 5,
+    "max_concurrency": 4,
+    "kvmem_enabled": true,
+    "startup_s": 52.519,
+    "rounds": 24,
+    "turn1_ttft_ms": 1687.19,
+    "turn24_ttft_ms": 149.91,
+    "ttft_ms_min": 146.22,
+    "ttft_ms_p50": 155.34,
+    "ttft_ms_max": 1687.19,
+    "prefix_hit_ratio_all": 0.9639,
+    "prefix_hit_ratio_t2_plus": 0.985,
+    "usage_cached_tokens_reported": 40472.0,
+    "prefix_cache_hits_total": 29.0,
+    "l2_delta_hits": 9.0,
+    "l3_turn_splice_hits": 9.0,
+    "b4_wave_http_ok": 4,
+    "b4_wave_hit_ratio": 0.9804,
+    "b4_wave_ttft_ms_range": [
+      155.22,
+      553.77
+    ],
+    "overflow_replay_hit_ratio": 0.9728,
+    "nvme_offloaded_bytes": 672369048.0,
+    "nvme_session_restores_total": 1.0,
+    "nvme_restore_hit_ratio": 0.9879,
+    "nvme_restore_ttft_ms": 199.0,
+    "peak_rss_gib": 191.73,
+    "swap_used_mib": 0.0,
+    "compressor_pages_delta": 0,
+    "passed": true
+  },
+  "git_working_tree_dirty": true,
+  "squeeze_stage": "S5",
+  "s0_profile_64step_3rep_median": {
+    "max_concurrency": 4,
+    "decode_steps": 64,
+    "repeats": 3,
+    "kv_cache_mode": "bf16",
+    "phys_footprint_gib": 195.35313656926155,
+    "compressions_delta": 0,
+    "swapins_delta": 0,
+    "ctx12_ar_tok_s": 57.100223159270584,
+    "ctx12_mtp_tok_s": 93.37462084779274,
+    "ctx512_cold_ar_tok_s": 58.18492800753402,
+    "ctx512_cold_mtp_tok_s": 89.68591013331671,
+    "ctx512_warm_ar_tok_s": 58.19526700221282,
+    "b2_ctx512_total_tok_s": 82.68998709149221,
+    "b4_ctx512_total_tok_s": 144.14783371183833,
+    "ctx8192_prefill_tok_s": 1358.2219660818384,
+    "ctx32768_prefill_tok_s": 1382.4017007126522,
+    "ctx131072_prefill_tok_s": 1451.1925865628843,
+    "passkey_256k_prefill_tok_s": 1441.8965508806102,
+    "passkey_256k_prefill_ms": 180328.47075
+  },
+  "stage7b_vs_s5_speedup_summary": {
+    "b1_ar_decode_tok_s": [
+      25.01,
+      58.16,
+      2.33
+    ],
+    "b1_mtp_eff_tok_s": [
+      40.27,
+      89.75,
+      2.23
+    ],
+    "b2_total_decode_tok_s": [
+      30.31,
+      82.91,
+      2.74
+    ],
+    "b4_total_decode_tok_s": [
+      40.42,
+      144.46,
+      3.57
+    ],
+    "cold_prefill_2k_tok_s": [
+      132.17,
+      1304.61,
+      9.87
+    ],
+    "cold_prefill_8k_tok_s": [
+      159.27,
+      1462.45,
+      9.18
+    ],
+    "cold_prefill_32k_tok_s": [
+      294.54,
+      1445.82,
+      4.91
+    ],
+    "cold_prefill_128k_tok_s": [
+      229.07,
+      1391.62,
+      6.07
+    ],
+    "passkey_256k_prefill_ms": [
+      1458622.99,
+      180328.47,
+      8.09
+    ]
+  }
+}

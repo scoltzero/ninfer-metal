@@ -74,6 +74,9 @@ struct MIVQuantizationScreen: View {
                 selectedModelPath: $vm.selectedModelPath,
                 sensitivityModelPath: $vm.sensitivityModelPath,
                 quantTarget: $vm.quantTarget,
+                engramFormat: $vm.engramFormat,
+                mivtResume: $vm.mivtResume,
+                isDeepSeekV41: vm.isSelectedDeepSeekV41,
                 closedLoop: $vm.mivfp4ClosedLoop,
                 fwht64: $vm.mivfp4Fwht64,
                 companionDFlash2Path: $vm.companionDFlash2Path,
@@ -153,6 +156,12 @@ struct MIVQuantizationScreen: View {
         }
         .onChange(of: vm.quantTarget) { _, _ in
             vm.handleQuantTargetChanged(client: client)
+        }
+        .onChange(of: vm.engramFormat) { _, _ in
+            vm.scheduleMivfp4EstimateRefresh(client: client)
+        }
+        .onChange(of: vm.mivtResume) { _, _ in
+            vm.scheduleMivfp4EstimateRefresh(client: client)
         }
         .onChange(of: vm.mivfp4ClosedLoop) { _, _ in
             vm.scheduleMivfp4EstimateRefresh(client: client)
@@ -377,6 +386,9 @@ private struct SourceModelSection: View {
     @Binding var selectedModelPath: String
     @Binding var sensitivityModelPath: String
     @Binding var quantTarget: String
+    @Binding var engramFormat: String
+    @Binding var mivtResume: Bool
+    let isDeepSeekV41: Bool
     @Binding var closedLoop: Bool
     @Binding var fwht64: Bool
     @Binding var companionDFlash2Path: String
@@ -463,24 +475,62 @@ private struct SourceModelSection: View {
 
                 Row(
                     label: String(localized: "quant.miv.format.label", defaultValue: "Quantization Format"),
-                    sublabel: quantTarget == "mivfp4e"
-                        ? String(localized: "quant.miv.format.sub.mivfp4e",
-                                 defaultValue: "MIVFP4e: preserves MoE routers, MLA latent layers, and high-sensitivity layers in Q8 (~4.7 bpw) for top speed and accuracy.")
-                        : String(localized: "quant.miv.format.sub.mivfp4",
-                                 defaultValue: "MIVFP4: uniform 4.50 bpw Gaussian codebook for minimum footprint and maximum decode bandwidth.")
+                    sublabel: quantTarget == "mivt25e"
+                        ? String(localized: "quant.miv.format.sub.mivt25e",
+                                 defaultValue: "MIVT2.5e (256 GiB 档 · ≤ 205 GB): 40c NAX Tile Beam 混合 2.5/3-bit + 0-ULP FP8 Engram SSD。")
+                        : (quantTarget == "mivfp4e"
+                            ? String(localized: "quant.miv.format.sub.mivfp4e",
+                                     defaultValue: "MIVFP4e (512 GiB 档): preserves MoE routers, MLA latent layers, and high-sensitivity layers in Q8 (~4.7 bpw) for top speed and accuracy.")
+                            : String(localized: "quant.miv.format.sub.mivfp4",
+                                     defaultValue: "MIVFP4: uniform 4.50 bpw Gaussian codebook for minimum footprint and maximum decode bandwidth."))
                 ) {
                     Popup(
                         selection: $quantTarget,
                         width: .controlWide,
                         options: [
+                            PopupOption(value: "mivt25e",
+                                        label: String(localized: "quant.miv.format.opt.mivt25e",
+                                                      defaultValue: "MIVT2.5e (256 GiB 档 · ≤ 205 GB · ~2.55 bpw)")),
                             PopupOption(value: "mivfp4e",
                                         label: String(localized: "quant.miv.format.opt.mivfp4e",
-                                                      defaultValue: "MIVFP4e (Recommended · Q8 Sensitive Layers ~4.7 bpw)")),
+                                                      defaultValue: "MIVFP4e (512 GiB 档 · Q8 Sensitive Layers ~4.7 bpw)")),
                             PopupOption(value: "mivfp4",
                                         label: String(localized: "quant.miv.format.opt.mivfp4",
                                                       defaultValue: "MIVFP4 (Standard Full 4-bit · 4.50 bpw)")),
                         ]
                     )
+                }
+
+                if quantTarget == "mivt25e" || isDeepSeekV41 {
+                    Row(
+                        label: String(localized: "quant.miv.engram.label", defaultValue: "Engram Offload Format"),
+                        sublabel: engramFormat == "fp8"
+                            ? String(localized: "quant.miv.engram.sub.fp8",
+                                     defaultValue: "FP8 0-ULP (默认): 零精度损失直接拷贝为 engram.miv (~202 GB SSD)。")
+                            : String(localized: "quant.miv.engram.sub.q6",
+                                     defaultValue: "Q6 压缩: 额外节省 ~40 GB SSD 空间 (~162 GB SSD)。")
+                    ) {
+                        Popup(
+                            selection: $engramFormat,
+                            width: .controlWide,
+                            options: [
+                                PopupOption(value: "fp8",
+                                            label: String(localized: "quant.miv.engram.opt.fp8",
+                                                          defaultValue: "FP8 (0-ULP 默认 · ~202 GB SSD)")),
+                                PopupOption(value: "q6",
+                                            label: String(localized: "quant.miv.engram.opt.q6",
+                                                          defaultValue: "Q6 (省 ~40 GB SSD)")),
+                            ]
+                        )
+                    }
+
+                    Row(
+                        label: String(localized: "quant.miv.resume.label", defaultValue: "断点续跑 (--resume)"),
+                        sublabel: String(localized: "quant.miv.resume.sub",
+                                         defaultValue: "保留 .mivt_resume 暂存分段，取消或中断后可从上次已验证层继续编码。")
+                    ) {
+                        RowSwitch(isOn: $mivtResume)
+                    }
                 }
 
                 Row(
