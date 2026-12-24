@@ -1381,6 +1381,11 @@ Json test_wp33_adaptive_scheduler_and_flex_parity(
       require(s35_64.use_dv16 && s35_64.slices_per_head == 8U &&
                   s35_64.total_tasks == 256U && s35_64.launch_tgs == 256U,
               "WP3.3 35B/64c must select dv16_flex K_dv=8 (256 tasks = 1.00 wave @ 4 TGs/core)");
+      const auto s35_64_q4 =
+          select_gdn_stage2_schedule(32U, 80U, 128U, /*use_qwen4_hilo=*/true);
+      require(s35_64_q4.use_dv16 && s35_64_q4.slices_per_head == 8U &&
+                  s35_64_q4.total_tasks == 256U && s35_64_q4.launch_tgs == 256U,
+              "P4 Qwen4 35B/64c must select exact dv=16 K_dv=8 (256 tasks)");
     }
     {
       ScopedEnv fake80("OMLX_M5_FAKE_GPU_CORES", "80");
@@ -1392,6 +1397,11 @@ Json test_wp33_adaptive_scheduler_and_flex_parity(
       require(s35_80.use_dv16 && s35_80.slices_per_head == 10U &&
                   s35_80.total_tasks == 320U && s35_80.launch_tgs == 320U,
               "WP3.3 35B/80c must select dv16_flex K_dv=10 (320 tasks = 1.00 wave @ 4 TGs/core)");
+      const auto s35_80_q4 =
+          select_gdn_stage2_schedule(32U, 64U, 128U, /*use_qwen4_hilo=*/true);
+      require(s35_80_q4.use_dv16 && s35_80_q4.slices_per_head == 8U &&
+                  s35_80_q4.total_tasks == 256U && s35_80_q4.launch_tgs == 256U,
+              "P4 Qwen4 35B/80c must select exact dv=16 K_dv=8 (256 tasks)");
     }
     {
       ScopedEnv fake80("OMLX_M5_FAKE_GPU_CORES", "80");
