@@ -4,11 +4,13 @@
   <text x="24" y="50" font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Text', 'Inter', 'Helvetica Neue', Arial, sans-serif" font-size="11" fill="#334155">Apple M5 Ultra (80-GPU Apple10 NAX) · Identical client SSE timing &amp; official tokenizer · tok/s (higher = better)</text>
   <line x1="24" y1="62" x2="936" y2="62" stroke="#cbd5e1" stroke-width="1"/>
   <rect x="24" y="72" width="11" height="11" rx="2.5" fill="#059669"/>
-  <text x="40" y="81.5" font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Text', 'Inter', 'Helvetica Neue', Arial, sans-serif" font-size="10.8" font-weight="600" fill="#0f172a">ninfer-metal (miv) · MIVFP4e + DFlash2</text>
-  <rect x="278" y="72" width="11" height="11" rx="2.5" fill="#2563eb"/>
-  <text x="294" y="81.5" font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Text', 'Inter', 'Helvetica Neue', Arial, sans-serif" font-size="10.8" font-weight="600" fill="#0f172a">Splash 1.7.7 · MLX + DFlash2</text>
-  <rect x="478" y="72" width="11" height="11" rx="2.5" fill="#ea580c" stroke="#c2410c" stroke-width="0.8"/>
-  <text x="494" y="81.5" font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Text', 'Inter', 'Helvetica Neue', Arial, sans-serif" font-size="10.8" font-weight="600" fill="#0f172a">oMLX v0.8.5 · oQ4e (MTP / DFlash2)</text>
+  <text x="40" y="81.5" font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Text', 'Inter', 'Helvetica Neue', Arial, sans-serif" font-size="10.0" font-weight="600" fill="#0f172a">ninfer-metal (miv) · DF2 (Q4: v1/v2)</text>
+  <rect x="268" y="72" width="11" height="11" rx="2.5" fill="#2563eb"/>
+  <text x="284" y="81.5" font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Text', 'Inter', 'Helvetica Neue', Arial, sans-serif" font-size="10.0" font-weight="600" fill="#0f172a">Splash 1.7.7 · MLX + DF2</text>
+  <rect x="434" y="72" width="11" height="11" rx="2.5" fill="#38bdf8" stroke="#0284c7" stroke-width="0.9"/>
+  <text x="450" y="81.5" font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Text', 'Inter', 'Helvetica Neue', Arial, sans-serif" font-size="10.0" font-weight="600" fill="#0f172a">Splash 1.8.2 · af4g64 INT8KV (Q4)</text>
+  <rect x="664" y="72" width="11" height="11" rx="2.5" fill="#ea580c" stroke="#c2410c" stroke-width="0.8"/>
+  <text x="680" y="81.5" font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Text', 'Inter', 'Helvetica Neue', Arial, sans-serif" font-size="10.0" font-weight="600" fill="#0f172a">oMLX v0.8.5 · oQ4e (MTP / DF2)</text>
   <rect x="24" y="98" width="294" height="268" rx="8" fill="#ffffff" stroke="#cbd5e1" stroke-width="1"/>
   <text x="36" y="118" font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Text', 'Inter', 'Helvetica Neue', Arial, sans-serif" font-size="12" font-weight="600" fill="#0f172a">Qwen3.8-27B</text>
   <line x1="62" y1="334.0" x2="308" y2="334.0" stroke="#cbd5e1" stroke-width="0.9"/>
@@ -78,6 +80,7 @@
   <text x="601.0" y="235.0" text-anchor="middle" font-family="'SF Mono', ui-monospace, SFMono-Regular, Menlo, monospace" font-size="8.3" font-weight="600" fill="#c2410c">144</text>
   <rect x="642" y="98" width="294" height="268" rx="8" fill="#ffffff" stroke="#cbd5e1" stroke-width="1"/>
   <text x="654" y="118" font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Text', 'Inter', 'Helvetica Neue', Arial, sans-serif" font-size="12" font-weight="600" fill="#0f172a">Qwen4-35B-A3B</text>
+  <text x="926" y="118" text-anchor="end" font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Text', 'Inter', 'Helvetica Neue', Arial, sans-serif" font-size="7.9" fill="#0284c7">v1(W1)/v2(W2) · Spl af4g64 (9/9)</text>
   <line x1="680" y1="334.0" x2="926" y2="334.0" stroke="#cbd5e1" stroke-width="0.9"/>
   <text x="675" y="337.0" text-anchor="end" font-family="'SF Mono', ui-monospace, SFMono-Regular, Menlo, monospace" font-size="8.5" fill="#64748b">0</text>
   <line x1="680" y1="284.5" x2="926" y2="284.5" stroke="#e2e8f0" stroke-width="0.9" stroke-dasharray="2.5 3.5"/>
@@ -89,24 +92,24 @@
   <line x1="680" y1="136.0" x2="926" y2="136.0" stroke="#e2e8f0" stroke-width="0.9" stroke-dasharray="2.5 3.5"/>
   <text x="675" y="139.0" text-anchor="end" font-family="'SF Mono', ui-monospace, SFMono-Regular, Menlo, monospace" font-size="8.5" fill="#64748b">500</text>
   <text x="721.0" y="349" text-anchor="middle" font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Text', 'Inter', 'Helvetica Neue', Arial, sans-serif" font-size="9.5" font-weight="600" fill="#334155">W1 Code/Math</text>
-  <path d="M 685.5 334.0 L 685.5 180.4 Q 685.5 177.4 688.5 177.4 L 703.5 177.4 Q 706.5 177.4 706.5 180.4 L 706.5 334.0 Z" fill="#059669" stroke="#059669" stroke-width="0.6"/>
-  <text x="696.0" y="173.4" text-anchor="middle" font-family="'SF Mono', ui-monospace, SFMono-Regular, Menlo, monospace" font-size="8.3" font-weight="600" fill="#047857">395</text>
-  <path d="M 710.5 334.0 L 710.5 185.3 Q 710.5 182.3 713.5 182.3 L 728.5 182.3 Q 731.5 182.3 731.5 185.3 L 731.5 334.0 Z" fill="#2563eb" stroke="#2563eb" stroke-width="0.6"/>
-  <text x="721.0" y="178.3" text-anchor="middle" font-family="'SF Mono', ui-monospace, SFMono-Regular, Menlo, monospace" font-size="8.3" font-weight="600" fill="#1d4ed8">383</text>
+  <path d="M 685.5 334.0 L 685.5 171.3 Q 685.5 168.3 688.5 168.3 L 703.5 168.3 Q 706.5 168.3 706.5 171.3 L 706.5 334.0 Z" fill="#059669" stroke="#059669" stroke-width="0.6"/>
+  <text x="696.0" y="164.3" text-anchor="middle" font-family="'SF Mono', ui-monospace, SFMono-Regular, Menlo, monospace" font-size="8.3" font-weight="600" fill="#047857">418</text>
+  <path d="M 710.5 334.0 L 710.5 177.1 Q 710.5 174.1 713.5 174.1 L 728.5 174.1 Q 731.5 174.1 731.5 177.1 L 731.5 334.0 Z" fill="#38bdf8" stroke="#0284c7" stroke-width="0.6"/>
+  <text x="721.0" y="170.1" text-anchor="middle" font-family="'SF Mono', ui-monospace, SFMono-Regular, Menlo, monospace" font-size="8.3" font-weight="600" fill="#0284c7">404</text>
   <path d="M 735.5 334.0 L 735.5 245.5 Q 735.5 242.5 738.5 242.5 L 753.5 242.5 Q 756.5 242.5 756.5 245.5 L 756.5 334.0 Z" fill="#ea580c" stroke="#c2410c" stroke-width="0.6"/>
   <text x="746.0" y="238.5" text-anchor="middle" font-family="'SF Mono', ui-monospace, SFMono-Regular, Menlo, monospace" font-size="8.3" font-weight="600" fill="#c2410c">231</text>
   <text x="803.0" y="349" text-anchor="middle" font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Text', 'Inter', 'Helvetica Neue', Arial, sans-serif" font-size="9.5" font-weight="600" fill="#334155">W2 &lt;think&gt;</text>
-  <path d="M 767.5 334.0 L 767.5 232.4 Q 767.5 229.4 770.5 229.4 L 785.5 229.4 Q 788.5 229.4 788.5 232.4 L 788.5 334.0 Z" fill="#059669" stroke="#059669" stroke-width="0.6"/>
-  <text x="778.0" y="225.4" text-anchor="middle" font-family="'SF Mono', ui-monospace, SFMono-Regular, Menlo, monospace" font-size="8.3" font-weight="600" fill="#047857">264</text>
-  <path d="M 792.5 334.0 L 792.5 243.8 Q 792.5 240.8 795.5 240.8 L 810.5 240.8 Q 813.5 240.8 813.5 243.8 L 813.5 334.0 Z" fill="#2563eb" stroke="#2563eb" stroke-width="0.6"/>
-  <text x="803.0" y="236.8" text-anchor="middle" font-family="'SF Mono', ui-monospace, SFMono-Regular, Menlo, monospace" font-size="8.3" font-weight="600" fill="#1d4ed8">235</text>
+  <path d="M 767.5 334.0 L 767.5 222.4 Q 767.5 219.4 770.5 219.4 L 785.5 219.4 Q 788.5 219.4 788.5 222.4 L 788.5 334.0 Z" fill="#059669" stroke="#059669" stroke-width="0.6"/>
+  <text x="778.0" y="215.4" text-anchor="middle" font-family="'SF Mono', ui-monospace, SFMono-Regular, Menlo, monospace" font-size="8.3" font-weight="600" fill="#047857">290</text>
+  <path d="M 792.5 334.0 L 792.5 218.9 Q 792.5 215.9 795.5 215.9 L 810.5 215.9 Q 813.5 215.9 813.5 218.9 L 813.5 334.0 Z" fill="#38bdf8" stroke="#0284c7" stroke-width="0.6"/>
+  <text x="803.0" y="211.9" text-anchor="middle" font-family="'SF Mono', ui-monospace, SFMono-Regular, Menlo, monospace" font-size="8.3" font-weight="600" fill="#0284c7">298</text>
   <path d="M 817.5 334.0 L 817.5 257.0 Q 817.5 254.0 820.5 254.0 L 835.5 254.0 Q 838.5 254.0 838.5 257.0 L 838.5 334.0 Z" fill="#ea580c" stroke="#c2410c" stroke-width="0.6"/>
   <text x="828.0" y="250.0" text-anchor="middle" font-family="'SF Mono', ui-monospace, SFMono-Regular, Menlo, monospace" font-size="8.3" font-weight="600" fill="#c2410c">202</text>
   <text x="885.0" y="349" text-anchor="middle" font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Text', 'Inter', 'Helvetica Neue', Arial, sans-serif" font-size="9.5" font-weight="600" fill="#334155">W2 Overall</text>
-  <path d="M 849.5 334.0 L 849.5 231.2 Q 849.5 228.2 852.5 228.2 L 867.5 228.2 Q 870.5 228.2 870.5 231.2 L 870.5 334.0 Z" fill="#059669" stroke="#059669" stroke-width="0.6"/>
-  <text x="860.0" y="224.2" text-anchor="middle" font-family="'SF Mono', ui-monospace, SFMono-Regular, Menlo, monospace" font-size="8.3" font-weight="600" fill="#047857">267</text>
-  <path d="M 874.5 334.0 L 874.5 239.2 Q 874.5 236.2 877.5 236.2 L 892.5 236.2 Q 895.5 236.2 895.5 239.2 L 895.5 334.0 Z" fill="#2563eb" stroke="#2563eb" stroke-width="0.6"/>
-  <text x="885.0" y="232.2" text-anchor="middle" font-family="'SF Mono', ui-monospace, SFMono-Regular, Menlo, monospace" font-size="8.3" font-weight="600" fill="#1d4ed8">247</text>
+  <path d="M 849.5 334.0 L 849.5 221.4 Q 849.5 218.4 852.5 218.4 L 867.5 218.4 Q 870.5 218.4 870.5 221.4 L 870.5 334.0 Z" fill="#059669" stroke="#059669" stroke-width="0.6"/>
+  <text x="860.0" y="214.4" text-anchor="middle" font-family="'SF Mono', ui-monospace, SFMono-Regular, Menlo, monospace" font-size="8.3" font-weight="600" fill="#047857">292</text>
+  <path d="M 874.5 334.0 L 874.5 220.5 Q 874.5 217.5 877.5 217.5 L 892.5 217.5 Q 895.5 217.5 895.5 220.5 L 895.5 334.0 Z" fill="#38bdf8" stroke="#0284c7" stroke-width="0.6"/>
+  <text x="885.0" y="213.5" text-anchor="middle" font-family="'SF Mono', ui-monospace, SFMono-Regular, Menlo, monospace" font-size="8.3" font-weight="600" fill="#0284c7">294</text>
   <path d="M 899.5 334.0 L 899.5 256.2 Q 899.5 253.2 902.5 253.2 L 917.5 253.2 Q 920.5 253.2 920.5 256.2 L 920.5 334.0 Z" fill="#ea580c" stroke="#c2410c" stroke-width="0.6"/>
   <text x="910.0" y="249.2" text-anchor="middle" font-family="'SF Mono', ui-monospace, SFMono-Regular, Menlo, monospace" font-size="8.3" font-weight="600" fill="#c2410c">204</text>
 </svg>

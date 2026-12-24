@@ -73,11 +73,67 @@ struct HybridTreeBuildParams {
 #undef OMLX_ST_INIT
 #undef OMLX_ST_INIT_ARR
 
+// Qwen4TreeNodeObs::pos_and_flags layout:
+//   bits  0..4 : depth (1..15)
+//   bits  8..12: parent (0..15)
+//   bits 16..20: cand_idx (0..19 for draft candidate, 31 for suffix-only)
+//   bits 21..23: draw_ord (0..3 Plackett-Luce draw order, 7 for suffix-only)
+//   bit  29    : suffix_only (0x20000000u: suffix child not yet joined by draft)
+//   bit  30    : on_suffix  (0x40000000u)
+//   bit  31    : valid      (0x80000000u)
+struct Qwen4TreeNodeObs {
+  float q_prob;
+  float estimate;
+  float cap;
+  unsigned int pos_and_flags;
+};
+
+struct Qwen4HybridTreeBuildParams {
+  float temp;
+  float top_p;
+  float min_p;
+  unsigned int sample_top_k;
+  unsigned int selector_top_k;
+  unsigned int greedy;
+  unsigned int seed_lo;
+  unsigned int seed_hi;
+  unsigned int step_index;
+  unsigned int tree_width;
+  unsigned int max_depth;
+  unsigned int max_rows;
+  unsigned int draft_vocab_size;
+  unsigned int suffix_len;
+  unsigned int anchor;
+  unsigned int base_pos;
+  unsigned int base_kv_pos;
+  unsigned int suffix_match_order;
+  float calib_slope;
+  float calib_intercepts[8];
+  float min_branch_prob;
+  float suffix_prior_weight;
+  float suffix_prior_cap;
+  unsigned int max_tree_depth;
+  unsigned int suffix_emp_packed;
+};
+
+struct GdnTreeDeferredParams {
+  unsigned int pending_count;
+  unsigned int read_slot;
+  unsigned int write_slot;
+  unsigned int total_verify_rows;
+};
+
 #ifndef __METAL_VERSION__
 
 static_assert(sizeof(SpecTreeRow) == 8, "SpecTreeRow must be 8 bytes");
 static_assert(sizeof(HybridTreeBuildParams) == 232,
               "HybridTreeBuildParams must be 232 bytes");
+static_assert(sizeof(Qwen4TreeNodeObs) == 16,
+              "Qwen4TreeNodeObs must be 16 bytes");
+static_assert(sizeof(Qwen4HybridTreeBuildParams) == 128,
+              "Qwen4HybridTreeBuildParams must be 128 bytes");
+static_assert(sizeof(GdnTreeDeferredParams) == 16,
+              "GdnTreeDeferredParams must be 16 bytes");
 
 } // namespace omlx::m5
 

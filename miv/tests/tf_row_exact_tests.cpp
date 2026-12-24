@@ -94,7 +94,7 @@ Json audit(const MetalContext &ctx, const MaterializedWeightView &w,
     Encoder e(ctx, libs, capacity, prefix + (exact ? ".exact" : ".legacy"));
     const auto route = exact ? select_row_exact_linear_route(w.format, n, k, capacity)
                              : resolve_linear_route(w,n,k,capacity,
-                                 ctx.capabilities().device_name,true).route;
+                                 ctx.capabilities().device).route;
     linear(e, w, {&x, 0, x.size()}, {&y, 0, y.size()}, n, k,
            {&sums,0,sums.size()}, {&zero,0,zero.size()}, route);
     return plans.emplace(key, e.finish()).first->second;
@@ -219,7 +219,6 @@ Json audit(const MetalContext &ctx, const MaterializedWeightView &w,
           {"fusion_values",output_first},{"invalid_rows_preserved",true},
           {"fusion_geometry_eligible",n>=2},
           {"one_hot_values_checked",U64(columns.size())*n},
-          {"legacy_m4_short_routes_enabled",true},
           {"legacy_mismatched_values",legacy_mismatches},{"passed",true}};
 }
 void check_p2_kernel_regressions(const MetalContext &ctx,

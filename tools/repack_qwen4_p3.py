@@ -808,6 +808,7 @@ def _copy_sidecars(
     *,
     effective_bpw: float,
     tier_label: str,
+    has_mtp_artifact: bool = False,
 ) -> list[str]:
     """Copy `config.json`, `tokenizer*`, `model_pack.json`, and `miv_rotation_basis.safetensors`."""
     copied: list[str] = []
@@ -865,6 +866,8 @@ def _copy_sidecars(
             "quant_format": tier_label,
             "effective_bpw": round(effective_bpw, 2),
         }
+    if has_mtp_artifact and not pack_meta.get("mtp_artifact"):
+        pack_meta["mtp_artifact"] = "mtp.miv"
     (out_model_dir / "model_pack.json").write_text(
         json.dumps(pack_meta, indent=2, sort_keys=True) + "\n", encoding="utf-8"
     )
@@ -877,6 +880,14 @@ def _copy_sidecars(
         if basis_src.resolve() != basis_dst.resolve():
             shutil.copy2(basis_src, basis_dst)
         copied.append("miv_rotation_basis.safetensors")
+
+    # 5. Companion engram.miv (if present, copied untouched)
+    engram_src = src_model_dir / "engram.miv"
+    if engram_src.is_file():
+        engram_dst = out_model_dir / "engram.miv"
+        if engram_src.resolve() != engram_dst.resolve():
+            shutil.copy2(engram_src, engram_dst)
+        copied.append("engram.miv")
 
     return copied
 
@@ -894,6 +905,474 @@ def _write_json_atomic(path: Path, payload: dict[str, Any]) -> None:
     finally:
         if os.path.exists(tmp_name):
             os.unlink(tmp_name)
+
+
+def _plan_and_repack_single_miv(
+    *,
+    src_miv_path: Path,
+    out_miv_path: Path | None,
+    bf16_path: Path | None,
+    bf16_src: ma.SafeTensorSource | None,
+    calib_store: _CalibrationStore,
+    metal_fitter: Any | None,
+    hc_min_sqnr_db: float,
+    colocate_moe_gate_up: bool,
+    include_mtp: bool,
+    keep_mtp_hc_q8: bool,
+    no_hc_quant: bool,
+    dry_run: bool,
+    chunk_mib: int,
+    experts_per_chunk: int,
+    rehash_passthrough: bool,
+    verify_output: bool,
+    t0: float,
+) -> tuple[dict[str, Any], dict[str, Any] | None]:
+    """Plan (and optionally repack) a single `.miv` artifact file."""
+    src_summary, src_manifest = ma.read_artifact(src_miv_path, verify_payload=False)
+    src_version = int(src_summary["container_version"])
+    if src_version != ma.VERSION_V2:
+        raise ValueError(f"P3 repack requires .miv container version 2, got v{src_version}")
+    src_payload_offset = int(src_summary["payload_offset"])
+    src_manifest_bytes = int(src_summary["manifest_bytes"])
+    src_magic = str(src_summary["container_magic"]).encode("ascii")
+
+    src_objects: list[dict[str, Any]] = src_manifest["objects"]
+    src_by_name: dict[str, dict[str, Any]] = {str(o["name"]): o for o in src_objects}
+
+    hc_candidates: dict[str, str] = {}
+    hc_inject_kept: list[str] = []
+    hc_skipped_mtp: list[str] = []
+    coloc_gate_to_up: dict[str, dict[str, Any]] = {}
+    coloc_up_to_gate: dict[str, str] = {}
+    coloc_skipped_mtp: list[str] = []
+    shared_expert_untouched: list[str] = []
+
+    for obj in src_objects:
+        name = str(obj["name"])
+        use = ma.infer_weight_use(name)
+        shape = [int(d) for d in obj["shape"]]
+        is_mtp = ma._is_mtp_object_name(name)
+
+        if use == "qwen4_hc_inject":
+            hc_inject_kept.append(name)
+            continue
+
+        if not no_hc_quant and use in _HC_TARGET_USES:
+            if is_mtp and keep_mtp_hc_q8:
+                hc_skipped_mtp.append(name)
+                continue
+            if len(shape) == 2 and shape[-1] >= 64 and (shape[-1] % 64) == 0:
+                assert bf16_src is not None
+                t_name = _resolve_bf16_tensor_name(bf16_src, obj)
+                if t_name is None:
+                    raise KeyError(
+                        f"Missing BF16 source tensor in {bf16_path} for HC object '{name}'"
+                    )
+                t_info = bf16_src.tensors[t_name]
+                if t_info.dtype not in _FLOAT_SRC_DTYPES:
+                    raise ValueError(
+                        f"HC source tensor '{t_name}' must be BF16/F16/F32, got {t_info.dtype}"
+                    )
+                if list(t_info.shape) != shape:
+                    raise ValueError(
+                        f"HC source tensor '{t_name}' shape {list(t_info.shape)} != .miv shape {shape}"
+                    )
+                hc_candidates[name] = t_name
+            continue
+
+        if use in ("moe_shared_expert_gate", "moe_shared_expert_up"):
+            shared_expert_untouched.append(name)
+            continue
+
+        if (
+            colocate_moe_gate_up
+            and use == "moe_expert_gate"
+            and str(obj["format"]) in ma._MIVFP4_FORMATS
+            and len(shape) == 3
+        ):
+            if is_mtp and not include_mtp:
+                coloc_skipped_mtp.append(name)
+                continue
+            if str(obj["layout"]) != "mivfp4_expert_nax_lane_g64_v2":
+                continue
+            if not name.endswith(".gate_proj"):
+                raise ValueError(f"Unexpected moe_expert_gate name without '.gate_proj': {name}")
+            up_name = name[: -len(".gate_proj")] + ".up_proj"
+            up_obj = src_by_name.get(up_name)
+            if up_obj is None:
+                raise KeyError(f"Missing companion moe_expert_up '{up_name}' for '{name}'")
+            if (
+                str(up_obj["layout"]) != "mivfp4_expert_nax_lane_g64_v2"
+                or str(up_obj["format"]) != str(obj["format"])
+                or list(up_obj["shape"]) != shape
+                or int(up_obj.get("padded_k", 0)) != int(obj.get("padded_k", 0))
+                or str(up_obj.get("input_transform", "none"))
+                != str(obj.get("input_transform", "none"))
+            ):
+                raise ValueError(
+                    f"Incompatible gate/up expert pair: '{name}' vs '{up_name}'"
+                )
+            coloc_gate_to_up[name] = up_obj
+            coloc_up_to_gate[up_name] = name
+
+    hc_bytes_before = sum(int(src_by_name[n]["object_bytes"]) for n in hc_candidates)
+    hc_bytes_projected = 0
+    for n in hc_candidates:
+        shp = [int(d) for d in src_by_name[n]["shape"]]
+        pk = ma.align_up(shp[-1], 64)
+        ps = ma._plan_plane_specs("mivfp4_gauss_g64_s16_v1", "mivfp4_nax_lane_g64_v2", shp, pk)
+        c_est = 0
+        for _, pb in ps:
+            c_est = ma.align_up(c_est, ma.PLANE_ALIGNMENT) + pb
+        hc_bytes_projected += c_est
+
+    plan_part: dict[str, Any] = {
+        "source_object_count": len(src_objects),
+        "p3a_hc_candidates": len(hc_candidates),
+        "p3a_hc_inject_untouched": len(hc_inject_kept),
+        "p3a_hc_kept_q8_mtp": len(hc_skipped_mtp),
+        "p3a_hc_skipped_mtp": len(hc_skipped_mtp),
+        "p3a_hc_bytes_before": hc_bytes_before,
+        "p3a_hc_bytes_projected_all_mivfp4": hc_bytes_projected,
+        "p3a_hc_bytes_projected_saving": max(0, hc_bytes_before - hc_bytes_projected),
+        "p3b_moe_colocated_pairs": len(coloc_gate_to_up),
+        "p3b_moe_skipped_mtp_pairs": len(coloc_skipped_mtp),
+        "p3b_shared_experts_untouched": len(shared_expert_untouched),
+        "passthrough_objects": (
+            len(src_objects) - len(hc_candidates) - 2 * len(coloc_gate_to_up)
+        ),
+    }
+    if dry_run:
+        return plan_part, None
+
+    assert out_miv_path is not None
+    out_miv_path.parent.mkdir(parents=True, exist_ok=True)
+    reserved_payload_offset = ma.align_up(
+        max(ma.HEADER_BYTES + src_manifest_bytes + 512 * 1024, ma.PAYLOAD_ALIGNMENT),
+        ma.PAYLOAD_ALIGNMENT,
+    )
+    chunk_bytes = max(1, int(chunk_mib)) * 1024 * 1024
+
+    tmp_fd, tmp_miv_name = tempfile.mkstemp(
+        prefix=out_miv_path.name + ".repack.", dir=out_miv_path.parent
+    )
+    os.close(tmp_fd)
+    tmp_miv_path = Path(tmp_miv_name)
+
+    src_fd = os.open(src_miv_path, os.O_RDONLY)
+    new_objects: list[dict[str, Any]] = []
+    binding_format_overrides: dict[int, str] = {}
+    hc_per_matrix: list[dict[str, Any]] = []
+    coloc_pair_reports: list[dict[str, Any]] = []
+    hc_quantized_count = 0
+    hc_kept_q8_count = 0
+    hc_actual_bytes_before = 0
+    hc_actual_bytes_after = 0
+    hc_total_sse = 0.0
+    hc_total_sig_sq = 0.0
+    passthrough_count = 0
+
+    try:
+        with tmp_miv_path.open("w+b") as out_f:
+            out_f.seek(reserved_payload_offset)
+            cursor = 0
+            total_objs = len(src_objects)
+
+            for idx, obj in enumerate(src_objects):
+                name = str(obj["name"])
+                oid = int(obj["id"])
+                cursor = _align_payload_cursor(out_f, cursor, ma.OBJECT_ALIGNMENT)
+                obj_begin = cursor
+
+                if name in hc_candidates:
+                    assert bf16_src is not None
+                    t_name = hc_candidates[name]
+                    use = ma.infer_weight_use(name)
+                    w_f32 = ma._read_raw_float_or_fp8_f32(bf16_src, t_name)
+                    (
+                        codes_u8,
+                        ms_u32,
+                        w_sqnr,
+                        wt_sqnr,
+                        eff_sqnr,
+                        sse_m,
+                        sig_sq_m,
+                        calib_mode,
+                    ) = _encode_hc_matrix_mivfp4_fwht64(
+                        w_f32,
+                        module_name=name,
+                        use=use,
+                        bf16_src=bf16_src,
+                        calib_store=calib_store,
+                        metal_fitter=metal_fitter,
+                    )
+                    del w_f32
+                    bytes_before = int(obj["object_bytes"])
+                    hc_actual_bytes_before += bytes_before
+                    if eff_sqnr < float(hc_min_sqnr_db):
+                        new_obj, cursor = _stream_copy_passthrough_object(
+                            src_fd,
+                            src_payload_offset,
+                            obj,
+                            out_f,
+                            obj_begin,
+                            chunk_bytes=chunk_bytes,
+                            rehash=rehash_passthrough,
+                        )
+                        decision = "kept_q8_guard"
+                        hc_kept_q8_count += 1
+                    else:
+                        new_obj, cursor = _write_mivfp4_2d_object(
+                            out_f, obj, codes_u8, ms_u32, obj_begin
+                        )
+                        binding_format_overrides[oid] = "mivfp4_gauss_g64_s16_v1"
+                        decision = "mivfp4_fwht64"
+                        hc_quantized_count += 1
+                        hc_total_sse += sse_m
+                        hc_total_sig_sq += sig_sq_m
+                    del codes_u8, ms_u32
+                    bytes_after = int(new_obj["object_bytes"])
+                    hc_actual_bytes_after += bytes_after
+                    hc_per_matrix.append(
+                        {
+                            "name": name,
+                            "use": use,
+                            "component": ma.classify_component_name(name),
+                            "shape": [int(d) for d in obj["shape"]],
+                            "decision": decision,
+                            "weight_sqnr_db": None if math.isinf(w_sqnr) else round(w_sqnr, 3),
+                            "weighted_sqnr_db": None if math.isinf(wt_sqnr) else round(wt_sqnr, 3),
+                            "effective_sqnr_db": None if math.isinf(eff_sqnr) else round(eff_sqnr, 3),
+                            "bytes_before": bytes_before,
+                            "bytes_after": bytes_after,
+                            "calib_mode": calib_mode,
+                        }
+                    )
+                    new_objects.append(new_obj)
+                elif name in coloc_gate_to_up:
+                    up_obj = coloc_gate_to_up[name]
+                    new_obj, cursor = _stream_colocate_moe_gate_up(
+                        src_fd,
+                        src_payload_offset,
+                        obj,
+                        up_obj,
+                        out_f,
+                        obj_begin,
+                        experts_per_chunk=experts_per_chunk,
+                    )
+                    coloc_pair_reports.append(
+                        {
+                            "gate": name,
+                            "up": str(up_obj["name"]),
+                            "component": ma.classify_component_name(name),
+                            "shape": [int(d) for d in obj["shape"]],
+                            "colocated_codes_bytes": int(new_obj["planes"][0]["bytes"]),
+                            "colocated_ms_bytes": int(new_obj["planes"][1]["bytes"]),
+                        }
+                    )
+                    new_objects.append(new_obj)
+                    gc.collect()
+                elif name in coloc_up_to_gate:
+                    new_obj, cursor = _write_colocated_alias_object(
+                        out_f, obj, coloc_up_to_gate[name], obj_begin
+                    )
+                    new_objects.append(new_obj)
+                else:
+                    new_obj, cursor = _stream_copy_passthrough_object(
+                        src_fd,
+                        src_payload_offset,
+                        obj,
+                        out_f,
+                        obj_begin,
+                        chunk_bytes=chunk_bytes,
+                        rehash=rehash_passthrough,
+                    )
+                    passthrough_count += 1
+                    new_objects.append(new_obj)
+
+                if (idx + 1) % 200 == 0 or (idx + 1) == total_objs:
+                    elapsed_so_far = time.monotonic() - t0
+                    print(
+                        f"[repack_qwen4_p3] {src_miv_path.name}: {idx + 1}/{total_objs} objects "
+                        f"({cursor / float(1 << 30):.2f} GiB written, {elapsed_so_far:.1f}s)",
+                        file=sys.stderr,
+                        flush=True,
+                    )
+
+            payload_bytes = cursor
+
+            new_bindings: list[dict[str, Any]] = []
+            for b in src_manifest["bindings"]:
+                b_oid = int(b["object_id"])
+                if b_oid in binding_format_overrides:
+                    new_bindings.append({**b, "format": binding_format_overrides[b_oid]})
+                else:
+                    new_bindings.append(dict(b))
+
+            flags, computed_features = ma._compute_v2_flags_and_features(
+                new_objects, fwht64_o_proj=False
+            )
+            merged_features = dict(src_manifest.get("format_features", {}))
+            merged_features.update(computed_features)
+            if hc_quantized_count > 0:
+                merged_features["qwen4_hc_quant"] = "mivfp4_fwht64"
+            if coloc_pair_reports:
+                merged_features["colocated_moe_gate_up"] = True
+
+            new_manifest: dict[str, Any] = {
+                "schema": str(src_manifest["schema"]),
+                "container_version": ma.VERSION_V2,
+                "model": dict(src_manifest["model"]),
+                "converter": dict(src_manifest["converter"]),
+                "format_registry": ma._format_registry_for_objects(new_objects),
+                "format_features": merged_features,
+                "objects": new_objects,
+                "views": [],
+                "bindings": new_bindings,
+                "payload_bytes": payload_bytes,
+            }
+            manifest_raw = ma.canonical_json(new_manifest)
+            manifest_sha256 = hashlib.sha256(manifest_raw).hexdigest()
+            manifest_crc = ma.crc32(manifest_raw)
+            needs_fallback_rewrite = (
+                ma.HEADER_BYTES + len(manifest_raw) > reserved_payload_offset
+            )
+            if not needs_fallback_rewrite:
+                hdr_pre = ma.HEADER_STRUCT.pack(
+                    src_magic,
+                    ma.VERSION_V2,
+                    ma.HEADER_BYTES,
+                    ma.HEADER_BYTES,
+                    len(manifest_raw),
+                    reserved_payload_offset,
+                    payload_bytes,
+                    len(new_objects),
+                    manifest_crc,
+                    0,
+                    flags,
+                )
+                hdr_crc = ma.crc32(hdr_pre[:56])
+                header = ma.HEADER_STRUCT.pack(
+                    src_magic,
+                    ma.VERSION_V2,
+                    ma.HEADER_BYTES,
+                    ma.HEADER_BYTES,
+                    len(manifest_raw),
+                    reserved_payload_offset,
+                    payload_bytes,
+                    len(new_objects),
+                    manifest_crc,
+                    hdr_crc,
+                    flags,
+                )
+                out_f.seek(0)
+                out_f.write(header)
+                out_f.write(manifest_raw)
+                _write_zeros(
+                    out_f, reserved_payload_offset - ma.HEADER_BYTES - len(manifest_raw)
+                )
+            out_f.flush()
+            os.fsync(out_f.fileno())
+
+        if needs_fallback_rewrite:
+            final_payload_offset = ma.align_up(
+                ma.HEADER_BYTES + len(manifest_raw), ma.PAYLOAD_ALIGNMENT
+            )
+            fb_fd, fb_name = tempfile.mkstemp(
+                prefix=out_miv_path.name + ".fb.", dir=out_miv_path.parent
+            )
+            os.close(fb_fd)
+            fb_path = Path(fb_name)
+            try:
+                hdr_pre = ma.HEADER_STRUCT.pack(
+                    src_magic,
+                    ma.VERSION_V2,
+                    ma.HEADER_BYTES,
+                    ma.HEADER_BYTES,
+                    len(manifest_raw),
+                    final_payload_offset,
+                    payload_bytes,
+                    len(new_objects),
+                    manifest_crc,
+                    0,
+                    flags,
+                )
+                hdr_crc = ma.crc32(hdr_pre[:56])
+                header = ma.HEADER_STRUCT.pack(
+                    src_magic,
+                    ma.VERSION_V2,
+                    ma.HEADER_BYTES,
+                    ma.HEADER_BYTES,
+                    len(manifest_raw),
+                    final_payload_offset,
+                    payload_bytes,
+                    len(new_objects),
+                    manifest_crc,
+                    hdr_crc,
+                    flags,
+                )
+                with fb_path.open("wb") as fb_f, tmp_miv_path.open("rb") as old_f:
+                    fb_f.write(header)
+                    fb_f.write(manifest_raw)
+                    _write_zeros(
+                        fb_f, final_payload_offset - ma.HEADER_BYTES - len(manifest_raw)
+                    )
+                    old_f.seek(reserved_payload_offset)
+                    rem = payload_bytes
+                    while rem > 0:
+                        blk = old_f.read(min(rem, chunk_bytes))
+                        if not blk:
+                            raise IOError("truncated payload during fallback copy")
+                        fb_f.write(blk)
+                        rem -= len(blk)
+                    fb_f.flush()
+                    os.fsync(fb_f.fileno())
+                os.replace(fb_path, out_miv_path)
+            finally:
+                if fb_path.exists():
+                    fb_path.unlink()
+            if tmp_miv_path.exists():
+                tmp_miv_path.unlink()
+        else:
+            os.replace(tmp_miv_path, out_miv_path)
+    finally:
+        os.close(src_fd)
+        if tmp_miv_path.exists():
+            tmp_miv_path.unlink()
+
+    out_summary, _ = ma.read_artifact(out_miv_path, verify_payload=bool(verify_output))
+    quantized_objs = [o for o in new_objects if not str(o["format"]).startswith("direct_")]
+    res = {
+        "out_summary": out_summary,
+        "manifest_crc": manifest_crc,
+        "manifest_sha256": manifest_sha256,
+        "object_count": len(new_objects),
+        "binding_count": len(new_bindings),
+        "quantized_storage_bytes": sum(int(o["object_bytes"]) for o in quantized_objs),
+        "quantized_logical_weights": sum(ma.product(o["shape"]) for o in quantized_objs),
+        "format_counts": Counter(str(o["format"]) for o in new_objects),
+        "layout_counts": Counter(str(o["layout"]) for o in new_objects),
+        "fwht64_rotated_objects": sum(
+            1 for o in new_objects if o.get("input_transform") == "fwht64"
+        ),
+        "hc_candidates_count": len(hc_candidates),
+        "hc_quantized_count": hc_quantized_count,
+        "hc_kept_q8_count": hc_kept_q8_count,
+        "hc_inject_kept_count": len(hc_inject_kept),
+        "hc_skipped_mtp_count": len(hc_skipped_mtp),
+        "hc_actual_bytes_before": hc_actual_bytes_before,
+        "hc_actual_bytes_after": hc_actual_bytes_after,
+        "hc_total_sse": hc_total_sse,
+        "hc_total_sig_sq": hc_total_sig_sq,
+        "hc_per_matrix": hc_per_matrix,
+        "coloc_pair_reports": coloc_pair_reports,
+        "coloc_skipped_mtp_count": len(coloc_skipped_mtp),
+        "shared_expert_untouched_count": len(shared_expert_untouched),
+        "passthrough_count": passthrough_count,
+        "src_manifest": src_manifest,
+        "merged_features": merged_features,
+    }
+    return plan_part, res
 
 
 def repack_qwen4_p3(
@@ -914,7 +1393,11 @@ def repack_qwen4_p3(
     rehash_passthrough: bool = False,
     verify_output: bool = False,
 ) -> dict[str, Any]:
-    """Run Stage-2 P3 single-pass Trunk + MTP repack (or `--dry-run` plan)."""
+    """Run Stage-2 P3 single-pass Trunk + MTP repack (or `--dry-run` plan).
+
+    Supports both legacy single-file bundled `.miv` artifacts and decoupled
+    three-file directories (`model.miv` + sibling `mtp.miv` + optional `engram.miv`).
+    """
     t0 = time.monotonic()
     src_miv_path, src_model_dir = _resolve_src_miv(Path(src_miv))
     if not no_hc_quant and bf16_dir is None:
@@ -930,16 +1413,17 @@ def repack_qwen4_p3(
         if out_miv_path.resolve() == src_miv_path.resolve():
             raise ValueError("Output .miv path must differ from --src-miv")
 
-    src_summary, src_manifest = ma.read_artifact(src_miv_path, verify_payload=False)
-    src_version = int(src_summary["container_version"])
-    if src_version != ma.VERSION_V2:
-        raise ValueError(f"P3 repack requires .miv container version 2, got v{src_version}")
-    src_payload_offset = int(src_summary["payload_offset"])
-    src_manifest_bytes = int(src_summary["manifest_bytes"])
-    src_magic = str(src_summary["container_magic"]).encode("ascii")
-
-    src_objects: list[dict[str, Any]] = src_manifest["objects"]
-    src_by_name: dict[str, dict[str, Any]] = {str(o["name"]): o for o in src_objects}
+    src_mtp_cand = src_model_dir / "mtp.miv"
+    has_sibling_mtp = (
+        src_miv_path.name.lower() not in ("mtp.miv", "mtp.omlxm5")
+        and src_mtp_cand.is_file()
+        and (dry_run or emit_sidecars)
+    )
+    out_mtp_path: Path | None = (
+        (out_model_dir / "mtp.miv")
+        if (has_sibling_mtp and not dry_run and out_model_dir is not None)
+        else None
+    )
 
     bf16_path = Path(bf16_dir).expanduser().resolve() if bf16_dir is not None else None
     bf16_src: ma.SafeTensorSource | None = None
@@ -952,444 +1436,88 @@ def repack_qwen4_p3(
             assert bf16_path is not None
             bf16_src = ma.SafeTensorSource(bf16_path, None, windowed=True)
 
-        # ------------------------------------------------------------------
-        # Pass 0: Identify P3a HC candidates & P3b MoE co-location pairs
-        # ------------------------------------------------------------------
-        hc_candidates: dict[str, str] = {}  # obj_name -> bf16 tensor name
-        hc_inject_kept: list[str] = []
-        hc_skipped_mtp: list[str] = []
-        coloc_gate_to_up: dict[str, dict[str, Any]] = {}
-        coloc_up_to_gate: dict[str, str] = {}
-        coloc_skipped_mtp: list[str] = []
-        shared_expert_untouched: list[str] = []
+        targets: list[tuple[Path, Path | None]] = [(src_miv_path, out_miv_path)]
+        if has_sibling_mtp:
+            targets.append((src_mtp_cand, out_mtp_path))
 
-        for obj in src_objects:
-            name = str(obj["name"])
-            use = ma.infer_weight_use(name)
-            shape = [int(d) for d in obj["shape"]]
-            is_mtp = ma._is_mtp_object_name(name)
-
-            if use == "qwen4_hc_inject":
-                hc_inject_kept.append(name)
-                continue
-
-            if not no_hc_quant and use in _HC_TARGET_USES:
-                if is_mtp and keep_mtp_hc_q8:
-                    hc_skipped_mtp.append(name)
-                    continue
-                if len(shape) == 2 and shape[-1] >= 64 and (shape[-1] % 64) == 0:
-                    assert bf16_src is not None
-                    t_name = _resolve_bf16_tensor_name(bf16_src, obj)
-                    if t_name is None:
-                        raise KeyError(
-                            f"Missing BF16 source tensor in {bf16_path} for HC object '{name}'"
-                        )
-                    t_info = bf16_src.tensors[t_name]
-                    if t_info.dtype not in _FLOAT_SRC_DTYPES:
-                        raise ValueError(
-                            f"HC source tensor '{t_name}' must be BF16/F16/F32, got {t_info.dtype}"
-                        )
-                    if list(t_info.shape) != shape:
-                        raise ValueError(
-                            f"HC source tensor '{t_name}' shape {list(t_info.shape)} != .miv shape {shape}"
-                        )
-                    hc_candidates[name] = t_name
-                continue
-
-            if use in ("moe_shared_expert_gate", "moe_shared_expert_up"):
-                shared_expert_untouched.append(name)
-                continue
-
-            if (
-                colocate_moe_gate_up
-                and use == "moe_expert_gate"
-                and str(obj["format"]) in ma._MIVFP4_FORMATS
-                and len(shape) == 3
-            ):
-                if is_mtp and not include_mtp:
-                    coloc_skipped_mtp.append(name)
-                    continue
-                if str(obj["layout"]) != "mivfp4_expert_nax_lane_g64_v2":
-                    continue
-                if not name.endswith(".gate_proj"):
-                    raise ValueError(f"Unexpected moe_expert_gate name without '.gate_proj': {name}")
-                up_name = name[: -len(".gate_proj")] + ".up_proj"
-                up_obj = src_by_name.get(up_name)
-                if up_obj is None:
-                    raise KeyError(f"Missing companion moe_expert_up '{up_name}' for '{name}'")
-                if (
-                    str(up_obj["layout"]) != "mivfp4_expert_nax_lane_g64_v2"
-                    or str(up_obj["format"]) != str(obj["format"])
-                    or list(up_obj["shape"]) != shape
-                    or int(up_obj.get("padded_k", 0)) != int(obj.get("padded_k", 0))
-                    or str(up_obj.get("input_transform", "none"))
-                    != str(obj.get("input_transform", "none"))
-                ):
-                    raise ValueError(
-                        f"Incompatible gate/up expert pair: '{name}' vs '{up_name}'"
-                    )
-                coloc_gate_to_up[name] = up_obj
-                coloc_up_to_gate[up_name] = name
-
-        # Compute projected byte deltas for dry-run
-        hc_bytes_before = sum(int(src_by_name[n]["object_bytes"]) for n in hc_candidates)
-        hc_bytes_projected = 0
-        for n in hc_candidates:
-            shp = [int(d) for d in src_by_name[n]["shape"]]
-            pk = ma.align_up(shp[-1], 64)
-            ps = ma._plan_plane_specs("mivfp4_gauss_g64_s16_v1", "mivfp4_nax_lane_g64_v2", shp, pk)
-            c_est = 0
-            for _, pb in ps:
-                c_est = ma.align_up(c_est, ma.PLANE_ALIGNMENT) + pb
-            hc_bytes_projected += c_est
-
-        dry_plan: dict[str, Any] = {
-            "schema": "miv-qwen4-p3-repack-plan-v1",
-            "dry_run": True,
-            "source_miv": str(src_miv_path),
-            "bf16_dir": str(bf16_path) if bf16_path is not None else None,
-            "calib_dir": str(calib_store.calib_dir) if calib_store.calib_dir is not None else None,
-            "calib_files_matched": calib_store.discovered_files,
-            "calib_modules_matched": calib_store.matched_module_count,
-            "encoder_dylib": str(Path(encoder_dylib).expanduser().resolve()) if encoder_dylib else None,
-            "out_dir": str(out_model_dir) if out_model_dir is not None else None,
-            "options": {
-                "hc_quant": not no_hc_quant,
-                "hc_min_sqnr_db": float(hc_min_sqnr_db),
-                "colocate_moe_gate_up": bool(colocate_moe_gate_up),
-                "include_mtp": bool(include_mtp),
-                "keep_mtp_hc_q8": bool(keep_mtp_hc_q8),
-            },
-            "source_object_count": len(src_objects),
-            "p3a_hc_candidates": len(hc_candidates),
-            "p3a_hc_inject_untouched": len(hc_inject_kept),
-            "p3a_hc_kept_q8_mtp": len(hc_skipped_mtp),
-            "p3a_hc_skipped_mtp": len(hc_skipped_mtp),
-            "p3a_hc_bytes_before": hc_bytes_before,
-            "p3a_hc_bytes_projected_all_mivfp4": hc_bytes_projected,
-            "p3a_hc_bytes_projected_saving": max(0, hc_bytes_before - hc_bytes_projected),
-            "p3b_moe_colocated_pairs": len(coloc_gate_to_up),
-            "p3b_moe_skipped_mtp_pairs": len(coloc_skipped_mtp),
-            "p3b_shared_experts_untouched": len(shared_expert_untouched),
-            "passthrough_objects": (
-                len(src_objects) - len(hc_candidates) - 2 * len(coloc_gate_to_up)
-            ),
-            "elapsed_seconds": round(time.monotonic() - t0, 4),
-        }
-        if dry_run:
-            return dry_plan
-
-        assert out_miv_path is not None and out_model_dir is not None
-        out_model_dir.mkdir(parents=True, exist_ok=True)
-
-        if not no_hc_quant and hc_candidates:
+        if not dry_run and not no_hc_quant:
             metal_fitter, encoder_backend = _open_metal_encoder(
                 Path(encoder_dylib) if encoder_dylib is not None else None
             )
 
-        # Reserve generous 16 KiB-aligned header+manifest region for true single-pass NVMe streaming
-        reserved_payload_offset = ma.align_up(
-            max(ma.HEADER_BYTES + src_manifest_bytes + 512 * 1024, ma.PAYLOAD_ALIGNMENT),
-            ma.PAYLOAD_ALIGNMENT,
-        )
-        chunk_bytes = max(1, int(chunk_mib)) * 1024 * 1024
+        plan_parts: list[dict[str, Any]] = []
+        results: list[dict[str, Any]] = []
+        for s_path, o_path in targets:
+            pp, rr = _plan_and_repack_single_miv(
+                src_miv_path=s_path,
+                out_miv_path=o_path,
+                bf16_path=bf16_path,
+                bf16_src=bf16_src,
+                calib_store=calib_store,
+                metal_fitter=metal_fitter,
+                hc_min_sqnr_db=hc_min_sqnr_db,
+                colocate_moe_gate_up=colocate_moe_gate_up,
+                include_mtp=include_mtp,
+                keep_mtp_hc_q8=keep_mtp_hc_q8,
+                no_hc_quant=no_hc_quant,
+                dry_run=dry_run,
+                chunk_mib=chunk_mib,
+                experts_per_chunk=experts_per_chunk,
+                rehash_passthrough=rehash_passthrough,
+                verify_output=verify_output,
+                t0=t0,
+            )
+            plan_parts.append(pp)
+            if rr is not None:
+                results.append(rr)
 
-        tmp_fd, tmp_miv_name = tempfile.mkstemp(
-            prefix=out_miv_path.name + ".repack.", dir=out_miv_path.parent
-        )
-        os.close(tmp_fd)
-        tmp_miv_path = Path(tmp_miv_name)
+        def _sum_plan(key: str) -> int:
+            return sum(int(p[key]) for p in plan_parts)
 
-        src_fd = os.open(src_miv_path, os.O_RDONLY)
-        new_objects: list[dict[str, Any]] = []
-        binding_format_overrides: dict[int, str] = {}
-        hc_per_matrix: list[dict[str, Any]] = []
-        coloc_pair_reports: list[dict[str, Any]] = []
-        hc_quantized_count = 0
-        hc_kept_q8_count = 0
-        hc_actual_bytes_before = 0
-        hc_actual_bytes_after = 0
-        hc_total_sse = 0.0
-        hc_total_sig_sq = 0.0
-        passthrough_count = 0
+        if dry_run:
+            dry_plan: dict[str, Any] = {
+                "schema": "miv-qwen4-p3-repack-plan-v1",
+                "dry_run": True,
+                "source_miv": str(src_miv_path),
+                "bf16_dir": str(bf16_path) if bf16_path is not None else None,
+                "calib_dir": str(calib_store.calib_dir) if calib_store.calib_dir is not None else None,
+                "calib_files_matched": calib_store.discovered_files,
+                "calib_modules_matched": calib_store.matched_module_count,
+                "encoder_dylib": str(Path(encoder_dylib).expanduser().resolve()) if encoder_dylib else None,
+                "out_dir": str(out_model_dir) if out_model_dir is not None else None,
+                "options": {
+                    "hc_quant": not no_hc_quant,
+                    "hc_min_sqnr_db": float(hc_min_sqnr_db),
+                    "colocate_moe_gate_up": bool(colocate_moe_gate_up),
+                    "include_mtp": bool(include_mtp),
+                    "keep_mtp_hc_q8": bool(keep_mtp_hc_q8),
+                },
+                "source_object_count": _sum_plan("source_object_count"),
+                "p3a_hc_candidates": _sum_plan("p3a_hc_candidates"),
+                "p3a_hc_inject_untouched": _sum_plan("p3a_hc_inject_untouched"),
+                "p3a_hc_kept_q8_mtp": _sum_plan("p3a_hc_kept_q8_mtp"),
+                "p3a_hc_skipped_mtp": _sum_plan("p3a_hc_skipped_mtp"),
+                "p3a_hc_bytes_before": _sum_plan("p3a_hc_bytes_before"),
+                "p3a_hc_bytes_projected_all_mivfp4": _sum_plan("p3a_hc_bytes_projected_all_mivfp4"),
+                "p3a_hc_bytes_projected_saving": _sum_plan("p3a_hc_bytes_projected_saving"),
+                "p3b_moe_colocated_pairs": _sum_plan("p3b_moe_colocated_pairs"),
+                "p3b_moe_skipped_mtp_pairs": _sum_plan("p3b_moe_skipped_mtp_pairs"),
+                "p3b_shared_experts_untouched": _sum_plan("p3b_shared_experts_untouched"),
+                "passthrough_objects": _sum_plan("passthrough_objects"),
+                "elapsed_seconds": round(time.monotonic() - t0, 4),
+            }
+            if has_sibling_mtp:
+                dry_plan["source_mtp_miv"] = str(src_mtp_cand)
+            return dry_plan
 
-        try:
-            with tmp_miv_path.open("w+b") as out_f:
-                out_f.seek(reserved_payload_offset)
-                cursor = 0
-                total_objs = len(src_objects)
+        assert out_miv_path is not None and out_model_dir is not None
+        main_res = results[0]
+        out_summary = main_res["out_summary"]
+        src_manifest = main_res["src_manifest"]
+        merged_features = main_res["merged_features"]
 
-                for idx, obj in enumerate(src_objects):
-                    name = str(obj["name"])
-                    oid = int(obj["id"])
-                    cursor = _align_payload_cursor(out_f, cursor, ma.OBJECT_ALIGNMENT)
-                    obj_begin = cursor
-
-                    if name in hc_candidates:
-                        assert bf16_src is not None
-                        t_name = hc_candidates[name]
-                        use = ma.infer_weight_use(name)
-                        w_f32 = ma._read_raw_float_or_fp8_f32(bf16_src, t_name)
-                        (
-                            codes_u8,
-                            ms_u32,
-                            w_sqnr,
-                            wt_sqnr,
-                            eff_sqnr,
-                            sse_m,
-                            sig_sq_m,
-                            calib_mode,
-                        ) = _encode_hc_matrix_mivfp4_fwht64(
-                            w_f32,
-                            module_name=name,
-                            use=use,
-                            bf16_src=bf16_src,
-                            calib_store=calib_store,
-                            metal_fitter=metal_fitter,
-                        )
-                        del w_f32
-                        bytes_before = int(obj["object_bytes"])
-                        hc_actual_bytes_before += bytes_before
-                        if eff_sqnr < float(hc_min_sqnr_db):
-                            new_obj, cursor = _stream_copy_passthrough_object(
-                                src_fd,
-                                src_payload_offset,
-                                obj,
-                                out_f,
-                                obj_begin,
-                                chunk_bytes=chunk_bytes,
-                                rehash=rehash_passthrough,
-                            )
-                            decision = "kept_q8_guard"
-                            hc_kept_q8_count += 1
-                        else:
-                            new_obj, cursor = _write_mivfp4_2d_object(
-                                out_f, obj, codes_u8, ms_u32, obj_begin
-                            )
-                            binding_format_overrides[oid] = "mivfp4_gauss_g64_s16_v1"
-                            decision = "mivfp4_fwht64"
-                            hc_quantized_count += 1
-                            hc_total_sse += sse_m
-                            hc_total_sig_sq += sig_sq_m
-                        del codes_u8, ms_u32
-                        bytes_after = int(new_obj["object_bytes"])
-                        hc_actual_bytes_after += bytes_after
-                        hc_per_matrix.append(
-                            {
-                                "name": name,
-                                "use": use,
-                                "component": ma.classify_component_name(name),
-                                "shape": [int(d) for d in obj["shape"]],
-                                "decision": decision,
-                                "weight_sqnr_db": None if math.isinf(w_sqnr) else round(w_sqnr, 3),
-                                "weighted_sqnr_db": None if math.isinf(wt_sqnr) else round(wt_sqnr, 3),
-                                "effective_sqnr_db": None if math.isinf(eff_sqnr) else round(eff_sqnr, 3),
-                                "bytes_before": bytes_before,
-                                "bytes_after": bytes_after,
-                                "calib_mode": calib_mode,
-                            }
-                        )
-                        new_objects.append(new_obj)
-                    elif name in coloc_gate_to_up:
-                        up_obj = coloc_gate_to_up[name]
-                        new_obj, cursor = _stream_colocate_moe_gate_up(
-                            src_fd,
-                            src_payload_offset,
-                            obj,
-                            up_obj,
-                            out_f,
-                            obj_begin,
-                            experts_per_chunk=experts_per_chunk,
-                        )
-                        coloc_pair_reports.append(
-                            {
-                                "gate": name,
-                                "up": str(up_obj["name"]),
-                                "component": ma.classify_component_name(name),
-                                "shape": [int(d) for d in obj["shape"]],
-                                "colocated_codes_bytes": int(new_obj["planes"][0]["bytes"]),
-                                "colocated_ms_bytes": int(new_obj["planes"][1]["bytes"]),
-                            }
-                        )
-                        new_objects.append(new_obj)
-                        gc.collect()
-                    elif name in coloc_up_to_gate:
-                        new_obj, cursor = _write_colocated_alias_object(
-                            out_f, obj, coloc_up_to_gate[name], obj_begin
-                        )
-                        new_objects.append(new_obj)
-                    else:
-                        new_obj, cursor = _stream_copy_passthrough_object(
-                            src_fd,
-                            src_payload_offset,
-                            obj,
-                            out_f,
-                            obj_begin,
-                            chunk_bytes=chunk_bytes,
-                            rehash=rehash_passthrough,
-                        )
-                        passthrough_count += 1
-                        new_objects.append(new_obj)
-
-                    if (idx + 1) % 200 == 0 or (idx + 1) == total_objs:
-                        elapsed_so_far = time.monotonic() - t0
-                        print(
-                            f"[repack_qwen4_p3] {idx + 1}/{total_objs} objects "
-                            f"({cursor / float(1 << 30):.2f} GiB written, {elapsed_so_far:.1f}s)",
-                            file=sys.stderr,
-                            flush=True,
-                        )
-
-                payload_bytes = cursor
-
-                # Update bindings (format changes for quantized HC objects only)
-                new_bindings: list[dict[str, Any]] = []
-                for b in src_manifest["bindings"]:
-                    b_oid = int(b["object_id"])
-                    if b_oid in binding_format_overrides:
-                        new_bindings.append({**b, "format": binding_format_overrides[b_oid]})
-                    else:
-                        new_bindings.append(dict(b))
-
-                flags, computed_features = ma._compute_v2_flags_and_features(
-                    new_objects, fwht64_o_proj=False
-                )
-                merged_features = dict(src_manifest.get("format_features", {}))
-                merged_features.update(computed_features)
-                if hc_quantized_count > 0:
-                    merged_features["qwen4_hc_quant"] = "mivfp4_fwht64"
-                if coloc_pair_reports:
-                    merged_features["colocated_moe_gate_up"] = True
-
-                new_manifest: dict[str, Any] = {
-                    "schema": str(src_manifest["schema"]),
-                    "container_version": ma.VERSION_V2,
-                    "model": dict(src_manifest["model"]),
-                    "converter": dict(src_manifest["converter"]),
-                    "format_registry": ma._format_registry_for_objects(new_objects),
-                    "format_features": merged_features,
-                    "objects": new_objects,
-                    "views": [],
-                    "bindings": new_bindings,
-                    "payload_bytes": payload_bytes,
-                }
-                manifest_raw = ma.canonical_json(new_manifest)
-                manifest_sha256 = hashlib.sha256(manifest_raw).hexdigest()
-                manifest_crc = ma.crc32(manifest_raw)
-                needs_fallback_rewrite = (
-                    ma.HEADER_BYTES + len(manifest_raw) > reserved_payload_offset
-                )
-                if not needs_fallback_rewrite:
-                    hdr_pre = ma.HEADER_STRUCT.pack(
-                        src_magic,
-                        ma.VERSION_V2,
-                        ma.HEADER_BYTES,
-                        ma.HEADER_BYTES,
-                        len(manifest_raw),
-                        reserved_payload_offset,
-                        payload_bytes,
-                        len(new_objects),
-                        manifest_crc,
-                        0,
-                        flags,
-                    )
-                    hdr_crc = ma.crc32(hdr_pre[:56])
-                    header = ma.HEADER_STRUCT.pack(
-                        src_magic,
-                        ma.VERSION_V2,
-                        ma.HEADER_BYTES,
-                        ma.HEADER_BYTES,
-                        len(manifest_raw),
-                        reserved_payload_offset,
-                        payload_bytes,
-                        len(new_objects),
-                        manifest_crc,
-                        hdr_crc,
-                        flags,
-                    )
-                    out_f.seek(0)
-                    out_f.write(header)
-                    out_f.write(manifest_raw)
-                    _write_zeros(
-                        out_f, reserved_payload_offset - ma.HEADER_BYTES - len(manifest_raw)
-                    )
-                out_f.flush()
-                os.fsync(out_f.fileno())
-
-            if needs_fallback_rewrite:
-                final_payload_offset = ma.align_up(
-                    ma.HEADER_BYTES + len(manifest_raw), ma.PAYLOAD_ALIGNMENT
-                )
-                fb_fd, fb_name = tempfile.mkstemp(
-                    prefix=out_miv_path.name + ".fb.", dir=out_miv_path.parent
-                )
-                os.close(fb_fd)
-                fb_path = Path(fb_name)
-                try:
-                    hdr_pre = ma.HEADER_STRUCT.pack(
-                        src_magic,
-                        ma.VERSION_V2,
-                        ma.HEADER_BYTES,
-                        ma.HEADER_BYTES,
-                        len(manifest_raw),
-                        final_payload_offset,
-                        payload_bytes,
-                        len(new_objects),
-                        manifest_crc,
-                        0,
-                        flags,
-                    )
-                    hdr_crc = ma.crc32(hdr_pre[:56])
-                    header = ma.HEADER_STRUCT.pack(
-                        src_magic,
-                        ma.VERSION_V2,
-                        ma.HEADER_BYTES,
-                        ma.HEADER_BYTES,
-                        len(manifest_raw),
-                        final_payload_offset,
-                        payload_bytes,
-                        len(new_objects),
-                        manifest_crc,
-                        hdr_crc,
-                        flags,
-                    )
-                    with fb_path.open("wb") as fb_f, tmp_miv_path.open("rb") as old_f:
-                        fb_f.write(header)
-                        fb_f.write(manifest_raw)
-                        _write_zeros(
-                            fb_f, final_payload_offset - ma.HEADER_BYTES - len(manifest_raw)
-                        )
-                        old_f.seek(reserved_payload_offset)
-                        rem = payload_bytes
-                        while rem > 0:
-                            blk = old_f.read(min(rem, chunk_bytes))
-                            if not blk:
-                                raise IOError("truncated payload during fallback copy")
-                            fb_f.write(blk)
-                            rem -= len(blk)
-                        fb_f.flush()
-                        os.fsync(fb_f.fileno())
-                    os.replace(fb_path, out_miv_path)
-                    reserved_payload_offset = final_payload_offset
-                finally:
-                    if fb_path.exists():
-                        fb_path.unlink()
-                if tmp_miv_path.exists():
-                    tmp_miv_path.unlink()
-            else:
-                os.replace(tmp_miv_path, out_miv_path)
-        finally:
-            os.close(src_fd)
-            if tmp_miv_path.exists():
-                tmp_miv_path.unlink()
-
-        # Structural container + manifest + CRC32 validation (plus optional full payload verify)
-        out_summary, _ = ma.read_artifact(out_miv_path, verify_payload=bool(verify_output))
-
-        # Accounting & SQNR summary
-        quantized_objs = [o for o in new_objects if not str(o["format"]).startswith("direct_")]
-        quant_storage_bytes = sum(int(o["object_bytes"]) for o in quantized_objs)
-        quant_logical_weights = sum(ma.product(o["shape"]) for o in quantized_objs)
+        quant_storage_bytes = sum(int(r["quantized_storage_bytes"]) for r in results)
+        quant_logical_weights = sum(int(r["quantized_logical_weights"]) for r in results)
         eff_bpw = (
             8.0 * quant_storage_bytes / float(quant_logical_weights)
             if quant_logical_weights > 0
@@ -1421,7 +1549,24 @@ def repack_qwen4_p3(
                 out_model_dir,
                 effective_bpw=eff_bpw,
                 tier_label=tier_label,
+                has_mtp_artifact=(out_mtp_path is not None),
             )
+
+        hc_per_matrix: list[dict[str, Any]] = []
+        coloc_pair_reports: list[dict[str, Any]] = []
+        fmt_counter: Counter[str] = Counter()
+        lay_counter: Counter[str] = Counter()
+        for r in results:
+            hc_per_matrix.extend(r["hc_per_matrix"])
+            coloc_pair_reports.extend(r["coloc_pair_reports"])
+            fmt_counter.update(r["format_counts"])
+            lay_counter.update(r["layout_counts"])
+
+        hc_quantized_count = sum(int(r["hc_quantized_count"]) for r in results)
+        hc_actual_bytes_before = sum(int(r["hc_actual_bytes_before"]) for r in results)
+        hc_actual_bytes_after = sum(int(r["hc_actual_bytes_after"]) for r in results)
+        hc_total_sse = sum(float(r["hc_total_sse"]) for r in results)
+        hc_total_sig_sq = sum(float(r["hc_total_sig_sq"]) for r in results)
 
         quantized_sqnrs = [
             float(m["effective_sqnr_db"])
@@ -1433,7 +1578,11 @@ def repack_qwen4_p3(
             for m in hc_per_matrix
             if m["effective_sqnr_db"] is not None
         ]
-        agg_hc_sqnr = _sqnr_db_from_sums(hc_total_sig_sq, hc_total_sse) if hc_quantized_count > 0 else None
+        agg_hc_sqnr = (
+            _sqnr_db_from_sums(hc_total_sig_sq, hc_total_sse)
+            if hc_quantized_count > 0
+            else None
+        )
         calib_modes_hist = dict(sorted(Counter(m["calib_mode"] for m in hc_per_matrix).items()))
 
         report: dict[str, Any] = {
@@ -1452,27 +1601,25 @@ def repack_qwen4_p3(
                 "keep_mtp_hc_q8": bool(keep_mtp_hc_q8),
             },
             "artifact_bytes": int(out_summary["artifact_bytes"]),
-            "manifest_crc32": f"{manifest_crc:08x}",
-            "manifest_sha256": manifest_sha256,
+            "manifest_crc32": f"{main_res['manifest_crc']:08x}",
+            "manifest_sha256": main_res["manifest_sha256"],
             "payload_offset": int(out_summary["payload_offset"]),
             "payload_bytes": int(out_summary["payload_bytes"]),
-            "object_count": len(new_objects),
-            "binding_count": len(new_bindings),
+            "object_count": sum(int(r["object_count"]) for r in results),
+            "binding_count": sum(int(r["binding_count"]) for r in results),
             "effective_bpw": round(eff_bpw, 4),
             "quantized_logical_weights": quant_logical_weights,
             "quantized_storage_bytes": quant_storage_bytes,
-            "format_counts": dict(sorted(Counter(str(o["format"]) for o in new_objects).items())),
-            "layout_counts": dict(sorted(Counter(str(o["layout"]) for o in new_objects).items())),
-            "fwht64_rotated_objects": sum(
-                1 for o in new_objects if o.get("input_transform") == "fwht64"
-            ),
+            "format_counts": dict(sorted(fmt_counter.items())),
+            "layout_counts": dict(sorted(lay_counter.items())),
+            "fwht64_rotated_objects": sum(int(r["fwht64_rotated_objects"]) for r in results),
             "p3a_hc": {
-                "total_candidates": len(hc_candidates),
+                "total_candidates": sum(int(r["hc_candidates_count"]) for r in results),
                 "quantized_mivfp4_count": hc_quantized_count,
-                "kept_q8_guard_count": hc_kept_q8_count,
-                "kept_q8_inject_count": len(hc_inject_kept),
-                "kept_q8_mtp_count": len(hc_skipped_mtp),
-                "skipped_mtp_count": len(hc_skipped_mtp),
+                "kept_q8_guard_count": sum(int(r["hc_kept_q8_count"]) for r in results),
+                "kept_q8_inject_count": sum(int(r["hc_inject_kept_count"]) for r in results),
+                "kept_q8_mtp_count": sum(int(r["hc_skipped_mtp_count"]) for r in results),
+                "skipped_mtp_count": sum(int(r["hc_skipped_mtp_count"]) for r in results),
                 "hc_min_sqnr_db": float(hc_min_sqnr_db),
                 "mean_quantized_sqnr_db": (
                     round(sum(quantized_sqnrs) / len(quantized_sqnrs), 3)
@@ -1494,15 +1641,20 @@ def repack_qwen4_p3(
             },
             "p3b_moe": {
                 "colocated_pairs_count": len(coloc_pair_reports),
-                "skipped_mtp_pairs_count": len(coloc_skipped_mtp),
-                "shared_experts_untouched_count": len(shared_expert_untouched),
+                "skipped_mtp_pairs_count": sum(int(r["coloc_skipped_mtp_count"]) for r in results),
+                "shared_experts_untouched_count": sum(
+                    int(r["shared_expert_untouched_count"]) for r in results
+                ),
                 "pairs": coloc_pair_reports,
             },
-            "passthrough_objects_count": passthrough_count,
+            "passthrough_objects_count": sum(int(r["passthrough_count"]) for r in results),
             "copied_sidecars": copied_sidecars,
             "payload_verified": bool(verify_output),
             "elapsed_seconds": round(time.monotonic() - t0, 4),
         }
+        if has_sibling_mtp:
+            report["source_mtp_miv"] = str(src_mtp_cand)
+            report["mtp_artifact"] = str(out_mtp_path)
         if src_quant_report is not None:
             report["source_aggregate_sqnr_db"] = src_quant_report.get("aggregate_sqnr_db")
             report["source_effective_bpw"] = src_quant_report.get("effective_bpw")

@@ -1431,7 +1431,7 @@ void test_task1_mixed_mxfp4_affine8_accuracy(
 
   // Run QwenForward across T=32 (prefill), T=4 (small-T), and T=1 (decode) vs exact FP32 reference!
   QwenForward fwd(ctx, weights, catalog, fx.config, 1024U, metallib_dir, {},
-                  false, true, false, std::nullopt, false, false, std::nullopt,
+                  false, true, std::nullopt, false, false, std::nullopt,
                   LinearNumericPolicy::RowExactPortableV1,
                   SamplingContract::PositionCoupledV1,
                   AttentionNumericPolicy::RowExactV1, true);
@@ -1830,18 +1830,18 @@ void test_merge_and_bypass_exact_parity(
 
   // Also run base unadapted model to confirm LoRA strongly changes logits!
   QwenForward fwd_base(ctx, weights, catalog, fx.config, 1024U, metallib_dir,
-                       {}, false, false, false, std::nullopt, false, false,
+                       {}, false, false, std::nullopt, false, false,
                        std::nullopt, LinearNumericPolicy::RowExactPortableV1,
                        SamplingContract::PositionCoupledV1,
                        AttentionNumericPolicy::RowExactV1, true);
   QwenForward fwd_merge(ctx, weights, catalog, fx.config, 1024U, metallib_dir,
-                        {}, false, false, false, std::nullopt, false, false,
+                        {}, false, false, std::nullopt, false, false,
                         std::nullopt, LinearNumericPolicy::RowExactPortableV1,
                         SamplingContract::PositionCoupledV1,
                         AttentionNumericPolicy::RowExactV1, true, "bf16",
                         nullptr, false, 0U, merged_rt, nullptr);
   QwenForward fwd_bypass(ctx, weights, catalog, fx.config, 1024U, metallib_dir,
-                         {}, false, false, false, std::nullopt, false, false,
+                         {}, false, false, std::nullopt, false, false,
                          std::nullopt, LinearNumericPolicy::RowExactPortableV1,
                          SamplingContract::PositionCoupledV1,
                          AttentionNumericPolicy::RowExactV1, true, "bf16",
@@ -1954,14 +1954,14 @@ void test_merge_and_bypass_exact_parity(
     auto b_oq = detail::lora_rt::build_bypass_lora_runtime(
         ctx, weights_oq, cat_oq, loaded);
     QwenForward fm_oq(ctx, weights_oq, cat_oq, fx_oq.config, 1024U,
-                      metallib_dir, {}, false, false, false, std::nullopt,
+                      metallib_dir, {}, false, false, std::nullopt,
                       false, false, std::nullopt,
                       LinearNumericPolicy::RowExactPortableV1,
                       SamplingContract::PositionCoupledV1,
                       AttentionNumericPolicy::RowExactV1, true, "bf16", nullptr,
                       false, 0U, m_oq, nullptr);
     QwenForward fb_oq(ctx, weights_oq, cat_oq, fx_oq.config, 1024U,
-                      metallib_dir, {}, false, false, false, std::nullopt,
+                      metallib_dir, {}, false, false, std::nullopt,
                       false, false, std::nullopt,
                       LinearNumericPolicy::RowExactPortableV1,
                       SamplingContract::PositionCoupledV1,
@@ -2464,8 +2464,7 @@ void test_spinquant_awq_rotation_basis_external_lora_parity(
   auto run_logits = [&](const MaterializedModel &w, const QwenLayerCatalog &cat,
                         std::shared_ptr<QwenMergedLoraOverrides> merged,
                         std::shared_ptr<QwenBypassLoraRuntime> bypass) {
-    QwenForward fwd(ctx, w, cat, cfg, 256U, metallib_dir, {}, false, false,
-                    false, std::nullopt, false, false, std::nullopt,
+    QwenForward fwd(ctx, w, cat, cfg, 256U, metallib_dir, {}, false, false, std::nullopt, false, false, std::nullopt,
                     LinearNumericPolicy::RowExactPortableV1,
                     SamplingContract::PositionCoupledV1,
                     AttentionNumericPolicy::RowExactV1, true, "bf16", nullptr,
@@ -2600,7 +2599,7 @@ void run_verify_e2e_cli(const std::filesystem::path &metallib_dir,
   auto run_fwd = [&](std::shared_ptr<QwenMergedLoraOverrides> merged,
                      std::shared_ptr<QwenBypassLoraRuntime> bypass) {
     QwenForward fwd(ctx, weights, cat, cfg, 256U, metallib_dir, {}, false,
-                    false, false, std::nullopt, false, false, std::nullopt,
+                    false, std::nullopt, false, false, std::nullopt,
                     LinearNumericPolicy::RowExactPortableV1,
                     SamplingContract::PositionCoupledV1,
                     AttentionNumericPolicy::RowExactV1, true, "bf16", nullptr,

@@ -140,6 +140,7 @@ struct SpecControllerConfig {
   bool draft_is_mivfp4 = false;
   // [MODEL:Qwen3.8-Flash-Next] Distinguishes DFlash2 from embedded 1L MTP.
   bool draft_is_dflash2 = false;
+  bool draft_narrow_vocab = false;
   // [MODEL:DeepSeek-V4.1] DSpark 3L MTP dynamic K in {3, 4, 5}.
   bool is_deepseek_v41_dspark = false;
   // [MODEL:DeepSeek-V4.1] S6-B deterministic ConfidenceCut threshold.
@@ -468,7 +469,10 @@ public:
         // (1.47 ms @ K=1 .. 1.65 ms @ K=7), select+commit ~0.08 ms.
         ema_ar_base_ms_ = is_qwen4_35b_a3b() ? 5.15 : 5.85;
         ema_draft_base_ms_ =
-            is_qwen4_35b_a3b() ? (cfg_.draft_is_q8 ? 1.44 : 1.74) : 1.65;
+            is_qwen4_35b_a3b()
+                ? ((cfg_.draft_is_q8 ? 1.44 : 1.74) -
+                   (cfg_.draft_narrow_vocab ? 0.18 : 0.0))
+                : 1.65;
         ema_draft_tok_ms_ = is_qwen4_35b_a3b() ? 0.030 : 0.02;
         ema_commit_ms_ = is_qwen4_35b_a3b() ? 0.08 : 0.20;
       } else if (is_qwen38_flash_next_dflash2()) {
@@ -549,6 +553,70 @@ public:
   }
   [[nodiscard]] double ema_draft_base_ms() const noexcept {
     return ema_draft_base_ms_;
+  }
+
+  // [MODEL:Qwen4-35B-A3B] Stage 5B (WI-D4): Decide whether skipping DFlash2
+  // draft scoring for a deterministic forced chain of length `forced_len` beats
+  // running a full-width DFlash2 speculative round on expected goodput.
+  [[nodiscard]] bool should_skip_draft_for_forced_chain(
+      const SpecSlotQuery &query, std::uint32_t forced_len,
+      bool is_thinking_budget) const noexcept {
+    if (forced_len < 2U) {
+      return false;
+    }
+    if (is_thinking_budget) {
+      return true;
+    }
+    if (const char *env = std::getenv("OMLX_M5_Q4_S10_GRAMMAR_SKIP_MIN_M");
+        env != nullptr && env[0] != '\0') {
+      std::uint32_t parsed = 0U;
+      const std::string_view raw(env);
+      const auto [end, err] =
+          std::from_chars(raw.data(), raw.data() + raw.size(), parsed);
+      if (err == std::errc{} && end == raw.data() + raw.size() &&
+          parsed >= 2U) {
+        return forced_len >= parsed;
+      }
+    }
+    if (cfg_.hidden_size < 512U) {
+      return true;
+    }
+    const auto &st = slots_[std::min(query.slot, slots_.size() - 1U)];
+    const std::uint32_t limit =
+        std::min<std::uint32_t>(query.max_k, std::uint32_t(kMaxDepth));
+    const std::uint32_t ref_k =
+        std::min<std::uint32_t>(limit, st.last_b1_k > 0U ? st.last_b1_k : limit);
+    if (ref_k == 0U || forced_len >= ref_k) {
+      return true;
+    }
+    const std::uint32_t w = forced_len + 1U;
+    const std::uint32_t skip_eff_m =
+        (forced_len == 6U && is_qwen4_35b_a3b()) ? 8U : w;
+    const double kv_unit_ms =
+        (double(cfg_.full_attn_layers) / 16.0) * kv_unit_base_ms_;
+    const double row_tiles = double((w + 15U) / 16U);
+    const std::uint32_t eff_ctx =
+        (cfg_.qsa_kv_budget > 0U)
+            ? std::min(query.context_tokens, cfg_.qsa_kv_budget)
+            : query.context_tokens;
+    const double skip_kv_ms =
+        (double(eff_ctx) / 1024.0) * kv_unit_ms * row_tiles;
+    const double skip_ms = std::max(
+        0.05, ema_ar_base_ms_ * verify_cost_multiplier(skip_eff_m, 1U) +
+                  skip_kv_ms + ema_commit_ms_);
+    const double skip_goodput = double(w) / skip_ms;
+
+    const std::array<SpecSlotQuery, 1> q_one{query};
+    const std::array<std::uint32_t, 1> k_one{ref_k};
+    const double dflash_ms = predict_batch_ms(q_one, k_one);
+    double dflash_exp = std::max(expected_tokens(query.slot, ref_k),
+                                 expected_tokens_smooth(query.slot, ref_k));
+    if (st.observed_rounds < cfg_.warmup_rounds && query.temperature >= 0.0F &&
+        query.temperature <= 0.25F) {
+      dflash_exp = std::max(dflash_exp, std::min(double(ref_k + 1U), 5.8));
+    }
+    const double dflash_goodput = dflash_exp / dflash_ms;
+    return skip_goodput >= dflash_goodput * 1.03;
   }
 
   void reset_slot(std::size_t slot_idx, float temperature = -1.0F) {
@@ -813,7 +881,7 @@ public:
     // which pads M=7 -> M=8).
     // [MODEL:Qwen3.8-Flash-Next] Stage 4 WI4.2 B=1 DFlash2 dynamic K in {3, 4, 5, 7}.
     if (cfg_.mode == SpecSearchMode::Auto && !small_fixture && dynamic_b1 &&
-        cfg_.gpu_cores >= 64U && queries.size() == 1U) {
+        cfg_.gpu_cores >= 16U && queries.size() == 1U) {
       const auto &q = queries[0];
       const std::uint32_t limit =
           std::min<std::uint32_t>(q.max_k, std::uint32_t(kMaxDepth));
@@ -982,7 +1050,7 @@ public:
     // [MODEL:Qwen3.8-27B] Stage 6 WI6.1b-dyn: B=1 dynamic draft depth
     // K in {7, 11, 15} (verify buckets M in {8, 12, 16}) when limit > 7.
     if (cfg_.mode == SpecSearchMode::Auto && !small_fixture &&
-        is_qwen38_27b_dense_dflash2_dyn() && cfg_.gpu_cores >= 64U &&
+        is_qwen38_27b_dense_dflash2_dyn() && cfg_.gpu_cores >= 16U &&
         queries.size() == 1U && queries[0].max_k > 7U) {
       const auto &q = queries[0];
       const std::uint32_t limit = std::min<std::uint32_t>(
@@ -1123,10 +1191,14 @@ public:
       }
     }
     const std::size_t qwen4_ultra_max_bounded_slots =
-        qwen4_35b_a3b ? 8U : 4U;
+        (cfg_.gpu_cores >= 64U)
+            ? (qwen4_35b_a3b ? 8U : 4U)
+            : ((cfg_.gpu_cores >= 28U)
+                   ? (qwen4_35b_a3b ? 4U : 2U)
+                   : 2U);
     const bool auto_qwen4_ultra_bounded =
         (cfg_.mode == SpecSearchMode::Auto && !small_fixture &&
-         (is_qwen4_35b || qwen38_flash_dflash2) && cfg_.gpu_cores >= 64u &&
+         (is_qwen4_35b || qwen38_flash_dflash2) && cfg_.gpu_cores >= 16U &&
          queries.size() <= qwen4_ultra_max_bounded_slots &&
          !qwen4_all_adversarial);
     if (cfg_.mode == SpecSearchMode::Off ||
@@ -1146,14 +1218,23 @@ public:
             std::min<std::uint32_t>(queries[i].max_k, dense_k_cap);
         if (auto_qwen4_ultra_bounded && qwen4_35b_a3b &&
             queries.size() >= 5U) {
-          // [MODEL:Qwen4-35B-A3B] At B=5..8 on M5 Ultra, cap per-slot verify K<=4
+          // [MODEL:Qwen4-35B-A3B] At B=5..7 on M5 Ultra, cap per-slot verify K<=4
           // (M<=40..48 Skinny NAX RF<=6) within max_batch_verify_tokens share.
+          // At B=8, K=4 yields total_m=40 > 32, falling off fused t<=32
+          // hc_nax_bm32 and concat4 kernels; cap B>=8 at K<=3 (total_m=32).
           const std::uint32_t share_cap =
               (cfg_.max_batch_verify_tokens > queries.size())
                   ? std::uint32_t(
                         (cfg_.max_batch_verify_tokens / queries.size()) - 1U)
                   : 0U;
-          limit = std::min<std::uint32_t>({limit, share_cap, 4U});
+          std::uint32_t b5_8_cap = 4U;
+          if (queries.size() >= 8U && ![]() noexcept {
+                const char *v = std::getenv("OMLX_M5_DISABLE_Q4_B8_K3_CAP");
+                return v != nullptr && std::string_view(v) == "1";
+              }()) {
+            b5_8_cap = 3U;
+          }
+          limit = std::min<std::uint32_t>({limit, share_cap, b5_8_cap});
         } else if (auto_qwen4_ultra_bounded && qwen4_35b_a3b &&
                    !q4_s9_spec_policy_disabled() && queries.size() == 4U &&
                    queries[i].context_tokens >= 4096U) {
@@ -1168,6 +1249,25 @@ public:
           const std::uint32_t b4_cap =
               (queries[i].temperature >= 0.50F) ? 3U : 4U;
           limit = std::min<std::uint32_t>({limit, share_cap, b4_cap});
+        } else if (auto_qwen4_ultra_bounded && qwen4_35b_a3b &&
+                   cfg_.gpu_cores < 64U && queries.size() >= 2U) {
+          // Tier BM=8 / BM=16 verify caps on M5 Max (32c/40c) and M5 Pro (16c/20c).
+          const std::uint32_t share_cap =
+              (cfg_.max_batch_verify_tokens > queries.size())
+                  ? std::uint32_t(
+                        (cfg_.max_batch_verify_tokens / queries.size()) - 1U)
+                  : 0U;
+          std::uint32_t tier_cap = 3U;
+          if (cfg_.gpu_cores >= 28U) {
+            if (queries.size() == 2U) {
+              tier_cap = 5U;
+            } else if (queries.size() == 3U) {
+              tier_cap = 4U;
+            } else {
+              tier_cap = (queries[i].temperature >= 0.50F) ? 3U : 4U;
+            }
+          }
+          limit = std::min<std::uint32_t>({limit, share_cap, tier_cap});
         } else if (auto_qwen4_ultra_bounded && qwen38_flash_dflash2 &&
                    queries.size() >= 2U) {
           // [MODEL:Qwen3.8-Flash-Next] Stage 4 empirical BM8/BM16 caps:

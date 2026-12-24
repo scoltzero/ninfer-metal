@@ -791,6 +791,30 @@ ChatTemplate ChatTemplate::load(const std::filesystem::path &model_dir,
           metadata.generation_sampling_defaults["top_k"] = v;
         }
       }
+      if (generation_config->contains("repetition_penalty") &&
+          generation_config->at("repetition_penalty").is_number()) {
+        const double v =
+            generation_config->at("repetition_penalty").get<double>();
+        if (std::isfinite(v) && v > 0.0 && v != 1.0) {
+          metadata.generation_sampling_defaults["repetition_penalty"] = v;
+        }
+      }
+      if (generation_config->contains("presence_penalty") &&
+          generation_config->at("presence_penalty").is_number()) {
+        const double v =
+            generation_config->at("presence_penalty").get<double>();
+        if (std::isfinite(v) && v != 0.0) {
+          metadata.generation_sampling_defaults["presence_penalty"] = v;
+        }
+      }
+      if (generation_config->contains("frequency_penalty") &&
+          generation_config->at("frequency_penalty").is_number()) {
+        const double v =
+            generation_config->at("frequency_penalty").get<double>();
+        if (std::isfinite(v) && v != 0.0) {
+          metadata.generation_sampling_defaults["frequency_penalty"] = v;
+        }
+      }
     }
   }
 

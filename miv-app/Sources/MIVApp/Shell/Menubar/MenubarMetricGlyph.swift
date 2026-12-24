@@ -15,8 +15,35 @@ enum MenubarMetricGlyph {
     /// Worst-case value string that reserves the value column, keeping the
     /// status item at a constant width while readings fluctuate.
     static let valueTemplate = "9999tk/s"
+    static let networkValueTemplate = "99.9MB/s"
 
     private static let rowLabels = ("P:", "T:")
+
+    /// Compact network speed for the menubar glyph ("0B/s", "12.4KB/s", "98.6MB/s", "1.2GB/s").
+    /// nil / non-finite → "–".
+    static func formatNetworkSpeed(_ bytesPerSec: Double?) -> String {
+        guard let bytesPerSec, bytesPerSec.isFinite else {
+            return "–"
+        }
+        let clamped = max(0, bytesPerSec)
+        let kb = clamped / 1024
+        let mb = kb / 1024
+        let gb = mb / 1024
+        if gb >= 1 {
+            return gb >= 100 ? "\(Int(gb.rounded()))GB/s" : String(format: "%.1fGB/s", gb)
+        }
+        if mb >= 1 {
+            return mb >= 100 ? "\(Int(mb.rounded()))MB/s" : String(format: "%.1fMB/s", mb)
+        }
+        if kb >= 1 {
+            return kb >= 100 ? "\(Int(kb.rounded()))KB/s" : String(format: "%.1fKB/s", kb)
+        }
+        return "\(Int(clamped.rounded()))B/s"
+    }
+
+    static func networkSignature(upValue: String, downValue: String, darkMenubar: Bool) -> String {
+        "NET|\(upValue)|\(downValue)|\(darkMenubar ? "dark" : "light")"
+    }
 
     /// nil / non-finite → "–" (unknown, distinct from an idle 0). Values are
     /// shown as whole tok/s, compacting to "12.3ktk/s" from 10k upward so
@@ -79,12 +106,48 @@ enum MenubarMetricGlyph {
         return TagColumn(characters: characters, attributes: attributes, width: width)
     }
 
-    // MARK: - Two-line readout (LIV / AVG / ALL)
+    // MARK: - Two-line readout (LIV / AVG / ALL / NET)
 
     static func image(
         tag: String,
         promptValue: String,
         generationValue: String,
+        darkMenubar: Bool
+    ) -> NSImage {
+        twoLineImage(
+            tag: tag,
+            topLabel: rowLabels.0,
+            bottomLabel: rowLabels.1,
+            topValue: promptValue,
+            bottomValue: generationValue,
+            valueTemplate: valueTemplate,
+            darkMenubar: darkMenubar
+        )
+    }
+
+    static func networkImage(
+        upValue: String,
+        downValue: String,
+        darkMenubar: Bool
+    ) -> NSImage {
+        twoLineImage(
+            tag: "NET",
+            topLabel: "↑",
+            bottomLabel: "↓",
+            topValue: upValue,
+            bottomValue: downValue,
+            valueTemplate: networkValueTemplate,
+            darkMenubar: darkMenubar
+        )
+    }
+
+    private static func twoLineImage(
+        tag: String,
+        topLabel: String,
+        bottomLabel: String,
+        topValue: String,
+        bottomValue: String,
+        valueTemplate: String,
         darkMenubar: Bool
     ) -> NSImage {
         let ink: NSColor = darkMenubar ? .white : .black
@@ -99,12 +162,12 @@ enum MenubarMetricGlyph {
             .foregroundColor: ink.withAlphaComponent(0.95),
         ]
 
-        let labels = (rowLabels.0 as NSString, rowLabels.1 as NSString)
+        let labels = (topLabel as NSString, bottomLabel as NSString)
         let labelWidth = ceil(max(
             labels.0.size(withAttributes: labelAttributes).width,
             labels.1.size(withAttributes: labelAttributes).width
         ))
-        let values = (promptValue as NSString, generationValue as NSString)
+        let values = (topValue as NSString, bottomValue as NSString)
         let valueWidth = ceil(
             [valueTemplate as NSString, values.0, values.1]
                 .map { $0.size(withAttributes: valueAttributes).width }

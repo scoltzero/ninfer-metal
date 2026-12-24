@@ -183,7 +183,12 @@ select_gdn_stage2_schedule(U32 value_heads, U32 gpu_cores = 80U,
       const U32 slots_5x = cores * 5U;
       const U32 tasks8 = value_heads * 8U;
       const U32 tasks10 = value_heads * 10U;
-      if (tasks8 <= slots_5x) {
+      if (use_qwen4_hilo && value_heads == 32U) {
+        // [MODEL:Qwen4-35B-A3B] Exact dv=16 slicing (K_dv=8, 256 tasks) beats
+        // uneven K_dv=10 (13/12 split, +25% redundant Q/K/ctrl loads) across
+        // all Apple10 SKUs (80c/64c/40c/20c).
+        sched.slices_per_head = 8U;
+      } else if (tasks8 <= slots_5x) {
         // Single-wave priority (preserves 100% identical behavior on 64c & 80c Ultra):
         if ((tasks8 % cores) == 0U) {
           sched.slices_per_head = 8U;
@@ -459,6 +464,24 @@ gdn_verify_t8_mega_kernel_name(U32 slices, bool qwen4_l2, bool sigmoid_gate,
   std::string fn =
       qwen4_l2 ? "omlx_m5_qwen4_gdn_verify_t8_" : "omlx_m5_gdn_verify_t8_";
   fn += (slices == 8U) ? "s8_mega" : "s4_mega";
+  if (qwen4_l2 && !sigmoid_gate) {
+    fn += "_silu";
+  }
+  if (out_f16) {
+    fn += "_f16";
+  }
+  if (state_fp16) {
+    fn += "_f16state";
+  }
+  return fn;
+}
+
+[[nodiscard]] inline std::string
+gdn_verify_t16_mega_kernel_name(bool qwen4_l2, bool sigmoid_gate, bool out_f16,
+                                bool state_fp16) {
+  std::string fn =
+      qwen4_l2 ? "omlx_m5_qwen4_gdn_verify_t16_s8_mega"
+               : "omlx_m5_gdn_verify_t16_s8_mega";
   if (qwen4_l2 && !sigmoid_gate) {
     fn += "_silu";
   }

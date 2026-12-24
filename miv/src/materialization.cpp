@@ -214,13 +214,18 @@ ModelComponent classify_model_component(std::string_view name) {
 }
 
 bool resolve_auto_ple_residency(const AutoPleResidencyInputs &in) noexcept {
+  const char *promote_env = std::getenv("OMLX_M5_PLE_AUTO_PROMOTE_RESIDENT");
+  const bool allow_auto_promote =
+      promote_env != nullptr &&
+      (std::string_view(promote_env) == "1" ||
+       std::string_view(promote_env) == "true");
+  if (!allow_auto_promote) {
+    return false;
+  }
   if (in.ple_table_bytes == 0ULL) {
     return false;
   }
   if (in.peer_model_count > 0U) {
-    return false;
-  }
-  if (in.max_context > 262144U) {
     return false;
   }
   const std::uint64_t budget_bytes =

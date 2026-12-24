@@ -49,9 +49,7 @@ std::string execution_kernel_bundle_digest(const std::filesystem::path &director
   if (files.empty()) throw std::invalid_argument("execution kernel bundle has no metallibs");
   return execution_identity_digest(files);
 }
-std::string execution_artifact_digest(const ArtifactModel &artifact) {
-  if (!artifact.summary().payload_verified)
-    throw std::invalid_argument("execution artifact identity requires verified payload");
+std::string execution_artifact_manifest_digest(const ArtifactModel &artifact) {
   ExecutionIdentityFields fields{{"source_repo", artifact.summary().source_repo.empty() ? "none" : artifact.summary().source_repo},
     {"source_revision", artifact.summary().source_revision.empty() ? "none" : artifact.summary().source_revision},
     {"source_profile", artifact.summary().source_profile.empty() ? "none" : artifact.summary().source_profile},
@@ -71,6 +69,11 @@ std::string execution_artifact_digest(const ArtifactModel &artifact) {
       {"shape",binding.leading_shape.empty()?"scalar":numbers(binding.leading_shape)},
       {"n",std::to_string(binding.out_features)},{"k",std::to_string(binding.in_features)}}));
   return execution_identity_digest(fields);
+}
+std::string execution_artifact_digest(const ArtifactModel &artifact) {
+  if (!artifact.summary().payload_verified)
+    throw std::invalid_argument("execution artifact identity requires verified payload");
+  return execution_artifact_manifest_digest(artifact);
 }
 std::string_view execution_source_id() { return OMLX_M5_EXECUTION_SOURCE_ID; }
 std::string_view prefill_chunk_policy_id(SamplingContract contract) {

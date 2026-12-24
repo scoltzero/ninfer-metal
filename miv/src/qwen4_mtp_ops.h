@@ -340,12 +340,8 @@ static U32 mtp_hc_all_select_grid_tgs(U32 configured_cores,
     return 0u;
   }
   const U32 phys = mtp_hc_all_physical_gpu_cores();
-  if (phys == 0u || max_blks == 0u)
-    return 0u;
-  U32 cap = std::min<U32>(phys, std::min<U32>(80u, max_blks));
-  if (configured_cores > 0u && configured_cores < 64u)
-    cap = std::min<U32>(cap, configured_cores);
-  return cap;
+  return detail::forward::hc_all_select_grid_tgs_for_cores(
+      phys, configured_cores, max_blks);
 }
 
 Ref ensure_mtp_hc_sync_buf() {

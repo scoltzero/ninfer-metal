@@ -425,6 +425,8 @@ if __name__ == "__main__":
         source,
         dest / "model.miv",
         closed_loop=True,
+        # 12-token synthetic fixture is under-determined for 16-expert closed-loop calibration.
+        expert_closed_loop=False,
         calibration_samples=1,
         calibration_seq_len=12,
         jobs=1,

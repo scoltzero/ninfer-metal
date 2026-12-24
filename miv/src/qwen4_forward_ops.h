@@ -5,10 +5,18 @@
 // Qwen3.8-Flash-Next (h=2560, f=640, shared_f=640, hc_count=4, hc_lowrank=320,
 // 512x10 MoE, 36L GDN + 12L QSA): uses ple.width/ple.bits directly.
 void stage_ple_block_rows(const Block &block,
-                          std::span<const U64> rows) const {
+                          std::span<const U64> rows,
+                          bool skip_advise = false) const {
   if (rows.empty())
     return;
   const auto &ple = *block.ple;
+  auto *codes_buf = const_cast<MetalBuffer *>(block.codes.buffer);
+  if (ple.is_row_interleaved()) {
+    const U64 need_bytes = U64(rows.size()) * ple.row_bytes();
+    auto dst = codes_buf->mutable_view(block.codes.offset, need_bytes);
+    ple.read_rows_interleaved_into(rows, dst, skip_advise);
+    return;
+  }
   // Issue sorted/coalesced MADV_WILLNEED (mmap) or F_RDADVISE (pread) up front
   // so NVMe/UBC queues all random N-gram pages asynchronously in parallel.
   if (rows.size() >= 16U) {
@@ -16,7 +24,6 @@ void stage_ple_block_rows(const Block &block,
   }
   const std::size_t code_bytes = std::size_t(ple.width) * ple.bits / 8U;
   const std::size_t sb_bytes = std::size_t(ple.width / 32U) * 2U;
-  auto *codes_buf = const_cast<MetalBuffer *>(block.codes.buffer);
   auto *scales_buf = const_cast<MetalBuffer *>(block.scales.buffer);
   auto *biases_buf = const_cast<MetalBuffer *>(block.biases.buffer);
 #if defined(__APPLE__)
@@ -69,7 +76,7 @@ void stage_ple_block_rows(const Block &block,
 }
 
 void stage_ple(std::span<const U32> tokens, U32 position,
-               Impl *state_owner = nullptr) {
+               Impl *state_owner = nullptr, bool skip_advise = false) {
   Impl &so = state_owner ? *state_owner : *this;
   if (!so.ple_tokens.buffer || std::ranges::none_of(blocks, [](const Block &b) {
         return b.ple && !b.ple_resident;
@@ -91,10 +98,32 @@ void stage_ple(std::span<const U32> tokens, U32 position,
       continue;
     auto history = prior;
     auto rows = block.ple->indices(tokens, history);
-    stage_ple_block_rows(block, rows);
+    stage_ple_block_rows(block, rows, skip_advise);
   }
   const_cast<MetalBuffer *>(so.ple_tokens.buffer)
       ->write(std::as_bytes(tokens), U64(position) * 4);
+}
+
+void stage_ple_tree(std::span<const U32> tokens, std::span<const U16> parents,
+                    U32 position, bool skip_advise = true) {
+  if (!ple_tokens.buffer || tokens.empty() ||
+      std::ranges::none_of(blocks, [](const Block &b) {
+        return b.ple && !b.ple_resident;
+      }))
+    return;
+  const U32 context = U32(config.ngram_size - 1);
+  const U32 n = std::min(position, context);
+  std::vector<U32> raw_prior(n);
+  if (n > 0U) {
+    auto bytes = ple_tokens.buffer->view(U64(position - n) * 4ULL, U64(n) * 4ULL);
+    std::memcpy(raw_prior.data(), bytes.data(), bytes.size());
+  }
+  for (const auto &block : blocks) {
+    if (!block.ple || block.ple_resident)
+      continue;
+    auto rows = block.ple->tree_indices(tokens, parents, raw_prior);
+    stage_ple_block_rows(block, rows, skip_advise);
+  }
 }
 
 void stage_ple_packed(std::span<const PackedSlotSlice> slices) {
@@ -154,6 +183,15 @@ struct PleShardDescGpu {
   U32 pad = 0;
 };
 static_assert(sizeof(PleShardDescGpu) == 56);
+
+struct PleInterleavedShardDescGpu {
+  U64 first_row = 0;
+  U64 end_row = 0;
+  U64 data_offset = 0;
+  U32 data_seg = 0;
+  U32 pad = 0;
+};
+static_assert(sizeof(PleInterleavedShardDescGpu) == 32);
 
 static constexpr std::size_t kPleMaxSegmentsPerDispatch = 20u;
 struct PleResidentBatch {
@@ -436,12 +474,8 @@ static U32 hc_all_select_grid_tgs(U32 configured_cores,
     return 0u;
   }
   const U32 phys = hc_all_physical_gpu_cores();
-  if (phys == 0u || max_blks == 0u)
-    return 0u;
-  U32 cap = std::min<U32>(phys, std::min<U32>(80u, max_blks));
-  if (configured_cores > 0u && configured_cores < 64u)
-    cap = std::min<U32>(cap, configured_cores);
-  return cap;
+  return detail::forward::hc_all_select_grid_tgs_for_cores(
+      phys, configured_cores, max_blks);
 }
 
 Ref ensure_hc_sync_buf() {
@@ -473,7 +507,8 @@ const std::vector<PleResidentBatch> &get_ple_resident_batches(const Block &b) {
   std::size_t idx = 0;
   while (idx < table.shards.size()) {
     std::vector<const MetalBuffer *> unique_bufs;
-    std::vector<PleShardDescGpu> descs;
+    std::vector<PleShardDescGpu> split_descs;
+    std::vector<PleInterleavedShardDescGpu> row_descs;
     const auto find_or_add = [&](const MetalBuffer *buf) -> std::optional<U32> {
       for (std::size_t k = 0; k < unique_bufs.size(); ++k)
         if (unique_bufs[k] == buf)
@@ -485,40 +520,57 @@ const std::vector<PleResidentBatch> &get_ple_resident_batches(const Block &b) {
     };
     const U64 batch_first = table.shards[idx].first_row;
     U64 batch_end = batch_first;
+    const auto &ple_w = ple_weights_for(table);
+    const bool interleaved = table.is_row_interleaved();
     while (idx < table.shards.size()) {
       const auto &shard = table.shards[idx];
-      const auto view = weights.parent_view(shard.object_id);
-      const Ref c_ref = plane(view, table.bits == 4 ? "base_code" : "code");
-      const Ref s_ref = plane(view, "scale");
-      const Ref b_ref = plane(view, "bias");
-      const std::size_t saved_bufs = unique_bufs.size();
-      const auto c_seg = find_or_add(c_ref.buffer);
-      const auto s_seg = c_seg ? find_or_add(s_ref.buffer) : std::nullopt;
-      const auto b_seg = s_seg ? find_or_add(b_ref.buffer) : std::nullopt;
-      if (!b_seg) {
-        unique_bufs.resize(saved_bufs);
-        break;
+      const auto view = ple_w.parent_view(shard.object_id);
+      if (interleaved) {
+        const Ref d_ref = plane(view, "data");
+        const auto d_seg = find_or_add(d_ref.buffer);
+        if (!d_seg)
+          break;
+        row_descs.push_back({.first_row = shard.first_row,
+                             .end_row = shard.end_row,
+                             .data_offset = d_ref.offset,
+                             .data_seg = *d_seg,
+                             .pad = 0u});
+      } else {
+        const Ref c_ref = plane(view, table.bits == 4 ? "base_code" : "code");
+        const Ref s_ref = plane(view, "scale");
+        const Ref b_ref = plane(view, "bias");
+        const std::size_t saved_bufs = unique_bufs.size();
+        const auto c_seg = find_or_add(c_ref.buffer);
+        const auto s_seg = c_seg ? find_or_add(s_ref.buffer) : std::nullopt;
+        const auto b_seg = s_seg ? find_or_add(b_ref.buffer) : std::nullopt;
+        if (!b_seg) {
+          unique_bufs.resize(saved_bufs);
+          break;
+        }
+        split_descs.push_back({.first_row = shard.first_row,
+                               .end_row = shard.end_row,
+                               .code_offset = c_ref.offset,
+                               .scale_offset = s_ref.offset,
+                               .bias_offset = b_ref.offset,
+                               .code_seg = *c_seg,
+                               .scale_seg = *s_seg,
+                               .bias_seg = *b_seg,
+                               .pad = 0u});
       }
-      descs.push_back({.first_row = shard.first_row,
-                       .end_row = shard.end_row,
-                       .code_offset = c_ref.offset,
-                       .scale_offset = s_ref.offset,
-                       .bias_offset = b_ref.offset,
-                       .code_seg = *c_seg,
-                       .scale_seg = *s_seg,
-                       .bias_seg = *b_seg,
-                       .pad = 0u});
       batch_end = shard.end_row;
       ++idx;
     }
-    if (descs.empty())
+    const std::size_t desc_count =
+        interleaved ? row_descs.size() : split_descs.size();
+    if (desc_count == 0)
       throw std::logic_error("PLE shard exceeds per-dispatch segment limit");
     auto desc_buf = std::make_unique<MetalBuffer>(
-        context.upload(std::as_bytes(std::span(descs))));
+        interleaved ? context.upload(std::as_bytes(std::span(row_descs)))
+                    : context.upload(std::as_bytes(std::span(split_descs))));
     PleResidentBatch batch{};
     batch.first_row = batch_first;
     batch.end_row = batch_end;
-    batch.num_shards = static_cast<U32>(descs.size());
+    batch.num_shards = static_cast<U32>(desc_count);
     batch.descs = Ref{desc_buf.get(), 0, desc_buf->size()};
     for (std::size_t k = 0; k < kPleMaxSegmentsPerDispatch; ++k) {
       batch.segs[k] = k < unique_bufs.size()
@@ -835,25 +887,25 @@ void hc_read(Encoder &e, const MaterializedWeightView &nw,
            flags | (fuse_bt_tap ? tap_flags : 0u), U32(eff_k(up_w)), all_bt_tgs,
            inj_in_off, inj_out_off, word(float(config.rms_norm_eps)),
            sync_slot});
-      // [MODEL:Qwen3.8-Flash-Next] Prefer Apple10 NAX BM=8 1-dispatch HC mega-kernel for T==2..8.
+      // [MODEL:Qwen3.8-Flash-Next] Prefer NAX BM=8 1-dispatch HC mega-kernel for T==2..8.
       const bool use_flash_hc_nax_bm8 =
           is_qwen38_flash_next && rank == 320U && pure_miv_fwht && t >= 2u &&
           t <= 8u && hc_fwht.bytes >= 208896ULL &&
           (!can_fuse_tap_base || can_fuse_mean_tap_base) &&
-          affine_nax_apple10_or_forced(e) &&
+          e.metal_context().capabilities().device.nax_i8_fp8_layout_available &&
           !detail::forward::env_flag_enabled("OMLX_M5_DISABLE_FLASH_HC_NAX_BM8");
       const char *nax_hc_fn =
           can_fuse_mean_tap_base
               ? "omlx_m5_qwen4_hc_all_mivfp4_fwht_mean_tap_nax_bm8_t256"
               : "omlx_m5_qwen4_hc_all_mivfp4_fwht_nax_bm8_t256";
-      // [MODEL:Qwen4-35B-A3B] Apple10 NAX BM=8 1-dispatch HC mega-kernel for H=2048, R=256, T=2..8.
+      // [MODEL:Qwen4-35B-A3B] NAX BM=8 1-dispatch HC mega-kernel for H=2048, R=256, T=2..8.
       const bool use_q4_35b_hc_nax_bm8 =
           is_qwen4_35b_a3b && rank == 256U &&
           (pure_miv_fwht || mixed_miv_fwht_down_q8_nax_up) && t >= 2u &&
           t <= 8u && hc_fwht.bytes >= 165888ULL &&
-          affine_nax_apple10_or_forced(e) &&
+          e.metal_context().capabilities().device.nax_i8_fp8_layout_available &&
           !detail::forward::env_flag_enabled("OMLX_M5_DISABLE_Q4_S9_HC_NAX_BM8");
-      const char *q4_nax_hc_fn =
+      const char *q4_nax_hc_fn_base =
           pure_miv_fwht
               ? (can_fuse_tap_base
                      ? "omlx_m5_qwen4_hc_all_mivfp4_fwht_tap_h2048_r256_nax_bm8_t256"
@@ -861,6 +913,15 @@ void hc_read(Encoder &e, const MaterializedWeightView &nw,
               : (can_fuse_tap_base
                      ? "omlx_m5_qwen4_hc_all_mivfp4_down_q8_up_tap_h2048_r256_nax_bm8_t256"
                      : "omlx_m5_qwen4_hc_all_mivfp4_down_q8_up_h2048_r256_nax_bm8_t256");
+      const std::string q4_nax_hc_fn_r6 = std::string(q4_nax_hc_fn_base) + "_r6";
+      const U32 q4_r6_probe_tgs_bm8 =
+          hc_all_select_grid_tgs(silicon_tuning.gpu_cores, 80u);
+      const bool use_q4_r6_hc_bm8 =
+          detail::forward::q4_s10_r6_attn_opt_enabled() &&
+          detail::forward::hc_nax_r6_grid_eligible(q4_r6_probe_tgs_bm8) &&
+          has_optional_kernel("affine_nax", q4_nax_hc_fn_r6);
+      const std::string q4_nax_hc_fn =
+          use_q4_r6_hc_bm8 ? q4_nax_hc_fn_r6 : std::string(q4_nax_hc_fn_base);
       if (use_flash_hc_nax_bm8 &&
           has_optional_kernel("affine_nax", nax_hc_fn)) {
         if (can_fuse_mean_tap_base) {
@@ -890,8 +951,8 @@ void hc_read(Encoder &e, const MaterializedWeightView &nw,
         }
       } else if (use_q4_35b_hc_nax_bm8 &&
                  has_optional_kernel("affine_nax", q4_nax_hc_fn)) {
-        const U32 nax_q4_tgs =
-            hc_all_select_grid_tgs(silicon_tuning.gpu_cores, 64u);
+        const U32 nax_q4_tgs = hc_all_select_grid_tgs(
+            silicon_tuning.gpu_cores, use_q4_r6_hc_bm8 ? 80u : 64u);
         const auto nax_q4_words = words(
             {t, U32(injection != nullptr), U32(deferred),
              flags | (can_fuse_tap_base ? tap_flags : 0u), U32(eff_k(up_w)),
@@ -952,6 +1013,161 @@ void hc_read(Encoder &e, const MaterializedWeightView &nw,
       if (injection != nullptr && inj_slot != nullptr)
         *inj_slot = next_inj;
       return;
+    }
+    // [MODEL:Qwen3.8-Flash-Next] WI6.8a: 1-dispatch NAX BM=16 HC mega-kernel for T=9..16.
+    const bool use_flash_hc_nax_bm16 =
+        is_qwen38_flash_next && rank == 320U && pure_miv_fwht && t >= 9u &&
+        t <= 16u && (!deferred || hc_src.buffer != hc_dst.buffer) &&
+        hc_all_bt_enabled() && hc_all_mivfp4_bt_t512_eligible() &&
+        (!can_fuse_tap_base || can_fuse_mean_tap_base) &&
+        e.metal_context().capabilities().device.nax_i8_fp8_layout_available &&
+        !detail::forward::env_flag_enabled("OMLX_M5_DISABLE_FLASH_HC_NAX_BM8") &&
+        !detail::forward::fn_s6_m16_hc_disabled();
+    if (use_flash_hc_nax_bm16) {
+      const char *nax_hc_bm16_fn =
+          can_fuse_mean_tap_base
+              ? "omlx_m5_qwen4_hc_all_mivfp4_fwht_mean_tap_nax_bm16_t256"
+              : "omlx_m5_qwen4_hc_all_mivfp4_fwht_nax_bm16_t256";
+      const Ref hc_fwht =
+          down.has_fwht64() ? ensure_hc_normed_fwht_buf(w) : hc_normed;
+      if (hc_fwht.bytes >= 414720ULL &&
+          has_optional_kernel("affine_nax", nax_hc_bm16_fn)) {
+        const U32 bm16_tgs =
+            hc_all_select_grid_tgs(silicon_tuning.gpu_cores, max_blks_t512);
+        const U32 sync_slot = (hc_sync_slot_cursor_++) & (kHcSyncSlotCount - 1u);
+        const auto bm16_words = words(
+            {t, U32(injection != nullptr), U32(deferred),
+             flags | (can_fuse_mean_tap_base ? tap_flags : 0u),
+             U32(eff_k(up_w)), bm16_tgs, inj_in_off, inj_out_off,
+             word(float(config.rms_norm_eps)), sync_slot});
+        if (can_fuse_mean_tap_base) {
+          auto &all = e.emit(
+              "affine_nax", nax_hc_bm16_fn,
+              {.width = 32, .height = U64(bm16_tgs) * 8ULL, .depth = 1},
+              {.width = 32, .height = 8},
+              {hc_src, delta, direct(nw, w), hc_dst, hc_code(down),
+               hc_scale(down), hc_bias(down), hc_code(inj), hc_scale(inj),
+               hc_bias(inj), hc_code(up_w), hc_scale(up_w), hc_bias(up_w),
+               hc_down, hc_inject, norm, ensure_hc_sync_buf(), hc_normed,
+               hc_fwht, tap_features});
+          e.dynamic(all, 20, bm16_words, tok_w0);
+          if (tap_fused_out != nullptr)
+            *tap_fused_out = true;
+        } else {
+          auto &all = e.emit(
+              "affine_nax", nax_hc_bm16_fn,
+              {.width = 32, .height = U64(bm16_tgs) * 8ULL, .depth = 1},
+              {.width = 32, .height = 8},
+              {hc_src, delta, direct(nw, w), hc_dst, hc_code(down),
+               hc_scale(down), hc_bias(down), hc_code(inj), hc_scale(inj),
+               hc_bias(inj), hc_code(up_w), hc_scale(up_w), hc_bias(up_w),
+               hc_down, hc_inject, norm, ensure_hc_sync_buf(), hc_normed,
+               hc_fwht});
+          e.dynamic(all, 19, bm16_words, tok_w0);
+        }
+        if (deferred && hc_in_up != nullptr)
+          *hc_in_up = !src_is_up;
+        if (injection != nullptr && inj_slot != nullptr)
+          *inj_slot = next_inj;
+        return;
+      }
+    }
+    // [MODEL:Qwen4-35B-A3B] Stage 5A (P1-2) & Stage 5.5 (Step 3.3 R3B):
+    // NAX 1-dispatch HC mega-kernel for T=9..32:
+    //   - T=9..16: true BM=16 (1x weight read, 0 extra barriers; rollback OMLX_M5_DISABLE_Q4_S10_HC_NAX_BM16=1)
+    //   - T=17..32 (or BM16 rollback): chunked BM=32
+    const bool use_q4_35b_hc_nax_wide =
+        is_qwen4_35b_a3b && rank == 256U &&
+        (pure_miv_fwht || mixed_miv_fwht_down_q8_nax_up) && t >= 9u &&
+        t <= 32u && (!deferred || hc_src.buffer != hc_dst.buffer) &&
+        hc_all_bt_enabled() && hc_all_mivfp4_bt_t512_eligible() &&
+        e.metal_context().capabilities().device.nax_i8_fp8_layout_available &&
+        !detail::forward::env_flag_enabled("OMLX_M5_DISABLE_Q4_S9_HC_NAX_BM8") &&
+        (detail::forward::q4_s10_wide_verify_enabled() ||
+         compiling_tree_verify_);
+    if (use_q4_35b_hc_nax_wide) {
+      auto make_q4_wide_fn = [&](const char *bm_tag) -> const char * {
+        if (std::string_view(bm_tag) == "bm16") {
+          return pure_miv_fwht
+                     ? (can_fuse_tap_base
+                            ? "omlx_m5_qwen4_hc_all_mivfp4_fwht_tap_h2048_r256_nax_bm16_t256"
+                            : "omlx_m5_qwen4_hc_all_mivfp4_fwht_h2048_r256_nax_bm16_t256")
+                     : (can_fuse_tap_base
+                            ? "omlx_m5_qwen4_hc_all_mivfp4_down_q8_up_tap_h2048_r256_nax_bm16_t256"
+                            : "omlx_m5_qwen4_hc_all_mivfp4_down_q8_up_h2048_r256_nax_bm16_t256");
+        }
+        return pure_miv_fwht
+                   ? (can_fuse_tap_base
+                          ? "omlx_m5_qwen4_hc_all_mivfp4_fwht_tap_h2048_r256_nax_bm32_t256"
+                          : "omlx_m5_qwen4_hc_all_mivfp4_fwht_h2048_r256_nax_bm32_t256")
+                   : (can_fuse_tap_base
+                          ? "omlx_m5_qwen4_hc_all_mivfp4_down_q8_up_tap_h2048_r256_nax_bm32_t256"
+                          : "omlx_m5_qwen4_hc_all_mivfp4_down_q8_up_h2048_r256_nax_bm32_t256");
+      };
+      const Ref hc_fwht =
+          down.has_fwht64() ? ensure_hc_normed_fwht_buf(w) : hc_normed;
+      const char *bm16_fn = make_q4_wide_fn("bm16");
+      const std::string bm16_r6_fn = std::string(bm16_fn) + "_r6";
+      const U32 q4_r6_probe_tgs_bm16 =
+          hc_all_select_grid_tgs(silicon_tuning.gpu_cores, 80u);
+      const bool use_q4_r6_hc_bm16 =
+          detail::forward::q4_s10_r6_attn_opt_enabled() &&
+          detail::forward::hc_nax_r6_grid_eligible(q4_r6_probe_tgs_bm16) &&
+          has_optional_kernel("affine_nax", bm16_r6_fn);
+      const std::string eff_bm16_fn =
+          use_q4_r6_hc_bm16 ? bm16_r6_fn : std::string(bm16_fn);
+      const char *bm32_fn = make_q4_wide_fn("bm32");
+      const bool pick_bm16 =
+          (t <= 16u) && hc_fwht.bytes >= 331776ULL &&
+          !detail::forward::env_flag_enabled(
+              "OMLX_M5_DISABLE_Q4_S10_HC_NAX_BM16") &&
+          has_optional_kernel("affine_nax", eff_bm16_fn);
+      const bool pick_bm32 = !pick_bm16 && hc_fwht.bytes >= 663552ULL &&
+                             has_optional_kernel("affine_nax", bm32_fn);
+      if ((pick_bm16 || pick_bm32) &&
+          hc_down.bytes >= U64(t) * U64(rank) * 2ULL) {
+        const std::string q4_nax_hc_wide_fn =
+            pick_bm16 ? eff_bm16_fn : std::string(bm32_fn);
+        const U32 nax_q4_tgs = hc_all_select_grid_tgs(
+            silicon_tuning.gpu_cores,
+            (pick_bm16 && use_q4_r6_hc_bm16) ? 80u : 64u);
+        const U32 sync_slot = (hc_sync_slot_cursor_++) & (kHcSyncSlotCount - 1u);
+        const auto nax_q4_words = words(
+            {t, U32(injection != nullptr), U32(deferred),
+             flags | (can_fuse_tap_base ? tap_flags : 0u), U32(eff_k(up_w)),
+             nax_q4_tgs, inj_in_off, inj_out_off,
+             word(float(config.rms_norm_eps)), sync_slot});
+        if (can_fuse_tap_base) {
+          auto &all = e.emit(
+              "affine_nax", q4_nax_hc_wide_fn,
+              {.width = 32, .height = U64(nax_q4_tgs) * 8ULL, .depth = 1},
+              {.width = 32, .height = 8},
+              {hc_src, delta, direct(nw, w), hc_dst, hc_code(down),
+               hc_scale(down), hc_bias(down), hc_code(inj), hc_scale(inj),
+               hc_bias(inj), hc_code(up_w), hc_scale(up_w), hc_bias(up_w),
+               hc_down, hc_inject, norm, ensure_hc_sync_buf(), hc_normed,
+               hc_fwht, tap_features});
+          e.dynamic(all, 20, nax_q4_words, tok_w0);
+          if (tap_fused_out != nullptr)
+            *tap_fused_out = true;
+        } else {
+          auto &all = e.emit(
+              "affine_nax", q4_nax_hc_wide_fn,
+              {.width = 32, .height = U64(nax_q4_tgs) * 8ULL, .depth = 1},
+              {.width = 32, .height = 8},
+              {hc_src, delta, direct(nw, w), hc_dst, hc_code(down),
+               hc_scale(down), hc_bias(down), hc_code(inj), hc_scale(inj),
+               hc_bias(inj), hc_code(up_w), hc_scale(up_w), hc_bias(up_w),
+               hc_down, hc_inject, norm, ensure_hc_sync_buf(), hc_normed,
+               hc_fwht});
+          e.dynamic(all, 19, nax_q4_words, tok_w0);
+        }
+        if (deferred && hc_in_up != nullptr)
+          *hc_in_up = !src_is_up;
+        if (injection != nullptr && inj_slot != nullptr)
+          *inj_slot = next_inj;
+        return;
+      }
     }
     if (any_mivfp4 && t >= 2u && hc_down_mivfp4_bt_eligible()) {
       const bool down_fwht = down.has_fwht64();
@@ -1067,6 +1283,8 @@ void hc_read(Encoder &e, const MaterializedWeightView &nw,
   const bool fuse_gn_inj_a8 =
       config.is_qwen4_exp && fuse_gn_a8 && gn_inj_sfx != nullptr &&
       streams == 4U &&
+      (t > 1024U ||
+       detail::forward::env_flag_enabled("OMLX_M5_ENABLE_HC_GN_INJ_SHORT")) &&
       !detail::forward::env_flag_enabled("OMLX_M5_DISABLE_HC_GN_INJ_FUSE") &&
       has_optional_kernel("qwen_forward", gn_inj_fn) &&
       (!injection ||
@@ -1153,9 +1371,138 @@ void hc_read(Encoder &e, const MaterializedWeightView &nw,
     }
     return;
   }
-  if (!(use_w4a8 && !has_bypass_lora(down) &&
-        try_linear_w4a8_base(e, down, hc_normed, hc_down, rank, w,
-                             explicit_t))) {
+  const bool fuse_act_a8 =
+      use_w4a8 && (rank % 64U) == 0U && !has_bypass_lora(up_w) &&
+      can_w4a8_weight(up_w, w, rank) && a8_sa.buffer != nullptr &&
+      a8_ra.buffer != nullptr;
+  const bool fuse_mix_a8 =
+      use_w4a8 && mix_a8_fwht.has_value() && w4a8_nax_enabled_ &&
+      (h % 64U) == 0U && a8_qa.buffer != nullptr && a8_sa.buffer != nullptr &&
+      a8_ra.buffer != nullptr;
+  const U32 up_mix_mp = detail::forward::w4a8_nax_mp(t);
+  auto align256 = [](U64 bytes) -> U64 { return (bytes + 255ULL) & ~255ULL; };
+  const U64 qa_down_bytes = align256(U64(up_mix_mp) * U64(rank));
+  const U64 sa_down_bytes = align256(U64(rank / 64U) * U64(up_mix_mp) * 4ULL);
+  // [MODEL:Qwen4-35B-A3B] Fuse W4A8 up_w + qwen4_mix[_a8_g64] (WI9.5b).
+  // [MODEL:Qwen3.8-Flash-Next] Unlock 0-ULP W4A8 up_mix for H=2560, R=320, E=512 (WI6.2).
+  const bool up_mix_model_ok =
+      (h == 2048U && config.num_experts == 256 &&
+       !detail::forward::env_flag_enabled(
+           "OMLX_M5_DISABLE_Q4_S9_OUT_PROJ_W4A8")) ||
+      (h == 2560U && config.num_experts == 512 &&
+       !detail::forward::env_flag_enabled("OMLX_M5_DISABLE_FN_S6_UP_MIX"));
+  const TiledAffineWeight *up_mix_tw =
+      (fuse_act_a8 && config.is_qwen4_exp && up_mix_model_ok &&
+       streams == 4U && !inspect_tensors_workspace && affine_nax_active() &&
+       hc_up.buffer != nullptr && custom_hc_in.buffer != hc_up.buffer &&
+       hc_up.bytes >= qa_down_bytes + 2ULL * sa_down_bytes)
+          ? affine_nax_cache->find(up_w.object_id)
+          : nullptr;
+  const char *up_mix_fn =
+      (up_mix_tw != nullptr && up_mix_tw->n == w && up_mix_tw->k == rank &&
+       up_mix_tw->padded_n == w)
+          ? detail::forward::w4a8_nax_qwen4_up_mix_a8_kernel_name(*up_mix_tw)
+          : nullptr;
+  const bool use_up_mix =
+      up_mix_fn != nullptr && has_optional_kernel("w4a8_nax", up_mix_fn);
+
+  // [MODEL:Qwen4-35B-A3B] Fuse W4A8 hc_down + mix_activation + optional FWHT64 + A8 quant.
+  // Uses BM=32 (128t) for t<=1024 (2-pass Split-K SK=4 using free `norm` buffer when disjoint,
+  // else fused SK=1), falling back to unfused bm64 for t>1024.
+  const bool down_mix_enabled =
+      use_w4a8 && use_up_mix && !has_bypass_lora(down) &&
+      !inspect_tensors_workspace && config.is_qwen4_exp &&
+      !detail::forward::env_flag_enabled("OMLX_M5_DISABLE_Q4_HC_DOWN_MIX_A8") &&
+      affine_nax_active() && a8_qa.buffer != nullptr && a8_sa.buffer != nullptr;
+  const TiledAffineWeight *down_mix_tw =
+      down_mix_enabled ? affine_nax_cache->find(down.object_id) : nullptr;
+  const char *down_mix_fn =
+      (down_mix_tw != nullptr && down_mix_tw->n == rank &&
+       down_mix_tw->k == w && down_mix_tw->padded_n == rank)
+          ? detail::forward::w4a8_nax_hc_down_mix_a8_kernel_name(*down_mix_tw, t)
+          : nullptr;
+  const bool use_down_mix =
+      down_mix_fn != nullptr && has_optional_kernel("w4a8_nax", down_mix_fn) &&
+      ensure_a8_quant(e, hc_normed, w, explicit_t, down.has_fwht64());
+
+  // Emit hc_inject BEFORE hc_down_sk for t<=1024 so forward_plan.h overlaps
+  // disjoint buffers (hc_normed->hc_inject vs a8_qa/a8_sa->norm partials).
+  if (injection && !inj_already_computed && use_down_mix && t <= 1024U) {
+    if (use_w4a8 && !has_bypass_lora(*injection) &&
+        down.has_fwht64() == injection->has_fwht64() &&
+        try_linear_w4a8_base(e, *injection, hc_normed, hc_inject, streams, w,
+                             explicit_t)) {
+      auto &g = e.emit("qwen_forward", "qwen4_injection_weights",
+                       {.width = U64(t) * streams}, {.width = 32}, {hc_inject});
+      e.dynamic(g, 1, words({t, streams}), tok_w0);
+    } else if (hc_geom_supported() && q8_eligible(*injection) &&
+               injection->in_features == w &&
+               injection->row_count == streams && eff_k(*injection) == w) {
+      const U32 inj_flags = U32(is_hc_nax_v2(*injection)) << 1u;
+      auto &inj_d = e.emit(
+          "qwen_forward", hc_fn("qwen4_hc_inject_prefill_q8"),
+          {.width = 32, .height = 4, .depth = t}, {.width = 32, .height = 4},
+          {hc_normed, hc_code(*injection), hc_scale(*injection),
+           hc_bias(*injection), hc_inject});
+      e.dynamic(inj_d, 5, words({t, inj_flags}), tok_w0);
+    } else {
+      linear(e, *injection, hc_normed, hc_inject, streams, w, explicit_t);
+      auto &g = e.emit("qwen_forward", "qwen4_injection_weights",
+                       {.width = U64(t) * streams}, {.width = 32}, {hc_inject});
+      e.dynamic(g, 1, words({t, streams}), tok_w0);
+    }
+    inj_already_computed = true;
+  }
+
+  bool down_mix_done = false;
+  if (use_down_mix) {
+    Ref qa_down{hc_up.buffer, hc_up.offset, qa_down_bytes};
+    Ref sa_down{hc_up.buffer, hc_up.offset + qa_down_bytes, sa_down_bytes};
+    Ref ra_down{hc_up.buffer, hc_up.offset + qa_down_bytes + sa_down_bytes,
+                sa_down_bytes};
+    auto refs_disjoint = [](Ref a, Ref b) noexcept {
+      if (a.buffer == nullptr || b.buffer == nullptr || a.buffer != b.buffer)
+        return true;
+      return (a.offset + a.bytes <= b.offset) ||
+             (b.offset + b.bytes <= a.offset);
+    };
+    const U32 sk = detail::forward::w4a8_nax_hc_down_sk();
+    const U64 partials_need = mul(mul(U64(sk), U64(t)), U64(rank) * 4ULL);
+    const char *sk_fn =
+        detail::forward::w4a8_nax_hc_down_sk_kernel_name(*down_mix_tw, t);
+    const char *red_fn =
+        detail::forward::w4a8_nax_hc_down_sk_reduce_kernel_name();
+    const bool use_down_sk =
+        sk > 1u && sk_fn != nullptr && (w / 64u) >= sk &&
+        has_optional_kernel("w4a8_nax", sk_fn) &&
+        has_optional_kernel("w4a8_nax", red_fn) &&
+        norm.buffer != nullptr && norm.bytes >= partials_need &&
+        refs_disjoint(norm, a8_qa) && refs_disjoint(norm, a8_sa) &&
+        refs_disjoint(norm, hc_up) && refs_disjoint(norm, hc_normed) &&
+        refs_disjoint(norm, hc_in_ref);
+    if (use_down_sk) {
+      Ref partials{norm.buffer, norm.offset, partials_need};
+      detail::forward::emit_w4a8_nax_hc_down_sk_mix_a8(
+          e, *down_mix_tw, a8_qa, a8_sa, partials, qa_down, sa_down, ra_down,
+          streams, sk, up_w.has_fwht64(), /*skip_ra=*/false, explicit_t,
+          up_mix_mp);
+      e.record_weight(down, rank, w, "affine_w4a8_nax_m5_v1", sk_fn, {},
+                      "w4a8_prefill_v1",
+                      "oq.w4a8.mivfp4_gauss_g64.hc_down_sk_mix_a8.v1", false,
+                      explicit_t);
+    } else {
+      detail::forward::emit_w4a8_nax_hc_down_mix_a8(
+          e, *down_mix_tw, a8_qa, a8_sa, qa_down, sa_down, ra_down, streams,
+          up_w.has_fwht64(), /*skip_ra=*/false, explicit_t, up_mix_mp);
+      e.record_weight(down, rank, w, "affine_w4a8_nax_m5_v1", down_mix_fn, {},
+                      "w4a8_prefill_v1",
+                      "oq.w4a8.mivfp4_gauss_g64.hc_down_mix_a8.v1", false,
+                      explicit_t);
+    }
+    down_mix_done = true;
+  } else if (!(use_w4a8 && !has_bypass_lora(down) &&
+               try_linear_w4a8_base(e, down, hc_normed, hc_down, rank, w,
+                                    explicit_t))) {
     const U32 sel_t = nax_effective_select_t(e, explicit_t);
     if (down.has_fwht64() && use_affine_nax_for_weight(down, sel_t) &&
         affine_nax_cache->find(down.object_id) != nullptr &&
@@ -1192,40 +1539,16 @@ void hc_read(Encoder &e, const MaterializedWeightView &nw,
       e.dynamic(g, 1, words({t, streams}), tok_w0);
     }
   }
-  const bool fuse_act_a8 =
-      use_w4a8 && (rank % 64U) == 0U && !has_bypass_lora(up_w) &&
-      can_w4a8_weight(up_w, w, rank) && a8_sa.buffer != nullptr &&
-      a8_ra.buffer != nullptr;
-  const bool fuse_mix_a8 =
-      use_w4a8 && mix_a8_fwht.has_value() && w4a8_nax_enabled_ &&
-      (h % 64U) == 0U && a8_qa.buffer != nullptr && a8_sa.buffer != nullptr &&
-      a8_ra.buffer != nullptr;
-  const U32 up_mix_mp = detail::forward::w4a8_nax_mp(t);
-  auto align256 = [](U64 bytes) -> U64 { return (bytes + 255ULL) & ~255ULL; };
-  const U64 qa_down_bytes = align256(U64(up_mix_mp) * U64(rank));
-  const U64 sa_down_bytes = align256(U64(rank / 64U) * U64(up_mix_mp) * 4ULL);
-  const TiledAffineWeight *up_mix_tw =
-      (fuse_act_a8 && config.is_qwen4_exp && h == 2048U &&
-       config.num_experts == 256 && streams == 4U &&
-       !inspect_tensors_workspace && affine_nax_active() &&
-       hc_up.buffer != nullptr &&
-       hc_up.bytes >= qa_down_bytes + 2ULL * sa_down_bytes &&
-       !detail::forward::env_flag_enabled("OMLX_M5_DISABLE_Q4_S9_OUT_PROJ_W4A8"))
-          ? affine_nax_cache->find(up_w.object_id)
-          : nullptr;
-  const char *up_mix_fn =
-      (up_mix_tw != nullptr && up_mix_tw->n == w && up_mix_tw->k == rank &&
-       up_mix_tw->padded_n == w)
-          ? detail::forward::w4a8_nax_qwen4_up_mix_a8_kernel_name(*up_mix_tw)
-          : nullptr;
-  if (up_mix_fn != nullptr && has_optional_kernel("w4a8_nax", up_mix_fn)) {
+  if (use_up_mix) {
     Ref qa_down{hc_up.buffer, hc_up.offset, qa_down_bytes};
     Ref sa_down{hc_up.buffer, hc_up.offset + qa_down_bytes, sa_down_bytes};
     Ref ra_down{hc_up.buffer, hc_up.offset + qa_down_bytes + sa_down_bytes,
                 sa_down_bytes};
-    detail::forward::emit_qwen4_mix_activation_a8_g64(
-        e, hc_down, qa_down, sa_down, ra_down, rank, streams,
-        /*write_bf16=*/false, up_w.has_fwht64(), explicit_t, up_mix_mp);
+    if (!down_mix_done) {
+      detail::forward::emit_qwen4_mix_activation_a8_g64(
+          e, hc_down, qa_down, sa_down, ra_down, rank, streams,
+          /*write_bf16=*/false, up_w.has_fwht64(), explicit_t, up_mix_mp);
+    }
     const Ref dst_qa = fuse_mix_a8 ? a8_qa : zero;
     const Ref dst_sa = fuse_mix_a8 ? a8_sa : zero;
     const Ref dst_ra = fuse_mix_a8 ? a8_ra : zero;
@@ -1289,7 +1612,9 @@ void hc_write(Encoder &e, bool hc_in_up = false, U32 inj_slot = 0,
   e.dynamic(d, 4, words({t, h, streams, inj_slot * t * streams}), tok_w0);
 }
 
-void ple_lookup(Encoder &e, const Block &b, const Impl &so) {
+void ple_lookup(Encoder &e, const Block &b, const Impl &so,
+                Ref input_tokens = {}) {
+  const Ref tree_toks = input_tokens.buffer ? input_tokens : token_ids;
   const auto &table = *b.ple;
   const U32 t = e.profile.capacity, heads = config.ple_embed_dim / table.width;
   if (b.ple_resident) {
@@ -1299,25 +1624,109 @@ void ple_lookup(Encoder &e, const Block &b, const Impl &so) {
     const Ref off_ref = plane(b.get("ngram_heads_offsets"), "data");
     const Ref sz_ref = plane(b.get("ngram_heads_vocab_sizes"), "data");
     for (const auto &batch : batches) {
-      auto &d = e.emit(
-          "qwen_forward", "qwen4_ple_hash_lookup_resident",
-          {.width = 32, .height = U64(t) * heads * groups_per_head},
-          {.width = 32},
-          {so.ple_tokens, mul_ref, off_ref, sz_ref, batch.descs, ple_embed,
-           batch.segs[0], batch.segs[1], batch.segs[2], batch.segs[3],
-           batch.segs[4], batch.segs[5], batch.segs[6], batch.segs[7],
-           batch.segs[8], batch.segs[9], batch.segs[10], batch.segs[11],
-           batch.segs[12], batch.segs[13], batch.segs[14], batch.segs[15],
-           batch.segs[16], batch.segs[17], batch.segs[18], batch.segs[19]});
-      e.dynamic(d, 26,
-                words({t, 0, U32(config.ngram_size),
-                       U32(config.heads_per_ngram), U32(config.eos_token_id),
-                       heads, table.width, table.bits, batch.num_shards,
-                       groups_per_head, U32(batch.first_row),
-                       U32(batch.first_row >> 32), U32(batch.end_row),
-                       U32(batch.end_row >> 32), word(table.weight_scale), 0u}),
-                0, 1);
+      if (compiling_tree_verify_) {
+        if (table.is_row_interleaved()) {
+          auto &d = e.emit(
+              "qwen_forward", "qwen4_ple_hash_lookup_resident_interleaved_tree",
+              {.width = 32, .height = U64(t) * heads * groups_per_head},
+              {.width = 32},
+              {so.ple_tokens, mul_ref, off_ref, sz_ref, batch.descs, ple_embed,
+               batch.segs[0], batch.segs[1], batch.segs[2], batch.segs[3],
+               batch.segs[4], batch.segs[5], batch.segs[6], batch.segs[7],
+               batch.segs[8], batch.segs[9], batch.segs[10], batch.segs[11],
+               batch.segs[12], batch.segs[13], batch.segs[14], batch.segs[15],
+               batch.segs[16], batch.segs[17], batch.segs[18], batch.segs[19],
+               tree_toks, tree_rows_buf_});
+          e.dynamic(d, 28,
+                    words({t, 0, U32(config.ngram_size),
+                           U32(config.heads_per_ngram),
+                           U32(config.eos_token_id), heads, table.width,
+                           table.interleaved_format_code(),
+                           U32(table.row_bytes()), batch.num_shards,
+                           groups_per_head, 0u, U32(batch.first_row),
+                           U32(batch.first_row >> 32), U32(batch.end_row),
+                           U32(batch.end_row >> 32), word(table.weight_scale),
+                           0u}),
+                    0, 1);
+        } else {
+          auto &d = e.emit(
+              "qwen_forward", "qwen4_ple_hash_lookup_resident_tree",
+              {.width = 32, .height = U64(t) * heads * groups_per_head},
+              {.width = 32},
+              {so.ple_tokens, mul_ref, off_ref, sz_ref, batch.descs, ple_embed,
+               batch.segs[0], batch.segs[1], batch.segs[2], batch.segs[3],
+               batch.segs[4], batch.segs[5], batch.segs[6], batch.segs[7],
+               batch.segs[8], batch.segs[9], batch.segs[10], batch.segs[11],
+               batch.segs[12], batch.segs[13], batch.segs[14], batch.segs[15],
+               batch.segs[16], batch.segs[17], batch.segs[18], batch.segs[19],
+               tree_toks, tree_rows_buf_});
+          e.dynamic(d, 28,
+                    words({t, 0, U32(config.ngram_size),
+                           U32(config.heads_per_ngram),
+                           U32(config.eos_token_id), heads, table.width,
+                           table.bits, batch.num_shards, groups_per_head,
+                           U32(batch.first_row), U32(batch.first_row >> 32),
+                           U32(batch.end_row), U32(batch.end_row >> 32),
+                           word(table.weight_scale), 0u}),
+                    0, 1);
+        }
+        continue;
+      }
+      if (table.is_row_interleaved()) {
+        auto &d = e.emit(
+            "qwen_forward", "qwen4_ple_hash_lookup_resident_interleaved",
+            {.width = 32, .height = U64(t) * heads * groups_per_head},
+            {.width = 32},
+            {so.ple_tokens, mul_ref, off_ref, sz_ref, batch.descs, ple_embed,
+             batch.segs[0], batch.segs[1], batch.segs[2], batch.segs[3],
+             batch.segs[4], batch.segs[5], batch.segs[6], batch.segs[7],
+             batch.segs[8], batch.segs[9], batch.segs[10], batch.segs[11],
+             batch.segs[12], batch.segs[13], batch.segs[14], batch.segs[15],
+             batch.segs[16], batch.segs[17], batch.segs[18], batch.segs[19]});
+        e.dynamic(d, 26,
+                  words({t, 0, U32(config.ngram_size),
+                         U32(config.heads_per_ngram), U32(config.eos_token_id),
+                         heads, table.width, table.interleaved_format_code(),
+                         U32(table.row_bytes()), batch.num_shards,
+                         groups_per_head, 0u, U32(batch.first_row),
+                         U32(batch.first_row >> 32), U32(batch.end_row),
+                         U32(batch.end_row >> 32), word(table.weight_scale),
+                         0u}),
+                  0, 1);
+      } else {
+        auto &d = e.emit(
+            "qwen_forward", "qwen4_ple_hash_lookup_resident",
+            {.width = 32, .height = U64(t) * heads * groups_per_head},
+            {.width = 32},
+            {so.ple_tokens, mul_ref, off_ref, sz_ref, batch.descs, ple_embed,
+             batch.segs[0], batch.segs[1], batch.segs[2], batch.segs[3],
+             batch.segs[4], batch.segs[5], batch.segs[6], batch.segs[7],
+             batch.segs[8], batch.segs[9], batch.segs[10], batch.segs[11],
+             batch.segs[12], batch.segs[13], batch.segs[14], batch.segs[15],
+             batch.segs[16], batch.segs[17], batch.segs[18], batch.segs[19]});
+        e.dynamic(d, 26,
+                  words({t, 0, U32(config.ngram_size),
+                         U32(config.heads_per_ngram), U32(config.eos_token_id),
+                         heads, table.width, table.bits, batch.num_shards,
+                         groups_per_head, U32(batch.first_row),
+                         U32(batch.first_row >> 32), U32(batch.end_row),
+                         U32(batch.end_row >> 32), word(table.weight_scale), 0u}),
+                  0, 1);
+      }
     }
+    return;
+  }
+  if (!e.profile.ple_first_dispatch_index.has_value()) {
+    e.profile.ple_first_dispatch_index = e.dispatch_count();
+  }
+  if (table.is_row_interleaved()) {
+    auto &d = e.emit("qwen_forward", "qwen4_ple_lookup_interleaved",
+                     {.width = U64(t) * config.ple_embed_dim}, {.width = 128},
+                     {b.codes, ple_embed});
+    e.dynamic(d, 2,
+              words({t, heads, table.width, table.interleaved_format_code(),
+                     U32(table.row_bytes()), word(table.weight_scale), 0u, 0u}),
+              0);
     return;
   }
   auto &d = e.emit("qwen_forward", "qwen4_ple_lookup",
@@ -1331,10 +1740,10 @@ void ple_lookup(Encoder &e, const Block &b, const Impl &so) {
 }
 
 void ple_layer(Encoder &e, const Block &b, const Block &sb, const Impl &so,
-               bool use_w4a8 = false) {
+               bool use_w4a8 = false, Ref input_tokens = {}) {
   const U32 t = e.profile.capacity, streams = config.hc_count, w = h * streams;
   const U32 ple_k = U32(config.ple_embed_dim);
-  ple_lookup(e, b, so);
+  ple_lookup(e, b, so, input_tokens);
   const auto &kp = b.get("ple_key_proj");
   const auto &vp = b.get("ple_value_proj");
   bool fused_proj = false;
@@ -1377,7 +1786,12 @@ void ple_layer(Encoder &e, const Block &b, const Block &sb, const Impl &so,
   if (!fused_proj && !use_w4a8 && config.is_qwen4_exp &&
       ((h == 2048U && config.num_experts == 256U) ||
        (h == 2560U && config.num_experts == 512U)) &&
-      t >= 2U && t <= 24U && !has_bypass_lora(kp) && !has_bypass_lora(vp)) {
+      t >= 2U &&
+      t <= ((detail::forward::q4_s10_wide_verify_enabled() ||
+             compiling_tree_verify_)
+                ? 32U
+                : 24U) &&
+      !has_bypass_lora(kp) && !has_bypass_lora(vp)) {
     const std::array<MaterializedWeightView, 2> ple_parts{kp, vp};
     const std::array<U32, 2> ple_ns{w, h};
     const std::array<Ref, 2> ple_outs{ple_key, ple_value};
@@ -1417,6 +1831,32 @@ void ple_layer(Encoder &e, const Block &b, const Block &sb, const Impl &so,
        hc_normed});
   e.dynamic(ngn, 7, words({t, h, streams, word(float(config.rms_norm_eps))}),
             0);
+  if (compiling_tree_verify_) {
+    auto &conv_cmd = e.emit(
+        "qwen_forward", "qwen4_ple_conv_tree", {.width = w}, {.width = 128},
+        {hc_normed, direct(b.get("ple_conv1d"), U64(w) * taps), ple_key,
+         sb.conv_state, hc_hidden, sb.ple_tree_replay, tree_rows_buf_});
+    e.dynamic(conv_cmd, 7, words({t, 0, w, taps, dilation, ring}), 0, 1);
+    return;
+  }
+  if (t > 1U &&
+      has_optional_kernel("qwen_forward", "qwen4_ple_conv_prefill") &&
+      has_optional_kernel("qwen_forward", "qwen4_ple_conv_commit_history")) {
+    const U32 gw = ((w & 3U) == 0U) ? (w >> 2U) : w;
+    const U32 tg_gw = std::min<U32>(gw, 128U);
+    auto &conv_pf = e.emit(
+        "qwen_forward", "qwen4_ple_conv_prefill", {.width = gw, .height = t},
+        {.width = tg_gw, .height = 1U},
+        {hc_normed, direct(b.get("ple_conv1d"), U64(w) * taps), ple_key,
+         sb.conv_state, hc_hidden});
+    e.dynamic(conv_pf, 5, words({t, 0, w, taps, dilation, ring}), 0, 1);
+    auto &conv_ch = e.emit(
+        "qwen_forward", "qwen4_ple_conv_commit_history",
+        {.width = gw, .height = std::min(t, ring)},
+        {.width = tg_gw, .height = 1U}, {hc_normed, sb.conv_state});
+    e.dynamic(conv_ch, 2, words({t, 0, w, taps, dilation, ring}), 0, 1);
+    return;
+  }
   auto &conv_cmd =
       e.emit("qwen_forward", "qwen4_ple_conv", {.width = w}, {.width = 128},
              {hc_normed, direct(b.get("ple_conv1d"), U64(w) * taps), ple_key,
@@ -1471,39 +1911,80 @@ void emit_qwen4_packed_ple_layer(Encoder &e, const Block &b,
       const U32 pos_ph = 0xFF000000U | U32(s);
       Ref slot_ple_embed = row_slice_ref(ple_embed, r_off, w_s, ple_k);
       for (const auto &batch : batches) {
-        auto &d = e.emit(
-            "qwen_forward", "qwen4_ple_hash_lookup_resident",
-            {.width = 32, .height = U64(w_s) * heads * groups_per_head},
-            {.width = 32},
-            {sp.ple_tokens, mul_ref, off_ref, sz_ref, batch.descs, slot_ple_embed,
-             batch.segs[0], batch.segs[1], batch.segs[2], batch.segs[3],
-             batch.segs[4], batch.segs[5], batch.segs[6], batch.segs[7],
-             batch.segs[8], batch.segs[9], batch.segs[10], batch.segs[11],
-             batch.segs[12], batch.segs[13], batch.segs[14], batch.segs[15],
-             batch.segs[16], batch.segs[17], batch.segs[18], batch.segs[19]},
-            first_lookup);
-        first_lookup = false;
-        const U64 off_lk = e.dynamic(
-            d, 26,
-            words({w_s, pos_ph, U32(config.ngram_size),
-                   U32(config.heads_per_ngram), U32(config.eos_token_id), heads,
-                   table.width, table.bits, batch.num_shards, groups_per_head,
-                   U32(batch.first_row), U32(batch.first_row >> 32),
-                   U32(batch.end_row), U32(batch.end_row >> 32),
-                   word(table.weight_scale), 0u}));
-        on_pos_patch(U32(s), off_lk, 1U);
+        if (table.is_row_interleaved()) {
+          auto &d = e.emit(
+              "qwen_forward", "qwen4_ple_hash_lookup_resident_interleaved",
+              {.width = 32, .height = U64(w_s) * heads * groups_per_head},
+              {.width = 32},
+              {sp.ple_tokens, mul_ref, off_ref, sz_ref, batch.descs,
+               slot_ple_embed, batch.segs[0], batch.segs[1], batch.segs[2],
+               batch.segs[3], batch.segs[4], batch.segs[5], batch.segs[6],
+               batch.segs[7], batch.segs[8], batch.segs[9], batch.segs[10],
+               batch.segs[11], batch.segs[12], batch.segs[13], batch.segs[14],
+               batch.segs[15], batch.segs[16], batch.segs[17], batch.segs[18],
+               batch.segs[19]},
+              first_lookup);
+          first_lookup = false;
+          const U64 off_lk = e.dynamic(
+              d, 26,
+              words({w_s, pos_ph, U32(config.ngram_size),
+                     U32(config.heads_per_ngram), U32(config.eos_token_id),
+                     heads, table.width, table.interleaved_format_code(),
+                     U32(table.row_bytes()), batch.num_shards, groups_per_head,
+                     0u, U32(batch.first_row), U32(batch.first_row >> 32),
+                     U32(batch.end_row), U32(batch.end_row >> 32),
+                     word(table.weight_scale), 0u}));
+          on_pos_patch(U32(s), off_lk, 1U);
+        } else {
+          auto &d = e.emit(
+              "qwen_forward", "qwen4_ple_hash_lookup_resident",
+              {.width = 32, .height = U64(w_s) * heads * groups_per_head},
+              {.width = 32},
+              {sp.ple_tokens, mul_ref, off_ref, sz_ref, batch.descs,
+               slot_ple_embed, batch.segs[0], batch.segs[1], batch.segs[2],
+               batch.segs[3], batch.segs[4], batch.segs[5], batch.segs[6],
+               batch.segs[7], batch.segs[8], batch.segs[9], batch.segs[10],
+               batch.segs[11], batch.segs[12], batch.segs[13], batch.segs[14],
+               batch.segs[15], batch.segs[16], batch.segs[17], batch.segs[18],
+               batch.segs[19]},
+              first_lookup);
+          first_lookup = false;
+          const U64 off_lk = e.dynamic(
+              d, 26,
+              words({w_s, pos_ph, U32(config.ngram_size),
+                     U32(config.heads_per_ngram), U32(config.eos_token_id),
+                     heads, table.width, table.bits, batch.num_shards,
+                     groups_per_head, U32(batch.first_row),
+                     U32(batch.first_row >> 32), U32(batch.end_row),
+                     U32(batch.end_row >> 32), word(table.weight_scale), 0u}));
+          on_pos_patch(U32(s), off_lk, 1U);
+        }
       }
     }
   } else {
     // 1-2. Staged mmap PLE: stage_ple_packed() already gathered per-slot N-gram
     // rows into contiguous b.codes/b.scales/b.biases and committed sp.ple_tokens.
-    const U64 end = U64(total_m) * heads;
-    auto &d = e.emit("qwen_forward", "qwen4_ple_lookup",
-                     {.width = U64(total_m) * ple_k}, {.width = 128},
-                     {b.indices, b.codes, b.scales, b.biases, ple_embed}, true);
-    e.dynamic(d, 5,
-              words({total_m, heads, table.width, table.bits, 0u, 0u, U32(end),
-                     U32(end >> 32), word(table.weight_scale), 1u}));
+    if (!e.profile.ple_first_dispatch_index.has_value()) {
+      e.profile.ple_first_dispatch_index = e.dispatch_count();
+    }
+    if (table.is_row_interleaved()) {
+      auto &d = e.emit("qwen_forward", "qwen4_ple_lookup_interleaved",
+                       {.width = U64(total_m) * ple_k}, {.width = 128},
+                       {b.codes, ple_embed}, true);
+      e.dynamic(d, 2,
+                words({total_m, heads, table.width,
+                       table.interleaved_format_code(), U32(table.row_bytes()),
+                       word(table.weight_scale), 0u, 0u}));
+    } else {
+      const U64 end = U64(total_m) * heads;
+      auto &d = e.emit("qwen_forward", "qwen4_ple_lookup",
+                       {.width = U64(total_m) * ple_k}, {.width = 128},
+                       {b.indices, b.codes, b.scales, b.biases, ple_embed},
+                       true);
+      e.dynamic(d, 5,
+                words({total_m, heads, table.width, table.bits, 0u, 0u, U32(end),
+                       U32(end >> 32), word(table.weight_scale), 1u}));
+    }
   }
 
   // 3. Shared 1x kp + vp NAX GEMMs across all total_m rows.
@@ -1550,7 +2031,9 @@ void emit_qwen4_packed_ple_layer(Encoder &e, const Block &b,
                         "legacy_route_v1", {}, false, total_m);
         packed_ple_fused = true;
       }
-    } else if (total_m >= 2U && total_m <= 24U) {
+    } else if (total_m >= 2U &&
+               total_m <=
+                   (detail::forward::q4_s10_wide_verify_enabled() ? 32U : 24U)) {
       const std::array<MaterializedWeightView, 2> ple_parts{kp, vp};
       const std::array<U32, 2> ple_ns{w, h};
       const std::array<Ref, 2> ple_outs{ple_key, ple_value};
@@ -1630,12 +2113,69 @@ Ref qsa_index_done_buf_{};
 // - Qwen3.8-Flash-Next (h=2560, f=640, shared_f=640, hc_count=4, hc_lowrank=320, 512x10 MoE, 36L GDN + 12L QSA)
 // Reuses (a8_qa, a8_sa, a8_ra) already emitted by attn_hc_read's fused mix_a8_g64.
 void qsa_index_proj(Encoder &e, const Block &b, const Block &sb,
-                    bool use_w4a8 = false) {
+                    const Impl &so, bool use_w4a8 = false) {
   if (!sb.index_raw.buffer)
     return;
   const U32 nh = config.indexer_n_heads, d = config.indexer_head_dim;
   const U32 n = (nh + 1) * d;
   const auto &w = b.get("index_index_qk_proj");
+  if (qsa_dense_k_only_eligible(e, so, w)) {
+    const U32 row_off = nh * d;
+    const U32 t = e.profile.capacity;
+    const U32 sel_t = nax_effective_select_t(e, std::nullopt);
+    const U32 defer_idx_bm8_cap =
+        (config.is_qwen4_exp &&
+         ((h == 2048U && config.num_experts == 256) ||
+          (h == 2560U && config.num_experts == 512)))
+            ? ((detail::forward::q4_s10_wide_verify_enabled() ||
+                compiling_tree_verify_)
+                   ? 32U
+                   : 24U)
+            : 8U;
+    const bool can_defer =
+        ((t == 1U) ||
+         (t >= 2U && t <= defer_idx_bm8_cap && affine_nax_active() &&
+          affine_nax_concat4_bm8_enabled())) &&
+        std::getenv("OMLX_M5_DISABLE_QKV_IDX_CONCAT4") == nullptr;
+    if (can_defer) {
+      flush_pending_qsa_idx_proj(&e);
+      pending_qsa_idx_proj_ = PendingQsaIdxProj{
+          .enc = &e,
+          .w = w,
+          .in = norm,
+          .out = index_qk,
+          .n = d,
+          .k = h,
+          .k_only = true,
+          .k_row_offset = row_off};
+      return;
+    }
+    if (use_w4a8 &&
+        try_linear_w4a8_base(e, w, norm, index_qk, n, h, std::nullopt, row_off,
+                             n, d)) {
+      return;
+    }
+    if (use_affine_nax_for_weight(w, sel_t)) {
+      if (const auto *tw = affine_nax_cache->find(w.object_id);
+          tw && tw->n == n && tw->k == h && !affine_nax_has_high_plane(tw->bits)) {
+        flush_pending_qsa_idx_proj(&e);
+        if (w.has_fwht64()) {
+          linear_affine_nax_fwht64(e, *tw, norm, fwht_scratch, affine_nax_xs,
+                                   index_qk, std::nullopt,
+                                   silicon_tuning.gpu_cores, row_off, n, d);
+        } else {
+          linear_affine_nax(e, *tw, norm, affine_nax_xs, index_qk, std::nullopt,
+                            silicon_tuning.gpu_cores, row_off, n, d);
+        }
+        e.record_weight(
+            w, n, h, "affine_nax_m5_v1", "affine_nax_m5_v1", {},
+            "linear_row_exact_portable_v1",
+            affine_nax_group(e, *tw, std::nullopt, silicon_tuning.gpu_cores),
+            true, std::nullopt);
+        return;
+      }
+    }
+  }
   if (use_w4a8 && try_linear_w4a8_base(e, w, norm, index_qk, n, h)) {
     emit_bypass_for_weight(e, w, norm, index_qk, n);
     return;
@@ -1680,7 +2220,10 @@ std::optional<U32> flash_next_deferrable_mean_tap(std::size_t cur_bi, U32 rows,
         streams == 4U && rank == 320U)) {
     return std::nullopt;
   }
-  if (use_w4a8 || rows == 0U || rows > 8U || features_ref.buffer == nullptr ||
+  const U32 max_tap_rows =
+      detail::forward::fn_s6_m16_hc_disabled() ? 8U : 16U;
+  if (use_w4a8 || rows == 0U || rows > max_tap_rows ||
+      features_ref.buffer == nullptr ||
       feature_layers.size() > 255U || hc_hidden.buffer == hc_up.buffer) {
     return std::nullopt;
   }
@@ -1754,9 +2297,34 @@ std::optional<U32> flash_next_deferrable_mean_tap(std::size_t cur_bi, U32 rows,
 
 void qwen4_layers(Encoder &e, bool verify, bool split, U32 envelope,
                   Ref input_tokens, const Impl *state_owner = nullptr,
-                  bool trunk_only = false, bool skip_final_hc = false) {
+                  bool trunk_only = false, bool skip_final_hc = false,
+                  bool *last_row_at_row0_out = nullptr) {
+  if (last_row_at_row0_out != nullptr) {
+    *last_row_at_row0_out = false;
+  }
   const Impl &so = state_owner ? *state_owner : *this;
   const U32 t = e.profile.capacity, streams = config.hc_count;
+  const bool last_layer_has_feature_tap = [&]() -> bool {
+    if (feature_layers.empty() || blocks.empty()) {
+      return false;
+    }
+    const U32 last_idx = blocks.back().layer_index;
+    const U32 num_blocks = U32(blocks.size());
+    if (dflash2_use_post_ple_l1_tap()) {
+      return std::ranges::any_of(feature_layers, [&](U32 fl) {
+        return fl + 1U == num_blocks;
+      });
+    }
+    return std::ranges::any_of(feature_layers, [&](U32 fl) {
+      return fl == last_idx;
+    });
+  }();
+  const bool last_layer_prune_cfg =
+      config.is_qwen4_exp && prefill_options_.allow_qwen4_last_layer_prune &&
+      !detail::forward::env_flag_enabled(
+          "OMLX_M5_DISABLE_Q4_S10_LAST_LAYER_PRUNE") &&
+      !verify && !compiling_tree_verify_ && !inspect_tensors_workspace &&
+      !route_trace.buffer && !blocks.empty() && !last_layer_has_feature_tap;
   const bool q4_w4a4 = use_w4a4_prefill(e, verify);
   const bool q4_w4a8 = !q4_w4a4 && use_w4a8_prefill(e, verify);
   if (q4_w4a4)
@@ -1770,7 +2338,8 @@ void qwen4_layers(Encoder &e, bool verify, bool split, U32 envelope,
   bool pending = false;
   bool hc_in_up = false;
   U32 inj_slot = 0u;
-  if (std::ranges::any_of(blocks,
+  if (!compiling_tree_verify_ &&
+      std::ranges::any_of(blocks,
                           [](const Block &b) { return b.ple_resident; })) {
     auto &copy = e.emit("qwen_forward", "qwen4_commit_tokens", {.width = t},
                         {.width = 64}, {input_tokens, so.ple_tokens});
@@ -1797,7 +2366,8 @@ void qwen4_layers(Encoder &e, bool verify, bool split, U32 envelope,
         e.dynamic(cp, 2, words({t, h * streams}), 0);
         hc_in_up = false;
       }
-      ple_layer(e, b, sb, so, q4_w4a8);
+      e.mark_sublayer("ple_layer", U16(b.layer_index));
+      ple_layer(e, b, sb, so, q4_w4a8, input_tokens);
     }
     std::optional<bool> attn_mix_a8 = std::nullopt;
     if (q4_w4a8 && !block_input_w4a8_mixed_fwht(b)) {
@@ -1823,6 +2393,7 @@ void qwen4_layers(Encoder &e, bool verify, bool split, U32 envelope,
       fused_attn_tap = deferred_mean_tap;
     }
     bool attn_tap_fused = false;
+    e.mark_sublayer("hc_read", U16(b.layer_index));
     hc_read(e, b.get("attn_hc_norm"), b.get("attn_input_mix_weight_down"),
             b.get("attn_input_mix_weight_up"),
             &b.get("attn_block_inject_weight"), pending, q4_w4a8, &hc_in_up,
@@ -1856,13 +2427,65 @@ void qwen4_layers(Encoder &e, bool verify, bool split, U32 envelope,
       }
     }
     if (b.type == LayerType::full_attention) {
+      const bool last_layer_kv_only =
+          last_layer_prune_cfg && bi + 1U == blocks.size() &&
+          !deferred_mean_tap.has_value() && trunk_only && !b.ple;
       e.mark_sublayer("linear_attn_qkv", U16(b.layer_index));
-      qsa_index_proj(e, b, sb, q4_w4a8);
+      qsa_index_proj(e, b, sb, so, q4_w4a8);
       attention(e, b, split, envelope, false, {}, nullptr, std::nullopt,
-                q4_w4a8, std::nullopt, q4_w4a4, {}, state_owner);
+                q4_w4a8, std::nullopt, q4_w4a4, {}, state_owner,
+                last_layer_kv_only);
     } else
       gdn(e, b, verify, false, nullptr, std::nullopt, q4_w4a8, q4_w4a4,
           state_owner);
+    if (last_layer_prune_cfg && bi + 1U == blocks.size() &&
+        !deferred_mean_tap.has_value()) {
+      if (trunk_only) {
+        // Path A: non-final prefill chunk — all persistent states (KV, QSA, GDN,
+        // PLE, DFlash2 features) for Layer 0..L-1 are already committed.
+        // hc_hidden/hc_up/delta are chunk-local scratch overwritten by next chunk.
+        flush_pending_qsa_idx_proj(&e);
+        return;
+      }
+      if (skip_final_hc && t > 1U &&
+          has_optional_kernel("qwen_forward", "qwen4_inject_last_row")) {
+        // Path B: final prefill chunk — only row (actual_t - 1) feeds lm_head.
+        // Inject row (actual_t - 1) into row 0 of the non-aliasing HC buffer,
+        // run Layer L-1 mlp_hc_read + mlp + hc_write at M=1, leaving completed
+        // 4-stream HC vector in hc_hidden[0].
+        e.begin_stage("layer." + std::to_string(b.layer_index) + ".mlp");
+        const U32 w_hc = h * streams;
+        const Ref hc_src_last = hc_in_up ? hc_up : hc_hidden;
+        const Ref hc_dst_last = hc_in_up ? hc_hidden : hc_up;
+        auto &inj_last = e.emit("qwen_forward", "qwen4_inject_last_row",
+                                {.width = w_hc}, {.width = 256},
+                                {hc_src_last, delta, hc_inject, hc_dst_last});
+        // Word 0 (rows) is patched dynamically to actual_t at runtime; word 3
+        // (inj_off) stays at static capacity stride matching attn_hc_read's inj_out_off.
+        e.dynamic(inj_last, 4, words({t, h, streams, inj_slot * t * streams}),
+                  0U);
+        bool tail_hc_in_up = !hc_in_up;
+        U32 tail_inj_slot = 0U;
+        const Ref tail_hc_ref{hc_dst_last.buffer, hc_dst_last.offset,
+                              mul(U64(w_hc), 2ULL)};
+        e.mark_sublayer("hc_read", U16(b.layer_index));
+        hc_read(e, b.get("mlp_hc_norm"), b.get("mlp_input_mix_weight_down"),
+                b.get("mlp_input_mix_weight_up"),
+                &b.get("mlp_block_inject_weight"), /*deferred=*/false,
+                /*use_w4a8=*/false, &tail_hc_in_up, &tail_inj_slot,
+                /*explicit_t=*/1U, tail_hc_ref);
+        mlp(e, b, b.layer_index, /*use_hidden=*/false, /*explicit_t=*/1U,
+            /*io_sq_slot=*/nullptr, /*out_sq_slot=*/std::nullopt,
+            /*next_layer_needs_a8=*/false, /*use_w4a8=*/false, /*verify=*/false,
+            /*use_w4a4=*/false);
+        hc_write(e, tail_hc_in_up, tail_inj_slot, /*explicit_t=*/1U);
+        if (last_row_at_row0_out != nullptr) {
+          *last_row_at_row0_out = true;
+        }
+        flush_pending_qsa_idx_proj(&e);
+        return;
+      }
+    }
     e.begin_stage("layer." + std::to_string(b.layer_index) + ".mlp");
     // Dual-model zero-requant MLP mix_a8 fusion:
     // - Qwen4-35B-A3B     (h=2048, f=512, shared_f=512, hc_count=4, hc_lowrank=256, 256x8 MoE, 30L GDN + 10L QSA)
@@ -1889,6 +2512,7 @@ void qwen4_layers(Encoder &e, bool verify, bool split, U32 envelope,
         mlp_mix_a8 = b.get("mlp_gate").has_fwht64();
       }
     }
+    e.mark_sublayer("hc_read", U16(b.layer_index));
     hc_read(e, b.get("mlp_hc_norm"), b.get("mlp_input_mix_weight_down"),
             b.get("mlp_input_mix_weight_up"), &b.get("mlp_block_inject_weight"),
             true, q4_w4a8, &hc_in_up, &inj_slot, std::nullopt, Ref{},
@@ -1944,6 +2568,7 @@ void qwen4_layers(Encoder &e, bool verify, bool split, U32 envelope,
     }
   }
   bool tail_tap_fused = false;
+  e.mark_sublayer("hc_read", U16(blocks.size()));
   hc_read(e, final_norm, final_hc_down, final_hc_up, nullptr, pending, q4_w4a8,
           &hc_in_up, &inj_slot, std::nullopt, Ref{}, std::nullopt, features,
           U32(feature_layers.size()), fused_tail_tap, &tail_tap_fused);
@@ -1969,29 +2594,59 @@ void qwen4_layers(Encoder &e, bool verify, bool split, U32 envelope,
   }
 }
 
-std::vector<Ref> checkpoint_recurrent_refs(U32 position) const {
-  std::vector<Ref> refs;
+struct CheckpointRecurrentEntry {
+  Ref ref{};
+  bool is_gdn_state0_f32 = false;
+};
+
+std::vector<CheckpointRecurrentEntry>
+checkpoint_recurrent_entries(U32 position) const {
+  std::vector<CheckpointRecurrentEntry> entries;
+  const U64 expected_gdn_f32_bytes =
+      (config.linear_num_value_heads > 0 && config.linear_value_head_dim > 0 &&
+       config.linear_key_head_dim > 0 &&
+       (config.linear_key_head_dim % 32) == 0)
+          ? (U64(config.linear_num_value_heads) *
+             U64(config.linear_value_head_dim) *
+             U64(config.linear_key_head_dim) * 4ULL)
+          : 0ULL;
   for (const auto &b : blocks) {
     if (!block_uses_kv_page_pool(b)) {
-      refs.push_back(b.state0);
-      refs.push_back(b.state1);
+      const bool is_f32_gdn_s0 =
+          (b.type == LayerType::linear_attention &&
+           expected_gdn_f32_bytes > 0ULL &&
+           b.state0.bytes == expected_gdn_f32_bytes);
+      entries.push_back({b.state0, is_f32_gdn_s0});
+      entries.push_back({b.state1, false});
     }
     if (b.ple)
-      refs.push_back(b.conv_state);
+      entries.push_back({b.conv_state, false});
     if (b.index_raw.buffer) {
       const U32 ratio = config.indexer_compress_ratio,
                 d = config.indexer_head_dim;
       const U32 complete = position / ratio;
-      refs.push_back({b.index_pooled.buffer, 0, U64(complete) * d * 2});
+      entries.push_back({{b.index_pooled.buffer, 0, U64(complete) * d * 2},
+                         false});
       // Unconditionally snapshot the full 64-token (16 KiB) index_raw ring so
       // non-64-aligned frontiers never hit a 64-slot ring wrap split and every
       // checkpoint shares a fixed slot layout for static UMA copy plans.
-      refs.push_back({b.index_raw.buffer, 0, b.index_raw.bytes});
+      entries.push_back({{b.index_raw.buffer, 0, b.index_raw.bytes}, false});
     }
   }
   if (ple_tokens.buffer) {
     const U32 n = std::min(position, U32(config.ngram_size - 1));
-    refs.push_back({ple_tokens.buffer, U64(position - n) * 4, U64(n) * 4});
+    entries.push_back(
+        {{ple_tokens.buffer, U64(position - n) * 4, U64(n) * 4}, false});
+  }
+  return entries;
+}
+
+std::vector<Ref> checkpoint_recurrent_refs(U32 position) const {
+  const auto entries = checkpoint_recurrent_entries(position);
+  std::vector<Ref> refs;
+  refs.reserve(entries.size());
+  for (const auto &entry : entries) {
+    refs.push_back(entry.ref);
   }
   return refs;
 }

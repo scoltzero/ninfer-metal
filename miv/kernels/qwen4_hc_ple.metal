@@ -136,6 +136,28 @@ kernel void qwen4_inject_out(device const bfloat *src,
                   float(bfloat(g * float(branch[t * p.h + i % p.h]))));
 }
 
+// Single-row last-token HC injection for Layer L-1 M=1 tail pruning (0 B SRAM, 0 B spill).
+// Bit-exact (0-ULP) with qwen4_inject_out followed by omlx_m5_forward_last_row:
+// reads row r = p.rows - 1 from src [rows, streams, h], branch [rows, h], and
+// raw_gate[p.inj_off + r * streams + s], writing row 0 into non-aliasing dst [streams, h].
+[[max_total_threads_per_threadgroup(256)]]
+kernel void qwen4_inject_last_row(device const bfloat *src,
+                                  device const bfloat *branch,
+                                  device const bfloat *raw_gate,
+                                  device bfloat *dst,
+                                  constant HcInjectOutParams &p,
+                                  uint i [[thread_position_in_grid]]) {
+  const uint w = p.h * p.streams;
+  if (i >= w || p.rows == 0u)
+    return;
+  const uint r = p.rows - 1u;
+  const uint s = i / p.h;
+  const uint c = i % p.h;
+  const float g = float(raw_gate[p.inj_off + r * p.streams + s]);
+  dst[i] = bfloat(float(src[r * w + i]) +
+                  float(bfloat(g * float(branch[r * p.h + c]))));
+}
+
 // DFlash2 auxiliary feature capture for completed 0-based Qwen4 hyper-connection
 // layers (`hidden_states.unflatten(-1, (hc_count, hidden_size)).mean(dim=-2)`):
 // averages `hc_hidden` [tokens, streams, hidden] over `streams` in FP32 and
@@ -364,6 +386,383 @@ kernel void qwen4_ple_hash_lookup_resident(
       bfloat(float(c) * float(scale_base[sb_idx]) + float(bias_base[sb_idx]));
   out[(ulong(tok) * p.heads + head) * p.width + col] =
       bfloat(float(val) * p.weight_scale);
+}
+
+[[max_total_threads_per_threadgroup(32)]]
+kernel void qwen4_ple_hash_lookup_resident_tree(
+    device const uint *history [[buffer(0)]],
+    device const long *mul [[buffer(1)]],
+    device const long *offsets [[buffer(2)]],
+    device const long *sizes [[buffer(3)]],
+    device const PleShardDesc *shards [[buffer(4)]],
+    device bfloat *out [[buffer(5)]],
+    device const uchar *seg0 [[buffer(6)]],
+    device const uchar *seg1 [[buffer(7)]],
+    device const uchar *seg2 [[buffer(8)]],
+    device const uchar *seg3 [[buffer(9)]],
+    device const uchar *seg4 [[buffer(10)]],
+    device const uchar *seg5 [[buffer(11)]],
+    device const uchar *seg6 [[buffer(12)]],
+    device const uchar *seg7 [[buffer(13)]],
+    device const uchar *seg8 [[buffer(14)]],
+    device const uchar *seg9 [[buffer(15)]],
+    device const uchar *seg10 [[buffer(16)]],
+    device const uchar *seg11 [[buffer(17)]],
+    device const uchar *seg12 [[buffer(18)]],
+    device const uchar *seg13 [[buffer(19)]],
+    device const uchar *seg14 [[buffer(20)]],
+    device const uchar *seg15 [[buffer(21)]],
+    device const uchar *seg16 [[buffer(22)]],
+    device const uchar *seg17 [[buffer(23)]],
+    device const uchar *seg18 [[buffer(24)]],
+    device const uchar *seg19 [[buffer(25)]],
+    device const uint *tree_tokens [[buffer(26)]],
+    device const SpecTreeRow *tree_rows [[buffer(27)]],
+    constant PleResidentLookupParams &p [[buffer(28)]],
+    uint lane [[thread_index_in_simdgroup]],
+    uint3 g [[threadgroup_position_in_grid]]) {
+  const uint total_groups = p.rows * p.heads * p.groups_per_head;
+  if (g.y >= total_groups)
+    return;
+  const uint g_in_head = g.y % p.groups_per_head;
+  const uint th = g.y / p.groups_per_head;
+  const uint tok = th / p.heads;
+  const uint head = th % p.heads;
+  const uint col = g_in_head * 32u + lane;
+  if (col >= p.width)
+    return;
+
+  const uint order = head / p.heads_per_ngram + 2u;
+  ulong hash = ulong(tree_tokens[tok]) * ulong(mul[0]);
+  bool at_eos = false;
+  uint cur = tok;
+  uint hist_lag = 0u;
+  for (uint lag = 1u; lag < order; ++lag) {
+    uint tk;
+    if (cur > 0u) {
+      cur = uint(tree_rows[cur].parent);
+      tk = !at_eos ? tree_tokens[cur] : p.eos;
+    } else {
+      ++hist_lag;
+      tk = (p.start >= hist_lag && !at_eos) ? history[p.start - hist_lag] : p.eos;
+    }
+    at_eos |= (tk == p.eos);
+    hash ^= ulong(tk) * ulong(mul[lag]);
+  }
+  const long rem = as_type<long>(hash) % sizes[head];
+  const ulong idx = ulong(offsets[head] + (rem < 0 ? rem + sizes[head] : rem));
+  if (idx < p.batch_first || idx >= p.batch_end)
+    return;
+
+  uint lo = 0u, hi = p.num_shards;
+  while (lo < hi) {
+    const uint mid = (lo + hi) >> 1u;
+    if (shards[mid].end_row <= idx)
+      lo = mid + 1u;
+    else
+      hi = mid;
+  }
+  if (lo >= p.num_shards)
+    return;
+  const PleShardDesc desc = shards[lo];
+  if (idx < desc.first_row || idx >= desc.end_row)
+    return;
+
+  const device uchar *code_base =
+      ple_select_seg(desc.code_seg, seg0, seg1, seg2, seg3, seg4, seg5, seg6,
+                     seg7, seg8, seg9, seg10, seg11, seg12, seg13, seg14, seg15,
+                     seg16, seg17, seg18, seg19) +
+      desc.code_offset;
+  const device bfloat *scale_base = reinterpret_cast<const device bfloat *>(
+      ple_select_seg(desc.scale_seg, seg0, seg1, seg2, seg3, seg4, seg5, seg6,
+                     seg7, seg8, seg9, seg10, seg11, seg12, seg13, seg14, seg15,
+                     seg16, seg17, seg18, seg19) +
+      desc.scale_offset);
+  const device bfloat *bias_base = reinterpret_cast<const device bfloat *>(
+      ple_select_seg(desc.bias_seg, seg0, seg1, seg2, seg3, seg4, seg5, seg6,
+                     seg7, seg8, seg9, seg10, seg11, seg12, seg13, seg14, seg15,
+                     seg16, seg17, seg18, seg19) +
+      desc.bias_offset);
+
+  const ulong j = (idx - desc.first_row) * ulong(p.width) + ulong(col);
+  const uint c = p.bits == 4u
+                     ? ((uint(code_base[j >> 1u]) >> ((col & 1u) * 4u)) & 15u)
+                     : uint(code_base[j]);
+  const ulong sb_idx = j >> 5u;
+  const bfloat val =
+      bfloat(float(c) * float(scale_base[sb_idx]) + float(bias_base[sb_idx]));
+  out[(ulong(tok) * p.heads + head) * p.width + col] =
+      bfloat(float(val) * p.weight_scale);
+}
+
+inline float ple_decode_fp8_e4m3fn(uchar b) {
+  const uint exp = (uint(b) >> 3u) & 0xFu;
+  const uint man = uint(b) & 0x7u;
+  if (exp == 0u) {
+    const float mag = float(man) * 0.001953125f;
+    return (b & 0x80u) ? -mag : mag;
+  }
+  const uint f32_bits =
+      (uint(b & 0x80u) << 24u) | ((exp + 120u) << 23u) | (man << 20u);
+  return as_type<float>(f32_bits);
+}
+
+inline bfloat ple_unpack_row_elem(const device uchar *row_ptr, uint col,
+                                  uint width, uint format_code,
+                                  float weight_scale) {
+  const uint g = width >> 5u;
+  const uint grp = col >> 5u;
+  if (format_code == 2u) {
+    const uchar q = row_ptr[col];
+    const uchar e = row_ptr[width + grp];
+    const float sc = as_type<float>(uint(e) << 23u);
+    const bfloat val = bfloat(ple_decode_fp8_e4m3fn(q) * sc);
+    return bfloat(float(val) * weight_scale);
+  }
+  if (format_code == 1u) {
+    const uint lo4 = (uint(row_ptr[col >> 1u]) >> ((col & 1u) * 4u)) & 15u;
+    const uint hi2 =
+        (uint(row_ptr[(width >> 1u) + (col >> 2u)]) >> ((col & 3u) * 2u)) & 3u;
+    const uint c = lo4 | (hi2 << 4u);
+    const device bfloat *scales =
+        reinterpret_cast<const device bfloat *>(row_ptr + ((width * 3u) >> 2u));
+    const device bfloat *biases = scales + g;
+    const bfloat val =
+        bfloat(float(c) * float(scales[grp]) + float(biases[grp]));
+    return bfloat(float(val) * weight_scale);
+  }
+  const uint c = (uint(row_ptr[col >> 1u]) >> ((col & 1u) * 4u)) & 15u;
+  const device bfloat *scales =
+      reinterpret_cast<const device bfloat *>(row_ptr + (width >> 1u));
+  const device bfloat *biases = scales + g;
+  const bfloat val =
+      bfloat(float(c) * float(scales[grp]) + float(biases[grp]));
+  return bfloat(float(val) * weight_scale);
+}
+
+struct PleInterleavedLookupParams {
+  uint rows;
+  uint heads;
+  uint width;
+  uint format_code;
+  uint row_bytes;
+  float weight_scale;
+  uint pad0;
+  uint pad1;
+};
+
+[[max_total_threads_per_threadgroup(128)]]
+kernel void qwen4_ple_lookup_interleaved(
+    device const uchar *data [[buffer(0)]],
+    device bfloat *out [[buffer(1)]],
+    constant PleInterleavedLookupParams &p [[buffer(2)]],
+    uint i [[thread_position_in_grid]]) {
+  const uint r = i / p.width;
+  if (r >= p.rows * p.heads)
+    return;
+  const uint col = i % p.width;
+  const device uchar *row_ptr = data + ulong(r) * ulong(p.row_bytes);
+  out[i] =
+      ple_unpack_row_elem(row_ptr, col, p.width, p.format_code, p.weight_scale);
+}
+
+struct PleInterleavedShardDesc {
+  ulong first_row;
+  ulong end_row;
+  ulong data_offset;
+  uint data_seg;
+  uint pad;
+};
+
+struct PleInterleavedResidentParams {
+  uint rows;
+  uint start;
+  uint n;
+  uint heads_per_ngram;
+  uint eos;
+  uint heads;
+  uint width;
+  uint format_code;
+  uint row_bytes;
+  uint num_shards;
+  uint groups_per_head;
+  uint pad0;
+  ulong batch_first;
+  ulong batch_end;
+  float weight_scale;
+  uint pad1;
+};
+
+[[max_total_threads_per_threadgroup(32)]]
+kernel void qwen4_ple_hash_lookup_resident_interleaved(
+    device const uint *history [[buffer(0)]],
+    device const long *mul [[buffer(1)]],
+    device const long *offsets [[buffer(2)]],
+    device const long *sizes [[buffer(3)]],
+    device const PleInterleavedShardDesc *shards [[buffer(4)]],
+    device bfloat *out [[buffer(5)]],
+    device const uchar *seg0 [[buffer(6)]],
+    device const uchar *seg1 [[buffer(7)]],
+    device const uchar *seg2 [[buffer(8)]],
+    device const uchar *seg3 [[buffer(9)]],
+    device const uchar *seg4 [[buffer(10)]],
+    device const uchar *seg5 [[buffer(11)]],
+    device const uchar *seg6 [[buffer(12)]],
+    device const uchar *seg7 [[buffer(13)]],
+    device const uchar *seg8 [[buffer(14)]],
+    device const uchar *seg9 [[buffer(15)]],
+    device const uchar *seg10 [[buffer(16)]],
+    device const uchar *seg11 [[buffer(17)]],
+    device const uchar *seg12 [[buffer(18)]],
+    device const uchar *seg13 [[buffer(19)]],
+    device const uchar *seg14 [[buffer(20)]],
+    device const uchar *seg15 [[buffer(21)]],
+    device const uchar *seg16 [[buffer(22)]],
+    device const uchar *seg17 [[buffer(23)]],
+    device const uchar *seg18 [[buffer(24)]],
+    device const uchar *seg19 [[buffer(25)]],
+    constant PleInterleavedResidentParams &p [[buffer(26)]],
+    uint lane [[thread_index_in_simdgroup]],
+    uint3 g [[threadgroup_position_in_grid]]) {
+  const uint total_groups = p.rows * p.heads * p.groups_per_head;
+  if (g.y >= total_groups)
+    return;
+  const uint g_in_head = g.y % p.groups_per_head;
+  const uint th = g.y / p.groups_per_head;
+  const uint tok = th / p.heads;
+  const uint head = th % p.heads;
+  const uint col = g_in_head * 32u + lane;
+  if (col >= p.width)
+    return;
+
+  const uint pos = p.start + tok;
+  const uint order = head / p.heads_per_ngram + 2u;
+  ulong hash = ulong(history[pos]) * ulong(mul[0]);
+  bool at_eos = false;
+  for (uint lag = 1u; lag < order; ++lag) {
+    const uint tk = pos >= lag && !at_eos ? history[pos - lag] : p.eos;
+    at_eos |= (tk == p.eos);
+    hash ^= ulong(tk) * ulong(mul[lag]);
+  }
+  const long rem = as_type<long>(hash) % sizes[head];
+  const ulong idx = ulong(offsets[head] + (rem < 0 ? rem + sizes[head] : rem));
+  if (idx < p.batch_first || idx >= p.batch_end)
+    return;
+
+  uint lo = 0u, hi = p.num_shards;
+  while (lo < hi) {
+    const uint mid = (lo + hi) >> 1u;
+    if (shards[mid].end_row <= idx)
+      lo = mid + 1u;
+    else
+      hi = mid;
+  }
+  if (lo >= p.num_shards)
+    return;
+  const PleInterleavedShardDesc desc = shards[lo];
+  if (idx < desc.first_row || idx >= desc.end_row)
+    return;
+
+  const device uchar *data_base =
+      ple_select_seg(desc.data_seg, seg0, seg1, seg2, seg3, seg4, seg5, seg6,
+                     seg7, seg8, seg9, seg10, seg11, seg12, seg13, seg14, seg15,
+                     seg16, seg17, seg18, seg19) +
+      desc.data_offset;
+  const device uchar *row_ptr =
+      data_base + (idx - desc.first_row) * ulong(p.row_bytes);
+  out[(ulong(tok) * p.heads + head) * p.width + col] =
+      ple_unpack_row_elem(row_ptr, col, p.width, p.format_code, p.weight_scale);
+}
+
+[[max_total_threads_per_threadgroup(32)]]
+kernel void qwen4_ple_hash_lookup_resident_interleaved_tree(
+    device const uint *history [[buffer(0)]],
+    device const long *mul [[buffer(1)]],
+    device const long *offsets [[buffer(2)]],
+    device const long *sizes [[buffer(3)]],
+    device const PleInterleavedShardDesc *shards [[buffer(4)]],
+    device bfloat *out [[buffer(5)]],
+    device const uchar *seg0 [[buffer(6)]],
+    device const uchar *seg1 [[buffer(7)]],
+    device const uchar *seg2 [[buffer(8)]],
+    device const uchar *seg3 [[buffer(9)]],
+    device const uchar *seg4 [[buffer(10)]],
+    device const uchar *seg5 [[buffer(11)]],
+    device const uchar *seg6 [[buffer(12)]],
+    device const uchar *seg7 [[buffer(13)]],
+    device const uchar *seg8 [[buffer(14)]],
+    device const uchar *seg9 [[buffer(15)]],
+    device const uchar *seg10 [[buffer(16)]],
+    device const uchar *seg11 [[buffer(17)]],
+    device const uchar *seg12 [[buffer(18)]],
+    device const uchar *seg13 [[buffer(19)]],
+    device const uchar *seg14 [[buffer(20)]],
+    device const uchar *seg15 [[buffer(21)]],
+    device const uchar *seg16 [[buffer(22)]],
+    device const uchar *seg17 [[buffer(23)]],
+    device const uchar *seg18 [[buffer(24)]],
+    device const uchar *seg19 [[buffer(25)]],
+    device const uint *tree_tokens [[buffer(26)]],
+    device const SpecTreeRow *tree_rows [[buffer(27)]],
+    constant PleInterleavedResidentParams &p [[buffer(28)]],
+    uint lane [[thread_index_in_simdgroup]],
+    uint3 g [[threadgroup_position_in_grid]]) {
+  const uint total_groups = p.rows * p.heads * p.groups_per_head;
+  if (g.y >= total_groups)
+    return;
+  const uint g_in_head = g.y % p.groups_per_head;
+  const uint th = g.y / p.groups_per_head;
+  const uint tok = th / p.heads;
+  const uint head = th % p.heads;
+  const uint col = g_in_head * 32u + lane;
+  if (col >= p.width)
+    return;
+
+  const uint order = head / p.heads_per_ngram + 2u;
+  ulong hash = ulong(tree_tokens[tok]) * ulong(mul[0]);
+  bool at_eos = false;
+  uint cur = tok;
+  uint hist_lag = 0u;
+  for (uint lag = 1u; lag < order; ++lag) {
+    uint tk;
+    if (cur > 0u) {
+      cur = uint(tree_rows[cur].parent);
+      tk = !at_eos ? tree_tokens[cur] : p.eos;
+    } else {
+      ++hist_lag;
+      tk = (p.start >= hist_lag && !at_eos) ? history[p.start - hist_lag] : p.eos;
+    }
+    at_eos |= (tk == p.eos);
+    hash ^= ulong(tk) * ulong(mul[lag]);
+  }
+  const long rem = as_type<long>(hash) % sizes[head];
+  const ulong idx = ulong(offsets[head] + (rem < 0 ? rem + sizes[head] : rem));
+  if (idx < p.batch_first || idx >= p.batch_end)
+    return;
+
+  uint lo = 0u, hi = p.num_shards;
+  while (lo < hi) {
+    const uint mid = (lo + hi) >> 1u;
+    if (shards[mid].end_row <= idx)
+      lo = mid + 1u;
+    else
+      hi = mid;
+  }
+  if (lo >= p.num_shards)
+    return;
+  const PleInterleavedShardDesc desc = shards[lo];
+  if (idx < desc.first_row || idx >= desc.end_row)
+    return;
+
+  const device uchar *data_base =
+      ple_select_seg(desc.data_seg, seg0, seg1, seg2, seg3, seg4, seg5, seg6,
+                     seg7, seg8, seg9, seg10, seg11, seg12, seg13, seg14, seg15,
+                     seg16, seg17, seg18, seg19) +
+      desc.data_offset;
+  const device uchar *row_ptr =
+      data_base + (idx - desc.first_row) * ulong(p.row_bytes);
+  out[(ulong(tok) * p.heads + head) * p.width + col] =
+      ple_unpack_row_elem(row_ptr, col, p.width, p.format_code, p.weight_scale);
 }
 
 [[max_total_threads_per_threadgroup(256)]]
@@ -807,6 +1206,185 @@ kernel void qwen4_ple_conv(device const bfloat *x, device const bfloat *w,
     float act = float(bfloat(conv / (1.f + exp(-conv))));
     hidden[i] = bfloat(float(hidden[i]) + float(bfloat(float(gated[i]) + act)));
   }
+}
+
+kernel void qwen4_ple_conv_prefill(
+    device const bfloat *x [[buffer(0)]],
+    device const bfloat *w [[buffer(1)]],
+    device const bfloat *gated [[buffer(2)]],
+    device const bfloat *history [[buffer(3)]],
+    device bfloat *hidden [[buffer(4)]],
+    constant PleConvParams &p [[buffer(5)]],
+    uint2 gid [[thread_position_in_grid]]) {
+  const uint t = gid.y;
+  if (t >= p.rows)
+    return;
+  const uint pos = p.start + t;
+  if ((p.width & 3u) == 0u) {
+    const uint w4 = p.width >> 2u;
+    const uint c4 = gid.x;
+    if (c4 >= w4)
+      return;
+    const uint c_base = c4 << 2u;
+    const ulong i4 = ulong(t) * w4 + c4;
+    const device bfloat4 *x4 = reinterpret_cast<const device bfloat4 *>(x);
+    const device bfloat4 *hist4 =
+        reinterpret_cast<const device bfloat4 *>(history);
+    const device bfloat4 *g4 = reinterpret_cast<const device bfloat4 *>(gated);
+    device bfloat4 *h4 = reinterpret_cast<device bfloat4 *>(hidden);
+    float4 sum = float4(0.0f);
+    for (uint k = 0; k < p.taps; ++k) {
+      const uint lag = (p.taps - k - 1u) * p.dilation;
+      bfloat4 val_bf = bfloat4(bfloat(0.0f));
+      if (lag == 0u) {
+        val_bf = x4[i4];
+      } else if (t >= lag) {
+        val_bf = x4[ulong(t - lag) * w4 + c4];
+      } else if (pos >= lag) {
+        val_bf = hist4[ulong((pos - lag) % p.ring) * w4 + c4];
+      }
+      const float4 val = float4(val_bf);
+      const float4 wk = float4(
+          float(w[ulong(c_base + 0u) * p.taps + k]),
+          float(w[ulong(c_base + 1u) * p.taps + k]),
+          float(w[ulong(c_base + 2u) * p.taps + k]),
+          float(w[ulong(c_base + 3u) * p.taps + k]));
+      sum = fma(val, wk, sum);
+    }
+    const float4 conv = float4(bfloat4(sum));
+    const float4 act = float4(bfloat4(conv / (1.0f + exp(-conv))));
+    const float4 gv = float4(g4[i4]);
+    const float4 hv = float4(h4[i4]);
+    h4[i4] = bfloat4(hv + float4(bfloat4(gv + act)));
+    return;
+  }
+  const uint c = gid.x;
+  if (c >= p.width)
+    return;
+  const ulong i = ulong(t) * p.width + c;
+  float sum = 0.0f;
+  for (uint k = 0; k < p.taps; ++k) {
+    const uint lag = (p.taps - k - 1u) * p.dilation;
+    float val = 0.0f;
+    if (lag == 0u) {
+      val = float(x[i]);
+    } else if (t >= lag) {
+      val = float(x[ulong(t - lag) * p.width + c]);
+    } else if (pos >= lag) {
+      val = float(history[ulong((pos - lag) % p.ring) * p.width + c]);
+    }
+    sum = fma(val, float(w[ulong(c) * p.taps + k]), sum);
+  }
+  const float conv = float(bfloat(sum));
+  const float act = float(bfloat(conv / (1.0f + exp(-conv))));
+  hidden[i] = bfloat(float(hidden[i]) + float(bfloat(float(gated[i]) + act)));
+}
+
+kernel void qwen4_ple_conv_commit_history(
+    device const bfloat *x [[buffer(0)]],
+    device bfloat *history [[buffer(1)]],
+    constant PleConvParams &p [[buffer(2)]],
+    uint2 gid [[thread_position_in_grid]]) {
+  const uint keep = min(p.rows, p.ring);
+  const uint r = gid.y;
+  if (r >= keep)
+    return;
+  const uint t_src = p.rows - keep + r;
+  const uint pos = p.start + t_src;
+  const uint dst_slot = pos % p.ring;
+  if ((p.width & 3u) == 0u) {
+    const uint w4 = p.width >> 2u;
+    if (gid.x >= w4)
+      return;
+    const device bfloat4 *x4 = reinterpret_cast<const device bfloat4 *>(x);
+    device bfloat4 *hist4 = reinterpret_cast<device bfloat4 *>(history);
+    hist4[ulong(dst_slot) * w4 + gid.x] = x4[ulong(t_src) * w4 + gid.x];
+    return;
+  }
+  if (gid.x >= p.width)
+    return;
+  history[ulong(dst_slot) * p.width + gid.x] = x[ulong(t_src) * p.width + gid.x];
+}
+
+kernel void qwen4_ple_conv_tree(
+    device const bfloat *x [[buffer(0)]],
+    device const bfloat *w [[buffer(1)]],
+    device const bfloat *gated [[buffer(2)]],
+    device const bfloat *history [[buffer(3)]],
+    device bfloat *hidden [[buffer(4)]],
+    device bfloat *tree_replay [[buffer(5)]],
+    device const SpecTreeRow *tree_rows [[buffer(6)]],
+    constant PleConvParams &p [[buffer(7)]],
+    uint c [[thread_position_in_grid]]) {
+  if (c >= p.width)
+    return;
+  for (uint t = 0; t < p.rows; ++t) {
+    const uint i = t * p.width + c;
+    const bfloat x_i = x[i];
+    tree_replay[i] = x_i;
+    float sum = 0.0f;
+    for (uint k = 0; k < p.taps; ++k) {
+      const uint lag = (p.taps - k - 1u) * p.dilation;
+      float val = 0.0f;
+      if (lag == 0u) {
+        val = float(x_i);
+      } else {
+        uint cur = t;
+        uint rem = lag;
+        while (cur > 0u && rem > 0u) {
+          cur = uint(tree_rows[cur].parent);
+          --rem;
+        }
+        if (rem == 0u) {
+          val = float(x[cur * p.width + c]);
+        } else if (p.start >= rem) {
+          val = float(history[((p.start - rem) % p.ring) * p.width + c]);
+        }
+      }
+      sum = fma(val, float(w[c * p.taps + k]), sum);
+    }
+    const float conv = float(bfloat(sum));
+    const float act = float(bfloat(conv / (1.f + exp(-conv))));
+    hidden[i] = bfloat(float(hidden[i]) + float(bfloat(float(gated[i]) + act)));
+  }
+}
+
+struct PleTreeCommitParams {
+  uint count;
+  uint start;
+  uint width;
+  uint ring;
+  uint slot_offset;
+  uint pad;
+};
+
+kernel void qwen4_commit_tree_tokens_slot(
+    device const uint *tree_tokens [[buffer(0)]],
+    device uint *history [[buffer(1)]],
+    device const uint *accepted_path_slots [[buffer(2)]],
+    constant uint4 &p [[buffer(3)]],
+    uint i [[thread_position_in_grid]]) {
+  if (i < p.x) {
+    const uint src_row = accepted_path_slots[p.z + i];
+    history[p.y + i] = tree_tokens[src_row];
+  }
+}
+
+kernel void qwen4_ple_commit_conv_tree_state(
+    device const bfloat *tree_replay [[buffer(0)]],
+    device bfloat *history [[buffer(1)]],
+    device const uint *accepted_path_slots [[buffer(2)]],
+    constant PleTreeCommitParams &p [[buffer(3)]],
+    uint i [[thread_position_in_grid]]) {
+  const ulong total = ulong(p.count) * p.width;
+  if (ulong(i) >= total || p.ring == 0u)
+    return;
+  const uint s = i / p.width;
+  const uint c = i % p.width;
+  const uint src_row = accepted_path_slots[p.slot_offset + s];
+  const uint dst_row = (p.start + s) % p.ring;
+  history[ulong(dst_row) * p.width + c] =
+      tree_replay[ulong(src_row) * p.width + c];
 }
 
 // MTP carries the pre-mixer residual streams between chained draft steps.

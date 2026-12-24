@@ -391,9 +391,7 @@ int main(int argc, char **argv) {
     require(!gqa_flash_prefill_tail_needs_split_kv(32u, 24u, 4u, 2048u, 80u),
             "T=32 at 2K (<4K) must stay on single-pass GQA Flash");
 
-    const bool is_apple10 =
-        ctx.capabilities().device_name.starts_with("Apple M5") ||
-        ctx.capabilities().profile.probe.apple_gpu_family >= 10;
+    const bool is_apple10 = ctx.device_capability().is_apple10_or_newer;
     const bool force_run = env_flag_enabled("OMLX_M5_FORCE_RUN_GQA_FLASH_TEST");
     report["apple_gpu_family"] = ctx.capabilities().profile.probe.apple_gpu_family;
     report["apple10_nax_frag16x16_executed"] = (is_apple10 || force_run);

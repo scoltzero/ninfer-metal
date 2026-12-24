@@ -130,6 +130,9 @@ pub struct MivGrammarCallbacks {
         unsafe extern "C" fn(ctx: *mut c_void, committed: *const i32, committed_len: usize),
     >,
     pub destroy: Option<unsafe extern "C" fn(ctx: *mut c_void)>,
+    pub compute_forced_tokens: Option<
+        unsafe extern "C" fn(ctx: *mut c_void, out_tokens: *mut u32, max_tokens: usize) -> usize,
+    >,
 }
 
 unsafe impl Send for MivGrammarCallbacks {}
@@ -655,6 +658,8 @@ pub struct LoadedModelMetadata {
     pub reasoning_parser: Option<String>,
     #[serde(default)]
     pub tool_parser: Option<String>,
+    #[serde(default)]
+    pub max_context: usize,
 }
 
 #[derive(Clone, Debug, Deserialize)]

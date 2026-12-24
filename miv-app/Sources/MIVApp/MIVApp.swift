@@ -60,6 +60,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
     var window: NSWindow? { mainAppWindow() ?? fallbackWindow }
     private(set) var statusItem: NSStatusItem?
     private var polling: Task<Void, Never>?
+    private var didCleanUpOnTermination = false
     let activity = DashboardActivity()
     let ledger = UsageLedger()
     private let systemItems = SystemMenubarItemsController()
@@ -204,6 +205,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
     func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool { false }
 
     func applicationWillTerminate(_ notification: Notification) {
+        performTerminationCleanupIfNeeded()
+    }
+
+    @MainActor func performTerminationCleanupIfNeeded() {
+        guard !didCleanUpOnTermination else { return }
+        didCleanUpOnTermination = true
         ledger.saveIfNeeded(force: true)
         polling?.cancel()
         NotificationCenter.default.removeObserver(self)
@@ -363,7 +370,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
         }
         let models = submenu("模型", "shippingbox")
         let loaded = Set((service.health?.models ?? []).map(\.id))
-        let library = service.settings.mode == .managed ? service.libraryRows : []
+        let library = service.settings.mode == .managed ? service.partitionedLibraryRows().mainModels : []
         let visible = library.filter { model in
             MenubarMetricPrefs.modelLibraryScope == .all || model.favorite || loaded.contains(model.apiID)
         }

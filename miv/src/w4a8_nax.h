@@ -468,11 +468,21 @@ inline void linear_affine_w4a8_nax_swiglu_fwht64_a8(
   const std::string mode_tag =
       use_q4_int4b ? std::string("q4_int4b")
                    : ((tag_g == tag_u) ? tag_g : (tag_g + "_" + tag_u));
-  const std::string fn = "omlx_m5_affine_w4a8_nax_" + mode_tag + "_g" +
-                         std::to_string(eff_gs) +
-                         "_swiglu_bm64_bn64_out64_sk1_fwht64_a8";
+  const bool use_bm32 =
+      (gw.bits == 41u && uw.bits == 41u && eff_gs == 64u && !use_q4_int4b &&
+       t <= 1024u && eff_n <= 640u &&
+       !env_flag_enabled("OMLX_M5_DISABLE_W4A8_SWIGLU_BM32"));
+  const std::string fn =
+      use_bm32
+          ? std::string(
+                "omlx_m5_affine_w4a8_nax_mivfp4_gauss_g64_swiglu_bm32_bn64_out64_sk1_fwht64_a8")
+          : ("omlx_m5_affine_w4a8_nax_" + mode_tag + "_g" +
+             std::to_string(eff_gs) +
+             "_swiglu_bm64_bn64_out64_sk1_fwht64_a8");
   const U32 x_tiles = eff_n / 64u;
-  const U32 y_tiles = (std::max(t, mp) + 63u) / 64u;
+  const U32 y_tiles =
+      use_bm32 ? ((std::max(t, mp) + 31u) / 32u)
+               : ((std::max(t, mp) + 63u) / 64u);
   const MetalDispatchSize grid{.width = U64(x_tiles) * 128u, .height = y_tiles};
   const MetalDispatchSize threads{.width = 128u};
   const std::optional<U32> tokens_patch =
@@ -726,6 +736,100 @@ inline void emit_w4a8_nax_qwen4_up_mix_a8(
   e.dynamic(d, 10,
             words({t, h, up_tw.k, streams, mp, up_tw.padded_n, flags, 0u}),
             tokens_patch);
+}
+
+// Fused Qwen4 HC down_w (MIVFP4 Gauss g64, BM=32 BN=64 BK=64) +
+// qwen4_mix_activation + optional FWHT64 + GS64 A8 quant.
+// Optional 2-pass Split-K (SK=2 or 4) for t<=1024 to eliminate wave starvation.
+[[nodiscard]] inline U32 w4a8_nax_hc_down_sk() noexcept {
+  if (const char *env = std::getenv("OMLX_M5_Q4_HC_DOWN_SK")) {
+    const std::string_view sv(env);
+    if (sv == "1") return 1u;
+    if (sv == "2") return 2u;
+    if (sv == "4") return 4u;
+  }
+  return 4u;
+}
+
+[[nodiscard]] inline const char *w4a8_nax_hc_down_mix_a8_kernel_name(
+    const TiledAffineWeight &down_tw, U32 t) noexcept {
+  if (down_tw.bits != 41u || down_tw.bn != 16u ||
+      (down_tw.n % 64u) != 0u || (down_tw.k % 64u) != 0u || t > 1024u) {
+    return nullptr;
+  }
+  return "omlx_m5_w4a8_nax_mivfp4_gauss_g64_hc_down_mix_a8_bm32_bn64_bns16";
+}
+
+[[nodiscard]] inline const char *w4a8_nax_hc_down_sk_kernel_name(
+    const TiledAffineWeight &down_tw, U32 t) noexcept {
+  if (w4a8_nax_hc_down_mix_a8_kernel_name(down_tw, t) == nullptr) {
+    return nullptr;
+  }
+  return "omlx_m5_w4a8_nax_mivfp4_gauss_g64_hc_down_bm32_bn64_bns16_sk";
+}
+
+[[nodiscard]] inline const char *w4a8_nax_hc_down_sk_reduce_kernel_name() noexcept {
+  return "omlx_m5_w4a8_nax_hc_down_sk_reduce_mix_a8";
+}
+
+inline void emit_w4a8_nax_hc_down_mix_a8(
+    Encoder &e, const TiledAffineWeight &down_tw, Ref qa, Ref sa, Ref qa_out,
+    Ref sa_out, Ref ra_out, U32 streams, bool a8_fwht64, bool skip_ra = false,
+    std::optional<U32> explicit_t = {}, std::optional<U32> mp_override = {}) {
+  const U32 t = explicit_t.value_or(e.profile.capacity);
+  const char *fn = w4a8_nax_hc_down_mix_a8_kernel_name(down_tw, t);
+  if (fn == nullptr || streams == 0u) {
+    throw std::invalid_argument(
+        "emit_w4a8_nax_hc_down_mix_a8: incompatible geometry or weight format");
+  }
+  const U32 mp = mp_override.value_or(w4a8_nax_mp(t));
+  const U32 bm = 32u;
+  const U32 tptg = 128u;
+  const U32 x_tiles = down_tw.n / 64u;
+  const U32 y_tiles = mp / bm;
+  const U32 flags = (a8_fwht64 ? 2u : 0u) | (skip_ra ? 4u : 0u);
+  const std::optional<U32> tokens_patch =
+      explicit_t.has_value() ? std::nullopt : std::optional<U32>(0u);
+  auto &d = e.emit("w4a8_nax", fn,
+                   {.width = U64(x_tiles) * U64(tptg), .height = U64(y_tiles)},
+                   {.width = U64(tptg)},
+                   {qa, sa, down_tw.codes, down_tw.sb, qa_out, sa_out, ra_out});
+  e.dynamic(d, 7,
+            words({t, down_tw.n, down_tw.k, streams, mp, down_tw.padded_n,
+                   flags, 1u}),
+            tokens_patch);
+}
+
+inline void emit_w4a8_nax_hc_down_sk_mix_a8(
+    Encoder &e, const TiledAffineWeight &down_tw, Ref qa, Ref sa,
+    Ref partials_buf, Ref qa_out, Ref sa_out, Ref ra_out, U32 streams,
+    U32 split_k, bool a8_fwht64, bool skip_ra = false,
+    std::optional<U32> explicit_t = {}, std::optional<U32> mp_override = {}) {
+  const U32 t = explicit_t.value_or(e.profile.capacity);
+  const char *fn = w4a8_nax_hc_down_sk_kernel_name(down_tw, t);
+  if (fn == nullptr || streams == 0u || split_k < 2u ||
+      (down_tw.k / 64u) < split_k ||
+      partials_buf.bytes < mul(mul(U64(split_k), U64(t)), U64(down_tw.n) * 4ULL)) {
+    throw std::invalid_argument(
+        "emit_w4a8_nax_hc_down_sk_mix_a8: incompatible geometry, split_k, or partials");
+  }
+  const U32 mp = mp_override.value_or(w4a8_nax_mp(t));
+  const U32 x_tiles = down_tw.n / 64u;
+  const U32 y_tiles = (t + 31u) / 32u;
+  const U32 flags = (a8_fwht64 ? 2u : 0u) | (skip_ra ? 4u : 0u);
+  const std::optional<U32> tokens_patch =
+      explicit_t.has_value() ? std::nullopt : std::optional<U32>(0u);
+  const auto params = words({t, down_tw.n, down_tw.k, streams, mp,
+                             down_tw.padded_n, flags, split_k});
+  auto &d0 = e.emit(
+      "w4a8_nax", fn,
+      {.width = U64(x_tiles) * 128u, .height = U64(y_tiles), .depth = split_k},
+      {.width = 128u}, {qa, sa, down_tw.codes, down_tw.sb, partials_buf});
+  e.dynamic(d0, 5, params, tokens_patch);
+  auto &d1 = e.emit("w4a8_nax", w4a8_nax_hc_down_sk_reduce_kernel_name(),
+                    {.width = U64(x_tiles) * 32u, .height = U64(mp)},
+                    {.width = 32u}, {partials_buf, qa_out, sa_out, ra_out});
+  e.dynamic(d1, 4, params, tokens_patch);
 }
 
 } // namespace omlx::m5::detail::forward

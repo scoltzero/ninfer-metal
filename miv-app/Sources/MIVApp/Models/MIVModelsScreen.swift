@@ -10,6 +10,7 @@ struct MIVModelsScreen: View {
     @State private var pendingDelete: MIVLibraryModel?
     @State private var deletingID: String?
     @State private var isRefreshingLibrary = false
+    @State private var showDraftModels = false
     @State private var notice: String?
 
     private var managed: Bool { service.settings.mode == .managed }
@@ -105,8 +106,34 @@ struct MIVModelsScreen: View {
         return parts.joined(separator: " · ")
     }
 
-    private var totalLibraryDiskBytes: Int64 {
-        service.libraryRows.reduce(0) { $0 + service.metadata(for: $1).sizeBytes }
+    private func libraryRowView(_ item: MIVLibraryModel, isLast: Bool) -> some View {
+        let active = service.models.contains { $0.id == item.apiID }
+        let meta = service.metadata(for: item)
+        let repack = service.activeRepacks[item.directory]
+        let transition = service.transition(for: item.apiID)
+        return MIVLibraryRow(
+            model: item,
+            meta: meta,
+            repack: repack,
+            transition: transition,
+            isLast: isLast,
+            isLoaded: active,
+            isDeleting: deletingID == item.id,
+            isBusy: (transition?.isActive == true) || service.isChangingModels || service.isStopping || deletingID == item.id,
+            onToggleLoad: { load in change(item, load: load) },
+            onCancelRepack: { service.cancelRepack(for: item.directory) },
+            onToggleFavorite: {
+                var edited = item
+                edited.favorite.toggle()
+                do { try service.saveModel(edited) } catch { notice = error.localizedDescription }
+            },
+            onOpenSettings: { navigation.openModelDetail(item) },
+            onGoQuantize: {
+                navigation.pendingQuantizeModelPath = item.directory
+                navigation.section = .quantization
+            },
+            onRequestDelete: { pendingDelete = item }
+        )
     }
 
     var body: some View {
@@ -198,11 +225,15 @@ struct MIVModelsScreen: View {
 
                 // MARK: Model Library (1:1 oMLX — directories configured in Server → Storage)
                 if managed {
-                    let rows = service.libraryRows
+                    let partition = service.partitionedLibraryRows()
+                    let mainRows = partition.mainModels
+                    let draftRows = partition.draftModels
+                    let mainDiskBytes = mainRows.reduce(Int64(0)) { $0 + service.metadata(for: $1).sizeBytes }
+                    let draftDiskBytes = draftRows.reduce(Int64(0)) { $0 + service.metadata(for: $1).sizeBytes }
                     SectionHeader(
                         String(localized: "models.library.title", defaultValue: "Model Library"),
                         subtitle: String(localized: "models.library.subtitle",
-                                         defaultValue: "Models: \(rows.count) · \(formatBytes(totalLibraryDiskBytes)) on disk")
+                                         defaultValue: "Models: \(mainRows.count) · \(formatBytes(mainDiskBytes)) on disk")
                     ) {
                         Button {
                             Task {
@@ -225,7 +256,7 @@ struct MIVModelsScreen: View {
                     }
 
                     ListGroup {
-                        if rows.isEmpty {
+                        if mainRows.isEmpty {
                             FreeRow(isLast: true) {
                                 VStack(spacing: 8) {
                                     Text(String(localized: "models.library.empty.title", defaultValue: "No models discovered"))
@@ -236,6 +267,11 @@ struct MIVModelsScreen: View {
                                         .font(.omlxText(DesignTokens.FontSize.subheadline))
                                         .foregroundStyle(theme.textTertiary)
                                         .multilineTextAlignment(.center)
+                                    if partition.hiddenBF16Count > 0 {
+                                        Text("已隐藏 \(partition.hiddenBF16Count) 个 BF16 模型（可在「量化」中使用）")
+                                            .font(.omlxText(DesignTokens.FontSize.caption))
+                                            .foregroundStyle(theme.textTertiary)
+                                    }
                                     HStack(spacing: 8) {
                                         Button("前往服务器 → 存储") { navigation.section = .server }
                                             .buttonStyle(.omlx(.normal, size: .small))
@@ -248,34 +284,46 @@ struct MIVModelsScreen: View {
                                 .padding(.vertical, 16)
                             }
                         } else {
-                            ForEach(Array(rows.enumerated()), id: \.element.id) { idx, item in
-                                let active = service.models.contains { $0.id == item.apiID }
-                                let meta = service.metadata(for: item)
-                                let repack = service.activeRepacks[item.directory]
-                                let transition = service.transition(for: item.apiID)
-                                MIVLibraryRow(
-                                    model: item,
-                                    meta: meta,
-                                    repack: repack,
-                                    transition: transition,
-                                    isLast: idx == rows.count - 1,
-                                    isLoaded: active,
-                                    isDeleting: deletingID == item.id,
-                                    isBusy: (transition?.isActive == true) || service.isChangingModels || service.isStopping || deletingID == item.id,
-                                    onToggleLoad: { load in change(item, load: load) },
-                                    onCancelRepack: { service.cancelRepack(for: item.directory) },
-                                    onToggleFavorite: {
-                                        var edited = item
-                                        edited.favorite.toggle()
-                                        do { try service.saveModel(edited) } catch { notice = error.localizedDescription }
-                                    },
-                                    onOpenSettings: { navigation.openModelDetail(item) },
-                                    onGoQuantize: {
-                                        navigation.pendingQuantizeModelPath = item.directory
-                                        navigation.section = .quantization
-                                    },
-                                    onRequestDelete: { pendingDelete = item }
-                                )
+                            ForEach(Array(mainRows.enumerated()), id: \.element.id) { idx, item in
+                                libraryRowView(item, isLast: idx == mainRows.count - 1)
+                            }
+                        }
+                    }
+
+                    if !draftRows.isEmpty {
+                        ListGroup {
+                            FreeRow(isLast: !showDraftModels, verticalPadding: 7) {
+                                Button {
+                                    withAnimation(.easeInOut(duration: 0.16)) {
+                                        showDraftModels.toggle()
+                                    }
+                                } label: {
+                                    HStack(spacing: 6) {
+                                        Image(systemName: showDraftModels ? "chevron.down" : "chevron.right")
+                                            .font(.system(size: 10, weight: .semibold))
+                                            .foregroundStyle(theme.textTertiary)
+                                            .frame(width: 12, alignment: .center)
+                                        Text("草稿模型（\(draftRows.count)）")
+                                            .font(.omlxText(DesignTokens.FontSize.subheadline, weight: .medium))
+                                            .foregroundStyle(theme.textSecondary)
+                                        if draftDiskBytes > 0 {
+                                            Text("· \(formatBytes(draftDiskBytes))")
+                                                .font(.omlxText(DesignTokens.FontSize.subheadline))
+                                                .foregroundStyle(theme.textTertiary)
+                                        }
+                                        Spacer()
+                                        Text(showDraftModels ? "收起" : "展开")
+                                            .font(.omlxText(DesignTokens.FontSize.caption))
+                                            .foregroundStyle(theme.textTertiary)
+                                    }
+                                    .contentShape(Rectangle())
+                                }
+                                .buttonStyle(.plain)
+                            }
+                            if showDraftModels {
+                                ForEach(Array(draftRows.enumerated()), id: \.element.id) { idx, item in
+                                    libraryRowView(item, isLast: idx == draftRows.count - 1)
+                                }
                             }
                         }
                     }
@@ -582,6 +630,27 @@ struct MIVModelsScreen: View {
                         Row(label: "并发槽位") { Text(model.maxConcurrency.map(String.init) ?? "—").font(.omlxMono(DesignTokens.FontSize.callout)) }
                         Row(label: "KV 缓存格式") { Text(model.kvDtype ?? "—").font(.omlxMono(DesignTokens.FontSize.callout)) }
                         Row(label: "推测解码后端") { Text(model.specBackend ?? "—").font(.omlxMono(DesignTokens.FontSize.callout)) }
+                        if let ple = model.pleResidencyEffective, !ple.isEmpty {
+                            let pleLabel: String = {
+                                let mode = ple == "mmap" ? "SSD Offload (mmap)" : "常驻统一内存 (resident)"
+                                var parts: [String] = []
+                                if let fmt = model.pleFormat, !fmt.isEmpty {
+                                    if let file = model.pleArtifactFile, !file.isEmpty, file != "embedded" {
+                                        parts.append("\(fmt.uppercased()) (\(file))")
+                                    } else {
+                                        parts.append(fmt.uppercased())
+                                    }
+                                }
+                                parts.append(mode)
+                                if let tbl = model.pleTableBytes, tbl > 0 {
+                                    let res = model.pleResidentBytes ?? 0
+                                    parts.append("表 \(MIVModelTransitionFormat.formatBytes(Int64(min(tbl, UInt64(Int64.max)))))")
+                                    parts.append("GPU \(MIVModelTransitionFormat.formatBytes(Int64(min(res, UInt64(Int64.max)))))")
+                                }
+                                return parts.joined(separator: " · ")
+                            }()
+                            Row(label: "Engram 存储") { Text(pleLabel).font(.omlxMono(DesignTokens.FontSize.callout)) }
+                        }
                         Row(label: "运行后端", isLast: true) { Text(model.backendMode ?? "—").font(.omlxMono(DesignTokens.FontSize.callout)) }
                     }
                     .padding(.top, 14)
@@ -620,6 +689,7 @@ struct MIVModelsScreen: View {
             if navigation.selectedModel == nil {
                 let activeIDs = Set(service.models.map(\.id))
                 if let candidate = service.libraryRows.first(where: { activeIDs.contains($0.apiID) })
+                    ?? service.partitionedLibraryRows().mainModels.first
                     ?? service.libraryRows.first {
                     navigation.openModelDetail(candidate, page: target.rawValue)
                 }
@@ -705,6 +775,10 @@ enum MIVModelTransitionFormat {
             return String(localized: "models.active.phase.draft_verifying", defaultValue: "校验草稿模型")
         case "draft_uploading":
             return String(localized: "models.active.phase.draft_uploading", defaultValue: "加载草稿模型")
+        case "engram_verifying":
+            return String(localized: "models.active.phase.engram_verifying", defaultValue: "校验 Engram 权重")
+        case "engram_uploading":
+            return String(localized: "models.active.phase.engram_uploading", defaultValue: "加载 Engram 权重")
         case "initializing":
             return String(localized: "models.active.phase.initializing", defaultValue: "初始化推理引擎…")
         case "ready":
@@ -771,6 +845,19 @@ private struct MIVLibraryRow: View {
         return parts
     }
 
+    private var hereticBadgeLabel: String? {
+        let id = meta.identity
+        if id.mivManifestSHA16 == "52d3ed0a185b1a5a"
+            || id.sourceRepoID.lowercased() == "scoltzero/qwen4-35b-a3b-mivfp4e-heretic-mlx-trial33"
+            || (id.derivativeFamily == "heretic-mlx" && id.derivativeTrialID == 33) {
+            return "heretic-mlx · Trial 33"
+        }
+        if id.derivativeFamily == "heretic-mlx" {
+            return id.derivativeTrialID.map { "heretic-mlx · Trial \($0)" } ?? "heretic-mlx"
+        }
+        return nil
+    }
+
     var body: some View {
         FreeRow(isLast: isLast, verticalPadding: 8) {
             VStack(alignment: .leading, spacing: 8) {
@@ -784,6 +871,19 @@ private struct MIVLibraryRow: View {
                                 .foregroundStyle(meta.capability == .unsupported ? theme.textSecondary : theme.text)
                                 .lineLimit(1)
                                 .truncationMode(.tail)
+                            if let hereticBadgeLabel {
+                                let isTrial33 = hereticBadgeLabel == "heretic-mlx · Trial 33"
+                                Text(hereticBadgeLabel)
+                                    .font(.omlxText(DesignTokens.FontSize.caption, weight: .semibold))
+                                    .foregroundStyle(theme.accent)
+                                    .padding(.horizontal, 6)
+                                    .padding(.vertical, 1)
+                                    .background(theme.accentSoft, in: Capsule())
+                                    .help(isTrial33
+                                          ? String(localized: "models.library.heretic_trial33.help",
+                                                   defaultValue: "heretic-mlx uncensored derivative (ARA Trial 33 · L19–28 · Refusals 85→7/100 · KL 0.0526)")
+                                          : hereticBadgeLabel)
+                            }
                             if meta.isIncomplete {
                                 Text("文件不完整")
                                     .font(.omlxText(DesignTokens.FontSize.caption, weight: .semibold))
@@ -1198,6 +1298,19 @@ private struct MIVModelSettings: View {
     private var preferredCompanionDraftDir: String? {
         service.preferredCompanionDraftDir(for: draft)
     }
+    private var supportsSsdOffload: Bool {
+        service.metadata(for: draft).hasEngramPLE
+            || running?.pleResidencyEffective != nil
+            || !(draft.engine["ple_residency"] ?? "").trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+            || !(draft.engine["engram_artifact"] ?? "").trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+    }
+    private var pleSsdOffloadState: MIVPleSsdOffloadState {
+        MIVPleSsdOffloadState(
+            engine: draft.engine,
+            inherited: inheritedEngine,
+            runningEffective: running?.pleResidencyEffective
+        )
+    }
 
     private var specSummary: String {
         activeSpecMode.shortLabel
@@ -1367,7 +1480,12 @@ private struct MIVModelSettings: View {
                     .lineLimit(1)
                     .truncationMode(.middle)
                 if let model = running {
-                    Text("已加载 · " + [model.kvDtype, model.specBackend, model.maxModelLen.map { "\($0) tokens" }].compactMap { $0 }.joined(separator: " · "))
+                    let pleTag = model.pleResidencyEffective.flatMap { mode -> String? in
+                        if mode == "mmap" { return "Engram SSD" }
+                        if mode == "resident" { return "Engram UMA" }
+                        return nil
+                    }
+                    Text("已加载 · " + [model.kvDtype, model.specBackend, pleTag, model.maxModelLen.map { "\($0) tokens" }].compactMap { $0 }.joined(separator: " · "))
                         .font(.omlxMono(DesignTokens.FontSize.caption))
                         .foregroundStyle(theme.greenDot)
                 }
@@ -1670,6 +1788,16 @@ private struct MIVModelSettings: View {
                             .foregroundStyle(theme.textSecondary)
                             .lineLimit(2)
                             .fixedSize(horizontal: false, vertical: true)
+                        if (effectiveConcurrency ?? 1) > 1 {
+                            Text(String(localized: "models.concurrency.progressive_hint", defaultValue: "Idle keeps 1 slot to save UMA; bursts expand up to configured slots within available memory headroom."))
+                                .font(.omlxText(DesignTokens.FontSize.caption))
+                                .foregroundStyle(theme.textTertiary)
+                        }
+                        if let warn = running?.slotCapacityWarning, !warn.isEmpty {
+                            Text(warn)
+                                .font(.omlxText(DesignTokens.FontSize.caption, weight: .medium))
+                                .foregroundStyle(theme.amberDot)
+                        }
                     }
                     Spacer(minLength: 12)
                     control(ModelField.concurrency, generation: false)
@@ -1677,11 +1805,155 @@ private struct MIVModelSettings: View {
             }
             .background(theme.accentSoft.opacity(0.35))
 
+            let showEngram = supportsSsdOffload
+            let meta = service.metadata(for: draft)
+            let customEngramPath = (draft.engine["engram_artifact"] ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+            let showEngramArtifactPicker = showEngram && (meta.engramArtifacts.count > 1 || !customEngramPath.isEmpty)
+
             Row(label: ModelField.memoryBudget.label,
                 sublabel: ModelField.memoryBudget.detail,
                 mivSetting: true,
-                isLast: true) {
+                isLast: !showEngram) {
                 control(ModelField.memoryBudget, generation: false)
+            }
+
+            if showEngram {
+                let state = pleSsdOffloadState
+                let offloadBinding = Binding<Bool>(
+                    get: { pleSsdOffloadState.isOffloadOn },
+                    set: { MIVPleSsdOffloadState.setOffload($0, in: &draft.engine) }
+                )
+                let statusPillText: String = {
+                    switch state.explicitValue {
+                    case "mmap": return "已开启 · SSD"
+                    case "resident": return "已关闭 · 常驻 UMA"
+                    default:
+                        if state.runningEffective == "mmap" { return "自动 · SSD Offload" }
+                        if state.runningEffective == "resident" { return "自动 · 常驻 UMA" }
+                        return "自动"
+                    }
+                }()
+                let baseDetail = String(localized: "settings.miv.ssd_offload.detail",
+                                        defaultValue: "将 Engram N-gram 表以零拷贝 mmap 按需从 SSD 读取，释放统一内存并保持近零掉速；修改后保存并重载生效。")
+                let runtimeDetail: String = {
+                    if let tbl = running?.pleTableBytes, tbl > 0 {
+                        let res = running?.pleResidentBytes ?? 0
+                        let tblText = MIVModelTransitionFormat.formatBytes(Int64(min(tbl, UInt64(Int64.max))))
+                        let resText = MIVModelTransitionFormat.formatBytes(Int64(min(res, UInt64(Int64.max))))
+                        let fmtPrefix: String = {
+                            if let fmt = running?.pleFormat, !fmt.isEmpty {
+                                if let file = running?.pleArtifactFile, !file.isEmpty, file != "embedded" {
+                                    return "\(fmt.uppercased()) (\(file)) · "
+                                }
+                                return "\(fmt.uppercased()) · "
+                            }
+                            return ""
+                        }()
+                        return "\(baseDetail) 当前运行：\(fmtPrefix)表 \(tblText) · GPU 常驻 \(resText)。"
+                    }
+                    return baseDetail
+                }()
+
+                FreeRow(isLast: !showEngramArtifactPicker) {
+                    HStack(alignment: .center, spacing: 12) {
+                        VStack(alignment: .leading, spacing: 3) {
+                            HStack(spacing: 6) {
+                                Text(String(localized: "settings.miv.ssd_offload.label", defaultValue: "SSD Offload"))
+                                    .font(.omlxText(DesignTokens.FontSize.body))
+                                    .foregroundStyle(theme.text)
+                                Text(statusPillText)
+                                    .font(.omlxMono(DesignTokens.FontSize.caption, weight: .semibold))
+                                    .foregroundStyle(state.isOffloadOn ? theme.accent : theme.textSecondary)
+                                    .padding(.horizontal, 7)
+                                    .padding(.vertical, 2)
+                                    .background(state.isOffloadOn ? theme.accentSoft : theme.codeBg, in: Capsule())
+                            }
+                            Text(runtimeDetail)
+                                .font(.omlxText(11.5))
+                                .foregroundStyle(theme.textSecondary)
+                                .fixedSize(horizontal: false, vertical: true)
+                        }
+                        Spacer(minLength: 12)
+                        HStack(spacing: 8) {
+                            if state.isExplicitOverride {
+                                Button(String(localized: "settings.miv.ssd_offload.restore_auto", defaultValue: "恢复自动")) {
+                                    MIVPleSsdOffloadState.restoreAuto(in: &draft.engine, inherited: inheritedEngine)
+                                }
+                                .buttonStyle(.omlx(.normal, size: .small))
+                            }
+                            RowSwitch(isOn: offloadBinding)
+                        }
+                    }
+                }
+
+                if showEngramArtifactPicker {
+                    let selectionState = MIVEngramSelectionState(engine: draft.engine, candidates: meta.engramArtifacts)
+                    let defaultFileLabel = selectionState.defaultCandidate.map {
+                        "\($0.shortLabel) (\($0.fileName))"
+                    } ?? "engram.miv"
+                    let runtimePrecisionNote: String = {
+                        if let fmt = running?.pleFormat, !fmt.isEmpty {
+                            let file = running?.pleArtifactFile ?? ""
+                            let filePart = (!file.isEmpty && file != "embedded") ? " (\(file))" : ""
+                            return " 当前运行：\(fmt.uppercased())\(filePart)。"
+                        }
+                        return ""
+                    }()
+                    let precisionSublabel = String(
+                        format: String(localized: "settings.engram.precision.detail",
+                                       defaultValue: "默认自动加载 %@（仅含单一精度文件时会自动回退）；切换后保存并重载生效。%@"),
+                        defaultFileLabel,
+                        runtimePrecisionNote
+                    )
+
+                    Row(label: String(localized: "settings.engram.precision", defaultValue: "Engram 精度"),
+                        sublabel: precisionSublabel,
+                        mivSetting: true,
+                        isLast: true) {
+                        if selectionState.customExternalPath == nil && meta.engramArtifacts.count >= 2 && meta.engramArtifacts.count <= 3 {
+                            HStack(spacing: 6) {
+                                ForEach(meta.engramArtifacts) { cand in
+                                    let isSelected = selectionState.selectedCandidate?.path == cand.path
+                                    Button(cand.buttonLabel) {
+                                        MIVEngramSelectionState.select(cand, in: &draft.engine, candidates: meta.engramArtifacts)
+                                    }
+                                    .buttonStyle(.omlx(isSelected ? .primary : .normal, size: .small))
+                                    .help(cand.fileName)
+                                }
+                            }
+                        } else {
+                            let defaultKey = selectionState.defaultCandidate?.path ?? ""
+                            let dedupOptions: [(String, String)] = {
+                                var opts: [(String, String)] = meta.engramArtifacts.map { cand in
+                                    let key = cand.isDefault ? "" : cand.path
+                                    return (key, cand.menuLabel)
+                                }
+                                if let ext = selectionState.customExternalPath {
+                                    let extName = URL(fileURLWithPath: ext).lastPathComponent
+                                    opts.append((ext, extName.isEmpty ? ext : extName))
+                                }
+                                if opts.isEmpty {
+                                    opts.append((defaultKey, "自动默认 (engram.miv)"))
+                                }
+                                return opts
+                            }()
+                            let artifactBinding = Binding<String>(
+                                get: {
+                                    if let ext = selectionState.customExternalPath { return ext }
+                                    if let sel = selectionState.selectedCandidate {
+                                        return sel.isDefault ? "" : sel.path
+                                    }
+                                    return ""
+                                },
+                                set: { newVal in
+                                    if newVal.isEmpty { draft.engine.removeValue(forKey: "engram_artifact") }
+                                    else { draft.engine["engram_artifact"] = newVal }
+                                }
+                            )
+                            Popup(selection: artifactBinding, width: .controlMedium, options: dedupOptions)
+                        }
+                    }
+                }
             }
         }
     }
@@ -1772,6 +2044,45 @@ private struct MIVModelSettings: View {
                 .frame(width: 240)
             }
 
+            if mode == .dflash2,
+               MIVPresetModelFamily.detect(modelID: draft.apiID, directory: draft.directory) == .qwen4_35b_a3b {
+                let q4Pair = service.preferredQwen4CompanionDraftDirs(for: draft)
+                let policyBinding = Binding<MIVQwen4DraftPolicy>(
+                    get: { MIVQwen4DraftPolicy.resolved(from: draft.engine[MIVQwen4DraftPolicy.key]) },
+                    set: { newPolicy in
+                        draft.engine[MIVQwen4DraftPolicy.key] = newPolicy.rawValue
+                        draft.engine.removeValue(forKey: "draft_dir")
+                        draft.engine.removeValue(forKey: "draft_dir_v1")
+                        draft.engine.removeValue(forKey: "draft_dir_v2")
+                    }
+                )
+                let detectedText: String = {
+                    switch (q4Pair.v1 != nil, q4Pair.v2 != nil) {
+                    case (true, true):
+                        return String(localized: "settings.miv.spec.qwen4_policy.found_both",
+                                      defaultValue: "本地已发现：v1 + v2（自动双草稿约 +0.56 GiB UMA）")
+                    case (true, false):
+                        return String(localized: "settings.miv.spec.qwen4_policy.found_v1",
+                                      defaultValue: "本地仅发现 v1（思考与非思考均使用 v1）")
+                    case (false, true):
+                        return String(localized: "settings.miv.spec.qwen4_policy.found_v2",
+                                      defaultValue: "本地仅发现 v2（思考与非思考均使用 v2）")
+                    case (false, false):
+                        return String(localized: "settings.miv.spec.qwen4_policy.found_none",
+                                      defaultValue: "未发现本地草稿，可在「下载」页获取 DFlash2-Q8 v1 / v2")
+                    }
+                }()
+                Row(label: ModelField.draftPolicyField.label,
+                    sublabel: detectedText,
+                    mivSetting: true) {
+                    Segmented(
+                        selection: policyBinding,
+                        options: MIVQwen4DraftPolicy.allCases.map { ($0, $0.shortLabel) }
+                    )
+                    .frame(width: 280)
+                }
+            }
+
             if mode == .dflash2, !discoveredDraftModels.isEmpty {
                 let draftSelection = Binding<String>(
                     get: { draft.engine["draft_dir"] ?? "" },
@@ -1802,6 +2113,16 @@ private struct MIVModelSettings: View {
                                   defaultValue: "推测解码已关闭，模型将按原生自回归（AR）路径运行。"))
                 .padding(.horizontal, 28)
                 .padding(.top, 10)
+        }
+
+        if mode == .dflash2,
+           MIVPresetModelFamily.detect(modelID: draft.apiID, directory: draft.directory) == .qwen4_35b_a3b {
+            HintLine(text: String(
+                localized: "settings.miv.spec.qwen4_policy.hint",
+                defaultValue: "v2 · Thinking：思考链更强（W2 AL +4.4%）；v1 · 代码/并发：代码 / 非思考 / T=0 / 并发更强（W1 AL +4.8% · W4 +37% · B=4 +4.7%）；自动：B=1 思考用 v2，其余与 B≥2 并发用 v1。"
+            ))
+            .padding(.horizontal, 28)
+            .padding(.top, 10)
         }
     }
 
@@ -2129,17 +2450,48 @@ private struct MIVModelSettings: View {
         case .choice(let choices):
             Popup(selection: value, width: .controlMedium, options: [("", inherited(field, generation: generation))] + choices)
         case .directory, .file:
-            HStack(spacing: 6) {
-                TextInput(text: value, placeholder: inherited(field, generation: generation), mono: true, width: .controlMedium)
-                Button {
-                    let picker = NSOpenPanel()
-                    if case .directory = field.kind { picker.canChooseDirectories = true; picker.canChooseFiles = false }
-                    else { picker.canChooseDirectories = false; picker.canChooseFiles = true }
-                    if picker.runModal() == .OK, let url = picker.url { value.wrappedValue = url.path }
-                } label: {
-                    Image(systemName: "folder")
+            if field.id == "engram_artifact" {
+                let candidates = service.metadata(for: draft).engramArtifacts
+                let selectionState = MIVEngramSelectionState(engine: draft.engine, candidates: candidates)
+                VStack(alignment: .trailing, spacing: 6) {
+                    if !candidates.isEmpty {
+                        HStack(spacing: 6) {
+                            ForEach(candidates) { cand in
+                                let isSelected = selectionState.selectedCandidate?.path == cand.path
+                                Button(cand.buttonLabel) {
+                                    MIVEngramSelectionState.select(cand, in: &draft.engine, candidates: candidates)
+                                }
+                                .buttonStyle(.omlx(isSelected ? .primary : .normal, size: .small))
+                                .help(cand.fileName)
+                            }
+                        }
+                    }
+                    HStack(spacing: 6) {
+                        TextInput(text: value, placeholder: inherited(field, generation: generation), mono: true, width: .controlMedium)
+                        Button {
+                            let picker = NSOpenPanel()
+                            picker.canChooseDirectories = false
+                            picker.canChooseFiles = true
+                            if picker.runModal() == .OK, let url = picker.url { value.wrappedValue = url.path }
+                        } label: {
+                            Image(systemName: "folder")
+                        }
+                        .buttonStyle(.omlx(.plain, size: .small))
+                    }
                 }
-                .buttonStyle(.omlx(.plain, size: .small))
+            } else {
+                HStack(spacing: 6) {
+                    TextInput(text: value, placeholder: inherited(field, generation: generation), mono: true, width: .controlMedium)
+                    Button {
+                        let picker = NSOpenPanel()
+                        if case .directory = field.kind { picker.canChooseDirectories = true; picker.canChooseFiles = false }
+                        else { picker.canChooseDirectories = false; picker.canChooseFiles = true }
+                        if picker.runModal() == .OK, let url = picker.url { value.wrappedValue = url.path }
+                    } label: {
+                        Image(systemName: "folder")
+                    }
+                    .buttonStyle(.omlx(.plain, size: .small))
+                }
             }
         default:
             if field.id == "reasoning_effort", !reportedReasoningEfforts.isEmpty {

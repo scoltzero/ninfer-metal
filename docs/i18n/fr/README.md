@@ -3,15 +3,15 @@
 <h1 align="center">ninfer-metal</h1>
 
 <p align="center">
-  <strong>Suite d'inférence LLM native Metal 4 NAX, Compute ICB &amp; Dual-ANE pour Apple M5+ (nom de code du cœur : <code>miv</code>)</strong>
+  <strong>Un moteur d'inférence pur Metal 4 / NAX pour la série Apple M5, taillé sur mesure pour chaque architecture de modèle.</strong>
 </p>
 
 <p align="center">
   <a href="https://github.com/scoltzero/ninfer-metal/stargazers"><img src="https://img.shields.io/github/stars/scoltzero/ninfer-metal?style=flat-square&logo=github" alt="GitHub Stars" /></a>
   <a href="https://github.com/scoltzero/ninfer-metal/releases"><img src="https://img.shields.io/github/downloads/scoltzero/ninfer-metal/total?style=flat-square" alt="GitHub Downloads" /></a>
-  <a href="miv-v0.05-changelog.md"><img src="https://img.shields.io/badge/release-miv--v0.05-264742?style=flat-square" alt="Latest Release miv-v0.05" /></a>
-  <img src="https://img.shields.io/badge/platform-Apple%20M5%2B%20%C2%B7%20macOS%2027%2B-18181b?style=flat-square" alt="Platform Apple M5+ macOS 27+" />
-  <img src="https://img.shields.io/badge/backend-Metal%204%20NAX%20%2B%20Dual--ANE-4b6268?style=flat-square" alt="Backend Metal 4 NAX + Dual-ANE" />
+  <a href="https://github.com/scoltzero/ninfer-metal/releases/tag/v0.2.3"><img src="https://img.shields.io/badge/release-v0.2.3-264742?style=flat-square" alt="Latest Release v0.2.3" /></a>
+  <img src="https://img.shields.io/badge/platform-Apple%20M5%20Series%20%C2%B7%20macOS%2027%2B-18181b?style=flat-square" alt="Platform Apple M5 Series macOS 27+" />
+  <img src="https://img.shields.io/badge/backend-Pure%20Metal%204%20%2F%20NAX%20%2B%20Dual--ANE-4b6268?style=flat-square" alt="Backend Pure Metal 4 / NAX + Dual-ANE" />
   <a href="../../../LICENSE"><img src="https://img.shields.io/badge/License-GPLv3-52525b.svg?style=flat-square" alt="License GPL-3.0" /></a>
 </p>
 
@@ -23,160 +23,218 @@
 
 ---
 
-**`ninfer-metal`** est une suite d'inférence LLM en pur C++20 / Objective-C++ / Metal 4 conçue pour Apple Silicon avec **Neural Accelerators (NAX)**, **Compute ICB** et **Dual-ANE** matériels (`M5 / M5 Pro / M5 Max / M5 Ultra`, `MTLGPUFamilyApple10+`, `macOS 27+`).
+**`ninfer-metal`** (nom de code **`miv`**) est un moteur d'inférence LLM local sans Python ni MLX, écrit en pur C++20, Objective-C++ et **Metal 4 / NAX** **exclusivement pour Apple10 (`MTLGPUFamilyApple10+`, série Apple M5 et ultérieures)** sur `macOS 27+`. Les Mac M4 et antérieurs (Apple9 et précédents) sont pris en charge **uniquement comme clients distants** (via le mode External de `MIV.app` ou des scripts clients HTTP) ; le moteur d'inférence s'arrête immédiatement au démarrage avec une erreur explicite sur les GPU plus anciens. Au lieu de forcer des modèles disparates dans un chemin de noyau générique unique, `miv` associe notre encodage de poids **`MIVFP4e`** à des micro-noyaux Metal 4 adaptés à chaque architecture et géométrie pour pousser Apple Silicon au plus près de ses plafonds physiques de bande passante et de calcul.
 
-- **Zéro Python, zéro runtime MLX (`miv/` + `serve/`)** : Livre des binaires Mach-O prêts pour un Mac vierge (`ninfer-metal-serve`, `mseries_backendd`, `m5rt_runner` et sondes matérielles) ainsi que des shaders Metal 4 `.metallib` précompilés, liés uniquement aux frameworks système Apple — aucune dépendance d'exécution Xcode, Python ou Homebrew.
-- **Application macOS autonome (`miv-app/`, livrée)** : Application SwiftUI native **`MIV.app`** embarquant `ninfer-metal-serve`, une console web hors ligne sur `/`, un téléchargeur de modèles, un studio de quantification oQ et `MIVFP4`/`MIVFP4e`, des benchmarks de précision et de contexte en bac à sable ainsi que des profils de connexion client en un clic — prête à être compilée et lancée indépendamment sans installer oMLX ni Python.
-- **Serveur OpenAI autonome (`serve/`)** : Un unique binaire C++20 (`ninfer-metal-serve`) hébergeant `miv` in-process et des microkernels SPI v2 Voie B en parallèle sur un même port HTTP/SSE (`/v1/chat/completions`, `/v1/completions`, `/v1/models`, `/health`, `/metrics`), avec tokenizer BPE en C++, modèles de chat Jinja, séparation `<think>` vers `reasoning_content` et parsing XML/JSON `<tool_call>` de Qwen.
-- **Moteur NAX tri-état à copie unique et pile de prefill `256K`** : Le pré-tuilage hors ligne `.miv` v2/v2.1 alimente le `SIMD QMV` coalescé (`M=1..2`), la vérification spéculative `W4A16` `0-ULP` (`M=4..16`, `Native MTP` / `DFlash2`) et le prefill NAX `INT8×INT8` `W4A8` (`M>=32`, `150–167 TF`, `0 B` de spills) + `Sage2` + `MInference` + `CacheBlend` + Dual-ANE 2.0 à partir d'une seule copie résidente des poids (`1.0×`), avec cache KV `affine4_g128`, réutilisation glissante de préfixes UMA sensible à `<think>` et LoRA bimode (`merge`/`bypass`).
-- **Coexistence directe avec `oMLX-extend` (`omlx-extend/` + `omlx/`)** : Étend `jundot/omlx` upstream (`v0.8.4`) avec **`miv Core Backend`** via un sidecar `AF_UNIX` Provider SPI v2 — les modèles `.miv` adaptés sont routés automatiquement en O(1), les modèles non adaptés restent intacts sur Stock MLX et les modèles sidecar + MLX partagent l'UMA sous un budget mémoire unifié.
-
-### Organisation du dépôt (6 livrables séparés)
+- **Bare Metal sans dépendance (`miv/`)** : Binaires natifs Mach-O et shaders Metal 4 `.metallib` précompilés liés uniquement aux frameworks système Apple — zéro dépendance Python, MLX, Xcode ou Homebrew à l'exécution.
+- **Micro-noyaux spécialisés par architecture et géométrie** : Noyaux Metal 4 NAX, Compute ICB et Dual-ANE physiquement isolés (`SIMD QMV`, `0-ULP` Verify, `INT8×INT8 W4A8`, `GDN`, `QSA`, `4-Stream HC`, `PLE`) garantissant `0 B` de débordement de registres AGX sur l'ensemble des `.metallib`.
+- **Format propriétaire `MIVFP4e` (`encoder/` + `packer/`)** : Quantification hors ligne en 5 étapes co-conçue avec le matériel (SpinQuant + AWQ + FWHT-64 + GPTQ + Simulated-A8 MACaQ) alimentant le décodage, la vérification spéculative et le prefill depuis une unique copie de poids `1.0×`.
+- **Passerelle Rust SMG embarquée (`serve/`)** : Serveur HTTP/SSE OpenAI et Anthropic de production propulsé par Shepherd Model Gateway (`smg`), avec compatibilité 9-harness (Claude Code, Codex, etc.) et mise en cache L3 unifiée des tours d'outils canoniques `PostDecode`.
+- **Contexte ultra-long et mémoire UMA hiérarchisée** : Prend en charge le KV `affine4_g128`, le cache de préfixe glissant, le déchargement PLE à la demande sur SSD via `mmap` et l'extension de contexte UMA/NVMe à 2 niveaux `ActKV-Lite + KVMem + Dynamic YaRN` jusqu'à `1M` tokens.
+- **Application macOS autonome (`miv-app/`)** : **`MIV.app`** native en SwiftUI intégrant `ninfer-metal-serve`, interface web hors ligne, studio de quantification `MIVFP4e` en un clic, préréglages KV `256K/512K/1M` et générateurs de configuration pour clients harness.
 
 | Répertoire | Livrable | Responsabilité |
 |---|---|---|
-| [`miv/`](../../../miv/) | **Cœur MIV** | Runtime pur C++20 / ObjC++ / Metal 4 NAX & Dual-ANE (`libomlx_m5_core_runtime.a`), noyaux `.metallib`, démon SPI v2 `mseries_backendd`, `m5rt_runner` |
-| [`serve/`](../../../serve/) | **Serveur autonome** | Serveur HTTP/SSE OpenAI natif C++20 (`ninfer-metal-serve`), interface web embarquée (`/`), configuration partagée `ninfer-metal.toml`, lancement 1 clic `start_ninfer_serve.sh` |
-| [`packer/`](../../../packer/) | **Empaqueteur d'artefacts et détecteur** | Empaqueteur de conteneurs `.miv` v2/v2.1, reconditionneur hors ligne de voies/tuiles NAX et détecteur de compatibilité source à deux couches en `< 5 ms` (`m5_artifact.py`) |
-| [`encoder/`](../../../encoder/) | **Encodeur MIVFP4 / MIVFP4e** | Quantificateur hors ligne en 5 étapes co-conçu avec le matériel (SpinQuant + AWQ + FWHT-64 + GPTQ/LDLQ + Simulated-A8 MACaQ) et transcodeur sans perte `MXFP4`/`NVFP4` (`m5_mivfp4_quantize.py`) |
-| [`miv-app/`](../../../miv-app/) | **Application de bureau MIV** | Application macOS SwiftUI autonome (`MIV.app`) intégrant `ninfer-metal-serve`, outils modèles, studio de quantification et benchmarks d'évaluation |
-| [`omlx-extend/`](../../../omlx-extend/) | **Couche applicative oMLX-extend** | Surcouche légère Provider SPI v2, scripts de synchronisation 3-way avec `jundot/omlx` upstream (`omlx/`), générateur DMG et registre de microkernels |
+| [`miv/`](../../../miv/) | **Cœur MIV** | Runtime pur C++20 / ObjC++ / Metal 4 NAX & Dual-ANE (`libomlx_m5_core_runtime.a`), micro-noyaux `.metallib`, `mseries_backendd`, `m5rt_runner` |
+| [`serve/`](../../../serve/) | **Serveur Autonome** | `ninfer-metal-serve` avec passerelle Rust `smg` embarquée, compatibilité 9-harness, cache de tours d'outils L3, `/metrics` et `start_ninfer_serve.sh` *(l'ancien `cpp-httplib` est archivé non lié dans `serve/legacy/`)* |
+| [`encoder/`](../../../encoder/) | **Encodeur MIVFP4 / MIVFP4e** | Quantificateur hors ligne en 5 étapes et transcodeur `MXFP4`/`NVFP4` (`m5_mivfp4_quantize.py`) |
+| [`packer/`](../../../packer/) | **Empaqueteur & Détecteur** | Détecteur de compatibilité à deux couches `< 5 ms` (`inspect-source`) et pré-tuileur NAX `.miv` v2/v2.1 à copie unique (`m5_artifact.py`) |
+| [`miv-app/`](../../../miv-app/) | **Application Bureau MIV** | **`MIV.app`** SwiftUI autonome pour macOS |
 
 ---
 
-## Aperçu des performances
+## Démarrage Rapide
 
-![Accélération du décodage mono-flux et spéculatif 0-ULP](../../assets/charts/decode-speedup.svg)
+### 1. Lancer `MIV.app` (Le plus rapide)
 
-![Débit de prefill à froid de 1K à 256K et accélération du TTFT à 256K](../../assets/charts/prefill-scaling.svg)
+```bash
+./miv-app/build-app.sh
+open dist/MIV.app
+```
 
-![Montée en charge du débit agrégé en concurrence multi-utilisateurs](../../assets/charts/concurrency-scaling.svg)
-
-Mesuré sur matériel physique Apple M5 Ultra (`80-GPU / 256 GiB` et `64-GPU / 96 GiB`) dans des sous-processus propres et isolés :
-- **Décodage et spéculatif `0-ULP`** : `Qwen3.8-27B` atteint **`186.74 tok/s`** (`DFlash2`, `2.89×` AR) et **`140.48 tok/s`** (`Native MTP`, `+36.0%` vs oMLX standard) ; `Qwen3.6-35B-A3B` atteint **`216.44 tok/s`** en AR pur (`+23.7%`) et **`846.29 tok/s`** à `B=8` (`+52.6%`) ; `27B` à `B=4` en `DFlash2` atteint **`500.57 tok/s`** (`3.37×–3.83×` oMLX).
-- **Prefill à froid `1K–256K` (Phase 3.1)** : `W4A8 + Sage2 + MInference` maintient **`2,832 tok/s`** (`oQ4e`) / **`2,715 tok/s`** (`MXFP4`) à `32K` et achève un **prefill à froid `256K` en `106.7 s` (`2,457 tok/s`) / `110.5 s` (`2,371 tok/s`)** — **`3.20×–3.26×`** plus rapide que `v0.03 BF16`, avec **`192/192` (`100%`) au test Multi-Needle NIAH** et `0 B` de spills de registres sur `2,656` PSO audités.
-- Les cinq graphiques (dont la stabilité à `64K` et la mémoire UMA glissante constante sur plusieurs tours) ainsi que les tableaux matériels complets figurent dans les **[Notes de version `miv-v0.05`](miv-v0.05-changelog.md)** et la **[Matrice d'acceptation Phase 3.1 `1K–256K`](../../benchmarks/m5ultra_phase3_1_256k_acceptance.md)**.
-
----
-
-## Modèles pris en charge, Packer, Encoder et Microkernels
-
-### 1. Empaqueteur et détecteur de compatibilité ([`packer/m5_artifact.py`](../../../packer/README.md))
-
-Avant d'empaqueter ou de charger un checkpoint, le **détecteur de compatibilité à deux couches en O(1)** intégré (`inspect-source`, `< 5 ms`, lecture d'en-têtes uniquement sans lecture des poids) indique directement si un modèle est pris en charge et pourquoi :
-- **Couche 1 (Porte de capacité du graphe)** : Valide la topologie, `head_dim`, les paramètres GDN / GQA, la géométrie MoE, les `q_norm`/`k_norm` optionnels, la porte de sortie d'attention optionnelle et le `lm_head` lié.
-- **Couche 2 (Planificateur de reconditionnement par tenseur)** : Inspecte le format de quantification de chaque tenseur de poids, retire automatiquement les tours VLM non textuelles (`visual.*`, `vision_tower.*`, `audio_tower.*`, etc.) et émet des diagnostics `blocker_code` précis pour les schémas non pris en charge (ex. `.qweight` AWQ/GPTQ ou MLA).
-
-| Famille de poids source | Formats pris en charge | Disposition NAX empaquetée `.miv` v2/v2.1 | Notes |
-|---|---|---|---|
-| **Série Affine `oQ`** | `q3`, `q4`, `q5`, `q6`, `q8` (`g64` / `g128`, incl. mixtes `oQ4e` & `affine8`) | `oq_nax_lane_g64_v2` / `oq_nax_lane_g128_v2` (compat `oq_nax_tiled_g64_v1`) | Disposition par voies NAX zéro-copie ; prefill natif `W4A8` `161–167 TF` + décodage exact `W4A16` |
-| **Série `MXFP4`** | MLX `MXFP4` & `compressed-tensors` `mxfp4-pack-quantized` (`E2M1 × UE8M0`, `g32`) | `mx_nax_tiled_bk128_v1` (ou transcodage sans perte vers `mivfp4_e2m1`) | Prefill natif `W4A8` `150–155 TF` + décodage `0-ULP` ; prend en charge les modèles mixtes `MXFP4 + affine8` par couche |
-| **Pleine précision** | `BF16`, `FP16` (et mixtes par tenseur `BF16`/`FP16` + quantifiés) | `direct_bf16_v1` / `direct_f16_v1` | Empaquetage direct sans perte pour checkpoints non quantifiés ou poids brouillons `DFlash2` |
-| **`MIVFP4` / `MIVFP4e` natif** | `mivfp4_e2m1_g64_s16_v1`, `mivfp4_gauss_g64_s16_v1` (`+ q8_lane_v2`) | `mivfp4_nax_lane_g64_v2` / `mivfp4_expert_nax_lane_g64_v2` | Copie unique `4.50 bpw` / `~4.7 bpw`, Canonical Pad-on-Pack (`K % 64 == 0`), surcharge de zéro-point `ra` nulle (`0`) |
-| **Spéculatif compagnon** | `DFlash2DraftModel` (`BF16`), têtes `MTP` intégrées | `.miv` natif (`extract-mtp` / `bundle-mtp`) | Co-reconditionné aux côtés des checkpoints cibles |
-
-### 2. Encodeur et routage des formats source ([`encoder/m5_mivfp4_quantize.py`](../../../encoder/README.md))
-
-L'encodeur hors ligne inclut un classifieur source par en-têtes uniquement (`classify_mivfp4_source`) qui impose un routage optimal parmi les formats de poids courants :
-
-| Format source | Politique de l'encodeur | Artefact de sortie | Pourquoi |
-|---|---|---|---|
-| **`MXFP4` / `NVFP4`** | **Transcodage sans perte / haute fidélité** (`transcode-mivfp4`) | `mivfp4_e2m1_g64_s16_v1` (`4.50 bpw`) | Replie les sous-échelles `G=16` directement en espace entier (`>99.8%` de blocs `0-ULP` sur `MXFP4`, transfert haute fidélité `g16 E4M3` sur `NVFP4`) en quelques secondes |
-| **Série `oQ` (`oQ3–oQ8` / `oQ4e`)** | **Conversion secondaire interdite** (`[oq_requant_forbidden]`) | **Recommandé : reconditionnement `miv` natif via `packer/`** (`oq_nax_lane_g64_v2`) | Les poids `oQ` s'exécutent déjà nativement à `161–167 TF` INT8×INT8 dans `miv/` ; la requantification 4 bits avec perte est bloquée dans l'interface et la CLI par défaut (autorisée uniquement comme modèle auxiliaire de sensibilité 4× moins gourmand en mémoire) |
-| **`BF16` / `FP16` / `FP8`** | **Quantification et reconditionnement complet en 5 étapes** (ou reconditionnement sans perte `BF16`/`FP16` via `packer/`) | `mivfp4` (`4.50 bpw`, `MIV_GAUSS_I8`) ou `mivfp4e` (`~4.7 bpw`, mixte `+ q8_lane_v2`) | Exécute hors ligne SpinQuant $R_1/R_2$ (avec absorption synchronisée de `DFlash2.fc` / `MTP.fc`) → lissage AWQ/DuQuant → Pad-on-Pack + `FWHT-64` → GPTQ/LDLQ → Simulated-A8 `MACaQ` |
-
-### 3. Familles de modèles prises en charge par le cœur `miv` et catalogue de microkernels
-
-`miv/` ne repose plus sur une liste blanche rigide de `model_type` ; tout checkpoint passant `packer/m5_artifact.py inspect-source` et `QwenForward::supports_config` s'exécute nativement sur Metal 4 NAX :
-
-| Famille de modèles / Topologie | Variantes et géométrie prises en charge | Formats | Mode | Crédit / Source |
-|---|---|---|---|---|
-| **Qwen3.5 / 3.6 / 3.8 Hybride Dense** (`gdn_hybrid_gqa`) | `0.8B – 27B`, GDN 3:1 + GQA, `Native MTP` et `DFlash2` optionnels, extraction texte VLM | `MIVFP4/e`, `MXFP4`, `oQ3–q8`, `BF16/FP16` | Voie A (Mainline) | cœur `ninfer-metal` |
-| **Qwen3.5 / 3.6 / 3.8 Hybride MoE** (`gdn_hybrid_gqa` + MoE) | `35B-A3B`, `122B-A10B` (`256×8` + expert partagé), `DFlash2` / `MTP` | `MIVFP4/e`, `MXFP4`, `oQ3–q8`, `BF16/FP16` | Voie A (Mainline) | cœur `ninfer-metal` |
-| **Attention pure universelle GQA + SwiGLU** (`pure_gqa_swiglu`) | Dense & MoE (`2..256` experts, `top-1..8`, expert partagé optionnel) ; ex. **Qwen2.5 / Qwen3, Llama 3/3.1/3.2/3.3, Mistral / Mixtral** (`head_dim` `64/128/256`, `q_norm`/`k_norm` optionnels, `attn_output_gate` optionnelle, `lm_head` lié) | `MIVFP4/e`, `MXFP4`, `oQ3–q8`, `BF16/FP16` | Voie A (Mainline) | cœur `ninfer-metal` |
-| **Modèles brouillons spéculatifs** (`dflash2_draft`, `MTP`) | `DFlash2DraftModel` (écosystème Qwen3.5–3.8 de 0.8B à 122B) et `MTP` intégré | `BF16`, `oQ`, `MXFP4`, `MIVFP4` | Voie A (Mainline) | cœur `ninfer-metal` |
-| *DeepSeek MLA, Gemma (GeGLU/Softcap), GLM, MiniMax, routeurs personnalisés* | *Opérateurs spécifiques à l'architecture* | *Ouvert* | Voie A / Voie B | **[Rejoindre Microkernel Foundry →](microkernel-foundry.md)** |
-
-Contributeurs et agents de code peuvent enrichir ce catalogue via **[Microkernel Foundry](microkernel-foundry.md)** (PR Mainline Voie A avec crédit contributeur, ou sidecar SPI v2 parallèle Voie B enregistré dans [`omlx-extend/registry/microkernels.json`](../../../omlx-extend/registry/microkernels.json)).
-
----
-
-## Démarrage rapide
-
-### 1. Compiler le cœur `miv/` et le serveur autonome `serve/` (zéro MLX / zéro Python)
+### 2. Compiler le Cœur et le Serveur depuis les Sources (Zéro Python / Zéro MLX)
 
 ```bash
 export DEVELOPER_DIR=/Applications/Xcode.app/Contents/Developer
-cmake -S . -B build/release -G Ninja \
-  -DCMAKE_BUILD_TYPE=Release \
-  -DOMLX_M5_BUILD_NAX_METALLIB=ON \
-  -DOMLX_M5_BUILD_MLX_LEGACY_SMOKE=OFF \
-  -DOMLX_M5_BUILD_PYTHON=OFF
+cmake -S . -B build/release -G Ninja -DCMAKE_BUILD_TYPE=Release -DOMLX_M5_BUILD_NAX_METALLIB=ON -DOMLX_M5_BUILD_PYTHON=OFF
 cmake --build build/release
 ```
 
-### 2. Inspecter, empaqueter ou encoder un modèle
+### 3. Quantifier en `MIVFP4e` et Démarrer le Serveur
 
 ```bash
-# Vérifier la compatibilité en < 5 ms
-python3 packer/m5_artifact.py inspect-source --source /path/to/model --json
+# Quantifier BF16 / FP16 / FP8 vers MIVFP4e (ajoutez --dflash2-dir /path/to/raw-dflash2 --dflash2-quant mivfp4 pour associer un brouillon)
+python3 encoder/m5_mivfp4_quantize.py --source /path/to/bf16-or-fp8 --output-dir /path/to/model-mivfp4e --tier mivfp4e
 
-# Reconditionner oQ / MXFP4 / BF16 / FP16 en .miv v2
-python3 packer/m5_artifact.py convert --source /path/to/model --output /path/to/model/model.miv --source-repo org/model --nax-pretile
-
-# Ou quantifier BF16 / FP16 / FP8 en mivfp4e (ou transcoder MXFP4 / NVFP4)
-python3 encoder/m5_mivfp4_quantize.py --source /path/to/bf16-or-fp8 --output-dir /path/to/out-mivfp4e --tier mivfp4e
+# Démarrer le serveur OpenAI / Anthropic autonome (port 8080 par défaut, charge automatiquement serve/config/ninfer-metal.toml)
+./serve/scripts/start_ninfer_serve.sh /path/to/model-mivfp4e
 ```
 
-### 3. Lancer `serve/`, `MIV.app` ou `oMLX-extend`
-
-```bash
-# Serveur OpenAI autonome en 1 clic (charge automatiquement serve/config/ninfer-metal.toml, port par défaut 8080)
-./serve/scripts/start_ninfer_serve.sh /path/to/Qwen3.8-27B
-
-# Application macOS SwiftUI autonome MIV.app
-./miv-app/build-app.sh
-open dist/MIV.app
-
-# Vérifier la couche de coexistence SPI v2 d'oMLX-extend
-./omlx-extend/scripts/apply_spi_patch.sh --omlx-dir ./omlx --check-only
-```
+> **Installation Complète & Configuration Avancée** :
+> - **[Démarrage et Configuration](../../getting-started.md)** — Drapeaux de compilation complets, vérifications de compatibilité et routage de formats `packer/`, **commutateurs `512K / 1M` `Dynamic YaRN + ActKV-Lite + KVMem`**, référence `ninfer-metal.toml`, Path B `--providers-dir` et empaquetage Clean-Mac.
+> - **[Compagnon DFlash2 & Règle d'Appairage SpinQuant $R_1$](../../getting-started.md#24-dflash2-companion-quantization--spinquant-r_1-pairing-rule)** — Flux exact d'appairage $R_1$ pour les brouillons BF16/Q8/MIVFP4, vérification SHA-256, compatibilité Heretic et notes Qwen4 DFlash2.
 
 ---
 
-## Aller plus loin
+## Modèles Pris en Charge
 
-| Guide | Contenu |
+`ninfer-metal` concentre son optimisation silicium la plus poussée sur trois modèles phares dans notre format propriétaire **`MIVFP4e`** (copie unique `4.5–4.7 bpw` Gauss-FP4 mixte + protection Q8 ciblée + `FWHT-64` + pré-tuilage par voies NAX).
+
+| Modèle | Architecture & Géométrie | Format Recommandé | Acquisition du Modèle | Notes & Concurrence Recommandée |
+|---|---|---|---|---|
+| **Qwen3.8-27B** | 3:1 GDN + GQA Dense (`27B`, 64L = 48 GDN + 16 GQA, `H=5120`) | **`MIVFP4e`**<br>*(optionnel `DFlash2-MIVFP4` ou `MTP` intégré)* | • **Miroir HF Officiel** : [`scoltzero/Qwen3.8-27B-MIVFP4e`](https://huggingface.co/scoltzero/Qwen3.8-27B-MIVFP4e) *(+ [`DFlash2-MIVFP4`](https://huggingface.co/scoltzero/Qwen3.8-27B-MIVFP4e-DFlash2-MIVFP4))*<br>• **Encodage Local** : Quantification en un clic depuis [`Qwen/Qwen3.8-27B`](https://huggingface.co/Qwen/Qwen3.8-27B) via `encoder/` (+ brouillon depuis [`z-lab/Qwen3.8-27B-DFlash2`](https://huggingface.co/z-lab/Qwen3.8-27B-DFlash2)) | **Concurrence recommandée : `B = 1–4`** *(M5 Ultra 256 GiB ; `B = 1–2` sur 96 GiB)*. Artefact de `15.24 GiB` incl. tour de vision VLM sans perte (`0 B` de surcoût en mode texte) ; vérifié `512K / 1M` `Dynamic YaRN` + `ActKV-Lite` / `KVMem`. Sources pré-encodeur : base [`Qwen/Qwen3.8-27B`](https://huggingface.co/Qwen/Qwen3.8-27B) & DFlash2 BF16 [`z-lab/Qwen3.8-27B-DFlash2`](https://huggingface.co/z-lab/Qwen3.8-27B-DFlash2). |
+| **Qwen3.8-Flash-Next** | GDN + QSA + 4-Stream HC + N-gram PLE MoE (`180B-A6.04B`, 48L = 36 GDN + 12 QSA, `512×10`, `H=2560, R=320`) | **`MIVFP4e` (`P3v2` 3 fichiers)**<br>*(recommandé `incoai` `DFlash2-Q8` / `MIVFP4`, ou compagnon `mtp.miv`)* | • **Miroir HF Officiel** : *Pas encore publié (bientôt disponible)*<br>• **Encodage Local (`P3v2`)** : Compiler BF16 → **`P3v2`** découplé en 3 fichiers (`model.miv` `66.85 GiB` + `mtp.miv` `1.38 GiB` + `engram.miv` `q6` `41.72 GiB`) via `encoder/m5_mivfp4_quantize.py` (`--tier mivfp4e --closed-loop --expert-closed-loop --target-bpw 4.5066 --hc-snr-fallback-db 18.5 --mtp-output-mode separate --ple-output-mode separate --ple-layout row_interleaved --ple-format q6 --resume`)<br>• **Export Autonome Engram `q6`/`q4`** : Exporte `engram*.miv` entrelacé par lignes `q6` (`41.72 GiB`) ou compact `q4` (`29.80 GiB`) directement depuis BF16 sans réencoder le tronc 180B via `--engram-only --ple-layout row_interleaved --ple-format {q6\|q4} --engram-output <path>` | **Concurrence recommandée : `B = 1–2`** *(M5 Ultra 256 GiB ; `B = 2` dispose d'un Verify dédié `MAX_ROWS=8` et d'un staging PLE empaqueté à 2 emplacements)*. Le PLE entrelacé par lignes `q6` (`41.72 GiB`) ou `q4` (`29.80 GiB`) découplé (sélecteur `--engram-artifact` / `MIV.app`) prend en charge le déchargement SSD `mmap` sans ralentissement (`--ple-residency mmap` ou **SSD Offload** dans `MIV.app`, économisant `41.8 / 29.9 GiB` d'UMA avec `0 B` de PLE GPU) ; `DFlash2` ignore automatiquement le `mtp.miv` compagnon (`-15.72 GiB` de découplage disque/UMA). |
+| **Qwen4-35B-A3B** | GDN + QSA + 4-Stream HC + N-gram PLE MoE (`35B-A3B`, 40L = 30 GDN + 10 QSA, `256×8`, `H=2048, R=256`) | **`MIVFP4e` (3 fichiers)**<br>*(selon la charge : `Q8-v2` pour Thinking `B=1`, `Q8-v1` pour code / no-think / `T=0` / `B≥2` ; ou `mtp.miv`)* | • **Miroirs HF Officiels** *(recommandé : télécharger **`Q8 v1 / v2`**)* :<br>  - Base : [`scoltzero/Qwen4-35B-A3B-MIVFP4e`](https://huggingface.co/scoltzero/Qwen4-35B-A3B-MIVFP4e)<br>  - **`v1 Q8`** (source `incoai`) : [`DFlash2-Q8-v1`](https://huggingface.co/scoltzero/Qwen4-35B-A3B-MIVFP4e-DFlash2-Q8-v1) · BF16 : [`incoai/Qwen4-35B-A3B-DFlash2`](https://huggingface.co/incoai/Qwen4-35B-A3B-DFlash2)<br>  - **`v2 Q8`** (`ThinkDistill`) : [`DFlash2-Q8-v2`](https://huggingface.co/scoltzero/Qwen4-35B-A3B-MIVFP4e-DFlash2-Q8-v2) · BF16 : [`DFlash2-v2`](https://huggingface.co/scoltzero/Qwen4-35B-A3B-DFlash2-v2)<br>  - Amont d'`incoai` : [`RadixArk/Qwen4-35B-A3B-Dflash2`](https://huggingface.co/RadixArk/Qwen4-35B-A3B-Dflash2)<br>• **Encodage local** : depuis [`Qwen/Qwen4-35B-A3B`](https://huggingface.co/Qwen/Qwen4-35B-A3B) via `encoder/` (Engram `q6`/`q4` via `--engram-only --ple-layout row_interleaved --ple-format {q6\|q4}`) | **Concurrence recommandée : `B = 1–4` (jusqu'à `B = 8`)** *(M5 Ultra 256 GiB)*. Stage 6D dynamic KV slab (`41.1–47.2 GiB` / `B=4 52.04 GiB`) ; `--ple-residency mmap` libère `16.8 / 12.0 GiB` UMA. **Choix `v1 / v2`** : **`v2`** pour Thinking (`W2_SEEDED AL +4.4%`) ; **`v1`** pour code / no-think / `T=0` / `B≥2` (`W1 AL +4.8%`, `W4 AL +37.3%`, `Conc B=4 +4.7%`) ; `W3` à égalité. |
+| **Qwen4-35B-A3B**<br>*(heretic-mlx Trial 33 · Décensuré)* | GDN + QSA + 4-Stream HC + N-gram PLE MoE (`35B-A3B`, 40L = 30 GDN + 10 QSA, `256×8`, `H=2048, R=256`) · `heretic-mlx` ARA (`L19–28`, refus `85→7/100`, KL `0.0526`) | **`MIVFP4e` (3 fichiers)**<br>*(mêmes `DFlash2-Q8-v1 / v2` ou `mtp.miv`)* | • **Miroir HF Officiel** : [`scoltzero/Qwen4-35B-A3B-MIVFP4e-heretic-mlx-trial33`](https://huggingface.co/scoltzero/Qwen4-35B-A3B-MIVFP4e-heretic-mlx-trial33) *(3 fichiers `model.miv` + `mtp.miv` + `engram.miv` `q6` / `engram_q4.miv` `q4` + `reproduce/` deltas ARA)*<br>• **Brouillons compatibles** : [`DFlash2-Q8-v1`](https://huggingface.co/scoltzero/Qwen4-35B-A3B-MIVFP4e-DFlash2-Q8-v1) / [`DFlash2-Q8-v2`](https://huggingface.co/scoltzero/Qwen4-35B-A3B-MIVFP4e-DFlash2-Q8-v2) *(base SpinQuant $R_1$ partagée)*<br>• **Outil** : [`scoltzero/heretic-mlx`](https://github.com/scoltzero/heretic-mlx) *(export ARA in situ depuis `Qwen4-35B-A3B-MIVFP4e`)* | **Concurrence recommandée : `B = 1–4` (jusqu'à `B = 8`)** *(M5 Ultra 256 GiB)*. Dérivé décensuré (`heretic-mlx` ARA `selected_trial=33`, `Refusals 85/100 → 7/100`, `KL = 0.0526`) de `Qwen4-35B-A3B-MIVFP4e` préservant le format découplé à 3 fichiers (`4.71 bpw`, Engram `q6`/`q4` + déchargement SSD `mmap`), la tour VLM sans perte et la compatibilité `DFlash2-Q8 v1/v2`. |
+
+<details>
+<summary><strong>Autres Modèles Pris en Charge</strong> (chemins de micro-noyaux généralisés — Qwen3.6 / Qwen3.5 / Qwen3 / Llama 3 / Mistral &amp; oQ4e / MXFP4 / NVFP4 communautaires)</summary>
+
+<br />
+
+Tout modèle réussissant `python3 packer/m5_artifact.py inspect-source --source <dir> --json` s'exécute nativement sur `miv/` sans listes blanches codées en dur. Les points de contrôle ci-dessous utilisent les chemins généralisés (sans optimisation extrême dédiée aux modèles phares) :
+
+| Modèle / Famille | Architecture & Format | Acquisition / Méthode de Support | Notes de Vérification |
+|---|---|---|---|
+| **[`scoltzero/Qwen3.6-35B-A3B-MIVFP4e`](https://huggingface.co/scoltzero/Qwen3.6-35B-A3B-MIVFP4e)** | 3:1 GDN + GQA MoE Hybride (`256×8`) · `MIVFP4e` (`19.51 GiB`, tour VLM sans perte) | Miroir HF officiel ou `encoder/` depuis [`Qwen/Qwen3.6-35B-A3B`](https://huggingface.co/Qwen/Qwen3.6-35B-A3B) | Vérifié sur M5 Ultra (`1,086` objets de charge, Native MTP `208.9 tok/s`) ; KVMem/YaRN non balayés séparément |
+| **[`OsaurusAI/Qwen3.6-35B-A3B-mxfp4`](https://huggingface.co/OsaurusAI/Qwen3.6-35B-A3B-mxfp4)** · **[`Jundot/Qwen3.6-35B-A3B-oQ4e-mtp`](https://huggingface.co/Jundot/Qwen3.6-35B-A3B-oQ4e-mtp)** | 3:1 GDN + GQA MoE Hybride (`256×8`) · `MXFP4` / `oQ4e` | `packer/m5_artifact.py convert --nax-pretile` | Vérifié sur M5 Ultra (`216.4 tok/s` B=1, `846.3 tok/s` B=8 AR sur MXFP4) |
+| **[`Qwen/Qwen3.6-27B`](https://huggingface.co/Qwen/Qwen3.6-27B)** | 3:1 GDN + GQA Dense (`27B`) · `BF16` → `MIVFP4e` | `encoder/` ou `packer/` | Vérification historique hybride dense B0–B3 |
+| **[`mlx-community/Qwen3.5-0.8B-MLX-4bit`](https://huggingface.co/mlx-community/Qwen3.5-0.8B-MLX-4bit)** · **[`Qwen3.5-4B-MLX-4bit`](https://huggingface.co/mlx-community/Qwen3.5-4B-MLX-4bit)** | 3:1 GDN + GQA Dense · `oQ` affine 4-bit (`g64`) | `packer/m5_artifact.py convert --nax-pretile` | *Vérification historique (avant l'exigence Apple10+) :* `0.8B` vérifié sur M4 16 GiB (`524K` `4.0×` Dynamic YaRN + `kvmem_actkv`, découplage de pool `78.8×`, TTFT NVMe `48.9×`, `3/3` NIAH). Le moteur actuel exige Apple10 (M5+) |
+| **Qwen3 / Qwen2.5, Llama 3 / 3.1 / 3.2 / 3.3, Mistral / Mixtral** | GQA Attention Pure Universelle + SwiGLU (Dense & MoE `2..256` experts, `head_dim` `64/128/256`) | `encoder/` (`BF16/FP16/FP8 → MIVFP4e`) ou `packer/` (`oQ3–q8`, `MXFP4`, `BF16/FP16`) | Substrat généralisé Path A (`PureFullAttentionAdapter` vérifié sur GPU) |
+| **`oQ4e` / `MXFP4` / `NVFP4` communautaires des Modèles Phares** | ex. `Jundot/Qwen3.8-27B-oQ4e-mtp`, `mlx-community/Qwen3.8-27B-mxfp4`, `RedHatAI/Qwen3.8-27B-MXFP4`, `nvidia/Qwen3.8-27B-NVFP4` | `oQ` : `packer/ convert` direct (`[oq_requant_forbidden]`) ; `MXFP4/NVFP4` : `packer/ transcode-mivfp4` rapide sans perte/haute fidélité | Tous vérifiés sur M5 Ultra en prefill `1K–256K`, `B=1/4` `0-ULP` AR/MTP/DFlash2 |
+
+</details>
+
+---
+
+## Performances en un Coup d'Œil
+
+> **Explorateur de Benchmarks Interactif** : Ouvrez le **[Tableau de Bord de Benchmarks Interactif](../../benchmarks/dashboard.html)** autonome et sans dépendance (EN / 中文 + mode Clair / Sombre, ou [aperçu en ligne via HTMLPreview](https://htmlpreview.github.io/?https://github.com/scoltzero/ninfer-metal/blob/main/docs/benchmarks/dashboard.html)) — alimenté par des résultats vérifiés sur **Apple M5 Ultra (80-GPU · 256 GiB)** à travers **3 Moteurs × 3 Modèles × 4 Charges de Travail** sur poids originaux *(avec les résultats historiques à 6 piliers de `v0.1.0` conservés dans la vue d'archive du tableau de bord)*.
+
+### 1. Protocole de Comparaison à Trois Moteurs
+
+Chaque modèle phare est évalué proprement sur le même **Apple M5 Ultra physique (80-GPU / 256 GiB)** sur **trois moteurs en dernière version** :
+1. **`oMLX` (`oQ4e`)** — Dernière version de [`jundot/omlx`](https://github.com/jundot/omlx) exécutant `oQ4e`.
+2. **`Splash` (`MLX` · Prefill `GGUF` `+8%` est.)** — Dernier [`incoai/splash`](https://github.com/incoai/splash) sur poids MLX (`MXFP4` pour `27B`, `oQ4e` pour `Flash-Next`, **`MLX 4-bit affine g64` `mlx-community/Qwen4-35B-A3B-4bit` avec `INT8KV` sans perte sous Splash 1.8.2 pour `Qwen4-35B-A3B`**), note `+8%` GGUF pour Splash 1.7.7.
+3. **`ninfer-metal (miv)` (`MIVFP4e`)** — Dernier `main` avec passerelle Rust SMG embarquée et le backend spéculatif par défaut de chaque modèle (`DFlash2` / `MTP`).
+
+### 2. Matrice Comparative Principale *(Vérifiée sur Apple M5 Ultra · Poids Originaux)*
+
+| Modèle | Moteur & Format | Prefill `4K / 32K / 70K / 256K` (tok/s) | Code & Maths (tok/s) | Chaîne de Pensée `temp=0.6` (`<think>` / Réponse tok/s) | Claude Code Tool-Call + Pensée (TTFT Tour · Hit L2/L3 · Temps Total) | Baseline Sans Pensée `temp=0` (AR / Spec tok/s) | Pic UMA & Décodage Concurrence Rec. |
+|---|---|---|---|---|---|---|---|
+| **Qwen3.8-27B** *(512K vérifié · 1M YaRN)* | `oMLX (oQ4e)` | `2,606 / 2,373 / 1,952 / 1,042` | `169.1` | `97.2 / 120.8` *(101.8 glob. · 202.9ms gap)* | `695.8ms · 90.9% · 40.2s (11/11)` | `43.2 / 123.3` | `86.58 GiB · 55.5 (37.2/s)` |
+| | `Splash (MXFP4 + DF2)` | `2,145 / 1,967 / 1,702 / 1,006` | `238.8` | `145.2 / `**`194.8`** *(160.1 glob. · 48.8ms gap)* | `560.5ms · 90.9% · 38.9s (11/11)` | `— / 291.4†` | `98.23 GiB · 56.8 (73.0/s)` |
+| | **`miv (MIVFP4e + DF2)`** | **`2,868 / 2,907 / 2,839 / 2,600`** *(512K: 2,575)* | **`255.6`** | **`156.7`** / `192.9` (**`171.0` glob.** · **`42.6ms` gap**) | **`462.8ms` · 90.9% · `38.5s` (11/11)** | **`60.0`** / `202.3†` | **`66.31 GiB` · `292.5` (`78.8/s`)** |
+| **Qwen3.8-Flash-Next** | `oMLX (oQ4e)` | `5,861 / `**`6,360`**` / `**`6,209`**` / 5,668` | `165.8` | `137.1 / 151.9` *(144.0 glob. · 349.9ms gap)* | `356.4ms · 90.9% · 26.9s (11/11)` | `105.4 / 150.6` | `141.97 GiB · 79.4 (32.8/s)` |
+| | `Splash (oQ4e + DF2)` | `5,417 / 4,794 / 4,567 / 4,222` | **`252.8`** | `150.1 / 182.3` *(161.7 glob. · **`36.3ms`** gap)* | **`261.4ms` · 90.9%** · `26.5s (11/11)` | `— / `**`181.9`** | **`135.85 GiB`** · `112.9 (69.3/s)` |
+| | **`miv (MIVFP4e + DF2)`** | **`6,102`**` / 6,236 / 6,068 / `**`5,740`** | `245.5` | **`160.6 / 192.4` (`171.2` glob.** · `38.2ms` gap) | `277.9ms · 90.9% · `**`22.3s`**` (11/11)` | **`125.7`** / `174.6` | `141.63 GiB · `**`272.2` (`70.7/s`)** |
+| **Qwen4-35B-A3B** | `oMLX (oQ4e)` | `10,871 / 11,250 / 10,886 / 9,624` | `231.1` | `202.1 / 207.1` *(204.0 glob. · 361.3ms gap)* | `214.4ms · 90.9% · 19.8s (10/11)` | `181.8 / 222.3` | `69.97 GiB · 92.6 (41.9/s)` |
+| | `Splash 1.8.2 (af4g64 + DF2, INT8KV)` | `10,261 / 9,506 / — / 8,142` | `403.9` | `298.3 / 299.0` *(294.2 glob. · 22.0ms gap)* | `161.7ms · 90.9% · 19.0s (8/11)` | `— / 356.2` | `49.96 GiB · 218.0 (128.9/s)` |
+| | **`miv (MIVFP4e + DF2-Q8 v1/v2)`** | **`12,251 / 11,527 / 10,903 / 10,151`** | **`418.4` (`v1`)** | **`289.5 / 292.7` (`291.8` glob. · `14.8ms` gap, `v2`)** | **`169.6ms` · `90.9%` · `11.4s` (`11/11`, `v2`)** | **`204.4 / 587.5` (`v1`)** | **`52.04 GiB` · `572.6` (`149.5/s`, `v1`)** |
+
+> `†` **Note Bimodale sur la Continuation Ouverte W4 (`Qwen3.8-27B`)** : Avec des préfixes aléatoires `uuid4` dans `bench_3way_showcase.py`, le prompt W4 à 4 échantillons bifurque entre copie verbatim (`~374–409 tok/s`) et génération nouvelle (`~180–215 tok/s`) (`miv` Stage 9 WI9.6 a obtenu 1 copie / 3 nouvelles = `202.3 tok/s`, contre Splash 2 copies / 2 nouvelles = `291.4 tok/s`). Sous des prompts contrôlés sans bifurcation `W4_SPLIT`, le `Qwen3.8-27B` original sous `miv` atteint **`215.7 tok/s`** à 16K nouveau (dépassant Splash `215.1`), **`233.7 tok/s`** à 4K nouveau, et **`351.4–385.3 tok/s`** en copie (le prefill à froid de `Qwen3.8-27B` utilise `W4A8 + Sage2 + MInference` atteignant `2,575 tok/s` à 512K ; `Qwen4-35B-A3B` Stage 9C exécute `ExactNax + u4_nax4sg` + `qwen4_up_mix_a8` + `DFlash2-Q8 v1/v2` sans perte avec PLE auto-résident).
+
+> **Note sur le Pic UMA et la Résidence PLE (`Qwen3.8-Flash-Next` & `Qwen4-35B-A3B`)** : Les trois moteurs (`miv`, `oMLX`, `Splash`) ont tous été évalués en **mode `resident` complet du PLE/Engram** (sans déchargement SSD) selon un échantillonnage identique de l'arbre de processus via XNU `proc_pid_rusage` (`ri_phys_footprint`) :
+> - **Slab KV dynamique (`Qwen4-35B-A3B`) vs pré-allocation (`Flash-Next`)** : Sur `Qwen4-35B-A3B`, Stage 6D maintient l'UMA résidente mono-flux à **`41.1–47.2 GiB`** et le pic `B=4` à **`52.04 GiB`** (inférieur à `oMLX` `69.97 GiB` et `Splash 1.8.2 INT8KV` `49.96 GiB` (`ex 56.38 GiB`)). Sur `Qwen3.8-Flash-Next`, `miv` pré-alloue son pool fixe au démarrage (`122.43` vs `101.87 / 102.87 GiB` à `≤512`), mais la hausse jusqu'à `256K` n'est que de `+12.6 GiB` (contre `+39.1 GiB` pour `oMLX`).
+> - **Déchargement SSD optionnel du PLE et note `P3v2` `q6`** : La valeur `141.63 GiB` de `miv` pour `Qwen3.8-Flash-Next` correspond à Stage 5c `MIVFP4e-P3` (`29.80 GiB` de PLE `q4` résident) ; le dernier Engram `q6` par défaut de `P3v2` en 3 fichiers (`41.72 GiB`) ajoute `~12 GiB` s'il reste résident, tandis que l'activation de `--ple-residency mmap` (**SSD Offload**) ramène la résidence GPU du PLE à `0 B` et réduit le pic UMA de `~29.9 / 41.8 GiB` sur `Flash-Next` (pic d'environ `~91.8 GiB` en contrôle ponctuel `mmap`) ou de `~12.0 / 16.8 GiB` sur `Qwen4-35B-A3B` avec une perte quasi nulle en décodage à chaud.
+
+### 3. `Qwen4-35B-A3B` : `miv` Stage 9C Sans Perte vs `Splash 1.8.2` (KV Sans Perte & Mode Rapide Avec Perte)
+
+> **Sélection selon la charge par seeded AL (100% sans perte `Passkey 9/9`)** : **Thinking ON (`B=1`) → `v2` (`ThinkDistill-Q8`)**, **Thinking OFF (`W1/W4`) & `B≥2` → `v1` (`incoai-Q8`)**. Note : `2× Cold T=0` même SHA-256 vaut **au sein du même brouillon** ; entre brouillons, les égalités BF16 peuvent diverger.
+
+| Dimension | MIV · `v1` (`incoai-Q8`) | MIV · `v2` (`ThinkDistill-Q8`) | Splash 1.8.2 KV sans perte<br>(`af4g64 + INT8KV`) | Splash 1.8.2 Full-Speed<br>(`nvfp4 + ResPLE + A8`, avec perte) | Verdict |
+| --- | --- | --- | --- | --- | --- |
+| Précision / Passkey | `Passkey 9/9` (`KL==0` ; même brouillon `2×T=0`) | `Passkey 9/9` (`KL==0` ; même brouillon `2×T=0`) | `Passkey 9/9` | `Passkey 8/9` | 100% sans perte ; SHA inter-brouillon peut diverger |
+| **`W1_SEEDED AL` (Primaire)** | **`4.5823` (`+4.8%`, rec.)** | `4.3718` | `—` | `—` | **`v1` gagne (`+4.8% AL`)** |
+| `W1` Code & Maths (tok/s) | `418.4` (ABAB) / `441.3` (seeded) | `428.4` (`med 442.5`) | `403.9` (`767.3ms`) | `427.0` (`679.9ms`) | Tous > Splash sans perte ; `v1` par AL |
+| **`W2_SEEDED AL` (Primaire)** | `2.9008` | **`3.0274` (`+4.4%`, rec.)** | `—` | `—` | **`v2` gagne (`+4.4% AL`)** |
+| `W2` Thinking / `w2_extra` | `ovr 297.4 / ex 281.7` | `ovr 285.7–297.9 / ex 290.9 (th 288.3)` | `th 298.3 / ex 288.1` | `th 288.9 / ex 325.6` | `v2` égale Splash sans perte |
+| `W3` Claude Code | `11.30 s` (`11/11`) | `11.35 s` (`11/11`, `p50 169.6ms`) | `19.0 s` (`8/11`) | `15.8 s` (`10/11`) | Égalité ; `1.39×–1.67×` plus rapide, seul `11/11` |
+| **`W4 (T=0) AL` (Primaire)** | **`6.1021` (`+37.3%`, rec.)** | `4.4435` | `—` | `—` | **`v1` gagne (3 rondes `+37.3%`)** |
+| `W4` `T=0` Déterministe | **`587.5 tok/s`** (méd. 3 rnd) | `466.6 tok/s` (méd. 3 rnd) | `356.2` (`16K 792`) | `307.4` (`16K 754`) | `v1` en tête de `+65% ~ +91%` vs Splash |
+| **`Conc B=4` Agrégé & AL** | **`572.6 tok/s` (`AL 2.6357`, `+4.7%`, rec.)** | `547.2 tok/s` (`AL 2.5436`) | `218.0*` (`e2e 186.8`) | `249.3*` (`e2e 213.5`) | **`v1` gagne (`+4.7%`) ; `2.30×–2.63×` vs Splash** |
+| `Prefill 4K / 64K / 256K` | `12,251 / 11,105 / 10,151` | `12,251 / 11,105 / 10,151` | `10,261 / 9,124 / 8,142` | `11,804 / 10,127 / 8,910` | En tête partout, seul `>10K` à `256K` |
+| `UMA` Résidente / Pic | `41.1–47.2 / B=4 52.04 GiB` | `41.1–47.2 / B=4 52.04 GiB` | `49.96 GiB` (`ex 56.38`) | `51.05 GiB` (`ex 55.88`) | Plus léger en mono-flux (`-3~-9 GiB`) |
+
+![3-Way Cold Prefill Context Ladder](../../assets/charts/3way-prefill-ladder.svg)
+
+![3-Way Real-World Decode Workloads](../../assets/charts/3way-harness-decode.svg)
+
+![Claude Code Multi-Turn TTFT & Recommended Concurrency Pure Decode](../../assets/charts/3way-claudecode-concurrency.svg)
+
+### 4. Dimensions de Mesure Standardisées
+
+- **Échelle de Contexte Prefill** : `≤512`, `4K`, `16K`, `32K`, `64K`, **`70K`** *(sonde de frontière post-64K)*, `128K`, `256K` *(plus `512K / 1M` pour `Qwen3.8-27B`, dont la configuration de base est 1M)* — mesurant `TTFT (ms)`, `Prefill (tok/s)` et `Peak UMA (GiB)`.
+- **4 Charges de Travail Directes (Claude Code Harness)** : (W1) Code & formules mathématiques, (W2) Longue Chaîne de Pensée (`Thinking ON, temp=0.6`), (W3) Appels d'Outils Multi-Tours Claude Code + Pensée (`tool_call`/`tool_result`/`cache_control`), et (W4) Baseline Déterministe (`Thinking OFF, temp=0.0`, AR & Spec).
+- **Métriques en un Coup d'Œil** : **TTFT** à froid et multi-tours (espacement des tours), **taux de succès préfixe L2/L3**, **`<think>` vs Réponse `tok/s`**, **`max_gap_ms`**, **Pic UMA (`GiB`)**, **temps total de session**, **décodage pur à la concurrence recommandée** (découplé du prefill) et **portes de qualité** (Passkey / Tool-JSON).
+- **Historique `v0.1.0` & Rapports Détaillés** : [`docs/benchmarks/dashboard.html`](../../benchmarks/dashboard.html) · [`kv_accel_512k_1m_benchmarks.md`](../../benchmarks/kv_accel_512k_1m_benchmarks.md) · [`m5ultra_phase3_1_256k_acceptance.md`](../../benchmarks/m5ultra_phase3_1_256k_acceptance.md).
+
+---
+
+## Architecture des Micro-Noyaux
+
+`ninfer-metal` organise son runtime et ses shaders **par architecture de calcul et géométrie silicium — et non par noms marketing de familles de modèles**. Des modèles d'une même famille peuvent diverger fondamentalement dans leur graphe de calcul (par ex., `Qwen3.6-35B` est `GDN + GQA + 256×8 MoE`, tandis que `Qwen4-35B-A3B` introduit l'attention éparse `QSA`, les `4-Stream Hyper-Connections` et `N-gram PLE`), et même des modèles partageant le même graphe nécessitent des noyaux Metal physiquement isolés lorsque la dimension cachée, le rang HC ou la géométrie des experts modifient l'occupation des vagues CU du GPU Apple10 (par ex., `Qwen3.8-Flash-Next` à `H=2560, R=320, 512×10` vs `Qwen4-35B-A3B` à `H=2048, R=256, 256×8`).
+
+### 1. Carte Architecture de Calcul ↔ Code & Noyaux
+
+| Couche Architecturale | Modèles Représentatifs | Fichiers Hôtes `miv/src/` Clés | Shaders `miv/kernels/` Clés | Spécialisation Matérielle Clé |
+|---|---|---|---|---|
+| **Substrat Metal 4 Partagé** | Tous les modèles supportés | `metal.mm`, `qwen_forward.cpp`, `qwen_program.cpp`, `qmv.cpp`, `w4a8_nax.h`, `actkv_manager.cpp`, `nvme_kv_tier.cpp`, `ane/` | `row_exact.metal`, `qmv_t1.metal`, `w4a8_nax.metal`, `mxfp4_nax.metal`, `affine_nax.metal`, `bf16_nax.metal`, `ane_pack_unpack.metal`, `cache_blend.metal`, `lora.metal` | Compute ICB `< 2 GiB`, QMV/W4A16/W4A8 tri-état (copie de poids `1.0×`), SRAM `<= 16 KiB` / `<= 10 KiB` & `0 B` spill, Dual-ANE 2.0, `ActKV-Lite / KVMem / Dynamic YaRN` |
+| **Arch-1 : GQA Pur + SwiGLU** *(Dense & MoE)* | Qwen2.5/3, Llama 3.x, Mistral / Mixtral | `attention.cpp`, `attention_sage2.h`, `mlp.cpp`, `moe.cpp`, `model_config.cpp` | `attention_{nax_prefill,sage2,minference,affine4,split_kv}.metal`, `mlp.metal`, `moe.metal`, `w4a8_moe_nax.metal` | `head_dim` 64/128/256, `WN=4 FP16-PV Sage2` + `MInference`, Split-KV `2-SG affine4_g128` |
+| **Arch-2 : Hybride 3:1 GDN + GQA** *(Dense & MoE `256×8`)* | **Qwen3.8-27B**, Qwen3.6, Qwen3.5 | `gdn.cpp`, `gdn_prefill.h`, `kv_arch_adapter.cpp` (`HybridGdnFullAttnAdapter`) | `gdn_layer.metal`, `gdn_chunk_nax.metal`, `gdn_replay.metal` | `9.0 KiB` `dv16_flex_c64` sans onde de traîne sur tous les SKU M5 ; état GDN FP32/FP16 (BF16 interdit) ; instantanés `uma_slab` |
+| **Arch-3a : GDN + QSA + 4-Stream HC + PLE (`H=2560, R=320, 512×10`)** | **Qwen3.8-Flash-Next** (`180B-A6.04B`) | `qwen4_forward_ops.h`, `qwen4_index.h`, `qwen4_ple.cpp`, `moe_nax.h` | **`qwen4_hc_projection.metal`** *(dédié)*, `qwen4_{hc_ple,qsa,moe11}.metal`, `moe_nax.metal` (`down_v2_r4`) | Noyaux HC `<2560, 320>` physiquement isolés (`MAX_ROWS=8`, `(p.flags & 2u)` `inj_nax_v2`), indexeur QSA 2-pass réutilisant `a8`, `down_v2_r4` (640-TG), staging PLE `mmap` parallèle à 2 emplacements |
+| **Arch-3b : GDN + QSA + 4-Stream HC + PLE (`H=2048, R=256, 256×8`)** | **Qwen4-35B-A3B** (`35B-A3B`) | `qwen4_forward_ops.h`, `qwen4_mtp_ops.h`, `qwen4_index.h`, `moe_nax.h` | **`qwen4_hc_projection_h2048.metal`** *(isolé)*, `moe_nax.metal` (`down_v2_r2_bt`, `M=9..64`), `qwen4_qsa.metal` | Noyaux HC `_h2048` 80-TG physiquement isolés, porte exacte `(E==256 && h==2048)` pour `moe_nax` compartimenté `M<=8` vs `M=9..64` + mise à l'échelle de routage en ligne `0-ULP` + repli `RowExactPortableV1` |
+| **Arch-4 : Attention Latente MLA** | DeepSeek V3 / R1 *(substrat prêt)* | `kv_arch_adapter.cpp` (`MlaLatentAdapter`) | `mla_attention.metal` | Adaptateur KV latent paginé 64-tokens `c_kv + k_pe` & base de shaders |
+| **Arch-S : Brouillon Spéculatif (`MTP` / `DFlash2`)** | `z-lab`, `RadixArk`, `incoai` `DFlash2` & `MTP` Natif | `mtp_forward.cpp`, `dflash2*.cpp`, `target_verify_gpu.cpp`, `spec_controller.h` | `mtp_forward.metal`, `dflash2_program.metal`, `dflash_forward.metal`, `target_verify_gpu.metal` | Vérification GPU sans relecture, `DFlash2` 8-SG (KV brouillon `BF16`, ignore automatiquement MTP intégré), prises de caractéristiques Qwen4 alignées upstream (`L_i+1` post-PLE vs moyenne 4-stream HC) |
+
+*(Inventaire complet fichier par fichier des 57 shaders `.metal` et modules `miv/src/` : [`docs/architecture.md`](../../architecture.md).)*
+
+### 2. Évolution des Versions (`v0.0.1` → `v0.1.0` → `v0.2.0` → `v0.2.1` → `v0.2.2` → `v0.2.3`)
+
+| Version | Évolution Architecturale |
 |---|---|
-| **[Guide visuel d'`oMLX-extend`](omlx-extend-guide.md)** | Parcours illustré en 5 étapes d'`oMLX` sur macOS : cartes de microkernels, badges de moteur actif, routage auto / bascule Stock MLX, MTP / DFlash2 et KVQuant 4 bits, et configuration partagée en 1 clic |
-| **[Démarrage et configuration](getting-started.md)** | Prérequis, compilation CMake sans MLX (`miv/` + `serve/`), utilisation de `packer/` & `encoder/`, compilation de `MIV.app`, lancement 1 clic `serve/scripts/start_ninfer_serve.sh`, installation du sidecar `oMLX-extend`, `serve/config/ninfer-metal.toml` (incl. options prefill/ANE/LoRA) et utilisation CLI/démon bas niveau |
-| **[Architecture et coexistence](architecture.md)** | Architecture racine en 6 produits, cœur tri-état Metal 4 NAX + Dual-ANE 2.0 (`miv/`), `serve/` autonome + `miv-app/`, Provider SPI v2, routage automatique O(1), coordination mémoire UMA et mise à jour atomique par lien symbolique |
-| **[Microkernel Foundry](microkernel-foundry.md)** | Guide pour contributeurs et agents de code afin d'ajouter de nouveaux microkernels de familles de modèles sur M5+ (DeepSeek MLA, Gemma, GLM, MiniMax) sur le substrat partagé Metal 4 NAX et le Silicon-Squeeze Skill |
-| **[Notes de version (`miv-v0.05`)](miv-v0.05-changelog.md)** | Graphiques et matrice de prefill Phase 3.1 `1K–256K` (`3.26×` à 256K, `150–167 TF`), `mivfp4`/`mivfp4e` + Dual-ANE 2.0, `MIV.app`, séparation en 6 produits, audits `otool -L` / zéro-spill, plus références [`miv-v0.02`](../../releases/miv-v0.02-changelog.md) & [`miv-v0.01`](miv-v0.01-changelog.md) |
-| **[Feuille de route](roadmap.md)** | Jalons planifiés et spécifications de conception |
-| **[Index de la documentation](../../README.md)** | Miroir complet en 8 langues, guides matériel, calibrations par SKU (`64-GPU` / `80-GPU`), spécifications backend et standards de certification |
+| **`v0.0.1`** | Noyau bare-metal Metal 4 / NAX initial prenant en charge **Arch-2 (3:1 GDN + GQA Dense & 256×8 MoE)** avec QMV `MXFP4`/`oQ`, Verify `0-ULP` `W4A16`, Compute ICB `< 2 GiB`, Split-KV `affine4_g128`, `MTP`/`DFlash2` et support démon Provider SPI v2. |
+| **`v0.1.0`** | Gamme de produits autonome complète (`MIV.app` + `ninfer-metal-serve`) ; **Arch-1 (Pure GQA Dense/MoE)** & **Arch-4 (substrat MLA)** généralisés ; encodeur propriétaire **`MIVFP4/MIVFP4e`** en 5 étapes ; `174.9 TF` `W4A8` + `Sage2` + `MInference` + `CacheBlend` + Dual-ANE 2.0 ; `512K/1M` `ActKV-Lite + KVMem + Dynamic YaRN` ; audit CI 4 couches SRAM `<= 16 KiB` / `0 B` spill. |
+| **`v0.2.0`** | Ajout d'**Arch-3 (GDN + QSA + 4-Stream HC + N-gram PLE)** avec **isolation géométrique physique stricte** entre **`Arch-3a` (`Qwen3.8-Flash-Next`)** et **`Arch-3b` (`Qwen4-35B-A3B`)** ; double prise `DFlash2` alignée upstream ; staging PLE `mmap` parallèle ; passerelle Rust embarquée **Shepherd Model Gateway (`smg`)** avec compatibilité 9-harness & cache L3 de tours d'outils canoniques `PostDecode`. |
+| **`v0.2.1`** | **Qwen4-35B-A3B Stage 1–9** : arbre spéculatif hybride `16-row` à priorité d'enveloppe concave isotonique, pipeline GPU `DraftAhead` (`99.83%` d'occupation), `80-TG 62-GPR hc_read _r6` et slab KV dynamique Stage 6D (`41.1–47.2 GiB` UMA mono-flux). **Stage 9C** `DFlash2-Q8-v2` auto-distillé + routage double brouillon **`--draft-policy {v1,v2,auto}`** (`v2` pour `B=1` Thinking, `v1` pour code/no-think/`T=0`/`B≥2`). **`MIV.app`** : sélecteur Qwen4 à 3 modes et catalogue de téléchargement des 3 modèles phares. |
+| **`v0.2.2`** | **Extension progressive des slots & frein de marge UMA** : suppression de la barrière TTFT à froid `B=4`/`B=8`, allocation progressive hors thread worker, croissance sécurisée du slab KV Stage 6D-D, diagnostic Top-3 `libproc`, réduction des slots inactifs et `POST /v1/models/{id}/slots`. **`MIV.app`** : modèles de démarrage manquants ignorés avec avertissement, identification à 3 niveaux des téléchargements et moniteur **Network Activity (`NET`)** dans la barre des menus. |
+| **`v0.2.3`** *(version actuelle)* | **Moteur dédié Apple10+ (série `M5`), prefill P4 & offload SSD Qwen4-35B-A3B et adaptation Multi-SKU M5** : garde fail-fast Apple10+ (chemins Apple9/M4 supprimés) ; le prefill P4 surpasse Splash 1.9.1 de `≤512 → 256K`, offload SSD `PleRowCache` Q4/Q6 (`auto` par défaut), recouvrement PLE `mmap` Tree16, slots `B=4` parallèles paresseux (`659–685 tok/s`), `index_scores` BF16 par paliers, optimisations KV/préfixe Stage 4–7 ; adaptation `64c Ultra / 40c Max / 20c Pro` ; et publication de **`Qwen4-35B-A3B-MIVFP4e-heretic-mlx-trial33`**. |
+
+### 3. Deux Voies d'Extension de Micro-Noyaux, Règles d'Écriture & Skill Multi-Agent
+
+`ninfer-metal` prend en charge deux méthodes structurées pour ajouter ou faire évoluer des micro-noyaux :
+- **Voie A — Intégration au Cœur Principal (`miv/`, GPL-3.0)** : Fusionnez les graphes d'architecture, règles `packer/`/`encoder/` et noyaux `.metal` isolés par géométrie directement dans `libomlx_m5_core_runtime` (héritant automatiquement de `serve/`, `MIV.app`, la hiérarchie KV et les audits CI).
+- **Voie B — Micro-Noyau Sidecar Parallèle (Provider SPI v2, Toute Licence)** : Déployez un bundle sidecar isolé sous `~/Library/Application Support/oMLX/Providers/<provider_id>/versions/<vA.B.C>/` hébergé aux côtés de `miv` via `ninfer-metal-serve --providers-dir` sur `AF_UNIX` sous arbitrage UMA unifié.
+
+Toutes les normes d'écriture de noyaux, lois silicium Apple10 et la boucle d'optimisation de bout en bout sont unifiées et empaquetées en un **Agent Skill agnostique de plateforme** utilisable directement dans **Antigravity, Claude Code, Codex et tout exécuteur standard Agent-Skills** (monté en parallèle via des liens symboliques relatifs dans `.agents/skills/m5-silicon-squeeze`, `.claude/skills/m5-silicon-squeeze` et `.codex/skills/m5-silicon-squeeze`) :
+
+- **[Skill Multi-Agent d'Optimisation Silicium (`skills/m5-silicon-squeeze`)](../../../skills/m5-silicon-squeeze/SKILL.md)** — Mise en service de bout en bout Phase 0 → Stage 5, encodage `MIVFP4e` en une passe, contrats d'écriture de micro-noyaux et workflow d'optimisation roofline.
+- **[Microkernel Foundry & Directives d'Écriture](../../microkernel-foundry.md)** — Règles Voie A/B, filtrage explicite architecture+géométrie, isolation physique, marquage `// [MODEL:<Name>]` et repli `RowExactPortableV1`.
+- **[Guide d'Optimisation Série Apple M5 (v3.0)](../../silicon-guides/m5-series-optimization-playbook.md)** — L'unique référence faisant autorité pour les 18 lois matérielles Apple10, la matrice de réglage 8-SKU, les équations d'admission UMA et le dépannage sur silicium réel.
+- **[Standard de Certification du Cœur (v3.0)](../../standards/core-certification-standard.md)** — Critères obligatoires Gate 1–4, audit à 4 couches de `0 B` spill et pack de preuves lisible par machine.
 
 ---
 
 ## Remerciements
 
-### Écosystème, serving et fondations spéculatives
-- **[`jundot/omlx`](https://github.com/jundot/omlx)** — Serveur d'inférence oMLX upstream et application macOS étendus via `oMLX-extend`.
-- **[`Neroued/ninfer`](https://github.com/Neroued/ninfer)** — Moteur d'inférence natif de référence ayant inspiré la gestion explicite de la mémoire, l'ordonnancement déterministe et les utilitaires texte C++.
-- **[`ggml-org/llama.cpp`](https://github.com/ggml-org/llama.cpp)** — Module upstream `common/jinja` (`llama-jinja`) permettant le rendu de modèles de chat C++ sans Python dans `serve/`.
-- **[`z-lab/dflash`](https://github.com/z-lab/dflash)** et **[`bstnxbt/dflash-mlx`](https://github.com/bstnxbt/dflash-mlx)** — Architecture de décodage spéculatif par diffusion par blocs DFlash / DFlash2 et écosystème de modèles brouillons pour Apple Silicon.
-- **[`p-e-w/heretic`](https://github.com/p-e-w/heretic)** et **[`scoltzero/heretic-mlx`](https://github.com/scoltzero/heretic-mlx)** — Framework Heretic upstream de modification de modèles sans réentraînement, portage MLX pour Apple Silicon et poids quantifiés communautaires.
+### Écosystème Service, Passerelle & Modèles
+- **[Shepherd Model Gateway (`smg-project/smg`)](https://github.com/smg-project/smg)** *(anciennement SGLang Model Gateway)* — Passerelle de routage de modèles Rust haute performance embarquée dans `serve/` pour les API OpenAI/Anthropic, la compatibilité multi-harness et l'observabilité en streaming.
+- **[Équipe Qwen (`Qwen3.5 / 3.6 / 3.8 / Qwen4`)](https://github.com/QwenLM/Qwen3)** — Architectures ouvertes hybrides linéaires/éparses (`GDN`, `QSA`, `4-Stream Hyper-Connections`, `N-gram PLE`) et poids de base alimentant nos noyaux phares M5.
+- **[`jundot/omlx`](https://github.com/jundot/omlx)** — Écosystème d'inférence Apple Silicon et références de quantification `oQ`.
+- **[`Neroued/ninfer`](https://github.com/Neroued/ninfer)** — Moteur d'inférence natif de référence inspirant la propriété explicite de la mémoire, l'ordonnancement déterministe et les utilitaires texte C++.
+- **[`ggml-org/llama.cpp`](https://github.com/ggml-org/llama.cpp)** — `common/jinja` (`llama-jinja`) upstream assurant le rendu de modèles de chat C++ sans Python dans `serve/`.
+- **[`p-e-w/heretic`](https://github.com/p-e-w/heretic)** & **[`scoltzero/heretic-mlx`](https://github.com/scoltzero/heretic-mlx)** — Cadre de modification de modèles sans entraînement et écosystème MLX Apple Silicon.
+- **[`incoai/splash`](https://github.com/incoai/splash)** — Source d'inspiration communautaire d'inférence locale Apple Silicon (y compris la mise en cache L3 de fin de réponse et l'étalonnage des noyaux Hyper-Connection).
 
-### Techniques d'optimisation du décodage
-- **[`KVQuant`](https://github.com/SqueezeAILab/KVQuant)** et **[`FOSCAR`](https://github.com/FutureMLS-Lab/FOSCAR)** — Quantification bas-bits du cache KV et attention de décodage par repliement affine derrière les noyaux Metal 4 NAX `affine4_g128` `0-ULP` de `miv`.
-- **[`FlashDecoding`](https://github.com/Dao-AILab/flash-attention)** — Réduction Split-KV parallèle avec softmax en ligne maintenant un débit de décodage stable de `2K` à `64K+` de contexte.
-- **Multi-Token Prediction (`MTP`)** et **Vérification spéculative couplée à la position** — Têtes brouillons intégrées avec vérification GPU sans relecture (`position_coupled_v1`) et réutilisation glissante des préfixes UMA sensible à `<think>`.
-- **[`LoRA`](https://arxiv.org/abs/2106.09685)** (HF PEFT & `mlx-lm`) — Fusion bimode des tuiles NAX au chargement (`merge`) et échange à chaud bas-rang `BF16` à l'exécution (`bypass`).
+### Décodage Spéculatif & Écosystème Brouillon
+- **[`z-lab/dflash`](https://github.com/z-lab/dflash)** & **[`bstnxbt/dflash-mlx`](https://github.com/bstnxbt/dflash-mlx)** — Architecture de décodage spéculatif par diffusion par blocs DFlash / DFlash2 et écosystème de brouillons Apple Silicon.
+- **[RadixArk / SpecForge](https://huggingface.co/RadixArk/Qwen4-35B-A3B-Dflash2)** — Poids brouillons compagnons `Qwen4-35B-A3B-Dflash2` et spécification SGLang PR `#55681` de capture de caractéristiques `L_i+1` post-PLE.
+- **[`incoai`](https://huggingface.co/incoai)** — Poids brouillons compagnons `Qwen3.8-Flash-Next-DFlash2` et `Qwen4-35B-A3B-DFlash2` (base upstream de notre [`DFlash2-v2`](https://huggingface.co/scoltzero/Qwen4-35B-A3B-DFlash2-v2) auto-distillé en Stage 9C) et conception de capture de caractéristiques par moyenne 4-stream HC.
+- **Multi-Token Prediction (`MTP`)** & **Vérification Spéculative Couplée par Position** — Têtes de brouillon intégrées avec vérification GPU sans relecture (`position_coupled_v1`).
 
-### Techniques de prefill, de quantification et de co-conception matérielle
-- **OCP Microscaling (`MXFP4`)** et **NVIDIA `NVFP4`** — Formats de poids à micro-échelles 4 bits `E2M1` accélérés nativement sur Apple10 NAX et transcodés sans perte vers `mivfp4_e2m1`.
-- **[`SpinQuant`](https://github.com/facebookresearch/SpinQuant)** et **[`QuIP#` / Transformée de Walsh-Hadamard rapide (`FWHT`)](https://github.com/Cornell-RelaxML/quip-sharp)** — Rotations orthogonales hors ligne Cayley-SGD ($R_1 / R_2$) et transformées d'incohérence `FWHT-64` au niveau registre supprimant les valeurs aberrantes d'activation pour le prefill `INT8×INT8` `W4A8`.
-- **[`AWQ`](https://github.com/mit-han-lab/llm-awq)** et **[`DuQuant`](https://github.com/Hsu1023/DuQuant)** — Lissage de canaux sensible aux activations migré hors ligne vers les projections couplées et les poids de normalisation.
-- **[`GPTQ`](https://github.com/IST-DASLab/gptq)** / **LDLQ** et **`MACaQ`** — Propagation d'erreur hessienne dans le domaine tourné et raffinement discret par coordonnées simulé en `INT8` au cœur du pipeline `mivfp4` / `mivfp4e` d'`encoder/`.
-- **[`FlashAttention`](https://github.com/Dao-AILab/flash-attention)**, **[`SageAttention2` (`Sage2`)](https://github.com/thu-ml/SageAttention)**, **[`MInference`](https://github.com/microsoft/MInference)** et **[`CacheBlend`](https://github.com/YaoJiayi/CacheBlend)** — Attention de prefill paginée tuilée NAX, quantification `INT8` QK + `FP16` PV, parcimonie par blocs verticale-diagonale dynamique (accélération `3.26×` à 256K avec `100%` NIAH) et recalcul sélectif du cache KV RAG.
-- **[`Gated DeltaNet` (`GDN`)](https://arxiv.org/abs/2412.06464)** et **[`Flash Linear Attention` (`FLA`)](https://github.com/fla-org/flash-linear-attention)** — Noyaux de prefill d'attention linéaire par blocs sous forme WY (`gdn_chunk_nax`) et continuation d'état UMA GPU en un seul command buffer.
+### Architecture, Quantification & Co-Conception Matérielle
+- **Hyper-Connections (`HC`)**, **Qwen Sparse Attention (`QSA`)** & **Engram / Per-Layer Embeddings (`PLE`)** — Mélange résiduel multi-flux, indexation d'attention éparse top-k et plongements par couche indexés par token.
+- **[`Gated DeltaNet` (`GDN`)](https://arxiv.org/abs/2412.06464)** & **[`Flash Linear Attention` (`FLA`)](https://github.com/fla-org/flash-linear-attention)** — Noyaux de prefill d'attention linéaire par blocs sous forme WY (`gdn_chunk_nax`) et continuation d'état UMA GPU en un seul CB.
+- **[`KVQuant`](https://github.com/SqueezeAILab/KVQuant)**, **[`FOSCAR`](https://github.com/FutureMLS-Lab/FOSCAR)** & **[`FlashDecoding`](https://github.com/Dao-AILab/flash-attention)** — Quantification KV bas-bits `affine4_g128` et décodage Split-KV avec softmax en ligne parallèle.
+- **`ActKV-Lite` / `KVMem` / `Quest` & `YaRN` (`Dynamic YaRN`)** — Éviction LRFU, archivage UMA ↔ NVMe à 2 niveaux avec rappel Quest NEON SDOT et extension RoPE NTK-by-parts pour contexte `512K / 1M`.
+- **OCP Microscaling (`MXFP4`)**, **NVIDIA `NVFP4`**, **[`SpinQuant`](https://github.com/facebookresearch/SpinQuant)**, **[`QuIP#` / `FWHT`](https://github.com/Cornell-RelaxML/quip-sharp)**, **[`AWQ`](https://github.com/mit-han-lab/llm-awq)**, **[`DuQuant`](https://github.com/Hsu1023/DuQuant)**, **[`GPTQ`](https://github.com/IST-DASLab/gptq)** / **LDLQ** & **`MACaQ`** — Fondements de quantification et de rotation orthogonale derrière le pipeline `MIVFP4` / `MIVFP4e` d'`encoder/`.
+- **[`FlashAttention`](https://github.com/Dao-AILab/flash-attention)**, **[`SageAttention2`](https://github.com/thu-ml/SageAttention)**, **[`MInference`](https://github.com/microsoft/MInference)**, **[`CacheBlend`](https://github.com/YaoJiayi/CacheBlend)** & **[`LoRA`](https://arxiv.org/abs/2106.09685)** — Attention prefill NAX tuilée, QK `INT8` + PV `FP16`, parcimonie vertical-slash, recalcul sélectif RAG et LoRA double mode (`merge`/`bypass`).

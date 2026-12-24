@@ -17,6 +17,7 @@
 #include <vector>
 
 #include "omlx_m5/kv_accel.h"
+#include "omlx_m5/uma_memory_arbiter.h"
 #include "omlx_m5/vision.h"
 #include "../../kernels/spec_tree_shared.h"
 
@@ -354,6 +355,64 @@ public:
       std::uint32_t &out_active_rows_bitmask) = 0;
   virtual void accept_committed(
       std::span<const std::int32_t> committed_tokens) = 0;
+  // [MODEL:Qwen4-35B-A3B] Stage 5B (WI-D4): Non-mutating deterministic
+  // forced-token chain query (fast-forward tokens or singleton bitmask rows).
+  virtual std::size_t compute_forced_tokens(
+      std::size_t max_tokens, std::uint32_t vocab_size,
+      std::vector<std::uint32_t> &out_tokens) {
+    out_tokens.clear();
+    if (max_tokens == 0U || is_terminated() || !is_active()) {
+      return 0U;
+    }
+    const std::size_t words = mask_words();
+    if (words == 0U) {
+      return 0U;
+    }
+    const std::size_t cap = std::min<std::size_t>(max_tokens, 31U);
+    std::vector<std::int32_t> draft;
+    draft.reserve(cap);
+    std::vector<std::uint32_t> buf;
+    for (std::size_t step = 0U; step < cap; ++step) {
+      const std::size_t rows = step + 1U;
+      buf.assign(rows * words, 0xFFFFFFFFU);
+      std::uint32_t active = 0U;
+      fill_lookahead_bitmasks(draft, buf, active);
+      if ((active & (1U << step)) == 0U) {
+        break;
+      }
+      const std::size_t row_off = step * words;
+      std::uint32_t found_tok = 0U;
+      std::size_t bit_count = 0U;
+      for (std::size_t w = 0U; w < words; ++w) {
+        std::uint32_t word = buf[row_off + w];
+        if (vocab_size > 0U) {
+          const std::uint64_t base = static_cast<std::uint64_t>(w) * 32ULL;
+          if (base >= vocab_size) {
+            word = 0U;
+          } else if (base + 32ULL > vocab_size) {
+            const std::uint32_t rem = static_cast<std::uint32_t>(vocab_size - base);
+            word &= (std::uint32_t{1U} << rem) - 1U;
+          }
+        }
+        const auto pop = static_cast<std::size_t>(std::popcount(word));
+        if (pop == 0U) {
+          continue;
+        }
+        bit_count += pop;
+        if (bit_count > 1U) {
+          break;
+        }
+        found_tok = static_cast<std::uint32_t>(w * 32U) +
+                    static_cast<std::uint32_t>(std::countr_zero(word));
+      }
+      if (bit_count != 1U) {
+        break;
+      }
+      out_tokens.push_back(found_tok);
+      draft.push_back(static_cast<std::int32_t>(found_tok));
+    }
+    return out_tokens.size();
+  }
 };
 
 class GpuExecutionArbiter;
@@ -372,11 +431,16 @@ using LoadProgressCallback = std::function<void(const LoadProgress &)>;
 struct LoadOptions {
   std::string model_dir;
   std::string draft_dir;
+  std::string draft_policy = "auto"; // "auto" | "v1" | "v2" ([MODEL:Qwen4-35B-A3B] only)
+  std::string draft_dir_v1;
+  std::string draft_dir_v2;
   std::int32_t max_concurrency = 1;
   std::int32_t max_context = 32768;
   SpeculativeOptions speculative;
   std::string kv_dtype = "bf16";
   std::string ple_residency = "auto";
+  // [MODEL:Qwen4-35B-A3B] Stage 7C (opt-in): "exact" (default) | "int8".
+  std::string cached_states = "exact";
   std::string prefill_engine = "auto";
   PrefillLinearMode prefill_linear_mode = PrefillLinearMode::BFloat16;
   PrefillAttentionMode prefill_attention_mode = PrefillAttentionMode::ExactNax;
@@ -430,6 +494,21 @@ struct TrimCacheReport {
   std::uint64_t freed_bytes = 0;
   std::uint64_t resident_bytes = 0;
   std::uint64_t evicted_entries = 0;
+};
+
+struct SlotControlReport {
+  std::string action; // "shrink_idle" | "expand"
+  std::int32_t configured_max_concurrency = 1;
+  std::int32_t ready_slots = 1;
+  std::int32_t building_slots = 0;
+  std::int32_t slots_changed = 0;
+  std::uint64_t freed_bytes = 0;
+  std::uint64_t resident_bytes = 0;
+  bool memory_capped = false;
+  std::uint64_t shortfall_bytes = 0;
+  std::string warning;
+  bool recommend_mmap_ple = false;
+  std::vector<ExternalMemoryProcess> top_external_processes;
 };
 
 struct KvCacheVolumeUsage {
@@ -726,8 +805,12 @@ struct StatsReport {
   std::int32_t max_concurrency = 0;
   std::string kv_dtype;
   std::string ple_residency_effective;
+  std::string cached_states_effective;
+  std::string ple_format;
+  std::string ple_artifact_file;
   std::uint64_t ple_table_bytes = 0, ple_resident_bytes = 0, ple_rows_read = 0,
-                ple_read_bytes = 0;
+                ple_read_bytes = 0, ple_disk_read_bytes = 0,
+                ple_cache_hits = 0, ple_cache_misses = 0, ple_cache_bytes = 0;
   std::string speculative_backend;
   std::uint32_t max_draft_tokens = 0;
   // Execution identity is independent of native transport and artifact size.
@@ -774,6 +857,8 @@ struct StatsReport {
   double ar_prefill_gpu_ms = 0.0;
   double ar_decode_gpu_ms = 0.0;
   std::uint64_t spec_rounds = 0;
+  std::uint64_t spec_draft_v1_rounds = 0;
+  std::uint64_t spec_draft_v2_rounds = 0;
   // Wall phases: draft, verify, sampling, Replay/commit, publish, control/queue gap.
   std::uint64_t spec_cost_completed_rounds = 0;
   std::uint64_t spec_cost_aborted_rounds = 0;
@@ -809,6 +894,9 @@ struct StatsReport {
   std::string fallback_reason;
   std::uint64_t spec_search_gated_rounds = 0;
   std::uint64_t spec_search_probe_rounds = 0;
+  std::uint64_t spec_ple_async_chain_rounds = 0;
+  std::uint64_t spec_forced_draft_skip_rounds = 0;
+  std::uint64_t spec_forced_draft_skip_tokens = 0;
   std::uint64_t prefix_shared_hits = 0;
   std::uint64_t prefix_pinned_entries = 0;
   std::uint64_t prefix_cache_used_bytes = 0;
@@ -872,6 +960,9 @@ struct StatsReport {
   std::uint64_t kvmem_written_bytes_total = 0;
   std::uint64_t kvmem_recalled_pages_total = 0;
   std::uint64_t kvmem_session_restores_total = 0;
+  std::uint64_t kvmem_bytes_read_total = 0;
+  std::uint64_t kvmem_sparse_kv_bytes_read_total = 0;
+  std::uint64_t kvmem_sparse_kv_bytes_full_total = 0;
 
   bool kv_arch_adapter_reported = false;
   bool kv_accel_effective_reported = false;
@@ -910,6 +1001,17 @@ struct StatsReport {
   std::int32_t image_token_id = -1;
   std::int32_t vision_start_token_id = -1;
   std::int32_t vision_end_token_id = -1;
+
+  // Streaming slot expansion & UMA headroom telemetry.
+  std::int32_t configured_max_concurrency = 1;
+  std::int32_t ready_slots = 1;
+  std::int32_t building_slots = 0;
+  bool slot_memory_capped = false;
+  std::uint64_t slot_shortfall_bytes = 0;
+  std::uint64_t per_extra_slot_bytes = 0;
+  std::string slot_capacity_warning;
+  bool slot_recommend_mmap_ple = false;
+  std::vector<ExternalMemoryProcess> top_external_processes;
 };
 
 using RuntimeStats = StatsReport;

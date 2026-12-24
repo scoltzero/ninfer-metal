@@ -243,7 +243,8 @@ const std::vector<LayerStageRecord> &QwenLayerCatalog::global_stages() const {
 QwenLayerCatalog build_qwen_layer_catalog(const ArtifactModel &artifact,
                                           const QwenModelConfig &config,
                                           std::uint32_t max_context,
-                                          std::uint32_t kv_page_tokens) {
+                                          std::uint32_t kv_page_tokens,
+                                          const ArtifactModel *engram_artifact) {
   if (max_context == 0 || kv_page_tokens == 0 ||
       config.num_hidden_layers <= 0 ||
       config.layer_types.size() !=
@@ -335,7 +336,8 @@ QwenLayerCatalog build_qwen_layer_catalog(const ArtifactModel &artifact,
       if (std::ranges::find(config.ple_layer_ids, int(index)) !=
           config.ple_layer_ids.end()) {
         layer.ple =
-            std::make_shared<PleNgramTable>(artifact, config, layer.prefix);
+            std::make_shared<PleNgramTable>(artifact, config, layer.prefix,
+                                            engram_artifact);
         for (const std::string meta :
              {"layer_multipliers", "ngram_heads_offsets",
               "ngram_heads_vocab_sizes"})

@@ -95,7 +95,7 @@ def collect(client: Client, request_id: int) -> tuple[list[int], dict]:
 
 def test_pipelined_jsonl_and_reconnect(daemon: Path) -> None:
     """Verify (a) multi-line JSONL in a single sendall() and transient disconnect survival."""
-    with tempfile.TemporaryDirectory(prefix="omlx-mseries-pipeline-") as temporary:
+    with tempfile.TemporaryDirectory(prefix="omlx-mseries-pipeline-", dir="/tmp") as temporary:
         socket_path = Path(temporary) / "provider.sock"
         process = subprocess.Popen(
             [str(daemon), "--socket", str(socket_path)],
@@ -176,7 +176,7 @@ def test_pipelined_jsonl_and_reconnect(daemon: Path) -> None:
 
 def test_dual_connection_subscribe_and_cancel(daemon: Path) -> None:
     """Verify (b) concurrent dual-connection subscribe_events push streaming + non-blocking control + cancel."""
-    with tempfile.TemporaryDirectory(prefix="omlx-mseries-dualconn-") as temporary:
+    with tempfile.TemporaryDirectory(prefix="omlx-mseries-dualconn-", dir="/tmp") as temporary:
         socket_path = Path(temporary) / "provider.sock"
         process = subprocess.Popen(
             [str(daemon), "--socket", str(socket_path)],
@@ -304,7 +304,7 @@ def test_dual_connection_subscribe_and_cancel(daemon: Path) -> None:
 
 def test_stale_socket_recovery_and_signals(daemon: Path) -> None:
     """Verify (c) active socket protection, stale-socket recovery after SIGKILL, and clean SIGTERM unlink."""
-    with tempfile.TemporaryDirectory(prefix="omlx-mseries-stale-") as temporary:
+    with tempfile.TemporaryDirectory(prefix="omlx-mseries-stale-", dir="/tmp") as temporary:
         socket_path = Path(temporary) / "provider.sock"
         proc1 = subprocess.Popen(
             [str(daemon), "--socket", str(socket_path)],
@@ -386,7 +386,7 @@ def run_session(
     check_request_controls: bool = False,
 ) -> list[int] | None:
     controlled_tokens = None
-    with tempfile.TemporaryDirectory(prefix="omlx-mseries-sidecar-") as temporary:
+    with tempfile.TemporaryDirectory(prefix="omlx-mseries-sidecar-", dir="/tmp") as temporary:
         socket_path = Path(temporary) / "provider.sock"
         process = subprocess.Popen(
             [str(daemon), "--socket", str(socket_path)],
@@ -398,9 +398,9 @@ def run_session(
         try:
             hello = client.call("hello")
             assert hello["provider_id"] == "io.ninfer.metal"
-            assert hello["provider_version"] == "v0.1.0"
+            assert hello["provider_version"] == "v0.2.3"
             assert hello["codename"] == "miv"
-            assert hello["semver"] == "0.1.0"
+            assert hello["semver"] == "0.2.3"
             assert hello["core_abi"] == 1
             assert hello["protocol_version"] == 2
             for cap in (
@@ -428,7 +428,7 @@ def run_session(
             assert schema_by_key["sampling_contract"]["default"] == "position_coupled_v1"
             described = json.loads(subprocess.check_output([str(daemon), "--describe"], text=True))
             assert hello["load_defaults"] == described["load_defaults"]
-            assert hello["speculative_limits"] == described["speculative_limits"] == {"mtp": 5, "dflash2": 7}
+            assert hello["speculative_limits"] == described["speculative_limits"] == {"mtp": 5, "dflash2": 15}
             assert schema_by_key["lora_mode"]["type"] == "enum"
             assert schema_by_key["lora_mode"]["options"] == ["merge", "bypass"]
             assert schema_by_key["lora_mode"]["default"] == "merge"
@@ -520,6 +520,39 @@ def run_session(
                 assert len(controlled_tokens) == controlled["max_new_tokens"]
                 if stats["speculative_backend"] == "dflash2":
                     assert controlled_terminal["request_stats"]["spec_rounds"] > 0
+                phase_req = {
+                    **request,
+                    "sampling": {
+                        "temperature": 0.65,
+                        "top_k": 16,
+                        "top_p": 0.95,
+                        "seed": 44,
+                        "phase_temp_enabled": True,
+                        "temp_phase_thinking": 0.65,
+                        "temp_phase_answer": 0.4,
+                        "temp_phase_tool_call": 0.2,
+                        "start_in_thinking": True,
+                    },
+                }
+                phase_rid = client.call("submit", phase_req)["request_id"]
+                phase_tokens, phase_terminal = collect(client, phase_rid)
+                assert phase_terminal["kind"] == "finished", phase_terminal
+                assert len(phase_tokens) == phase_req["max_new_tokens"]
+                bad_phase_req = {
+                    **request,
+                    "sampling": {
+                        "temperature": 0.65,
+                        "phase_temp_enabled": True,
+                        "temp_phase_thinking": -0.1,
+                        "temp_phase_answer": 0.4,
+                        "temp_phase_tool_call": 0.2,
+                    },
+                }
+                try:
+                    client.call("submit", bad_phase_req)
+                    raise AssertionError("negative temp_phase_thinking must be rejected")
+                except RuntimeError:
+                    pass
             expected_conc = load.get(
                 "max_concurrency",
                 1 if load.get("fake") else hello["load_defaults"]["max_concurrency"],
@@ -585,7 +618,7 @@ def test_lora_cli_and_spi_hot_reload(daemon: Path) -> None:
     assert bad_cli.returncode != 0
     assert "merge" in bad_cli.stderr and "bypass" in bad_cli.stderr, bad_cli.stderr
 
-    with tempfile.TemporaryDirectory(prefix="omlx-mseries-lora-") as temporary:
+    with tempfile.TemporaryDirectory(prefix="omlx-mseries-lora-", dir="/tmp") as temporary:
         temp_path = Path(temporary)
         fake_home = temp_path / "home"
         fake_home.mkdir()
@@ -750,7 +783,7 @@ def main() -> int:
         Path(value).resolve() for value in sys.argv[1:]
     )
     version = subprocess.check_output([str(daemon), "--version"], text=True)
-    assert "protocol=2" in version and "v0.1.0" in version, version
+    assert "protocol=2" in version and "v0.2.3" in version, version
 
     test_pipelined_jsonl_and_reconnect(daemon)
     test_dual_connection_subscribe_and_cancel(daemon)

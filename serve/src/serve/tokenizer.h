@@ -18,6 +18,7 @@
 #include <cstdint>
 #include <functional>
 #include <limits>
+#include <memory>
 #include <optional>
 #include <span>
 #include <stdexcept>
@@ -160,9 +161,16 @@ struct BoundaryEncodedText {
   std::vector<TokenBoundaryResult> boundaries;
 };
 
+class BpeSegmentCache;
+
 class Tokenizer {
 public:
   explicit Tokenizer(TokenizerResources resources);
+  ~Tokenizer();
+  Tokenizer(Tokenizer &&) noexcept;
+  Tokenizer &operator=(Tokenizer &&) noexcept;
+  Tokenizer(const Tokenizer &) = delete;
+  Tokenizer &operator=(const Tokenizer &) = delete;
 
   std::vector<int> encode(std::string_view text,
                           EncodeOptions options = {}) const;
@@ -188,6 +196,11 @@ public:
   [[nodiscard]] bool is_valid_token(int id) const noexcept;
   [[nodiscard]] bool has_exact_token_domain(std::size_t size) const noexcept;
 
+  // Stage 6B (WI-S2): >32 KiB safe-boundary BPE segment cache telemetry.
+  [[nodiscard]] std::uint64_t segment_cache_hits() const noexcept;
+  [[nodiscard]] std::uint64_t segment_cache_misses() const noexcept;
+  void clear_segment_cache() const;
+
 private:
   std::vector<std::string> decoded_token_bytes_;
   std::vector<bool> valid_token_ids_;
@@ -199,6 +212,7 @@ private:
   std::array<int, 256> byte_token_ids_{};
   std::vector<AddedToken> added_tokens_;
   std::array<std::vector<std::size_t>, 256> added_token_candidates_;
+  mutable std::unique_ptr<BpeSegmentCache> segment_cache_;
 };
 
 } // namespace omlx::m5::serve

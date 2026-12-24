@@ -83,6 +83,8 @@ pub struct ReqCtx {
     pub stream_error: Mutex<Option<String>>,
     /// Live engine stream handle for in-flight `/v1/responses/{id}/cancel` and `DELETE`.
     pub stream_handle: Mutex<Option<Arc<StreamHandle>>>,
+    /// Optional server-side compaction item to prepend to the main turn output.
+    pub injected_compaction: Mutex<Option<crate::compaction::InjectedCompaction>>,
     /// Optional downstream context (used during pre-wake keepalive to forward cancellation).
     pub delegate: Mutex<Option<Arc<ReqCtx>>>,
     /// Set when the engine stream terminated via `MIV_EVENT_ABORTED`.
@@ -121,6 +123,7 @@ impl ReqCtx {
             error: Mutex::new(None),
             stream_error: Mutex::new(None),
             stream_handle: Mutex::new(None),
+            injected_compaction: Mutex::new(None),
             delegate: Mutex::new(None),
             aborted: AtomicBool::new(false),
             cancelled: Arc::new(AtomicBool::new(false)),
@@ -665,7 +668,7 @@ async fn post_markitdown_preprocess(
 /// Preprocesses inline `"type": "file"` / `"input_file"` parts via Aux
 /// `POST /internal/markitdown/preprocess` when Aux is available, while turning
 /// historical `file_data`-less filename stubs into harmless text markers.
-async fn preprocess_markitdown_files(
+pub(crate) async fn preprocess_markitdown_files(
     state: &Arc<GatewayAppState>,
     path: &str,
     json: &mut Value,
@@ -1009,7 +1012,7 @@ fn merge_mcp_tools(state: &GatewayAppState, path: &str, body: &mut Value) {
     }
 }
 
-async fn resolve_or_wake_model(
+pub(crate) async fn resolve_or_wake_model(
     state: &Arc<GatewayAppState>,
     requested: &str,
     path: &str,
@@ -1184,6 +1187,11 @@ fn smg_request_body(path: &str, json: &Value, model_supports_thinking: bool) -> 
     (smg_json, smg_changed)
 }
 
+enum PrepareOutcome {
+    Ready(Arc<ReqCtx>, Request),
+    EarlyResponse(Response<Body>),
+}
+
 /// Resolves and normalizes an incoming inference body into a downstream `ReqCtx` + `Request`.
 #[allow(clippy::too_many_arguments)]
 async fn prepare_and_build_ctx(
@@ -1193,10 +1201,12 @@ async fn prepare_and_build_ctx(
     mut parts: http::request::Parts,
     mut json: Value,
     resolved_model_id: &str,
+    display_model: &str,
+    is_stream: bool,
     mut changed: bool,
     shared_cancelled: Option<Arc<AtomicBool>>,
     outer_ctx: Option<&Arc<ReqCtx>>,
-) -> Result<(Arc<ReqCtx>, Request), Response<Body>> {
+) -> Result<PrepareOutcome, Response<Body>> {
     // MarkItDown inline `type: "file"` / `"input_file"` preprocessing before `compat::normalize`.
     if json.is_object() && matches!(path, CHAT_PATH | RESPONSES_PATH) {
         match preprocess_markitdown_files(state, path, &mut json).await {
@@ -1207,7 +1217,7 @@ async fn prepare_and_build_ctx(
 
     // Pre-fetch `previous_response_id` chain so omitted `instructions` & `tools`
     // are inherited into `json` BEFORE `compat::normalize` and `smg_request_body`.
-    let prefetched_chain = if path == RESPONSES_PATH && json.is_object() {
+    let mut prefetched_chain = if path == RESPONSES_PATH && json.is_object() {
         match prefetch_and_inherit_responses_chain(state, &mut json).await {
             Ok((chain_opt, inherited)) => {
                 changed |= inherited;
@@ -1224,6 +1234,57 @@ async fn prepare_and_build_ctx(
     match compat::normalize(path, &mut json) {
         Ok(normalized) => changed |= normalized,
         Err(err) => return Err(miv_error_response(path, &err)),
+    }
+
+    let mut injected_compaction = None;
+    if path == MESSAGES_PATH && json.get("context_management").is_some_and(Value::is_object) {
+        match crate::compaction::apply_anthropic_context_management(
+            state,
+            &parts.headers,
+            &mut json,
+            resolved_model_id,
+            display_model,
+            is_stream,
+        )
+        .await
+        {
+            Ok(crate::compaction::ContextManagementAction::Continue {
+                mutated, injected, ..
+            }) => {
+                changed |= mutated;
+                injected_compaction = injected;
+            }
+            Ok(crate::compaction::ContextManagementAction::EarlyResponse(resp)) => {
+                return Ok(PrepareOutcome::EarlyResponse(resp));
+            }
+            Err(err) => return Err(miv_error_response(path, &err)),
+        }
+    } else if path == RESPONSES_PATH && json.get("context_management").is_some_and(Value::is_array) {
+        match crate::compaction::apply_responses_context_management(
+            state,
+            &parts.headers,
+            &mut json,
+            resolved_model_id,
+            prefetched_chain.as_ref(),
+        )
+        .await
+        {
+            Ok(crate::compaction::ContextManagementAction::Continue {
+                mutated,
+                injected,
+                cleared_responses_chain,
+            }) => {
+                changed |= mutated;
+                injected_compaction = injected;
+                if cleared_responses_chain {
+                    prefetched_chain = None;
+                }
+            }
+            Ok(crate::compaction::ContextManagementAction::EarlyResponse(resp)) => {
+                return Ok(PrepareOutcome::EarlyResponse(resp));
+            }
+            Err(err) => return Err(miv_error_response(path, &err)),
+        }
     }
     let miv_body =
         if changed || json.get("tools").map(|t| t.as_array().map_or(0, Vec::len)) != before {
@@ -1292,6 +1353,7 @@ async fn prepare_and_build_ctx(
         error: Mutex::new(None),
         stream_error: Mutex::new(None),
         stream_handle: Mutex::new(None),
+        injected_compaction: Mutex::new(injected_compaction),
         delegate: Mutex::new(None),
         aborted: AtomicBool::new(false),
         cancelled: shared_cancelled.unwrap_or_else(|| Arc::new(AtomicBool::new(false))),
@@ -1308,7 +1370,7 @@ async fn prepare_and_build_ctx(
             ctx.cancel();
         }
     }
-    Ok((ctx, Request::from_parts(parts, Body::from(smg_body))))
+    Ok(PrepareOutcome::Ready(ctx, Request::from_parts(parts, Body::from(smg_body))))
 }
 
 async fn finish_non_stream_response(
@@ -1352,10 +1414,18 @@ async fn finish_non_stream_response(
     if path_inner.starts_with(MESSAGES_PATH) && resp.status().as_u16() >= 400 {
         return ensure_anthropic_error_envelope(resp).await;
     }
+    let injected = ctx_inner
+        .injected_compaction
+        .lock()
+        .ok()
+        .and_then(|mut g| g.take());
     let has_l3_turn = matches!(path_inner, CHAT_PATH | MESSAGES_PATH)
         && ctx_inner.l3_turn.lock().ok().is_some_and(|g| g.is_some());
     if resp.status() == StatusCode::OK
-        && (path_inner == RESPONSES_PATH || echo_inner.is_some() || has_l3_turn)
+        && (path_inner == RESPONSES_PATH
+            || echo_inner.is_some()
+            || has_l3_turn
+            || injected.is_some())
     {
         let (mut rparts, rbody) = resp.into_parts();
         let Ok(bytes) = to_bytes(rbody, MAX_INFERENCE_BODY_BYTES).await else {
@@ -1373,6 +1443,38 @@ async fn finish_non_stream_response(
                 record_l3_from_response_json(state_inner, path_inner, ctx_inner, &v);
             }
             let mut body_mutated = false;
+            if let Some(inj) = injected {
+                match inj {
+                    crate::compaction::InjectedCompaction::Anthropic { summary } => {
+                        if let Some(arr) = v.get_mut("content").and_then(Value::as_array_mut) {
+                            arr.insert(
+                                0,
+                                json!({
+                                    "type": "compaction",
+                                    "content": summary,
+                                }),
+                            );
+                            body_mutated = true;
+                        }
+                    }
+                    crate::compaction::InjectedCompaction::Responses {
+                        id,
+                        encrypted_content,
+                    } => {
+                        if let Some(arr) = v.get_mut("output").and_then(Value::as_array_mut) {
+                            arr.insert(
+                                0,
+                                json!({
+                                    "id": id,
+                                    "type": "compaction",
+                                    "encrypted_content": encrypted_content,
+                                }),
+                            );
+                            body_mutated = true;
+                        }
+                    }
+                }
+            }
             if path_inner == RESPONSES_PATH {
                 if let Some(id) = v.get("id").and_then(Value::as_str) {
                     if let Some(ps) =
@@ -1626,6 +1728,7 @@ pub async fn inference_ctx_layer(
             let path_inner = path.clone();
             let outer_inner = outer_ctx.clone();
             let echo_inner = echo_model.clone();
+            let display_inner = display_model.clone();
             let resolved_inner = resolved_model_id;
             let fut = async move {
                 match wake_task.await {
@@ -1643,13 +1746,16 @@ pub async fn inference_ctx_layer(
                     parts,
                     json,
                     &resolved_inner,
+                    &display_inner,
+                    false,
                     changed,
                     Some(outer_inner.cancelled.clone()),
                     Some(&outer_inner),
                 )
                 .await
                 {
-                    Ok(v) => v,
+                    Ok(PrepareOutcome::Ready(ctx, req)) => (ctx, req),
+                    Ok(PrepareOutcome::EarlyResponse(early)) => return early,
                     Err(err_resp) => return err_resp,
                 };
                 let resp = {
@@ -1807,13 +1913,22 @@ pub async fn inference_ctx_layer(
                                     parts,
                                     json,
                                     &st.resolved_model_id,
+                                    &st.display_model,
+                                    true,
                                     st.changed,
                                     Some(st.outer_ctx.cancelled.clone()),
                                     Some(&st.outer_ctx),
                                 )
                                 .await
                                 {
-                                    Ok(v) => v,
+                                    Ok(PrepareOutcome::Ready(ctx, req)) => (ctx, req),
+                                    Ok(PrepareOutcome::EarlyResponse(early)) => {
+                                        st.dc_guard.disarm();
+                                        st.phase = PreWakePhase::Forwarding(Box::pin(
+                                            early.into_body().into_data_stream(),
+                                        ));
+                                        continue;
+                                    }
                                     Err(err_resp) => {
                                         st.dc_guard.disarm();
                                         let (et, msg) =
@@ -1919,13 +2034,16 @@ pub async fn inference_ctx_layer(
         parts,
         json,
         &resolved_model_id,
+        &display_model,
+        is_stream,
         changed,
         None,
         None,
     )
     .await
     {
-        Ok(v) => v,
+        Ok(PrepareOutcome::Ready(ctx, req)) => (ctx, req),
+        Ok(PrepareOutcome::EarlyResponse(early)) => return early,
         Err(err_resp) => return err_resp,
     };
 
@@ -2321,6 +2439,16 @@ pub fn responses_input_to_messages(input: &Value) -> Value {
                     }
                 }
             }
+            Some("compaction" | "compaction_summary") => {
+                if let Some(lowered) = crate::compat::lower_responses_compaction_item(it) {
+                    if let Some(role) = lowered.get("role").and_then(Value::as_str) {
+                        out.push(json!({
+                            "role": role,
+                            "content": lowered.get("content").cloned().unwrap_or(Value::Null),
+                        }));
+                    }
+                }
+            }
             _ => {
                 if let Some(role) = it.get("role").and_then(Value::as_str) {
                     let content = content_parts_preserving_images(
@@ -2350,7 +2478,7 @@ pub fn responses_input_to_messages(input: &Value) -> Value {
     Value::Array(out)
 }
 
-type StoredChainEntries = Vec<(Value, Value)>;
+pub(crate) type StoredChainEntries = Vec<(Value, Value)>;
 
 async fn fetch_response_chain(
     state: &GatewayAppState,
@@ -2397,7 +2525,7 @@ async fn fetch_response_chain(
 
 /// Fetches the `previous_response_id` chain and inherits the latest non-empty
 /// `instructions` and `tools` into `json` when omitted or `null` on the follow-up turn.
-async fn prefetch_and_inherit_responses_chain(
+pub(crate) async fn prefetch_and_inherit_responses_chain(
     state: &GatewayAppState,
     json: &mut Value,
 ) -> Result<(Option<StoredChainEntries>, bool), StructuredError> {
@@ -2468,7 +2596,9 @@ fn chain_messages_json(chain: &[(Value, Value)], current_input: Option<&Value>) 
         }
     }
     append_current_input(&mut items, current_input);
-    responses_input_to_messages(&Value::Array(items)).to_string()
+    let mut wrapper = json!({"input": items});
+    let _ = crate::compat::normalize(RESPONSES_PATH, &mut wrapper);
+    responses_input_to_messages(&wrapper["input"]).to_string()
 }
 
 fn append_current_input(items: &mut Vec<Value>, input: Option<&Value>) {
@@ -2479,7 +2609,7 @@ fn append_current_input(items: &mut Vec<Value>, input: Option<&Value>) {
     }
 }
 
-async fn finalize_responses_history(
+pub(crate) async fn finalize_responses_history(
     state: &GatewayAppState,
     json: &Value,
     prefetched_chain: Option<&StoredChainEntries>,

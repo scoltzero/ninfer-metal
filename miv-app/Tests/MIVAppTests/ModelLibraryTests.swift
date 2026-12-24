@@ -1,3 +1,4 @@
+import CryptoKit
 import Foundation
 import XCTest
 @testable import MIVApp
@@ -133,8 +134,8 @@ final class ModelLibraryTests: XCTestCase {
                        Set(["prefill_linear_mode", "prefill_attention_mode",
                             "prefill_sparse_minference", MIVANEMode.key, "prefill_cache_blend"]))
 
-        // MIV Core tab retains only Engram storage in engine fields; legacy debug/path fields are retired.
-        XCTAssertEqual(Set(ModelField.miv.map(\.id)), Set(["ple_residency"]))
+        // MIV Core tab retains Engram storage and companion artifact selection in engine fields; legacy debug/path fields are retired.
+        XCTAssertEqual(Set(ModelField.miv.map(\.id)), Set(["ple_residency", "engram_artifact"]))
         for retiredKey in ["artifact", "metallib_dir", "batch_mode", "sampling_contract",
                            "prefill_linear_mode", "prefill_attention_mode", "prefill_sparse_minference",
                            "prefill_cache_blend", MIVANEMode.key] {
@@ -499,27 +500,106 @@ final class ModelLibraryTests: XCTestCase {
         }
         XCTAssertNil(MIVModelPreset.preferredDraftDirectory(forModelName: "Qwen3.8-27B-MIVFP4e", candidates: []))
 
-        // - Qwen4-35B-A3B (Original & Heretic): Q8 > BF16 > MIVFP4 (format outranks prefix match)
+        // - Qwen4-35B-A3B (Original & Heretic): single-draft fallback prefers v1 over v2 (Q8-v1 > Q8 > Q8-v2 > BF16-v1 > BF16 > BF16-v2 > MIVFP4)
         let qwen4DraftBF16 = (name: "Qwen4-35B-A3B-DFlash2", directory: "/models/Qwen4-35B-A3B-DFlash2")
-        let qwen4DraftQ8 = (name: "Qwen4-35B-A3B-DFlash2-Q8", directory: "/models/Qwen4-35B-A3B-DFlash2-Q8")
+        let qwen4DraftBF16v2 = (name: "Qwen4-35B-A3B-DFlash2-v2", directory: "/models/Qwen4-35B-A3B-DFlash2-v2")
+        let qwen4DraftQ8 = (name: "Qwen4-35B-A3B-MIVFP4e-DFlash2-Q8", directory: "/models/Qwen4-35B-A3B-MIVFP4e-DFlash2-Q8")
+        let qwen4DraftQ8v1 = (name: "Qwen4-35B-A3B-MIVFP4e-DFlash2-Q8-v1", directory: "/models/Qwen4-35B-A3B-MIVFP4e-DFlash2-Q8-v1")
+        let qwen4DraftQ8v2 = (name: "Qwen4-35B-A3B-MIVFP4e-DFlash2-Q8-v2", directory: "/models/Qwen4-35B-A3B-MIVFP4e-DFlash2-Q8-v2")
+        let qwen4DraftQ8PrefixV2Target = (name: "Qwen4-35B-A3B-MIVFP4e-v2-DFlash2-Q8", directory: "/models/Qwen4-35B-A3B-MIVFP4e-v2-DFlash2-Q8")
         let qwen4DraftMIVFP4 = (name: "Qwen4-35B-A3B-MIVFP4e-DFlash2-MIVFP4", directory: "/models/Qwen4-35B-A3B-MIVFP4e-DFlash2-MIVFP4")
-        for modelQwen4 in ["Qwen4-35B-A3B-MIVFP4e", "Qwen4-35B-A3B-MIVFP4e-heretic-mlx"] {
+        for modelQwen4 in ["Qwen4-35B-A3B-MIVFP4e", "Qwen4-35B-A3B-MIVFP4e-v2", "Qwen4-35B-A3B-MIVFP4e-heretic-mlx", "Qwen4-35B-A3B-MIVFP4e-heretic-mlx-trial33"] {
+            XCTAssertEqual(MIVPresetModelFamily.detect(modelID: modelQwen4), .qwen4_35b_a3b)
             XCTAssertEqual(
                 MIVModelPreset.preferredDraftDirectory(forModelName: modelQwen4,
-                                                       candidates: [qwen4DraftBF16, qwen4DraftQ8, qwen4DraftMIVFP4, draftMIVFP4]),
+                                                       candidates: [qwen4DraftBF16, qwen4DraftBF16v2, qwen4DraftQ8, qwen4DraftQ8v1, qwen4DraftQ8PrefixV2Target, qwen4DraftQ8v2, qwen4DraftMIVFP4, draftMIVFP4]),
+                qwen4DraftQ8v1.directory
+            )
+            XCTAssertEqual(
+                MIVModelPreset.preferredDraftDirectory(forModelName: modelQwen4,
+                                                       candidates: [qwen4DraftBF16, qwen4DraftBF16v2, qwen4DraftQ8, qwen4DraftQ8v2, qwen4DraftMIVFP4, draftMIVFP4]),
                 qwen4DraftQ8.directory
             )
             XCTAssertEqual(
                 MIVModelPreset.preferredDraftDirectory(forModelName: modelQwen4,
-                                                       candidates: [qwen4DraftBF16, qwen4DraftMIVFP4, draftMIVFP4]),
+                                                       candidates: [qwen4DraftBF16, qwen4DraftBF16v2, qwen4DraftQ8, qwen4DraftQ8PrefixV2Target, qwen4DraftQ8v2, qwen4DraftMIVFP4, draftMIVFP4]),
+                modelQwen4 == "Qwen4-35B-A3B-MIVFP4e-v2" ? qwen4DraftQ8PrefixV2Target.directory : qwen4DraftQ8.directory
+            )
+            XCTAssertEqual(
+                MIVModelPreset.preferredDraftDirectory(forModelName: modelQwen4,
+                                                       candidates: [qwen4DraftBF16, qwen4DraftBF16v2, qwen4DraftQ8v2, qwen4DraftMIVFP4, draftMIVFP4]),
+                qwen4DraftQ8v2.directory
+            )
+            XCTAssertEqual(
+                MIVModelPreset.preferredDraftDirectory(forModelName: modelQwen4,
+                                                       candidates: [qwen4DraftBF16, qwen4DraftBF16v2, qwen4DraftMIVFP4, draftMIVFP4]),
                 qwen4DraftBF16.directory
+            )
+            XCTAssertEqual(
+                MIVModelPreset.preferredDraftDirectory(forModelName: modelQwen4,
+                                                       candidates: [qwen4DraftBF16v2, qwen4DraftMIVFP4, draftMIVFP4]),
+                qwen4DraftBF16v2.directory
             )
             XCTAssertEqual(
                 MIVModelPreset.preferredDraftDirectory(forModelName: modelQwen4,
                                                        candidates: [qwen4DraftMIVFP4, draftMIVFP4]),
                 qwen4DraftMIVFP4.directory
             )
+            let pair = MIVModelPreset.preferredQwen4DraftDirectories(
+                forModelName: modelQwen4,
+                candidates: [qwen4DraftBF16, qwen4DraftBF16v2, qwen4DraftQ8, qwen4DraftQ8v1, qwen4DraftQ8v2, qwen4DraftMIVFP4, draftMIVFP4]
+            )
+            XCTAssertEqual(pair.v1, qwen4DraftQ8v1.directory)
+            XCTAssertEqual(pair.v2, qwen4DraftQ8v2.directory)
         }
+
+        // Qwen4 dual-draft overlay emission across auto / v1 / v2 and single-draft fallback.
+        let q4Base = MIVLibraryModel(directory: "/models/Qwen4-35B-A3B-MIVFP4e")
+        let q4AutoBoth = q4Base.resolvingCompanionDraft(
+            preferredDraftDir: qwen4DraftQ8v1.directory,
+            preferredV1DraftDir: qwen4DraftQ8v1.directory,
+            preferredV2DraftDir: qwen4DraftQ8v2.directory,
+            isDraft: false
+        )
+        XCTAssertEqual(q4AutoBoth.engine[MIVQwen4DraftPolicy.key], "auto")
+        XCTAssertEqual(q4AutoBoth.engine["draft_dir_v1"], qwen4DraftQ8v1.directory)
+        XCTAssertEqual(q4AutoBoth.engine["draft_dir_v2"], qwen4DraftQ8v2.directory)
+        XCTAssertEqual(q4AutoBoth.engine["draft_dir"], qwen4DraftQ8v1.directory)
+        XCTAssertEqual(q4AutoBoth.engine[MIVSpecBackend.key], MIVSpecBackend.dflash2.rawValue)
+
+        var q4PolicyV2 = q4Base
+        q4PolicyV2.engine[MIVQwen4DraftPolicy.key] = "v2"
+        let q4ResolvedV2 = q4PolicyV2.resolvingCompanionDraft(
+            preferredDraftDir: qwen4DraftQ8v1.directory,
+            preferredV1DraftDir: qwen4DraftQ8v1.directory,
+            preferredV2DraftDir: qwen4DraftQ8v2.directory,
+            isDraft: false
+        )
+        XCTAssertEqual(q4ResolvedV2.engine[MIVQwen4DraftPolicy.key], "v2")
+        XCTAssertEqual(q4ResolvedV2.engine["draft_dir"], qwen4DraftQ8v2.directory)
+
+        // Flagship downloads catalog covers all 3 supported models with MIVFP4e, BF16, and drafts.
+        let catalog = MIVSupportedDownloadCatalog.models
+        XCTAssertEqual(catalog.map(\.title), ["Qwen4-35B-A3B", "Qwen3.8-27B", "Qwen3.8-Flash-Next"])
+        XCTAssertEqual(catalog[0].items.compactMap(\.repoId), [
+            "scoltzero/Qwen4-35B-A3B-MIVFP4e",
+            "scoltzero/Qwen4-35B-A3B-MIVFP4e-heretic-mlx-trial33",
+            "Qwen/Qwen4-35B-A3B",
+            "scoltzero/Qwen4-35B-A3B-MIVFP4e-DFlash2-Q8-v1",
+            "scoltzero/Qwen4-35B-A3B-MIVFP4e-DFlash2-Q8-v2",
+            "incoai/Qwen4-35B-A3B-DFlash2",
+            "scoltzero/Qwen4-35B-A3B-DFlash2-v2",
+        ])
+        XCTAssertEqual(catalog[1].items.compactMap(\.repoId), [
+            "scoltzero/Qwen3.8-27B-MIVFP4e",
+            "Qwen/Qwen3.8-27B",
+            "scoltzero/Qwen3.8-27B-MIVFP4e-DFlash2-MIVFP4",
+            "z-lab/Qwen3.8-27B-DFlash2",
+        ])
+        XCTAssertEqual(catalog[2].items.compactMap(\.repoId), [
+            "Qwen/Qwen3.8-Flash-Next",
+            "incoai/Qwen3.8-Flash-Next-DFlash2",
+        ])
 
         // - Qwen3.8-Flash-Next (Original & Heretic): Q8 > BF16 > MIVFP4
         let flashDraftBF16 = (name: "Qwen3.8-Flash-Next-DFlash2", directory: "/models/Qwen3.8-Flash-Next-DFlash2")
@@ -1100,13 +1180,101 @@ final class ModelLibraryTests: XCTestCase {
         XCTAssertEqual(picked?.tagName, "v0.1.2")
     }
 
+    func testUpdaterV020PreventsSelfLoopAndPicksNewerV021() {
+        let releaseV010 = MIVReleasesChecker.GitHubRelease(
+            tag_name: "v0.1.0",
+            name: "MIV v0.1.0",
+            body: "",
+            html_url: "https://github.com/scoltzero/ninfer-metal/releases/tag/v0.1.0",
+            prerelease: false,
+            draft: false,
+            published_at: nil,
+            assets: [.init(name: "MIV-v0.1.0-macos-arm64.dmg", browser_download_url: "https://example.com/MIV-v0.1.0-macos-arm64.dmg", size: 600)]
+        )
+        let releaseV020 = MIVReleasesChecker.GitHubRelease(
+            tag_name: "v0.2.0",
+            name: "MIV v0.2.0",
+            body: "",
+            html_url: "https://github.com/scoltzero/ninfer-metal/releases/tag/v0.2.0",
+            prerelease: false,
+            draft: false,
+            published_at: nil,
+            assets: [.init(name: "MIV-v0.2.0-macos-arm64.dmg", browser_download_url: "https://example.com/MIV-v0.2.0-macos-arm64.dmg", size: 700)]
+        )
+        let releaseV021 = MIVReleasesChecker.GitHubRelease(
+            tag_name: "v0.2.1",
+            name: "MIV v0.2.1",
+            body: "",
+            html_url: "https://github.com/scoltzero/ninfer-metal/releases/tag/v0.2.1",
+            prerelease: false,
+            draft: false,
+            published_at: nil,
+            assets: [.init(name: "MIV-v0.2.1-macos-arm64.dmg", browser_download_url: "https://example.com/MIV-v0.2.1-macos-arm64.dmg", size: 710)]
+        )
+
+        let fromV010 = MIVReleasesChecker.selectLatestUpdate(from: [releaseV010, releaseV020], currentVersion: "0.1.0", channel: .stable)
+        XCTAssertEqual(fromV010?.version, "0.2.0")
+        XCTAssertEqual(fromV010?.tagName, "v0.2.0")
+
+        XCTAssertNil(MIVReleasesChecker.selectLatestUpdate(from: [releaseV010, releaseV020], currentVersion: "0.2.0", channel: .stable))
+
+        let fromV020 = MIVReleasesChecker.selectLatestUpdate(from: [releaseV010, releaseV020, releaseV021], currentVersion: "0.2.0", channel: .stable)
+        XCTAssertEqual(fromV020?.version, "0.2.1")
+        XCTAssertEqual(fromV020?.tagName, "v0.2.1")
+
+        XCTAssertNil(MIVReleasesChecker.selectLatestUpdate(from: [releaseV010, releaseV020, releaseV021], currentVersion: "0.2.1", channel: .stable))
+
+        let releaseV022 = MIVReleasesChecker.GitHubRelease(
+            tag_name: "v0.2.2",
+            name: "MIV v0.2.2",
+            body: "",
+            html_url: "https://github.com/scoltzero/ninfer-metal/releases/tag/v0.2.2",
+            prerelease: false,
+            draft: false,
+            published_at: nil,
+            assets: [.init(name: "MIV-v0.2.2-macos-arm64.dmg", browser_download_url: "https://example.com/MIV-v0.2.2-macos-arm64.dmg", size: 720)]
+        )
+        let fromV021 = MIVReleasesChecker.selectLatestUpdate(from: [releaseV010, releaseV020, releaseV021, releaseV022], currentVersion: "0.2.1", channel: .stable)
+        XCTAssertEqual(fromV021?.version, "0.2.2")
+        XCTAssertEqual(fromV021?.tagName, "v0.2.2")
+
+        let fromV022Beta2 = MIVReleasesChecker.selectLatestUpdate(from: [releaseV010, releaseV020, releaseV021, releaseV022], currentVersion: "0.2.2-beta2", channel: .dev)
+        XCTAssertEqual(fromV022Beta2?.version, "0.2.2")
+        XCTAssertEqual(fromV022Beta2?.tagName, "v0.2.2")
+
+        XCTAssertNil(MIVReleasesChecker.selectLatestUpdate(from: [releaseV010, releaseV020, releaseV021, releaseV022], currentVersion: "0.2.2", channel: .stable))
+
+        let releaseV023 = MIVReleasesChecker.GitHubRelease(
+            tag_name: "v0.2.3",
+            name: "MIV v0.2.3",
+            body: "",
+            html_url: "https://github.com/scoltzero/ninfer-metal/releases/tag/v0.2.3",
+            prerelease: false,
+            draft: false,
+            published_at: nil,
+            assets: [.init(name: "MIV-v0.2.3-macos-arm64.dmg", browser_download_url: "https://example.com/MIV-v0.2.3-macos-arm64.dmg", size: 730)]
+        )
+        let fromV022 = MIVReleasesChecker.selectLatestUpdate(from: [releaseV010, releaseV020, releaseV021, releaseV022, releaseV023], currentVersion: "0.2.2", channel: .stable)
+        XCTAssertEqual(fromV022?.version, "0.2.3")
+        XCTAssertEqual(fromV022?.tagName, "v0.2.3")
+
+        let fromV023Beta1 = MIVReleasesChecker.selectLatestUpdate(from: [releaseV010, releaseV020, releaseV021, releaseV022, releaseV023], currentVersion: "0.2.3-beta1", channel: .dev)
+        XCTAssertEqual(fromV023Beta1?.version, "0.2.3")
+        XCTAssertEqual(fromV023Beta1?.tagName, "v0.2.3")
+
+        XCTAssertNil(MIVReleasesChecker.selectLatestUpdate(from: [releaseV010, releaseV020, releaseV021, releaseV022, releaseV023], currentVersion: "0.2.3", channel: .stable))
+    }
+
     func testEngramSearchAliasesAndNativeMivTextClassification() throws {
-        for query in ["ple_residency", "Engram", "Engram 存储位置"] {
+        for query in ["ple_residency", "Engram", "Engram 存储位置", "SSD Offload"] {
             let matches = SettingsSearch.results(for: query).filter {
                 $0.section == .models && $0.modelPage == ModelPage.miv.rawValue
             }
             XCTAssertFalse(matches.isEmpty, "SettingsSearch should index \(query) -> MIV Core")
         }
+        XCTAssertFalse(SettingsSearch.results(for: "SSD Offload").filter {
+            $0.section == .models && $0.modelPage == ModelPage.overview.rawValue
+        }.isEmpty, "SettingsSearch should index SSD Offload -> Model Overview")
 
         let tmp = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         try FileManager.default.createDirectory(at: tmp, withIntermediateDirectories: true)
@@ -1114,17 +1282,158 @@ final class ModelLibraryTests: XCTestCase {
         let cfg: [String: Any] = [
             "model_type": "qwen4_exp",
             "vision_config": ["hidden_size": 1024],
-            "text_config": ["model_type": "qwen4_exp_text", "num_experts": 512],
+            "text_config": [
+                "model_type": "qwen4_exp_text",
+                "num_experts": 512,
+                "ple_layer_ids": [2],
+                "ple_embed_dim": 2560,
+                "ngram_size": 3
+            ],
         ]
         try JSONSerialization.data(withJSONObject: cfg).write(to: tmp.appendingPathComponent("config.json"))
         let rawMeta = CoreService.inspectModelDirectory(tmp, isInHFCache: false)
         XCTAssertEqual(rawMeta.modelType, "vlm")
+        XCTAssertTrue(rawMeta.hasEngramPLE)
 
         try Data("miv".utf8).write(to: tmp.appendingPathComponent("model.miv"))
         let mivMeta = CoreService.inspectModelDirectory(tmp, isInHFCache: false)
         XCTAssertTrue(mivMeta.hasNativeMIV)
         XCTAssertEqual(mivMeta.modelType, "vlm")
         XCTAssertFalse(mivMeta.hasEmbeddedMTP)
+        XCTAssertTrue(mivMeta.hasEngramPLE)
+
+        // Companion decoupled engram artifacts: default engram.miv (Q6) ordered first, Q4 variant preserved,
+        // plus real MIV2 header precision probing and Q4-only / Q6-named fallback priority.
+        func writeStubEngramMiv(at url: URL, format: String) throws {
+            let manifestObj: [String: Any] = [
+                "schema": "miv.artifact/2",
+                "container_version": 2,
+                "objects": [[
+                    "id": 0,
+                    "name": "model.language_model.layers.2.ple.ngram_embeddings.0",
+                    "format": format,
+                    "layout": format.hasSuffix("_row_v1") ? "engram_row_interleaved_v1" : "oq_rowsplit_k32_v1",
+                ]]
+            ]
+            let manifestData = try JSONSerialization.data(withJSONObject: manifestObj, options: [])
+            var header = Data("MIV2\0\0\0\0".utf8)
+            func appendLE32(_ v: UInt32) {
+                var le = v.littleEndian
+                header.append(Data(bytes: &le, count: 4))
+            }
+            func appendLE64(_ v: UInt64) {
+                var le = v.littleEndian
+                header.append(Data(bytes: &le, count: 8))
+            }
+            appendLE32(2) // version
+            appendLE32(64) // header_bytes
+            appendLE64(64) // manifest_offset
+            appendLE64(UInt64(manifestData.count)) // manifest_bytes
+            appendLE64(64 + UInt64(manifestData.count)) // payload_offset
+            appendLE64(0) // payload_bytes
+            appendLE32(1) // object_count
+            appendLE32(0) // manifest_crc (not verified by UI probe)
+            appendLE32(0) // header_crc
+            appendLE32(0x8) // flags
+            var payload = Data()
+            payload.append(header)
+            payload.append(manifestData)
+            try payload.write(to: url)
+        }
+
+        try writeStubEngramMiv(at: tmp.appendingPathComponent("engram_q4.miv"), format: "oq_affine_q4_g32_bf16_row_v1")
+        try writeStubEngramMiv(at: tmp.appendingPathComponent("engram.miv"), format: "oq_affine_q6_g32_bf16_row_v1")
+        let decoupledMeta = CoreService.inspectModelDirectory(tmp, isInHFCache: false)
+        XCTAssertEqual(decoupledMeta.engramArtifacts.map(\.fileName), ["engram.miv", "engram_q4.miv"])
+        XCTAssertEqual(decoupledMeta.engramArtifacts.map(\.isDefault), [true, false])
+        XCTAssertEqual(decoupledMeta.engramArtifacts.map { $0.precisionTag ?? "" }, ["Q6", "Q4"])
+        XCTAssertEqual(decoupledMeta.engramArtifacts.map(\.isRowInterleaved), [true, true])
+
+        var selEngine: [String: String] = [:]
+        let defSel = MIVEngramSelectionState(engine: selEngine, candidates: decoupledMeta.engramArtifacts)
+        XCTAssertTrue(defSel.isUsingDefault)
+        XCTAssertEqual(defSel.selectedCandidate?.fileName, "engram.miv")
+
+        // Selecting Q4 sets explicit engram_artifact; selecting Q6 clears it back to auto default.
+        MIVEngramSelectionState.select(decoupledMeta.engramArtifacts[1], in: &selEngine, candidates: decoupledMeta.engramArtifacts)
+        XCTAssertEqual(selEngine["engram_artifact"], decoupledMeta.engramArtifacts[1].path)
+        let q4Sel = MIVEngramSelectionState(engine: selEngine, candidates: decoupledMeta.engramArtifacts)
+        XCTAssertFalse(q4Sel.isUsingDefault)
+        XCTAssertEqual(q4Sel.selectedCandidate?.precisionTag, "Q4")
+
+        MIVEngramSelectionState.select(decoupledMeta.engramArtifacts[0], in: &selEngine, candidates: decoupledMeta.engramArtifacts)
+        XCTAssertNil(selEngine["engram_artifact"])
+
+        // Explicit Q6 preferred over Q4 when engram.miv is absent.
+        let namedTmp = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: namedTmp, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: namedTmp) }
+        try Data("miv".utf8).write(to: namedTmp.appendingPathComponent("model.miv"))
+        try writeStubEngramMiv(at: namedTmp.appendingPathComponent("engram_q4.miv"), format: "oq_affine_q4_g32_bf16_row_v1")
+        try writeStubEngramMiv(at: namedTmp.appendingPathComponent("engram_q6.miv"), format: "oq_affine_q6_g32_bf16_row_v1")
+        let namedMeta = CoreService.inspectModelDirectory(namedTmp, isInHFCache: false)
+        XCTAssertEqual(namedMeta.engramArtifacts.map(\.fileName), ["engram_q6.miv", "engram_q4.miv"])
+        XCTAssertEqual(namedMeta.engramArtifacts.map(\.isDefault), [true, false])
+
+        // Q4-only download automatically promotes engram_q4.miv to default.
+        let q4OnlyTmp = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: q4OnlyTmp, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: q4OnlyTmp) }
+        try Data("miv".utf8).write(to: q4OnlyTmp.appendingPathComponent("model.miv"))
+        try writeStubEngramMiv(at: q4OnlyTmp.appendingPathComponent("engram_q4.miv"), format: "oq_affine_q4_g32_bf16_row_v1")
+        let q4OnlyMeta = CoreService.inspectModelDirectory(q4OnlyTmp, isInHFCache: false)
+        XCTAssertEqual(q4OnlyMeta.engramArtifacts.map(\.fileName), ["engram_q4.miv"])
+        XCTAssertEqual(q4OnlyMeta.engramArtifacts.map(\.isDefault), [true])
+        XCTAssertEqual(q4OnlyMeta.engramArtifacts.first?.precisionTag, "Q4")
+
+        // Non-PLE dense model does not expose SSD Offload switch.
+        let denseTmp = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: denseTmp, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: denseTmp) }
+        try JSONSerialization.data(withJSONObject: ["model_type": "qwen3"]).write(to: denseTmp.appendingPathComponent("config.json"))
+        let denseMeta = CoreService.inspectModelDirectory(denseTmp, isInHFCache: false)
+        XCTAssertFalse(denseMeta.hasEngramPLE)
+        XCTAssertTrue(denseMeta.engramArtifacts.isEmpty)
+    }
+
+    func testPerModelSsdOffloadToggleStateAndOverlayEmission() throws {
+        var engine: [String: String] = [:]
+        let initial = MIVPleSsdOffloadState(engine: engine)
+        XCTAssertEqual(initial.configuredMode, "auto")
+        XCTAssertFalse(initial.isExplicitOverride)
+        XCTAssertFalse(initial.isOffloadOn)
+
+        let autoRunningMmap = MIVPleSsdOffloadState(engine: engine, runningEffective: "mmap")
+        XCTAssertFalse(autoRunningMmap.isExplicitOverride)
+        XCTAssertTrue(autoRunningMmap.isOffloadOn)
+
+        MIVPleSsdOffloadState.setOffload(true, in: &engine)
+        XCTAssertEqual(engine["ple_residency"], "mmap")
+        let explicitOn = MIVPleSsdOffloadState(engine: engine)
+        XCTAssertTrue(explicitOn.isExplicitOverride)
+        XCTAssertTrue(explicitOn.isOffloadOn)
+
+        MIVPleSsdOffloadState.setOffload(false, in: &engine)
+        XCTAssertEqual(engine["ple_residency"], "resident")
+        let explicitOff = MIVPleSsdOffloadState(engine: engine)
+        XCTAssertTrue(explicitOff.isExplicitOverride)
+        XCTAssertFalse(explicitOff.isOffloadOn)
+
+        MIVPleSsdOffloadState.restoreAuto(in: &engine)
+        XCTAssertNil(engine["ple_residency"])
+
+        var inheritedEngine: [String: String] = ["ple_residency": "resident"]
+        MIVPleSsdOffloadState.restoreAuto(in: &inheritedEngine, inherited: ["ple_residency": "mmap"])
+        XCTAssertEqual(inheritedEngine["ple_residency"], "auto")
+
+        var model = MIVLibraryModel(directory: "/tmp/models/flash-next-p3v2")
+        model.engine["ple_residency"] = "mmap"
+        model.engine["engram_artifact"] = "~/models/engram_q4.miv"
+        let overlay = try model.overlay()
+        let overlayEngine = try XCTUnwrap(overlay["engine"] as? [String: Any])
+        XCTAssertEqual(overlayEngine["ple_residency"] as? String, "mmap")
+        XCTAssertEqual(overlayEngine["engram_artifact"] as? String,
+                       ("~/models/engram_q4.miv" as NSString).expandingTildeInPath)
     }
 
     func testPresetCrossSwitchingHygieneLongContextRouteABAndMTPRange() throws {
@@ -1705,5 +2014,364 @@ final class ModelLibraryTests: XCTestCase {
         XCTAssertFalse(completeMeta.isIncomplete)
         XCTAssertTrue(completeMeta.missingFiles.isEmpty)
         XCTAssertEqual(completeMeta.capability, .needsRepack)
+    }
+
+    @MainActor func testMissingEnabledStartupModelIsDisabledAndExcludedFromOverlay() throws {
+        let fm = FileManager.default
+        let suite = UUID().uuidString
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+
+        let existingDir = fm.temporaryDirectory.appendingPathComponent("miv-existing-\(UUID().uuidString)")
+        try fm.createDirectory(at: existingDir, withIntermediateDirectories: true)
+        defer { try? fm.removeItem(at: existingDir) }
+        let missingDir = fm.temporaryDirectory.appendingPathComponent("miv-missing-\(UUID().uuidString)")
+        let tomlFakeDir = "/models/toml-override-\(UUID().uuidString)"
+
+        let service = CoreService(defaults: defaults)
+        var existing = MIVLibraryModel(directory: existingDir.path)
+        existing.enabled = true
+        var missing = MIVLibraryModel(directory: missingDir.path)
+        missing.enabled = true
+        missing.engine = ["max_context": "65536"]
+        var tomlOverride = MIVLibraryModel(directory: tomlFakeDir, sourceID: "toml-variant")
+        tomlOverride.enabled = nil
+
+        try service.saveModel(existing)
+        try service.saveModel(missing)
+        try service.saveModel(tomlOverride)
+
+        // Overlay must force enabled=false on missing enabled model, keep existing enabled=true, and leave nil untouched.
+        let overlayURL = try XCTUnwrap(try service.writeModelOverlay())
+        defer { try? fm.removeItem(at: overlayURL.deletingLastPathComponent()) }
+        let overlayJSON = try XCTUnwrap(JSONSerialization.jsonObject(with: Data(contentsOf: overlayURL)) as? [String: Any])
+        let overlayModels = try XCTUnwrap(overlayJSON["models"] as? [[String: Any]])
+        let byDir = Dictionary(uniqueKeysWithValues: overlayModels.compactMap { rec in
+            (rec["directory"] as? String).map { ($0, rec) }
+        })
+        XCTAssertEqual(byDir[missingDir.path]?["enabled"] as? Bool, false)
+        XCTAssertEqual(byDir[existingDir.path]?["enabled"] as? Bool, true)
+        XCTAssertNil(byDir[tomlFakeDir]?["enabled"])
+
+        // disableMissingStartupModels persists enabled=false on missing entry while preserving its settings and sibling entries.
+        let skipped = service.disableMissingStartupModels()
+        XCTAssertEqual(skipped.map(\.directory), [missingDir.path])
+
+        let restored = CoreService(defaults: defaults)
+        let restoredMissing = try XCTUnwrap(restored.modelLibrary.first(where: { $0.directory == missingDir.path }))
+        let restoredExisting = try XCTUnwrap(restored.modelLibrary.first(where: { $0.directory == existingDir.path }))
+        let restoredTOML = try XCTUnwrap(restored.modelLibrary.first(where: { $0.directory == tomlFakeDir }))
+        XCTAssertEqual(restoredMissing.enabled, false)
+        XCTAssertEqual(restoredMissing.engine["max_context"], "65536")
+        XCTAssertEqual(restoredExisting.enabled, true)
+        XCTAssertNil(restoredTOML.enabled)
+    }
+
+    func testLibraryPartitionSeparatesDraftModelsAndHidesBF16() {
+        func makeItem(_ name: String) -> MIVLibraryModel {
+            MIVLibraryModel(directory: "/models/\(name)")
+        }
+
+        let mainMIV = makeItem("Qwen3.5-27B-MIVFP4e")
+        let mainOQ4 = makeItem("Qwen3-32B-oQ4")
+        let mainFP8 = makeItem("DeepSeek-FP8")
+        let mainQuantFromBF16 = makeItem("Qwen3-MIVFP4e-from-BF16")
+        let draftQ8 = makeItem("Qwen3.5-27B-DFlash2-Q8")
+        let draftBF16 = makeItem("Qwen4-35B-A3B-DFlash2")
+        let bf16Raw = makeItem("Qwen3.5-27B")
+        let bf16Packed = makeItem("Qwen3.5-27B-BF16")
+
+        let metaByDir: [String: MIVModelMetadata] = [
+            mainMIV.directory: MIVModelMetadata(weightFormat: "MIVFP4e", hasNativeMIV: true),
+            mainOQ4.directory: MIVModelMetadata(weightFormat: "oQ4 (g64)"),
+            mainFP8.directory: MIVModelMetadata(weightFormat: "FP8"),
+            mainQuantFromBF16.directory: MIVModelMetadata(weightFormat: "MIVFP4e", hasNativeMIV: true),
+            draftQ8.directory: MIVModelMetadata(weightFormat: "DFlash2 Q8 (.miv)", hasNativeMIV: true, isDraft: true),
+            draftBF16.directory: MIVModelMetadata(weightFormat: "BF16", isDraft: false),
+            bf16Raw.directory: MIVModelMetadata(weightFormat: "BF16"),
+            bf16Packed.directory: MIVModelMetadata(weightFormat: ".miv", hasNativeMIV: true),
+        ]
+
+        let rows = [mainMIV, mainOQ4, mainFP8, mainQuantFromBF16, draftQ8, draftBF16, bf16Raw, bf16Packed]
+        let partition = CoreService.partitionLibraryRows(rows) { metaByDir[$0.directory] ?? MIVModelMetadata() }
+
+        XCTAssertEqual(
+            partition.mainModels.map(\.apiID),
+            ["Qwen3.5-27B-MIVFP4e", "Qwen3-32B-oQ4", "DeepSeek-FP8", "Qwen3-MIVFP4e-from-BF16"]
+        )
+        XCTAssertEqual(
+            partition.draftModels.map(\.apiID),
+            ["Qwen3.5-27B-DFlash2-Q8", "Qwen4-35B-A3B-DFlash2"]
+        )
+        XCTAssertEqual(partition.hiddenBF16Count, 2)
+    }
+
+    func testSupportedDownloadCatalogMultiTierMatching() throws {
+        let fm = FileManager.default
+        let root = fm.temporaryDirectory.appendingPathComponent("miv-catalog-test-\(UUID().uuidString)")
+        try fm.createDirectory(at: root, withIntermediateDirectories: true)
+        defer { try? fm.removeItem(at: root) }
+
+        func item(_ id: String) -> MIVSupportedDownloadItem {
+            let hit = MIVSupportedDownloadCatalog.models.flatMap(\.items).first { $0.id == id }
+            return hit!
+        }
+
+        func makeMIV2Data(manifestJSON: String) -> Data {
+            let manifest = Data(manifestJSON.utf8)
+            var header = Data(count: 64)
+            let magic = Data("MIV2\0\0\0\0".utf8)
+            header.replaceSubrange(0..<8, with: magic)
+            var offset: UInt64 = 64
+            var length: UInt64 = UInt64(manifest.count)
+            header.replaceSubrange(16..<24, with: Data(bytes: &offset, count: 8))
+            header.replaceSubrange(24..<32, with: Data(bytes: &length, count: 8))
+            return header + manifest
+        }
+
+        func makeSafetensorsData(headerJSON: String) -> Data {
+            let hdr = Data(headerJSON.utf8)
+            var len: UInt64 = UInt64(hdr.count)
+            return Data(bytes: &len, count: 8) + hdr + Data(repeating: 0, count: 16)
+        }
+
+        func sha16(_ data: Data) -> String {
+            SHA256.hash(data: data).prefix(8).map { String(format: "%02x", $0) }.joined()
+        }
+
+        func writeJSON(_ obj: [String: Any], to url: URL) throws {
+            let data = try JSONSerialization.data(withJSONObject: obj, options: [.sortedKeys])
+            try data.write(to: url)
+        }
+
+        func makeDir(_ name: String) throws -> URL {
+            let dir = root.appendingPathComponent(name, isDirectory: true)
+            try fm.createDirectory(at: dir, withIntermediateDirectories: true)
+            return dir
+        }
+
+        let qwen4Config: [String: Any] = [
+            "model_type": "qwen4_moe",
+            "architectures": ["Qwen4MoeForConditionalGeneration"],
+            "text_config": [
+                "num_hidden_layers": 40,
+                "hidden_size": 2048,
+                "num_experts": 256,
+                "ple_layer_ids": [0, 1],
+            ],
+        ]
+        let qwen4Pack: [String: Any] = [
+            "schema": "ninfer-metal-model-pack-v1",
+            "quant_format": "mivfp4e",
+            "engram_artifact": "engram.miv",
+            "mtp_artifact": "mtp.miv",
+        ]
+        let qwen4DraftConfig: [String: Any] = [
+            "model_type": "qwen3",
+            "architectures": ["DFlash2DraftModel"],
+            "num_hidden_layers": 5,
+            "hidden_size": 2048,
+            "dflash_config": ["target_layer_ids": [19, 23, 27, 31, 35]],
+        ]
+        let qwen38_27bDraftConfig: [String: Any] = [
+            "model_type": "qwen3",
+            "architectures": ["DFlash2DraftModel"],
+            "num_hidden_layers": 5,
+            "hidden_size": 5120,
+            "dflash_config": ["target_layer_ids": [5, 19, 33, 47, 61]],
+        ]
+
+        // 1. Qwen4-35B-A3B-MIVFP4e-v2 with engram_q4.miv ONLY (+ miv_rotation_basis.safetensors)
+        let q4OnlyQ4 = try makeDir("Qwen4-35B-A3B-MIVFP4e-v2-q4only")
+        try writeJSON(qwen4Config, to: q4OnlyQ4.appendingPathComponent("config.json"))
+        try writeJSON(qwen4Pack, to: q4OnlyQ4.appendingPathComponent("model_pack.json"))
+        try makeMIV2Data(manifestJSON: #"{"objects":[]}"#).write(to: q4OnlyQ4.appendingPathComponent("model.miv"))
+        try makeMIV2Data(manifestJSON: #"{"objects":[{"format":"oq_affine_q4_g32_bf16_row_v1"}]}"#).write(to: q4OnlyQ4.appendingPathComponent("engram_q4.miv"))
+        try makeSafetensorsData(headerJSON: #"{"basis":{}}"#).write(to: q4OnlyQ4.appendingPathComponent("miv_rotation_basis.safetensors"))
+        let q4OnlyQ4Meta = CoreService.inspectModelDirectory(q4OnlyQ4, isInHFCache: false)
+        XCTAssertFalse(q4OnlyQ4Meta.identity.hasWeightSafetensors)
+        XCTAssertTrue(MIVSupportedDownloadCatalog.matches(item("qwen4-35b-mivfp4e"), row: MIVLibraryModel(directory: q4OnlyQ4.path), meta: q4OnlyQ4Meta))
+        XCTAssertFalse(MIVSupportedDownloadCatalog.matches(item("qwen4-35b-bf16"), row: MIVLibraryModel(directory: q4OnlyQ4.path), meta: q4OnlyQ4Meta))
+
+        // 2. Qwen4-35B-A3B-MIVFP4e-v2 with engram.miv (q6) ONLY
+        let q4OnlyQ6 = try makeDir("Qwen4-35B-A3B-MIVFP4e-v2")
+        try writeJSON(qwen4Config, to: q4OnlyQ6.appendingPathComponent("config.json"))
+        try writeJSON(qwen4Pack, to: q4OnlyQ6.appendingPathComponent("model_pack.json"))
+        try makeMIV2Data(manifestJSON: #"{"objects":[]}"#).write(to: q4OnlyQ6.appendingPathComponent("model.miv"))
+        try makeMIV2Data(manifestJSON: #"{"objects":[{"format":"oq_affine_q6_g32_bf16_row_v1"}]}"#).write(to: q4OnlyQ6.appendingPathComponent("engram.miv"))
+        let q4OnlyQ6Meta = CoreService.inspectModelDirectory(q4OnlyQ6, isInHFCache: false)
+        XCTAssertTrue(MIVSupportedDownloadCatalog.matches(item("qwen4-35b-mivfp4e"), row: MIVLibraryModel(directory: q4OnlyQ6.path), meta: q4OnlyQ6Meta))
+
+        // 3. Qwen4-35B-A3B-MIVFP4e-v2 missing BOTH engrams -> must NOT match
+        let q4NoEngram = try makeDir("Qwen4-35B-A3B-MIVFP4e-v2-no-engram")
+        try writeJSON(qwen4Config, to: q4NoEngram.appendingPathComponent("config.json"))
+        try writeJSON(qwen4Pack, to: q4NoEngram.appendingPathComponent("model_pack.json"))
+        try makeMIV2Data(manifestJSON: #"{"objects":[]}"#).write(to: q4NoEngram.appendingPathComponent("model.miv"))
+        let q4NoEngramMeta = CoreService.inspectModelDirectory(q4NoEngram, isInHFCache: false)
+        XCTAssertFalse(MIVSupportedDownloadCatalog.matches(item("qwen4-35b-mivfp4e"), row: MIVLibraryModel(directory: q4NoEngram.path), meta: q4NoEngramMeta))
+
+        // 4. Arbitrarily renamed directory matched via content/manifest metadata
+        let q4Renamed = try makeDir("my-renamed-qwen4")
+        try writeJSON(qwen4Config, to: q4Renamed.appendingPathComponent("config.json"))
+        try writeJSON(qwen4Pack, to: q4Renamed.appendingPathComponent("model_pack.json"))
+        let manifestStr = #"{"objects":[{"name":"w"}]}"#
+        try makeMIV2Data(manifestJSON: manifestStr).write(to: q4Renamed.appendingPathComponent("model.miv"))
+        try makeMIV2Data(manifestJSON: #"{"objects":[{"format":"oq_affine_q4_g32_bf16_row_v1"}]}"#).write(to: q4Renamed.appendingPathComponent("engram_q4.miv"))
+        let q4RenamedMeta = CoreService.inspectModelDirectory(q4Renamed, isInHFCache: false)
+        XCTAssertEqual(q4RenamedMeta.identity.mivManifestSHA16, sha16(Data(manifestStr.utf8)))
+        XCTAssertTrue(MIVSupportedDownloadCatalog.matches(item("qwen4-35b-mivfp4e"), row: MIVLibraryModel(directory: q4Renamed.path), meta: q4RenamedMeta))
+
+        // 5. Derivative variant (heretic-mlx) excluded both by folder name AND reproduce/reproduce.json
+        let hereticNamed = try makeDir("Qwen4-35B-A3B-MIVFP4e-heretic-mlx")
+        try writeJSON(qwen4Config, to: hereticNamed.appendingPathComponent("config.json"))
+        try writeJSON(qwen4Pack, to: hereticNamed.appendingPathComponent("model_pack.json"))
+        try makeMIV2Data(manifestJSON: #"{"objects":[]}"#).write(to: hereticNamed.appendingPathComponent("model.miv"))
+        try makeMIV2Data(manifestJSON: #"{"objects":[{"format":"oq_affine_q6_g32_bf16_row_v1"}]}"#).write(to: hereticNamed.appendingPathComponent("engram.miv"))
+        let hereticNamedMeta = CoreService.inspectModelDirectory(hereticNamed, isInHFCache: false)
+        XCTAssertTrue(hereticNamedMeta.identity.isDerivativeVariant)
+        XCTAssertEqual(hereticNamedMeta.capability, .ready)
+        XCTAssertFalse(MIVSupportedDownloadCatalog.matches(item("qwen4-35b-mivfp4e"), row: MIVLibraryModel(directory: hereticNamed.path), meta: hereticNamedMeta))
+
+        let hereticRenamed = try makeDir("my-custom-export")
+        try writeJSON(qwen4Config, to: hereticRenamed.appendingPathComponent("config.json"))
+        try writeJSON(qwen4Pack, to: hereticRenamed.appendingPathComponent("model_pack.json"))
+        try makeMIV2Data(manifestJSON: #"{"objects":[]}"#).write(to: hereticRenamed.appendingPathComponent("model.miv"))
+        try makeMIV2Data(manifestJSON: #"{"objects":[{"format":"oq_affine_q6_g32_bf16_row_v1"}]}"#).write(to: hereticRenamed.appendingPathComponent("engram.miv"))
+        let reproDir = hereticRenamed.appendingPathComponent("reproduce", isDirectory: true)
+        try fm.createDirectory(at: reproDir, withIntermediateDirectories: true)
+        try writeJSON(["variant": "heretic-trial-38"], to: reproDir.appendingPathComponent("reproduce.json"))
+        let hereticRenamedMeta = CoreService.inspectModelDirectory(hereticRenamed, isInHFCache: false)
+        XCTAssertTrue(hereticRenamedMeta.identity.isDerivativeVariant)
+        XCTAssertEqual(hereticRenamedMeta.capability, .ready)
+        XCTAssertFalse(MIVSupportedDownloadCatalog.matches(item("qwen4-35b-mivfp4e"), row: MIVLibraryModel(directory: hereticRenamed.path), meta: hereticRenamedMeta))
+
+        // 6. ThinkDistill-BF16 and renamed my-draft-v2 match BF16 v2 (NOT v1)
+        let stHeader = #"{"t":{"dtype":"BF16","shape":[1],"data_offsets":[0,2]}}"#
+        let thinkDistill = try makeDir("Qwen4-35B-A3B-DFlash2-ThinkDistill-BF16")
+        try writeJSON(qwen4DraftConfig, to: thinkDistill.appendingPathComponent("config.json"))
+        try makeSafetensorsData(headerJSON: stHeader).write(to: thinkDistill.appendingPathComponent("model.safetensors"))
+        try "# Qwen4-35B-A3B-DFlash2-v2\n\nSelf-distilled BF16 checkpoint.".write(to: thinkDistill.appendingPathComponent("README.md"), atomically: true, encoding: .utf8)
+        let thinkDistillMeta = CoreService.inspectModelDirectory(thinkDistill, isInHFCache: false)
+        XCTAssertEqual(thinkDistillMeta.identity.safetensorsHeaderSHA16, sha16(Data(stHeader.utf8)))
+        XCTAssertTrue(MIVSupportedDownloadCatalog.matches(item("qwen4-35b-draft-bf16-v2"), row: MIVLibraryModel(directory: thinkDistill.path), meta: thinkDistillMeta))
+        XCTAssertFalse(MIVSupportedDownloadCatalog.matches(item("qwen4-35b-draft-bf16-v1"), row: MIVLibraryModel(directory: thinkDistill.path), meta: thinkDistillMeta))
+
+        let renamedDraftV2 = try makeDir("my-draft-v2")
+        try writeJSON(qwen4DraftConfig, to: renamedDraftV2.appendingPathComponent("config.json"))
+        try makeSafetensorsData(headerJSON: stHeader).write(to: renamedDraftV2.appendingPathComponent("model.safetensors"))
+        try "# Qwen4-35B-A3B-DFlash2-v2\n".write(to: renamedDraftV2.appendingPathComponent("README.md"), atomically: true, encoding: .utf8)
+        let renamedDraftV2Meta = CoreService.inspectModelDirectory(renamedDraftV2, isInHFCache: false)
+        XCTAssertTrue(MIVSupportedDownloadCatalog.matches(item("qwen4-35b-draft-bf16-v2"), row: MIVLibraryModel(directory: renamedDraftV2.path), meta: renamedDraftV2Meta))
+        XCTAssertFalse(MIVSupportedDownloadCatalog.matches(item("qwen4-35b-draft-bf16-v1"), row: MIVLibraryModel(directory: renamedDraftV2.path), meta: renamedDraftV2Meta))
+
+        // 7. incoai v1 matches BF16 v1 (NOT v2)
+        let incoaiV1 = try makeDir("Qwen4-35B-A3B-DFlash2")
+        try writeJSON(qwen4DraftConfig, to: incoaiV1.appendingPathComponent("config.json"))
+        try makeSafetensorsData(headerJSON: stHeader).write(to: incoaiV1.appendingPathComponent("model.safetensors"))
+        try "# Qwen4-35B-A3B-DFlash2\n".write(to: incoaiV1.appendingPathComponent("README.md"), atomically: true, encoding: .utf8)
+        let incoaiV1Meta = CoreService.inspectModelDirectory(incoaiV1, isInHFCache: false)
+        XCTAssertTrue(MIVSupportedDownloadCatalog.matches(item("qwen4-35b-draft-bf16-v1"), row: MIVLibraryModel(directory: incoaiV1.path), meta: incoaiV1Meta))
+        XCTAssertFalse(MIVSupportedDownloadCatalog.matches(item("qwen4-35b-draft-bf16-v2"), row: MIVLibraryModel(directory: incoaiV1.path), meta: incoaiV1Meta))
+
+        // 8. DFlash2-Q8 v1 vs v2 distinguished by conversion metadata / manifest SHA-16 even when renamed
+        let q8v1 = try makeDir("alpha-draft-a")
+        try writeJSON(qwen4DraftConfig, to: q8v1.appendingPathComponent("config.json"))
+        try writeJSON(["quant_format": "dflash2_q8", "dflash2_quant": "q8"], to: q8v1.appendingPathComponent("model_pack.json"))
+        try makeMIV2Data(manifestJSON: #"{"objects":[]}"#).write(to: q8v1.appendingPathComponent("model.miv"))
+        try writeJSON(["artifact_sha256": "74215685f319004c934802042b80f922", "source_repo": "incoai/Qwen4-35B-A3B-DFlash2"], to: q8v1.appendingPathComponent("model.miv.conversion.json"))
+        let q8v1Meta = CoreService.inspectModelDirectory(q8v1, isInHFCache: false)
+        XCTAssertTrue(MIVSupportedDownloadCatalog.matches(item("qwen4-35b-draft-q8-v1"), row: MIVLibraryModel(directory: q8v1.path), meta: q8v1Meta))
+        XCTAssertFalse(MIVSupportedDownloadCatalog.matches(item("qwen4-35b-draft-q8-v2"), row: MIVLibraryModel(directory: q8v1.path), meta: q8v1Meta))
+
+        let q8v2 = try makeDir("beta-draft-b")
+        try writeJSON(qwen4DraftConfig, to: q8v2.appendingPathComponent("config.json"))
+        try writeJSON(["quant_format": "dflash2_q8", "dflash2_quant": "q8"], to: q8v2.appendingPathComponent("model_pack.json"))
+        try makeMIV2Data(manifestJSON: #"{"objects":[]}"#).write(to: q8v2.appendingPathComponent("model.miv"))
+        try writeJSON(["artifact_sha256": "f73919e41e2bbe984a67e178915c070d", "source_repo": "Qwen4-35B-A3B-DFlash2-ThinkDistill-BF16"], to: q8v2.appendingPathComponent("model.miv.conversion.json"))
+        let q8v2Meta = CoreService.inspectModelDirectory(q8v2, isInHFCache: false)
+        XCTAssertTrue(MIVSupportedDownloadCatalog.matches(item("qwen4-35b-draft-q8-v2"), row: MIVLibraryModel(directory: q8v2.path), meta: q8v2Meta))
+        XCTAssertFalse(MIVSupportedDownloadCatalog.matches(item("qwen4-35b-draft-q8-v1"), row: MIVLibraryModel(directory: q8v2.path), meta: q8v2Meta))
+
+        // 9. In-place repacked BF16 draft (model.safetensors + model.miv dflash2_bf16)
+        let zlabRepacked = try makeDir("Qwen3.8-27B-DFlash2")
+        try writeJSON(qwen38_27bDraftConfig, to: zlabRepacked.appendingPathComponent("config.json"))
+        try writeJSON(["quant_format": "dflash2_bf16", "dflash2_quant": "bf16"], to: zlabRepacked.appendingPathComponent("model_pack.json"))
+        try makeSafetensorsData(headerJSON: stHeader).write(to: zlabRepacked.appendingPathComponent("model.safetensors"))
+        try makeMIV2Data(manifestJSON: #"{"objects":[]}"#).write(to: zlabRepacked.appendingPathComponent("model.miv"))
+        let zlabMeta = CoreService.inspectModelDirectory(zlabRepacked, isInHFCache: false)
+        XCTAssertTrue(MIVSupportedDownloadCatalog.matches(item("qwen38-27b-draft-bf16"), row: MIVLibraryModel(directory: zlabRepacked.path), meta: zlabMeta))
+        XCTAssertFalse(MIVSupportedDownloadCatalog.matches(item("qwen38-27b-draft-mivfp4"), row: MIVLibraryModel(directory: zlabRepacked.path), meta: zlabMeta))
+
+        // 10. HF cache snapshot directory matched via sourceRepoID
+        var hfMeta = MIVModelMetadata(weightFormat: "BF16")
+        hfMeta.identity.hasWeightSafetensors = true
+        hfMeta.identity.sourceRepoID = "Qwen/Qwen3.8-27B"
+        XCTAssertTrue(MIVSupportedDownloadCatalog.matches(
+            item("qwen38-27b-bf16"),
+            row: MIVLibraryModel(directory: "/cache/models--Qwen--Qwen3.8-27B/snapshots/0123456789abcdef"),
+            meta: hfMeta
+        ))
+
+        // 11. Incomplete download never matches
+        var incompleteMeta = q4OnlyQ6Meta
+        incompleteMeta.isIncomplete = true
+        XCTAssertFalse(MIVSupportedDownloadCatalog.matches(item("qwen4-35b-mivfp4e"), row: MIVLibraryModel(directory: q4OnlyQ6.path), meta: incompleteMeta))
+
+        // 12. MIV00001 header SHA-16 & Engram Q6/Q4 format inspection + heretic-mlx trial33 mutual exclusion
+        func makeMIV0Data(manifestJSON: String) -> Data {
+            let manifest = Data(manifestJSON.utf8)
+            var header = Data(count: 64)
+            let magic = Data("MIV00001".utf8)
+            header.replaceSubrange(0..<8, with: magic)
+            var offset: UInt64 = 64
+            var length: UInt64 = UInt64(manifest.count)
+            header.replaceSubrange(16..<24, with: Data(bytes: &offset, count: 8))
+            header.replaceSubrange(24..<32, with: Data(bytes: &length, count: 8))
+            return header + manifest
+        }
+
+        let trial33Named = try makeDir("Qwen4-35B-A3B-MIVFP4e-heretic-mlx-trial33")
+        try writeJSON(qwen4Config, to: trial33Named.appendingPathComponent("config.json"))
+        try writeJSON(qwen4Pack, to: trial33Named.appendingPathComponent("model_pack.json"))
+        let t33Manifest = #"{"objects":[{"name":"heretic_t33"}]}"#
+        try makeMIV0Data(manifestJSON: t33Manifest).write(to: trial33Named.appendingPathComponent("model.miv"))
+        try makeMIV0Data(manifestJSON: #"{"objects":[{"format":"oq_affine_q6_g32_bf16_row_v1"}]}"#).write(to: trial33Named.appendingPathComponent("engram.miv"))
+        try makeMIV0Data(manifestJSON: #"{"objects":[{"format":"oq_affine_q4_g32_bf16_row_v1"}]}"#).write(to: trial33Named.appendingPathComponent("engram_q4.miv"))
+        let t33Meta = CoreService.inspectModelDirectory(trial33Named, isInHFCache: false)
+        XCTAssertEqual(t33Meta.identity.mivManifestSHA16, sha16(Data(t33Manifest.utf8)))
+        XCTAssertEqual(t33Meta.engramArtifacts.first(where: { $0.fileName == "engram.miv" })?.precisionTag, "Q6")
+        XCTAssertEqual(t33Meta.engramArtifacts.first(where: { $0.fileName == "engram.miv" })?.isRowInterleaved, true)
+        XCTAssertEqual(t33Meta.engramArtifacts.first(where: { $0.fileName == "engram_q4.miv" })?.precisionTag, "Q4")
+        XCTAssertEqual(t33Meta.engramArtifacts.first(where: { $0.fileName == "engram_q4.miv" })?.isRowInterleaved, true)
+        XCTAssertTrue(t33Meta.identity.isDerivativeVariant)
+        XCTAssertEqual(t33Meta.identity.derivativeFamily, "heretic-mlx")
+        XCTAssertEqual(t33Meta.identity.derivativeTrialID, 33)
+        XCTAssertEqual(t33Meta.capability, .ready)
+        XCTAssertTrue(MIVSupportedDownloadCatalog.matches(item("qwen4-35b-mivfp4e-heretic-trial33"), row: MIVLibraryModel(directory: trial33Named.path), meta: t33Meta))
+        XCTAssertFalse(MIVSupportedDownloadCatalog.matches(item("qwen4-35b-mivfp4e"), row: MIVLibraryModel(directory: trial33Named.path), meta: t33Meta))
+        let t33Partition = CoreService.partitionLibraryRows([MIVLibraryModel(directory: trial33Named.path)]) { _ in t33Meta }
+        XCTAssertEqual(t33Partition.mainModels.count, 1)
+        XCTAssertTrue(t33Partition.draftModels.isEmpty)
+
+        // Renamed trial33 matched via reproduce/reproduce.json selected_trial=33
+        let trial33Renamed = try makeDir("my-renamed-uncensored-export")
+        try writeJSON(qwen4Config, to: trial33Renamed.appendingPathComponent("config.json"))
+        try writeJSON(qwen4Pack, to: trial33Renamed.appendingPathComponent("model_pack.json"))
+        try makeMIV0Data(manifestJSON: #"{"objects":[]}"#).write(to: trial33Renamed.appendingPathComponent("model.miv"))
+        try makeMIV0Data(manifestJSON: #"{"objects":[{"format":"oq_affine_q6_g32_bf16_row_v1"}]}"#).write(to: trial33Renamed.appendingPathComponent("engram.miv"))
+        let t33ReproDir = trial33Renamed.appendingPathComponent("reproduce", isDirectory: true)
+        try fm.createDirectory(at: t33ReproDir, withIntermediateDirectories: true)
+        try writeJSON(["format_version": "heretic-mlx-1", "selected_trial": 33], to: t33ReproDir.appendingPathComponent("reproduce.json"))
+        let t33RenamedMeta = CoreService.inspectModelDirectory(trial33Renamed, isInHFCache: false)
+        XCTAssertTrue(t33RenamedMeta.identity.isDerivativeVariant)
+        XCTAssertEqual(t33RenamedMeta.identity.derivativeFamily, "heretic-mlx")
+        XCTAssertEqual(t33RenamedMeta.identity.derivativeTrialID, 33)
+        XCTAssertTrue(MIVSupportedDownloadCatalog.matches(item("qwen4-35b-mivfp4e-heretic-trial33"), row: MIVLibraryModel(directory: trial33Renamed.path), meta: t33RenamedMeta))
+        XCTAssertFalse(MIVSupportedDownloadCatalog.matches(item("qwen4-35b-mivfp4e"), row: MIVLibraryModel(directory: trial33Renamed.path), meta: t33RenamedMeta))
+
+        // Original Qwen4 must NOT match heretic trial33; other heretic trials match neither
+        XCTAssertFalse(MIVSupportedDownloadCatalog.matches(item("qwen4-35b-mivfp4e-heretic-trial33"), row: MIVLibraryModel(directory: q4OnlyQ6.path), meta: q4OnlyQ6Meta))
+        XCTAssertFalse(MIVSupportedDownloadCatalog.matches(item("qwen4-35b-mivfp4e-heretic-trial33"), row: MIVLibraryModel(directory: hereticNamed.path), meta: hereticNamedMeta))
+        XCTAssertFalse(MIVSupportedDownloadCatalog.matches(item("qwen4-35b-mivfp4e-heretic-trial33"), row: MIVLibraryModel(directory: hereticRenamed.path), meta: hereticRenamedMeta))
     }
 }

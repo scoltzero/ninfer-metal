@@ -92,12 +92,12 @@ void run_mode(const std::filesystem::path &fixtures,
   auto layers = build_qwen_layer_catalog(artifact, config, 2048, 64);
   const std::array<std::uint32_t, 2> taps{0, 1};
   QwenForward baseline(baseline_context, baseline_weights, layers, config, 2048,
-                       libs,taps,false,true,false,{},false,false,{},
+                       libs,taps,false,true, {},false,false,{},
                        exact_numeric?LinearNumericPolicy::RowExactPortableV1:LinearNumericPolicy::Legacy,
                        SamplingContract::LegacyRejectionV1,
                        exact_numeric?AttentionNumericPolicy::RowExactV1:AttentionNumericPolicy::Legacy);
   QwenForward split(split_context, split_weights, layers, config, 2048, libs,
-                    taps,false,true,false,{},true,false,{},
+                    taps,false,true, {},true,false,{},
                     exact_numeric?LinearNumericPolicy::RowExactPortableV1:LinearNumericPolicy::Legacy,
                     SamplingContract::LegacyRejectionV1,
                     exact_numeric?AttentionNumericPolicy::RowExactV1:AttentionNumericPolicy::Legacy);
@@ -228,7 +228,7 @@ void run_mode(const std::filesystem::path &fixtures,
         long_context);
     auto long_layers = build_qwen_layer_catalog(artifact, config, 32768, 64);
     QwenForward installed(long_context, long_weights, long_layers, config,
-                          32768,libs,taps,false,true,false,{},true,false,{},
+                          32768,libs,taps,false,true, {},true,false,{},
                           exact_numeric?LinearNumericPolicy::RowExactPortableV1:LinearNumericPolicy::Legacy,
                           SamplingContract::LegacyRejectionV1,
                           exact_numeric?AttentionNumericPolicy::RowExactV1:AttentionNumericPolicy::Legacy);
@@ -250,7 +250,7 @@ void run_mode(const std::filesystem::path &fixtures,
       auto layers_256k = build_qwen_layer_catalog(artifact, config, 262144, 64);
       QwenForward legacy_fnax_256k(
           long_context, long_weights, layers_256k, config, 262144, libs, taps,
-          false, true, false, {}, true, false, {}, LinearNumericPolicy::Legacy,
+          false, true, {}, true, false, {}, LinearNumericPolicy::Legacy,
           SamplingContract::LegacyRejectionV1, AttentionNumericPolicy::Legacy,
           false, "bf16", nullptr, /*enable_flash_nax_prefill=*/true);
       require(legacy_fnax_256k.inspect_split_profile(8, 262144).split_count ==
@@ -262,7 +262,7 @@ void run_mode(const std::filesystem::path &fixtures,
       ScopedEnv gate_env("OMLX_M5_STRICT_TWO_PASS_ATTN", "1");
       QwenForward legacy_fnax_strict(
           long_context, long_weights, layers, config, 2048, libs, taps, false,
-          true, false, {}, true, false, {}, LinearNumericPolicy::Legacy,
+          true, {}, true, false, {}, LinearNumericPolicy::Legacy,
           SamplingContract::LegacyRejectionV1, AttentionNumericPolicy::Legacy,
           false, "bf16", nullptr, /*enable_flash_nax_prefill=*/true);
       require(legacy_fnax_strict.inspect_profile(8).attention_kernel ==
@@ -274,7 +274,7 @@ void run_mode(const std::filesystem::path &fixtures,
     if (exact_numeric && !strict_two_pass_env()) {
       auto layers_64k = build_qwen_layer_catalog(artifact, config, 65536, 64);
       QwenForward installed_64k(long_context, long_weights, layers_64k, config,
-                                65536, libs, taps, false, true, false, {}, true,
+                                65536, libs, taps, false, true, {}, true,
                                 false, {},
                                 LinearNumericPolicy::RowExactPortableV1,
                                 SamplingContract::LegacyRejectionV1,
@@ -287,7 +287,7 @@ void run_mode(const std::filesystem::path &fixtures,
               "P06 64K dynamic 512-token envelopes not installed");
       auto layers_256k = build_qwen_layer_catalog(artifact, config, 262144, 64);
       QwenForward installed_256k(long_context, long_weights, layers_256k,
-                                 config, 262144, libs, taps, false, true, false,
+                                 config, 262144, libs, taps, false, true,
                                  {}, true, false, {},
                                  LinearNumericPolicy::RowExactPortableV1,
                                  SamplingContract::LegacyRejectionV1,
@@ -297,12 +297,12 @@ void run_mode(const std::filesystem::path &fixtures,
 
       ScopedEnv gate_env("OMLX_M5_STRICT_TWO_PASS_ATTN", "1");
       QwenForward strict_base(long_context, long_weights, layers, config, 2048,
-                              libs, taps, false, true, false, {}, false, false,
+                              libs, taps, false, true, {}, false, false,
                               {}, LinearNumericPolicy::RowExactPortableV1,
                               SamplingContract::LegacyRejectionV1,
                               AttentionNumericPolicy::RowExactV1);
       QwenForward strict_split(long_context, long_weights, layers, config, 2048,
-                               libs, taps, false, true, false, {}, true, false,
+                               libs, taps, false, true, {}, true, false,
                                {}, LinearNumericPolicy::RowExactPortableV1,
                                SamplingContract::LegacyRejectionV1,
                                AttentionNumericPolicy::RowExactV1);

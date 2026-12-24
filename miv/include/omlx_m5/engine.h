@@ -39,6 +39,10 @@ public:
   reap_kv_cache(const KvCacheReapRequest &request = {});
   [[nodiscard]] KvCacheReapReport clear_cold_cache(bool include_pinned = true);
   void set_scheduler_hint(const SchedulerHint &hint);
+  [[nodiscard]] SlotControlReport
+  shrink_idle_secondary_slots(std::uint64_t target_free_bytes = 0);
+  [[nodiscard]] SlotControlReport
+  expand_slots_to_budget(std::size_t target_slots = 0);
   [[nodiscard]] bool reload_lora(const std::string &lora_adapter,
                                  const std::string &lora_mode = "bypass",
                                  std::string *error = nullptr);

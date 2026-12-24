@@ -64,6 +64,11 @@ inline bool prefix_lease_trace_enabled() noexcept {
   return enabled;
 }
 
+inline bool q4_s10_junction_pin_enabled() noexcept {
+  const char *value = std::getenv("OMLX_M5_DISABLE_Q4_S10_JUNCTION_PIN");
+  return !(value && std::string_view(value) == "1");
+}
+
 // Opt-in timings include every metadata acquisition, including short lookup
 // and pressure paths that do not take the payload gate.
 class PrefixMetadataMutex {
@@ -468,6 +473,7 @@ public:
     std::uint64_t session_id_hash = 0;
     PrefixCheckpointKind kind = PrefixCheckpointKind::SessionAnchor;
     std::uint32_t waiting_leases = 0;
+    std::uint32_t active_junction_leases = 0;
   };
 
   struct MatchResult {
@@ -528,6 +534,7 @@ public:
     std::uint64_t session_id_hash = 0;
     PrefixCheckpointKind kind = PrefixCheckpointKind::SessionAnchor;
     bool pinned = false;
+    bool sparse_backed = false;
     std::uint64_t promoted_entry_id = 0;
   };
 
@@ -631,6 +638,166 @@ public:
 
   [[nodiscard]] bool strict_budget_cap() const noexcept {
     return strict_budget_cap_;
+  }
+
+  struct InFlightPrefillAnchor {
+    std::uint64_t producer_id = 0;
+    std::size_t slot = 0;
+    std::string identity;
+    std::shared_ptr<const std::vector<std::uint32_t>> token_owner;
+    std::size_t current_offset = 0;
+    std::size_t committed_offset = 0;
+    bool has_in_flight_async = false;
+  };
+
+  struct InFlightPrefixMatch {
+    std::uint64_t producer_id = 0;
+    std::size_t producer_slot = 0;
+    std::size_t shared_boundary = 0;
+    bool requires_flush_at_current = false;
+  };
+
+  void register_inflight_producer(InFlightPrefillAnchor anchor) {
+    if (!anchor.token_owner ||
+        anchor.committed_offset >= anchor.token_owner->size()) {
+      unregister_inflight_producer(anchor.producer_id);
+      return;
+    }
+    auto it = std::find_if(
+        inflight_producers_.begin(), inflight_producers_.end(),
+        [&](const InFlightPrefillAnchor &p) {
+          return p.producer_id == anchor.producer_id;
+        });
+    if (it != inflight_producers_.end()) {
+      *it = std::move(anchor);
+    } else {
+      inflight_producers_.push_back(std::move(anchor));
+    }
+    has_inflight_producers_.store(!inflight_producers_.empty(),
+                                  std::memory_order_release);
+  }
+
+  void update_inflight_producer(std::uint64_t producer_id,
+                                std::size_t current_offset,
+                                std::size_t committed_offset,
+                                bool has_in_flight_async) noexcept {
+    auto it = std::find_if(
+        inflight_producers_.begin(), inflight_producers_.end(),
+        [producer_id](const InFlightPrefillAnchor &p) {
+          return p.producer_id == producer_id;
+        });
+    if (it == inflight_producers_.end()) {
+      return;
+    }
+    if (!it->token_owner || committed_offset >= it->token_owner->size()) {
+      inflight_producers_.erase(it);
+      has_inflight_producers_.store(!inflight_producers_.empty(),
+                                    std::memory_order_release);
+      return;
+    }
+    it->current_offset = current_offset;
+    it->committed_offset = committed_offset;
+    it->has_in_flight_async = has_in_flight_async;
+  }
+
+  void unregister_inflight_producer(std::uint64_t producer_id) noexcept {
+    if (producer_id == 0ULL || inflight_producers_.empty()) {
+      return;
+    }
+    auto it = std::find_if(
+        inflight_producers_.begin(), inflight_producers_.end(),
+        [producer_id](const InFlightPrefillAnchor &p) {
+          return p.producer_id == producer_id;
+        });
+    if (it != inflight_producers_.end()) {
+      inflight_producers_.erase(it);
+      has_inflight_producers_.store(!inflight_producers_.empty(),
+                                    std::memory_order_release);
+    }
+  }
+
+  [[nodiscard]] bool has_inflight_producers() const noexcept {
+    return has_inflight_producers_.load(std::memory_order_acquire);
+  }
+
+  [[nodiscard]] std::size_t inflight_producer_count() const noexcept {
+    return inflight_producers_.size();
+  }
+
+  // Matches a queued waiter against actively prefilling in-flight producers.
+  // Enforces strict-prefix (boundary < waiter_tokens.size()) and contract
+  // alignment (1024-tok for PositionCoupledV1, 64-tok otherwise) so the
+  // waiter can always mount the producer's saved checkpoint without needing
+  // anchor logits.
+  [[nodiscard]] std::optional<InFlightPrefixMatch>
+  find_inflight_prefix_match(std::string_view execution_identity,
+                             std::span<const std::uint32_t> waiter_tokens,
+                             std::size_t already_matched,
+                             SamplingContract contract,
+                             std::size_t min_gain_tokens = 1024U) const {
+    if (budget_bytes_ == 0ULL || inflight_producers_.empty() ||
+        waiter_tokens.size() < 2U) {
+      return std::nullopt;
+    }
+    const std::size_t align =
+        (contract == SamplingContract::PositionCoupledV1) ? 1024U : 64U;
+    const std::size_t min_target =
+        already_matched + std::max<std::size_t>(min_gain_tokens, align);
+    if (waiter_tokens.size() <= min_target) {
+      return std::nullopt;
+    }
+    std::optional<InFlightPrefixMatch> best;
+    std::size_t best_producer_offset = 0U;
+    for (const auto &p : inflight_producers_) {
+      if (!p.token_owner || p.identity != execution_identity) {
+        continue;
+      }
+      const auto p_tokens = std::span<const std::uint32_t>(*p.token_owner);
+      if (p_tokens.size() < min_target || p_tokens[0] != waiter_tokens[0] ||
+          p_tokens[min_target - 1U] != waiter_tokens[min_target - 1U]) {
+        continue;
+      }
+      const std::size_t lcp =
+          prefix_detail::longest_common_prefix(p_tokens, waiter_tokens);
+      const std::size_t max_strict =
+          std::min<std::size_t>(lcp, waiter_tokens.size() - 1U);
+      const std::size_t boundary = (max_strict / align) * align;
+      if (boundary < min_target || boundary > p_tokens.size() ||
+          !prefill_checkpoint_compatible(boundary, waiter_tokens.size(),
+                                         contract)) {
+        continue;
+      }
+      bool requires_flush = false;
+      if (boundary > p.current_offset) {
+        requires_flush = false;
+      } else if (boundary == p.current_offset && p.has_in_flight_async &&
+                 boundary > p.committed_offset) {
+        requires_flush = true;
+      } else {
+        continue;
+      }
+      if (!best.has_value() || boundary > best->shared_boundary ||
+          (boundary == best->shared_boundary &&
+           p.current_offset > best_producer_offset)) {
+        best = InFlightPrefixMatch{
+            .producer_id = p.producer_id,
+            .producer_slot = p.slot,
+            .shared_boundary = boundary,
+            .requires_flush_at_current = requires_flush,
+        };
+        best_producer_offset = p.current_offset;
+      }
+    }
+    if (!best.has_value()) {
+      return std::nullopt;
+    }
+    if (const auto existing_hot =
+            find_best(execution_identity, waiter_tokens, contract);
+        existing_hot.has_value() &&
+        existing_hot->matched_tokens >= best->shared_boundary) {
+      return std::nullopt;
+    }
+    return best;
   }
 
   void set_dense_budget_pages(std::size_t pages) noexcept {
@@ -964,6 +1131,49 @@ public:
       --leases;
     }
     return true;
+  }
+
+  [[nodiscard]] static bool entry_is_leased(const Entry &e) noexcept {
+    return e.waiting_leases > 0U || e.active_junction_leases > 0U;
+  }
+
+  bool acquire_active_junction_lease(std::uint64_t entry_id) noexcept {
+    if (entry_id == 0ULL || !prefix_detail::q4_s10_junction_pin_enabled()) {
+      return false;
+    }
+    const auto it = entry_index_by_id_.find(entry_id);
+    if (it == entry_index_by_id_.end() || it->second >= entries_.size()) {
+      return false;
+    }
+    ++entries_[it->second].active_junction_leases;
+    return true;
+  }
+
+  bool release_active_junction_lease(std::uint64_t entry_id) noexcept {
+    if (entry_id == 0ULL) {
+      return false;
+    }
+    const auto it = entry_index_by_id_.find(entry_id);
+    if (it == entry_index_by_id_.end() || it->second >= entries_.size()) {
+      return false;
+    }
+    auto &leases = entries_[it->second].active_junction_leases;
+    if (leases > 0U) {
+      --leases;
+    }
+    return true;
+  }
+
+  [[nodiscard]] std::uint32_t
+  active_junction_lease_count(std::uint64_t entry_id) const noexcept {
+    if (entry_id == 0ULL) {
+      return 0U;
+    }
+    const auto it = entry_index_by_id_.find(entry_id);
+    if (it == entry_index_by_id_.end() || it->second >= entries_.size()) {
+      return 0U;
+    }
+    return entries_[it->second].active_junction_leases;
   }
 
   // ninfer 3b76b98c recovery cost: linear MLP/GDN O(L) + quadratic attention O(L^2).
@@ -1374,6 +1584,101 @@ public:
 
     const auto expected_rope_mode = meta_ref.rope_scaling_mode;
     const double expected_yarn_factor = meta_ref.rope_yarn_factor;
+    QwenForward &dst_prog = program_at(dst_slot);
+    const auto &dst_rope = dst_prog.effective_rope_scaling();
+    if (dst_rope.mode != expected_rope_mode ||
+        std::abs(dst_rope.effective_factor - expected_yarn_factor) > 1e-6) {
+      return out;
+    }
+
+    // [MODEL:Qwen4-35B-A3B] Stage 7A (WI-S3): Fast sparse demand-paged restore
+    // for layer-major v3 `.kvsc` files >= QwenForward::sparse_nvme_min_pages().
+    const std::uint64_t approx_cold_pages =
+        (meta_ref.token_span().size() + 63ULL) / 64ULL;
+    if (dst_prog.supports_sparse_nvme_restore() &&
+        approx_cold_pages >= QwenForward::sparse_nvme_min_pages()) {
+      auto sparse_opt = [&] {
+        prefix_detail::PayloadLock::Unlocked unlocked(cache_lock,
+                                                      "cold_sparse_meta");
+        return nvme_tier_->read_session_sparse_metadata(
+            session_key, expected_rope_mode, expected_yarn_factor);
+      }();
+      const auto re_idx_it = cold_index_by_key_.find(session_key);
+      if (sparse_opt.has_value() && sparse_opt->kv_reader &&
+          sparse_opt->kv_page_count >= QwenForward::sparse_nvme_min_pages() &&
+          re_idx_it != cold_index_by_key_.end() &&
+          re_idx_it->second < cold_sessions_.size()) {
+        auto &sdata = *sparse_opt;
+        const std::size_t s_cold_idx = re_idx_it->second;
+        const auto &sit = cold_sessions_[s_cold_idx];
+        const bool s_id_ok =
+            (sdata.execution_identity == sit.identity) ||
+            (!sit.compat_identity.empty() &&
+             sdata.execution_identity == sit.compat_identity) ||
+            (!nvme_compat_identity_.empty() &&
+             sdata.execution_identity == nvme_compat_identity_);
+        const std::uint32_t s_logical_pos =
+            sdata.logical_rope_tokens ? sdata.logical_rope_tokens
+                                      : sdata.position;
+        const std::uint32_t s_active_tok =
+            sdata.active_kv_tokens ? sdata.active_kv_tokens : s_logical_pos;
+        const bool s_resolved_dense =
+            dense_archive_history(sdata.user_metadata)
+                .value_or(!dst_prog.kv_accel_resolution().p1_actkv_enabled);
+        if (s_id_ok &&
+            std::ranges::equal(sdata.prompt_tokens, sit.token_span()) &&
+            sdata.rope_scaling_mode == sit.rope_scaling_mode &&
+            std::abs(sdata.rope_yarn_factor - sit.rope_yarn_factor) <= 1e-6 &&
+            s_resolved_dense && s_active_tok == s_logical_pos) {
+          if (auto *pool = dst_prog.kv_page_pool(); pool != nullptr) {
+            while (pool->free_pages() < sdata.kv_page_count) {
+              if (!evict_for_page_pressure(dst_slot, program_at)) {
+                break;
+              }
+            }
+          }
+          bool sparse_ok = false;
+          try {
+            prefix_detail::PayloadLock::Unlocked unlocked(
+                cache_lock, "cold_sparse_restore",
+                sdata.gdn_uma_slab_span().size_bytes());
+            dst_prog.restore_from_sparse_cold_session(
+                s_logical_pos, sdata.kv_page_count, sdata.kv_layer_count,
+                sdata.kv_page_layer_bytes, std::move(sdata.kv_reader),
+                sdata.gdn_uma_slab_span(), sdata.kv_page_rope_positions);
+            sparse_ok = true;
+          } catch (...) {
+            sparse_ok = false;
+          }
+          if (sparse_ok) {
+            auto &entry_mut = cold_sessions_[s_cold_idx];
+            entry_mut.last_access_tick = ++clock_tick_;
+            entry_mut.last_access_unix_ms = prefix_detail::prefix_unix_now_ms();
+            ++cold_session_restores_total_;
+            ++hit_telemetry_.nvme_cold_hits;
+            out.restored = true;
+            out.tokens = std::move(sdata.prompt_tokens);
+            out.last_logits = std::move(sdata.anchor_logits);
+            out.sampled_key = entry_mut.sampled_key;
+            out.sampled_token = sdata.sampled_token;
+            out.has_anchor_logits =
+                sdata.has_anchor_logits && entry_mut.has_anchor_logits;
+            out.has_mtp = entry_mut.has_mtp && !sdata.mtp_kv_blob.empty();
+            out.mtp_tokens = sdata.mtp_tokens;
+            out.mtp_serialized = std::move(sdata.mtp_kv_blob);
+            out.session_id_hash = entry_mut.session_id_hash;
+            out.kind = entry_mut.kind;
+            out.pinned = false;
+            out.sparse_backed = true;
+            if (out.kind == PrefixCheckpointKind::SharedPinned) {
+              out.kind = PrefixCheckpointKind::SessionAnchor;
+            }
+            return out;
+          }
+        }
+      }
+    }
+
     auto data_opt = [&] {
       prefix_detail::PayloadLock::Unlocked unlocked(cache_lock, "cold_read");
       return nvme_tier_->read_session(session_key, expected_rope_mode,
@@ -1395,13 +1700,6 @@ public:
         data.rope_scaling_mode != it.rope_scaling_mode ||
         std::abs(data.rope_yarn_factor - it.rope_yarn_factor) > 1e-6) {
       erase_cold_session_at(cold_idx);
-      return out;
-    }
-
-    QwenForward &dst_prog = program_at(dst_slot);
-    const auto &dst_rope = dst_prog.effective_rope_scaling();
-    if (dst_rope.mode != it.rope_scaling_mode ||
-        std::abs(dst_rope.effective_factor - it.rope_yarn_factor) > 1e-6) {
       return out;
     }
     if (auto *pool = dst_prog.kv_page_pool(); pool != nullptr) {
@@ -1428,10 +1726,18 @@ public:
       }
       prefix_detail::PayloadLock::Unlocked unlocked(
           cache_lock, "cold_restore", data.gdn_uma_slab_span().size_bytes());
-      dst_prog.restore_from_cold_session_blobs(
-          logical_pos, active_tok, data.kv_page_count, data.kv_page_bytes,
-          data.kv_pages_span(), data.gdn_uma_slab_span(),
-          data.kv_page_rope_positions, resolved_dense);
+      if (data.kv_pages_layer_major) {
+        dst_prog.restore_from_cold_session_blobs_layer_major(
+            logical_pos, active_tok, data.kv_page_count, data.kv_layer_count,
+            data.kv_page_layer_bytes, data.kv_layer_stride_bytes,
+            data.kv_pages_span(), data.gdn_uma_slab_span(),
+            data.kv_page_rope_positions, resolved_dense);
+      } else {
+        dst_prog.restore_from_cold_session_blobs(
+            logical_pos, active_tok, data.kv_page_count, data.kv_page_bytes,
+            data.kv_pages_span(), data.gdn_uma_slab_span(),
+            data.kv_page_rope_positions, resolved_dense);
+      }
     } catch (...) {
       return out;
     }
@@ -1816,8 +2122,8 @@ public:
             *out_inserted = true;
           return 0;
         }
-        if (entries_[i].waiting_leases > 0U) {
-          // Do not destroy an entry actively pinned by queued requests.
+        if (entry_is_leased(entries_[i])) {
+          // Do not destroy an entry actively pinned by queued or resumed requests.
           auto &existing = entries_[i];
           set_entry_pinned(existing, existing.pinned ||
                            (pin_entry && existing.continuation.dense_history));
@@ -1847,7 +2153,7 @@ public:
       if (const auto prev_idx = find_entry_index_by_id(supersede_entry_id);
           prev_idx.has_value()) {
         const auto &prev = entries_[*prev_idx];
-        if (!prev.pinned && prev.waiting_leases == 0U &&
+        if (!prev.pinned && !entry_is_leased(prev) &&
             prev.identity == execution_identity &&
             prev.token_span().size() < tokens.size() &&
             std::ranges::equal(prev.token_span(),
@@ -1947,6 +2253,7 @@ public:
     entry.session_id_hash = session_id_hash;
     entry.kind = kind;
     entry.waiting_leases = 0U;
+    entry.active_junction_leases = 0U;
 
     const auto published_id = entry.id;
     const auto published_lease = entry.continuation.kv_lease;
@@ -2031,7 +2338,7 @@ public:
     if (!idx_opt.has_value())
       return false;
     const auto &prev = entries_[*idx_opt];
-    if (!prev.pinned && prev.waiting_leases == 0U &&
+    if (!prev.pinned && !entry_is_leased(prev) &&
         prev.source_slot == source_slot &&
         prev.identity == execution_identity) {
       release_entry(*idx_opt, program_at, false, false, true);
@@ -2164,7 +2471,7 @@ public:
     std::uint64_t evicted = 0;
     for (std::size_t i = entries_.size(); i-- > 0;) {
       const auto &e = entries_[i];
-      if (e.waiting_leases > 0U) {
+      if (entry_is_leased(e)) {
         continue;
       }
       if (!include_pinned && e.pinned) {
@@ -2699,7 +3006,7 @@ public:
     std::vector<Candidate> candidates;
     candidates.reserve(entries_.size());
     for (const auto &e : entries_) {
-      if (e.waiting_leases > 0U || e.token_span().empty()) {
+      if (entry_is_leased(e) || e.token_span().empty()) {
         continue;
       }
       if (!include_pinned && e.pinned) {
@@ -2728,7 +3035,7 @@ public:
       }
       const std::size_t idx = *idx_opt;
       const Entry &e = entries_[idx];
-      if (e.waiting_leases > 0U) {
+      if (entry_is_leased(e)) {
         continue;
       }
       const bool already_cold = touch_and_check_already_cold(e, now_ms);
@@ -3152,7 +3459,7 @@ private:
   // newer resident entry, excluding each session's latest PreGenHistory guard.
   [[nodiscard]] bool is_superseded_ancestor(std::size_t idx) const noexcept {
     const auto &e = entries_[idx];
-    if (e.pinned || e.waiting_leases > 0U || is_latest_session_pre_gen(e)) {
+    if (e.pinned || entry_is_leased(e) || is_latest_session_pre_gen(e)) {
       return false;
     }
     return has_strict_resident_child(idx);
@@ -3207,7 +3514,7 @@ private:
       std::uint64_t oldest_tick = UINT64_MAX;
       for (std::size_t i = 0; i < entries_.size(); ++i) {
         const auto &e = entries_[i];
-        if (!e.pinned || e.id == protect_entry_id || e.waiting_leases > 0U) {
+        if (!e.pinned || e.id == protect_entry_id || entry_is_leased(e)) {
           continue;
         }
         if (e.last_access_tick < oldest_tick) {
@@ -3259,7 +3566,7 @@ private:
           continue;
         }
         ++count;
-        if (e.waiting_leases == 0U && e.last_access_tick < oldest_tick) {
+        if (!entry_is_leased(e) && e.last_access_tick < oldest_tick) {
           oldest_tick = e.last_access_tick;
           oldest_idx = i;
         }
@@ -3380,7 +3687,7 @@ private:
 
     for (std::size_t i = 0; i < entries_.size(); ++i) {
       const auto &e = entries_[i];
-      if (e.waiting_leases > 0U)
+      if (entry_is_leased(e))
         continue;
       if (!allow_pinned && e.pinned)
         continue;
@@ -3478,7 +3785,7 @@ private:
     std::size_t min_lru = victim_idx, min_lfu = victim_idx,
                 min_gdsf = victim_idx;
     for (std::size_t i = 0; i < entries_.size(); ++i) {
-      if (entries_[i].pinned || entries_[i].waiting_leases > 0U)
+      if (entries_[i].pinned || entry_is_leased(entries_[i]))
         continue;
       if (entries_[i].last_access_tick < entries_[min_lru].last_access_tick)
         min_lru = i;
@@ -3634,17 +3941,47 @@ private:
             job.entry.continuation.kv_page_rope_positions;
 
         auto backing = std::make_shared<SessionArchiveBacking>();
-        const std::size_t kv_bytes =
-            static_cast<std::size_t>(job.entry.continuation.kv_pages.size()) *
-            static_cast<std::size_t>(page_b);
-        if (kv_bytes > 0U) {
-          auto [kv_own, kv_ptr] =
-              NvmeKvTier::allocate_uninitialized_buffer(kv_bytes);
-          job.src_prog->gather_kv_pages_into(job.entry.continuation.kv_pages,
-                                             kv_ptr, kv_bytes);
-          backing->kv_owner = std::move(kv_own);
-          data.kv_pages_ptr = kv_ptr;
-          data.kv_pages_size = kv_bytes;
+        const bool use_layer_major =
+            job.src_prog->supports_sparse_nvme_restore() &&
+            job.entry.continuation.dense_history && data.kv_page_count > 0U &&
+            data.active_kv_tokens == data.logical_rope_tokens;
+        if (use_layer_major) {
+          const std::uint32_t n_layers =
+              job.src_prog->kv_full_attention_layer_count();
+          const std::uint64_t pl_bytes = job.src_prog->kv_page_layer_bytes();
+          const std::uint64_t raw_layer =
+              std::uint64_t(data.kv_page_count) * pl_bytes;
+          const std::uint64_t layer_stride = (raw_layer + 4095ULL) & ~4095ULL;
+          const std::size_t kv_bytes =
+              static_cast<std::size_t>(n_layers) *
+              static_cast<std::size_t>(layer_stride);
+          if (kv_bytes > 0U) {
+            auto [kv_own, kv_ptr] =
+                NvmeKvTier::allocate_uninitialized_buffer(kv_bytes);
+            job.src_prog->gather_kv_pages_layer_major_into(
+                job.entry.continuation.kv_pages, kv_ptr, kv_bytes,
+                layer_stride);
+            backing->kv_owner = std::move(kv_own);
+            data.kv_pages_ptr = kv_ptr;
+            data.kv_pages_size = kv_bytes;
+            data.kv_pages_layer_major = true;
+            data.kv_layer_count = n_layers;
+            data.kv_page_layer_bytes = pl_bytes;
+            data.kv_layer_stride_bytes = layer_stride;
+          }
+        } else {
+          const std::size_t kv_bytes =
+              static_cast<std::size_t>(job.entry.continuation.kv_pages.size()) *
+              static_cast<std::size_t>(page_b);
+          if (kv_bytes > 0U) {
+            auto [kv_own, kv_ptr] =
+                NvmeKvTier::allocate_uninitialized_buffer(kv_bytes);
+            job.src_prog->gather_kv_pages_into(job.entry.continuation.kv_pages,
+                                               kv_ptr, kv_bytes);
+            backing->kv_owner = std::move(kv_own);
+            data.kv_pages_ptr = kv_ptr;
+            data.kv_pages_size = kv_bytes;
+          }
         }
         if (const auto &slab = job.entry.continuation.uma_slab;
             slab && job.entry.continuation.slab_bytes > 0ULL) {
@@ -3999,6 +4336,8 @@ private:
     return (active_pages + backed_cold_pages) < expected_pages;
   }
 
+  std::atomic<bool> has_inflight_producers_{false};
+  std::vector<InFlightPrefillAnchor> inflight_producers_;
   std::size_t dense_budget_pages_ = 0;
   NvmeKvTier *nvme_tier_ = nullptr;
   SerializeMtpFn serialize_mtp_fn_{};

@@ -87,8 +87,12 @@ struct ModelServeConfig {
   std::string provider = "auto";
   std::string artifact;
   std::string draft_dir;
+  std::string draft_policy = "auto";
+  std::string draft_dir_v1;
+  std::string draft_dir_v2;
   std::string draft_artifact;
   std::string mtp_artifact;
+  std::string engram_artifact;
   std::string kernel_dir;
   std::string chat_template;
   std::string lora_adapter;
@@ -98,6 +102,7 @@ struct ModelServeConfig {
   std::int32_t max_context = 32768;
   std::string kv_dtype = "bf16";
   std::string ple_residency = "auto";
+  std::string cached_states = "exact";
   std::string prefill_engine = "auto";
   PrefillLinearMode prefill_linear_mode = PrefillLinearMode::Auto;
   PrefillAttentionMode prefill_attention_mode = PrefillAttentionMode::ExactNax;
@@ -184,8 +189,12 @@ struct ModelServeConfig {
 struct SidecarModelOverride {
   std::optional<std::string> artifact;
   std::optional<std::string> draft_dir;
+  std::optional<std::string> draft_policy;
+  std::optional<std::string> draft_dir_v1;
+  std::optional<std::string> draft_dir_v2;
   std::optional<std::string> draft_artifact;
   std::optional<std::string> mtp_artifact;
+  std::optional<std::string> engram_artifact;
   std::optional<std::string> kernel_dir;
   std::optional<std::string> lora_adapter;
   std::optional<std::string> lora_mode;
@@ -194,6 +203,7 @@ struct SidecarModelOverride {
   std::optional<std::int32_t> max_context;
   std::optional<std::string> kv_dtype;
   std::optional<std::string> ple_residency;
+  std::optional<std::string> cached_states;
   std::optional<std::string> prefill_engine;
   std::optional<PrefillLinearMode> prefill_linear_mode;
   std::optional<PrefillAttentionMode> prefill_attention_mode;
@@ -282,8 +292,12 @@ struct ServeConfig {
   std::string provider = "auto";
   std::string artifact;
   std::string draft_dir;
+  std::string draft_policy = "auto";
+  std::string draft_dir_v1;
+  std::string draft_dir_v2;
   std::string draft_artifact;
   std::string mtp_artifact;
+  std::string engram_artifact;
   std::string kernel_dir;
   std::string chat_template;
   std::string model_id;
@@ -297,6 +311,7 @@ struct ServeConfig {
   bool cli_max_context_override = false;
   bool cli_kv_dtype_override = false;
   bool cli_ple_residency_override = false;
+  bool cli_cached_states_override = false;
   bool cli_spec_backend_override = false;
   bool cli_draft_tokens_override = false;
   bool cli_rolling_prefix_cache_override = false;
@@ -306,8 +321,12 @@ struct ServeConfig {
   bool cli_sampling_contract_override = false;
   bool cli_artifact_override = false;
   bool cli_draft_dir_override = false;
+  bool cli_draft_policy_override = false;
+  bool cli_draft_dir_v1_override = false;
+  bool cli_draft_dir_v2_override = false;
   bool cli_draft_artifact_override = false;
   bool cli_mtp_artifact_override = false;
+  bool cli_engram_artifact_override = false;
   bool cli_kernel_dir_override = false;
   bool cli_prefill_linear_mode_override = false;
   bool cli_prefill_attention_mode_override = false;
@@ -337,6 +356,7 @@ struct ServeConfig {
   std::int32_t max_context = 32768;
   std::string kv_dtype = "bf16";
   std::string ple_residency = "auto";
+  std::string cached_states = "exact";
   std::string prefill_engine = "auto";
   PrefillLinearMode prefill_linear_mode = PrefillLinearMode::Auto;
   PrefillAttentionMode prefill_attention_mode = PrefillAttentionMode::ExactNax;

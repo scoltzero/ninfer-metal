@@ -441,7 +441,7 @@ Json test_mlx_oracle_and_rollback(const MetalContext &ctx,
   const auto catalog = build_qwen_layer_catalog(bundled_art, cfg, 2048U, 64U);
 
   QwenForward target(ctx, weights, catalog, cfg, 2048U, libraries, {}, false,
-                     true, false, {}, false, false, {},
+                     true, {}, false, false, {},
                      LinearNumericPolicy::RowExactPortableV1,
                      SamplingContract::PositionCoupledV1,
                      AttentionNumericPolicy::RowExactV1);
@@ -449,7 +449,7 @@ Json test_mlx_oracle_and_rollback(const MetalContext &ctx,
   MtpForward mtp(ctx, weights, cfg, 2048U, target.embedding_weight(),
                  target.head_weight(), target.final_norm_weight(),
                  target.trunk_hidden_buffer(),
-                 target.normalization_weight_offset(), libraries, false,
+                 target.normalization_weight_offset(), libraries,
                  LinearNumericPolicy::RowExactPortableV1,
                  SamplingContract::PositionCoupledV1, "bf16", &catalog,
                  &weights);
@@ -504,7 +504,7 @@ Json test_mlx_oracle_and_rollback(const MetalContext &ctx,
       ctx, leg_weights, cfg, 2048U, target.embedding_weight(),
       target.head_weight(), target.final_norm_weight(),
       target.trunk_hidden_buffer(), target.normalization_weight_offset(),
-      libraries, false, LinearNumericPolicy::RowExactPortableV1,
+      libraries, LinearNumericPolicy::RowExactPortableV1,
       SamplingContract::PositionCoupledV1, "bf16", &catalog, &weights);
   const auto &noff = mtp_legacy.norm_offsets();
   require(noff.repaired_any && noff.pre_fc_norm_embedding == 0.0F &&
@@ -537,7 +537,7 @@ Json test_mlx_oracle_and_rollback(const MetalContext &ctx,
                       hf_target.embedding_weight(), hf_target.head_weight(),
                       hf_target.final_norm_weight(),
                       hf_target.trunk_hidden_buffer(),
-                      hf_target.normalization_weight_offset(), libraries, false,
+                      hf_target.normalization_weight_offset(), libraries,
                       LinearNumericPolicy::Legacy,
                       SamplingContract::LegacyRejectionV1, "bf16", &hf_cat,
                       &hf_weights);
@@ -704,7 +704,7 @@ Json test_mlx_oracle_and_rollback(const MetalContext &ctx,
         ctx, weights, cfg, 2048U, target.embedding_weight(),
         target.head_weight(), target.final_norm_weight(),
         target.trunk_hidden_buffer(), target.normalization_weight_offset(),
-        libraries, false, LinearNumericPolicy::RowExactPortableV1,
+        libraries, LinearNumericPolicy::RowExactPortableV1,
         SamplingContract::PositionCoupledV1, "bf16", &catalog, &weights);
     mtp.reset();
     mtp_slot2.reset();
@@ -1332,6 +1332,7 @@ Json test_end_to_end_engine_parity(const std::filesystem::path &qwen_fixtures,
   // Rolling Prefix Cache AND keep executing speculative MTP verify rounds with
   // 0-ULP greedy parity against pure AR!
   {
+    ScopedEnv no_gdn_chunk("OMLX_M5_DISABLE_GDN_CHUNK_NAX", "1");
     LoadOptions roll_ar_opts;
     roll_ar_opts.model_dir = (qwen_fixtures / "affine/source").string();
     roll_ar_opts.max_context = 2048;
@@ -1604,7 +1605,11 @@ Json test_end_to_end_engine_parity(const std::filesystem::path &qwen_fixtures,
       LoadOptions batch_opts = roll_mtp_opts;
       batch_opts.max_concurrency = 2;
       batch_opts.path_overrides["batch_mode"] = "on";
-      auto batch_mtp = Engine::create(batch_opts);
+      std::unique_ptr<Engine> batch_mtp;
+      {
+        ScopedEnv no_lazy("OMLX_M5_DISABLE_Q4_S10_6D_LAZY_SLOTS", "1");
+        batch_mtp = Engine::create(batch_opts);
+      }
       SubmitRequest high_budget = t1;
       high_budget.max_new_tokens = 18;
       high_budget.thinking_budget = ThinkingBudget{

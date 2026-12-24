@@ -29,3 +29,38 @@ kernel void omlx_m5_icb_stage_b(
         (middle[index] * parameters.multiplier) ^ parameters.xor_mask;
   }
 }
+
+struct IcbBenchParams {
+  float scale;
+  float bias;
+  uint element_count;
+  uint iters;
+  uint mask;
+  uint pad0;
+};
+
+kernel void omlx_m5_icb_bench_float4_one(
+    device const float4 *in [[buffer(0)]],
+    device float4 *out [[buffer(1)]],
+    constant IcbBenchParams &p [[buffer(2)]],
+    uint gid [[thread_position_in_grid]]) {
+  if (gid < p.element_count) {
+    out[gid] = in[gid] * p.scale + p.bias;
+  }
+}
+
+kernel void omlx_m5_icb_bench_float4_loop(
+    device const float4 *in [[buffer(0)]],
+    device float4 *out [[buffer(1)]],
+    constant IcbBenchParams &p [[buffer(2)]],
+    uint gid [[thread_position_in_grid]]) {
+  if (gid < p.element_count) {
+    float4 v = in[gid];
+    const uint m = p.mask;
+    for (uint i = 0u; i < p.iters; ++i) {
+      const float4 tap = in[(gid + i) & m];
+      v = v * p.scale + tap * p.bias;
+    }
+    out[gid] = v;
+  }
+}

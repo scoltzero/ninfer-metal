@@ -54,8 +54,7 @@ inline bool sage2_runtime_eligible(
       (query_heads % kv_heads) != 0u || (query_heads / kv_heads) > 16u) {
     return false;
   }
-  const auto &p = ctx.capabilities().profile.probe;
-  return p.runtime_os_major >= 27 && p.metal4_compiler && p.tensor_api &&
+  return ctx.capabilities().device.nax_available &&
          std::filesystem::is_regular_file(
              libs / "omlx_m5_attention_sage2.metallib");
 }
@@ -545,6 +544,17 @@ inline void emit_paged_flash_prefill_sage2(
 // ============================================================================
 inline constexpr const char *kQwen4IndexScoresNaxKernel =
     "qwen4_index_scores_nax";
+inline constexpr const char *kQwen4IndexScoresBm64NaxKernel =
+    "qwen4_index_scores_bm64_nax";
+
+inline U32 qwen4_index_bm64_grid_x(U32 m_tiles, U32 block_tiles) noexcept {
+  constexpr U64 kScoreSteps = 8ULL;
+  constexpr U64 kScoreGroups = 256ULL;
+  const U64 steps = std::clamp<U64>(
+      (U64(m_tiles) * U64(block_tiles) + kScoreGroups - 1ULL) / kScoreGroups,
+      1ULL, kScoreSteps);
+  return U32((U64(block_tiles) + steps - 1ULL) / steps);
+}
 
 inline const char *qwen4_sparse_attention_prefill_nax_kernel_name(U32 kv_mode) {
   if (kv_mode == 2U) {
@@ -595,6 +605,52 @@ inline U64 emit_qwen4_index_scores_nax(
                              page_tokens, flags, 0U});
   auto &cmd = e.emit("attention_sage2", kQwen4IndexScoresNaxKernel,
                      {.width = U64(n_tiles) * 128ULL, .height = U64(m_tiles)},
+                     {.width = 128U},
+                     {index_query, pooled, index_scores, pages_binding});
+  e.profile.used_sage2 = true;
+  return e.dynamic(cmd, 4, params, tw, pw);
+}
+
+inline U64 emit_qwen4_index_scores_bm64_nax(
+    Encoder &e, const QwenModelConfig &config, U32 max_context, U32 t,
+    Ref index_query, Ref pooled, Ref index_scores,
+    std::optional<U32> tw = std::nullopt,
+    std::optional<U32> pw = std::nullopt,
+    Ref page_table = {}, U32 page_tokens = 64U, U32 flags = 0U,
+    U32 start_pos = 0U, U32 active_blocks_override = 0U) {
+  const U32 nh = U32(config.indexer_n_heads);
+  const U32 d = U32(config.indexer_head_dim);
+  const U32 ratio = U32(config.indexer_compress_ratio);
+  const U32 budget = U32(config.indexer_budget);
+  if (nh != 4U || d != 128U || ratio == 0U) {
+    throw std::invalid_argument(
+        "qwen4_index_scores_bm64_nax requires indexer_n_heads==4, indexer_head_dim==128");
+  }
+  if ((flags & 1U) != 0U &&
+      (page_table.buffer == nullptr || page_tokens == 0U)) {
+    throw std::invalid_argument(
+        "qwen4_index_scores_bm64_nax evicted-page mask requires valid page_table and page_tokens");
+  }
+  const U32 topk = budget / ratio;
+  const U32 max_blocks = std::max<U32>(1U, max_context / ratio);
+  const U32 env = e.profile.context_envelope;
+  const U32 active_blocks =
+      (active_blocks_override > 0U)
+          ? std::min<U32>(max_blocks, active_blocks_override)
+          : ((env > 0U && env < max_context)
+                 ? std::min<U32>(max_blocks,
+                                 std::max<U32>(1U, (env + ratio - 1U) / ratio))
+                 : max_blocks);
+  const U32 m_tiles = std::max<U32>(1U, (t + 63U) / 64U);
+  const U32 block_tiles = std::max<U32>(1U, (active_blocks + 31U) / 32U);
+  const U32 x_groups = qwen4_index_bm64_grid_x(m_tiles, block_tiles);
+  const Ref pages_binding =
+      (page_table.buffer != nullptr) ? page_table : pooled;
+
+  const auto params = words({t, start_pos, nh, d, ratio, topk, max_blocks,
+                             page_tokens, flags, 0U});
+  auto &cmd = e.emit("attention_sage2", kQwen4IndexScoresBm64NaxKernel,
+                     {.width = U64(x_groups) * 128ULL, .height = U64(m_tiles)},
                      {.width = 128U},
                      {index_query, pooled, index_scores, pages_binding});
   e.profile.used_sage2 = true;

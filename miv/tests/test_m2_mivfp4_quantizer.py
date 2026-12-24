@@ -960,11 +960,14 @@ def test_raw_hf_qwen36_moe_bare_experts_vision_and_mtp_mivfp4e(tmp_path: Path) -
     )
     assert (out_dir / "video_preprocessor_config.json").is_file()
     _, manifest = ma.read_artifact(out_dir / "model.miv", verify_payload=True)
+    _, mtp_manifest = ma.read_artifact(out_dir / "mtp.miv", verify_payload=True)
     assert manifest["model"]["skipped_non_text_count"] == 0
     obj_by_name = {o["name"]: o for o in manifest["objects"]}
+    mtp_obj_by_name = {o["name"]: o for o in mtp_manifest["objects"]}
     for sw in ("gate_proj", "up_proj", "down_proj"):
         assert f"{p}layers.0.mlp.switch_mlp.{sw}" in obj_by_name
-        assert f"mtp.layers.0.mlp.switch_mlp.{sw}" in obj_by_name
+        assert f"mtp.layers.0.mlp.switch_mlp.{sw}" not in obj_by_name
+        assert f"mtp.layers.0.mlp.switch_mlp.{sw}" in mtp_obj_by_name
     for vis_name in (
         "model.visual.patch_embed.proj.weight",
         "model.visual.blocks.0.mlp.linear_fc2.weight",

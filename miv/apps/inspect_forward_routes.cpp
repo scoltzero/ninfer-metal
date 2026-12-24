@@ -32,8 +32,14 @@ int main(int argc, char **argv) {
           "usage: inspect_forward_routes ARTIFACT DEVICE_NAME T [T ...] [--row-exact]");
     const auto artifact = omlx::m5::ArtifactModel::open(argv[1], false);
     const std::string device = argv[2];
-    const bool short_routes = device == "Apple M4";
     const bool row_exact = std::string_view(argv[argc - 1]) == "--row-exact";
+    omlx::m5::DeviceCapability dev_cap;
+    dev_cap.is_apple10_or_newer = device.starts_with("Apple M5") ||
+                                  device.starts_with("Apple M6") ||
+                                  device.find("Apple10") != std::string::npos ||
+                                  device.find("Apple11") != std::string::npos;
+    dev_cap.apple_gpu_family =
+        dev_cap.is_apple10_or_newer ? omlx::m5::kMinSupportedAppleGpuFamily : 0u;
     const int numeric_end = argc - int(row_exact);
     if (numeric_end < 4) throw std::invalid_argument("no requested row width");
     nlohmann::json rows = nlohmann::json::array();
@@ -70,8 +76,8 @@ int main(int argc, char **argv) {
                    .function = select_grouped_expert_kernel(object.format),
                    .family = "grouped_a16"}, "baseline",
                   "expert_candidate_unqualified", false}
-            : resolve_linear_route(metadata, n, k, capacity, device,
-                                   short_routes, {}, row_exact
+            : resolve_linear_route(metadata, n, k, capacity, dev_cap, {},
+                                   row_exact
                                        ? omlx::m5::LinearNumericPolicy::RowExactPortableV1
                                        : omlx::m5::LinearNumericPolicy::Legacy);
         const auto &route = decision.route;

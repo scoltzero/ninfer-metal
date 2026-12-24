@@ -19,26 +19,38 @@
 
 namespace omlx::m5::detail::forward {
 
-inline bool nax_apple10_eligible(const MetalContext &ctx,
-                                 const std::filesystem::path &libs,
-                                 std::string_view metallib_filename,
-                                 const char *disable_env) {
+inline const DeviceCapability &device_capabilities(const MetalContext &ctx) noexcept {
+  return ctx.capabilities().device;
+}
+
+inline bool device_has_nax(const MetalContext &ctx) noexcept {
+  return ctx.capabilities().device.nax_available;
+}
+
+inline bool device_has_nax_layout(const MetalContext &ctx) noexcept {
+  return ctx.capabilities().device.nax_i8_fp8_layout_available;
+}
+
+inline bool nax_library_available(const MetalContext &ctx,
+                                  const std::filesystem::path &libs,
+                                  std::string_view metallib_filename,
+                                  const char *disable_env = nullptr) {
   if (disable_env != nullptr) {
     if (const char *disable = std::getenv(disable_env);
         disable != nullptr && std::string_view(disable) == "1") {
       return false;
     }
   }
-  const auto &c = ctx.capabilities();
-  const auto &p = c.profile.probe;
-  const bool force_apple10 = [&] {
-    const char *env = std::getenv("OMLX_M5_FORCE_NAX_APPLE10");
-    return env != nullptr && std::string_view(env) == "1";
-  }();
-  return (force_apple10 || c.device_name.starts_with("Apple M5") ||
-          p.apple_gpu_family >= 10) &&
-         p.runtime_os_major >= 27 && p.metal4_compiler && p.tensor_api &&
+  const auto &dev = ctx.capabilities().device;
+  return dev.nax_available &&
          std::filesystem::is_regular_file(libs / metallib_filename);
+}
+
+inline bool nax_apple10_eligible(const MetalContext &ctx,
+                                 const std::filesystem::path &libs,
+                                 std::string_view metallib_filename,
+                                 const char *disable_env) {
+  return nax_library_available(ctx, libs, metallib_filename, disable_env);
 }
 
 inline U32 nax_estimate_gpu_cores(std::string_view device_name,

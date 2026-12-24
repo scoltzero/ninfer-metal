@@ -1542,8 +1542,7 @@ public:
        const MaterializedWeightView &hd_w,
        const MaterializedWeightView &tgt_final_norm,
        const MetalBuffer &tgt_trunk_hidden, float tgt_norm_offset,
-       const std::filesystem::path &libs, bool m4_short,
-       LinearNumericPolicy lin_pol, SamplingContract samp_contract,
+       const std::filesystem::path &libs, LinearNumericPolicy lin_pol, SamplingContract samp_contract,
        std::string_view kv_dtype, const QwenLayerCatalog *tgt_catalog,
        const MaterializedModel *tgt_weights,
        const MetalBuffer *shared_pf_trunk, const Impl *shared_kv_primary,
@@ -1557,7 +1556,7 @@ public:
         delegated_trunk_ref{shared_pf_trunk, 0,
                             shared_pf_trunk ? shared_pf_trunk->size() : 0},
         target_norm_offset(tgt_norm_offset), libraries(libs),
-        m4_short_routes(m4_short), linear_policy(lin_pol),
+        linear_policy(lin_pol),
         sampling_contract(samp_contract),
         kv_format(parse_kv_storage_format(kv_dtype)),
         gpu_cores(nax_estimate_gpu_cores(ctx.capabilities().device_name,
@@ -1857,7 +1856,7 @@ public:
                                            U32(config.head_dim));
     split_attn_ok =
         config.hidden_size >= 1024 &&
-        context.capabilities().profile.probe.apple_gpu_family >= 9 &&
+        context.capabilities().device.is_apple10_or_newer &&
         std::filesystem::is_regular_file(
             libraries / "omlx_m5_attention_split_kv.metallib");
 
@@ -3180,8 +3179,7 @@ public:
       return;
     }
     const auto decision = resolve_linear_route(
-        w, n, k, t, context.capabilities().device_name, m4_short_routes, {},
-        linear_policy, context.capabilities().profile.probe.apple_gpu_family);
+        w, n, k, t, context.capabilities().device, {}, linear_policy);
     Ref x_leg = x;
     if (w.has_fwht64()) {
       detail::forward::emit_fwht64_bf16(e, x, fwht_scratch, k, explicit_t);
@@ -3386,7 +3384,9 @@ public:
           sp.get("idx_scores"), sp.get("idx_sel"),
           dynamic_rows ? std::optional<U32>{0} : std::nullopt, std::nullopt,
           sp.rope_yarn_enabled ? sp.rope_yarn_table_ref : Ref{}, Ref{},
-          q4_logical_table ? table_ref : Ref{});
+          q4_logical_table ? table_ref : Ref{}, Ref{}, 64U, false, false,
+          Ref{}, Ref{}, false, nullptr, true, false, nullptr, Ref{}, Ref{},
+          false, gpu_cores);
       if (!fuse_q4_qk_kv) {
         if (q4_planar_affine) {
           emit_paged_kv_append_affine4_g128(
@@ -4368,7 +4368,6 @@ public:
     sig.u64(delegated_trunk_ref.bytes);
     sig.u64(U64(priming_cap));
     sig.u64(U64(gpu_cores));
-    sig.u64(m4_short_routes ? 1ULL : 0ULL);
     sig.u64(bf16_nax_enabled ? 1ULL : 0ULL);
     sig.u64(kl32_enabled ? 1ULL : 0ULL);
     sig.u64(moe_nax_ws.active ? 1ULL : 0ULL);
@@ -4425,7 +4424,9 @@ public:
     if (qwen4_index_env_enabled("OMLX_M5_DISABLE_INDEX_BT_FUSED")) {
       s4_flags += ".idxbt0";
     }
-    if (qwen4_index_env_bool("OMLX_M5_QSA_GQA12_ENABLE_BT", gpu_cores >= 64U)) {
+    if (qwen4_qsa_gqa12_bt_enabled(
+            gpu_cores,
+            context.capabilities().device.nax_i8_fp8_layout_available)) {
       s4_flags += ".gqa12bt1";
     } else {
       s4_flags += ".gqa12bt0";
@@ -5076,7 +5077,9 @@ public:
           direct(q4_weights.at("k_layernorm"), d), sp.get("idx_q"),
           sp.get("idx_scores"), sp.get("idx_sel"), std::nullopt, std::nullopt,
           m.use_yarn ? sp.rope_yarn_table_ref : Ref{}, Ref{},
-          m.q4_logical_table ? m.table_ref : Ref{});
+          m.q4_logical_table ? m.table_ref : Ref{}, Ref{}, 64U, false, false,
+          Ref{}, Ref{}, false, nullptr, true, false, nullptr, Ref{}, Ref{},
+          false, gpu_cores);
     }
 
     // Optional separate KV append if !fuse_q4_qk_kv (synthetic small head_dim).
@@ -5131,8 +5134,8 @@ public:
             : true;
     const bool bf16_allow_gqa12_mma =
         qwen4_index_env_enabled("OMLX_M5_QSA_BF16_GQA12_MMA");
-    const bool gqa12_enable_bt =
-        qwen4_index_env_bool("OMLX_M5_QSA_GQA12_ENABLE_BT", gpu_cores >= 64U);
+    const bool gqa12_enable_bt = qwen4_qsa_gqa12_bt_enabled(
+        gpu_cores, context.capabilities().device.nax_i8_fp8_layout_available);
 
     struct PendingMtpMerge {
       U32 b = 0U;
@@ -5170,7 +5173,8 @@ public:
               meta_unit;
           const U64 max_out = sp.get("mtp_split_out").bytes / out_unit;
           const U32 max_fit = U32(std::min<U64>({max_meta, max_out, 64ULL}));
-          const U32 total_target_tgs = (gpu_cores >= 64U) ? 80U : 32U;
+          const U32 total_target_tgs =
+              qwen4_qsa_mma_target_tgs(gpu_cores, rows, false);
           const U32 slot_target_tgs =
               std::max<U32>(16U, total_target_tgs / std::max<U32>(1U, B));
           const U32 target_splits = std::max<U32>(
@@ -5243,7 +5247,8 @@ public:
               meta_unit;
           const U64 max_out = sp.get("mtp_split_out").bytes / out_unit;
           const U32 max_fit = U32(std::min<U64>({max_meta, max_out, 64ULL}));
-          const U32 target_tgs = (gpu_cores >= 64U) ? 160U : 128U;
+          const U32 target_tgs =
+              qwen4_qsa_split_fused_target_tgs(gpu_cores, false);
           const U32 target_splits = std::max<U32>(
               1U, (target_tgs + fused_base_tgs - 1U) / fused_base_tgs);
           fused_splits =
@@ -5288,7 +5293,8 @@ public:
               meta_unit;
           const U64 max_out = sp.get("mtp_split_out").bytes / out_unit;
           const U32 max_fit = U32(std::min<U64>({max_meta, max_out, 64ULL}));
-          const U32 total_target_tgs = std::max<U32>(64U, gpu_cores);
+          const U32 total_target_tgs =
+              qwen4_qsa_split_2pass_target_tgs(gpu_cores);
           const U32 slot_target_tgs =
               std::max<U32>(16U, total_target_tgs / std::max<U32>(1U, B));
           const U32 target_splits =
@@ -5970,7 +5976,6 @@ public:
   Ref local_trunk_ref{}, delegated_trunk_ref{};
   float target_norm_offset = 0.0F;
   std::filesystem::path libraries;
-  bool m4_short_routes = false;
   LinearNumericPolicy linear_policy = LinearNumericPolicy::Legacy;
   SamplingContract sampling_contract = SamplingContract::LegacyRejectionV1;
   KvStorageFormat kv_format = KvStorageFormat::BFloat16;
@@ -6197,7 +6202,7 @@ MtpForward::MtpForward(
     const MaterializedWeightView &embedding, const MaterializedWeightView &head,
     const MaterializedWeightView &target_final_norm,
     const MetalBuffer &target_trunk_hidden, float target_norm_offset,
-    const std::filesystem::path &libraries, bool enable_m4_short_routes,
+    const std::filesystem::path &libraries,
     LinearNumericPolicy linear_policy, SamplingContract sampling_contract,
     std::string_view kv_dtype, const QwenLayerCatalog *target_catalog,
     const MaterializedModel *target_weights,
@@ -6208,7 +6213,7 @@ MtpForward::MtpForward(
     : impl_(std::make_unique<Impl>(
           context, mtp_weights, std::move(config), max_context, embedding, head,
           target_final_norm, target_trunk_hidden, target_norm_offset, libraries,
-          enable_m4_short_routes, linear_policy, sampling_contract, kv_dtype,
+          linear_policy, sampling_contract, kv_dtype,
           target_catalog, target_weights, shared_prefill_trunk,
           shared_kv_primary ? shared_kv_primary->impl_.get() : nullptr,
           shared_kv_pages, std::move(target_rotation_basis_path),

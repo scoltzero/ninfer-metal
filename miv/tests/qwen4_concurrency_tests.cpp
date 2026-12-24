@@ -18,10 +18,14 @@
 
 #include "omlx_m5/dflash_forward.h"
 #include "omlx_m5/engine.h"
+#include "omlx_m5/kv_page_pool.h"
 #include "omlx_m5/metal.h"
 #include "omlx_m5/mtp_forward.h"
 #include "omlx_m5/qwen_forward.h"
+#include "omlx_m5/target_verify_gpu.h"
+#include "../src/forward_plan.h"
 #include "../src/native_backend.h"
+#include "../src/silicon_tuning.h"
 #include "../src/spec_controller.h"
 
 using namespace omlx::m5;
@@ -141,13 +145,13 @@ void test_delegated_prefill_and_packed_batch_gate(
   // Primary slot with shared KV pool, plus secondary slot sharing primary
   // (workspace_rows_ = 16).
   QwenForward primary(ctx, weights, catalog, cfg, kMaxCtx, libraries, {}, false,
-                      true, false, std::nullopt, true, false, std::nullopt,
+                      true, std::nullopt, true, false, std::nullopt,
                       LinearNumericPolicy::RowExactPortableV1,
                       SamplingContract::PositionCoupledV1,
                       AttentionNumericPolicy::RowExactV1, false, "bf16", nullptr,
                       false, 64U);
   QwenForward secondary(ctx, weights, catalog, cfg, kMaxCtx, libraries, {},
-                        false, true, false, std::nullopt, true, false,
+                        false, true, std::nullopt, true, false,
                         std::nullopt, LinearNumericPolicy::RowExactPortableV1,
                         SamplingContract::PositionCoupledV1,
                         AttentionNumericPolicy::RowExactV1, false, "bf16",
@@ -444,6 +448,21 @@ void test_engine_concurrency_matrix(const std::filesystem::path &fixture_dir,
   require(conc_stats_init.ple_residency_effective == ple_mode,
           "unexpected PLE residency mode");
 
+  // Materialize all 4 slots before submitting the short synthetic matrix so
+  // the 4-way packed batch + MTP path is exercised deterministically.
+  (void)conc->expand_slots_to_budget(4);
+  {
+    const auto slot_deadline = std::chrono::steady_clock::now() + 30s;
+    while (std::chrono::steady_clock::now() < slot_deadline) {
+      if (conc->stats().ready_slots >= 4) {
+        break;
+      }
+      std::this_thread::sleep_for(10ms);
+    }
+    require(conc->stats().ready_slots >= 4,
+            "expected all 4 slots ready before concurrency matrix burst");
+  }
+
   std::vector<std::uint64_t> ids;
   for (const auto &r : reqs)
     ids.push_back(conc->submit(r));
@@ -653,12 +672,12 @@ void test_wave2b_async_pipes_cap5_and_tdom(
   {
     QwenForward sync_oracle(
         context, resident_weights, layers, config, 512, libraries, {}, false,
-        false, false, std::nullopt, true, false, std::nullopt,
+        false, std::nullopt, true, false, std::nullopt,
         LinearNumericPolicy::RowExactPortableV1,
         SamplingContract::PositionCoupledV1);
     QwenForward async_prog(
         context, resident_weights, layers, config, 512, libraries, {}, false,
-        false, false, std::nullopt, true, false, std::nullopt,
+        false, std::nullopt, true, false, std::nullopt,
         LinearNumericPolicy::RowExactPortableV1,
         SamplingContract::PositionCoupledV1);
 
@@ -729,7 +748,7 @@ void test_wave2b_async_pipes_cap5_and_tdom(
     ScopedEnv td_env("OMLX_M5_T_DOMAIN_DISPATCH", "1");
     QwenForward spec_prog(
         context, resident_weights, layers, config, 512, libraries, {}, false,
-        true, false, std::nullopt, true, false, std::nullopt,
+        true, std::nullopt, true, false, std::nullopt,
         LinearNumericPolicy::RowExactPortableV1,
         SamplingContract::PositionCoupledV1);
     const auto p5 = spec_prog.inspect_profile(5U, /*verify=*/true);
@@ -755,7 +774,7 @@ void test_wave2b_async_pipes_cap5_and_tdom(
     if (icb_ok) {
       QwenForward sync_spec(
           context, resident_weights, layers, config, 512, libraries, {}, false,
-          true, false, std::nullopt, true, false, std::nullopt,
+          true, std::nullopt, true, false, std::nullopt,
           LinearNumericPolicy::RowExactPortableV1,
           SamplingContract::PositionCoupledV1);
       std::vector<std::uint32_t> seed_prompt{1, 2, 3, 4, 5, 6, 7, 8};
@@ -780,7 +799,7 @@ void test_wave2b_async_pipes_cap5_and_tdom(
   {
     QwenForward mmap_ar(
         context, mmap_weights, layers, config, 512, libraries, {}, false,
-        false, false, std::nullopt, true, false, std::nullopt,
+        false, std::nullopt, true, false, std::nullopt,
         LinearNumericPolicy::RowExactPortableV1,
         SamplingContract::PositionCoupledV1);
     require(!mmap_ar.can_pipeline_ar(greedy),
@@ -790,7 +809,7 @@ void test_wave2b_async_pipes_cap5_and_tdom(
 
     QwenForward mmap_spec(
         context, mmap_weights, layers, config, 512, libraries, {}, false,
-        true, false, std::nullopt, true, false, std::nullopt,
+        true, std::nullopt, true, false, std::nullopt,
         LinearNumericPolicy::RowExactPortableV1,
         SamplingContract::PositionCoupledV1);
     require(!mmap_spec.can_enqueue_verify(4U),
@@ -1059,7 +1078,7 @@ void test_qwen4_packed_batch_ar_verify_and_mixed_yarn(
                        QwenPrefillOptions pf_opts = {}) {
     return std::make_unique<QwenForward>(
         ctx, weights, catalog, cfg, kMaxCtx, libraries,
-        std::span<const std::uint32_t>{}, false, spec, false, std::nullopt,
+        std::span<const std::uint32_t>{}, false, spec, std::nullopt,
         true, /*enable_batch=*/true, std::nullopt,
         LinearNumericPolicy::RowExactPortableV1,
         SamplingContract::PositionCoupledV1,
@@ -1757,7 +1776,7 @@ void test_qwen4_heterogeneous_mixed_verify_ar_packed_batch(
                          std::uint32_t pool_pages = 0U) {
       return std::make_unique<QwenForward>(
           ctx, weights, catalog, cfg, kMaxCtx, libraries,
-          std::span<const std::uint32_t>{}, false, spec, false, std::nullopt,
+          std::span<const std::uint32_t>{}, false, spec, std::nullopt,
           true, /*enable_batch=*/true, std::nullopt,
           LinearNumericPolicy::RowExactPortableV1,
           SamplingContract::PositionCoupledV1,
@@ -2217,25 +2236,25 @@ void test_qwen4_dflash2_hc_stream_mean_single_and_packed(
 
   // Two reference single-slot programs vs B=2 packed primary + secondary slots.
   QwenForward ref0(ctx, weights, catalog, cfg, kMaxCtx, libraries, taps, false,
-                   /*speculative=*/true, false, {}, false, false, {},
+                   /*speculative=*/true, {}, false, false, {},
                    LinearNumericPolicy::RowExactPortableV1,
                    SamplingContract::PositionCoupledV1,
                    AttentionNumericPolicy::RowExactV1,
                    /*inspect_tensors_workspace=*/true);
   QwenForward ref1(ctx, weights, catalog, cfg, kMaxCtx, libraries, taps, false,
-                   /*speculative=*/true, false, {}, false, false, {},
+                   /*speculative=*/true, {}, false, false, {},
                    LinearNumericPolicy::RowExactPortableV1,
                    SamplingContract::PositionCoupledV1,
                    AttentionNumericPolicy::RowExactV1,
                    /*inspect_tensors_workspace=*/true);
   QwenForward p0(ctx, weights, catalog, cfg, kMaxCtx, libraries, taps, false,
-                 /*speculative=*/true, false, {}, false, /*enable_batch=*/true,
+                 /*speculative=*/true, {}, false, /*enable_batch=*/true,
                  {}, LinearNumericPolicy::RowExactPortableV1,
                  SamplingContract::PositionCoupledV1,
                  AttentionNumericPolicy::RowExactV1, false, "bf16", nullptr,
                  false, 16U);
   QwenForward p1(ctx, weights, catalog, cfg, kMaxCtx, libraries, taps, false,
-                 /*speculative=*/true, false, {}, false, /*enable_batch=*/true,
+                 /*speculative=*/true, {}, false, /*enable_batch=*/true,
                  {}, LinearNumericPolicy::RowExactPortableV1,
                  SamplingContract::PositionCoupledV1,
                  AttentionNumericPolicy::RowExactV1, false, "bf16", &p0, false,
@@ -2338,7 +2357,7 @@ void test_qwen4_dflash2_hc_stream_mean_single_and_packed(
     auto make_l1_slot = [&](QwenForward *shared_primary) {
       return QwenForward(ctx, weights, catalog, cfg, kMaxCtx, libraries, taps,
                          /*inspect_routes=*/false, /*speculative=*/true,
-                         /*m4_short_routes=*/false, std::nullopt, true,
+                         std::nullopt, true,
                          /*enable_batch=*/true, std::nullopt,
                          LinearNumericPolicy::RowExactPortableV1,
                          SamplingContract::PositionCoupledV1,
@@ -2504,7 +2523,7 @@ void test_qwen4_dflash2_hc_stream_mean_single_and_packed(
     feat_buf.write(std::as_bytes(std::span<const std::uint16_t>(feat_init)));
 
     DFlashForward df2560(ctx, df_w, df_cfg, kCtx2560, emb_view, head_view,
-                         feat_buf, libraries, false,
+                         feat_buf, libraries,
                          LinearNumericPolicy::RowExactPortableV1,
                          SamplingContract::PositionCoupledV1);
     const SamplingCouplingKey skey{
@@ -2836,10 +2855,1336 @@ void test_stage8_wi1_staggered_cold_coalesce_lockstep(
   }
 }
 
+void test_stage3_packed_spec_chain_parity(
+    const std::filesystem::path &fixture_dir,
+    const std::filesystem::path &libraries) {
+  const auto dflash_dir = fixture_dir / "dflash2";
+  if (!std::filesystem::is_directory(dflash_dir))
+    return;
+
+  // 1. Direct low-level check: can_prepare_packed_verify_gpu_tokens +
+  //    abort_packed_verify + 1-CB replay_icb_batch({df, bridge, pv, sel0, sel1})
+  //    produces cb_delta == 1 and 0-bit identical licensed outputs vs 2-stage!
+  {
+    auto ctx = MetalContext::create();
+    if (ctx.capabilities().profile.compute_icb_eligible) {
+      auto art = ArtifactModel::open(fixture_dir / "model.miv", true);
+      auto cfg = load_qwen_model_config(fixture_dir / "source/config.json");
+      reconcile_qwen_config_with_artifact(cfg, art);
+      auto df_art = ArtifactModel::open(dflash_dir / "model.miv", true);
+      auto df_cfg = load_dflash2_model_config(dflash_dir / "config.json");
+      constexpr std::uint32_t kCtx = 1024U;
+      auto catalog = build_qwen_layer_catalog(art, cfg, kCtx);
+      auto plan_res = plan_model_materialization(
+          art, ctx, {.ple_residency = "resident"});
+      auto w_res = materialize_model(art, std::move(plan_res), ctx);
+      auto plan_mmap = plan_model_materialization(
+          art, ctx, {.ple_residency = "mmap"});
+      auto w_mmap = materialize_model(art, std::move(plan_mmap), ctx);
+      auto df_w = materialize_model(
+          df_art,
+          plan_model_materialization(
+              df_art, ctx, {.components = {ModelComponent::speculative}}),
+          ctx);
+
+      QwenForward qw_mmap(
+          ctx, w_mmap, catalog, cfg, kCtx, libraries, df_cfg.target_layer_ids,
+          /*allow_default_sampling=*/false, /*speculative=*/true,
+          std::nullopt, false, /*batch_enabled=*/true, std::nullopt,
+          LinearNumericPolicy::RowExactPortableV1,
+          SamplingContract::PositionCoupledV1, AttentionNumericPolicy::RowExactV1);
+      require(!qw_mmap.can_prepare_packed_verify_gpu_tokens(),
+              "mmap PLE must NOT allow GPU-token packed verify");
+
+      QwenForward p0(
+          ctx, w_res, catalog, cfg, kCtx, libraries, df_cfg.target_layer_ids,
+          false, true, std::nullopt, false, true, std::nullopt,
+          LinearNumericPolicy::RowExactPortableV1,
+          SamplingContract::PositionCoupledV1, AttentionNumericPolicy::RowExactV1);
+      QwenForward p1(
+          ctx, w_res, catalog, cfg, kCtx, libraries, df_cfg.target_layer_ids,
+          false, true, std::nullopt, false, true, std::nullopt,
+          LinearNumericPolicy::RowExactPortableV1,
+          SamplingContract::PositionCoupledV1, AttentionNumericPolicy::RowExactV1,
+          false, "bf16", &p0);
+      QwenForward ref0(
+          ctx, w_res, catalog, cfg, kCtx, libraries, df_cfg.target_layer_ids,
+          false, true, std::nullopt, false, true, std::nullopt,
+          LinearNumericPolicy::RowExactPortableV1,
+          SamplingContract::PositionCoupledV1, AttentionNumericPolicy::RowExactV1);
+      QwenForward ref1(
+          ctx, w_res, catalog, cfg, kCtx, libraries, df_cfg.target_layer_ids,
+          false, true, std::nullopt, false, true, std::nullopt,
+          LinearNumericPolicy::RowExactPortableV1,
+          SamplingContract::PositionCoupledV1, AttentionNumericPolicy::RowExactV1,
+          false, "bf16", &ref0);
+      require(p0.can_prepare_packed_verify_gpu_tokens(),
+              "resident PLE must allow GPU-token packed verify");
+
+      DFlashForward df0(ctx, df_w, df_cfg, kCtx, p0.embedding_weight(),
+                        p0.head_weight(), p0.feature_history(), libraries, LinearNumericPolicy::RowExactPortableV1,
+                        SamplingContract::PositionCoupledV1);
+      DFlashForward df1(ctx, df_w, df_cfg, kCtx, p1.embedding_weight(),
+                        p1.head_weight(), p1.feature_history(), libraries, LinearNumericPolicy::RowExactPortableV1,
+                        SamplingContract::PositionCoupledV1);
+      DFlashForward dref0(ctx, df_w, df_cfg, kCtx, ref0.embedding_weight(),
+                          ref0.head_weight(), ref0.feature_history(), libraries, LinearNumericPolicy::RowExactPortableV1,
+                          SamplingContract::PositionCoupledV1);
+      DFlashForward dref1(ctx, df_w, df_cfg, kCtx, ref1.embedding_weight(),
+                          ref1.head_weight(), ref1.feature_history(), libraries, LinearNumericPolicy::RowExactPortableV1,
+                          SamplingContract::PositionCoupledV1);
+
+      TargetGpuVerifier v0(ctx, p0.verification_logits_buffer(),
+                           std::uint32_t(cfg.vocab_size), libraries,
+                           SamplingContract::PositionCoupledV1);
+      TargetGpuVerifier v1(ctx, p1.verification_logits_buffer(),
+                           std::uint32_t(cfg.vocab_size), libraries,
+                           SamplingContract::PositionCoupledV1);
+      TargetGpuVerifier vref0(ctx, ref0.verification_logits_buffer(),
+                              std::uint32_t(cfg.vocab_size), libraries,
+                              SamplingContract::PositionCoupledV1);
+      TargetGpuVerifier vref1(ctx, ref1.verification_logits_buffer(),
+                              std::uint32_t(cfg.vocab_size), libraries,
+                              SamplingContract::PositionCoupledV1);
+
+      const GpuSamplingOptions samp{
+          .temperature = 0.6F,
+          .top_k = 64U,
+          .top_p = 0.95F,
+          .seed = 4242ULL,
+          .contract = SamplingContract::PositionCoupledV1,
+      };
+      const SamplingCouplingKey df_key{
+          .seed = 4242ULL,
+          .temperature = 0.6F,
+          .top_k = 64U,
+          .top_p = 0.95F,
+          .contract = SamplingContract::PositionCoupledV1,
+      };
+      const std::array<std::uint32_t, 6> pre0{3U, 11U, 19U, 27U, 35U, 43U};
+      const std::array<std::uint32_t, 5> pre1{5U, 13U, 23U, 31U, 39U};
+      const auto rpre0 = p0.run(pre0, samp);
+      const auto rpre1 = p1.run(pre1, samp);
+      static_cast<void>(ref0.run(pre0, samp));
+      static_cast<void>(ref1.run(pre1, samp));
+
+      const std::array<DFlashPackedSlotSlice, 2> df_slices{{
+          {&df0, rpre0.token, p0.position(), 3U, df_key, false,
+           DFlashVocabTier::Full},
+          {&df1, rpre1.token, p1.position(), 2U, df_key, false,
+           DFlashVocabTier::Full},
+      }};
+      const std::array<DFlashPackedSlotSlice, 2> df_ref_slices{{
+          {&dref0, rpre0.token, ref0.position(), 3U, df_key, false,
+           DFlashVocabTier::Full},
+          {&dref1, rpre1.token, ref1.position(), 2U, df_key, false,
+           DFlashVocabTier::Full},
+      }};
+      // 2-stage oracle:
+      const auto ref_df = dref0.propose_packed_batch(df_ref_slices, true, false);
+      std::vector<std::uint32_t> tin0{rpre0.token};
+      tin0.insert(tin0.end(), ref_df.slot_results[0].selection.tokens.begin(),
+                  ref_df.slot_results[0].selection.tokens.end());
+      std::vector<std::uint32_t> tin1{rpre1.token};
+      tin1.insert(tin1.end(), ref_df.slot_results[1].selection.tokens.begin(),
+                  ref_df.slot_results[1].selection.tokens.end());
+      const std::array<PackedSlotSlice, 2> pv_ref_slices{{
+          {&ref0, 0U, tin0, samp, true},
+          {&ref1, 1U, tin1, samp, true},
+      }};
+      static_cast<void>(ref0.run_packed_batch(pv_ref_slices, true, true));
+      const auto ref_d0 = vref0.select(ref_df.slot_results[0].selection.steps,
+                                       samp, ref0.position(), true);
+      const auto ref_d1 = vref1.select(ref_df.slot_results[1].selection.steps,
+                                       samp, ref1.position(), true);
+
+      // 1-CB chained Stage 3 path (including abort_packed_verify sanity test):
+      const std::array<PackedVerifyGpuSlice, 2> pv_slices{{
+          {&p0, 0U, 4U, samp},
+          {&p1, 1U, 3U, samp},
+      }};
+      auto aborted_pv = p0.prepare_packed_verify_gpu_tokens(pv_slices);
+      p0.abort_packed_verify(std::move(aborted_pv));
+
+      auto df_prep = df0.prepare_propose_packed_batch(df_slices, true, false);
+      auto pv_prep = p0.prepare_packed_verify_gpu_tokens(pv_slices);
+      const auto df_hb = df0.packed_handoff_buffers();
+      const auto v0_hb = v0.handoff_buffers();
+      const auto v1_hb = v1.handoff_buffers();
+      require(df_hb.sel_tokens && df_hb.sel_ids && df_hb.sel_probs &&
+                  df_hb.sel_fallback && v0_hb.proposal_tokens &&
+                  v1_hb.proposal_tokens,
+              "packed handoff buffers missing");
+      struct BridgeParams {
+        std::uint32_t slot_idx, row_offset, anchor, width, pad_begin,
+            qwen_capacity, vocab, selector_top_k, max_proposal_k, rejection,
+            pad0, pad1;
+      };
+      detail::forward::Encoder enc(ctx, libraries, 1U,
+                                   "test.stage3.packed.bridge");
+      enc.begin_stage("packed_bridge");
+      const BridgeParams p_s0{0U,
+                              pv_prep.row_offsets[0],
+                              rpre0.token,
+                              4U,
+                              pv_prep.capacity,
+                              pv_prep.capacity,
+                              std::uint32_t(cfg.vocab_size),
+                              df_hb.selector_top_k,
+                              v0_hb.max_proposal_k,
+                              1U,
+                              0U,
+                              0U};
+      const BridgeParams p_s1{1U,
+                              pv_prep.row_offsets[1],
+                              rpre1.token,
+                              3U,
+                              pv_prep.total_m,
+                              pv_prep.capacity,
+                              std::uint32_t(cfg.vocab_size),
+                              df_hb.selector_top_k,
+                              v1_hb.max_proposal_k,
+                              1U,
+                              0U,
+                              0U};
+      auto emit_b = [&](const BridgeParams &bp, const TargetGpuVerifyHandoffBuffers &vhb,
+                        std::optional<bool> barrier) {
+        auto &d = enc.emit(
+            "dflash_forward", "omlx_m5_packed_draft_to_verify_handoff_slot",
+            {.width = 32U}, {.width = 32U},
+            {detail::forward::Ref{df_hb.sel_tokens, 0ULL, df_hb.sel_tokens->size()},
+             detail::forward::Ref{df_hb.sel_ids, 0ULL, df_hb.sel_ids->size()},
+             detail::forward::Ref{df_hb.sel_probs, 0ULL, df_hb.sel_probs->size()},
+             detail::forward::Ref{df_hb.sel_fallback, 0ULL, df_hb.sel_fallback->size()},
+             detail::forward::Ref{&p0.token_ids_buffer(), 0ULL,
+                                  p0.token_ids_buffer().size()},
+             detail::forward::Ref{vhb.proposal_tokens, 0ULL,
+                                  vhb.proposal_tokens->size()},
+             detail::forward::Ref{vhb.proposal_ids, 0ULL,
+                                  vhb.proposal_ids->size()},
+             detail::forward::Ref{vhb.proposal_q, 0ULL, vhb.proposal_q->size()}},
+            barrier);
+        const auto raw = std::as_bytes(std::span(&bp, 1));
+        static_cast<void>(enc.dynamic(
+            d, 8U, std::vector<std::byte>(raw.begin(), raw.end())));
+      };
+      emit_b(p_s0, v0_hb, std::nullopt);
+      emit_b(p_s1, v1_hb, std::optional<bool>{false});
+      auto bridge_prof = enc.finish(true);
+      require(bridge_prof.icb.has_value(), "Stage 3 test bridge ICB missing");
+
+      auto sel0 =
+          v0.prepare_select_gpu_proposals(4U, samp, p0.position(), true, true);
+      auto sel1 =
+          v1.prepare_select_gpu_proposals(3U, samp, p1.position(), true, true);
+      require(df_prep.icb && pv_prep.icb && sel0.icb && sel1.icb,
+              "Stage 3 low-level ICBs missing");
+
+      const auto cb_before = ctx.registry_stats().command_buffers_submitted;
+      const auto chain_sub = ctx.replay_icb_batch(std::array<MetalIcbProfile *, 5>{
+          df_prep.icb, &(*bridge_prof.icb), pv_prep.icb, sel0.icb, sel1.icb});
+      const auto cb_after = ctx.registry_stats().command_buffers_submitted;
+      require(cb_after - cb_before == 1ULL,
+              "Stage 3 direct chain did not execute in exactly 1 command buffer");
+
+      const auto chained_df =
+          df0.finish_propose_packed_batch(std::move(df_prep), true, chain_sub);
+      const auto chained_pv =
+          p0.finish_prepared_packed_verify(std::move(pv_prep), chain_sub);
+      require(chained_pv.slot_results.size() == 2U,
+              "Stage 3 prepared packed verify slot_results mismatch");
+      const auto chained_d0 = v0.finish_prepared_select(
+          std::move(sel0), true, chain_sub,
+          chained_df.slot_results[0].selection.steps, &samp);
+      const auto chained_d1 = v1.finish_prepared_select(
+          std::move(sel1), true, chain_sub,
+          chained_df.slot_results[1].selection.steps, &samp);
+      require(chained_d0.verification.licensed_outputs ==
+                      ref_d0.verification.licensed_outputs &&
+                  chained_d1.verification.licensed_outputs ==
+                      ref_d1.verification.licensed_outputs,
+              "Stage 3 low-level 1-CB chain diverged from 2-stage oracle");
+      p0.abort_verify();
+      p1.abort_verify();
+      ref0.abort_verify();
+      ref1.abort_verify();
+    }
+  }
+
+  // 2. Deterministic NativeBackend::advance_batch parity matrix: Stage 3 ON vs OFF
+  //    across B={2,4}, T={0.0, 0.2, 0.6} (fixed seeds), B=2->B=5 workspace growth,
+  //    and mmap PLE safe fallback.
+  auto make_df_opts = [&](int max_conc, const std::string &ple_residency) {
+    auto opts = make_options(fixture_dir, libraries, max_conc,
+                             /*use_mtp=*/false, ple_residency);
+    opts.speculative.backend = SpeculativeBackend::dflash2;
+    opts.speculative.draft_tokens = 4;
+    opts.draft_dir = dflash_dir.string();
+    opts.path_overrides["spec_search"] = "off";
+    return opts;
+  };
+  auto run_on_backend = [&](detail::NativeBackend &backend,
+                            const std::vector<SubmitRequest> &reqs)
+      -> std::vector<std::vector<std::int32_t>> {
+    const std::size_t n = reqs.size();
+    std::vector<std::vector<std::int32_t>> outputs(n);
+    std::vector<std::unique_ptr<detail::BackendTask>> tasks(n);
+    std::vector<bool> done(n, false);
+    for (std::size_t i = 0; i < n; ++i) {
+      auto cancel = std::make_shared<std::atomic<bool>>(false);
+      tasks[i] = backend.start(
+          reqs[i], cancel, [&, i](std::vector<std::int32_t> toks) {
+            outputs[i].insert(outputs[i].end(), toks.begin(), toks.end());
+          });
+    }
+    for (int iter = 0; iter < 512; ++iter) {
+      std::vector<detail::BackendTask *> active;
+      std::vector<std::size_t> active_idx;
+      for (std::size_t i = 0; i < n; ++i) {
+        if (!done[i]) {
+          active.push_back(tasks[i].get());
+          active_idx.push_back(i);
+        }
+      }
+      if (active.empty())
+        break;
+      auto outcomes = backend.advance_batch(active);
+      for (std::size_t k = 0; k < outcomes.size(); ++k) {
+        if (outcomes[k].has_value()) {
+          require(outcomes[k]->kind == EventKind::finished,
+                  "Stage 3 task failed: " + outcomes[k]->error);
+          done[active_idx[k]] = true;
+          tasks[active_idx[k]].reset();
+        }
+      }
+    }
+    for (std::size_t i = 0; i < n; ++i) {
+      require(done[i], "Stage 3 task did not finish within 512 iterations");
+    }
+    return outputs;
+  };
+  auto run_engine_batch = [&](int max_conc, const std::vector<SubmitRequest> &reqs,
+                              bool disable_chain,
+                              const std::string &ple_residency)
+      -> std::pair<std::vector<std::vector<std::int32_t>>, StatsReport> {
+    if (disable_chain)
+      setenv("OMLX_M5_DISABLE_Q4_S10_PACKED_SPEC_CHAIN", "1", 1);
+    else
+      unsetenv("OMLX_M5_DISABLE_Q4_S10_PACKED_SPEC_CHAIN");
+    detail::NativeBackend backend(make_df_opts(max_conc, ple_residency));
+    backend.bind_owner(std::this_thread::get_id());
+    auto toks = run_on_backend(backend, reqs);
+    StatsReport st{};
+    backend.populate_stats(st);
+    unsetenv("OMLX_M5_DISABLE_Q4_S10_PACKED_SPEC_CHAIN");
+    return {std::move(toks), st};
+  };
+
+  auto make_batch_reqs = [&](int n, float temp, std::uint32_t top_k,
+                             float top_p) {
+    std::vector<SubmitRequest> reqs;
+    reqs.reserve(std::size_t(n));
+    for (int i = 0; i < n; ++i) {
+      SubmitRequest r = make_request(910U + std::uint32_t(i),
+                                     24U + std::size_t((i % 3) * 4), 20);
+      r.prompt_lookup = PromptLookupMode::Off;
+      r.sampling.temperature = temp;
+      r.sampling.top_k = top_k;
+      r.sampling.top_p = top_p;
+      r.sampling.auto_generated_seed = true;
+      reqs.push_back(std::move(r));
+    }
+    return reqs;
+  };
+
+  for (const int b : {2, 4}) {
+    struct TempCase {
+      float temp;
+      std::uint32_t top_k;
+      float top_p;
+    };
+    const std::array<TempCase, 3> cases{{
+        {0.0F, 1U, 1.0F},
+        {0.2F, 64U, 0.95F},
+        {0.6F, 64U, 0.95F},
+    }};
+    for (const auto &tc : cases) {
+      const auto reqs = make_batch_reqs(b, tc.temp, tc.top_k, tc.top_p);
+      const auto [on_toks, on_st] =
+          run_engine_batch(b, reqs, /*disable_chain=*/false, "resident");
+      const auto [off_toks, off_st] =
+          run_engine_batch(b, reqs, /*disable_chain=*/true, "resident");
+      require(on_toks == off_toks,
+              "Stage 3 ON vs OFF tokens diverged at B=" +
+                  std::to_string(b) + " T=" + std::to_string(tc.temp));
+      require(on_st.packed_batch_calls > 0U && on_st.spec_rounds > 0U &&
+                  off_st.spec_rounds > 0U,
+              "Stage 3 parity test did not exercise packed spec rounds (packed=" +
+                  std::to_string(on_st.packed_batch_calls) + " on_spec=" +
+                  std::to_string(on_st.spec_rounds) + " off_spec=" +
+                  std::to_string(off_st.spec_rounds) + ")");
+    }
+  }
+
+  // Workspace growth test: B=2 (pb_max_b=4) followed by B=5 (reallocates pb_* -> 8)
+  {
+    const auto reqs_b2 = make_batch_reqs(2, 0.6F, 64U, 0.95F);
+    const auto reqs_b5 = make_batch_reqs(5, 0.6F, 64U, 0.95F);
+
+    unsetenv("OMLX_M5_DISABLE_Q4_S10_PACKED_SPEC_CHAIN");
+    detail::NativeBackend backend(make_df_opts(6, "resident"));
+    backend.bind_owner(std::this_thread::get_id());
+    static_cast<void>(run_on_backend(backend, reqs_b2));
+    const auto on_toks5 = run_on_backend(backend, reqs_b5);
+    StatsReport on_st5{};
+    backend.populate_stats(on_st5);
+    require(on_st5.packed_batch_calls > 0U && on_st5.spec_rounds > 0U,
+            "Stage 3 workspace growth did not execute packed spec rounds");
+
+    const auto [off_toks5, off_st5] =
+        run_engine_batch(5, reqs_b5, /*disable_chain=*/true, "resident");
+    static_cast<void>(off_st5);
+    require(on_toks5 == off_toks5,
+            "Stage 3 workspace growth B=2->B=5 diverged from OFF oracle");
+  }
+
+  // Stage 6C mmap PLE async overlap + #1024 padded-capacity parity check (B=2, B=4, B=3):
+  {
+    struct EnvResetGuard {
+      ~EnvResetGuard() {
+        unsetenv("OMLX_M5_DISABLE_Q4_S10_MMAP_PLE_OVERLAP");
+      }
+    } env_guard;
+
+    for (const int b : {2, 3, 4}) {
+      const auto reqs = make_batch_reqs(b, 0.0F, 1U, 1.0F);
+      unsetenv("OMLX_M5_DISABLE_Q4_S10_MMAP_PLE_OVERLAP");
+      const auto [res_toks, res_st] =
+          run_engine_batch(b, reqs, /*disable_chain=*/false, "resident");
+      const auto [mmap_on_toks, mmap_on_st] =
+          run_engine_batch(b, reqs, /*disable_chain=*/false, "mmap");
+      const auto [mmap_unchained_toks, mmap_unchained_st] =
+          run_engine_batch(b, reqs, /*disable_chain=*/true, "mmap");
+      setenv("OMLX_M5_DISABLE_Q4_S10_MMAP_PLE_OVERLAP", "1", 1);
+      const auto [mmap_off_toks, mmap_off_st] =
+          run_engine_batch(b, reqs, /*disable_chain=*/false, "mmap");
+      unsetenv("OMLX_M5_DISABLE_Q4_S10_MMAP_PLE_OVERLAP");
+
+      static_cast<void>(res_st);
+      static_cast<void>(mmap_unchained_st);
+      require(mmap_on_toks == res_toks &&
+                  mmap_on_toks == mmap_unchained_toks &&
+                  mmap_on_toks == mmap_off_toks,
+              "Stage 6C mmap PLE ON/OFF/resident parity diverged at B=" +
+                  std::to_string(b));
+      require(mmap_on_st.spec_rounds > 0U &&
+                  mmap_on_st.spec_ple_async_chain_rounds > 0U &&
+                  mmap_off_st.spec_ple_async_chain_rounds == 0U,
+              "Stage 6C mmap PLE async chain counters unexpected at B=" +
+                  std::to_string(b) + " on=" +
+                  std::to_string(mmap_on_st.spec_ple_async_chain_rounds) +
+                  " off=" +
+                  std::to_string(mmap_off_st.spec_ple_async_chain_rounds));
+    }
+  }
+
+  // Stage 6D-A lazy secondary slots (1..N-1) parity & UMA-drop check:
+  {
+    struct LazyEnvGuard {
+      ~LazyEnvGuard() { unsetenv("OMLX_M5_DISABLE_Q4_S10_6D_LAZY_SLOTS"); }
+    } env_guard;
+
+    const auto reqs_b1 = make_batch_reqs(1, 0.0F, 1U, 1.0F);
+    const auto reqs_b4_t0 = make_batch_reqs(4, 0.0F, 1U, 1.0F);
+    const auto reqs_b4_t06 = make_batch_reqs(4, 0.6F, 64U, 0.95F);
+
+    setenv("OMLX_M5_DISABLE_Q4_S10_6D_LAZY_SLOTS", "1", 1);
+    std::uint64_t eager_startup_bytes = 0ULL;
+    std::vector<std::vector<std::int32_t>> eager_b1_toks;
+    std::vector<std::vector<std::int32_t>> eager_b4_t0_toks;
+    std::vector<std::vector<std::int32_t>> eager_b4_t06_toks;
+    {
+      detail::NativeBackend eager_backend(make_df_opts(4, "resident"));
+      eager_backend.bind_owner(std::this_thread::get_id());
+      eager_startup_bytes = eager_backend.resident_memory_bytes();
+      eager_b1_toks = run_on_backend(eager_backend, reqs_b1);
+      eager_b4_t0_toks = run_on_backend(eager_backend, reqs_b4_t0);
+    }
+    {
+      detail::NativeBackend eager_t06(make_df_opts(4, "resident"));
+      eager_t06.bind_owner(std::this_thread::get_id());
+      static_cast<void>(run_on_backend(eager_t06, reqs_b1));
+      eager_b4_t06_toks = run_on_backend(eager_t06, reqs_b4_t06);
+    }
+
+    unsetenv("OMLX_M5_DISABLE_Q4_S10_6D_LAZY_SLOTS");
+    {
+      detail::NativeBackend lazy_backend(make_df_opts(4, "resident"));
+      lazy_backend.bind_owner(std::this_thread::get_id());
+      const std::uint64_t lazy_startup_bytes =
+          lazy_backend.resident_memory_bytes();
+      require(lazy_startup_bytes < eager_startup_bytes,
+              "Stage 6D-A lazy startup bytes did not drop below eager (" +
+                  std::to_string(lazy_startup_bytes) + " vs " +
+                  std::to_string(eager_startup_bytes) + ")");
+      const auto lazy_b1_toks = run_on_backend(lazy_backend, reqs_b1);
+      const std::uint64_t lazy_after_b1_bytes =
+          lazy_backend.resident_memory_bytes();
+      require(lazy_b1_toks == eager_b1_toks,
+              "Stage 6D-A B=1 tokens diverged from eager oracle");
+      require(lazy_after_b1_bytes == lazy_startup_bytes,
+              "Stage 6D-A B=1 unexpectedly materialized secondary slots (" +
+                  std::to_string(lazy_startup_bytes) + " -> " +
+                  std::to_string(lazy_after_b1_bytes) + ")");
+      static_cast<void>(lazy_backend.trim_cache(0ULL));
+      static_cast<void>(lazy_backend.clear_hot_cache(true));
+      const auto lazy_b4_t0_toks = run_on_backend(lazy_backend, reqs_b4_t0);
+      const std::uint64_t lazy_after_b4_bytes =
+          lazy_backend.resident_memory_bytes();
+      require(lazy_after_b4_bytes > lazy_after_b1_bytes,
+              "Stage 6D-A B=4 did not materialize secondary slots");
+      require(lazy_b4_t0_toks == eager_b4_t0_toks,
+              "Stage 6D-A B=1->B=4 T=0.0 tokens diverged from eager oracle");
+    }
+    {
+      detail::NativeBackend lazy_t06(make_df_opts(4, "resident"));
+      lazy_t06.bind_owner(std::this_thread::get_id());
+      static_cast<void>(run_on_backend(lazy_t06, reqs_b1));
+      const auto lazy_b4_t06_toks = run_on_backend(lazy_t06, reqs_b4_t06);
+      require(lazy_b4_t06_toks == eager_b4_t06_toks,
+              "Stage 6D-A B=1->B=4 T=0.6 tokens diverged from eager oracle");
+    }
+  }
+}
+
+void test_stage6d_b_tiered_index_scores(
+    const std::filesystem::path &fixture_dir,
+    const std::filesystem::path &libraries) {
+  struct EnvGuard {
+    ~EnvGuard() { unsetenv("OMLX_M5_DISABLE_Q4_S10_6D_LAZY_INDEX_SCORES"); }
+  } guard;
+
+  constexpr std::uint32_t kMaxCtx = 32768U;
+  auto ctx = MetalContext::create();
+  auto artifact = ArtifactModel::open(fixture_dir / "model.miv", true);
+  auto cfg = load_qwen_model_config(fixture_dir / "source/config.json");
+  reconcile_qwen_config_with_artifact(cfg, artifact);
+  auto catalog = build_qwen_layer_catalog(artifact, cfg, kMaxCtx);
+  auto plan =
+      plan_model_materialization(artifact, ctx, {.ple_residency = "resident"});
+  auto weights = materialize_model(artifact, std::move(plan), ctx);
+
+  auto find_buf_bytes = [](const QwenForwardMemoryPlan &mp,
+                           std::string_view name) -> std::uint64_t {
+    for (const auto &b : mp.buffers) {
+      if (b.name == name) {
+        return b.bytes;
+      }
+    }
+    return 0ULL;
+  };
+
+  auto run_cross_boundary = [&](QwenForward &prog, bool check_mid_tier,
+                                std::uint64_t lazy_init_b,
+                                std::uint64_t eager_b) {
+    prog.reset();
+    const std::uint32_t chunk_sz =
+        (detail::resolve_silicon_tuning(ctx).gpu_cores >= 32U) ? 4096U : 1024U;
+    std::vector<std::uint32_t> chunk(chunk_sz);
+    for (std::uint32_t base = 0U; base < 16384U; base += chunk_sz) {
+      for (std::uint32_t i = 0U; i < chunk_sz; ++i) {
+        chunk[i] = std::uint32_t(((base + i) * 17U + 3U) % 110U) + 8U;
+      }
+      static_cast<void>(prog.run_trunk(chunk, true));
+    }
+    if (check_mid_tier) {
+      require(find_buf_bytes(prog.memory_plan(), "index_scores") == lazy_init_b,
+              "Stage 6D-B index_scores grew prematurely at <= 16384");
+    }
+    std::vector<std::uint32_t> tail(128U);
+    for (std::uint32_t i = 0U; i < 128U; ++i) {
+      tail[i] = std::uint32_t((i * 29U + 11U) % 110U) + 8U;
+    }
+    const GpuSamplingOptions samp{
+        .temperature = 0.0F,
+        .top_k = 1U,
+        .top_p = 1.0F,
+        .seed = 19ULL,
+        .contract = SamplingContract::PositionCoupledV1,
+    };
+    const auto r_tail = prog.run(tail, samp, false, true);
+    if (check_mid_tier) {
+      require(find_buf_bytes(prog.memory_plan(), "index_scores") == eager_b,
+              "Stage 6D-B index_scores did not grow at > 16384");
+    }
+    std::vector<std::uint32_t> out{r_tail.token};
+    for (int s = 0; s < 4; ++s) {
+      const std::array<std::uint32_t, 1> nxt{out.back()};
+      out.push_back(prog.run(nxt, samp, false, true).token);
+    }
+    const auto tail_logits = prog.read_last_logits_bf16();
+    for (std::size_t i = 0; i < tail_logits.size(); ++i) {
+      out.push_back(
+          std::uint32_t(std::to_integer<std::uint8_t>(tail_logits[i])));
+    }
+    const std::array<std::uint32_t, 4> ver_toks{
+        out[0], out[0] + 1U, out[0] + 2U, out[0] + 3U};
+    const auto vres = prog.verify(ver_toks, samp, /*inspect_tensors=*/true);
+    require(vres.logits.size() == 4ULL * std::size_t(cfg.vocab_size),
+            "Stage 6D-B verify(T=4) logits size mismatch");
+    prog.abort_verify();
+    out.push_back(vres.token);
+    for (const float lv : vres.logits) {
+      std::uint32_t bits = 0U;
+      std::memcpy(&bits, &lv, 4);
+      out.push_back(bits);
+    }
+    return out;
+  };
+
+  setenv("OMLX_M5_DISABLE_Q4_S10_6D_LAZY_INDEX_SCORES", "1", 1);
+  std::uint64_t eager_bytes = 0ULL;
+  std::vector<std::uint32_t> eager_out;
+  {
+    QwenForward eager(ctx, weights, catalog, cfg, kMaxCtx, libraries, {}, false,
+                      true, std::nullopt, true, true, std::nullopt,
+                      LinearNumericPolicy::RowExactPortableV1,
+                      SamplingContract::PositionCoupledV1,
+                      AttentionNumericPolicy::RowExactV1, false);
+    eager_bytes = find_buf_bytes(eager.memory_plan(), "index_scores");
+    require(eager_bytes > 0ULL, "Stage 6D-B missing eager index_scores");
+    eager_out = run_cross_boundary(eager, false, eager_bytes, eager_bytes);
+  }
+
+  unsetenv("OMLX_M5_DISABLE_Q4_S10_6D_LAZY_INDEX_SCORES");
+  {
+    QwenForward lazy(ctx, weights, catalog, cfg, kMaxCtx, libraries, {}, false,
+                     true, std::nullopt, true, true, std::nullopt,
+                     LinearNumericPolicy::RowExactPortableV1,
+                     SamplingContract::PositionCoupledV1,
+                     AttentionNumericPolicy::RowExactV1, false);
+    const std::uint64_t lazy_init_bytes =
+        find_buf_bytes(lazy.memory_plan(), "index_scores");
+    require(lazy_init_bytes > 0ULL && lazy_init_bytes < eager_bytes,
+            "Stage 6D-B lazy index_scores did not start below eager (" +
+                std::to_string(lazy_init_bytes) + " vs " +
+                std::to_string(eager_bytes) + ")");
+    const auto lazy_out =
+        run_cross_boundary(lazy, true, lazy_init_bytes, eager_bytes);
+    require(lazy_out == eager_out,
+            "Stage 6D-B cross-boundary outputs diverged from eager oracle");
+  }
+}
+
+void test_stage6d_c_trim_checkpoint_feature_history(
+    const std::filesystem::path &fixture_dir,
+    const std::filesystem::path &libraries) {
+  const auto dflash_dir = fixture_dir / "dflash2";
+  if (!std::filesystem::is_directory(dflash_dir))
+    return;
+
+  struct EnvGuard {
+    ~EnvGuard() { unsetenv("OMLX_M5_DISABLE_Q4_S10_6D_TRIM_CKPT_FH"); }
+  } guard;
+
+  // 1. Direct QwenForward UMA checkpoint/restore/cross-slot parity with
+  //    feature_ring_rows=64 (< max_context=512), covering pos=24 (<64) and
+  //    wrap-around pos=96 (>64) vs OMLX_M5_DISABLE_Q4_S10_6D_TRIM_CKPT_FH=1.
+  {
+    auto ctx = MetalContext::create();
+    auto art = ArtifactModel::open(fixture_dir / "model.miv", true);
+    auto cfg = load_qwen_model_config(fixture_dir / "source/config.json");
+    reconcile_qwen_config_with_artifact(cfg, art);
+    auto df_art = ArtifactModel::open(dflash_dir / "model.miv", true);
+    auto df_cfg = load_dflash2_model_config(dflash_dir / "config.json");
+    constexpr std::uint32_t kCtx = 512U;
+    constexpr std::uint32_t kTrimRing = 64U;
+    auto catalog = build_qwen_layer_catalog(art, cfg, kCtx);
+    auto weights = materialize_model(
+        art,
+        plan_model_materialization(art, ctx, {.ple_residency = "resident"}),
+        ctx);
+
+    QwenPrefillOptions pf_opts{};
+    pf_opts.feature_ring_rows = kTrimRing;
+
+    const GpuSamplingOptions samp{
+        .temperature = 0.0F,
+        .top_k = 1U,
+        .top_p = 1.0F,
+        .seed = 31ULL,
+        .contract = SamplingContract::PositionCoupledV1,
+    };
+
+    auto run_uma_ckpt_test = [&](bool disable_trim) {
+      if (disable_trim)
+        setenv("OMLX_M5_DISABLE_Q4_S10_6D_TRIM_CKPT_FH", "1", 1);
+      else
+        unsetenv("OMLX_M5_DISABLE_Q4_S10_6D_TRIM_CKPT_FH");
+
+      QwenForward pri(
+          ctx, weights, catalog, cfg, kCtx, libraries, df_cfg.target_layer_ids,
+          false, true, std::nullopt, true, true, std::nullopt,
+          LinearNumericPolicy::RowExactPortableV1,
+          SamplingContract::PositionCoupledV1, AttentionNumericPolicy::RowExactV1,
+          false, "bf16", nullptr, false, 64U, nullptr, nullptr, pf_opts);
+      QwenForward sec(
+          ctx, weights, catalog, cfg, kCtx, libraries, df_cfg.target_layer_ids,
+          false, true, std::nullopt, true, true, std::nullopt,
+          LinearNumericPolicy::RowExactPortableV1,
+          SamplingContract::PositionCoupledV1, AttentionNumericPolicy::RowExactV1,
+          false, "bf16", &pri, false, 0U, nullptr, nullptr, pf_opts);
+
+      const std::uint32_t expected_ring = disable_trim ? kCtx : kTrimRing;
+      require(pri.feature_ring_rows() == expected_ring &&
+                  sec.feature_ring_rows() == expected_ring,
+              "Stage 6D-C unexpected feature_ring_rows()");
+
+      std::vector<std::uint32_t> p_short(24U);
+      for (std::size_t i = 0; i < p_short.size(); ++i)
+        p_short[i] = std::uint32_t((i * 13U + 7U) % 110U) + 8U;
+      static_cast<void>(pri.run(p_short, samp, false, true));
+      auto ckpt_short = pri.checkpoint_uma();
+      const std::uint64_t per_row_b =
+          std::uint64_t(df_cfg.target_layer_ids.size()) *
+          std::uint64_t(cfg.hidden_size) * 2ULL;
+      require(ckpt_short.feature_bytes == 24ULL * per_row_b,
+              "Stage 6D-C short checkpoint feature_bytes mismatch");
+      pri.release_uma(ckpt_short);
+
+      pri.reset();
+      std::vector<std::uint32_t> p_wrap(96U);
+      for (std::size_t i = 0; i < p_wrap.size(); ++i)
+        p_wrap[i] = std::uint32_t((i * 19U + 5U) % 110U) + 8U;
+      const auto r_pre = pri.run(p_wrap, samp, false, true);
+      auto ckpt_wrap = pri.checkpoint_uma();
+      require(ckpt_wrap.feature_bytes ==
+                  std::uint64_t(disable_trim ? 96U : kTrimRing) * per_row_b,
+              "Stage 6D-C wrap checkpoint feature_bytes mismatch");
+
+      std::vector<std::uint32_t> out{r_pre.token};
+      // Same-slot restore + 6 decode tokens:
+      pri.reset();
+      pri.restore_uma(ckpt_wrap, /*mark_pinned=*/false);
+      std::uint32_t cur = r_pre.token;
+      for (int s = 0; s < 6; ++s) {
+        const std::array<std::uint32_t, 1> one{cur};
+        cur = pri.run(one, samp, false, true).token;
+        out.push_back(cur);
+      }
+      // Cross-slot restore into secondary slot + 6 decode tokens:
+      sec.reset();
+      sec.restore_shared_uma(ckpt_wrap, &pri, /*mark_pinned=*/false);
+      cur = r_pre.token;
+      for (int s = 0; s < 6; ++s) {
+        const std::array<std::uint32_t, 1> one{cur};
+        cur = sec.run(one, samp, false, true).token;
+        out.push_back(cur);
+      }
+      const std::uint64_t feat_b = ckpt_wrap.feature_bytes;
+      pri.release_uma(ckpt_wrap);
+      return std::pair{out, feat_b};
+    };
+
+    const auto [on_out, on_feat_b] = run_uma_ckpt_test(/*disable_trim=*/false);
+    const auto [off_out, off_feat_b] = run_uma_ckpt_test(/*disable_trim=*/true);
+    require(on_feat_b < off_feat_b,
+            "Stage 6D-C trimmed checkpoint feature_bytes did not shrink");
+    require(on_out == off_out,
+            "Stage 6D-C wrap-around checkpoint restore diverged from oracle");
+  }
+
+  // 2. End-to-end NativeBackend 2-turn DFlash2 prefix-cache hit/restore parity
+  //    at T=0.0 and T=0.6 ON vs OMLX_M5_DISABLE_Q4_S10_6D_TRIM_CKPT_FH=1.
+  for (const float temp : {0.0F, 0.6F}) {
+    auto run_two_turn = [&](bool disable_trim) {
+      if (disable_trim)
+        setenv("OMLX_M5_DISABLE_Q4_S10_6D_TRIM_CKPT_FH", "1", 1);
+      else
+        unsetenv("OMLX_M5_DISABLE_Q4_S10_6D_TRIM_CKPT_FH");
+
+      auto opts = make_options(fixture_dir, libraries, 2, /*use_mtp=*/false,
+                               "resident");
+      opts.max_context = 1024;
+      opts.speculative.backend = SpeculativeBackend::dflash2;
+      opts.speculative.draft_tokens = 4;
+      opts.draft_dir = dflash_dir.string();
+      opts.path_overrides["spec_search"] = "off";
+      opts.path_overrides["prefix_cache_bytes"] = "67108864";
+      detail::NativeBackend backend(opts);
+      backend.bind_owner(std::this_thread::get_id());
+
+      auto run_one = [&](const SubmitRequest &req) {
+        std::vector<std::int32_t> toks;
+        auto cancel = std::make_shared<std::atomic<bool>>(false);
+        auto task = backend.start(
+            req, cancel, [&](std::vector<std::int32_t> chunk) {
+              toks.insert(toks.end(), chunk.begin(), chunk.end());
+            });
+        std::optional<detail::ExecutionResult> res;
+        for (int iter = 0; iter < 512; ++iter) {
+          std::vector<detail::BackendTask *> act{task.get()};
+          auto outs = backend.advance_batch(act);
+          if (outs.at(0).has_value()) {
+            res = outs.at(0);
+            break;
+          }
+        }
+        require(res.has_value() && res->kind == EventKind::finished,
+                "Stage 6D-C 2-turn request failed");
+        return toks;
+      };
+
+      SubmitRequest t1 = make_request(701U, 96U, 16);
+      t1.session_id = "s6dc";
+      t1.prompt_lookup = PromptLookupMode::Off;
+      t1.sampling.temperature = temp;
+      t1.sampling.top_k = temp > 0.0F ? 64U : 1U;
+      t1.sampling.top_p = temp > 0.0F ? 0.95F : 1.0F;
+      t1.sampling.auto_generated_seed = true;
+
+      SubmitRequest t2 = t1;
+      for (int j = 0; j < 12; ++j)
+        t2.prompt_tokens.push_back(std::int32_t((j * 23 + 9) % 110 + 8));
+
+      auto o1 = run_one(t1);
+      auto o2 = run_one(t2);
+      StatsReport st{};
+      backend.populate_stats(st);
+      require(st.prefix_hits >= 1U && st.prefix_restored_tokens >= 96U,
+              "Stage 6D-C 2-turn test did not hit prefix cache");
+      return std::pair{std::move(o1), std::move(o2)};
+    };
+
+    const auto on_res = run_two_turn(/*disable_trim=*/false);
+    const auto off_res = run_two_turn(/*disable_trim=*/true);
+    require(on_res == off_res,
+            "Stage 6D-C NativeBackend 2-turn DFlash2 prefix parity diverged");
+  }
+}
+
+void test_stage6d_d_dynamic_kv_slab_growth(
+    const std::filesystem::path &fixture_dir,
+    const std::filesystem::path &libraries) {
+  const auto dflash_dir = fixture_dir / "dflash2";
+  if (!std::filesystem::is_directory(dflash_dir))
+    return;
+
+  struct EnvGuard {
+    ~EnvGuard() { unsetenv("OMLX_M5_DISABLE_Q4_S10_6D_DYNAMIC_KV_SLAB"); }
+  } guard;
+
+  // 1. Direct QwenForward primary + shared secondary multi-step growth
+  //    (17 -> 34 -> 68 physical pages) with retained checkpoints, GPU Blit,
+  //    cross-slot CoW restore, and bit-exact parity vs eager oracle (=1).
+  {
+    auto ctx = MetalContext::create();
+    auto art = ArtifactModel::open(fixture_dir / "model.miv", true);
+    auto cfg = load_qwen_model_config(fixture_dir / "source/config.json");
+    reconcile_qwen_config_with_artifact(cfg, art);
+    auto df_cfg = load_dflash2_model_config(dflash_dir / "config.json");
+    constexpr std::uint32_t kCtx = 1024U;
+    constexpr std::uint32_t kInitPages = 17U; // logical_kv_pages(16) + 1
+    constexpr std::uint32_t kMaxPages = 136U;
+    auto catalog = build_qwen_layer_catalog(art, cfg, kCtx);
+    auto weights = materialize_model(
+        art,
+        plan_model_materialization(art, ctx, {.ple_residency = "resident"}),
+        ctx);
+
+    const GpuSamplingOptions samp{
+        .temperature = 0.0F,
+        .top_k = 1U,
+        .top_p = 1.0F,
+        .seed = 47ULL,
+        .contract = SamplingContract::PositionCoupledV1,
+    };
+
+    auto make_tokens = [](std::uint32_t salt, std::size_t n) {
+      std::vector<std::uint32_t> toks(n);
+      for (std::size_t i = 0; i < n; ++i)
+        toks[i] = std::uint32_t((i * 29U + salt * 13U + 7U) % 110U) + 8U;
+      return toks;
+    };
+
+    auto run_slab_test = [&](bool disable_dyn) {
+      if (disable_dyn)
+        setenv("OMLX_M5_DISABLE_Q4_S10_6D_DYNAMIC_KV_SLAB", "1", 1);
+      else
+        unsetenv("OMLX_M5_DISABLE_Q4_S10_6D_DYNAMIC_KV_SLAB");
+
+      QwenPrefillOptions pf_opts{};
+      pf_opts.max_kv_pool_pages = disable_dyn ? 0U : kMaxPages;
+      const std::uint32_t start_pages = disable_dyn ? kMaxPages : kInitPages;
+
+      QwenForward pri(
+          ctx, weights, catalog, cfg, kCtx, libraries, df_cfg.target_layer_ids,
+          false, true, std::nullopt, true, true, std::nullopt,
+          LinearNumericPolicy::RowExactPortableV1,
+          SamplingContract::PositionCoupledV1, AttentionNumericPolicy::RowExactV1,
+          false, "bf16", nullptr, false, start_pages, nullptr, nullptr, pf_opts);
+      QwenForward sec(
+          ctx, weights, catalog, cfg, kCtx, libraries, df_cfg.target_layer_ids,
+          false, true, std::nullopt, true, true, std::nullopt,
+          LinearNumericPolicy::RowExactPortableV1,
+          SamplingContract::PositionCoupledV1, AttentionNumericPolicy::RowExactV1,
+          false, "bf16", &pri, false, 0U, nullptr, nullptr, pf_opts);
+
+      require(pri.kv_physical_pool_pages() == start_pages &&
+                  sec.kv_physical_pool_pages() == start_pages,
+              "Stage 6D-D initial physical pages mismatch");
+      require(pri.can_grow_kv_pool() == !disable_dyn,
+              "Stage 6D-D can_grow_kv_pool() mismatch");
+
+      // Retain 2 checkpoints of 5 pages each (10 pages pinned -> 7 free < 10).
+      auto run_chunked = [&](QwenForward &prog, std::span<const std::uint32_t> p) {
+        QwenForwardResult res{};
+        for (std::size_t off = 0; off < p.size(); off += 128U) {
+          const std::size_t n = std::min<std::size_t>(128U, p.size() - off);
+          res = prog.run(p.subspan(off, n), samp, false, true);
+        }
+        return res;
+      };
+
+      const auto p1 = make_tokens(1U, 300U); // 5 pages
+      const auto r1 = run_chunked(pri, p1);
+      auto ckpt1 = pri.checkpoint_uma();
+      pri.reset();
+
+      const auto p2 = make_tokens(2U, 300U); // 5 pages (10 used)
+      static_cast<void>(run_chunked(pri, p2));
+      auto ckpt2 = pri.checkpoint_uma();
+      pri.reset();
+
+      // 520 tokens = 9 pages -> triggers first growth 17 -> 34.
+      if (!disable_dyn && pri.kv_page_pool()->free_pages() < 9U) {
+        require(pri.grow_kv_pool_for_free_pages(10U),
+                "Stage 6D-D first growth 17 -> 34 failed");
+        require(pri.kv_physical_pool_pages() == 34U &&
+                    sec.kv_physical_pool_pages() == 34U,
+                "Stage 6D-D expected 34 pages after first growth");
+      }
+      const auto p3 = make_tokens(3U, 520U); // 9 pages (19 used)
+      static_cast<void>(run_chunked(pri, p3));
+      auto ckpt3 = pri.checkpoint_uma();
+      pri.reset();
+
+      // 384 tokens on secondary + 600 tokens on primary -> triggers second growth
+      // 34 -> 68.
+      const auto p4 = make_tokens(4U, 384U); // 6 pages (25 used)
+      if (!disable_dyn && sec.kv_page_pool()->free_pages() < 6U) {
+        require(sec.grow_kv_pool_for_free_pages(8U),
+                "Stage 6D-D pre-sec growth failed");
+      }
+      static_cast<void>(run_chunked(sec, p4));
+      auto ckpt4 = sec.checkpoint_uma();
+      sec.reset();
+
+      if (!disable_dyn && pri.kv_page_pool()->free_pages() < 11U) {
+        require(pri.grow_kv_pool_for_free_pages(12U),
+                "Stage 6D-D second growth 34 -> 68 failed");
+        require(pri.kv_physical_pool_pages() == 68U &&
+                    sec.kv_physical_pool_pages() == 68U,
+                "Stage 6D-D expected 68 pages after second growth");
+      }
+      const auto p5 = make_tokens(5U, 700U); // 11 pages
+      const auto r5 = run_chunked(pri, p5);
+
+      std::vector<std::uint32_t> out{r1.token, r5.token};
+      // Restore ckpt1 across primary & secondary (with partial-page CoW tail)
+      // after two growths and decode 6 tokens on both slots.
+      pri.reset();
+      pri.restore_uma(ckpt1, /*mark_pinned=*/false);
+      std::uint32_t cur = r1.token;
+      for (int s = 0; s < 6; ++s) {
+        const std::array<std::uint32_t, 1> one{cur};
+        cur = pri.run(one, samp, false, true).token;
+        out.push_back(cur);
+      }
+
+      sec.reset();
+      sec.restore_shared_uma(ckpt1, &pri, /*mark_pinned=*/false);
+      cur = r1.token;
+      for (int s = 0; s < 6; ++s) {
+        const std::array<std::uint32_t, 1> one{cur};
+        cur = sec.run(one, samp, false, true).token;
+        out.push_back(cur);
+      }
+      const auto last_logits = sec.read_last_logits_bf16();
+
+      pri.release_uma(ckpt1);
+      pri.release_uma(ckpt2);
+      pri.release_uma(ckpt3);
+      sec.release_uma(ckpt4);
+      return std::pair{std::move(out), last_logits};
+    };
+
+    const auto on_res = run_slab_test(/*disable_dyn=*/false);
+    const auto off_res = run_slab_test(/*disable_dyn=*/true);
+    require(on_res.first == off_res.first,
+            "Stage 6D-D direct QwenForward growth tokens diverged from eager oracle");
+    require(on_res.second == off_res.second,
+            "Stage 6D-D direct QwenForward growth logits diverged from eager oracle");
+  }
+
+  // 2. NativeBackend B=4 concurrent + Prefix Cache pressure test forcing
+  //    scheduler-driven growth (initial=17 -> 34+) vs =1 oracle.
+  {
+    auto run_concurrent_growth = [&](bool disable_dyn) {
+      if (disable_dyn)
+        setenv("OMLX_M5_DISABLE_Q4_S10_6D_DYNAMIC_KV_SLAB", "1", 1);
+      else
+        unsetenv("OMLX_M5_DISABLE_Q4_S10_6D_DYNAMIC_KV_SLAB");
+
+      auto opts = make_options(fixture_dir, libraries, 4, /*use_mtp=*/false,
+                               "resident");
+      opts.max_context = 1024;
+      opts.speculative.backend = SpeculativeBackend::dflash2;
+      opts.speculative.draft_tokens = 4;
+      opts.draft_dir = dflash_dir.string();
+      opts.path_overrides["spec_search"] = "off";
+      opts.path_overrides["prefix_cache_bytes"] = "67108864";
+      detail::NativeBackend backend(opts);
+      backend.bind_owner(std::this_thread::get_id());
+
+      auto run_batch = [&](const std::vector<SubmitRequest> &reqs) {
+        const std::size_t n = reqs.size();
+        std::vector<std::vector<std::int32_t>> outputs(n);
+        std::vector<std::unique_ptr<detail::BackendTask>> tasks(n);
+        std::vector<bool> done(n, false);
+        for (std::size_t i = 0; i < n; ++i) {
+          auto cancel = std::make_shared<std::atomic<bool>>(false);
+          tasks[i] = backend.start(
+              reqs[i], cancel, [&, i](std::vector<std::int32_t> toks) {
+                outputs[i].insert(outputs[i].end(), toks.begin(), toks.end());
+              });
+        }
+        for (int iter = 0; iter < 512; ++iter) {
+          std::vector<detail::BackendTask *> active;
+          std::vector<std::size_t> active_idx;
+          for (std::size_t i = 0; i < n; ++i) {
+            if (!done[i]) {
+              active.push_back(tasks[i].get());
+              active_idx.push_back(i);
+            }
+          }
+          if (active.empty())
+            break;
+          auto outs = backend.advance_batch(active);
+          for (std::size_t k = 0; k < outs.size(); ++k) {
+            if (outs[k].has_value()) {
+              require(outs[k]->kind == EventKind::finished,
+                      "Stage 6D-D NativeBackend task failed: " +
+                          outs[k]->error);
+              done[active_idx[k]] = true;
+              tasks[active_idx[k]].reset();
+            }
+          }
+        }
+        for (std::size_t i = 0; i < n; ++i) {
+          require(done[i], "Stage 6D-D NativeBackend task timed out");
+        }
+        return outputs;
+      };
+
+      // Round 1: B=4 distinct 320-token prompts (6 pages/slot -> 24 pages > 17)
+      // plus Round 2: prefix reuse + new 320-token tails.
+      std::vector<SubmitRequest> round1;
+      for (int i = 0; i < 4; ++i) {
+        SubmitRequest r = make_request(1200U + std::uint32_t(i), 320U, 16);
+        r.prompt_lookup = PromptLookupMode::Off;
+        r.sampling.temperature = 0.0F;
+        r.sampling.top_k = 1U;
+        r.sampling.top_p = 1.0F;
+        r.sampling.auto_generated_seed = true;
+        round1.push_back(std::move(r));
+      }
+      auto o1 = run_batch(round1);
+
+      std::vector<SubmitRequest> round2;
+      for (int i = 0; i < 4; ++i) {
+        SubmitRequest r = make_request(1200U + std::uint32_t(i), 384U, 16);
+        r.prompt_lookup = PromptLookupMode::Off;
+        r.sampling.temperature = 0.0F;
+        r.sampling.top_k = 1U;
+        r.sampling.top_p = 1.0F;
+        r.sampling.auto_generated_seed = true;
+        round2.push_back(std::move(r));
+      }
+      auto o2 = run_batch(round2);
+      StatsReport st{};
+      backend.populate_stats(st);
+      require(st.spec_rounds > 0U,
+              "Stage 6D-D NativeBackend test did not execute DFlash2 spec rounds");
+      return std::pair{std::move(o1), std::move(o2)};
+    };
+
+    const auto on_res = run_concurrent_growth(/*disable_dyn=*/false);
+    const auto off_res = run_concurrent_growth(/*disable_dyn=*/true);
+    require(on_res == off_res,
+            "Stage 6D-D NativeBackend B=4 dynamic KV growth diverged from =1");
+  }
+}
+
+void test_streaming_slot_expansion_no_slot0_barrier(
+    const std::filesystem::path &fixture_dir,
+    const std::filesystem::path &libraries) {
+  auto opts = make_options(fixture_dir, libraries, 4, /*use_mtp=*/false, "resident");
+  opts.path_overrides.erase("batch_mode");
+  opts.path_overrides["batch_mode"] = "on";
+  unsetenv("OMLX_M5_DISABLE_Q4_S10_6D_LAZY_SLOTS");
+  auto serial_opts = make_options(fixture_dir, libraries, 1, /*use_mtp=*/false, "resident");
+  auto serial = Engine::create(serial_opts);
+
+  std::vector<SubmitRequest> reqs;
+  std::vector<std::vector<std::int32_t>> oracle;
+  for (std::uint32_t i = 0; i < 4U; ++i) {
+    auto r = make_request(5000U + i, 48U + i * 8U, 12);
+    const auto id = serial->submit(r);
+    const auto res = collect(*serial, {id}).at(id);
+    require(res.terminal == EventKind::finished, "serial oracle failed");
+    oracle.push_back(res.tokens);
+    reqs.push_back(std::move(r));
+  }
+  serial.reset();
+
+  auto conc = Engine::create(opts);
+  const auto st0 = conc->stats();
+  require(st0.configured_max_concurrency == 4 && st0.ready_slots == 1,
+          "streaming slot engine must start with single ready slot 0");
+
+  std::vector<std::uint64_t> ids;
+  for (auto &r : reqs) {
+    ids.push_back(conc->submit(r));
+  }
+  const auto res = collect(*conc, ids);
+  for (std::size_t i = 0; i < ids.size(); ++i) {
+    const auto &row = res.at(ids[i]);
+    require(row.terminal == EventKind::finished,
+            "streaming slot request failed: " + row.error);
+    require(row.tokens == oracle[i],
+            "streaming slot output diverged from serial oracle on req " +
+                std::to_string(i));
+  }
+  const auto exp_deadline = std::chrono::steady_clock::now() + 15s;
+  while (std::chrono::steady_clock::now() < exp_deadline) {
+    if (conc->stats().ready_slots >= 2) {
+      break;
+    }
+    std::this_thread::sleep_for(10ms);
+  }
+  const auto st1 = conc->stats();
+  require(st1.ready_slots >= 2 && st1.ready_slots <= 4,
+          "streaming slot burst must progressively materialize secondary slots");
+}
+
+void test_lazy_tree_verify_on_secondary_solo_straggler(
+    const std::filesystem::path &fixture_dir,
+    const std::filesystem::path &libraries) {
+  const auto dflash_dir = fixture_dir / "dflash2";
+  if (!std::filesystem::is_directory(dflash_dir))
+    return;
+
+  auto ctx = MetalContext::create();
+  auto art = ArtifactModel::open(fixture_dir / "model.miv", true);
+  auto cfg = load_qwen_model_config(fixture_dir / "source/config.json");
+  reconcile_qwen_config_with_artifact(cfg, art);
+  auto df_cfg = load_dflash2_model_config(dflash_dir / "config.json");
+  constexpr std::uint32_t kCtx = 1024U;
+  auto catalog = build_qwen_layer_catalog(art, cfg, kCtx);
+  auto weights = materialize_model(
+      art,
+      plan_model_materialization(art, ctx, {.ple_residency = "resident"}),
+      ctx);
+
+  QwenPrefillOptions pri_opts{};
+  pri_opts.defer_tree_verify_init = false;
+  QwenPrefillOptions sec_opts{};
+  sec_opts.defer_tree_verify_init = true;
+
+  QwenForward pri(
+      ctx, weights, catalog, cfg, kCtx, libraries, df_cfg.target_layer_ids,
+      false, true, std::nullopt, true, true, std::nullopt,
+      LinearNumericPolicy::RowExactPortableV1,
+      SamplingContract::PositionCoupledV1, AttentionNumericPolicy::RowExactV1,
+      false, "bf16", nullptr, false, 0U, nullptr, nullptr, pri_opts);
+  QwenForward sec(
+      ctx, weights, catalog, cfg, kCtx, libraries, df_cfg.target_layer_ids,
+      false, true, std::nullopt, true, true, std::nullopt,
+      LinearNumericPolicy::RowExactPortableV1,
+      SamplingContract::PositionCoupledV1, AttentionNumericPolicy::RowExactV1,
+      false, "bf16", &pri, false, 0U, nullptr, nullptr, sec_opts);
+
+  if (pri.tree_verify_eligible()) {
+    require(sec.tree_verify_eligible(),
+            "secondary slot must preserve tree_verify_eligible()");
+    require(!sec.supports_tree_verify(),
+            "secondary slot with defer_tree_verify_init must start without tree verify compiled");
+    sec.ensure_tree_verify_ready();
+    require(sec.supports_tree_verify(),
+            "ensure_tree_verify_ready() must activate tree verify on secondary slot");
+  }
+
+  const GpuSamplingOptions samp{
+      .temperature = 0.0F,
+      .top_k = 1U,
+      .top_p = 1.0F,
+      .seed = 91ULL,
+      .contract = SamplingContract::PositionCoupledV1,
+  };
+  const auto req = make_request(777U, 48U, 1);
+  std::vector<std::uint32_t> prompt(req.prompt_tokens.begin(), req.prompt_tokens.end());
+  auto r_pri = pri.run(prompt, samp, false, true);
+  auto r_sec = sec.run(prompt, samp, false, true);
+  require(r_pri.token == r_sec.token,
+          "secondary slot after lazy tree init diverged from primary");
+}
+
+void test_secondary_slot_build_concurrent_with_dynamic_kv_slab_growth(
+    const std::filesystem::path &fixture_dir,
+    const std::filesystem::path &libraries) {
+  const auto dflash_dir = fixture_dir / "dflash2";
+  if (!std::filesystem::is_directory(dflash_dir))
+    return;
+
+  auto ctx = MetalContext::create();
+  auto art = ArtifactModel::open(fixture_dir / "model.miv", true);
+  auto cfg = load_qwen_model_config(fixture_dir / "source/config.json");
+  reconcile_qwen_config_with_artifact(cfg, art);
+  auto df_cfg = load_dflash2_model_config(dflash_dir / "config.json");
+  constexpr std::uint32_t kCtx = 1024U;
+  constexpr std::uint32_t kInitPages = 17U;
+  constexpr std::uint32_t kMaxPages = 136U;
+  auto catalog = build_qwen_layer_catalog(art, cfg, kCtx);
+  auto weights = materialize_model(
+      art,
+      plan_model_materialization(art, ctx, {.ple_residency = "resident"}),
+      ctx);
+
+  QwenPrefillOptions pf_opts{};
+  pf_opts.max_kv_pool_pages = kMaxPages;
+  pf_opts.defer_tree_verify_init = true;
+
+  QwenForward pri(
+      ctx, weights, catalog, cfg, kCtx, libraries, df_cfg.target_layer_ids,
+      false, true, std::nullopt, true, true, std::nullopt,
+      LinearNumericPolicy::RowExactPortableV1,
+      SamplingContract::PositionCoupledV1, AttentionNumericPolicy::RowExactV1,
+      false, "bf16", nullptr, false, kInitPages, nullptr, nullptr, pf_opts);
+
+  std::atomic<bool> build_done{false};
+  std::exception_ptr build_err;
+  std::vector<std::unique_ptr<QwenForward>> built;
+  built.resize(3);
+  std::thread builder([&] {
+    try {
+      for (std::size_t i = 0; i < 3; ++i) {
+        built[i] = std::make_unique<QwenForward>(
+            ctx, weights, catalog, cfg, kCtx, libraries, df_cfg.target_layer_ids,
+            false, true, std::nullopt, true, true, std::nullopt,
+            LinearNumericPolicy::RowExactPortableV1,
+            SamplingContract::PositionCoupledV1, AttentionNumericPolicy::RowExactV1,
+            false, "bf16", &pri, false, 0U, nullptr, nullptr, pf_opts);
+      }
+    } catch (...) {
+      build_err = std::current_exception();
+    }
+    build_done.store(true, std::memory_order_release);
+  });
+
+  // Trigger dynamic KV slab growth on primary concurrently while secondaries build.
+  const GpuSamplingOptions samp{
+      .temperature = 0.0F,
+      .top_k = 1U,
+      .top_p = 1.0F,
+      .seed = 109ULL,
+      .contract = SamplingContract::PositionCoupledV1,
+  };
+  const auto req = make_request(1234U, 48U, 1);
+  std::vector<std::uint32_t> prompt(req.prompt_tokens.begin(), req.prompt_tokens.end());
+  (void)pri.grow_kv_pool_for_free_pages(34U);
+  (void)pri.grow_kv_pool_for_free_pages(68U);
+  const auto r_pri = pri.run(prompt, samp, false, true);
+
+  builder.join();
+  if (build_err) {
+    std::rethrow_exception(build_err);
+  }
+  for (std::size_t i = 0; i < built.size(); ++i) {
+    require(built[i] != nullptr, "concurrent secondary build returned null");
+    require(built[i]->kv_physical_pool_pages() == pri.kv_physical_pool_pages(),
+            "secondary slot missed concurrent KV slab growth generation");
+    const auto r_sec = built[i]->run(prompt, samp, false, true);
+    require(r_sec.token == r_pri.token,
+            "secondary slot built concurrently with KV growth diverged from primary");
+  }
+}
+
+void test_uma_headroom_brake_and_idle_slot_shrink(
+    const std::filesystem::path &fixture_dir,
+    const std::filesystem::path &libraries) {
+  struct EnvGuard {
+    ~EnvGuard() {
+      unsetenv("OMLX_M5_SLOT_RESERVE_BYTES");
+      unsetenv("OMLX_M5_DISABLE_Q4_S10_6D_LAZY_SLOTS");
+    }
+  } guard;
+
+  unsetenv("OMLX_M5_DISABLE_Q4_S10_6D_LAZY_SLOTS");
+  // Set an absurdly huge reserve so UMA headroom brake deterministically engages.
+  setenv("OMLX_M5_SLOT_RESERVE_BYTES", "1099511627776", 1); // 1 TiB
+
+  auto opts = make_options(fixture_dir, libraries, 4, /*use_mtp=*/false, "resident");
+  opts.uma_arbiter = std::make_shared<UmaMemoryArbiter>(2ULL << 30);
+  auto eng = Engine::create(opts);
+
+  std::vector<std::uint64_t> ids;
+  for (std::uint32_t i = 0; i < 4U; ++i) {
+    ids.push_back(eng->submit(make_request(9000U + i, 32U, 6)));
+  }
+  const auto res = collect(*eng, ids);
+  for (auto id : ids) {
+    require(res.at(id).terminal == EventKind::finished,
+            "queued request under UMA brake must still complete without 503/failure");
+  }
+  const auto st_capped = eng->stats();
+  require(st_capped.slot_memory_capped && st_capped.slot_shortfall_bytes > 0ULL,
+          "tight UMA headroom must engage slot_memory_capped brake");
+  require(st_capped.ready_slots == 1,
+          "braked engine must stay at 1 ready slot");
+
+  // Release artificial pressure and explicitly trigger expand.
+  setenv("OMLX_M5_SLOT_RESERVE_BYTES", "0", 1);
+  const auto exp_rep = eng->expand_slots_to_budget(4);
+  require(!exp_rep.memory_capped,
+          "expand_slots_to_budget after pressure release must clear memory_capped");
+
+  const auto deadline = std::chrono::steady_clock::now() + 30s;
+  while (std::chrono::steady_clock::now() < deadline) {
+    if (eng->stats().ready_slots >= 4) break;
+    std::this_thread::sleep_for(25ms);
+  }
+  const auto st_exp = eng->stats();
+  require(st_exp.ready_slots == 4,
+          "expected ready_slots == 4 after expand_slots_to_budget");
+
+  const auto shrink_rep = eng->shrink_idle_secondary_slots(0);
+  require(shrink_rep.slots_changed == 3 && shrink_rep.ready_slots == 1,
+          "shrink_idle_secondary_slots(0) must release all 3 idle secondary slots");
+  require(eng->stats().ready_slots == 1,
+          "stats().ready_slots must report 1 after shrinking idle secondary slots");
+}
+
 } // namespace
 
 int main(int argc, char **argv) {
   try {
+    if (argc == 4 &&
+        std::string_view(argv[1]) == "--stage3-packed-chain-only") {
+      test_stage3_packed_spec_chain_parity(argv[2], argv[3]);
+      std::cout << "qwen4_concurrency_tests --stage3-packed-chain-only: PASS\n";
+      return 0;
+    }
     require(argc == 3, "expected <qwen4_fixture_dir> <metallib_dir>");
     const std::filesystem::path fixture_dir(argv[1]);
     const std::filesystem::path libraries(argv[2]);
@@ -2865,6 +4210,15 @@ int main(int argc, char **argv) {
     test_qwen4_heterogeneous_mixed_verify_ar_packed_batch(fixture_dir,
                                                           libraries);
     test_dual_inproc_engine_memory_budget(fixture_dir, libraries);
+    test_stage3_packed_spec_chain_parity(fixture_dir, libraries);
+    test_stage6d_b_tiered_index_scores(fixture_dir, libraries);
+    test_stage6d_c_trim_checkpoint_feature_history(fixture_dir, libraries);
+    test_stage6d_d_dynamic_kv_slab_growth(fixture_dir, libraries);
+    test_streaming_slot_expansion_no_slot0_barrier(fixture_dir, libraries);
+    test_lazy_tree_verify_on_secondary_solo_straggler(fixture_dir, libraries);
+    test_secondary_slot_build_concurrent_with_dynamic_kv_slab_growth(
+        fixture_dir, libraries);
+    test_uma_headroom_brake_and_idle_slot_shrink(fixture_dir, libraries);
 
     std::cout << "qwen4_concurrency_tests: PASS\n";
     return 0;

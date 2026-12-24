@@ -7,8 +7,10 @@
 #include <chrono>
 #include <cmath>
 #include <cstdlib>
+#include <cstring>
 #include <filesystem>
 #include <iostream>
+#include <limits>
 #include <map>
 #include <memory>
 #include <stdexcept>
@@ -332,7 +334,7 @@ void exercise_qwen4_packed_mtp(const std::filesystem::path &dir,
   for (std::size_t b = 0; b < 4U; ++b) {
     packed_tgt[b] = std::make_unique<QwenForward>(
         ctx, weights, catalog, cfg, max_ctx, libs,
-        std::span<const std::uint32_t>{}, false, true, false, std::nullopt,
+        std::span<const std::uint32_t>{}, false, true, std::nullopt,
         false, false, std::nullopt, LinearNumericPolicy::RowExactPortableV1,
         SamplingContract::PositionCoupledV1, AttentionNumericPolicy::Legacy,
         false, "bf16", b == 0U ? nullptr : packed_tgt[0].get(), false,
@@ -341,7 +343,7 @@ void exercise_qwen4_packed_mtp(const std::filesystem::path &dir,
         ctx, weights, cfg, max_ctx, packed_tgt[b]->embedding_weight(),
         packed_tgt[b]->head_weight(), packed_tgt[b]->final_norm_weight(),
         packed_tgt[b]->trunk_hidden_buffer(),
-        packed_tgt[b]->normalization_weight_offset(), libs, false,
+        packed_tgt[b]->normalization_weight_offset(), libs,
         LinearNumericPolicy::RowExactPortableV1,
         SamplingContract::PositionCoupledV1, "bf16", &catalog, &weights,
         b == 0U ? nullptr : &packed_tgt[0]->trunk_hidden_buffer(),
@@ -350,14 +352,14 @@ void exercise_qwen4_packed_mtp(const std::filesystem::path &dir,
 
     serial_tgt[b] = std::make_unique<QwenForward>(
         ctx, weights, catalog, cfg, max_ctx, libs,
-        std::span<const std::uint32_t>{}, false, true, false, std::nullopt,
+        std::span<const std::uint32_t>{}, false, true, std::nullopt,
         false, false, std::nullopt, LinearNumericPolicy::RowExactPortableV1,
         SamplingContract::PositionCoupledV1);
     serial_mtp[b] = std::make_unique<MtpForward>(
         ctx, weights, cfg, max_ctx, serial_tgt[b]->embedding_weight(),
         serial_tgt[b]->head_weight(), serial_tgt[b]->final_norm_weight(),
         serial_tgt[b]->trunk_hidden_buffer(),
-        serial_tgt[b]->normalization_weight_offset(), libs, false,
+        serial_tgt[b]->normalization_weight_offset(), libs,
         LinearNumericPolicy::RowExactPortableV1,
         SamplingContract::PositionCoupledV1, "bf16", &catalog, &weights);
   }
@@ -643,7 +645,7 @@ void exercise_qwen4_packed_mtp(const std::filesystem::path &dir,
     for (std::size_t b = 0; b < 2U; ++b) {
       y_ptgt[b] = std::make_unique<QwenForward>(
           ctx, weights, yarn_cat, cfg, yarn_max_ctx, libs,
-          std::span<const std::uint32_t>{}, false, true, false, std::nullopt,
+          std::span<const std::uint32_t>{}, false, true, std::nullopt,
           false, false, std::nullopt, LinearNumericPolicy::RowExactPortableV1,
           SamplingContract::PositionCoupledV1, AttentionNumericPolicy::Legacy,
           false, "bf16", b == 0U ? nullptr : y_ptgt[0].get(), false, 0U,
@@ -652,7 +654,7 @@ void exercise_qwen4_packed_mtp(const std::filesystem::path &dir,
           ctx, weights, cfg, yarn_max_ctx, y_ptgt[b]->embedding_weight(),
           y_ptgt[b]->head_weight(), y_ptgt[b]->final_norm_weight(),
           y_ptgt[b]->trunk_hidden_buffer(),
-          y_ptgt[b]->normalization_weight_offset(), libs, false,
+          y_ptgt[b]->normalization_weight_offset(), libs,
           LinearNumericPolicy::RowExactPortableV1,
           SamplingContract::PositionCoupledV1, "bf16", &yarn_cat, &weights,
           b == 0U ? nullptr : &y_ptgt[0]->trunk_hidden_buffer(), nullptr, 0U,
@@ -660,7 +662,7 @@ void exercise_qwen4_packed_mtp(const std::filesystem::path &dir,
 
       y_stgt[b] = std::make_unique<QwenForward>(
           ctx, weights, yarn_cat, cfg, yarn_max_ctx, libs,
-          std::span<const std::uint32_t>{}, false, true, false, std::nullopt,
+          std::span<const std::uint32_t>{}, false, true, std::nullopt,
           false, false, std::nullopt, LinearNumericPolicy::RowExactPortableV1,
           SamplingContract::PositionCoupledV1, AttentionNumericPolicy::Legacy,
           false, "bf16", nullptr, false, 0U, nullptr, nullptr, yarn_pf);
@@ -668,7 +670,7 @@ void exercise_qwen4_packed_mtp(const std::filesystem::path &dir,
           ctx, weights, cfg, yarn_max_ctx, y_stgt[b]->embedding_weight(),
           y_stgt[b]->head_weight(), y_stgt[b]->final_norm_weight(),
           y_stgt[b]->trunk_hidden_buffer(),
-          y_stgt[b]->normalization_weight_offset(), libs, false,
+          y_stgt[b]->normalization_weight_offset(), libs,
           LinearNumericPolicy::RowExactPortableV1,
           SamplingContract::PositionCoupledV1, "bf16", &yarn_cat, &weights,
           nullptr, nullptr, 0U, std::nullopt, rope_cfg);
@@ -936,20 +938,20 @@ void exercise_wsc_mmap_packed_ple_and_uma_ledger(
     for (std::size_t s = 0; s < 2U; ++s) {
       packed_mmap[s] = std::make_unique<QwenForward>(
           ctx, mmap_weights, catalog, cfg, max_ctx, libs,
-          std::span<const std::uint32_t>{}, false, true, false, std::nullopt,
+          std::span<const std::uint32_t>{}, false, true, std::nullopt,
           false, false, std::nullopt, LinearNumericPolicy::RowExactPortableV1,
           SamplingContract::PositionCoupledV1, AttentionNumericPolicy::Legacy,
           false, "bf16", s == 0U ? nullptr : packed_mmap[0].get(), false,
           s == 0U ? 16U : 0U, nullptr, nullptr, pf_opts);
       serial_mmap[s] = std::make_unique<QwenForward>(
           ctx, mmap_weights, catalog, cfg, max_ctx, libs,
-          std::span<const std::uint32_t>{}, false, true, false, std::nullopt,
+          std::span<const std::uint32_t>{}, false, true, std::nullopt,
           false, false, std::nullopt, LinearNumericPolicy::RowExactPortableV1,
           SamplingContract::PositionCoupledV1, AttentionNumericPolicy::Legacy,
           false, "bf16", nullptr, false, 0U, nullptr, nullptr, pf_opts);
       serial_res[s] = std::make_unique<QwenForward>(
           ctx, res_weights, catalog, cfg, max_ctx, libs,
-          std::span<const std::uint32_t>{}, false, true, false, std::nullopt,
+          std::span<const std::uint32_t>{}, false, true, std::nullopt,
           false, false, std::nullopt, LinearNumericPolicy::RowExactPortableV1,
           SamplingContract::PositionCoupledV1, AttentionNumericPolicy::Legacy,
           false, "bf16", nullptr, false, 0U, nullptr, nullptr, pf_opts);
@@ -1070,7 +1072,8 @@ void exercise_wsc_mmap_packed_ple_and_uma_ledger(
             "mmap post-rollback packed decode BF16 logits diverged from serial");
   }
 
-  // 2. Tier-aligned auto PLE residency policy (resolve_auto_ple_residency & Engine).
+  // 2. Auto PLE residency policy: default SSD offload (mmap + PleRowCache),
+  // plus opt-in HWM resident promotion (OMLX_M5_PLE_AUTO_PROMOTE_RESIDENT=1).
   {
     constexpr std::uint64_t kGiB = 1ULL << 30;
     constexpr std::uint64_t kRealPleBytes = 32000153600ULL; // ~29.80 GiB
@@ -1084,8 +1087,21 @@ void exercise_wsc_mmap_packed_ple_and_uma_ledger(
         .peer_model_count = 0U,
         .high_watermark_ratio = 0.90,
     };
+    unsetenv("OMLX_M5_PLE_AUTO_PROMOTE_RESIDENT");
+    require(!resolve_auto_ple_residency(m5_ultra_b2_256k),
+            "default auto PLE residency must select SSD offload (mmap)");
+
+    struct ScopedAutoPromoteGuard {
+      ScopedAutoPromoteGuard() {
+        setenv("OMLX_M5_PLE_AUTO_PROMOTE_RESIDENT", "1", 1);
+      }
+      ~ScopedAutoPromoteGuard() {
+        unsetenv("OMLX_M5_PLE_AUTO_PROMOTE_RESIDENT");
+      }
+    } auto_promote_guard;
+
     require(resolve_auto_ple_residency(m5_ultra_b2_256k),
-            "256 GiB M5 Ultra B=2 256K single-model must select resident PLE");
+            "opt-in 256 GiB M5 Ultra B=2 256K single-model must select resident PLE");
 
     auto m5_ultra_b4_256k = m5_ultra_b2_256k;
     m5_ultra_b4_256k.max_concurrency = 4U;
@@ -1149,9 +1165,15 @@ void exercise_wsc_mmap_packed_ple_and_uma_ledger(
             "128 GiB Flash-Next exceeding 90% headroom must fall back to mmap PLE");
 
     auto ultra_ctx = m5_ultra_b2_256k;
-    ultra_ctx.max_context = 524288U;
-    require(!resolve_auto_ple_residency(ultra_ctx),
-            "max_context > 262144 must fall back to mmap PLE");
+    ultra_ctx.max_context = 1048576U;
+    require(resolve_auto_ple_residency(ultra_ctx),
+            "256 GiB 1M context within 90% HWM must select resident PLE");
+
+    auto ultra_ctx_tight = ultra_ctx;
+    ultra_ctx_tight.available_uma_budget_bytes = 128ULL * kGiB;
+    ultra_ctx_tight.base_model_and_runtime_bytes = 96ULL * kGiB;
+    require(!resolve_auto_ple_residency(ultra_ctx_tight),
+            "1M context exceeding 90% HWM must fall back to mmap PLE");
 
     auto multi_model = m5_ultra_b2_256k;
     multi_model.peer_model_count = 1U;
@@ -1181,40 +1203,59 @@ void exercise_wsc_mmap_packed_ple_and_uma_ledger(
       return opts;
     };
 
-    auto opts_auto_res = make_eng_opts("auto", 2);
-    opts_auto_res.path_overrides["physical_memory_override_bytes"] =
+    auto opts_auto_default = make_eng_opts("auto", 2);
+    opts_auto_default.path_overrides["physical_memory_override_bytes"] =
         std::to_string(256ULL * kGiB);
-    auto eng_auto_res = Engine::create(opts_auto_res);
-    require(eng_auto_res->stats().ple_residency_effective == "resident",
-            "Engine auto residency with 256 GiB override & B=2 must resolve resident");
-    eng_auto_res->shutdown();
+    auto eng_auto_default = Engine::create(opts_auto_default);
+    require(eng_auto_default->stats().ple_residency_effective == "mmap",
+            "Engine default auto residency must resolve to SSD offload (mmap)");
+    eng_auto_default->shutdown();
 
-    auto opts_auto_b8 = make_eng_opts("auto", 8);
-    opts_auto_b8.path_overrides["physical_memory_override_bytes"] =
-        std::to_string(256ULL * kGiB);
-    auto eng_auto_b8 = Engine::create(opts_auto_b8);
-    require(eng_auto_b8->stats().ple_residency_effective == "resident",
-            "Engine auto residency with 256 GiB override & B=8 must resolve resident");
-    eng_auto_b8->shutdown();
+    {
+      struct ScopedAutoPromoteGuard {
+        ScopedAutoPromoteGuard() {
+          setenv("OMLX_M5_PLE_AUTO_PROMOTE_RESIDENT", "1", 1);
+        }
+        ~ScopedAutoPromoteGuard() {
+          unsetenv("OMLX_M5_PLE_AUTO_PROMOTE_RESIDENT");
+        }
+      } eng_promote_guard;
 
-    auto opts_auto_ctx = make_eng_opts("auto", 2);
-    opts_auto_ctx.max_context = 524288U;
-    opts_auto_ctx.rope_scaling_mode = RopeScalingMode::dynamic_yarn;
-    opts_auto_ctx.path_overrides["physical_memory_override_bytes"] =
-        std::to_string(256ULL * kGiB);
-    auto eng_auto_ctx = Engine::create(opts_auto_ctx);
-    require(eng_auto_ctx->stats().ple_residency_effective == "mmap",
-            "Engine auto residency with >256K max_context must fall back to mmap");
-    eng_auto_ctx->shutdown();
+      auto opts_auto_res = make_eng_opts("auto", 2);
+      opts_auto_res.path_overrides["physical_memory_override_bytes"] =
+          std::to_string(256ULL * kGiB);
+      auto eng_auto_res = Engine::create(opts_auto_res);
+      require(eng_auto_res->stats().ple_residency_effective == "resident",
+              "Engine opt-in auto residency with 256 GiB override & B=2 must resolve resident");
+      eng_auto_res->shutdown();
 
-    auto opts_auto_peer = make_eng_opts("auto", 2);
-    opts_auto_peer.path_overrides["physical_memory_override_bytes"] =
-        std::to_string(256ULL * kGiB);
-    opts_auto_peer.path_overrides["peer_model_count"] = "1";
-    auto eng_auto_peer = Engine::create(opts_auto_peer);
-    require(eng_auto_peer->stats().ple_residency_effective == "mmap",
-            "Engine auto residency with peer_model_count=1 must fall back to mmap");
-    eng_auto_peer->shutdown();
+      auto opts_auto_b8 = make_eng_opts("auto", 8);
+      opts_auto_b8.path_overrides["physical_memory_override_bytes"] =
+          std::to_string(256ULL * kGiB);
+      auto eng_auto_b8 = Engine::create(opts_auto_b8);
+      require(eng_auto_b8->stats().ple_residency_effective == "resident",
+              "Engine opt-in auto residency with 256 GiB override & B=8 must resolve resident");
+      eng_auto_b8->shutdown();
+
+      auto opts_auto_ctx = make_eng_opts("auto", 2);
+      opts_auto_ctx.max_context = 524288U;
+      opts_auto_ctx.rope_scaling_mode = RopeScalingMode::dynamic_yarn;
+      opts_auto_ctx.path_overrides["physical_memory_override_bytes"] =
+          std::to_string(256ULL * kGiB);
+      auto eng_auto_ctx = Engine::create(opts_auto_ctx);
+      require(eng_auto_ctx->stats().ple_residency_effective == "resident",
+              "Engine opt-in auto residency with 512K max_context fitting 256 GiB must select resident");
+      eng_auto_ctx->shutdown();
+
+      auto opts_auto_peer = make_eng_opts("auto", 2);
+      opts_auto_peer.path_overrides["physical_memory_override_bytes"] =
+          std::to_string(256ULL * kGiB);
+      opts_auto_peer.path_overrides["peer_model_count"] = "1";
+      auto eng_auto_peer = Engine::create(opts_auto_peer);
+      require(eng_auto_peer->stats().ple_residency_effective == "mmap",
+              "Engine opt-in auto residency with peer_model_count=1 must fall back to mmap");
+      eng_auto_peer->shutdown();
+    }
 
     auto arb_res = std::make_shared<UmaMemoryArbiter>(512ULL << 20, 0.85, 0.75);
     auto opts_res_led = make_eng_opts("resident", 2);
@@ -1235,7 +1276,7 @@ void exercise_wsc_mmap_packed_ple_and_uma_ledger(
     eng_mm->shutdown();
 
     // SharedPinned prefix admission yield under UmaMemoryArbiter ceiling (B=2, kv_accel=off):
-    auto arb_yield = std::make_shared<UmaMemoryArbiter>(512ULL << 20, 0.85, 0.75);
+    auto arb_yield = std::make_shared<UmaMemoryArbiter>(2ULL << 30, 0.85, 0.75);
     auto opts_yield = make_eng_opts("mmap", 2);
     opts_yield.uma_arbiter = arb_yield;
     opts_yield.prefix_cache_nvme_spill = false;
@@ -1243,6 +1284,21 @@ void exercise_wsc_mmap_packed_ple_and_uma_ledger(
     opts_yield.path_overrides["prefix_cache_bytes"] = std::to_string(64ULL << 20);
     opts_yield.path_overrides["pin_prefix_min_tokens"] = "64";
     auto eng_yield = Engine::create(opts_yield);
+
+    // Materialize slot 1 while the arbiter has headroom so the tight-watermark
+    // B=2 wave below exercises the 2-slot packed batch + SharedPinned yield path.
+    (void)eng_yield->expand_slots_to_budget(2U);
+    {
+      const auto slot_deadline = std::chrono::steady_clock::now() + 30s;
+      while (std::chrono::steady_clock::now() < slot_deadline) {
+        if (eng_yield->stats().ready_slots >= 2) {
+          break;
+        }
+        std::this_thread::sleep_for(10ms);
+      }
+      require(eng_yield->stats().ready_slots >= 2,
+              "expected 2 slots ready before B=2 SharedPinned yield wave");
+    }
 
     auto run_sync = [&](std::vector<SubmitRequest> reqs) {
       std::map<std::uint64_t, std::size_t> ids;
@@ -1284,7 +1340,7 @@ void exercise_wsc_mmap_packed_ple_and_uma_ledger(
     const std::uint64_t used_seeded =
         snap_seeded.pinned_bytes + snap_seeded.warm_reclaimable_bytes;
     require(snap_seeded.effective_budget_bytes > used_seeded + 1024ULL,
-            "expected headroom in 512 MiB test arbiter after seeding");
+            "expected headroom in 2 GiB test arbiter after seeding");
 
     // Reserve sibling pinned UMA so remaining budget is just 1 KiB — forcing
     // the next B=2 disjoint prefill wave to breach effective_budget_bytes unless
@@ -1322,9 +1378,1045 @@ void exercise_wsc_mmap_packed_ple_and_uma_ledger(
     eng_yield->shutdown();
   }
 }
+
+void exercise_qwen4_sparse_nvme_restore_exact(const std::filesystem::path &dir,
+                                              const char *libs) {
+  using namespace std::chrono_literals;
+  const auto nvme_dir =
+      std::filesystem::temp_directory_path() /
+      ("omlx_q4_s7a_sparse_" + std::to_string(static_cast<long>(::getpid())));
+  std::filesystem::remove_all(nvme_dir);
+
+  struct EnvGuard {
+    std::string name;
+    bool had = false;
+    std::string old_val;
+    EnvGuard(const char *n, const char *v) : name(n) {
+      if (const char *cur = std::getenv(n); cur != nullptr) {
+        had = true;
+        old_val = cur;
+      }
+      if (v != nullptr) {
+        ::setenv(n, v, 1);
+      } else {
+        ::unsetenv(n);
+      }
+    }
+    ~EnvGuard() {
+      if (had) {
+        ::setenv(name.c_str(), old_val.c_str(), 1);
+      } else {
+        ::unsetenv(name.c_str());
+      }
+    }
+  };
+  struct DirCleanup {
+    std::filesystem::path p;
+    ~DirCleanup() {
+      std::error_code ec;
+      std::filesystem::remove_all(p, ec);
+    }
+  } cleanup{nvme_dir};
+
+  auto cfg = load_qwen_model_config(dir / "source/config.json");
+  const std::uint32_t prompt_len =
+      std::max<std::uint32_t>(std::uint32_t(cfg.indexer_budget) + 256U, 1024U);
+  const std::uint32_t max_ctx =
+      std::max<std::uint32_t>(prompt_len + 128U, 2048U);
+  std::vector<std::int32_t> p1(prompt_len);
+  for (std::size_t i = 0; i < p1.size(); ++i) {
+    p1[i] = static_cast<std::int32_t>((i * 7U + 13U) % 50U + 8U);
+  }
+  std::vector<std::int32_t> p2 = p1;
+  for (int i = 0; i < 4; ++i) {
+    p2.push_back(20 + i);
+  }
+
+  auto make_opts = [&]() {
+    LoadOptions opts;
+    opts.model_dir = (dir / "source").string();
+    opts.max_context = max_ctx;
+    opts.ple_residency = "resident";
+    opts.kv_accel_mode = KvAccelMode::off;
+    opts.prefix_cache_nvme_spill = true;
+    opts.prefix_cache_persist_on_shutdown = true;
+    opts.path_overrides["prefix_cache_bytes"] = std::to_string(64ULL << 20);
+    opts.kvmem_disk_path = nvme_dir.string();
+    opts.kvmem_disk_gb = 0.25;
+    opts.path_overrides["artifact"] = (dir / "model.miv").string();
+    opts.path_overrides["kernel_directory"] = libs;
+    return opts;
+  };
+  auto run_req = [](Engine &eng, const std::vector<std::int32_t> &prompt,
+                    std::int32_t max_new, bool pin_prefix = false) {
+    SubmitRequest req;
+    req.prompt_tokens = prompt;
+    req.max_new_tokens = max_new;
+    req.pin_prefix = pin_prefix;
+    req.stop_token_seqs = {{127}};
+    const auto id = eng.submit(std::move(req));
+    const auto deadline = std::chrono::steady_clock::now() + 20s;
+    std::vector<std::int32_t> out;
+    bool done = false;
+    while (!done && std::chrono::steady_clock::now() < deadline) {
+      for (auto &ev : eng.poll_events(20ms)) {
+        require(ev.request_id == id, "unexpected request_id in sparse test");
+        if (ev.kind == EventKind::failed) {
+          throw std::runtime_error("sparse NVMe test failed: " + ev.error);
+        }
+        if (ev.kind == EventKind::tokens) {
+          out.insert(out.end(), ev.tokens.begin(), ev.tokens.end());
+        } else {
+          done = true;
+        }
+      }
+    }
+    require(done && !out.empty(), "sparse NVMe test request timed out/empty");
+    return out;
+  };
+
+  EnvGuard g_force("OMLX_M5_Q4_S10_SPARSE_NVME_FORCE_FOR_TEST", "1");
+  EnvGuard g_min("OMLX_M5_Q4_S10_SPARSE_NVME_MIN_PAGES", "4");
+
+  {
+    EnvGuard g_dis("OMLX_M5_DISABLE_Q4_S10_SPARSE_NVME_RESTORE", nullptr);
+    auto eng_seed = Engine::create(make_opts());
+    (void)run_req(*eng_seed, p1, 1, /*pin_prefix=*/true);
+    for (int w = 0; w < 100 && eng_seed->stats().kvmem_offloaded_bytes == 0ULL;
+         ++w) {
+      std::this_thread::sleep_for(20ms);
+    }
+    eng_seed->shutdown();
+  }
+
+  std::vector<std::int32_t> tokens_on;
+  {
+    EnvGuard g_dis("OMLX_M5_DISABLE_Q4_S10_SPARSE_NVME_RESTORE", nullptr);
+    auto eng_on = Engine::create(make_opts());
+    tokens_on = run_req(*eng_on, p2, 4);
+    const auto st_on = eng_on->stats();
+    require(st_on.kvmem_session_restores_total >= 1ULL,
+            "sparse ON must restore session from NVMe");
+    require(st_on.kvmem_sparse_kv_bytes_read_total > 0ULL &&
+                st_on.kvmem_sparse_kv_bytes_read_total <
+                    st_on.kvmem_sparse_kv_bytes_full_total,
+            "sparse ON must read strictly fewer KV bytes than full blob");
+    eng_on->shutdown();
+  }
+
+  std::vector<std::int32_t> tokens_off;
+  {
+    EnvGuard g_dis("OMLX_M5_DISABLE_Q4_S10_SPARSE_NVME_RESTORE", "1");
+    auto eng_off = Engine::create(make_opts());
+    tokens_off = run_req(*eng_off, p2, 4);
+    const auto st_off = eng_off->stats();
+    require(st_off.kvmem_session_restores_total >= 1ULL,
+            "sparse OFF must restore v3 session via full read fallback");
+    require(st_off.kvmem_sparse_kv_bytes_read_total == 0ULL,
+            "sparse OFF must not use sparse demand-paged KV reads");
+    eng_off->shutdown();
+  }
+
+  require(tokens_on == tokens_off,
+          "Stage 7A sparse NVMe restore tokens must match OFF 0-bit identically");
+}
+
+void test_stage7b_idle_scratch_release_and_wake(const std::filesystem::path &dir,
+                                                const char *libs) {
+  using namespace std::chrono_literals;
+  struct EnvGuard {
+    const char *key;
+    std::optional<std::string> prev;
+    EnvGuard(const char *k, const char *val) : key(k) {
+      if (const char *old = std::getenv(k)) {
+        prev = std::string(old);
+      }
+      if (val != nullptr) {
+        setenv(k, val, 1);
+      } else {
+        unsetenv(k);
+      }
+    }
+    ~EnvGuard() {
+      if (prev.has_value()) {
+        setenv(key, prev->c_str(), 1);
+      } else {
+        unsetenv(key);
+      }
+    }
+  };
+
+  auto ctx = MetalContext::create();
+  auto artifact = ArtifactModel::open(dir / "model.miv", true);
+  auto cfg = load_qwen_model_config(dir / "source/config.json");
+  reconcile_qwen_config_with_artifact(cfg, artifact);
+  const std::uint32_t max_ctx = 512U;
+  std::vector<std::uint32_t> prompt(96U);
+  for (std::size_t i = 0; i < prompt.size(); ++i) {
+    prompt[i] = static_cast<std::uint32_t>((i * 11U + 5U) % 50U + 8U);
+  }
+  const std::array<std::uint32_t, 1> next_tok{19U};
+  const GpuSamplingOptions samp{.temperature = 0.0F, .top_k = 1U, .top_p = 1.0F};
+
+  // Part 1: Direct QwenForward release_idle_scratch() + transparent wake parity.
+  {
+    EnvGuard g_force("OMLX_M5_Q4_S10_STAGE7B_FORCE_FOR_TEST", "1");
+    EnvGuard g_dis("OMLX_M5_DISABLE_Q4_S10_IDLE_SCRATCH_RELEASE", nullptr);
+    auto catalog = build_qwen_layer_catalog(artifact, cfg, max_ctx);
+    auto plan =
+        plan_model_materialization(artifact, ctx, {.ple_residency = "resident"});
+    auto weights = materialize_model(artifact, std::move(plan), ctx);
+    QwenForward fwd(ctx, weights, catalog, cfg, max_ctx, libs, {}, false, true);
+
+    const std::uint64_t alloc_before_run = ctx.context_allocated_bytes();
+    (void)fwd.run(prompt, samp, false, true);
+    const auto tok_ref = fwd.run(next_tok, samp, false, true).token;
+    const auto logits_ref = fwd.read_last_logits_bf16();
+    const std::uint64_t alloc_active = ctx.context_allocated_bytes();
+    require(alloc_active >= alloc_before_run, "unexpected alloc drop");
+
+    fwd.reset();
+    const std::uint64_t freed =
+        fwd.release_idle_scratch(/*also_hibernate_empty_kv=*/true, 64U);
+    require(fwd.is_scratch_released(), "expected is_scratch_released() == true");
+    require(freed > 0ULL, "expected release_idle_scratch() to free > 0 bytes");
+    const std::uint64_t alloc_released = ctx.context_allocated_bytes();
+    require(alloc_released < alloc_active,
+            "expected context_allocated_bytes() to drop after scratch release");
+
+    // Transparent wake on next run must reproduce exact 0-bit logits & tokens.
+    (void)fwd.run(prompt, samp, false, true);
+    require(!fwd.is_scratch_released(), "expected scratch awake after run()");
+    const auto tok_after = fwd.run(next_tok, samp, false, true).token;
+    const auto logits_after = fwd.read_last_logits_bf16();
+    require(tok_after == tok_ref, "Stage 7B post-wake token mismatch");
+    require(logits_after == logits_ref,
+            "Stage 7B post-wake BF16 logits must be 0-bit identical");
+  }
+
+  // Part 2: Engine 200ms idle timer + warm prefix cache preservation.
+  auto run_engine_req = [](Engine &eng, const std::vector<std::int32_t> &p,
+                           std::int32_t max_new, bool pin = false)
+      -> std::pair<std::vector<std::int32_t>, std::uint64_t> {
+    SubmitRequest req;
+    req.prompt_tokens = p;
+    req.max_new_tokens = max_new;
+    req.pin_prefix = pin;
+    req.stop_token_seqs = {{127}};
+    const auto id = eng.submit(std::move(req));
+    const auto deadline = std::chrono::steady_clock::now() + 20s;
+    std::vector<std::int32_t> out;
+    std::uint64_t cached = 0ULL;
+    bool done = false;
+    while (!done && std::chrono::steady_clock::now() < deadline) {
+      for (auto &ev : eng.poll_events(20ms)) {
+        require(ev.request_id == id, "unexpected request_id in Stage 7B test");
+        if (ev.kind == EventKind::failed) {
+          throw std::runtime_error("Stage 7B engine test failed: " + ev.error);
+        }
+        if (ev.kind == EventKind::tokens) {
+          out.insert(out.end(), ev.tokens.begin(), ev.tokens.end());
+        } else {
+          if (ev.request_stats.has_value()) {
+            cached = ev.request_stats->prefix_restored_tokens;
+          }
+          done = true;
+        }
+      }
+    }
+    require(done && !out.empty(), "Stage 7B engine request timed out/empty");
+    return {std::move(out), cached};
+  };
+
+  auto make_opts = [&]() {
+    LoadOptions opts;
+    opts.model_dir = (dir / "source").string();
+    opts.max_context = 1024U;
+    opts.ple_residency = "resident";
+    opts.kv_accel_mode = KvAccelMode::off;
+    opts.path_overrides["prefix_cache_bytes"] = std::to_string(64ULL << 20);
+    opts.path_overrides["artifact"] = (dir / "model.miv").string();
+    opts.path_overrides["kernel_directory"] = libs;
+    return opts;
+  };
+  std::vector<std::int32_t> ep(128U);
+  for (std::size_t i = 0; i < ep.size(); ++i) {
+    ep[i] = static_cast<std::int32_t>((i * 13U + 7U) % 50U + 8U);
+  }
+  std::vector<std::int32_t> ep2 = ep;
+  ep2.push_back(22);
+  ep2.push_back(23);
+
+  std::vector<std::int32_t> ref_toks;
+  {
+    EnvGuard g_force("OMLX_M5_Q4_S10_STAGE7B_FORCE_FOR_TEST", "1");
+    EnvGuard g_ms("OMLX_M5_Q4_S10_IDLE_SCRATCH_RELEASE_MS", "200");
+    EnvGuard g_dis("OMLX_M5_DISABLE_Q4_S10_IDLE_SCRATCH_RELEASE", "1");
+    auto eng_off = Engine::create(make_opts());
+    (void)run_engine_req(*eng_off, ep, 1, /*pin=*/true);
+    std::this_thread::sleep_for(400ms);
+    auto [toks, _] = run_engine_req(*eng_off, ep2, 4);
+    ref_toks = std::move(toks);
+    eng_off->shutdown();
+  }
+  {
+    EnvGuard g_force("OMLX_M5_Q4_S10_STAGE7B_FORCE_FOR_TEST", "1");
+    EnvGuard g_ms("OMLX_M5_Q4_S10_IDLE_SCRATCH_RELEASE_MS", "200");
+    EnvGuard g_dis("OMLX_M5_DISABLE_Q4_S10_IDLE_SCRATCH_RELEASE", nullptr);
+    auto eng_on = Engine::create(make_opts());
+    (void)run_engine_req(*eng_on, ep, 1, /*pin=*/true);
+    const std::uint64_t mem_peak = eng_on->resident_memory_bytes();
+    std::this_thread::sleep_for(450ms);
+    const std::uint64_t mem_idle = eng_on->resident_memory_bytes();
+    require(mem_idle < mem_peak,
+            "Stage 7B 200ms idle timer must reduce resident_memory_bytes");
+    auto [toks, cached] = run_engine_req(*eng_on, ep2, 4);
+    require(cached > 0ULL,
+            "Stage 7B idle scratch release must preserve warm prefix cache");
+    require(toks == ref_toks,
+            "Stage 7B engine post-idle tokens must match OFF 0-bit identically");
+    eng_on->shutdown();
+  }
+
+  // Part 3: Model gate — non-35B fixture without FORCE_FOR_TEST must NOT release.
+  {
+    EnvGuard g_force("OMLX_M5_Q4_S10_STAGE7B_FORCE_FOR_TEST", nullptr);
+    EnvGuard g_ms("OMLX_M5_Q4_S10_IDLE_SCRATCH_RELEASE_MS", "200");
+    EnvGuard g_dis("OMLX_M5_DISABLE_Q4_S10_IDLE_SCRATCH_RELEASE", nullptr);
+    auto catalog = build_qwen_layer_catalog(artifact, cfg, max_ctx);
+    auto plan =
+        plan_model_materialization(artifact, ctx, {.ple_residency = "resident"});
+    auto weights = materialize_model(artifact, std::move(plan), ctx);
+    QwenForward fwd(ctx, weights, catalog, cfg, max_ctx, libs, {}, false, true);
+    if (!(cfg.hidden_size == 2048 && cfg.num_experts == 256)) {
+      const std::uint64_t freed = fwd.release_idle_scratch(true, 64U);
+      require(freed == 0ULL && !fwd.is_scratch_released(),
+              "Stage 7B model gate must not release scratch on non-35B model");
+    }
+  }
+}
+
+void test_stage7b_mmap_ple_layer0_overlap_parity(
+    const std::filesystem::path &dir, const char *libs) {
+  struct EnvGuard {
+    const char *key;
+    std::optional<std::string> prev;
+    EnvGuard(const char *k, const char *val) : key(k) {
+      if (const char *old = std::getenv(k)) {
+        prev = std::string(old);
+      }
+      if (val != nullptr) {
+        setenv(k, val, 1);
+      } else {
+        unsetenv(k);
+      }
+    }
+    ~EnvGuard() {
+      if (prev.has_value()) {
+        setenv(key, prev->c_str(), 1);
+      } else {
+        unsetenv(key);
+      }
+    }
+  };
+
+  EnvGuard g_force("OMLX_M5_Q4_S10_STAGE7B_FORCE_FOR_TEST", "1");
+  auto ctx = MetalContext::create();
+  auto artifact = ArtifactModel::open(dir / "model.miv", true);
+  auto cfg = load_qwen_model_config(dir / "source/config.json");
+  reconcile_qwen_config_with_artifact(cfg, artifact);
+  const std::uint32_t max_ctx = 512U;
+  auto catalog = build_qwen_layer_catalog(artifact, cfg, max_ctx);
+  auto plan =
+      plan_model_materialization(artifact, ctx, {.ple_residency = "mmap"});
+  auto weights = materialize_model(artifact, std::move(plan), ctx);
+
+  std::vector<std::uint32_t> prompt(160U);
+  for (std::size_t i = 0; i < prompt.size(); ++i) {
+    prompt[i] = static_cast<std::uint32_t>((i * 17U + 3U) % 50U + 8U);
+  }
+  const auto chunk0 = std::span<const std::uint32_t>(prompt).subspan(0, 96);
+  const auto chunk1 = std::span<const std::uint32_t>(prompt).subspan(96, 64);
+  const GpuSamplingOptions samp{.temperature = 0.0F, .top_k = 1U, .top_p = 1.0F};
+
+  std::uint32_t tok_on = 0U;
+  std::vector<std::byte> logits_on;
+  {
+    EnvGuard g_dis("OMLX_M5_DISABLE_Q4_S10_PLE_LAYER0_PREFETCH", nullptr);
+    QwenForward prog_on(ctx, weights, catalog, cfg, max_ctx, libs, {}, false,
+                        true);
+    prog_on.set_next_ple_prefetch_hint(chunk0, chunk1);
+    (void)prog_on.run_trunk(chunk0, true);
+    tok_on = prog_on.run(chunk1, samp, false, true).token;
+    logits_on = prog_on.read_last_logits_bf16();
+    require(prog_on.ple_layer0_overlap_chunks() >= 2ULL,
+            "Stage 7B mmap PLE Layer-0 overlap must engage on both chunks");
+  }
+
+  std::uint32_t tok_off = 0U;
+  std::vector<std::byte> logits_off;
+  {
+    EnvGuard g_dis("OMLX_M5_DISABLE_Q4_S10_PLE_LAYER0_PREFETCH", "1");
+    QwenForward prog_off(ctx, weights, catalog, cfg, max_ctx, libs, {}, false,
+                         true);
+    (void)prog_off.run_trunk(chunk0, true);
+    tok_off = prog_off.run(chunk1, samp, false, true).token;
+    logits_off = prog_off.read_last_logits_bf16();
+    require(prog_off.ple_layer0_overlap_chunks() == 0ULL,
+            "Stage 7B OFF must not use mmap PLE Layer-0 overlap");
+  }
+
+  require(tok_on == tok_off,
+          "Stage 7B mmap PLE Layer-0 overlap token mismatch");
+  require(logits_on == logits_off,
+          "Stage 7B mmap PLE Layer-0 overlap logits must be 0-bit identical");
+}
+
+void bench_stage7c_codec(const char *libs) {
+  auto ctx = MetalContext::create();
+  const std::string lib_key = "bench.s7c.qwen_forward";
+  ctx.register_library(
+      {.key = lib_key,
+       .path = std::filesystem::path(libs) / "omlx_m5_qwen_forward.metallib"});
+  static_cast<void>(ctx.warmup_pipeline(
+      {.key = "bench.copy",
+       .library_key = lib_key,
+       .function_name = "omlx_m5_forward_copy_bytes",
+       .variant = "s7c"}));
+  static_cast<void>(ctx.warmup_pipeline(
+      {.key = "bench.quant",
+       .library_key = lib_key,
+       .function_name = "omlx_m5_forward_gdn_state_quantize_f32_i8",
+       .variant = "s7c"}));
+  static_cast<void>(ctx.warmup_pipeline(
+      {.key = "bench.dequant",
+       .library_key = lib_key,
+       .function_name = "omlx_m5_forward_gdn_state_dequantize_i8_f32",
+       .variant = "s7c"}));
+
+  constexpr std::size_t kLayers = 30U;
+  constexpr std::uint32_t kNumElems = 32U * 128U * 128U; // 524,288 floats = 2 MiB
+  constexpr std::uint64_t kF32Bytes = std::uint64_t(kNumElems) * 4ULL;
+  constexpr std::uint64_t kI8Bytes =
+      std::uint64_t(kNumElems) + (std::uint64_t(kNumElems) / 32ULL) * 2ULL;
+
+  std::vector<MetalBuffer> f32_src, f32_dst, i8_buf;
+  f32_src.reserve(kLayers);
+  f32_dst.reserve(kLayers);
+  i8_buf.reserve(kLayers);
+  std::vector<float> seed(kNumElems);
+  for (std::size_t i = 0; i < seed.size(); ++i) {
+    seed[i] = std::sin(float(i) * 0.0013F) * 0.25F;
+  }
+  for (std::size_t l = 0; l < kLayers; ++l) {
+    auto b_src = ctx.make_buffer(kF32Bytes);
+    b_src.write(std::as_bytes(std::span(seed)));
+    f32_src.push_back(std::move(b_src));
+    f32_dst.push_back(ctx.make_buffer(kF32Bytes));
+    i8_buf.push_back(ctx.make_buffer(kI8Bytes));
+  }
+
+  auto make_params = [&](std::uint32_t val) {
+    auto pt = ctx.make_parameter_table(
+        {.key = "bench.s7c.param." + std::to_string(val),
+         .byte_size = 256,
+         .fields = {{.key = "c", .offset = 0, .size = 4, .alignment = 4}}});
+    std::array<std::uint32_t, 1> w{val};
+    pt.write("c", std::as_bytes(std::span(w)));
+    return pt;
+  };
+  auto params_copy = make_params(static_cast<std::uint32_t>(kF32Bytes));
+  auto params_elem = make_params(kNumElems);
+
+  auto make_plan = [&](const std::string &key, const std::string &pipe,
+                       std::uint64_t grid_w) {
+    MetalCommandPlanDescriptor desc;
+    desc.key = key;
+    desc.icb_qualified = false;
+    for (std::size_t l = 0; l < kLayers; ++l) {
+      MetalDispatchDescriptor d;
+      d.pipeline_key = pipe;
+      d.kind = MetalDispatchKind::threads;
+      d.barrier_before = false;
+      d.grid = {.width = grid_w, .height = 1, .depth = 1};
+      d.threads_per_threadgroup = {.width = 256, .height = 1, .depth = 1};
+      d.resources = {
+          {.argument_index = 0,
+           .resource_slot = static_cast<std::uint32_t>(2 * l),
+           .minimum_bytes = 4},
+          {.argument_index = 1,
+           .resource_slot = static_cast<std::uint32_t>(2 * l + 1),
+           .minimum_bytes = 4},
+      };
+      d.dynamic_arguments = {
+          {.argument_index = 2, .parameter_offset = 0, .minimum_bytes = 4}};
+      desc.dispatches.push_back(std::move(d));
+    }
+    return ctx.prepare_command_plan(std::move(desc));
+  };
+
+  auto plan_copy =
+      make_plan("bench.s7c.plan.copy", "bench.copy", kF32Bytes / 16ULL);
+  auto plan_quant =
+      make_plan("bench.s7c.plan.quant", "bench.quant", kNumElems / 16ULL);
+  auto plan_dequant =
+      make_plan("bench.s7c.plan.dequant", "bench.dequant", kNumElems / 16ULL);
+
+  std::vector<MetalBufferBinding> bind_copy, bind_quant, bind_dequant;
+  for (std::size_t l = 0; l < kLayers; ++l) {
+    const auto s0 = static_cast<std::uint32_t>(2 * l);
+    const auto s1 = static_cast<std::uint32_t>(2 * l + 1);
+    bind_copy.push_back({s0, &f32_src[l], 0});
+    bind_copy.push_back({s1, &f32_dst[l], 0});
+    bind_quant.push_back({s0, &f32_src[l], 0});
+    bind_quant.push_back({s1, &i8_buf[l], 0});
+    bind_dequant.push_back({s0, &i8_buf[l], 0});
+    bind_dequant.push_back({s1, &f32_dst[l], 0});
+  }
+
+  auto measure = [&](const char *label, const MetalCommandPlan &plan,
+                     const std::vector<MetalBufferBinding> &bindings,
+                     const MetalParameterTable &params, double traffic_bytes) {
+    const std::array calls{MetalCommandInvocation{
+        .plan = &plan, .bindings = bindings, .parameters = &params}};
+    for (int w = 0; w < 10; ++w) {
+      static_cast<void>(ctx.execute_batch(calls));
+    }
+    std::vector<double> gpu_ms;
+    gpu_ms.reserve(30);
+    for (int i = 0; i < 30; ++i) {
+      gpu_ms.push_back(ctx.execute_batch(calls).timing.gpu_ms);
+    }
+    std::sort(gpu_ms.begin(), gpu_ms.end());
+    const double med = gpu_ms[gpu_ms.size() / 2];
+    const double gbps = (med > 0.0) ? (traffic_bytes / (med * 1e6)) : 0.0;
+    std::cout << "BENCH_S7C " << label << " median_gpu_ms=" << med
+              << " min_gpu_ms=" << gpu_ms.front()
+              << " max_gpu_ms=" << gpu_ms.back() << " eff_gbps=" << gbps
+              << " layers=" << kLayers << " f32_mib="
+              << (double(kLayers * kF32Bytes) / double(1ULL << 20))
+              << " i8_mib="
+              << (double(kLayers * kI8Bytes) / double(1ULL << 20)) << '\n';
+  };
+
+  const double rw_copy = double(kLayers) * double(kF32Bytes) * 2.0;
+  const double rw_codec = double(kLayers) * double(kF32Bytes + kI8Bytes);
+  measure("copy_f32", plan_copy, bind_copy, params_copy, rw_copy);
+  measure("quant_f32_i8", plan_quant, bind_quant, params_elem, rw_codec);
+  measure("dequant_i8_f32", plan_dequant, bind_dequant, params_elem, rw_codec);
+}
+
+void test_stage7c_cached_states_int8(const std::filesystem::path &dir,
+                                     const char *libs) {
+  using namespace std::chrono_literals;
+  struct EnvGuard {
+    const char *key;
+    std::optional<std::string> prev;
+    EnvGuard(const char *k, const char *val) : key(k) {
+      if (const char *old = std::getenv(k)) {
+        prev = std::string(old);
+      }
+      if (val != nullptr) {
+        setenv(k, val, 1);
+      } else {
+        unsetenv(k);
+      }
+    }
+    ~EnvGuard() {
+      if (prev.has_value()) {
+        setenv(key, prev->c_str(), 1);
+      } else {
+        unsetenv(key);
+      }
+    }
+  };
+  struct DirCleanup {
+    std::filesystem::path p;
+    ~DirCleanup() {
+      std::error_code ec;
+      std::filesystem::remove_all(p, ec);
+    }
+  };
+
+  auto ctx = MetalContext::create();
+
+  // 1. Direct GPU codec accuracy, GPU==CPU 0-bit parity, and edge-case tests.
+  {
+    const std::string lib_key = "test.s7c.qwen_forward";
+    ctx.register_library(
+        {.key = lib_key,
+         .path = std::filesystem::path(libs) / "omlx_m5_qwen_forward.metallib"});
+    static_cast<void>(ctx.warmup_pipeline(
+        {.key = "test.s7c.quant",
+         .library_key = lib_key,
+         .function_name = "omlx_m5_forward_gdn_state_quantize_f32_i8",
+         .variant = "s7c"}));
+    static_cast<void>(ctx.warmup_pipeline(
+        {.key = "test.s7c.dequant",
+         .library_key = lib_key,
+         .function_name = "omlx_m5_forward_gdn_state_dequantize_i8_f32",
+         .variant = "s7c"}));
+
+    constexpr std::uint32_t kN = 1024U; // 32 blocks of 32
+    constexpr std::uint64_t kI8Bytes = kN + (kN / 32U) * 2U;
+    std::vector<float> input(kN, 0.0F);
+    for (std::uint32_t i = 0U; i < 26U * 32U; ++i) {
+      input[i] = std::sin(float(i) * 0.17F) * 3.5F +
+                 std::cos(float(i) * 0.07F) * 0.8F;
+    }
+    // Block 26: all zeros -> scale=0, codes=0
+    // Block 27: subnormal values -> finite 0.0f, no NaN
+    for (std::uint32_t k = 0U; k < 32U; ++k) {
+      input[27U * 32U + k] = (k & 1U) ? -1e-40F : 1e-40F;
+    }
+    // Block 28: contains NaN -> whole block restores as NaN
+    input[28U * 32U + 5U] = std::numeric_limits<float>::quiet_NaN();
+    // Block 29: contains +Inf -> whole block restores as NaN
+    input[29U * 32U + 7U] = std::numeric_limits<float>::infinity();
+    // Block 30: contains -Inf -> whole block restores as NaN
+    input[30U * 32U + 3U] = -std::numeric_limits<float>::infinity();
+    // Block 31: mixed magnitudes
+    for (std::uint32_t k = 0U; k < 32U; ++k) {
+      input[31U * 32U + k] = float(int(k) - 16) * 0.25F;
+    }
+
+    auto src_buf = ctx.make_buffer(kN * 4ULL);
+    auto code_buf = ctx.make_buffer(kI8Bytes);
+    auto dst_buf = ctx.make_buffer(kN * 4ULL);
+    src_buf.write(std::as_bytes(std::span(input)));
+
+    auto pt = ctx.make_parameter_table(
+        {.key = "test.s7c.codec.params",
+         .byte_size = 256,
+         .fields = {{.key = "n", .offset = 0, .size = 4, .alignment = 4}}});
+    std::array<std::uint32_t, 1> nw{kN};
+    pt.write("n", std::as_bytes(std::span(nw)));
+
+    auto build_single = [&](const std::string &key, const std::string &pipe) {
+      MetalCommandPlanDescriptor desc;
+      desc.key = key;
+      desc.icb_qualified = false;
+      MetalDispatchDescriptor d;
+      d.pipeline_key = pipe;
+      d.kind = MetalDispatchKind::threads;
+      d.grid = {.width = kN / 16U, .height = 1, .depth = 1};
+      d.threads_per_threadgroup = {.width = 256, .height = 1, .depth = 1};
+      d.resources = {
+          {.argument_index = 0, .resource_slot = 0, .minimum_bytes = 4},
+          {.argument_index = 1, .resource_slot = 1, .minimum_bytes = 4},
+      };
+      d.dynamic_arguments = {
+          {.argument_index = 2, .parameter_offset = 0, .minimum_bytes = 4}};
+      desc.dispatches.push_back(std::move(d));
+      return ctx.prepare_command_plan(std::move(desc));
+    };
+    auto qp = build_single("test.s7c.plan.q", "test.s7c.quant");
+    auto dp = build_single("test.s7c.plan.d", "test.s7c.dequant");
+    const std::array qcalls{MetalCommandInvocation{
+        .plan = &qp,
+        .bindings = {{0, &src_buf, 0}, {1, &code_buf, 0}},
+        .parameters = &pt}};
+    const std::array dcalls{MetalCommandInvocation{
+        .plan = &dp,
+        .bindings = {{0, &code_buf, 0}, {1, &dst_buf, 0}},
+        .parameters = &pt}};
+    static_cast<void>(ctx.execute_batch(qcalls));
+    static_cast<void>(ctx.execute_batch(dcalls));
+
+    const auto packed = code_buf.read(0, kI8Bytes);
+    const auto gpu_out_bytes = dst_buf.read(0, kN * 4ULL);
+    std::vector<float> gpu_out(kN);
+    std::memcpy(gpu_out.data(), gpu_out_bytes.data(), kN * 4ULL);
+
+    // CPU dequantize reference must match GPU 0-bit identically.
+    const auto *codes = reinterpret_cast<const std::int8_t *>(packed.data());
+    const auto *scales =
+        reinterpret_cast<const std::uint16_t *>(packed.data() + kN);
+    double dot = 0.0, na = 0.0, nb = 0.0;
+    for (std::uint32_t b = 0U; b < kN / 32U; ++b) {
+      const std::uint32_t bits = std::uint32_t(scales[b]) << 16U;
+      float scale = 0.0F;
+      std::memcpy(&scale, &bits, sizeof(scale));
+      for (std::uint32_t k = 0U; k < 32U; ++k) {
+        const std::uint32_t idx = b * 32U + k;
+        const float cpu_v = static_cast<float>(codes[idx]) * scale;
+        if (b >= 28U && b <= 30U) {
+          require(std::isnan(gpu_out[idx]) && std::isnan(cpu_v),
+                  "Stage 7C NaN/Inf block must restore as NaN on GPU and CPU");
+        } else {
+          std::uint32_t gb = 0U, cb = 0U;
+          std::memcpy(&gb, &gpu_out[idx], 4);
+          std::memcpy(&cb, &cpu_v, 4);
+          require(gb == cb,
+                  "Stage 7C GPU vs CPU dequantize must be 0-bit identical");
+          if (b == 26U || b == 27U) {
+            require(gpu_out[idx] == 0.0F,
+                    "Stage 7C zero/subnormal block must restore as 0.0f");
+          } else {
+            dot += double(input[idx]) * double(gpu_out[idx]);
+            na += double(input[idx]) * double(input[idx]);
+            nb += double(gpu_out[idx]) * double(gpu_out[idx]);
+          }
+        }
+      }
+    }
+    const double cos_sim = dot / std::sqrt(na * nb);
+    require(cos_sim >= 0.99995,
+            "Stage 7C int8 codec cosine similarity below 0.99995");
+  }
+
+  auto artifact = ArtifactModel::open(dir / "model.miv", true);
+  auto cfg = load_qwen_model_config(dir / "source/config.json");
+  reconcile_qwen_config_with_artifact(cfg, artifact);
+  const std::uint32_t max_ctx = 512U;
+  auto catalog = build_qwen_layer_catalog(artifact, cfg, max_ctx);
+  auto plan =
+      plan_model_materialization(artifact, ctx, {.ple_residency = "resident"});
+  auto weights = materialize_model(artifact, std::move(plan), ctx);
+
+  // 2. Model gate, default exact, and rollback toggle.
+  {
+    EnvGuard g_force("OMLX_M5_Q4_S10_STAGE7C_FORCE_FOR_TEST", nullptr);
+    QwenPrefillOptions opt_i8;
+    opt_i8.cached_states_int8 = true;
+    QwenForward fwd_gate(ctx, weights, catalog, cfg, max_ctx, libs, {}, false,
+                         true, std::nullopt, false, false, std::nullopt,
+                         LinearNumericPolicy::Legacy,
+                         SamplingContract::LegacyRejectionV1,
+                         AttentionNumericPolicy::Legacy, false, "bf16", nullptr,
+                         false, 0U, nullptr, nullptr, opt_i8);
+    if (!(cfg.hidden_size == 2048 && cfg.num_experts == 256)) {
+      require(!fwd_gate.cached_states_int8_active(),
+              "Stage 7C model gate must stay exact on non-35B fixture");
+    }
+  }
+  {
+    EnvGuard g_force("OMLX_M5_Q4_S10_STAGE7C_FORCE_FOR_TEST", "1");
+    EnvGuard g_dis("OMLX_M5_DISABLE_Q4_S10_CACHED_STATES_INT8", "1");
+    QwenPrefillOptions opt_i8;
+    opt_i8.cached_states_int8 = true;
+    QwenForward fwd_dis(ctx, weights, catalog, cfg, max_ctx, libs, {}, false,
+                        true, std::nullopt, false, false, std::nullopt,
+                        LinearNumericPolicy::Legacy,
+                        SamplingContract::LegacyRejectionV1,
+                        AttentionNumericPolicy::Legacy, false, "bf16", nullptr,
+                        false, 0U, nullptr, nullptr, opt_i8);
+    require(!fwd_dis.cached_states_int8_active(),
+            "Stage 7C disable env must force exact mode");
+  }
+
+  // 3. Hot UMA checkpoint/restore/cross-slot + AR rollback exactness.
+  EnvGuard g_force("OMLX_M5_Q4_S10_STAGE7C_FORCE_FOR_TEST", "1");
+  EnvGuard g_dis("OMLX_M5_DISABLE_Q4_S10_CACHED_STATES_INT8", nullptr);
+  std::vector<std::uint32_t> prefix(96U);
+  for (std::size_t i = 0; i < prefix.size(); ++i) {
+    prefix[i] = static_cast<std::uint32_t>((i * 11U + 5U) % 50U + 8U);
+  }
+  const std::array<std::uint32_t, 4> cont{15U, 22U, 31U, 19U};
+  const GpuSamplingOptions samp{.temperature = 0.0F, .top_k = 1U, .top_p = 1.0F};
+
+  const std::uint64_t gdn_layers = static_cast<std::uint64_t>(cfg.linear_attention_layers());
+  const std::uint64_t gdn_f32_per_layer =
+      std::uint64_t(cfg.linear_num_value_heads) *
+      std::uint64_t(cfg.linear_value_head_dim) *
+      std::uint64_t(cfg.linear_key_head_dim) * 4ULL;
+  const std::uint64_t gdn_i8_per_layer =
+      (gdn_f32_per_layer / 4ULL) + ((gdn_f32_per_layer / 4ULL) / 32ULL) * 2ULL;
+  const std::uint64_t expected_savings =
+      gdn_layers * (gdn_f32_per_layer - gdn_i8_per_layer);
+
+  std::uint64_t rec_exact = 0ULL, acct_exact = 0ULL;
+  std::string id_exact;
+  std::uint32_t tok_exact = 0U;
+  std::vector<float> logits_exact;
+  std::vector<std::byte> state_exact_before;
+  {
+    QwenForward fwd(ctx, weights, catalog, cfg, max_ctx, libs, {}, false, true, std::nullopt, false, true);
+    require(!fwd.cached_states_int8_active(),
+            "Stage 7C default QwenForward must be exact");
+    id_exact = std::string(fwd.execution_identity());
+    static_cast<void>(fwd.run(prefix, samp, false, true));
+    state_exact_before = fwd.inspect_recurrent_state();
+    auto ck = fwd.checkpoint_uma();
+    rec_exact = ck.recurrent_bytes;
+    acct_exact = fwd.non_kv_checkpoint_bytes();
+    require(!ck.cached_states_int8, "exact checkpoint flag must be false");
+    fwd.reset();
+    fwd.restore_uma(ck);
+    const auto state_exact_after = fwd.inspect_recurrent_state();
+    require(state_exact_after == state_exact_before,
+            "Stage 7C exact restore must match pre-checkpoint state 0-bit");
+    const auto r = fwd.run(cont, samp, true, true);
+    tok_exact = r.token;
+    logits_exact = r.logits;
+    fwd.release_uma(ck);
+  }
+
+  {
+    QwenPrefillOptions opt_i8;
+    opt_i8.cached_states_int8 = true;
+    QwenForward fwd(ctx, weights, catalog, cfg, max_ctx, libs, {}, false, true, std::nullopt, false, true, std::nullopt,
+                    LinearNumericPolicy::Legacy,
+                    SamplingContract::LegacyRejectionV1,
+                    AttentionNumericPolicy::Legacy, false, "bf16", nullptr,
+                    false, 0U, nullptr, nullptr, opt_i8);
+    require(fwd.cached_states_int8_active(),
+            "Stage 7C opt-in int8 must activate on eligible model");
+    require(std::string(fwd.execution_identity()) != id_exact,
+            "Stage 7C int8 execution_identity must differ from exact");
+    static_cast<void>(fwd.run(prefix, samp, false, true));
+    const auto state_i8_before = fwd.inspect_recurrent_state();
+    require(state_i8_before == state_exact_before,
+            "Stage 7C int8 pre-checkpoint state must match exact 0-bit");
+    auto ck = fwd.checkpoint_uma();
+    require(ck.cached_states_int8, "int8 checkpoint flag must be true");
+    require(rec_exact - ck.recurrent_bytes == expected_savings,
+            "Stage 7C recurrent_bytes compression mismatch");
+    require(acct_exact - fwd.non_kv_checkpoint_bytes() == expected_savings,
+            "Stage 7C non_kv_checkpoint_bytes compression mismatch");
+
+    // Tampered cached_states_int8 flag must be rejected cleanly.
+    auto bad_ck = ck;
+    bad_ck.cached_states_int8 = false;
+    bool rejected = false;
+    fwd.reset();
+    try {
+      fwd.restore_uma(bad_ck);
+    } catch (const std::invalid_argument &) {
+      rejected = true;
+    }
+    require(rejected && fwd.position() == 0U,
+            "Stage 7C mismatched cached_states_int8 flag must be rejected");
+
+    // Same-slot hot int8 restore: direct state0 cosine + non-GDN 0-bit parity.
+    fwd.reset();
+    fwd.restore_uma(ck);
+    const auto state_i8_after = fwd.inspect_recurrent_state();
+    require(state_i8_after.size() == state_exact_before.size(),
+            "Stage 7C restored state size mismatch");
+    double s_dot = 0.0, s_na = 0.0, s_nb = 0.0;
+    float s_max_abs = 0.0F;
+    const std::size_t s0_floats = gdn_f32_per_layer / 4ULL;
+    for (std::size_t i = 0; i < s0_floats; ++i) {
+      float a = 0.0F, b = 0.0F;
+      std::memcpy(&a, state_exact_before.data() + i * 4U, 4U);
+      std::memcpy(&b, state_i8_after.data() + i * 4U, 4U);
+      s_dot += double(a) * double(b);
+      s_na += double(a) * double(a);
+      s_nb += double(b) * double(b);
+      s_max_abs = std::max(s_max_abs, std::fabs(a - b));
+    }
+    const double state0_cos = s_dot / std::sqrt(s_na * s_nb);
+    std::size_t non_gdn_diff_bytes = 0U;
+    for (std::size_t i = gdn_f32_per_layer; i < state_exact_before.size(); ++i) {
+      if (state_exact_before[i] != state_i8_after[i]) {
+        ++non_gdn_diff_bytes;
+      }
+    }
+    const auto r_i8 = fwd.run(cont, samp, true, true);
+    double dot = 0.0, na = 0.0, nb = 0.0;
+    float max_abs = 0.0F;
+    for (std::size_t i = 0; i < logits_exact.size(); ++i) {
+      dot += double(logits_exact[i]) * double(r_i8.logits[i]);
+      na += double(logits_exact[i]) * double(logits_exact[i]);
+      nb += double(r_i8.logits[i]) * double(r_i8.logits[i]);
+      max_abs = std::max(max_abs, std::fabs(logits_exact[i] - r_i8.logits[i]));
+    }
+    const double hot_cos = dot / std::sqrt(na * nb);
+    require(state0_cos >= 0.99995,
+            "Stage 7C restored GDN state0 cosine similarity < 0.99995");
+    require(non_gdn_diff_bytes == 0U,
+            "Stage 7C non-GDN restored bytes must be 0-bit identical");
+    require(r_i8.token == tok_exact,
+            "Stage 7C hot int8 restore greedy token mismatch vs exact");
+    require(hot_cos >= 0.95,
+            "Stage 7C hot int8 restore logits cosine similarity < 0.95");
+
+    // Cross-slot shared int8 restore parity.
+    QwenForward peer(ctx, weights, catalog, cfg, max_ctx, libs, {}, false, true, std::nullopt, false, true, std::nullopt,
+                     LinearNumericPolicy::Legacy,
+                     SamplingContract::LegacyRejectionV1,
+                     AttentionNumericPolicy::Legacy, false, "bf16", &fwd,
+                     false, 0U, nullptr, nullptr, opt_i8);
+    peer.restore_shared_uma(ck, &fwd);
+    const auto r_peer = peer.run(cont, samp, true, true);
+    require(r_peer.token == tok_exact && r_peer.logits == r_i8.logits,
+            "Stage 7C cross-slot int8 restore must match same-slot 0-bit");
+    peer.reset();
+
+    // AR overshoot rollback stays 0-bit exact even when cached_states=int8.
+    QwenForward fwd_ar(ctx, weights, catalog, cfg, max_ctx, libs, {}, false,
+                       false, std::nullopt, false, true, std::nullopt,
+                       LinearNumericPolicy::Legacy,
+                       SamplingContract::LegacyRejectionV1,
+                       AttentionNumericPolicy::Legacy, false, "bf16", nullptr,
+                       false, 0U, nullptr, nullptr, opt_i8);
+    require(fwd_ar.cached_states_int8_active(),
+            "Stage 7C AR rollback instance must have int8 cached states active");
+    static_cast<void>(fwd_ar.run(prefix, samp, false, true));
+    static_cast<void>(fwd_ar.run(cont, samp, false, true));
+    if (fwd_ar.can_pipeline_ar(samp)) {
+      const auto base_pos = fwd_ar.position();
+      auto ar_ref_step = fwd_ar.enqueue_ar_step(samp, true, 12U);
+      auto ar_step2 = fwd_ar.enqueue_ar_step(samp, false, 0U);
+      const auto ar_ref = fwd_ar.finish_ar_step(std::move(ar_ref_step));
+      fwd_ar.rollback_ar_overshoot(std::move(ar_step2), 1U);
+      require(fwd_ar.position() == base_pos,
+              "Stage 7C AR overshoot rollback did not restore base position");
+      auto ar_rep_step = fwd_ar.enqueue_ar_step(samp, true, 12U);
+      const auto ar_rep = fwd_ar.finish_ar_step(std::move(ar_rep_step));
+      require(ar_rep.token == ar_ref.token,
+              "Stage 7C AR overshoot rollback must stay exact");
+    }
+    fwd.release_uma(ck);
+  }
+
+  // 4. Full Engine NVMe .kvsc roundtrip, size delta, and cross-mode isolation.
+  const auto pid_s = std::to_string(static_cast<long>(::getpid()));
+  const auto dir_exact = std::filesystem::temp_directory_path() /
+                         ("omlx_q4_s7c_exact_" + pid_s);
+  const auto dir_int8 = std::filesystem::temp_directory_path() /
+                        ("omlx_q4_s7c_int8_" + pid_s);
+  std::filesystem::remove_all(dir_exact);
+  std::filesystem::remove_all(dir_int8);
+  DirCleanup c1{dir_exact}, c2{dir_int8};
+
+  auto make_opts = [&](const std::filesystem::path &nvme_dir,
+                       const char *cached_states) {
+    LoadOptions opts;
+    opts.model_dir = (dir / "source").string();
+    opts.max_context = 2048U;
+    opts.ple_residency = "resident";
+    opts.cached_states = cached_states;
+    opts.kv_accel_mode = KvAccelMode::off;
+    opts.prefix_cache_nvme_spill = true;
+    opts.prefix_cache_persist_on_shutdown = true;
+    opts.path_overrides["prefix_cache_bytes"] = std::to_string(32ULL << 20);
+    opts.kvmem_disk_path = nvme_dir.string();
+    opts.kvmem_disk_gb = 0.25;
+    opts.path_overrides["artifact"] = (dir / "model.miv").string();
+    opts.path_overrides["kernel_directory"] = libs;
+    return opts;
+  };
+  auto run_req = [](Engine &eng, const std::vector<std::int32_t> &prompt,
+                    std::int32_t max_new, bool pin_prefix = false) {
+    SubmitRequest req;
+    req.prompt_tokens = prompt;
+    req.max_new_tokens = max_new;
+    req.pin_prefix = pin_prefix;
+    req.stop_token_seqs = {{127}};
+    const auto id = eng.submit(std::move(req));
+    const auto deadline = std::chrono::steady_clock::now() + 20s;
+    std::vector<std::int32_t> out;
+    bool done = false;
+    while (!done && std::chrono::steady_clock::now() < deadline) {
+      for (auto &ev : eng.poll_events(20ms)) {
+        require(ev.request_id == id, "unexpected request_id in Stage 7C test");
+        if (ev.kind == EventKind::failed) {
+          throw std::runtime_error("Stage 7C engine test failed: " + ev.error);
+        }
+        if (ev.kind == EventKind::tokens) {
+          out.insert(out.end(), ev.tokens.begin(), ev.tokens.end());
+        } else {
+          done = true;
+        }
+      }
+    }
+    require(done && !out.empty(), "Stage 7C engine request timed out/empty");
+    return out;
+  };
+  auto total_kvsc_bytes = [](const std::filesystem::path &root) {
+    std::uint64_t sum = 0ULL;
+    for (const auto &ent : std::filesystem::recursive_directory_iterator(root)) {
+      if (ent.is_regular_file() && ent.path().extension() == ".kvsc") {
+        sum += ent.file_size();
+      }
+    }
+    return sum;
+  };
+
+  std::vector<std::int32_t> p1(1024U);
+  for (std::size_t i = 0; i < p1.size(); ++i) {
+    p1[i] = static_cast<std::int32_t>((i * 11U + 5U) % 50U + 8U);
+  }
+  std::vector<std::int32_t> p2 = p1;
+  for (int i = 0; i < 4; ++i) {
+    p2.push_back(15 + i);
+  }
+
+  std::uint64_t kvsc_exact = 0ULL, kvsc_int8 = 0ULL;
+  std::vector<std::int32_t> hot_i8_toks, cold_i8_toks;
+  {
+    auto eng_ex = Engine::create(make_opts(dir_exact, "exact"));
+    require(eng_ex->stats().cached_states_effective == "exact",
+            "Stage 7C exact engine stats must report exact");
+    (void)run_req(*eng_ex, p1, 1, /*pin_prefix=*/true);
+    for (int w = 0; w < 100 && eng_ex->stats().kvmem_offloaded_bytes == 0ULL;
+         ++w) {
+      std::this_thread::sleep_for(20ms);
+    }
+    eng_ex->shutdown();
+  }
+  kvsc_exact = total_kvsc_bytes(dir_exact);
+  {
+    auto eng_i8 = Engine::create(make_opts(dir_int8, "int8"));
+    require(eng_i8->stats().cached_states_effective == "int8",
+            "Stage 7C int8 engine stats must report int8");
+    (void)run_req(*eng_i8, p1, 1, /*pin_prefix=*/true);
+    for (int w = 0; w < 100 && eng_i8->stats().kvmem_offloaded_bytes == 0ULL;
+         ++w) {
+      std::this_thread::sleep_for(20ms);
+    }
+    eng_i8->shutdown();
+  }
+  kvsc_int8 = total_kvsc_bytes(dir_int8);
+  require(kvsc_exact > kvsc_int8 &&
+              (kvsc_exact - kvsc_int8) >= expected_savings,
+          "Stage 7C int8 .kvsc files must shrink by >= expected GDN savings");
+
+  // Capture hot RAM int8 restore baseline on a clean in-RAM engine (no NVMe).
+  {
+    auto hot_opts = make_opts(dir_int8, "int8");
+    hot_opts.kvmem_disk_path.clear();
+    hot_opts.prefix_cache_nvme_spill = false;
+    hot_opts.prefix_cache_persist_on_shutdown = false;
+    auto eng_hot = Engine::create(hot_opts);
+    (void)run_req(*eng_hot, p1, 1, /*pin_prefix=*/true);
+    hot_i8_toks = run_req(*eng_hot, p2, 4);
+    require(eng_hot->stats().prefix_hits >= 1ULL,
+            "Stage 7C hot RAM int8 engine must hit prefix cache for p2");
+    eng_hot->shutdown();
+  }
+
+  // Same-mode int8 NVMe cold restore must match hot RAM int8 tokens 0-bit.
+  // Run BEFORE the cross-mode exact engine because opening an NVMe dir with
+  // an incompatible identity may prune/overwrite the manifest on teardown.
+  {
+    auto eng_cold = Engine::create(make_opts(dir_int8, "int8"));
+    cold_i8_toks = run_req(*eng_cold, p2, 4);
+    require(eng_cold->stats().kvmem_session_restores_total >= 1ULL,
+            "Stage 7C int8 engine must restore int8 .kvsc session");
+    eng_cold->shutdown();
+  }
+  require(cold_i8_toks == hot_i8_toks,
+          "Stage 7C cold NVMe int8 restore tokens must match hot RAM int8 0-bit");
+
+  // Cross-mode restart: exact engine must ignore int8 .kvsc cleanly.
+  {
+    auto eng_cross = Engine::create(make_opts(dir_int8, "exact"));
+    (void)run_req(*eng_cross, p2, 2);
+    require(eng_cross->stats().kvmem_session_restores_total == 0ULL,
+            "Stage 7C exact engine must ignore int8 .kvsc sessions");
+    eng_cross->shutdown();
+  }
+}
 } // namespace
 int main(int argc, char **argv) {
   try {
+    if (argc == 4 && std::string(argv[3]) == "--bench-s7c") {
+      bench_stage7c_codec(argv[2]);
+      return 0;
+    }
     require(argc == 3, "expected model and kernel directories");
     {
       auto ctx = MetalContext::create();
@@ -1335,19 +2427,27 @@ int main(int argc, char **argv) {
           plan_model_materialization(artifact, ctx, {.ple_residency = "resident"});
       require(res_plan.resident_bytes > mmap_plan.resident_bytes,
               "expected resident PLE plan to exceed mmap plan");
+      const auto auto_default = plan_model_materialization(
+          artifact, ctx,
+          {.ple_residency = "auto",
+           .physical_memory_override_bytes = 256ULL << 30});
+      require(auto_default.resident_bytes == mmap_plan.resident_bytes,
+              "expected default auto residency to select mmap SSD offload");
+      setenv("OMLX_M5_PLE_AUTO_PROMOTE_RESIDENT", "1", 1);
       const auto auto_hi = plan_model_materialization(
           artifact, ctx,
           {.ple_residency = "auto",
            .physical_memory_override_bytes = 256ULL << 30});
       require(auto_hi.resident_bytes == res_plan.resident_bytes,
-              "expected auto residency on 256 GiB host to select resident");
+              "expected opt-in auto residency on 256 GiB host to select resident");
       const auto auto_budget = plan_model_materialization(
           artifact, ctx,
           {.ple_residency = "auto",
            .memory_budget_bytes = mmap_plan.resident_bytes + 256ULL,
            .physical_memory_override_bytes = 256ULL << 30});
+      unsetenv("OMLX_M5_PLE_AUTO_PROMOTE_RESIDENT");
       require(auto_budget.resident_bytes == mmap_plan.resident_bytes,
-              "expected auto residency with tight memory budget to fall back to mmap");
+              "expected opt-in auto residency with tight memory budget to fall back to mmap");
     }
     require(exercise(argv[1], argv[2], "mmap") ==
                 exercise(argv[1], argv[2], "resident"),
@@ -1358,6 +2458,10 @@ int main(int argc, char **argv) {
     exercise_qwen4_packed_mtp(argv[1], argv[2]);
     exercise_qwen4_engine_b1_and_disable_packed_fallback(argv[1], argv[2]);
     exercise_wsc_mmap_packed_ple_and_uma_ledger(argv[1], argv[2]);
+    exercise_qwen4_sparse_nvme_restore_exact(argv[1], argv[2]);
+    test_stage7b_idle_scratch_release_and_wake(argv[1], argv[2]);
+    test_stage7b_mmap_ple_layer0_overlap_parity(argv[1], argv[2]);
+    test_stage7c_cached_states_int8(argv[1], argv[2]);
     return 0;
   } catch (const std::exception &e) {
     std::cerr << e.what() << '\n';

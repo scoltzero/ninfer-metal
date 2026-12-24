@@ -2703,6 +2703,33 @@ public:
                          committed_tokens.size());
   }
 
+  std::size_t compute_forced_tokens(
+      std::size_t max_tokens, std::uint32_t vocab_size,
+      std::vector<std::uint32_t> &out_tokens) override {
+    if (cb_.compute_forced_tokens == nullptr) {
+      return GrammarConstraint::compute_forced_tokens(max_tokens, vocab_size,
+                                                      out_tokens);
+    }
+    out_tokens.clear();
+    if (max_tokens == 0U) {
+      return 0U;
+    }
+    out_tokens.resize(max_tokens);
+    const std::size_t n =
+        cb_.compute_forced_tokens(cb_.ctx, out_tokens.data(), max_tokens);
+    std::size_t keep = std::min(n, max_tokens);
+    if (vocab_size > 0U) {
+      for (std::size_t i = 0U; i < keep; ++i) {
+        if (out_tokens[i] >= vocab_size) {
+          keep = i;
+          break;
+        }
+      }
+    }
+    out_tokens.resize(keep);
+    return keep;
+  }
+
 private:
   MivGrammarCallbacks cb_{};
 };
@@ -2915,7 +2942,8 @@ struct PreparedChatInternal {
 
 PreparedChatInternal prepare_chat_internal(MivGatewayContext &ctx,
                                            const MivChatRequestParams &params,
-                                           bool header_only_vision = false) {
+                                           bool header_only_vision = false,
+                                           bool count_only = false) {
   const std::string_view req_model =
       sv_from_c(params.model_id, params.model_id_len);
   const std::string_view req_path =
@@ -3350,9 +3378,24 @@ PreparedChatInternal prepare_chat_internal(MivGatewayContext &ctx,
       params.default_max_tokens > 0
           ? params.default_max_tokens
           : resolve_model_default_max_tokens(*target);
-  const auto max_tok_res = resolve_max_new_tokens(
-      body, out.prompt_plan.prompt_tokens->size(), target->max_context,
-      fallback_max_tokens, ctx.config.clamp_max_tokens, params.is_anthropic);
+  const std::size_t prompt_len = out.prompt_plan.prompt_tokens->size();
+  MaxNewTokensResolution max_tok_res;
+  if (count_only) {
+    const std::int32_t remaining =
+        prompt_len < static_cast<std::size_t>(target->max_context)
+            ? (target->max_context - static_cast<std::int32_t>(prompt_len))
+            : 1;
+    max_tok_res = MaxNewTokensResolution{
+        .max_new_tokens = std::min(std::max<std::int32_t>(1, fallback_max_tokens),
+                                   std::max<std::int32_t>(1, remaining)),
+        .clamped = false,
+        .remaining_context = remaining,
+    };
+  } else {
+    max_tok_res = resolve_max_new_tokens(
+        body, prompt_len, target->max_context, fallback_max_tokens,
+        ctx.config.clamp_max_tokens, params.is_anthropic);
+  }
   out.max_new_tokens = max_tok_res.max_new_tokens;
   if (max_tok_res.clamped) {
     out.clamped_max_tokens = out.max_new_tokens;
@@ -4412,7 +4455,8 @@ int32_t miv_bridge_prepare_chat_only(
   *out_prepared = MivPreparedSubmitOut{};
   try {
     const auto prep = prepare_chat_internal(*ctx, *params,
-                                            /*header_only_vision=*/true);
+                                            /*header_only_vision=*/true,
+                                            /*count_only=*/true);
     fill_prepared_out_from_chat(prep, 0ULL, out_prepared);
     return MIV_BRIDGE_OK;
   } catch (const RequestCancelledException &) {

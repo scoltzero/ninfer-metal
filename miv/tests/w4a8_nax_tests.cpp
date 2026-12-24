@@ -4744,7 +4744,6 @@ Json test_p5b_bm8_hybrid_concat4_and_inline_fwht(
     };
   }
 
-  ScopedEnv force_a10("OMLX_M5_FORCE_NAX_APPLE10", "1");
   ScopedEnv clr_c4("OMLX_M5_DISABLE_NAX_CONCAT4_BM8", nullptr);
   ScopedEnv clr_fw("OMLX_M5_DISABLE_NAX_INLINE_FWHT_BM8", nullptr);
   ScopedEnv clr_zr("OMLX_M5_DISABLE_MIVFP4_ZRAM", nullptr);
@@ -5117,10 +5116,18 @@ Json test_p5b_bm8_hybrid_concat4_and_inline_fwht(
 
 Json test_wi95b_qwen4_up_mix_a8(const MetalContext &ctx,
                                 const std::filesystem::path &libs) {
-  constexpr U32 kH = 2048u;
-  constexpr U32 kRank = 256u;
-  constexpr U32 kStreams = 4u;
-  constexpr U32 kW = kH * kStreams;
+  struct UpMixGeom {
+    U32 h;
+    U32 rank;
+    U32 streams;
+    U32 q8_id;
+    U32 miv_id;
+    const char *tag;
+  };
+  constexpr std::array<UpMixGeom, 2> kGeoms{{
+      {2048u, 256u, 4u, 9801u, 9802u, "h2048_r256"},
+      {2560u, 320u, 4u, 9811u, 9812u, "h2560_r320"},
+  }};
   constexpr U32 kMaxRows = 256u;
   const U32 max_mp = w4a8_nax_mp(kMaxRows);
 
@@ -5128,153 +5135,564 @@ Json test_wi95b_qwen4_up_mix_a8(const MetalContext &ctx,
   zero_buf.write(std::vector<std::byte>(256));
   const Ref zero_ref{&zero_buf, 0, zero_buf.size()};
 
-  OwnedWeight w_q8 = make_affine_weight(ctx, 9801u, kW, kRank, 8u, 64u, 331u,
-                                        true, 16u, false, true, false);
-  OwnedWeight w_miv = make_mivfp4_weight(ctx, 9802u, kW, kRank, 443u, true);
-
-  AffineNaxCache cache;
-  cache.register_weight(w_q8.view, zero_ref);
-  cache.register_weight(w_miv.view, zero_ref);
-  cache.build(ctx, libs, zero_ref);
-  const TiledAffineWeight *tw_q8 = cache.find(w_q8.view.object_id);
-  const TiledAffineWeight *tw_miv = cache.find(w_miv.view.object_id);
-  require(tw_q8 != nullptr && tw_miv != nullptr,
-          "wi95b missing affine_nax cache entry");
-
-  std::vector<std::uint16_t> hc_down_u16;
-  static_cast<void>(make_activations(kMaxRows, kRank, 515u, hc_down_u16));
-  auto hc_down_buf = ctx.upload(std::as_bytes(std::span(hc_down_u16)));
-  const Ref hc_down_ref{&hc_down_buf, 0, hc_down_buf.size()};
-
-  std::vector<std::uint16_t> hc_normed_u16;
-  static_cast<void>(make_activations(kMaxRows, kW, 617u, hc_normed_u16));
-  auto hc_normed_buf = ctx.upload(std::as_bytes(std::span(hc_normed_u16)));
-  const Ref hc_normed_ref{&hc_normed_buf, 0, hc_normed_buf.size()};
-
-  auto qa_dn_buf = ctx.make_buffer(U64(max_mp) * kRank);
-  auto sa_dn_buf = ctx.make_buffer(U64(kRank / 64u) * max_mp * 4ULL);
-  auto ra_dn_buf = ctx.make_buffer(U64(kRank / 64u) * max_mp * 4ULL);
-  const Ref qa_dn{&qa_dn_buf, 0, qa_dn_buf.size()};
-  const Ref sa_dn{&sa_dn_buf, 0, sa_dn_buf.size()};
-  const Ref ra_dn{&ra_dn_buf, 0, ra_dn_buf.size()};
-
-  auto up_ref_buf = ctx.make_buffer(U64(max_mp) * kW * 2ULL);
-  auto norm_ref_buf = ctx.make_buffer(U64(max_mp) * kH * 2ULL);
-  auto qa_ref_buf = ctx.make_buffer(U64(max_mp) * kH);
-  auto sa_ref_buf = ctx.make_buffer(U64(kH / 64u) * max_mp * 4ULL);
-  auto ra_ref_buf = ctx.make_buffer(U64(kH / 64u) * max_mp * 4ULL);
-  const Ref up_ref{&up_ref_buf, 0, up_ref_buf.size()};
-  const Ref norm_ref{&norm_ref_buf, 0, norm_ref_buf.size()};
-  const Ref qa_ref{&qa_ref_buf, 0, qa_ref_buf.size()};
-  const Ref sa_ref{&sa_ref_buf, 0, sa_ref_buf.size()};
-  const Ref ra_ref{&ra_ref_buf, 0, ra_ref_buf.size()};
-
-  auto norm_got_buf = ctx.make_buffer(U64(max_mp) * kH * 2ULL);
-  auto qa_got_buf = ctx.make_buffer(U64(max_mp) * kH);
-  auto sa_got_buf = ctx.make_buffer(U64(kH / 64u) * max_mp * 4ULL);
-  auto ra_got_buf = ctx.make_buffer(U64(kH / 64u) * max_mp * 4ULL);
-  const Ref norm_got{&norm_got_buf, 0, norm_got_buf.size()};
-  const Ref qa_got{&qa_got_buf, 0, qa_got_buf.size()};
-  const Ref sa_got{&sa_got_buf, 0, sa_got_buf.size()};
-  const Ref ra_got{&ra_got_buf, 0, ra_got_buf.size()};
-
   U32 checks = 0u;
-  for (const auto *tw : {tw_q8, tw_miv}) {
-    const std::string kind = (tw == tw_q8) ? "q8_g64" : "mivfp4_gauss_g64";
-    for (const U32 rows : {48u, 63u, 64u, 129u, 256u}) {
-      const U32 mp = w4a8_nax_mp(rows);
-      for (const bool emit_a8 : {false, true}) {
-        for (const bool fwht64 : {false, true}) {
-          if (!emit_a8 && fwht64) continue;
-          for (const bool skip_ra : {false, true}) {
-            if (!emit_a8 && skip_ra) continue;
+  Json geom_tags = Json::array();
+  for (const auto &g : kGeoms) {
+    geom_tags.push_back(g.tag);
+    const U32 kH = g.h;
+    const U32 kRank = g.rank;
+    const U32 kStreams = g.streams;
+    const U32 kW = kH * kStreams;
 
-            // Poison got outputs so padded rows must be explicitly zeroed.
-            qa_got_buf.write(std::vector<std::byte>(U64(mp) * kH, std::byte{0x5A}));
-            {
-              std::vector<float> bad_f(U64(kH / 64u) * mp, -777.0f);
-              sa_got_buf.write(std::as_bytes(std::span(bad_f)));
-              ra_got_buf.write(std::as_bytes(std::span(bad_f)));
-            }
+    OwnedWeight w_q8 = make_affine_weight(ctx, g.q8_id, kW, kRank, 8u, 64u, 331u,
+                                          true, 16u, false, true, false);
+    OwnedWeight w_miv = make_mivfp4_weight(ctx, g.miv_id, kW, kRank, 443u, true);
 
-            {
-              Encoder e_ref(ctx, libs, rows,
-                            "wi95b.ref." + kind + ".r" + std::to_string(rows));
-              e_ref.begin_stage("ref");
-              emit_quantize_a8_g64(e_ref, hc_down_ref, qa_dn, sa_dn, ra_dn,
-                                   kRank, rows, mp, false);
-              linear_affine_w4a8_nax(e_ref, *tw, qa_dn, sa_dn, ra_dn, up_ref,
-                                     rows, 0u, 0u, 0u, mp);
-              if (emit_a8) {
-                emit_qwen4_mix_a8_g64(e_ref, up_ref, hc_normed_ref, norm_ref,
-                                      qa_ref, sa_ref, ra_ref, kH, kStreams,
-                                      fwht64, rows, mp);
-              } else {
-                auto &m = e_ref.emit("qwen_forward", "qwen4_mix",
-                                     {.width = U64(rows) * kH}, {.width = 128u},
-                                     {up_ref, hc_normed_ref, norm_ref});
-                e_ref.dynamic(m, 3, words({rows, kH, kStreams, 0u}));
+    AffineNaxCache cache;
+    cache.register_weight(w_q8.view, zero_ref);
+    cache.register_weight(w_miv.view, zero_ref);
+    cache.build(ctx, libs, zero_ref);
+    const TiledAffineWeight *tw_q8 = cache.find(w_q8.view.object_id);
+    const TiledAffineWeight *tw_miv = cache.find(w_miv.view.object_id);
+    require(tw_q8 != nullptr && tw_miv != nullptr,
+            std::string("wi95b missing affine_nax cache entry for ") + g.tag);
+
+    std::vector<std::uint16_t> hc_down_u16;
+    static_cast<void>(make_activations(kMaxRows, kRank, 515u, hc_down_u16));
+    auto hc_down_buf = ctx.upload(std::as_bytes(std::span(hc_down_u16)));
+    const Ref hc_down_ref{&hc_down_buf, 0, hc_down_buf.size()};
+
+    std::vector<std::uint16_t> hc_normed_u16;
+    static_cast<void>(make_activations(kMaxRows, kW, 617u, hc_normed_u16));
+    auto hc_normed_buf = ctx.upload(std::as_bytes(std::span(hc_normed_u16)));
+    const Ref hc_normed_ref{&hc_normed_buf, 0, hc_normed_buf.size()};
+
+    auto qa_dn_buf = ctx.make_buffer(U64(max_mp) * kRank);
+    auto sa_dn_buf = ctx.make_buffer(U64(kRank / 64u) * max_mp * 4ULL);
+    auto ra_dn_buf = ctx.make_buffer(U64(kRank / 64u) * max_mp * 4ULL);
+    const Ref qa_dn{&qa_dn_buf, 0, qa_dn_buf.size()};
+    const Ref sa_dn{&sa_dn_buf, 0, sa_dn_buf.size()};
+    const Ref ra_dn{&ra_dn_buf, 0, ra_dn_buf.size()};
+
+    auto up_ref_buf = ctx.make_buffer(U64(max_mp) * kW * 2ULL);
+    auto norm_ref_buf = ctx.make_buffer(U64(max_mp) * kH * 2ULL);
+    auto qa_ref_buf = ctx.make_buffer(U64(max_mp) * kH);
+    auto sa_ref_buf = ctx.make_buffer(U64(kH / 64u) * max_mp * 4ULL);
+    auto ra_ref_buf = ctx.make_buffer(U64(kH / 64u) * max_mp * 4ULL);
+    const Ref up_ref{&up_ref_buf, 0, up_ref_buf.size()};
+    const Ref norm_ref{&norm_ref_buf, 0, norm_ref_buf.size()};
+    const Ref qa_ref{&qa_ref_buf, 0, qa_ref_buf.size()};
+    const Ref sa_ref{&sa_ref_buf, 0, sa_ref_buf.size()};
+    const Ref ra_ref{&ra_ref_buf, 0, ra_ref_buf.size()};
+
+    auto norm_got_buf = ctx.make_buffer(U64(max_mp) * kH * 2ULL);
+    auto qa_got_buf = ctx.make_buffer(U64(max_mp) * kH);
+    auto sa_got_buf = ctx.make_buffer(U64(kH / 64u) * max_mp * 4ULL);
+    auto ra_got_buf = ctx.make_buffer(U64(kH / 64u) * max_mp * 4ULL);
+    const Ref norm_got{&norm_got_buf, 0, norm_got_buf.size()};
+    const Ref qa_got{&qa_got_buf, 0, qa_got_buf.size()};
+    const Ref sa_got{&sa_got_buf, 0, sa_got_buf.size()};
+    const Ref ra_got{&ra_got_buf, 0, ra_got_buf.size()};
+
+    for (const auto *tw : {tw_q8, tw_miv}) {
+      const std::string kind =
+          std::string(g.tag) + "." +
+          ((tw == tw_q8) ? "q8_g64" : "mivfp4_gauss_g64");
+      for (const U32 rows : {48u, 63u, 64u, 129u, 256u}) {
+        const U32 mp = w4a8_nax_mp(rows);
+        for (const bool emit_a8 : {false, true}) {
+          for (const bool fwht64 : {false, true}) {
+            if (!emit_a8 && fwht64) continue;
+            for (const bool skip_ra : {false, true}) {
+              if (!emit_a8 && skip_ra) continue;
+
+              // Poison got outputs so padded rows must be explicitly zeroed.
+              qa_got_buf.write(
+                  std::vector<std::byte>(U64(mp) * kH, std::byte{0x5A}));
+              {
+                std::vector<float> bad_f(U64(kH / 64u) * mp, -777.0f);
+                sa_got_buf.write(std::as_bytes(std::span(bad_f)));
+                ra_got_buf.write(std::as_bytes(std::span(bad_f)));
               }
-              auto p_ref = e_ref.finish(false);
-              submit_profile(ctx, p_ref, rows, false);
-            }
 
-            {
-              Encoder e_got(ctx, libs, rows,
-                            "wi95b.got." + kind + ".r" + std::to_string(rows));
-              e_got.begin_stage("got");
-              emit_quantize_a8_g64(e_got, hc_down_ref, qa_dn, sa_dn, ra_dn,
-                                   kRank, rows, mp, false);
-              emit_w4a8_nax_qwen4_up_mix_a8(
-                  e_got, *tw, qa_dn, sa_dn, ra_dn, hc_normed_ref, norm_got,
-                  emit_a8 ? qa_got : zero_ref, emit_a8 ? sa_got : zero_ref,
-                  emit_a8 ? ra_got : zero_ref, kH, kStreams, emit_a8, fwht64,
-                  skip_ra, rows, mp);
-              auto p_got = e_got.finish(false);
-              submit_profile(ctx, p_got, rows, false);
-            }
-
-            const auto n_ref = read_u16(norm_ref_buf, U64(rows) * kH);
-            const auto n_got = read_u16(norm_got_buf, U64(rows) * kH);
-            for (std::size_t i = 0; i < n_ref.size(); ++i) {
-              if (n_ref[i] != n_got[i]) {
-                throw std::runtime_error(
-                    "wi95b norm mismatch (" + kind + ", rows=" +
-                    std::to_string(rows) + ", emit_a8=" +
-                    std::to_string(emit_a8) + ") idx=" + std::to_string(i) +
-                    " got=" + std::to_string(bf16_val(n_got[i])) +
-                    " ref=" + std::to_string(bf16_val(n_ref[i])));
+              {
+                Encoder e_ref(ctx, libs, rows,
+                              "wi95b.ref." + kind + ".r" + std::to_string(rows));
+                e_ref.begin_stage("ref");
+                emit_quantize_a8_g64(e_ref, hc_down_ref, qa_dn, sa_dn, ra_dn,
+                                     kRank, rows, mp, false);
+                linear_affine_w4a8_nax(e_ref, *tw, qa_dn, sa_dn, ra_dn, up_ref,
+                                       rows, 0u, 0u, 0u, mp);
+                if (emit_a8) {
+                  emit_qwen4_mix_a8_g64(e_ref, up_ref, hc_normed_ref, norm_ref,
+                                        qa_ref, sa_ref, ra_ref, kH, kStreams,
+                                        fwht64, rows, mp);
+                } else {
+                  auto &m = e_ref.emit("qwen_forward", "qwen4_mix",
+                                       {.width = U64(rows) * kH}, {.width = 128u},
+                                       {up_ref, hc_normed_ref, norm_ref});
+                  e_ref.dynamic(m, 3, words({rows, kH, kStreams, 0u}));
+                }
+                auto p_ref = e_ref.finish(false);
+                submit_profile(ctx, p_ref, rows, false);
               }
-            }
-            if (emit_a8) {
-              const auto qa_r = read_i8(qa_ref_buf, U64(mp) * kH);
-              const auto qa_g = read_i8(qa_got_buf, U64(mp) * kH);
-              require(qa_r == qa_g, "wi95b qa_out exact mismatch for " + kind +
-                                        " rows=" + std::to_string(rows));
-              const U64 n_groups = U64(kH / 64u) * mp;
-              const auto sa_r = read_f32(sa_ref_buf, n_groups);
-              const auto sa_g = read_f32(sa_got_buf, n_groups);
-              for (std::size_t i = 0; i < sa_r.size(); ++i) {
-                if (sa_r[i] != sa_g[i]) {
+
+              {
+                Encoder e_got(ctx, libs, rows,
+                              "wi95b.got." + kind + ".r" + std::to_string(rows));
+                e_got.begin_stage("got");
+                emit_quantize_a8_g64(e_got, hc_down_ref, qa_dn, sa_dn, ra_dn,
+                                     kRank, rows, mp, false);
+                emit_w4a8_nax_qwen4_up_mix_a8(
+                    e_got, *tw, qa_dn, sa_dn, ra_dn, hc_normed_ref, norm_got,
+                    emit_a8 ? qa_got : zero_ref, emit_a8 ? sa_got : zero_ref,
+                    emit_a8 ? ra_got : zero_ref, kH, kStreams, emit_a8, fwht64,
+                    skip_ra, rows, mp);
+                auto p_got = e_got.finish(false);
+                submit_profile(ctx, p_got, rows, false);
+              }
+
+              const auto n_ref = read_u16(norm_ref_buf, U64(rows) * kH);
+              const auto n_got = read_u16(norm_got_buf, U64(rows) * kH);
+              for (std::size_t i = 0; i < n_ref.size(); ++i) {
+                if (n_ref[i] != n_got[i]) {
                   throw std::runtime_error(
-                      "wi95b sa_out mismatch (" + kind + ", rows=" +
-                      std::to_string(rows) + ") idx=" + std::to_string(i));
+                      "wi95b norm mismatch (" + kind + ", rows=" +
+                      std::to_string(rows) + ", emit_a8=" +
+                      std::to_string(emit_a8) + ") idx=" + std::to_string(i) +
+                      " got=" + std::to_string(bf16_val(n_got[i])) +
+                      " ref=" + std::to_string(bf16_val(n_ref[i])));
                 }
               }
-              if (!skip_ra) {
-                const auto ra_r = read_f32(ra_ref_buf, n_groups);
-                const auto ra_g = read_f32(ra_got_buf, n_groups);
-                require(ra_r == ra_g, "wi95b ra_out exact mismatch for " + kind +
+              if (emit_a8) {
+                const auto qa_r = read_i8(qa_ref_buf, U64(mp) * kH);
+                const auto qa_g = read_i8(qa_got_buf, U64(mp) * kH);
+                require(qa_r == qa_g, "wi95b qa_out exact mismatch for " + kind +
                                           " rows=" + std::to_string(rows));
+                const U64 n_groups = U64(kH / 64u) * mp;
+                const auto sa_r = read_f32(sa_ref_buf, n_groups);
+                const auto sa_g = read_f32(sa_got_buf, n_groups);
+                for (std::size_t i = 0; i < sa_r.size(); ++i) {
+                  if (sa_r[i] != sa_g[i]) {
+                    throw std::runtime_error(
+                        "wi95b sa_out mismatch (" + kind + ", rows=" +
+                        std::to_string(rows) + ") idx=" + std::to_string(i));
+                  }
+                }
+                if (!skip_ra) {
+                  const auto ra_r = read_f32(ra_ref_buf, n_groups);
+                  const auto ra_g = read_f32(ra_got_buf, n_groups);
+                  require(ra_r == ra_g,
+                          "wi95b ra_out exact mismatch for " + kind +
+                              " rows=" + std::to_string(rows));
+                }
               }
+              ++checks;
             }
-            ++checks;
           }
         }
       }
     }
   }
+  return {{"checks", checks},
+          {"geometries", geom_tags},
+          {"max_abs_diff", 0.0},
+          {"passed", true}};
+}
+
+Json test_q4_hc_down_mix_a8(const MetalContext &ctx,
+                            const std::filesystem::path &libs) {
+  constexpr U32 kH = 2048u;
+  constexpr U32 kStreams = 4u;
+  constexpr U32 kW = kH * kStreams;
+  constexpr U32 kRank = 256u;
+  constexpr U32 kMaxRows = 1280u;
+  const U32 max_mp = w4a8_nax_mp(kMaxRows);
+
+  auto zero_buf = ctx.make_buffer(256);
+  zero_buf.write(std::vector<std::byte>(256));
+  const Ref zero_ref{&zero_buf, 0, zero_buf.size()};
+
+  OwnedWeight w_miv = make_mivfp4_weight(ctx, 9821u, kRank, kW, 773u, true);
+  AffineNaxCache cache;
+  cache.register_weight(w_miv.view, zero_ref);
+  cache.build(ctx, libs, zero_ref);
+  const TiledAffineWeight *tw = cache.find(w_miv.view.object_id);
+  require(tw != nullptr, "hc_down_mix_a8 missing affine_nax cache entry");
+
+  std::vector<std::uint16_t> x_u16;
+  static_cast<void>(make_activations(kMaxRows, kW, 881u, x_u16));
+  auto x_buf = ctx.upload(std::as_bytes(std::span(x_u16)));
+  const Ref x_ref{&x_buf, 0, x_buf.size()};
+
+  auto qa_in_buf = ctx.make_buffer(U64(max_mp) * kW);
+  auto sa_in_buf = ctx.make_buffer(U64(kW / 64u) * max_mp * 4ULL);
+  auto ra_in_buf = ctx.make_buffer(U64(kW / 64u) * max_mp * 4ULL);
+  auto down_ref_buf = ctx.make_buffer(U64(max_mp) * kRank * 2ULL);
+  auto qa_ref_buf = ctx.make_buffer(U64(max_mp) * kRank);
+  auto sa_ref_buf = ctx.make_buffer(U64(kRank / 64u) * max_mp * 4ULL);
+  auto ra_ref_buf = ctx.make_buffer(U64(kRank / 64u) * max_mp * 4ULL);
+  auto qa_got_buf = ctx.make_buffer(U64(max_mp) * kRank);
+  auto sa_got_buf = ctx.make_buffer(U64(kRank / 64u) * max_mp * 4ULL);
+  auto ra_got_buf = ctx.make_buffer(U64(kRank / 64u) * max_mp * 4ULL);
+
+  const Ref qa_in{&qa_in_buf, 0, qa_in_buf.size()};
+  const Ref sa_in{&sa_in_buf, 0, sa_in_buf.size()};
+  const Ref ra_in{&ra_in_buf, 0, ra_in_buf.size()};
+  const Ref down_ref{&down_ref_buf, 0, down_ref_buf.size()};
+  const Ref qa_ref{&qa_ref_buf, 0, qa_ref_buf.size()};
+  const Ref sa_ref{&sa_ref_buf, 0, sa_ref_buf.size()};
+  const Ref ra_ref{&ra_ref_buf, 0, ra_ref_buf.size()};
+  const Ref qa_got{&qa_got_buf, 0, qa_got_buf.size()};
+  const Ref sa_got{&sa_got_buf, 0, sa_got_buf.size()};
+  const Ref ra_got{&ra_got_buf, 0, ra_got_buf.size()};
+
+  U32 checks = 0u;
+  auto partials_buf = ctx.make_buffer(U64(4u) * kMaxRows * kRank * 4ULL);
+  for (const U32 rows : {48u, 63u, 64u, 512u, 527u, 1024u}) {
+    const U32 mp = w4a8_nax_mp(rows);
+    for (const bool fwht64 : {false, true}) {
+      for (const bool skip_ra : {false, true}) {
+        qa_got_buf.write(
+            std::vector<std::byte>(U64(mp) * kRank, std::byte{0x5A}));
+        {
+          std::vector<float> bad_f(U64(kRank / 64u) * mp, -777.0f);
+          sa_got_buf.write(std::as_bytes(std::span(bad_f)));
+          ra_got_buf.write(std::as_bytes(std::span(bad_f)));
+        }
+
+        {
+          Encoder e_ref(ctx, libs, rows,
+                        "hc_down_mix.ref.r" + std::to_string(rows));
+          e_ref.begin_stage("ref");
+          emit_quantize_a8_g64(e_ref, x_ref, qa_in, sa_in, ra_in, kW, rows, mp,
+                               false);
+          linear_affine_w4a8_nax(e_ref, *tw, qa_in, sa_in, ra_in, down_ref,
+                                 rows, 0u, 0u, 0u, mp);
+          emit_qwen4_mix_activation_a8_g64(e_ref, down_ref, qa_ref, sa_ref,
+                                           ra_ref, kRank, kStreams, false,
+                                           fwht64, rows, mp);
+          auto p_ref = e_ref.finish(false);
+          submit_profile(ctx, p_ref, rows, false);
+        }
+
+        {
+          Encoder e_got(ctx, libs, rows,
+                        "hc_down_mix.got.r" + std::to_string(rows));
+          e_got.begin_stage("got");
+          emit_quantize_a8_g64(e_got, x_ref, qa_in, sa_in, ra_in, kW, rows, mp,
+                               false);
+          emit_w4a8_nax_hc_down_mix_a8(e_got, *tw, qa_in, sa_in, qa_got, sa_got,
+                                       ra_got, kStreams, fwht64, skip_ra, rows,
+                                       mp);
+          auto p_got = e_got.finish(false);
+          submit_profile(ctx, p_got, rows, false);
+        }
+
+        const auto qa_r = read_i8(qa_ref_buf, U64(mp) * kRank);
+        const auto qa_g = read_i8(qa_got_buf, U64(mp) * kRank);
+        require(qa_r == qa_g, "hc_down_mix_a8 qa_out exact mismatch rows=" +
+                                  std::to_string(rows));
+        const U64 n_groups = U64(kRank / 64u) * mp;
+        const auto sa_r = read_f32(sa_ref_buf, n_groups);
+        const auto sa_g = read_f32(sa_got_buf, n_groups);
+        for (std::size_t i = 0; i < sa_r.size(); ++i) {
+          if (sa_r[i] != sa_g[i]) {
+            throw std::runtime_error("hc_down_mix_a8 sa_out mismatch rows=" +
+                                     std::to_string(rows) +
+                                     " idx=" + std::to_string(i));
+          }
+        }
+        if (!skip_ra) {
+          const auto ra_r = read_f32(ra_ref_buf, n_groups);
+          const auto ra_g = read_f32(ra_got_buf, n_groups);
+          for (std::size_t i = 0; i < ra_r.size(); ++i) {
+            if (ra_r[i] != ra_g[i]) {
+              throw std::runtime_error("hc_down_mix_a8 ra_out mismatch rows=" +
+                                       std::to_string(rows) +
+                                       " idx=" + std::to_string(i));
+            }
+          }
+        }
+        ++checks;
+
+        // Also validate 2-pass Split-K (SK=4) vs SK=1 reference.
+        qa_got_buf.write(
+            std::vector<std::byte>(U64(mp) * kRank, std::byte{0x5A}));
+        {
+          std::vector<float> bad_f(U64(kRank / 64u) * mp, -777.0f);
+          sa_got_buf.write(std::as_bytes(std::span(bad_f)));
+          ra_got_buf.write(std::as_bytes(std::span(bad_f)));
+        }
+        {
+          Ref p_slice{&partials_buf, 0, U64(4u) * rows * kRank * 4ULL};
+          Encoder e_sk(ctx, libs, rows,
+                       "hc_down_sk4.got.r" + std::to_string(rows));
+          e_sk.begin_stage("sk4");
+          emit_quantize_a8_g64(e_sk, x_ref, qa_in, sa_in, ra_in, kW, rows, mp,
+                               false);
+          emit_w4a8_nax_hc_down_sk_mix_a8(e_sk, *tw, qa_in, sa_in, p_slice,
+                                          qa_got, sa_got, ra_got, kStreams, 4u,
+                                          fwht64, skip_ra, rows, mp);
+          auto p_sk = e_sk.finish(false);
+          submit_profile(ctx, p_sk, rows, false);
+        }
+        const auto qa_sk = read_i8(qa_got_buf, U64(mp) * kRank);
+        const auto sa_sk = read_f32(sa_got_buf, n_groups);
+        for (U32 r = 0u; r < mp; ++r) {
+          for (U32 c = 0u; c < kRank; ++c) {
+            const std::size_t idx = std::size_t(r) * kRank + c;
+            if (r >= rows) {
+              require(qa_sk[idx] == 0,
+                      "hc_down_sk4 padded row non-zero qa rows=" +
+                          std::to_string(rows));
+            } else {
+              const int diff = std::abs(int(qa_sk[idx]) - int(qa_r[idx]));
+              if (diff > 1) {
+                throw std::runtime_error(
+                    "hc_down_sk4 qa_out diff>1 rows=" + std::to_string(rows) +
+                    " idx=" + std::to_string(idx) + " diff=" +
+                    std::to_string(diff));
+              }
+            }
+          }
+        }
+        for (U32 g = 0u; g < kRank / 64u; ++g) {
+          for (U32 r = 0u; r < mp; ++r) {
+            const std::size_t idx = std::size_t(g) * mp + r;
+            if (r >= rows) {
+              require(sa_sk[idx] == 0.0f,
+                      "hc_down_sk4 padded row non-zero sa rows=" +
+                          std::to_string(rows));
+            } else {
+              const float denom = std::max(std::fabs(sa_r[idx]), 1e-6f);
+              const float rel = std::fabs(sa_sk[idx] - sa_r[idx]) / denom;
+              if (rel > 5e-4f) {
+                throw std::runtime_error(
+                    "hc_down_sk4 sa_out rel>5e-4 rows=" + std::to_string(rows) +
+                    " idx=" + std::to_string(idx) + " rel=" +
+                    std::to_string(rel));
+              }
+            }
+          }
+        }
+        if (!skip_ra) {
+          const auto ra_sk = read_f32(ra_got_buf, n_groups);
+          for (U32 g = 0u; g < kRank / 64u; ++g) {
+            for (U32 r = rows; r < mp; ++r) {
+              require(ra_sk[std::size_t(g) * mp + r] == 0.0f,
+                      "hc_down_sk4 padded row non-zero ra rows=" +
+                          std::to_string(rows));
+            }
+          }
+        }
+        ++checks;
+      }
+    }
+  }
   return {{"checks", checks}, {"max_abs_diff", 0.0}, {"passed", true}};
+}
+
+Json test_q4_short_prefill_wins(const MetalContext &ctx,
+                                const std::filesystem::path &libs) {
+  constexpr U32 kH = 2048u;
+  constexpr U32 kF = 512u;
+  constexpr U32 kE = 256u;
+  constexpr U32 kMaxRows = 527u;
+  const U32 max_mp = w4a8_nax_mp(kMaxRows);
+
+  auto zero_buf = ctx.make_buffer(256);
+  zero_buf.write(std::vector<std::byte>(256));
+  const Ref zero_ref{&zero_buf, 0, zero_buf.size()};
+
+  OwnedWeight w_sg = make_affine_weight(ctx, 9901u, 1u, kH, 8u, 64u, 311u, true, 16u);
+  OwnedWeight w_rt = make_affine_weight(ctx, 9902u, kE, kH, 8u, 64u, 313u, true, 16u);
+  OwnedWeight w_g = make_mivfp4_weight(ctx, 9903u, kF, kH, 317u, true);
+  OwnedWeight w_u = make_mivfp4_weight(ctx, 9904u, kF, kH, 319u, true);
+
+  AffineNaxCache cache;
+  cache.register_weight(w_sg.view, zero_ref);
+  cache.register_weight(w_rt.view, zero_ref);
+  cache.register_weight(w_g.view, zero_ref);
+  cache.register_weight(w_u.view, zero_ref);
+  cache.build(ctx, libs, zero_ref);
+  const TiledAffineWeight *sgtw = cache.find(w_sg.view.object_id);
+  const TiledAffineWeight *rttw = cache.find(w_rt.view.object_id);
+  const TiledAffineWeight *gtw = cache.find(w_g.view.object_id);
+  const TiledAffineWeight *utw = cache.find(w_u.view.object_id);
+  require(sgtw && rttw && gtw && utw, "missing cache entries");
+
+  std::vector<std::uint16_t> x_u16;
+  static_cast<void>(make_activations(kMaxRows, kH, 401u, x_u16));
+  auto x_buf = ctx.upload(std::as_bytes(std::span(x_u16)));
+  const Ref x_ref{&x_buf, 0, x_buf.size()};
+  auto xsum_buf = ctx.make_buffer(U64(max_mp) * (kH / 64u) * 4ULL);
+  const Ref xsum_ref{&xsum_buf, 0, xsum_buf.size()};
+
+  auto sg_ref_buf = ctx.make_buffer(U64(max_mp) * 2ULL);
+  auto sg_got_buf = ctx.make_buffer(U64(max_mp) * 2ULL);
+  auto rt_ref_buf = ctx.make_buffer(U64(max_mp) * kE * 2ULL);
+  auto rt_got_buf = ctx.make_buffer(U64(max_mp) * kE * 2ULL);
+
+  auto qa_in_buf = ctx.make_buffer(U64(max_mp) * kH);
+  auto sa_in_buf = ctx.make_buffer(U64(kH / 64u) * max_mp * 4ULL);
+  auto ra_in_buf = ctx.make_buffer(U64(kH / 64u) * max_mp * 4ULL);
+  auto qa_r_buf = ctx.make_buffer(U64(max_mp) * kF);
+  auto sa_r_buf = ctx.make_buffer(U64(kF / 64u) * max_mp * 4ULL);
+  auto ra_r_buf = ctx.make_buffer(U64(kF / 64u) * max_mp * 4ULL);
+  auto qa_g_buf = ctx.make_buffer(U64(max_mp) * kF);
+  auto sa_g_buf = ctx.make_buffer(U64(kF / 64u) * max_mp * 4ULL);
+  auto ra_g_buf = ctx.make_buffer(U64(kF / 64u) * max_mp * 4ULL);
+
+  U32 checks = 0u;
+  float max_sg_err = 0.0f;
+  float max_rt_err = 0.0f;
+  auto read_bf16_f32 = [](const MetalBuffer &b, U64 n) {
+    const auto u = read_u16(b, n);
+    std::vector<float> out(u.size());
+    for (std::size_t i = 0; i < u.size(); ++i) {
+      out[i] = std::bit_cast<float>(U32(u[i]) << 16u);
+    }
+    return out;
+  };
+  for (const U32 rows : {64u, 527u}) {
+    const U32 mp = w4a8_nax_mp(rows);
+    // 1. shared_gate_dot vs affine_nax reference.
+    {
+      Encoder e(ctx, libs, rows, "q4_sg.ref.r" + std::to_string(rows));
+      e.begin_stage("ref");
+      auto &xs_d = e.emit("affine_nax", "omlx_m5_affine_nax_xsum_g64",
+                          {.width = U64(kH / 64u) * 32u, .height = mp},
+                          {.width = 32u}, {x_ref, xsum_ref});
+      e.dynamic(xs_d, 2, words({kH, mp, 0u, rows}));
+      linear_affine_nax(e, *sgtw, x_ref, xsum_ref,
+                        Ref{&sg_ref_buf, 0, sg_ref_buf.size()}, rows, 1u);
+      auto p = e.finish(false);
+      submit_profile(ctx, p, rows, false);
+    }
+    {
+      Encoder e(ctx, libs, rows, "q4_sg.got.r" + std::to_string(rows));
+      e.begin_stage("got");
+      auto &d = e.emit("w4a8_nax",
+                       "omlx_m5_w4a8_nax_qwen4_shared_gate_q8_g64_bns16",
+                       {.width = 128u, .height = (rows + 3u) / 4u},
+                       {.width = 128u},
+                       {x_ref, sgtw->codes, sgtw->sb,
+                        Ref{&sg_got_buf, 0, sg_got_buf.size()}});
+      e.dynamic(d, 4, words({rows, kH, sgtw->padded_n, 0u}));
+      auto p = e.finish(false);
+      submit_profile(ctx, p, rows, false);
+    }
+    const auto sg_r = read_bf16_f32(sg_ref_buf, rows);
+    const auto sg_g = read_bf16_f32(sg_got_buf, rows);
+    double sg_dot = 0.0, sg_na = 0.0, sg_nb = 0.0;
+    float max_sg_rel = 0.0f;
+    for (std::size_t i = 0; i < sg_r.size(); ++i) {
+      const float ae = std::fabs(sg_r[i] - sg_g[i]);
+      max_sg_err = std::max(max_sg_err, ae);
+      max_sg_rel = std::max(max_sg_rel, ae / std::max(1.0f, std::fabs(sg_r[i])));
+      sg_dot += double(sg_r[i]) * double(sg_g[i]);
+      sg_na += double(sg_r[i]) * double(sg_r[i]);
+      sg_nb += double(sg_g[i]) * double(sg_g[i]);
+    }
+    const double sg_cos = sg_dot / (std::sqrt(sg_na * sg_nb) + 1e-12);
+    require(sg_cos > 0.9999 && max_sg_err <= 0.5f,
+            "shared_gate_dot mismatch cos=" + std::to_string(sg_cos) +
+                " max_abs=" + std::to_string(max_sg_err) +
+                " max_rel=" + std::to_string(max_sg_rel));
+    ++checks;
+
+    // 2. router_bm32_bn32_t128 vs affine_nax reference.
+    {
+      Encoder e(ctx, libs, rows, "q4_rt.ref.r" + std::to_string(rows));
+      e.begin_stage("ref");
+      auto &xs_d = e.emit("affine_nax", "omlx_m5_affine_nax_xsum_g64",
+                          {.width = U64(kH / 64u) * 32u, .height = mp},
+                          {.width = 32u}, {x_ref, xsum_ref});
+      e.dynamic(xs_d, 2, words({kH, mp, 0u, rows}));
+      linear_affine_nax(e, *rttw, x_ref, xsum_ref,
+                        Ref{&rt_ref_buf, 0, rt_ref_buf.size()}, rows, 1u);
+      auto p = e.finish(false);
+      submit_profile(ctx, p, rows, false);
+    }
+    {
+      Encoder e(ctx, libs, rows, "q4_rt.got.r" + std::to_string(rows));
+      e.begin_stage("got");
+      auto &d = e.emit(
+          "w4a8_nax", "omlx_m5_w4a8_nax_qwen4_router_q8_g64_bm32_bn32_bns16",
+          {.width = U64(kE / 32u) * 128u, .height = (rows + 31u) / 32u},
+          {.width = 128u},
+          {x_ref, rttw->codes, rttw->sb,
+           Ref{&rt_got_buf, 0, rt_got_buf.size()}});
+      e.dynamic(d, 4, words({rows, kE, kH, rttw->padded_n}));
+      auto p = e.finish(false);
+      submit_profile(ctx, p, rows, false);
+    }
+    const auto rt_r = read_bf16_f32(rt_ref_buf, U64(rows) * kE);
+    const auto rt_g = read_bf16_f32(rt_got_buf, U64(rows) * kE);
+    double dot = 0.0, na = 0.0, nb = 0.0;
+    for (std::size_t i = 0; i < rt_r.size(); ++i) {
+      max_rt_err = std::max(max_rt_err, std::fabs(rt_r[i] - rt_g[i]));
+      dot += double(rt_r[i]) * double(rt_g[i]);
+      na += double(rt_r[i]) * double(rt_r[i]);
+      nb += double(rt_g[i]) * double(rt_g[i]);
+    }
+    const double cos = dot / (std::sqrt(na * nb) + 1e-12);
+    require(cos > 0.9999,
+            "router_t128 cosine too low: " + std::to_string(cos));
+    ++checks;
+
+    // 3. shared_expert swiglu_bm32 vs bm64 (0-ULP bit-exact).
+    {
+      ::setenv("OMLX_M5_DISABLE_W4A8_SWIGLU_BM32", "1", 1);
+      Encoder e(ctx, libs, rows, "q4_swi.bm64.r" + std::to_string(rows));
+      e.begin_stage("bm64");
+      emit_quantize_a8_g64(e, x_ref, Ref{&qa_in_buf, 0, qa_in_buf.size()},
+                           Ref{&sa_in_buf, 0, sa_in_buf.size()},
+                           Ref{&ra_in_buf, 0, ra_in_buf.size()}, kH, rows, mp);
+      linear_affine_w4a8_nax_swiglu_fwht64_a8(
+          e, *gtw, *utw, Ref{&qa_in_buf, 0, qa_in_buf.size()},
+          Ref{&sa_in_buf, 0, sa_in_buf.size()},
+          Ref{&ra_in_buf, 0, ra_in_buf.size()},
+          Ref{&qa_r_buf, 0, qa_r_buf.size()},
+          Ref{&sa_r_buf, 0, sa_r_buf.size()},
+          Ref{&ra_r_buf, 0, ra_r_buf.size()}, zero_ref, false, rows, 0u, 0u, 0u,
+          mp, false);
+      auto p = e.finish(false);
+      submit_profile(ctx, p, rows, false);
+      ::unsetenv("OMLX_M5_DISABLE_W4A8_SWIGLU_BM32");
+    }
+    {
+      Encoder e(ctx, libs, rows, "q4_swi.bm32.r" + std::to_string(rows));
+      e.begin_stage("bm32");
+      emit_quantize_a8_g64(e, x_ref, Ref{&qa_in_buf, 0, qa_in_buf.size()},
+                           Ref{&sa_in_buf, 0, sa_in_buf.size()},
+                           Ref{&ra_in_buf, 0, ra_in_buf.size()}, kH, rows, mp);
+      linear_affine_w4a8_nax_swiglu_fwht64_a8(
+          e, *gtw, *utw, Ref{&qa_in_buf, 0, qa_in_buf.size()},
+          Ref{&sa_in_buf, 0, sa_in_buf.size()},
+          Ref{&ra_in_buf, 0, ra_in_buf.size()},
+          Ref{&qa_g_buf, 0, qa_g_buf.size()},
+          Ref{&sa_g_buf, 0, sa_g_buf.size()},
+          Ref{&ra_g_buf, 0, ra_g_buf.size()}, zero_ref, false, rows, 0u, 0u, 0u,
+          mp, false);
+      auto p = e.finish(false);
+      submit_profile(ctx, p, rows, false);
+    }
+    require(read_i8(qa_r_buf, U64(mp) * kF) == read_i8(qa_g_buf, U64(mp) * kF),
+            "swiglu_bm32 qa exact mismatch rows=" + std::to_string(rows));
+    const U64 ng = U64(kF / 64u) * mp;
+    require(read_f32(sa_r_buf, ng) == read_f32(sa_g_buf, ng),
+            "swiglu_bm32 sa exact mismatch rows=" + std::to_string(rows));
+    require(read_f32(ra_r_buf, ng) == read_f32(ra_g_buf, ng),
+            "swiglu_bm32 ra exact mismatch rows=" + std::to_string(rows));
+    ++checks;
+  }
+  return {{"checks", checks},
+          {"shared_gate_max_err", max_sg_err},
+          {"router_max_err", max_rt_err},
+          {"swiglu_bm32_exact", true},
+          {"passed", true}};
 }
 
 } // namespace
@@ -5319,6 +5737,8 @@ int main(int argc, char **argv) {
     report["p5b_bm8_hybrid_concat4_and_inline_fwht"] =
         test_p5b_bm8_hybrid_concat4_and_inline_fwht(ctx, libs);
     report["wi95b_qwen4_up_mix_a8"] = test_wi95b_qwen4_up_mix_a8(ctx, libs);
+    report["q4_hc_down_mix_a8"] = test_q4_hc_down_mix_a8(ctx, libs);
+    report["q4_short_prefill_wins"] = test_q4_short_prefill_wins(ctx, libs);
     report["all_passed"] = true;
     std::cout << report.dump(2) << "\n";
     return 0;

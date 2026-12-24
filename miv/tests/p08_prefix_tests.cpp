@@ -26,6 +26,24 @@ namespace {
 void require(bool value, const char *message) {
   if (!value) throw std::runtime_error(message);
 }
+struct ScopedEnv {
+  std::string name;
+  std::optional<std::string> previous;
+  ScopedEnv(std::string key, const char *value) : name(std::move(key)) {
+    if (const char *old = std::getenv(name.c_str()))
+      previous = std::string(old);
+    if (value != nullptr)
+      ::setenv(name.c_str(), value, 1);
+    else
+      ::unsetenv(name.c_str());
+  }
+  ~ScopedEnv() {
+    if (previous.has_value())
+      ::setenv(name.c_str(), previous->c_str(), 1);
+    else
+      ::unsetenv(name.c_str());
+  }
+};
 std::vector<std::uint32_t> prompt(std::size_t count, std::size_t salt = 256) {
   std::vector<std::uint32_t> tokens(count);
   for (std::size_t i = 0; i < count; ++i)
@@ -203,7 +221,7 @@ void qwen_restore(const std::filesystem::path &fixtures,
 
     // Cross-slot UMA restore onto secondary slot sharing KvPagePool (zero KV dup).
     QwenForward peer(context, weights, layers, config, 1024, libraries, taps,
-                     false, true, false, std::nullopt, false, true,
+                     false, true, std::nullopt, false, true,
                      std::nullopt, LinearNumericPolicy::Legacy,
                      SamplingContract::LegacyRejectionV1,
                      AttentionNumericPolicy::Legacy, false, "bf16", &program);
@@ -533,6 +551,7 @@ void engine_restore(const std::filesystem::path &fixtures,
   // share physical KV pages via cross-slot UMA CoW, run packed batch, match
   // cold oracle, and skip redundant warm tail saves before token 1.
   {
+    ScopedEnv no_lazy("OMLX_M5_DISABLE_Q4_S10_6D_LAZY_SLOTS", "1");
     auto b4_opts = options(fixtures, libraries, true);
     b4_opts.max_concurrency = 4;
     b4_opts.path_overrides["batch_mode"] = "on";
@@ -605,6 +624,90 @@ void engine_restore(const std::filesystem::path &fixtures,
     b4_cold->shutdown();
   }
 
+  // Deterministic regression test for #68: when a peer AR decode slot finishes
+  // inside prepare_batch_row() on the same advance_batch() tick as a sibling
+  // with a 9..64-token prefill tail, pending.size() drops to 1 and must NOT
+  // fall into prepare_gpu_batch() (which rejects >8 tokens).
+  {
+    ScopedEnv no_lazy("OMLX_M5_DISABLE_Q4_S10_6D_LAZY_SLOTS", "1");
+    auto reg_opts = options(fixtures, libraries, true);
+    reg_opts.max_concurrency = 2;
+    reg_opts.path_overrides["batch_mode"] = "on";
+    detail::NativeBackend backend(reg_opts);
+    backend.bind_owner(std::this_thread::get_id());
+    auto cold = Engine::create(options(fixtures, libraries, false));
+
+    const auto shared = prompt(512, 173);
+    SubmitRequest seed;
+    seed.prompt_tokens.assign(shared.begin(), shared.end());
+    seed.max_new_tokens = 2;
+    seed.pin_prefix = true;
+    {
+      auto seed_task = backend.start(
+          seed, std::make_shared<std::atomic<bool>>(false),
+          [](std::vector<std::int32_t>) {});
+      while (!seed_task->advance()) {
+      }
+      seed_task.reset();
+    }
+
+    SubmitRequest slot0_req;
+    slot0_req.prompt_tokens.assign(shared.begin(), shared.end());
+    for (auto t : prompt(2, 1401))
+      slot0_req.prompt_tokens.push_back(std::int32_t(t));
+    slot0_req.max_new_tokens = 2;
+    slot0_req.pin_prefix = false;
+
+    SubmitRequest slot1_req;
+    slot1_req.prompt_tokens.assign(shared.begin(), shared.end());
+    for (auto t : prompt(16, 1501))
+      slot1_req.prompt_tokens.push_back(std::int32_t(t));
+    slot1_req.max_new_tokens = 4;
+    slot1_req.pin_prefix = false;
+    const auto slot1_oracle = run(*cold, slot1_req);
+
+    std::vector<std::int32_t> slot0_out;
+    std::vector<std::int32_t> slot1_out;
+    auto slot0_task = backend.start(
+        slot0_req, std::make_shared<std::atomic<bool>>(false),
+        [&](std::vector<std::int32_t> c) {
+          slot0_out.insert(slot0_out.end(), c.begin(), c.end());
+        });
+    // Drive slot 0 until 1 token is emitted so its next prepare_batch_row() finishes.
+    for (int step = 0; step < 8 && slot0_out.empty(); ++step) {
+      auto done = slot0_task->advance();
+      require(!done.has_value(),
+              "P08 #68 regression slot0 finished before reaching final AR step");
+    }
+    require(slot0_out.size() == 1U,
+            "P08 #68 regression slot0 did not emit first token");
+
+    auto slot1_task = backend.start(
+        slot1_req, std::make_shared<std::atomic<bool>>(false),
+        [&](std::vector<std::int32_t> c) {
+          slot1_out.insert(slot1_out.end(), c.begin(), c.end());
+        });
+
+    const std::array<detail::BackendTask *, 2> lanes{slot0_task.get(),
+                                                     slot1_task.get()};
+    const auto batch_out = backend.advance_batch(lanes);
+    require(batch_out[0].has_value() &&
+                batch_out[0]->kind == EventKind::finished,
+            "P08 #68 regression slot0 did not finish on shared tick");
+    require(!batch_out[1].has_value() ||
+                batch_out[1]->kind != EventKind::failed,
+            "P08 #68 regression sibling >8-tok prefill tail failed when peer finished");
+    std::optional<detail::ExecutionResult> slot1_done = batch_out[1];
+    while (!slot1_done.has_value()) {
+      slot1_done = slot1_task->advance();
+    }
+    require(slot1_done->kind == EventKind::finished,
+            "P08 #68 regression slot1 did not finish cleanly");
+    require(slot1_out == slot1_oracle,
+            "P08 #68 regression slot1 output diverged from cold oracle");
+    cold->shutdown();
+  }
+
   auto draft_options = options(fixtures, libraries, true);
   draft_options.draft_dir = (draft_fixture / "source").string();
   draft_options.path_overrides["draft_artifact"] =
@@ -663,16 +766,14 @@ void multiturn_cache_and_slab_invariants(
   std::vector<std::unique_ptr<QwenForward>> slots;
   slots.reserve(4);
   slots.push_back(std::make_unique<QwenForward>(
-      context, weights, layers, config, kMaxCtx, libraries, taps, false, true,
-      false, std::nullopt, false, true, std::nullopt,
+      context, weights, layers, config, kMaxCtx, libraries, taps, false, true, std::nullopt, false, true, std::nullopt,
       LinearNumericPolicy::RowExactPortableV1,
       SamplingContract::PositionCoupledV1, AttentionNumericPolicy::RowExactV1,
       false, "bf16", nullptr, false, 256U));
   slots[0]->bind_execution_identity(exec_id);
   for (std::size_t s = 1; s < 4; ++s) {
     slots.push_back(std::make_unique<QwenForward>(
-        context, weights, layers, config, kMaxCtx, libraries, taps, false, true,
-        false, std::nullopt, false, true, std::nullopt,
+        context, weights, layers, config, kMaxCtx, libraries, taps, false, true, std::nullopt, false, true, std::nullopt,
         LinearNumericPolicy::RowExactPortableV1,
         SamplingContract::PositionCoupledV1, AttentionNumericPolicy::RowExactV1,
         false, "bf16", slots[0].get()));
@@ -1135,6 +1236,7 @@ void multiturn_engine_tests(const std::filesystem::path &fixtures,
   //     System Prompt (crossing 1024 on Wave 4 so packed prefill boundary fix
   //     is exercised end-to-end for BOTH AR and DFlash2!).
   for (bool b4_dflash : {false, true}) {
+    ScopedEnv no_lazy("OMLX_M5_DISABLE_Q4_S10_6D_LAZY_SLOTS", "1");
     auto b4 = Engine::create(make_opts(true, true, b4_dflash, 4));
     auto b4_cold = Engine::create(make_opts(false, false, b4_dflash, 1));
 
@@ -1261,6 +1363,7 @@ void regression_mivr1_and_mivr2(const std::filesystem::path &fixtures,
   // and LegacyRejectionV1 sampling must pass width=1 to NativeBatchSampler and
   // save the exact sampled token without poisoning SharedPrefixCache.
   {
+    ScopedEnv no_lazy("OMLX_M5_DISABLE_Q4_S10_6D_LAZY_SLOTS", "1");
     auto b4_opts = options(fixtures, libraries, true);
     b4_opts.max_concurrency = 4;
     b4_opts.path_overrides["batch_mode"] = "on";
@@ -1488,20 +1591,27 @@ void regression_phase3_runtime(const std::filesystem::path &fixtures,
 
     // Tight budget (256 KiB slack < ~2.96 MiB BF16-Affine4 delta across B=2)
     // must reject BF16 yet succeed for BOTH "affine4" and "affine4_g128".
+    // Under MTL_SHADER_VALIDATION=1, shader-validation shadow allocations on
+    // MTLDevice.currentAllocatedSize can shift >3 MiB between contexts.
     auto make_tight_a4_budget = [&]() {
       return a4_budget.required_bytes + a4_budget.runtime_reserve_bytes +
              ctx.current_allocated_bytes() + (256ULL << 10);
     };
-    bool bf16_rejected_on_tight_a4_budget = false;
-    try {
-      detail::NativeBackend be_bf16_b2(
-          make_kv_opts("bf16", 2, make_tight_a4_budget()));
-      (void)be_bf16_b2;
-    } catch (const std::runtime_error &) {
-      bf16_rejected_on_tight_a4_budget = true;
+    const bool shader_val =
+        std::getenv("MTL_SHADER_VALIDATION") != nullptr &&
+        std::string_view(std::getenv("MTL_SHADER_VALIDATION")) != "0";
+    if (!shader_val) {
+      bool bf16_rejected_on_tight_a4_budget = false;
+      try {
+        detail::NativeBackend be_bf16_b2(
+            make_kv_opts("bf16", 2, make_tight_a4_budget()));
+        (void)be_bf16_b2;
+      } catch (const std::runtime_error &) {
+        bf16_rejected_on_tight_a4_budget = true;
+      }
+      require(bf16_rejected_on_tight_a4_budget,
+              "MIVK-VF-4 tight affine4 budget did not bound BF16 KV");
     }
-    require(bf16_rejected_on_tight_a4_budget,
-            "MIVK-VF-4 tight affine4 budget did not bound BF16 KV");
     std::string a4_alias_id;
     {
       detail::NativeBackend be_a4_alias(
@@ -1977,6 +2087,425 @@ void regression_l1_elastic_and_clear(const std::filesystem::path &fixtures,
   std::error_code ec;
   std::filesystem::remove_all(nvme_dir, ec);
 }
+
+void test_active_junction_320_turn_dynamic_tail(
+    const std::filesystem::path &fixtures,
+    const std::filesystem::path &libraries) {
+  struct DummySamplingKey {
+    bool operator==(const DummySamplingKey &) const = default;
+  };
+  struct EnvGuard {
+    const char *prev = nullptr;
+    EnvGuard() { prev = std::getenv("OMLX_M5_DISABLE_Q4_S10_JUNCTION_PIN"); }
+    ~EnvGuard() {
+      if (prev)
+        ::setenv("OMLX_M5_DISABLE_Q4_S10_JUNCTION_PIN", prev, 1);
+      else
+        ::unsetenv("OMLX_M5_DISABLE_Q4_S10_JUNCTION_PIN");
+    }
+  } env_guard;
+
+  const auto root = fixtures / "affine";
+  const auto config = load_qwen_model_config(root / "source/config.json");
+  const auto artifact = ArtifactModel::open(root / "model.omlxm5", true);
+  auto context = MetalContext::create();
+  auto weights = materialize_model(
+      artifact, plan_model_materialization(artifact, context), context);
+  constexpr std::uint32_t kMaxCtx = 4096U;
+  auto layers = build_qwen_layer_catalog(artifact, config, kMaxCtx, 64U);
+  const std::string exec_id = "p08.active.junction.320t";
+  QwenForward prog(context, weights, layers, config, kMaxCtx, libraries);
+  prog.bind_execution_identity(exec_id);
+  auto program_at = [&](std::size_t) -> QwenForward & { return prog; };
+
+  auto run_simulation = [&](int turns, bool disable_pin) -> int {
+    if (disable_pin)
+      ::setenv("OMLX_M5_DISABLE_Q4_S10_JUNCTION_PIN", "1", 1);
+    else
+      ::unsetenv("OMLX_M5_DISABLE_Q4_S10_JUNCTION_PIN");
+    prog.reset();
+    // Size checkpoint budget from a 512-token run so 2 checkpoints (resumed
+    // parent junction + next SessionAnchor) fit while 3+ trigger eviction pressure.
+    static_cast<void>(prog.run(prompt(512U, 11U)));
+    const std::uint64_t one_ckpt =
+        prog.checkpoint_bytes() + 512ULL * 4ULL + 4096ULL;
+    const std::uint64_t tight_budget = one_ckpt * 2U + one_ckpt / 2U;
+    prog.reset();
+
+    detail::SharedPrefixCache<DummySamplingKey> cache(tight_budget);
+    cache.set_max_unpinned_entries(2U);
+    const std::uint64_t session_hash = 0x51A6E6B000000001ULL;
+    std::vector<std::uint32_t> stable = prompt(128U, 11U);
+    static_cast<void>(prog.run(stable));
+    bool inserted = false;
+    static_cast<void>(cache.insert_checkpoint(
+        0U, exec_id, stable, DummySamplingKey{}, 0U, false, false, program_at,
+        &inserted, 0ULL, std::nullopt, PrefixCheckpointKind::SessionAnchor,
+        session_hash));
+    require(inserted, "failed to insert initial junction");
+    std::uint64_t junction_id = cache.last_inserted_id();
+
+    int lost_junction = 0;
+    for (int t = 0; t < turns; ++t) {
+      std::vector<std::uint32_t> probe_prompt = stable;
+      probe_prompt.push_back(std::uint32_t((31 * (t + 1) + 5) % 257));
+      const auto ph = detail::prefix_detail::compute_page_hashes(probe_prompt);
+      const auto m =
+          cache.find_best_prehashed(exec_id, probe_prompt, ph, {}, false);
+      if (!m.has_value() || m->matched_tokens < stable.size()) {
+        ++lost_junction;
+        prog.reset();
+        static_cast<void>(prog.run(stable));
+        static_cast<void>(cache.insert_checkpoint(
+            0U, exec_id, stable, DummySamplingKey{}, 0U, false, false,
+            program_at, &inserted, 0ULL, std::nullopt,
+            PrefixCheckpointKind::SessionAnchor, session_hash));
+        junction_id = cache.last_inserted_id();
+      } else {
+        bool cross = false;
+        static_cast<void>(cache.restore_into_slot(m->entry_index, 0U,
+                                                  program_at, cross));
+        junction_id = m->entry_id;
+      }
+      // Hold active lease on resumed junction while mid-turn reply checkpoints
+      // + 60-token ephemeral tail execute under tight budget pressure.
+      const bool held = cache.acquire_active_junction_lease(junction_id);
+      if (!disable_pin) {
+        require(held && cache.active_junction_lease_count(junction_id) == 1U,
+                "active_junction_lease must be held during turn");
+      }
+
+      // 4 mid-turn reply checkpoints at +16,+32,+48,+60 (ephemeral tail).
+      std::vector<std::uint32_t> turn_buf = stable;
+      for (int c = 0; c < 4; ++c) {
+        const std::size_t step_tok = (c < 3) ? 16U : 12U;
+        std::vector<std::uint32_t> chunk(step_tok);
+        for (std::size_t j = 0; j < step_tok; ++j) {
+          chunk[j] = std::uint32_t((31 * (t + 1) + 7 * c + j) % 257);
+        }
+        turn_buf.insert(turn_buf.end(), chunk.begin(), chunk.end());
+        static_cast<void>(prog.run(chunk));
+        const PrefixCheckpointKind ck_kind =
+            (c == 3) ? PrefixCheckpointKind::PostDecode
+                     : PrefixCheckpointKind::PreGenHistory;
+        static_cast<void>(cache.insert_checkpoint(
+            0U, exec_id, turn_buf, DummySamplingKey{}, 0U, false, false,
+            program_at, &inserted, 0ULL, std::nullopt, ck_kind, session_hash));
+      }
+
+      // Check whether the resumed parent junction survived until turn end.
+      const bool survived = cache.find_entry_index_by_id(junction_id).has_value();
+      if (!survived) {
+        ++lost_junction;
+      }
+
+      // Advance durable stable prefix by +4 tokens (dropping the 60 ephemeral
+      // tail tokens) and transfer lease to the new deeper SessionAnchor.
+      prog.reset();
+      for (std::size_t k = 0; k < 4U; ++k) {
+        stable.push_back(std::uint32_t((13 * t + 5 * k + 19) % 257));
+      }
+      if (stable.size() > 512U) {
+        // Keep stable prefix bounded in fixture context while continuing 320 turns.
+        stable = prompt(128U, std::size_t(t) + 99U);
+      }
+      static_cast<void>(prog.run(stable));
+      bool end_inserted = false;
+      static_cast<void>(cache.insert_checkpoint(
+          0U, exec_id, stable, DummySamplingKey{}, 0U, false, false,
+          program_at, &end_inserted, 0ULL, std::nullopt,
+          PrefixCheckpointKind::SessionAnchor, session_hash));
+      require(end_inserted, "end-of-turn durable SessionAnchor insertion failed");
+      const std::uint64_t next_junction_id = cache.last_inserted_id();
+      static_cast<void>(cache.release_active_junction_lease(junction_id));
+      junction_id = next_junction_id;
+    }
+    cache.clear_all(program_at);
+    return lost_junction;
+  };
+
+  const int lost_off = run_simulation(12, /*disable_pin=*/true);
+  const int lost_on = run_simulation(320, /*disable_pin=*/false);
+  std::cout << "s6b_junction_320t: lost_off_12t=" << lost_off
+            << " lost_on_320t=" << lost_on << '\n';
+  require(lost_off > 0,
+          "negative control expected junction eviction without lease protection");
+  require(lost_on == 0,
+          "320-turn dynamic-tail simulation lost an active resumed junction");
+
+  // Preemptive/soft-stopped chunked prefill progress preservation via Engine.
+  ::unsetenv("OMLX_M5_DISABLE_Q4_S10_JUNCTION_PIN");
+  auto opts = options(fixtures, libraries, true);
+  opts.max_context = 2048;
+  opts.path_overrides["prefill_chunk_size"] = "256";
+  opts.path_overrides["rolling_prefix_cache"] = "on";
+  opts.path_overrides["prefix_cache_bytes"] = std::to_string(64ULL << 20);
+  auto eng = Engine::create(opts);
+  const auto long_prompt = prompt(1536U, 77U);
+  auto progress = std::make_shared<PrefillProgressState>();
+  SubmitRequest pre_req;
+  for (auto tok : long_prompt)
+    pre_req.prompt_tokens.push_back(std::int32_t(tok));
+  pre_req.max_new_tokens = 4;
+  pre_req.prefill_progress = progress;
+  const auto req_id = eng->submit(pre_req);
+
+  const auto wait_deadline = std::chrono::steady_clock::now() + 30s;
+  bool cancelled_mid_prefill = false;
+  while (std::chrono::steady_clock::now() < wait_deadline) {
+    const auto done_tok = progress->processed_tokens.load(std::memory_order_acquire);
+    const auto ph = progress->phase.load(std::memory_order_acquire);
+    if (!cancelled_mid_prefill && ph == 1U && done_tok >= 512U &&
+        done_tok < long_prompt.size()) {
+      static_cast<void>(eng->cancel(req_id));
+      cancelled_mid_prefill = true;
+    }
+    const auto events = eng->poll_events(cancelled_mid_prefill ? 5ms : 0ms);
+    if (!cancelled_mid_prefill)
+      std::this_thread::yield();
+    bool finished = false;
+    for (const auto &ev : events) {
+      if (ev.request_id == req_id &&
+          (ev.kind == EventKind::aborted || ev.kind == EventKind::finished ||
+           ev.kind == EventKind::failed)) {
+        finished = true;
+      }
+    }
+    if (finished)
+      break;
+  }
+  const auto st_after_abort = eng->stats();
+  if (cancelled_mid_prefill) {
+    require(st_after_abort.prefix_cache_entries >= 1ULL,
+            "cancelled mid-prefill (>512 tokens) must preserve SessionAnchor checkpoint");
+    SubmitRequest replay_req;
+    for (auto tok : long_prompt)
+      replay_req.prompt_tokens.push_back(std::int32_t(tok));
+    replay_req.max_new_tokens = 2;
+    const auto replay_toks = run(*eng, replay_req);
+    require(!replay_toks.empty() && eng->stats().prefix_hits >= 1ULL,
+            "cancelled mid-prefill anchor must restore and yield a prefix hit");
+  }
+  eng->shutdown();
+}
+
+void test_stage6b_inflight_prefix_share(
+    const std::filesystem::path &fixtures,
+    const std::filesystem::path &libraries) {
+  struct DummySamplingKey {
+    bool operator==(const DummySamplingKey &) const = default;
+  };
+  using Cache = detail::SharedPrefixCache<DummySamplingKey>;
+  using Anchor = Cache::InFlightPrefillAnchor;
+
+  // 1) Direct SharedPrefixCache in-flight registry invariants.
+  {
+    Cache cache(64ULL << 20);
+    const std::string id = "exec-id-a";
+    auto p1_vec = std::make_shared<std::vector<std::uint32_t>>(prompt(1500U, 19U));
+    cache.register_inflight_producer(Anchor{
+        .producer_id = 1ULL,
+        .slot = 0U,
+        .identity = id,
+        .token_owner = p1_vec,
+        .current_offset = 256U,
+        .committed_offset = 0U,
+        .has_in_flight_async = true,
+    });
+    require(cache.has_inflight_producers() && cache.inflight_producer_count() == 1U,
+            "S6B producer registration failed");
+
+    // PositionCoupledV1 aligns down to 1024 tokens.
+    auto w_pc = prompt(1500U, 19U);
+    w_pc[1400] = 999U;
+    const auto m_pc = cache.find_inflight_prefix_match(
+        id, w_pc, 0U, SamplingContract::PositionCoupledV1, 1024U);
+    require(m_pc.has_value() && m_pc->producer_id == 1ULL &&
+                m_pc->shared_boundary == 1024U &&
+                !m_pc->requires_flush_at_current,
+            "S6B PositionCoupledV1 match mismatch");
+
+    // LegacyRejectionV1 aligns down to 64 tokens.
+    const auto m_leg = cache.find_inflight_prefix_match(
+        id, w_pc, 0U, SamplingContract::LegacyRejectionV1, 64U);
+    require(m_leg.has_value() && m_leg->shared_boundary == 1344U,
+            "S6B LegacyRejectionV1 64-tok alignment mismatch");
+
+    // Identical prompt stays strictly < waiter.size() (no anchor logits needed).
+    auto w_same_1024 = prompt(1024U, 19U);
+    const auto m_same_1024 = cache.find_inflight_prefix_match(
+        id, w_same_1024, 0U, SamplingContract::PositionCoupledV1, 1024U);
+    require(!m_same_1024.has_value(),
+            "S6B identical 1024-tok prompt must not return boundary == waiter.size()");
+
+    // Async flush trigger when boundary == current_offset > committed_offset.
+    cache.update_inflight_producer(1ULL, 1024U, 512U, true);
+    const auto m_flush = cache.find_inflight_prefix_match(
+        id, w_pc, 0U, SamplingContract::PositionCoupledV1, 1024U);
+    require(m_flush.has_value() && m_flush->requires_flush_at_current,
+            "S6B expected requires_flush_at_current when async hits boundary");
+
+    // Once committed_offset >= boundary, waiter no longer defers.
+    cache.update_inflight_producer(1ULL, 1024U, 1024U, false);
+    const auto m_done = cache.find_inflight_prefix_match(
+        id, w_pc, 0U, SamplingContract::PositionCoupledV1, 1024U);
+    require(!m_done.has_value(),
+            "S6B committed producer must not defer waiter");
+
+    // Identity mismatch is never matched.
+    cache.update_inflight_producer(1ULL, 0U, 0U, false);
+    require(!cache.find_inflight_prefix_match(
+                "other-id", w_pc, 0U, SamplingContract::PositionCoupledV1, 1024U)
+                 .has_value(),
+            "S6B mismatched execution identity must not match");
+
+    // Completion / unregister clears atomic fast-path flag.
+    cache.unregister_inflight_producer(1ULL);
+    require(!cache.has_inflight_producers() && cache.inflight_producer_count() == 0U,
+            "S6B unregister failed to clear active flag");
+  }
+
+  // Helper to construct a 1100-tok shared prefix + distinct suffix.
+  auto make_shared_req = [](const std::vector<std::uint32_t> &base,
+                            std::uint32_t salt, int max_new) {
+    SubmitRequest req;
+    req.prompt_tokens.reserve(base.size() + 30U);
+    for (auto t : base) {
+      req.prompt_tokens.push_back(std::int32_t(t));
+    }
+    for (std::uint32_t i = 0U; i < 30U; ++i) {
+      req.prompt_tokens.push_back(std::int32_t((37U * i + salt) % 257U));
+    }
+    req.max_new_tokens = max_new;
+    req.sampling.temperature = 0.0F;
+    return req;
+  };
+
+  auto collect_all = [](Engine &engine, const std::vector<std::uint64_t> &ids) {
+    std::unordered_map<std::uint64_t, std::vector<std::int32_t>> toks;
+    std::unordered_map<std::uint64_t, RequestStats> rstats;
+    std::unordered_map<std::uint64_t, EventKind> kinds;
+    const auto deadline = std::chrono::steady_clock::now() + 60s;
+    while (kinds.size() < ids.size() &&
+           std::chrono::steady_clock::now() < deadline) {
+      for (const auto &ev : engine.poll_events(10ms)) {
+        if (ev.kind == EventKind::tokens) {
+          toks[ev.request_id].insert(toks[ev.request_id].end(),
+                                     ev.tokens.begin(), ev.tokens.end());
+        } else if (ev.kind == EventKind::finished ||
+                   ev.kind == EventKind::aborted ||
+                   ev.kind == EventKind::failed) {
+          kinds[ev.request_id] = ev.kind;
+          if (ev.request_stats.has_value()) {
+            rstats[ev.request_id] = *ev.request_stats;
+          }
+        }
+      }
+    }
+    require(kinds.size() == ids.size(), "S6B concurrent requests timed out");
+    return std::tuple{std::move(toks), std::move(rstats), std::move(kinds)};
+  };
+
+  // 2) End-to-end Engine concurrent cold-start test (ON).
+  const auto shared_base = prompt(1100U, 41U);
+  std::vector<std::vector<std::int32_t>> solo_outputs(3);
+  {
+    ::unsetenv("OMLX_M5_DISABLE_Q4_S10_INFLIGHT_PREFIX_SHARE");
+    ::setenv("OMLX_M5_ENABLE_Q4_S10_INFLIGHT_PREFIX_SHARE", "1", 1);
+    auto opts = options(fixtures, libraries, true);
+    opts.max_context = 2048;
+    opts.max_concurrency = 4;
+    opts.sampling_contract = "position_coupled_v1";
+    opts.path_overrides["prefill_chunk_size"] = "256";
+    opts.path_overrides["rolling_prefix_cache"] = "on";
+    opts.path_overrides["prefix_cache_bytes"] = std::to_string(64ULL << 20);
+
+    // Solo reference outputs.
+    {
+      auto ref_eng = Engine::create(opts);
+      for (std::size_t i = 0; i < 3; ++i) {
+        solo_outputs[i] = run(*ref_eng, make_shared_req(shared_base, 11U + std::uint32_t(i * 17U), 4));
+      }
+      ref_eng->shutdown();
+    }
+
+    // Concurrent cold-start launch: producer computes 1024 once, siblings fork mount.
+    {
+      ScopedEnv no_lazy("OMLX_M5_DISABLE_Q4_S10_6D_LAZY_SLOTS", "1");
+      auto eng = Engine::create(opts);
+      std::vector<std::uint64_t> ids;
+      for (std::size_t i = 0; i < 3; ++i) {
+        ids.push_back(eng->submit(
+            make_shared_req(shared_base, 11U + std::uint32_t(i * 17U), 4)));
+      }
+      auto [toks, rstats, kinds] = collect_all(*eng, ids);
+      std::size_t cold_count = 0;
+      std::size_t forked_count = 0;
+      for (std::size_t i = 0; i < 3; ++i) {
+        require(kinds[ids[i]] == EventKind::finished,
+                "S6B ON concurrent request did not finish");
+        require(toks[ids[i]] == solo_outputs[i],
+                "S6B ON concurrent output diverged from solo greedy output");
+        if (rstats[ids[i]].prefix_restored_tokens == 0U) {
+          ++cold_count;
+        } else if (rstats[ids[i]].prefix_restored_tokens == 1088U) {
+          ++forked_count;
+        }
+      }
+      require(cold_count == 1U && forked_count == 2U,
+              "S6B ON expected 1 cold producer + 2 forked waiters @ 1088 tok");
+      eng->shutdown();
+    }
+
+    // 3) Producer cancel while sibling waits must unblock waiter cleanly.
+    {
+      auto eng = Engine::create(opts);
+      const auto prod_id = eng->submit(make_shared_req(shared_base, 91U, 4));
+      const auto wait_id = eng->submit(make_shared_req(shared_base, 107U, 4));
+      static_cast<void>(eng->cancel(prod_id));
+      auto [toks, rstats, kinds] = collect_all(*eng, {prod_id, wait_id});
+      require(kinds[wait_id] == EventKind::finished && !toks[wait_id].empty(),
+              "S6B waiting sibling must finish after producer cancellation");
+      eng->shutdown();
+    }
+
+    // 4) Rollback toggle disables waiting (all 3 start cold).
+    {
+      const char *prev_lazy = std::getenv("OMLX_M5_DISABLE_Q4_S10_6D_LAZY_SLOTS");
+      const std::string saved_lazy = prev_lazy ? prev_lazy : "";
+      const bool had_lazy = (prev_lazy != nullptr);
+      ::setenv("OMLX_M5_DISABLE_Q4_S10_6D_LAZY_SLOTS", "1", 1);
+      ::setenv("OMLX_M5_DISABLE_Q4_S10_INFLIGHT_PREFIX_SHARE", "1", 1);
+      auto eng = Engine::create(opts);
+      std::vector<std::uint64_t> ids;
+      for (std::size_t i = 0; i < 3; ++i) {
+        ids.push_back(eng->submit(
+            make_shared_req(shared_base, 11U + std::uint32_t(i * 17U), 4)));
+      }
+      auto [toks, rstats, kinds] = collect_all(*eng, ids);
+      std::size_t cold_count = 0;
+      for (std::size_t i = 0; i < 3; ++i) {
+        require(kinds[ids[i]] == EventKind::finished,
+                "S6B OFF concurrent request did not finish");
+        require(toks[ids[i]] == solo_outputs[i],
+                "S6B OFF concurrent output diverged from solo greedy output");
+        if (rstats[ids[i]].prefix_restored_tokens == 0U) {
+          ++cold_count;
+        }
+      }
+      require(cold_count == 3U,
+              "S6B OFF rollback must not defer concurrent cold starts");
+      eng->shutdown();
+      ::unsetenv("OMLX_M5_DISABLE_Q4_S10_INFLIGHT_PREFIX_SHARE");
+      if (had_lazy) {
+        ::setenv("OMLX_M5_DISABLE_Q4_S10_6D_LAZY_SLOTS", saved_lazy.c_str(), 1);
+      } else {
+        ::unsetenv("OMLX_M5_DISABLE_Q4_S10_6D_LAZY_SLOTS");
+      }
+    }
+    ::unsetenv("OMLX_M5_ENABLE_Q4_S10_INFLIGHT_PREFIX_SHARE");
+  }
+}
 } // namespace
 int main(int argc, char **argv) {
   try {
@@ -1994,6 +2523,8 @@ int main(int argc, char **argv) {
     regression_phase3_runtime(argv[1], argv[2]);
     regression_kv_reap_and_ttl(argv[1], argv[2]);
     regression_l1_elastic_and_clear(argv[1], argv[2]);
+    test_active_junction_320_turn_dynamic_tail(argv[1], argv[2]);
+    test_stage6b_inflight_prefix_share(argv[1], argv[2]);
     std::cout << "P08 complete checkpoint, multi-entry LRU, cross-seed hits, DFlash and rolling multi-turn passed\n";
     return 0;
   } catch (const std::exception &error) {

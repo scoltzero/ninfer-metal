@@ -860,7 +860,7 @@ make_forward(LoadedDirect &ld, const BuiltModel &m,
   pf_opts.artifact_digest = ld.digest;
   return std::make_unique<QwenForward>(
       ld.ctx, ld.weights, ld.layers, m.config, max_context, libs,
-      std::span<const U32>{}, false, false, false, std::nullopt, true, false,
+      std::span<const U32>{}, false, false, std::nullopt, true, false,
       std::nullopt, LinearNumericPolicy::RowExactPortableV1,
       SamplingContract::PositionCoupledV1, AttentionNumericPolicy::RowExactV1,
       false, "affine4_g128", nullptr, enable_flash_nax, 0U, nullptr, nullptr,
@@ -916,9 +916,6 @@ int main(int argc, char **argv) {
     require(argc == 2,
             "Usage: omlx_m5_prefill_all_modes_e2e_tests METALLIB_DIR");
     const std::filesystem::path libs(argv[1]);
-
-    // Unlock Metal 4 NAX kernels on M4 + macOS 27 so ALL 5 modules execute live.
-    ScopedEnv force_nax("OMLX_M5_FORCE_NAX_APPLE10", "1");
 
     const auto tmp_root =
         std::filesystem::temp_directory_path() /
@@ -1196,8 +1193,10 @@ int main(int argc, char **argv) {
           PrefillAttentionMode::ExactNax, false, false, true, true));
       static_cast<void>(run_engine_request(*eng, prompt2080, 4));
       const auto st = eng->stats();
+      // Commit 0917a91f raised kW4A8DefaultMinTokens to 48U, so the 32-tok tail
+      // runs BF16 while both 1024-tok chunks run W4A8 (>= 2048).
       require(st.prefill_linear_mode == "w4a8" && st.prefill_ane_offload &&
-                  st.prefill_w4a8_tokens >= 2080ULL,
+                  st.prefill_w4a8_tokens >= 2048ULL,
               "Engine w4a8+ane_offload 2080-tok telemetry mismatch");
       if (st.prefill_ane_active) {
         require(std::abs(st.prefill_ane_split_alpha - 0.15) < 1e-6 &&

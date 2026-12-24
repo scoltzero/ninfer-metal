@@ -152,6 +152,12 @@ typedef struct MivGrammarCallbacks {
       const int32_t *committed_tokens,
       size_t committed_tokens_len);
   void (*destroy)(void *ctx);
+  // [MODEL:Qwen4-35B-A3B] Stage 5B (WI-D4): Optional non-mutating forced-token
+  // fast-forward query (returns number of tokens written to `out_tokens`).
+  size_t (*compute_forced_tokens)(
+      void *ctx,
+      uint32_t *out_tokens,
+      size_t max_tokens);
 } MivGrammarCallbacks;
 
 // Input parameters for preparing/submitting a chat request through C++

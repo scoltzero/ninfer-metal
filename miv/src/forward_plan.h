@@ -8,6 +8,8 @@
 #include <cmath>
 #include <cstdlib>
 #include <cstring>
+#include <filesystem>
+#include <fstream>
 #include <limits>
 #include <map>
 #include <optional>
@@ -31,6 +33,33 @@ inline bool env_flag_enabled(const char *name) {
     return false;
   const std::string_view sv(val);
   return sv == "1" || sv == "true" || sv == "TRUE" || sv == "on" || sv == "ON";
+}
+
+// [MODEL:Qwen3.8-Flash-Next] WI6.8a: Master & per-sublayer rollback/ablation switches for M=9..16 fast paths.
+[[nodiscard]] inline bool fn_s6_m16_cliff_disabled() noexcept {
+  return env_flag_enabled("OMLX_M5_DISABLE_FN_S6_M16_CLIFF");
+}
+[[nodiscard]] inline bool fn_s6_m16_hc_disabled() noexcept {
+  return fn_s6_m16_cliff_disabled() ||
+         env_flag_enabled("OMLX_M5_DISABLE_FN_S6_M16_HC");
+}
+[[nodiscard]] inline bool fn_s6_m16_gdn_disabled() noexcept {
+  return fn_s6_m16_cliff_disabled() ||
+         env_flag_enabled("OMLX_M5_DISABLE_FN_S6_M16_GDN");
+}
+[[nodiscard]] inline bool fn_s6_m16_qsa_disabled() noexcept {
+  return fn_s6_m16_cliff_disabled() ||
+         env_flag_enabled("OMLX_M5_DISABLE_FN_S6_M16_QSA");
+}
+[[nodiscard]] inline bool fn_s6_m16_moe_v4_disabled() noexcept {
+  return fn_s6_m16_cliff_disabled() ||
+         env_flag_enabled("OMLX_M5_DISABLE_FN_S6_M16_MOE_V4");
+}
+[[nodiscard]] inline U32 fn_s6_m16_disabled_mask() noexcept {
+  return (fn_s6_m16_hc_disabled() ? 1U : 0U) |
+         (fn_s6_m16_gdn_disabled() ? 2U : 0U) |
+         (fn_s6_m16_qsa_disabled() ? 4U : 0U) |
+         (fn_s6_m16_moe_v4_disabled() ? 8U : 0U);
 }
 struct Ref {
   const MetalBuffer *buffer = nullptr;
@@ -159,39 +188,6 @@ struct Fnv1a64 {
   }
 };
 
-// M4-only promotions measured on original 27B/35B slices. The owning Program
-// additionally checks the physical device; M5 keeps its existing route until
-// target-hardware qualification.
-inline bool qualified_m4_matrix_t8(const MaterializedWeightView &weight, U32 n,
-                                   U32 k, U32 capacity) {
-  if (capacity != 8)
-    return false;
-  return (weight.format == "oq_affine_q4_g64_bf16_v1" && n == 248320 &&
-          k == 5120) ||
-         (weight.format == "oq_affine_q5_g64_bf16_v1" && n == 5120 &&
-          k == 17408) ||
-         (weight.format == "oq_affine_q5_g128_bf16_v1" && n == 8192 &&
-          k == 2048) ||
-         (weight.format == "oq_affine_q6_g64_bf16_v1" && n == 8192 &&
-          k == 2048) ||
-         (weight.format == "oq_affine_q8_g64_bf16_v1" && n == 248320 &&
-          k == 2048) ||
-         (weight.format == "mxfp4_e2m1_g32_e8m0_v1" && n == 248320 &&
-          (k == 5120 || k == 2048));
-}
-
-inline bool qualified_m4_lane_t1(const MaterializedWeightView &weight, U32 n,
-                                 U32 k, U32 capacity) {
-  if (capacity != 1)
-    return false;
-  return (weight.format == "oq_affine_q4_g64_bf16_v1" && n == 248320 &&
-          k == 5120) ||
-         (weight.format == "oq_affine_q5_g64_bf16_v1" && n == 5120 &&
-          k == 17408) ||
-         (weight.format == "mxfp4_e2m1_g32_e8m0_v1" && n == 248320 &&
-          k == 5120);
-}
-
 struct ForwardStage {
   std::string name;
   U32 location = 0;
@@ -244,6 +240,22 @@ struct Profile {
   bool used_sage2 = false;
   bool used_minference = false;
   U32 minf_context_envelope = 0;
+  std::optional<U32> ple_first_dispatch_index;
+  struct QsaAttnBoundary {
+    U32 qsa_layer_idx = 0U;
+    U32 block_index = 0U;
+    U32 dispatch_index = 0U;
+  };
+  std::vector<QsaAttnBoundary> qsa_attn_boundaries;
+  std::vector<U64> gdn_tree_deferred_offsets;
+  // Stage 9-3(b) default-OFF MoE dispatch metadata.
+  struct DebugDispatchMeta {
+    std::string function;
+    MetalDispatchSize grid{};
+    MetalDispatchSize threads{};
+    bool barrier_before = false;
+  };
+  std::vector<DebugDispatchMeta> debug_dispatch_meta;
 };
 
 inline void ensure_profile_icb(const MetalContext &context, Profile &profile) {
@@ -324,6 +336,24 @@ public:
     descriptor.key = prefix + ".t" + std::to_string(capacity);
     descriptor.icb_qualified =
         context.capabilities().profile.compute_icb_eligible;
+    if (const char *dir = std::getenv("OMLX_M5_DUMP_ICB_AUDIT_DIR");
+        dir != nullptr && dir[0] != '\0') {
+      audit_dir_ = dir;
+      if (const char *flt = std::getenv("OMLX_M5_DUMP_ICB_AUDIT_FILTER");
+          flt != nullptr && flt[0] != '\0') {
+        audit_filter_ = flt;
+      }
+    }
+  }
+
+  [[nodiscard]] bool audit_enabled() const noexcept {
+    return !audit_dir_.empty();
+  }
+
+  void name_buffer(const MetalBuffer *buf, std::string name) {
+    if (!audit_dir_.empty() && buf != nullptr && !name.empty()) {
+      audit_buf_names_[buf] = std::move(name);
+    }
   }
 
   void begin_stage(std::string name) {
@@ -403,6 +433,10 @@ public:
     record.row_exact_eligible = exact_eligible;
   }
 
+  [[nodiscard]] U32 dispatch_count() const noexcept {
+    return static_cast<U32>(descriptor.dispatches.size());
+  }
+
   MetalDispatchDescriptor &emit(std::string lib, std::string function,
                                 MetalDispatchSize grid,
                                 MetalDispatchSize threads,
@@ -429,6 +463,14 @@ public:
                                     .threads_per_threadgroup = threads};
     std::vector<const MetalBuffer *> dispatch_reads;
     std::vector<const MetalBuffer *> dispatch_writes;
+    struct AuditOp {
+      U32 arg = 0;
+      const MetalBuffer *buf = nullptr;
+      U64 offset = 0;
+      U64 bytes = 0;
+      std::string access;
+    };
+    std::vector<AuditOp> audit_ops;
     bool unknown_access = std::any_of(
         pipeline_info.bindings.begin(), pipeline_info.bindings.end(),
         [](const auto &binding) { return binding.kind != "buffer"; });
@@ -454,6 +496,10 @@ public:
         if (binding_it->access != "read_write")
           unknown_access = true;
       }
+      if (!audit_dir_.empty()) {
+        audit_ops.push_back({index, ref.buffer, ref.offset, ref.bytes,
+                             binding_it->access});
+      }
       const BindingKey bkey{ref.buffer, ref.offset};
       U32 slot = 0;
       if (const auto found = binding_slots_.find(bkey);
@@ -469,38 +515,153 @@ public:
                                    .minimum_bytes = ref.bytes});
     }
     bool need_barrier = false;
+    std::string audit_trigger = "none";
+    bool audit_ptr_disjoint = false;
     if (!descriptor.dispatches.empty()) {
       if (barrier_override.has_value()) {
         need_barrier = *barrier_override;
+        if (need_barrier)
+          audit_trigger = "override_true";
       } else {
         need_barrier = unknown_access;
+        if (need_barrier)
+          audit_trigger = "unknown_access";
         if (!need_barrier) {
           for (const auto *buf : dispatch_reads) {
             if (written_since_barrier.contains(buf)) {
               need_barrier = true;
+              audit_trigger = "raw_ptr";
               break;
             }
           }
         }
         if (!need_barrier) {
           for (const auto *buf : dispatch_writes) {
-            if (written_since_barrier.contains(buf) ||
-                read_since_barrier.contains(buf)) {
+            if (written_since_barrier.contains(buf)) {
               need_barrier = true;
+              audit_trigger = "waw_ptr";
+              break;
+            }
+            if (read_since_barrier.contains(buf)) {
+              need_barrier = true;
+              audit_trigger = "war_ptr";
               break;
             }
           }
         }
       }
+      if (!audit_dir_.empty() && need_barrier &&
+          (audit_trigger == "raw_ptr" || audit_trigger == "waw_ptr" ||
+           audit_trigger == "war_ptr")) {
+        auto ranges_overlap = [](U64 o0, U64 b0, U64 o1, U64 b1) noexcept {
+          const U64 e0 = (b0 > std::numeric_limits<U64>::max() - o0)
+                             ? std::numeric_limits<U64>::max()
+                             : o0 + b0;
+          const U64 e1 = (b1 > std::numeric_limits<U64>::max() - o1)
+                             ? std::numeric_limits<U64>::max()
+                             : o1 + b1;
+          return (o0 < e1) && (o1 < e0);
+        };
+        bool any_range_hit = false;
+        for (const auto &op : audit_ops) {
+          const bool is_r = (op.access == "read" || op.access != "write");
+          const bool is_w = (op.access == "write" || op.access != "read");
+          if (is_r) {
+            if (auto it = audit_written_ranges_.find(op.buf);
+                it != audit_written_ranges_.end()) {
+              for (const auto &[wo, wb] : it->second) {
+                if (ranges_overlap(op.offset, op.bytes, wo, wb)) {
+                  any_range_hit = true;
+                  break;
+                }
+              }
+            }
+          }
+          if (!any_range_hit && is_w) {
+            if (auto it = audit_written_ranges_.find(op.buf);
+                it != audit_written_ranges_.end()) {
+              for (const auto &[wo, wb] : it->second) {
+                if (ranges_overlap(op.offset, op.bytes, wo, wb)) {
+                  any_range_hit = true;
+                  break;
+                }
+              }
+            }
+            if (!any_range_hit) {
+              if (auto it = audit_read_ranges_.find(op.buf);
+                  it != audit_read_ranges_.end()) {
+                for (const auto &[ro, rb] : it->second) {
+                  if (ranges_overlap(op.offset, op.bytes, ro, rb)) {
+                    any_range_hit = true;
+                    break;
+                  }
+                }
+              }
+            }
+          }
+          if (any_range_hit)
+            break;
+        }
+        audit_ptr_disjoint = !any_range_hit;
+      }
       if (need_barrier) {
         read_since_barrier.clear();
         written_since_barrier.clear();
+        if (!audit_dir_.empty()) {
+          audit_read_ranges_.clear();
+          audit_written_ranges_.clear();
+        }
       }
     }
     for (const auto *buf : dispatch_reads)
       read_since_barrier.insert(buf);
     for (const auto *buf : dispatch_writes)
       written_since_barrier.insert(buf);
+    if (!audit_dir_.empty()) {
+      for (const auto &op : audit_ops) {
+        if (op.access == "read" || op.access != "write") {
+          audit_read_ranges_[op.buf].emplace_back(op.offset, op.bytes);
+        }
+        if (op.access == "write" || op.access != "read") {
+          audit_written_ranges_[op.buf].emplace_back(op.offset, op.bytes);
+        }
+      }
+      AuditDispatch rec{};
+      rec.index = static_cast<U32>(descriptor.dispatches.size());
+      rec.stage = active_stage;
+      rec.sublayer = active_sublayer_category;
+      rec.layer = active_sublayer_layer;
+      rec.library = lib;
+      rec.function = function;
+      rec.grid = grid;
+      rec.threads = threads;
+      rec.barrier_before = need_barrier;
+      rec.barrier_override = barrier_override.has_value()
+                                 ? (*barrier_override ? "true" : "false")
+                                 : "none";
+      rec.unknown_access = unknown_access;
+      rec.trigger_reason = audit_trigger;
+      rec.ptr_overlap_disjoint_range = audit_ptr_disjoint;
+      rec.operands.reserve(audit_ops.size());
+      for (const auto &op : audit_ops) {
+        U32 bid = 0;
+        if (auto it = audit_buf_ids_.find(op.buf); it != audit_buf_ids_.end()) {
+          bid = it->second;
+        } else {
+          bid = static_cast<U32>(audit_buf_ids_.size() + 1U);
+          audit_buf_ids_.emplace(op.buf, bid);
+        }
+        std::string bname;
+        if (auto it = audit_buf_names_.find(op.buf);
+            it != audit_buf_names_.end()) {
+          bname = it->second;
+        }
+        rec.operands.push_back(
+            {op.arg, bid, std::move(bname), op.buf->size(), op.offset,
+             op.bytes, op.access});
+      }
+      audit_dispatches_.push_back(std::move(rec));
+    }
     if (cached_group_sum) {
       for (const auto *buf : dispatch_writes) {
         if (buf == cached_group_sum->input_buffer ||
@@ -599,6 +760,29 @@ public:
     close_stage();
     close_sublayer();
     descriptor.dispatches.front().barrier_before = false;
+    if (const char *mp = std::getenv("OMLX_M5_PROFILE_MOE_DISPATCHES");
+        mp != nullptr && mp[0] != '\0') {
+      profile.debug_dispatch_meta.clear();
+      profile.debug_dispatch_meta.reserve(descriptor.dispatches.size());
+      for (const auto &d : descriptor.dispatches) {
+        profile.debug_dispatch_meta.push_back(
+            {d.pipeline_key, d.grid, d.threads_per_threadgroup,
+             d.barrier_before});
+      }
+    }
+    if (!audit_dir_.empty() && !audit_dispatches_.empty()) {
+      audit_dispatches_.front().barrier_before = false;
+      audit_dispatches_.front().trigger_reason = "none";
+      const bool match = audit_filter_.empty()
+                             ? (profile.capacity == 8U)
+                             : (descriptor.key.find(audit_filter_) !=
+                                    std::string::npos &&
+                                (profile.capacity == 8U ||
+                                 audit_filter_.find(".t") != std::string::npos));
+      if (match) {
+        write_audit_json(descriptor.key);
+      }
+    }
     descriptor.ranges.push_back(
         {"full", 0, static_cast<U32>(descriptor.dispatches.size())});
     for (const auto &stage : profile.stages)
@@ -679,6 +863,115 @@ private:
   std::optional<F16CastKey> cached_f16_cast;
   std::optional<A8QuantKey> cached_a8_quant;
   std::optional<A4QuantKey> cached_a4_quant;
+
+  // Stage 9-3(f) default-OFF ICB dependency audit state.
+  struct AuditOperand {
+    U32 arg = 0;
+    U32 buf_id = 0;
+    std::string buf_name;
+    U64 buf_size = 0;
+    U64 offset = 0;
+    U64 bytes = 0;
+    std::string access;
+  };
+  struct AuditDispatch {
+    U32 index = 0;
+    std::string stage;
+    std::string sublayer;
+    U16 layer = 0xFFFFu;
+    std::string library;
+    std::string function;
+    MetalDispatchSize grid{};
+    MetalDispatchSize threads{};
+    bool barrier_before = false;
+    std::string barrier_override;
+    bool unknown_access = false;
+    std::string trigger_reason;
+    bool ptr_overlap_disjoint_range = false;
+    std::vector<AuditOperand> operands;
+  };
+  std::string audit_dir_;
+  std::string audit_filter_;
+  std::unordered_map<const MetalBuffer *, U32> audit_buf_ids_;
+  std::unordered_map<const MetalBuffer *, std::string> audit_buf_names_;
+  std::unordered_map<const MetalBuffer *, std::vector<std::pair<U64, U64>>>
+      audit_read_ranges_;
+  std::unordered_map<const MetalBuffer *, std::vector<std::pair<U64, U64>>>
+      audit_written_ranges_;
+  std::vector<AuditDispatch> audit_dispatches_;
+
+  static std::string json_esc(std::string_view s) {
+    std::string out;
+    out.reserve(s.size() + 4);
+    for (char c : s) {
+      if (c == '\\') out += "\\\\";
+      else if (c == '"') out += "\\\"";
+      else if (c == '\n') out += "\\n";
+      else if (c == '\r') out += "\\r";
+      else if (c == '\t') out += "\\t";
+      else out += c;
+    }
+    return out;
+  }
+
+  void write_audit_json(const std::string &plan_key) const {
+    std::filesystem::create_directories(audit_dir_);
+    Fnv1a64 hasher;
+    hasher.str(plan_key);
+    std::string safe = plan_key;
+    for (char &c : safe) {
+      if (!(std::isalnum(static_cast<unsigned char>(c)) || c == '.' ||
+            c == '_' || c == '-')) {
+        c = '_';
+      }
+    }
+    if (safe.size() > 160U) {
+      safe.resize(160U);
+    }
+    safe += "." + hasher.hex();
+    const auto path = std::filesystem::path(audit_dir_) / (safe + ".json");
+    std::ofstream out(path, std::ios::binary | std::ios::trunc);
+    if (!out) {
+      std::fprintf(stderr, "miv audit write failed: %s\n", path.c_str());
+      return;
+    }
+    out << "{\"plan_key\":\"" << json_esc(plan_key)
+        << "\",\"capacity\":" << profile.capacity
+        << ",\"context_envelope\":" << profile.context_envelope
+        << ",\"dispatches\":[";
+    for (std::size_t i = 0; i < audit_dispatches_.size(); ++i) {
+      const auto &d = audit_dispatches_[i];
+      if (i) out << ',';
+      out << "{\"index\":" << d.index
+          << ",\"stage\":\"" << json_esc(d.stage)
+          << "\",\"sublayer\":\"" << json_esc(d.sublayer)
+          << "\",\"layer\":" << (d.layer == 0xFFFFu ? -1 : int(d.layer))
+          << ",\"lib\":\"" << json_esc(d.library)
+          << "\",\"fn\":\"" << json_esc(d.function)
+          << "\",\"grid\":[" << d.grid.width << ',' << d.grid.height << ',' << d.grid.depth
+          << "],\"threads\":[" << d.threads.width << ',' << d.threads.height << ',' << d.threads.depth
+          << "],\"barrier_before\":" << (d.barrier_before ? "true" : "false")
+          << ",\"barrier_override\":\"" << d.barrier_override
+          << "\",\"unknown_access\":" << (d.unknown_access ? "true" : "false")
+          << ",\"trigger_reason\":\"" << d.trigger_reason
+          << "\",\"ptr_overlap_disjoint_range\":"
+          << (d.ptr_overlap_disjoint_range ? "true" : "false")
+          << ",\"operands\":[";
+      for (std::size_t j = 0; j < d.operands.size(); ++j) {
+        const auto &op = d.operands[j];
+        if (j) out << ',';
+        out << "{\"arg\":" << op.arg
+            << ",\"buf_id\":" << op.buf_id
+            << ",\"buf_name\":\"" << json_esc(op.buf_name)
+            << "\",\"buf_size\":" << op.buf_size
+            << ",\"offset\":" << op.offset
+            << ",\"bytes\":" << op.bytes
+            << ",\"access\":\"" << json_esc(op.access) << "\"}";
+      }
+      out << "]}";
+    }
+    out << "]}\n";
+  }
 };
 struct ForwardLinearSelection {
   std::string library, function, group_function, family;
@@ -894,10 +1187,9 @@ inline bool row_exact_routes_compatible(const ForwardLinearSelection &a,
 // Probe candidates outside the qualified table stay in isolated benchmarks.
 inline ForwardLinearDecision resolve_linear_route(
     const MaterializedWeightView &weight, U32 n, U32 k, U32 capacity,
-    std::string_view device_name, bool enable_m4_short_routes,
+    const DeviceCapability &device_cap,
     const std::optional<QwenLinearRouteOverride> &diagnostic_override = {},
-    LinearNumericPolicy numeric_policy = LinearNumericPolicy::Legacy,
-    std::optional<U32> apple_gpu_family = {}) {
+    LinearNumericPolicy numeric_policy = LinearNumericPolicy::Legacy) {
   if (numeric_policy != LinearNumericPolicy::Legacy &&
       numeric_policy != LinearNumericPolicy::RowExactPortableV1)
     throw std::invalid_argument("unknown Linear numeric policy");
@@ -907,12 +1199,9 @@ inline ForwardLinearDecision resolve_linear_route(
     return {select_row_exact_linear_route(weight.format, n, k, capacity),
             "row_exact_portable_v1", "legacy_short_routes_not_row_exact", false};
   }
-  const bool override_supported =
-      apple_gpu_family ? (*apple_gpu_family >= 9)
-                       : (device_name.starts_with("Apple M4") ||
-                          device_name.starts_with("Apple M5"));
-  if (diagnostic_override && !override_supported)
-    throw std::invalid_argument("linear A/B override requires Apple GPU family 9+");
+  if (diagnostic_override && !device_cap.is_apple10_or_newer)
+    throw std::invalid_argument(
+        "linear A/B override requires Apple GPU family 10+");
   const bool matched =
       diagnostic_override && diagnostic_override->object == weight.name &&
       diagnostic_override->format == weight.format &&
@@ -930,20 +1219,9 @@ inline ForwardLinearDecision resolve_linear_route(
         choice == "lane" && capacity == 8, choice == "matrix");
     return {std::move(route), "diagnostic_exact_override", {}, true};
   }
-  const bool m4 = device_name == "Apple M4";
-  const bool lane = m4 && enable_m4_short_routes &&
-                    qualified_m4_lane_t1(weight, n, k, capacity);
-  const bool matrix = m4 && enable_m4_short_routes &&
-                      qualified_m4_matrix_t8(weight, n, k, capacity);
   auto route =
-      select_linear_route(weight.format, n, k, capacity, lane, false, matrix);
-  if (lane || matrix)
-    return {std::move(route), "m4_qualified_shape", {}, false};
-  return {std::move(route), "baseline",
-          !m4                       ? "device_unqualified"
-          : !enable_m4_short_routes ? "m4_short_routes_disabled"
-                                    : "shape_or_width_unqualified",
-          false};
+      select_linear_route(weight.format, n, k, capacity, false, false, false);
+  return {std::move(route), "baseline", {}, false};
 }
 
 inline std::string select_grouped_expert_kernel(std::string_view format) {

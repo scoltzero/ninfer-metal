@@ -1,6 +1,11 @@
 #import <Foundation/Foundation.h>
 #import <Metal/Metal.h>
 
+#if defined(__APPLE__)
+#include <CoreFoundation/CoreFoundation.h>
+#include <IOKit/IOKitLib.h>
+#endif
+
 #include "omlx_m5/metal.h"
 
 #include <CommonCrypto/CommonDigest.h>
@@ -10,7 +15,9 @@
 #include <atomic>
 #include <bit>
 #include <chrono>
+#include <cstdlib>
 #include <cstring>
+#include <deque>
 #include <dispatch/dispatch.h>
 #include <exception>
 #include <mach/mach_time.h>
@@ -35,6 +42,57 @@ namespace {
 
 std::string ns_string(NSString *value) {
   return value == nil ? std::string{} : std::string([value UTF8String]);
+}
+
+std::uint32_t probe_apple_gpu_family(id<MTLDevice> device) {
+  for (std::uint32_t family = 15; family >= 1; --family) {
+    const auto candidate = static_cast<MTLGPUFamily>(1000 + family);
+    if ([device supportsFamily:candidate]) {
+      return family;
+    }
+  }
+  return 0;
+}
+
+std::uint32_t probe_agx_gpu_cores_once() noexcept {
+#if defined(__APPLE__)
+  static const std::uint32_t cached = []() noexcept -> std::uint32_t {
+    CFMutableDictionaryRef matching = IOServiceMatching("AGXAccelerator");
+    if (!matching) {
+      return 0;
+    }
+    io_iterator_t iter = 0;
+    if (IOServiceGetMatchingServices(kIOMainPortDefault, matching, &iter) !=
+        KERN_SUCCESS) {
+      return 0;
+    }
+    std::uint32_t cores = 0;
+    while (io_object_t service = IOIteratorNext(iter)) {
+      CFTypeRef prop = IORegistryEntryCreateCFProperty(
+          service, CFSTR("gpu-core-count"), kCFAllocatorDefault, 0);
+      if (prop) {
+        if (CFGetTypeID(prop) == CFNumberGetTypeID()) {
+          int val = 0;
+          if (CFNumberGetValue(static_cast<CFNumberRef>(prop), kCFNumberIntType,
+                               &val) &&
+              val > 0) {
+            cores = static_cast<std::uint32_t>(val);
+          }
+        }
+        CFRelease(prop);
+      }
+      IOObjectRelease(service);
+      if (cores > 0) {
+        break;
+      }
+    }
+    IOObjectRelease(iter);
+    return cores;
+  }();
+  return cached;
+#else
+  return 0;
+#endif
 }
 
 NSString *to_ns_string(const std::string &value) {
@@ -357,11 +415,20 @@ public:
     ledger->add_buffer(length);
   }
 
-  ~Impl() { ledger->remove_buffer(length); }
+  ~Impl() {
+    if (length > 0 && ledger != nullptr) {
+      ledger->remove_buffer(length);
+    }
+  }
 
   id<MTLBuffer> buffer;
   std::shared_ptr<ResourceLedger> ledger;
   std::uint64_t length = 0;
+  id<MTLDevice> released_device = nil;
+  MTLResourceOptions released_options =
+      MTLResourceStorageModeShared | MTLResourceHazardTrackingModeTracked;
+  std::uint64_t released_length = 0;
+  bool released = false;
 };
 
 class MetalHeap::Impl {
@@ -397,10 +464,23 @@ public:
       throw std::runtime_error("Metal device is unavailable");
     }
     @autoreleasepool {
+      capabilities.device_name = ns_string([device name]);
+      const std::uint32_t detected_family = probe_apple_gpu_family(device);
+      validate_apple10_runtime_device(detected_family,
+                                      capabilities.device_name);
+
       queue = [device newCommandQueue];
       shared_event = [device newSharedEvent];
+      host_stage_event = [device newSharedEvent];
+      host_stage_queue = dispatch_queue_create(
+          "io.ninfer.miv.host_stage",
+          dispatch_queue_attr_make_with_qos_class(DISPATCH_QUEUE_SERIAL,
+                                                  QOS_CLASS_USER_INTERACTIVE, 0));
+      if (host_stage_queue != nil) {
+        host_stage_listener =
+            [[MTLSharedEventListener alloc] initWithDispatchQueue:host_stage_queue];
+      }
 
-      capabilities.device_name = ns_string([device name]);
       capabilities.max_buffer_length =
           static_cast<std::uint64_t>([device maxBufferLength]);
       capabilities.recommended_working_set_bytes =
@@ -429,23 +509,47 @@ public:
       probe.residency_sets = [device
           respondsToSelector:@selector(newResidencySetWithDescriptor:error:)];
       probe.mlx_bridge_available = options.mlx_bridge_available;
-      for (std::uint32_t family = 12; family >= 1; --family) {
-        const auto candidate = static_cast<MTLGPUFamily>(1000 + family);
-        if ([device supportsFamily:candidate]) {
-          probe.apple_gpu_family = family;
-          break;
-        }
-      }
+      probe.apple_gpu_family = detected_family;
+
+      const char *sv_env = std::getenv("MTL_SHADER_VALIDATION");
+      shader_validation_enabled =
+          (sv_env != nullptr && sv_env[0] != '\0' &&
+           std::string_view(sv_env) != "0");
 
 #if __MAC_OS_X_VERSION_MAX_ALLOWED >= 260000
       if (@available(macOS 26.0, *)) {
-        metal4_queue = [device newMTL4CommandQueue];
-        id a0 = [device newCommandAllocator];
-        id a1 = [device newCommandAllocator];
-        if (a0 != nil)
-          free_metal4_allocators.push_back(a0);
-        if (a1 != nil)
-          free_metal4_allocators.push_back(a1);
+        MTL4CommandQueueDescriptor *queue_desc =
+            [[MTL4CommandQueueDescriptor alloc] init];
+        queue_desc.label = @"omlx_m5.metal4.queue";
+        NSError *queue_err = nil;
+        id<MTL4CommandQueue> m4_queue =
+            [device newMTL4CommandQueueWithDescriptor:queue_desc
+                                                error:&queue_err];
+        metal4_queue = m4_queue;
+        MTL4CommandAllocatorDescriptor *alloc_desc =
+            [[MTL4CommandAllocatorDescriptor alloc] init];
+        alloc_desc.label = @"omlx_m5.metal4.allocator";
+        NSError *alloc_err0 = nil;
+        NSError *alloc_err1 = nil;
+        id<MTL4CommandAllocator> a0 =
+            [device newCommandAllocatorWithDescriptor:alloc_desc
+                                                error:&alloc_err0];
+        id<MTL4CommandAllocator> a1 =
+            [device newCommandAllocatorWithDescriptor:alloc_desc
+                                                error:&alloc_err1];
+        if (a0 != nil) {
+          free_metal4_allocators.push_back({a0, nil, {}});
+        }
+        if (a1 != nil) {
+          free_metal4_allocators.push_back({a1, nil, {}});
+        }
+        if ([device respondsToSelector:@selector(queryTimestampFrequency)] &&
+            [device respondsToSelector:@selector(newCounterHeapWithDescriptor:error:)]) {
+          const std::uint64_t freq = [device queryTimestampFrequency];
+          if (freq > 0ULL) {
+            metal4_ts_tick_to_ms = 1000.0 / static_cast<double>(freq);
+          }
+        }
         probe.metal4_command_queue = metal4_queue != nil;
         probe.metal4_command_allocator = (a0 != nil && a1 != nil);
         id<MTL4CommandBuffer> command_buffer = [device newCommandBuffer];
@@ -497,13 +601,17 @@ public:
         probe.native_tensorops_runtime =
             *options.native_tensorops_runtime_override;
         probe.native_tensorops_source = "injected";
-      } else if (probe.apple_gpu_family >= 10 && metal4_control_plane) {
+      } else if (probe.apple_gpu_family >= kMinSupportedAppleGpuFamily &&
+                 metal4_control_plane) {
         probe.native_tensorops_runtime = true;
         probe.native_tensorops_source = "apple10_metal4_probe";
       }
       capabilities.metal4_nax_runtime = probe.native_tensorops_runtime;
       capabilities.nax_capability_source = probe.native_tensorops_source;
       capabilities.profile = select_metal_capability_profile(std::move(probe));
+      capabilities.device = resolve_device_capability(
+          capabilities.profile.probe, capabilities.device_name,
+          probe_agx_gpu_cores_once());
     }
 
     if (queue == nil || shared_event == nil) {
@@ -512,13 +620,50 @@ public:
     }
   }
 
+  ~RegistryState() {
+    if (shader_validation_enabled && !free_metal4_allocators.empty()) {
+      NSMutableArray *keep = [NSMutableArray
+          arrayWithCapacity:free_metal4_allocators.size() * 2U];
+      for (auto &entry : free_metal4_allocators) {
+        if (entry.allocator != nil) {
+          [keep addObject:entry.allocator];
+        }
+        if (entry.command_buffer != nil) {
+          [keep addObject:entry.command_buffer];
+        }
+      }
+      free_metal4_allocators.clear();
+      if (keep.count > 0) {
+        dispatch_after(
+            dispatch_time(DISPATCH_TIME_NOW, 100LL * NSEC_PER_MSEC),
+            dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{
+              (void)keep.count;
+            });
+      }
+    }
+  }
+
+  struct RetiredMetal4Allocator {
+    id allocator = nil;
+    id command_buffer = nil;
+    std::chrono::steady_clock::time_point retired_at{};
+  };
+
   id<MTLDevice> device;
   id<MTLCommandQueue> queue;
   id<MTLSharedEvent> shared_event;
+  id<MTLSharedEvent> host_stage_event;
+  MTLSharedEventListener *host_stage_listener;
+  dispatch_queue_t host_stage_queue;
   // Keep these untyped so a deployment target older than macOS 26 can carry
   // the adapter while all typed Metal 4 use remains inside @available guards.
   id metal4_queue;
-  std::vector<id> free_metal4_allocators;
+  bool shader_validation_enabled = false;
+  std::deque<RetiredMetal4Allocator> free_metal4_allocators;
+#if __MAC_OS_X_VERSION_MAX_ALLOWED >= 260000
+  std::vector<id> free_metal4_ts_heaps;
+  double metal4_ts_tick_to_ms = 0.0;
+#endif
   id metal4_compiler;
   id<MTLBuffer> metal4_zero_binding;
   std::array<id, 32> metal4_argument_table_pool{};
@@ -534,6 +679,7 @@ public:
   std::atomic<bool> gpu_faulted{false};
   std::string gpu_fault_error;
   std::atomic<std::uint64_t> next_event_value{0};
+  std::atomic<std::uint64_t> next_host_stage_event_value{0};
 };
 
 void record_gpu_fault(RegistryState &state, std::string_view message) {
@@ -633,6 +779,7 @@ struct Metal4AsyncFeedbackState {
 
 struct Metal4PendingCommit {
   id allocator = nil;
+  id command_buffer = nil;
   std::shared_ptr<Metal4AsyncFeedbackState> fb_state;
   std::uint64_t event_value = 0;
   std::chrono::steady_clock::time_point start{};
@@ -686,12 +833,72 @@ std::uint64_t MetalBuffer::size() const {
   return impl_ == nullptr ? 0 : impl_->length;
 }
 
+bool MetalBuffer::is_released() const noexcept {
+  return impl_ != nullptr && impl_->released;
+}
+
+std::uint64_t MetalBuffer::release_backing() noexcept {
+  if (impl_ == nullptr || impl_->released || impl_->buffer == nil) {
+    return 0ULL;
+  }
+  if ([impl_->buffer heap] != nil) {
+    return 0ULL;
+  }
+  impl_->released_device = [impl_->buffer device];
+  impl_->released_options =
+      (impl_->buffer.storageMode == MTLStorageModePrivate
+           ? MTLResourceStorageModePrivate
+           : MTLResourceStorageModeShared) |
+      MTLResourceHazardTrackingModeTracked;
+  const std::uint64_t freed = impl_->length;
+  impl_->released_length = freed;
+  if (freed > 0 && impl_->ledger != nullptr) {
+    impl_->ledger->remove_buffer(freed);
+  }
+  @autoreleasepool {
+    impl_->buffer = nil;
+  }
+  impl_->length = 0;
+  impl_->released = true;
+  return freed;
+}
+
+void MetalBuffer::restore_backing(std::uint64_t override_bytes) {
+  if (impl_ == nullptr || !impl_->released) {
+    return;
+  }
+  const std::uint64_t target_len =
+      override_bytes > 0 ? override_bytes : impl_->released_length;
+  if (target_len == 0 || impl_->released_device == nil) {
+    throw std::logic_error("Metal buffer restore parameters are invalid");
+  }
+  id<MTLBuffer> nb = [impl_->released_device
+      newBufferWithLength:checked_ns_integer(target_len, "restore buffer")
+                  options:impl_->released_options];
+  if (nb == nil) {
+    throw std::runtime_error("Metal buffer restore allocation failed");
+  }
+  impl_->buffer = nb;
+  impl_->length = static_cast<std::uint64_t>([nb length]);
+  if (impl_->length > 0 && impl_->ledger != nullptr) {
+    impl_->ledger->add_buffer(impl_->length);
+  }
+  impl_->released = false;
+  impl_->released_length = 0;
+  impl_->released_device = nil;
+}
+
 std::uint64_t MetalBuffer::gpu_address() const {
-  return impl_ == nullptr ? 0 : impl_->buffer.gpuAddress;
+  if (impl_ == nullptr || impl_->buffer == nil) {
+    throw std::logic_error("Metal buffer is empty or released");
+  }
+  return impl_->buffer.gpuAddress;
 }
 
 void *MetalBuffer::native_mtl_buffer() const noexcept {
-  return impl_ == nullptr ? nullptr : (__bridge void *)impl_->buffer;
+  return (impl_ == nullptr || impl_->buffer == nil)
+             ? nullptr
+             : (__bridge void *)impl_->buffer;
 }
 
 std::vector<std::byte> MetalBuffer::read(std::uint64_t offset,
@@ -702,8 +909,8 @@ std::vector<std::byte> MetalBuffer::read(std::uint64_t offset,
 
 std::span<const std::byte> MetalBuffer::view(std::uint64_t offset,
                                              std::uint64_t length) const {
-  if (impl_ == nullptr) {
-    throw std::logic_error("Metal buffer is empty");
+  if (impl_ == nullptr || impl_->buffer == nil) {
+    throw std::logic_error("Metal buffer is empty or released");
   }
   if (length == 0) {
     length = size() - offset;
@@ -720,9 +927,29 @@ std::span<const std::byte> MetalBuffer::view(std::uint64_t offset,
   return std::span<const std::byte>(source, length);
 }
 
+std::span<std::byte> MetalBuffer::mutable_view(std::uint64_t offset,
+                                               std::uint64_t length) {
+  if (impl_ == nullptr || impl_->buffer == nil) {
+    throw std::logic_error("Metal buffer is empty or released");
+  }
+  if (length == 0) {
+    length = size() - offset;
+  }
+  validate_range(size(), offset, length);
+  if (impl_->buffer.storageMode == MTLStorageModePrivate) {
+    throw std::logic_error("Metal private buffer is not host-accessible");
+  }
+  void *contents = [impl_->buffer contents];
+  if (contents == nullptr) {
+    throw std::logic_error("Metal private buffer is not host-accessible");
+  }
+  auto *dest = static_cast<std::byte *>(contents) + offset;
+  return std::span<std::byte>(dest, length);
+}
+
 void MetalBuffer::write(std::span<const std::byte> data, std::uint64_t offset) {
-  if (impl_ == nullptr) {
-    throw std::logic_error("Metal buffer is empty");
+  if (impl_ == nullptr || impl_->buffer == nil) {
+    throw std::logic_error("Metal buffer is empty or released");
   }
   validate_range(size(), offset, data.size());
   if (impl_->buffer.storageMode == MTLStorageModePrivate) {
@@ -740,8 +967,8 @@ void MetalBuffer::write(std::span<const std::byte> data, std::uint64_t offset) {
 }
 
 void MetalBuffer::zero() {
-  if (impl_ == nullptr) {
-    throw std::logic_error("Metal buffer is empty");
+  if (impl_ == nullptr || impl_->buffer == nil) {
+    throw std::logic_error("Metal buffer is empty or released");
   }
   if (impl_->length == 0) {
     return;
@@ -831,6 +1058,13 @@ std::vector<std::byte> MetalParameterTable::read(std::string_view field) const {
   }
   const auto &descriptor = impl_->descriptor.fields[found->second];
   return impl_->buffer.read(descriptor.offset, descriptor.size);
+}
+
+const MetalBuffer &MetalParameterTable::backing_buffer() const {
+  if (impl_ == nullptr) {
+    throw std::logic_error("Metal parameter table is empty");
+  }
+  return impl_->buffer;
 }
 
 MetalResidencySet::MetalResidencySet() = default;
@@ -987,6 +1221,18 @@ MetalIcbProfileStats MetalIcbProfile::stats() const {
   return impl_->stats;
 }
 
+void MetalContext::validate_supported_device() {
+  @autoreleasepool {
+    id<MTLDevice> device = MTLCreateSystemDefaultDevice();
+    if (device == nil) {
+      throw std::runtime_error("Metal device is unavailable");
+    }
+    const std::string name = ns_string([device name]);
+    const std::uint32_t family = probe_apple_gpu_family(device);
+    validate_apple10_runtime_device(family, name);
+  }
+}
+
 MetalContext MetalContext::create() { return create(MetalContextOptions{}); }
 
 MetalContext MetalContext::create(std::optional<bool> nax_runtime_override) {
@@ -1008,6 +1254,10 @@ MetalContext::~MetalContext() = default;
 
 const MetalCapabilities &MetalContext::capabilities() const {
   return impl_->state->capabilities;
+}
+
+const DeviceCapability &MetalContext::device_capability() const {
+  return impl_->state->capabilities.device;
 }
 
 std::uint64_t MetalContext::current_allocated_bytes() const {
@@ -1788,12 +2038,26 @@ id<MTL4CommandAllocator> acquire_metal4_allocator(RegistryState &state) {
   {
     std::scoped_lock lock(state.mutex);
     if (!state.free_metal4_allocators.empty()) {
-      allocator = state.free_metal4_allocators.back();
-      state.free_metal4_allocators.pop_back();
+      const auto &front = state.free_metal4_allocators.front();
+      const auto now = std::chrono::steady_clock::now();
+      const bool ready =
+          !state.shader_validation_enabled || front.command_buffer == nil ||
+          (state.free_metal4_allocators.size() >= 16U &&
+           (now - front.retired_at) >= std::chrono::milliseconds(50)) ||
+          state.free_metal4_allocators.size() >= 64U;
+      if (ready) {
+        allocator = front.allocator;
+        state.free_metal4_allocators.pop_front();
+      }
     }
   }
   if (allocator == nil) {
-    allocator = [state.device newCommandAllocator];
+    MTL4CommandAllocatorDescriptor *alloc_desc =
+        [[MTL4CommandAllocatorDescriptor alloc] init];
+    alloc_desc.label = @"omlx_m5.metal4.allocator";
+    NSError *alloc_err = nil;
+    allocator = [state.device newCommandAllocatorWithDescriptor:alloc_desc
+                                                          error:&alloc_err];
   }
   if (allocator != nil) {
     [allocator reset];
@@ -1802,13 +2066,84 @@ id<MTL4CommandAllocator> acquire_metal4_allocator(RegistryState &state) {
 }
 
 API_AVAILABLE(macos(26.0))
-void release_metal4_allocator(RegistryState &state,
-                              id<MTL4CommandAllocator> allocator) noexcept {
+void release_metal4_allocator(
+    RegistryState &state, id<MTL4CommandAllocator> allocator,
+    id<MTL4CommandBuffer> command_buffer = nil) noexcept {
   if (allocator == nil)
     return;
-  [allocator reset];
   std::scoped_lock lock(state.mutex);
-  state.free_metal4_allocators.push_back(allocator);
+  state.free_metal4_allocators.push_back(
+      {.allocator = allocator,
+       .command_buffer =
+           state.shader_validation_enabled ? (id)command_buffer : nil,
+       .retired_at = state.shader_validation_enabled
+                         ? std::chrono::steady_clock::now()
+                         : std::chrono::steady_clock::time_point{}});
+}
+
+API_AVAILABLE(macos(26.0))
+id<MTL4CounterHeap> acquire_metal4_ts_heap(RegistryState &state) noexcept {
+  if (state.metal4_ts_tick_to_ms <= 0.0) {
+    return nil;
+  }
+  {
+    std::scoped_lock lock(state.mutex);
+    if (!state.free_metal4_ts_heaps.empty()) {
+      id<MTL4CounterHeap> heap = state.free_metal4_ts_heaps.back();
+      state.free_metal4_ts_heaps.pop_back();
+      return heap;
+    }
+  }
+  MTL4CounterHeapDescriptor *desc = [[MTL4CounterHeapDescriptor alloc] init];
+  desc.type = MTL4CounterHeapTypeTimestamp;
+  desc.count = 16;
+  NSError *err = nil;
+  id<MTL4CounterHeap> heap =
+      [state.device newCounterHeapWithDescriptor:desc error:&err];
+  if (heap == nil || err != nil) {
+    return nil;
+  }
+  return heap;
+}
+
+API_AVAILABLE(macos(26.0))
+void release_metal4_ts_heap(RegistryState &state,
+                            __strong id &heap) noexcept {
+  if (heap == nil) {
+    return;
+  }
+  std::scoped_lock lock(state.mutex);
+  if (state.free_metal4_ts_heaps.size() < 16U) {
+    state.free_metal4_ts_heaps.push_back(heap);
+  }
+  heap = nil;
+}
+
+API_AVAILABLE(macos(26.0))
+std::vector<double> resolve_metal4_profile_gpu_ms(
+    id<MTL4CounterHeap> heap, std::size_t profile_count, double tick_to_ms) {
+  std::vector<double> out;
+  if (heap == nil || profile_count == 0U || profile_count > 15U ||
+      tick_to_ms <= 0.0) {
+    return out;
+  }
+  const NSUInteger need = static_cast<NSUInteger>(profile_count + 1U);
+  NSData *resolved = [heap resolveCounterRange:NSMakeRange(0, need)];
+  if (resolved == nil ||
+      resolved.length < need * sizeof(MTL4TimestampHeapEntry)) {
+    return out;
+  }
+  const auto *entries =
+      static_cast<const MTL4TimestampHeapEntry *>(resolved.bytes);
+  out.resize(profile_count, 0.0);
+  for (std::size_t i = 0; i < profile_count; ++i) {
+    const auto t0 = entries[i].timestamp;
+    const auto t1 = entries[i + 1U].timestamp;
+    if (t1 >= t0) {
+      out[i] = static_cast<double>(t1 - t0) * tick_to_ms;
+    }
+  }
+  return out;
 }
 
 template <typename EncodeFn>
@@ -1874,6 +2209,7 @@ Metal4PendingCommit submit_metal4_work_async_raw(
     [state.metal4_queue signalEvent:state.shared_event value:event_value];
   }
   return {.allocator = allocator,
+          .command_buffer = command_buffer,
           .fb_state = std::move(fb_state),
           .event_value = event_value,
           .start = start,
@@ -1900,7 +2236,8 @@ SubmittedWorkResult wait_metal4_commit(
   const auto wall_ms = std::chrono::duration<double, std::milli>(
                            std::chrono::steady_clock::now() - commit.start)
                            .count();
-  release_metal4_allocator(state, (id<MTL4CommandAllocator>)commit.allocator);
+  release_metal4_allocator(state, (id<MTL4CommandAllocator>)commit.allocator,
+                           (id<MTL4CommandBuffer>)commit.command_buffer);
   if (commit.fb_state->error != nil) {
     if (record_failure_on_error) {
       std::scoped_lock lock(state.mutex);
@@ -2154,6 +2491,9 @@ Metal4BatchCommit MetalContext::Impl::submit_metal4_batch_async_raw(
             throw std::runtime_error(
                 "Metal 4 batch compute encoder allocation failed");
           }
+          encoder.label = command_buffer.label != nil
+                              ? command_buffer.label
+                              : @"omlx_m5.metal4.batch";
           const MTLStages queue_stages = MTLStageDispatch | MTLStageBlit;
           [encoder barrierAfterQueueStages:queue_stages
                               beforeStages:queue_stages
@@ -2438,6 +2778,120 @@ MetalSubmission MetalContext::execute_batch(
   }
 }
 
+MetalSubmission MetalContext::execute_plan_range(
+    const MetalCommandInvocation &invocation, std::uint32_t location,
+    std::uint32_t length) const {
+  if (invocation.plan == nullptr || invocation.plan->impl_ == nullptr ||
+      invocation.plan->impl_->owner.get() != impl_->state.get()) {
+    throw std::invalid_argument("Metal command plan range invocation invalid");
+  }
+  const std::uint64_t total_dispatches =
+      invocation.plan->impl_->descriptor.dispatches.size();
+  if (length == 0U ||
+      static_cast<std::uint64_t>(location) +
+              static_cast<std::uint64_t>(length) >
+          total_dispatches) {
+    throw std::out_of_range("Metal command plan range is out of bounds");
+  }
+  auto &state = *impl_->state;
+  const std::span<const MetalCommandInvocation> single_span(&invocation, 1);
+  std::vector<Impl::ResourceBindingMap> invocation_resources;
+  std::vector<std::unique_lock<std::mutex>> parameter_locks;
+  static_cast<void>(Impl::prepare_batch_invocations(
+      state, single_span, invocation_resources, parameter_locks));
+  const auto &resources = invocation_resources[0];
+  const std::size_t end_index = static_cast<std::size_t>(location) + length;
+  @autoreleasepool {
+    NSString *cb_label =
+        to_ns_string(invocation.plan->impl_->descriptor.key + ".range");
+    const auto submitted = submit_classic_work(
+        state, cb_label, true, "Metal command buffer allocation failed",
+        "Metal command plan range failed: ",
+        [&](id<MTLCommandBuffer> command_buffer) {
+          for (std::size_t index = location; index < end_index; ++index) {
+            const auto &dispatch =
+                invocation.plan->impl_->descriptor.dispatches[index];
+            id<MTLComputeCommandEncoder> encoder =
+                [command_buffer computeCommandEncoder];
+            if (encoder == nil) {
+              std::scoped_lock lock(state.mutex);
+              ++state.stats.submission_failures;
+              throw std::runtime_error(
+                  "Metal compute encoder allocation failed");
+            }
+            [encoder setComputePipelineState:invocation.plan->impl_
+                                                 ->pipelines[index]
+                                                 ->pipeline];
+            for (const auto &resource : dispatch.resources) {
+              const auto *selected = resources.at(resource.resource_slot);
+              [encoder setBuffer:selected->buffer->impl_->buffer
+                          offset:checked_ns_integer(selected->offset,
+                                                    "buffer offset")
+                         atIndex:resource.argument_index];
+            }
+            for (const auto &argument :
+                 invocation.plan->impl_->stable_arguments[index]) {
+              [encoder setBuffer:argument.buffer.impl_->buffer
+                          offset:0
+                         atIndex:argument.argument_index];
+            }
+            for (const auto &argument : dispatch.dynamic_arguments) {
+              [encoder
+                  setBuffer:invocation.parameters->impl_->buffer.impl_->buffer
+                     offset:checked_ns_integer(argument.parameter_offset,
+                                               "parameter offset")
+                    atIndex:argument.argument_index];
+            }
+            if (dispatch.kind == MetalDispatchKind::threads) {
+              [encoder
+                    dispatchThreads:make_mtl_size(dispatch.grid,
+                                                  "dispatch grid")
+                  threadsPerThreadgroup:make_mtl_size(
+                                            dispatch.threads_per_threadgroup,
+                                            "threads per threadgroup")];
+            } else if (dispatch.kind ==
+                       MetalDispatchKind::threadgroups_indirect) {
+              const auto *ind =
+                  resources.at(dispatch.indirect_grid_resource_slot);
+              const auto ind_off = checked_ns_integer(
+                  checked_add(ind->offset, dispatch.indirect_grid_offset,
+                              "indirect grid offset"),
+                  "indirect grid offset");
+              [encoder
+                  dispatchThreadgroupsWithIndirectBuffer:ind->buffer->impl_
+                                                             ->buffer
+                                    indirectBufferOffset:ind_off
+                                   threadsPerThreadgroup:
+                                       make_mtl_size(
+                                           dispatch.threads_per_threadgroup,
+                                           "threads per threadgroup")];
+            } else {
+              [encoder
+                   dispatchThreadgroups:make_mtl_size(dispatch.grid,
+                                                      "dispatch grid")
+                  threadsPerThreadgroup:make_mtl_size(
+                                            dispatch.threads_per_threadgroup,
+                                            "threads per threadgroup")];
+            }
+            [encoder endEncoding];
+          }
+        });
+    {
+      std::scoped_lock lock(state.mutex);
+      ++state.stats.command_buffers_submitted;
+      ++state.stats.classic_command_buffers_submitted;
+      state.stats.dispatches_submitted += length;
+      state.stats.last_shared_event_value =
+          std::max(state.stats.last_shared_event_value, submitted.event_value);
+    }
+    return {
+        .timing = submitted.timing,
+        .shared_event_value = submitted.event_value,
+        .dispatch_count = length,
+    };
+  }
+}
+
 MetalIcbProfile MetalContext::prepare_icb_profile(
     std::string key, const MetalCommandInvocation &invocation) const {
   if (key.empty() || invocation.plan == nullptr ||
@@ -2509,6 +2963,7 @@ MetalIcbProfile MetalContext::prepare_icb_profile(
     if (profile->commands == nil) {
       throw std::runtime_error("Metal ICB profile allocation failed");
     }
+    profile->commands.label = to_ns_string(profile->key + ".icb");
 
     std::set<const void *> retained_ids;
     const auto retain_buffer = [&](id<MTLBuffer> buffer) {
@@ -2647,8 +3102,10 @@ MetalIcbProfile MetalContext::prepare_icb_profile(
 struct MetalPendingSubmission::Impl {
   std::shared_ptr<RegistryState> owner;
   std::shared_ptr<MetalIcbProfile::Impl> profile;
+  std::vector<std::shared_ptr<MetalIcbProfile::Impl>> profiles;
   bool metal4_outer = false;
   id metal4_allocator = nil;
+  id metal4_command_buffer = nil;
   std::uint64_t event_value = 0;
   std::uint64_t dispatch_count = 0;
   std::chrono::steady_clock::time_point start{};
@@ -2657,6 +3114,8 @@ struct MetalPendingSubmission::Impl {
   dispatch_semaphore_t classic_done = nil;
 #if __MAC_OS_X_VERSION_MAX_ALLOWED >= 260000
   std::shared_ptr<Metal4AsyncFeedbackState> metal4_fb;
+  id metal4_ts_heap = nil;
+  std::size_t metal4_ts_profile_count = 0;
 #endif
   id<MTLResidencySet> residency_set = nil;
   bool record_failure_on_alloc_or_timeout = false;
@@ -2675,7 +3134,11 @@ struct MetalPendingSubmission::Impl {
         if (dispatch_semaphore_wait(
                 metal4_fb->completed,
                 dispatch_time(DISPATCH_TIME_NOW, 30LL * NSEC_PER_SEC)) == 0) {
-          release_metal4_allocator(*owner, metal4_allocator);
+          release_metal4_allocator(*owner, metal4_allocator,
+                                   metal4_command_buffer);
+          metal4_allocator = nil;
+          metal4_command_buffer = nil;
+          release_metal4_ts_heap(*owner, metal4_ts_heap);
           residency_set = nil;
         } else {
           record_gpu_fault(*owner,
@@ -2776,6 +3239,9 @@ MetalContext::replay_icb_async(MetalIcbProfile &profile,
         if (encoder == nil) {
           throw std::runtime_error("Metal 4 async ICB encoder failed");
         }
+        encoder.label = command_buffer.label != nil
+                            ? command_buffer.label
+                            : @"omlx_m5.metal4.icb_async";
         const MTLStages queue_stages = MTLStageDispatch | MTLStageBlit;
         [encoder barrierAfterQueueStages:queue_stages
                             beforeStages:queue_stages
@@ -2798,6 +3264,7 @@ MetalContext::replay_icb_async(MetalIcbProfile &profile,
           dispatch_semaphore_signal(fb_state->completed);
         }];
         pending->metal4_allocator = allocator;
+        pending->metal4_command_buffer = command_buffer;
         pending->metal4_fb = fb_state;
         pending->start = std::chrono::steady_clock::now();
         pending->commit_s = host_clock_s();
@@ -2882,7 +3349,19 @@ MetalContext::wait_submission(MetalPendingSubmission &&pending) const {
       const auto wall_ms = std::chrono::duration<double, std::milli>(
                                std::chrono::steady_clock::now() - p->start)
                                .count();
-      release_metal4_allocator(state, p->metal4_allocator);
+      release_metal4_allocator(state, p->metal4_allocator,
+                               p->metal4_command_buffer);
+      p->metal4_allocator = nil;
+      p->metal4_command_buffer = nil;
+      std::vector<double> profile_gpu_ms;
+      if (p->metal4_ts_heap != nil) {
+        if (p->metal4_fb->error == nil && p->metal4_ts_profile_count > 0U) {
+          profile_gpu_ms = resolve_metal4_profile_gpu_ms(
+              (id<MTL4CounterHeap>)p->metal4_ts_heap, p->metal4_ts_profile_count,
+              state.metal4_ts_tick_to_ms);
+        }
+        release_metal4_ts_heap(state, p->metal4_ts_heap);
+      }
       p->residency_set = nil;
       if (p->metal4_fb->error != nil) {
         if (p->record_failure_on_error) {
@@ -2907,6 +3386,8 @@ MetalContext::wait_submission(MetalPendingSubmission &&pending) const {
                 .gpu_start_s = p->metal4_fb->gpu_start,
                 .gpu_end_s = p->metal4_fb->gpu_end,
                 .host_wake_s = wake_s};
+      // Carry per-profile GPU timestamps out to the returned MetalSubmission.
+      p->sync_submission.profile_gpu_ms = std::move(profile_gpu_ms);
     } else {
       throw std::runtime_error("Metal 4 ICB profile requires macOS 26+");
     }
@@ -2956,7 +3437,12 @@ MetalContext::wait_submission(MetalPendingSubmission &&pending) const {
               .host_wake_s = wake_s};
   }
 
-  if (p->profile != nullptr) {
+  if (!p->profiles.empty()) {
+    for (const auto &prof : p->profiles) {
+      std::scoped_lock profile_lock(prof->mutex);
+      ++prof->stats.replay_count;
+    }
+  } else if (p->profile != nullptr) {
     std::scoped_lock profile_lock(p->profile->mutex);
     ++p->profile->stats.replay_count;
   }
@@ -2973,13 +3459,16 @@ MetalContext::wait_submission(MetalPendingSubmission &&pending) const {
           std::max(state.stats.last_shared_event_value, p->event_value);
     }
     state.stats.dispatches_submitted += p->dispatch_count;
-    if (p->profile != nullptr) {
+    if (!p->profiles.empty()) {
+      state.stats.icb_profile_replays += p->profiles.size();
+    } else if (p->profile != nullptr) {
       ++state.stats.icb_profile_replays;
     }
   }
   return {.timing = timing,
           .shared_event_value = p->event_value,
-          .dispatch_count = p->dispatch_count};
+          .dispatch_count = p->dispatch_count,
+          .profile_gpu_ms = std::move(p->sync_submission.profile_gpu_ms)};
 }
 
 MetalPendingSubmission MetalContext::execute_batch_async(
@@ -3010,6 +3499,7 @@ MetalPendingSubmission MetalContext::execute_batch_async(
         pending->owner = impl_->state;
         pending->metal4_outer = true;
         pending->metal4_allocator = batch.commit.allocator;
+        pending->metal4_command_buffer = batch.commit.command_buffer;
         pending->metal4_fb = batch.commit.fb_state;
         pending->residency_set = batch.residency_set;
         pending->event_value = batch.commit.event_value;
@@ -3092,6 +3582,9 @@ MetalSubmission MetalContext::replay_icb_range(MetalIcbProfile &profile,
               if (encoder == nil) {
                 throw std::runtime_error("Metal 4 ICB encoder failed");
               }
+              encoder.label = command_buffer.label != nil
+                                  ? command_buffer.label
+                                  : @"omlx_m5.metal4.icb";
               const MTLStages queue_stages = MTLStageDispatch | MTLStageBlit;
               [encoder barrierAfterQueueStages:queue_stages
                                   beforeStages:queue_stages
@@ -3153,8 +3646,140 @@ MetalSubmission MetalContext::replay_icb_range(MetalIcbProfile &profile,
           .dispatch_count = length};
 }
 
+MetalSubmission MetalContext::replay_icb_subranges_timed(
+    MetalIcbProfile &profile,
+    std::span<const MetalIcbSubrange> ranges) const {
+  if (profile.impl_ == nullptr ||
+      profile.impl_->owner.get() != impl_->state.get()) {
+    throw std::invalid_argument("Metal ICB profile is empty or foreign");
+  }
+  if (ranges.empty()) {
+    return {};
+  }
+  const std::uint64_t total_dispatches =
+      profile.impl_->plan->descriptor.dispatches.size();
+  std::uint64_t dispatch_sum = 0;
+  for (const auto &r : ranges) {
+    if (r.length == 0 ||
+        static_cast<std::uint64_t>(r.location) +
+                static_cast<std::uint64_t>(r.length) >
+            total_dispatches) {
+      throw std::out_of_range("Metal ICB subrange is out of bounds");
+    }
+    dispatch_sum += r.length;
+  }
+  std::unique_lock parameter_lock =
+      profile.impl_->parameters == nullptr
+          ? std::unique_lock<std::mutex>{}
+          : std::unique_lock(profile.impl_->parameters->mutex);
+  std::scoped_lock profile_lock(profile.impl_->mutex);
+  auto &state = *impl_->state;
+  GpuTiming timing;
+  std::vector<double> sub_gpu_ms;
+
+#if __MAC_OS_X_VERSION_MAX_ALLOWED >= 260000
+  if (profile.impl_->metal4_outer) {
+    if (@available(macOS 26.0, *)) {
+      std::scoped_lock submission_lock(state.submission_mutex);
+      @autoreleasepool {
+        id<MTL4CounterHeap> ts_heap = nil;
+        if (state.metal4_ts_tick_to_ms > 0.0) {
+          MTL4CounterHeapDescriptor *desc =
+              [[MTL4CounterHeapDescriptor alloc] init];
+          desc.type = MTL4CounterHeapTypeTimestamp;
+          desc.count = static_cast<NSUInteger>(ranges.size() + 1U);
+          NSError *err = nil;
+          ts_heap = [state.device newCounterHeapWithDescriptor:desc error:&err];
+          if (err != nil) {
+            ts_heap = nil;
+          }
+        }
+        const id<MTLResidencySet> residency_arr[] = {profile.impl_->residency};
+        const auto submitted = submit_metal4_work(
+            state, to_ns_string(profile.impl_->key + ".subranges_timed"),
+            std::span(residency_arr, 1), false, false, false,
+            "Metal 4 ICB timed subranges failed",
+            "Metal 4 ICB timed subranges timed out",
+            "Metal 4 ICB timed subranges failed: ",
+            [&](id<MTL4CommandBuffer> command_buffer) {
+              const MTLStages queue_stages = MTLStageDispatch | MTLStageBlit;
+              if (ts_heap != nil) {
+                [command_buffer writeTimestampIntoHeap:ts_heap atIndex:0];
+              }
+              for (std::size_t i = 0; i < ranges.size(); ++i) {
+                const auto &r = ranges[i];
+                id<MTL4ComputeCommandEncoder> encoder =
+                    [command_buffer computeCommandEncoder];
+                if (encoder == nil) {
+                  throw std::runtime_error(
+                      "Metal 4 ICB timed subrange encoder failed");
+                }
+                encoder.label = command_buffer.label != nil
+                                    ? command_buffer.label
+                                    : @"omlx_m5.metal4.icb_subrange";
+                [encoder barrierAfterQueueStages:queue_stages
+                                    beforeStages:queue_stages
+                               visibilityOptions:MTL4VisibilityOptionDevice];
+                [encoder executeCommandsInBuffer:profile.impl_->commands
+                                       withRange:NSMakeRange(r.location,
+                                                             r.length)];
+                [encoder barrierAfterStages:queue_stages
+                          beforeQueueStages:queue_stages
+                          visibilityOptions:MTL4VisibilityOptionDevice];
+                [encoder endEncoding];
+                if (ts_heap != nil) {
+                  [command_buffer writeTimestampIntoHeap:ts_heap
+                                                 atIndex:i + 1U];
+                }
+              }
+            });
+        timing = submitted.timing;
+        if (ts_heap != nil && state.metal4_ts_tick_to_ms > 0.0) {
+          const NSUInteger need =
+              static_cast<NSUInteger>(ranges.size() + 1U);
+          NSData *resolved = [ts_heap resolveCounterRange:NSMakeRange(0, need)];
+          if (resolved != nil &&
+              resolved.length >= need * sizeof(MTL4TimestampHeapEntry)) {
+            const auto *entries =
+                static_cast<const MTL4TimestampHeapEntry *>(resolved.bytes);
+            sub_gpu_ms.resize(ranges.size(), 0.0);
+            for (std::size_t i = 0; i < ranges.size(); ++i) {
+              const auto t0 = entries[i].timestamp;
+              const auto t1 = entries[i + 1U].timestamp;
+              if (t1 >= t0) {
+                sub_gpu_ms[i] =
+                    static_cast<double>(t1 - t0) * state.metal4_ts_tick_to_ms;
+              }
+            }
+          }
+        }
+      }
+    } else {
+      throw std::runtime_error("Metal 4 ICB timed subranges require macOS 26+");
+    }
+  } else
+#endif
+  {
+    sub_gpu_ms.reserve(ranges.size());
+    for (const auto &r : ranges) {
+      parameter_lock.unlock();
+      auto s = replay_icb_range(profile, r.location, r.length);
+      parameter_lock.lock();
+      timing.gpu_ms += s.timing.gpu_ms;
+      timing.wall_ms += s.timing.wall_ms;
+      sub_gpu_ms.push_back(s.timing.gpu_ms);
+    }
+  }
+  MetalSubmission out{};
+  out.timing = timing;
+  out.dispatch_count = dispatch_sum;
+  out.profile_gpu_ms = std::move(sub_gpu_ms);
+  return out;
+}
+
 MetalSubmission
-MetalContext::replay_icb_batch(std::span<MetalIcbProfile *const> profiles) const {
+MetalContext::replay_icb_batch(std::span<MetalIcbProfile *const> profiles,
+                               bool capture_profile_timings) const {
   if (profiles.empty()) {
     return {};
   }
@@ -3210,6 +3835,7 @@ MetalContext::replay_icb_batch(std::span<MetalIcbProfile *const> profiles) const
   auto &state = *impl_->state;
   GpuTiming timing;
   std::uint64_t event_value = 0;
+  std::vector<double> profile_gpu_ms;
 
 #if __MAC_OS_X_VERSION_MAX_ALLOWED >= 260000
   if (all_metal4) {
@@ -3221,6 +3847,19 @@ MetalContext::replay_icb_batch(std::span<MetalIcbProfile *const> profiles) const
         for (auto *prof : profiles) {
           residency_sets.push_back(prof->impl_->residency);
         }
+        id ts_heap = (capture_profile_timings && profiles.size() >= 2U &&
+                      profiles.size() <= 15U)
+                         ? acquire_metal4_ts_heap(state)
+                         : nil;
+        struct TsHeapGuard {
+          RegistryState *st;
+          __strong id *heap;
+          ~TsHeapGuard() {
+            if (heap != nullptr && *heap != nil && st != nullptr) {
+              release_metal4_ts_heap(*st, *heap);
+            }
+          }
+        } ts_guard{&state, &ts_heap};
         const auto submitted = submit_metal4_work(
             state, @"omlx_m5.replay_icb_batch", residency_sets, false, false,
             false, "Metal 4 ICB batch command buffer failed",
@@ -3228,26 +3867,46 @@ MetalContext::replay_icb_batch(std::span<MetalIcbProfile *const> profiles) const
             "Metal 4 ICB batch replay failed: ",
             [&](id<MTL4CommandBuffer> command_buffer) {
               const MTLStages queue_stages = MTLStageDispatch | MTLStageBlit;
-              for (auto *prof : profiles) {
+              if (ts_heap != nil) {
+                [command_buffer
+                    writeTimestampIntoHeap:(id<MTL4CounterHeap>)ts_heap
+                                   atIndex:0];
+              }
+              for (std::size_t pi = 0; pi < profiles.size(); ++pi) {
+                auto *prof = profiles[pi];
                 const auto len = prof->impl_->plan->descriptor.dispatches.size();
-                if (len == 0) continue;
-                id<MTL4ComputeCommandEncoder> encoder =
-                    [command_buffer computeCommandEncoder];
-                if (encoder == nil) {
-                  throw std::runtime_error("Metal 4 ICB batch encoder failed");
+                if (len != 0) {
+                  id<MTL4ComputeCommandEncoder> encoder =
+                      [command_buffer computeCommandEncoder];
+                  if (encoder == nil) {
+                    throw std::runtime_error("Metal 4 ICB batch encoder failed");
+                  }
+                  encoder.label = command_buffer.label != nil
+                                      ? command_buffer.label
+                                      : @"omlx_m5.metal4.icb_batch";
+                  [encoder barrierAfterQueueStages:queue_stages
+                                      beforeStages:queue_stages
+                                 visibilityOptions:MTL4VisibilityOptionDevice];
+                  [encoder executeCommandsInBuffer:prof->impl_->commands
+                                         withRange:NSMakeRange(0, len)];
+                  [encoder barrierAfterStages:queue_stages
+                            beforeQueueStages:queue_stages
+                            visibilityOptions:MTL4VisibilityOptionDevice];
+                  [encoder endEncoding];
                 }
-                [encoder barrierAfterQueueStages:queue_stages
-                                    beforeStages:queue_stages
-                               visibilityOptions:MTL4VisibilityOptionDevice];
-                [encoder executeCommandsInBuffer:prof->impl_->commands
-                                       withRange:NSMakeRange(0, len)];
-                [encoder barrierAfterStages:queue_stages
-                          beforeQueueStages:queue_stages
-                          visibilityOptions:MTL4VisibilityOptionDevice];
-                [encoder endEncoding];
+                if (ts_heap != nil) {
+                  [command_buffer
+                      writeTimestampIntoHeap:(id<MTL4CounterHeap>)ts_heap
+                                     atIndex:pi + 1U];
+                }
               }
             });
         timing = submitted.timing;
+        if (ts_heap != nil) {
+          profile_gpu_ms = resolve_metal4_profile_gpu_ms(
+              (id<MTL4CounterHeap>)ts_heap, profiles.size(),
+              state.metal4_ts_tick_to_ms);
+        }
       }
     } else {
       throw std::runtime_error("Metal 4 ICB batch requires macOS 26+");
@@ -3300,7 +3959,927 @@ MetalContext::replay_icb_batch(std::span<MetalIcbProfile *const> profiles) const
   }
   return {.timing = timing,
           .shared_event_value = event_value,
+          .dispatch_count = total_dispatches,
+          .profile_gpu_ms = std::move(profile_gpu_ms)};
+}
+
+MetalPendingSubmission MetalContext::replay_icb_batch_async(
+    std::span<MetalIcbProfile *const> profiles,
+    bool capture_profile_timings) const {
+  if (profiles.empty()) {
+    auto empty_pending = std::make_unique<MetalPendingSubmission::Impl>();
+    empty_pending->owner = impl_->state;
+    empty_pending->completed_sync = true;
+    return MetalPendingSubmission(std::move(empty_pending));
+  }
+  if (profiles.size() == 1) {
+    return replay_icb_async(*profiles[0]);
+  }
+  std::uint64_t total_dispatches = 0;
+  bool all_metal4 = true;
+  bool any_metal4 = false;
+  for (auto *prof : profiles) {
+    if (prof == nullptr || prof->impl_ == nullptr ||
+        prof->impl_->owner.get() != impl_->state.get()) {
+      throw std::invalid_argument(
+          "Metal async ICB batch contains empty or foreign profile");
+    }
+    total_dispatches += prof->impl_->plan->descriptor.dispatches.size();
+    all_metal4 = all_metal4 && prof->impl_->metal4_outer;
+    any_metal4 = any_metal4 || prof->impl_->metal4_outer;
+  }
+  if (any_metal4 != all_metal4) {
+    throw std::invalid_argument(
+        "Metal async ICB batch mixes Metal 4 and classic profiles");
+  }
+
+  std::vector<std::mutex *> param_mutexes;
+  std::vector<std::mutex *> profile_mutexes;
+  param_mutexes.reserve(profiles.size());
+  profile_mutexes.reserve(profiles.size());
+  for (auto *prof : profiles) {
+    if (prof->impl_->parameters != nullptr) {
+      param_mutexes.push_back(&prof->impl_->parameters->mutex);
+    }
+    profile_mutexes.push_back(&prof->impl_->mutex);
+  }
+  std::sort(param_mutexes.begin(), param_mutexes.end());
+  param_mutexes.erase(std::unique(param_mutexes.begin(), param_mutexes.end()),
+                      param_mutexes.end());
+  std::sort(profile_mutexes.begin(), profile_mutexes.end());
+  profile_mutexes.erase(
+      std::unique(profile_mutexes.begin(), profile_mutexes.end()),
+      profile_mutexes.end());
+  std::vector<std::unique_lock<std::mutex>> parameter_locks;
+  std::vector<std::unique_lock<std::mutex>> profile_locks;
+  parameter_locks.reserve(param_mutexes.size());
+  profile_locks.reserve(profile_mutexes.size());
+  for (auto *m : param_mutexes) {
+    parameter_locks.emplace_back(*m);
+  }
+  for (auto *m : profile_mutexes) {
+    profile_locks.emplace_back(*m);
+  }
+
+  auto &state = *impl_->state;
+  auto pending = std::make_unique<MetalPendingSubmission::Impl>();
+  pending->owner = impl_->state;
+  pending->profiles.reserve(profiles.size());
+  for (auto *prof : profiles) {
+    pending->profiles.push_back(prof->impl_);
+  }
+  pending->metal4_outer = all_metal4;
+  pending->dispatch_count = total_dispatches;
+
+#if __MAC_OS_X_VERSION_MAX_ALLOWED >= 260000
+  if (all_metal4) {
+    if (@available(macOS 26.0, *)) {
+      std::scoped_lock submission_lock(state.submission_mutex);
+      @autoreleasepool {
+        std::vector<id<MTLResidencySet>> residency_sets;
+        residency_sets.reserve(profiles.size());
+        for (auto *prof : profiles) {
+          residency_sets.push_back(prof->impl_->residency);
+        }
+        id ts_heap = (capture_profile_timings && profiles.size() >= 2U &&
+                      profiles.size() <= 15U)
+                         ? acquire_metal4_ts_heap(state)
+                         : nil;
+        bool handed_off = false;
+        struct TsHeapGuard {
+          RegistryState *st;
+          __strong id *heap;
+          bool *handed_off;
+          ~TsHeapGuard() {
+            if (!(*handed_off) && heap != nullptr && *heap != nil &&
+                st != nullptr) {
+              release_metal4_ts_heap(*st, *heap);
+            }
+          }
+        } ts_guard{&state, &ts_heap, &handed_off};
+        const auto commit = submit_metal4_work_async_raw(
+            state, @"omlx_m5.replay_icb_batch.async", residency_sets, false,
+            false, "Metal 4 async ICB batch command buffer failed",
+            [&](id<MTL4CommandBuffer> command_buffer) {
+              const MTLStages queue_stages = MTLStageDispatch | MTLStageBlit;
+              if (ts_heap != nil) {
+                [command_buffer
+                    writeTimestampIntoHeap:(id<MTL4CounterHeap>)ts_heap
+                                   atIndex:0];
+              }
+              for (std::size_t pi = 0; pi < profiles.size(); ++pi) {
+                auto *prof = profiles[pi];
+                const auto len =
+                    prof->impl_->plan->descriptor.dispatches.size();
+                if (len != 0) {
+                  id<MTL4ComputeCommandEncoder> encoder =
+                      [command_buffer computeCommandEncoder];
+                  if (encoder == nil) {
+                    throw std::runtime_error(
+                        "Metal 4 async ICB batch encoder failed");
+                  }
+                  encoder.label = command_buffer.label != nil
+                                      ? command_buffer.label
+                                      : @"omlx_m5.metal4.icb_batch_async";
+                  [encoder barrierAfterQueueStages:queue_stages
+                                      beforeStages:queue_stages
+                                 visibilityOptions:MTL4VisibilityOptionDevice];
+                  [encoder executeCommandsInBuffer:prof->impl_->commands
+                                         withRange:NSMakeRange(0, len)];
+                  [encoder barrierAfterStages:queue_stages
+                            beforeQueueStages:queue_stages
+                            visibilityOptions:MTL4VisibilityOptionDevice];
+                  [encoder endEncoding];
+                }
+                if (ts_heap != nil) {
+                  [command_buffer
+                      writeTimestampIntoHeap:(id<MTL4CounterHeap>)ts_heap
+                                     atIndex:pi + 1U];
+                }
+              }
+            });
+        pending->metal4_allocator = commit.allocator;
+        pending->metal4_command_buffer = commit.command_buffer;
+        pending->metal4_fb = commit.fb_state;
+        pending->metal4_ts_heap = ts_heap;
+        pending->metal4_ts_profile_count = (ts_heap != nil) ? profiles.size() : 0U;
+        handed_off = true;
+        pending->start = commit.start;
+        pending->commit_s = commit.commit_s;
+      }
+      return MetalPendingSubmission(std::move(pending));
+    }
+    throw std::runtime_error("Metal 4 ICB batch requires macOS 26+");
+  }
+#endif
+
+  @autoreleasepool {
+    id<MTLCommandBuffer> command_buffer = [state.queue commandBuffer];
+    if (command_buffer == nil) {
+      throw std::runtime_error("classic async ICB batch command buffer failed");
+    }
+    for (auto *prof : profiles) {
+      const auto len = prof->impl_->plan->descriptor.dispatches.size();
+      if (len == 0)
+        continue;
+      id<MTLComputeCommandEncoder> encoder =
+          [command_buffer computeCommandEncoder];
+      if (encoder == nil) {
+        throw std::runtime_error("classic async ICB batch encoder failed");
+      }
+      for (const auto &buffer : prof->impl_->retained_buffers) {
+        [encoder useResource:buffer
+                       usage:MTLResourceUsageRead | MTLResourceUsageWrite];
+      }
+      [encoder executeCommandsInBuffer:prof->impl_->commands
+                             withRange:NSMakeRange(0, len)];
+      [encoder endEncoding];
+    }
+    pending->classic_done = attach_classic_completion_semaphore(command_buffer);
+    {
+      std::scoped_lock submission_lock(state.submission_mutex);
+      pending->event_value = state.next_event_value.fetch_add(1) + 1;
+      [command_buffer encodeSignalEvent:state.shared_event
+                                  value:pending->event_value];
+      pending->start = std::chrono::steady_clock::now();
+      pending->commit_s = host_clock_s();
+      [command_buffer commit];
+    }
+    pending->classic_cb = command_buffer;
+  }
+  return MetalPendingSubmission(std::move(pending));
+}
+
+MetalSubmission MetalContext::replay_icb_batch_with_async_host_stage(
+    std::span<MetalIcbProfile *const> pre_profiles,
+    MetalIcbProfile &split_profile,
+    std::uint32_t split_dispatch_index,
+    std::span<MetalIcbProfile *const> post_profiles,
+    std::function<void()> host_stage_fn,
+    std::function<void()> on_submitted_fn) const {
+  if (!host_stage_fn) {
+    throw std::invalid_argument(
+        "async host stage callback must be non-empty");
+  }
+  std::vector<MetalIcbProfile *> all_profiles;
+  all_profiles.reserve(pre_profiles.size() + 1 + post_profiles.size());
+  for (auto *p : pre_profiles) {
+    all_profiles.push_back(p);
+  }
+  all_profiles.push_back(&split_profile);
+  for (auto *p : post_profiles) {
+    all_profiles.push_back(p);
+  }
+
+  std::uint64_t total_dispatches = 0;
+  bool all_metal4 = true;
+  bool any_metal4 = false;
+  for (auto *prof : all_profiles) {
+    if (prof == nullptr || prof->impl_ == nullptr ||
+        prof->impl_->owner.get() != impl_->state.get()) {
+      throw std::invalid_argument(
+          "Metal async-stage ICB batch contains empty or foreign profile");
+    }
+    total_dispatches += prof->impl_->plan->descriptor.dispatches.size();
+    all_metal4 = all_metal4 && prof->impl_->metal4_outer;
+    any_metal4 = any_metal4 || prof->impl_->metal4_outer;
+  }
+  if (any_metal4 != all_metal4) {
+    throw std::invalid_argument(
+        "Metal async-stage ICB batch mixes Metal 4 and classic profiles");
+  }
+  const std::uint32_t split_len = static_cast<std::uint32_t>(
+      split_profile.impl_->plan->descriptor.dispatches.size());
+  if (split_dispatch_index > split_len) {
+    throw std::out_of_range("split_dispatch_index exceeds split ICB length");
+  }
+
+  // Acquire deduplicated, address-ordered parameter & profile mutexes matching
+  // replay_icb_batch() lock hierarchy.
+  std::vector<std::mutex *> param_mutexes;
+  std::vector<std::mutex *> profile_mutexes;
+  param_mutexes.reserve(all_profiles.size());
+  profile_mutexes.reserve(all_profiles.size());
+  for (auto *prof : all_profiles) {
+    if (prof->impl_->parameters != nullptr) {
+      param_mutexes.push_back(&prof->impl_->parameters->mutex);
+    }
+    profile_mutexes.push_back(&prof->impl_->mutex);
+  }
+  std::sort(param_mutexes.begin(), param_mutexes.end());
+  param_mutexes.erase(std::unique(param_mutexes.begin(), param_mutexes.end()),
+                      param_mutexes.end());
+  std::sort(profile_mutexes.begin(), profile_mutexes.end());
+  profile_mutexes.erase(
+      std::unique(profile_mutexes.begin(), profile_mutexes.end()),
+      profile_mutexes.end());
+  std::vector<std::unique_lock<std::mutex>> parameter_locks;
+  std::vector<std::unique_lock<std::mutex>> profile_locks;
+  parameter_locks.reserve(param_mutexes.size());
+  profile_locks.reserve(profile_mutexes.size());
+  for (auto *m : param_mutexes) {
+    parameter_locks.emplace_back(*m);
+  }
+  for (auto *m : profile_mutexes) {
+    profile_locks.emplace_back(*m);
+  }
+
+  auto &state = *impl_->state;
+  if (state.host_stage_event == nil || state.host_stage_listener == nil) {
+    throw std::runtime_error(
+        "Metal host_stage_event or MTLSharedEventListener is unavailable");
+  }
+
+  struct HostStageState {
+    std::function<void()> fn;
+    std::atomic<bool> cancelled{false};
+    std::exception_ptr error;
+    dispatch_semaphore_t done = dispatch_semaphore_create(0);
+  };
+  auto stage_state = std::make_shared<HostStageState>();
+  stage_state->fn = std::move(host_stage_fn);
+
+  GpuTiming timing;
+  std::uint64_t event_value = 0;
+  std::uint64_t cmd_buffers_submitted = 0;
+  const std::uint32_t split_post_len = split_len - split_dispatch_index;
+
+  @autoreleasepool {
+    std::scoped_lock submission_lock(state.submission_mutex);
+    const std::uint64_t e_bridge =
+        state.next_host_stage_event_value.fetch_add(1) + 1;
+    const std::uint64_t e_ready =
+        state.next_host_stage_event_value.fetch_add(1) + 1;
+
+    [state.host_stage_event
+        notifyListener:state.host_stage_listener
+               atValue:e_bridge
+                 block:^(id<MTLSharedEvent> ev, std::uint64_t) {
+                   if (!stage_state->cancelled.load(
+                           std::memory_order_acquire)) {
+                     try {
+                       stage_state->fn();
+                     } catch (...) {
+                       stage_state->error = std::current_exception();
+                     }
+                   }
+                   ev.signaledValue = e_ready;
+                   dispatch_semaphore_signal(stage_state->done);
+                 }];
+
+    const auto batch_start = std::chrono::steady_clock::now();
+
+#if __MAC_OS_X_VERSION_MAX_ALLOWED >= 260000
+    if (all_metal4) {
+      if (@available(macOS 26.0, *)) {
+        std::vector<id<MTLResidencySet>> pre_res;
+        pre_res.reserve(pre_profiles.size());
+        for (auto *prof : pre_profiles) {
+          pre_res.push_back(prof->impl_->residency);
+        }
+        std::vector<id<MTLResidencySet>> mid_res{split_profile.impl_->residency};
+        std::vector<id<MTLResidencySet>> post_res;
+        post_res.reserve(1 + post_profiles.size());
+        post_res.push_back(split_profile.impl_->residency);
+        for (auto *prof : post_profiles) {
+          post_res.push_back(prof->impl_->residency);
+        }
+
+        const auto encode_range = [](id<MTL4CommandBuffer> cb,
+                                     MetalIcbProfile *prof, std::uint32_t loc,
+                                     std::uint32_t len) {
+          if (len == 0)
+            return;
+          const MTLStages queue_stages = MTLStageDispatch | MTLStageBlit;
+          id<MTL4ComputeCommandEncoder> encoder = [cb computeCommandEncoder];
+          if (encoder == nil) {
+            throw std::runtime_error(
+                "Metal 4 async-stage ICB batch encoder failed");
+          }
+          encoder.label = cb.label != nil
+                              ? cb.label
+                              : @"omlx_m5.metal4.icb_batch_stage";
+          [encoder barrierAfterQueueStages:queue_stages
+                              beforeStages:queue_stages
+                         visibilityOptions:MTL4VisibilityOptionDevice];
+          [encoder executeCommandsInBuffer:prof->impl_->commands
+                                 withRange:NSMakeRange(loc, len)];
+          [encoder barrierAfterStages:queue_stages
+                    beforeQueueStages:queue_stages
+                    visibilityOptions:MTL4VisibilityOptionDevice];
+          [encoder endEncoding];
+        };
+
+        id<MTL4CommandQueue> m4q = (id<MTL4CommandQueue>)state.metal4_queue;
+        auto commit1 = submit_metal4_work_async_raw(
+            state, @"omlx_m5.replay_icb_async_stage.pre", pre_res, false, false,
+            "Metal 4 async-stage Commit 1 command buffer failed",
+            [&](id<MTL4CommandBuffer> cb) {
+              for (auto *prof : pre_profiles) {
+                const auto len = static_cast<std::uint32_t>(
+                    prof->impl_->plan->descriptor.dispatches.size());
+                encode_range(cb, prof, 0, len);
+              }
+            });
+        ++cmd_buffers_submitted;
+        [m4q signalEvent:state.host_stage_event value:e_bridge];
+
+        std::optional<Metal4PendingCommit> commit2;
+        if (split_dispatch_index > 0) {
+          commit2 = submit_metal4_work_async_raw(
+              state, @"omlx_m5.replay_icb_async_stage.l0", mid_res, false,
+              false, "Metal 4 async-stage Commit 2 command buffer failed",
+              [&](id<MTL4CommandBuffer> cb) {
+                encode_range(cb, &split_profile, 0, split_dispatch_index);
+              });
+          ++cmd_buffers_submitted;
+        }
+
+        [m4q waitForEvent:state.host_stage_event value:e_ready];
+
+        auto commit3 = submit_metal4_work_async_raw(
+            state, @"omlx_m5.replay_icb_async_stage.post", post_res, false,
+            false, "Metal 4 async-stage Commit 3 command buffer failed",
+            [&](id<MTL4CommandBuffer> cb) {
+              encode_range(cb, &split_profile, split_dispatch_index,
+                           split_post_len);
+              for (auto *prof : post_profiles) {
+                const auto len = static_cast<std::uint32_t>(
+                    prof->impl_->plan->descriptor.dispatches.size());
+                encode_range(cb, prof, 0, len);
+              }
+            });
+        ++cmd_buffers_submitted;
+        if (on_submitted_fn) {
+          try {
+            on_submitted_fn();
+          } catch (...) {
+          }
+        }
+
+        const auto cancel_and_drain = [&]() {
+          stage_state->cancelled.store(true, std::memory_order_release);
+          if (state.host_stage_event.signaledValue < e_ready) {
+            state.host_stage_event.signaledValue = e_ready;
+          }
+          if (commit2.has_value()) {
+            try {
+              (void)wait_metal4_commit(state, *commit2, false, false,
+                                       "drain c2 timeout", "drain c2 error: ");
+            } catch (...) {
+            }
+          }
+          try {
+            (void)wait_metal4_commit(state, commit3, false, false,
+                                     "drain c3 timeout", "drain c3 error: ");
+          } catch (...) {
+          }
+          dispatch_semaphore_signal(stage_state->done);
+        };
+
+        SubmittedWorkResult r1{};
+        try {
+          r1 = wait_metal4_commit(
+              state, commit1, false, false,
+              "Metal 4 async-stage Commit 1 timed out",
+              "Metal 4 async-stage Commit 1 failed: ");
+        } catch (...) {
+          cancel_and_drain();
+          throw;
+        }
+        SubmittedWorkResult r2{};
+        if (commit2.has_value()) {
+          try {
+            r2 = wait_metal4_commit(
+                state, *commit2, false, false,
+                "Metal 4 async-stage Commit 2 timed out",
+                "Metal 4 async-stage Commit 2 failed: ");
+          } catch (...) {
+            stage_state->cancelled.store(true, std::memory_order_release);
+            if (state.host_stage_event.signaledValue < e_ready) {
+              state.host_stage_event.signaledValue = e_ready;
+            }
+            try {
+              (void)wait_metal4_commit(state, commit3, false, false,
+                                       "drain c3 timeout", "drain c3 error: ");
+            } catch (...) {
+            }
+            throw;
+          }
+        }
+        const auto r3 = wait_metal4_commit(
+            state, commit3, false, false,
+            "Metal 4 async-stage Commit 3 timed out",
+            "Metal 4 async-stage Commit 3 failed: ");
+        if (dispatch_semaphore_wait(
+                stage_state->done,
+                dispatch_time(DISPATCH_TIME_NOW, 30LL * NSEC_PER_SEC)) != 0) {
+          throw std::runtime_error(
+              "Metal host stage callback timed out after Commit 3");
+        }
+        timing.wall_ms = std::chrono::duration<double, std::milli>(
+                             std::chrono::steady_clock::now() - batch_start)
+                             .count();
+        timing.gpu_ms = r1.timing.gpu_ms + r2.timing.gpu_ms + r3.timing.gpu_ms;
+        timing.host_commit_s = r1.timing.host_commit_s;
+        timing.gpu_start_s = r1.timing.gpu_start_s;
+        timing.gpu_end_s = r3.timing.gpu_end_s;
+        timing.host_wake_s = r3.timing.host_wake_s;
+      } else {
+        throw std::runtime_error(
+            "Metal 4 async-stage ICB batch requires macOS 26+");
+      }
+    } else
+#endif
+    {
+      const auto encode_classic_range = [](id<MTLCommandBuffer> cb,
+                                           MetalIcbProfile *prof,
+                                           std::uint32_t loc,
+                                           std::uint32_t len) {
+        if (len == 0)
+          return;
+        id<MTLComputeCommandEncoder> encoder = [cb computeCommandEncoder];
+        if (encoder == nil) {
+          throw std::runtime_error(
+              "classic async-stage ICB batch encoder failed");
+        }
+        for (const auto &buffer : prof->impl_->retained_buffers) {
+          [encoder useResource:buffer
+                         usage:MTLResourceUsageRead | MTLResourceUsageWrite];
+        }
+        [encoder executeCommandsInBuffer:prof->impl_->commands
+                               withRange:NSMakeRange(loc, len)];
+        [encoder endEncoding];
+      };
+
+      id<MTLCommandBuffer> cb1 = [state.queue commandBuffer];
+      if (cb1 == nil) {
+        throw std::runtime_error("classic async-stage cb1 allocation failed");
+      }
+      cb1.label = @"omlx_m5.classic_async_stage.pre";
+      for (auto *prof : pre_profiles) {
+        const auto len = static_cast<std::uint32_t>(
+            prof->impl_->plan->descriptor.dispatches.size());
+        encode_classic_range(cb1, prof, 0, len);
+      }
+      [cb1 encodeSignalEvent:state.host_stage_event value:e_bridge];
+      dispatch_semaphore_t d1 = attach_classic_completion_semaphore(cb1);
+
+      id<MTLCommandBuffer> cb2 = nil;
+      dispatch_semaphore_t d2 = nil;
+      if (split_dispatch_index > 0) {
+        cb2 = [state.queue commandBuffer];
+        if (cb2 == nil) {
+          throw std::runtime_error("classic async-stage cb2 allocation failed");
+        }
+        cb2.label = @"omlx_m5.classic_async_stage.l0";
+        encode_classic_range(cb2, &split_profile, 0, split_dispatch_index);
+        d2 = attach_classic_completion_semaphore(cb2);
+      }
+
+      id<MTLCommandBuffer> cb3 = [state.queue commandBuffer];
+      if (cb3 == nil) {
+        throw std::runtime_error("classic async-stage cb3 allocation failed");
+      }
+      cb3.label = @"omlx_m5.classic_async_stage.post";
+      [cb3 encodeWaitForEvent:state.host_stage_event value:e_ready];
+      encode_classic_range(cb3, &split_profile, split_dispatch_index,
+                           split_post_len);
+      for (auto *prof : post_profiles) {
+        const auto len = static_cast<std::uint32_t>(
+            prof->impl_->plan->descriptor.dispatches.size());
+        encode_classic_range(cb3, prof, 0, len);
+      }
+      event_value = state.next_event_value.fetch_add(1) + 1;
+      [cb3 encodeSignalEvent:state.shared_event value:event_value];
+      dispatch_semaphore_t d3 = attach_classic_completion_semaphore(cb3);
+
+      const double commit_s = host_clock_s();
+      [cb1 commit];
+      ++cmd_buffers_submitted;
+      if (cb2 != nil) {
+        [cb2 commit];
+        ++cmd_buffers_submitted;
+      }
+      [cb3 commit];
+      ++cmd_buffers_submitted;
+      if (on_submitted_fn) {
+        try {
+          on_submitted_fn();
+        } catch (...) {
+        }
+      }
+
+      if (dispatch_semaphore_wait(
+              d1, dispatch_time(DISPATCH_TIME_NOW, 30LL * NSEC_PER_SEC)) != 0 ||
+          cb1.status == MTLCommandBufferStatusError) {
+        stage_state->cancelled.store(true, std::memory_order_release);
+        if (state.host_stage_event.signaledValue < e_ready) {
+          state.host_stage_event.signaledValue = e_ready;
+        }
+        if (d2 != nil)
+          (void)dispatch_semaphore_wait(
+              d2, dispatch_time(DISPATCH_TIME_NOW, 5LL * NSEC_PER_SEC));
+        (void)dispatch_semaphore_wait(
+            d3, dispatch_time(DISPATCH_TIME_NOW, 5LL * NSEC_PER_SEC));
+        throw std::runtime_error("classic async-stage cb1 failed or timed out");
+      }
+      if (d2 != nil &&
+          (dispatch_semaphore_wait(
+               d2, dispatch_time(DISPATCH_TIME_NOW, 30LL * NSEC_PER_SEC)) !=
+               0 ||
+           cb2.status == MTLCommandBufferStatusError)) {
+        stage_state->cancelled.store(true, std::memory_order_release);
+        if (state.host_stage_event.signaledValue < e_ready) {
+          state.host_stage_event.signaledValue = e_ready;
+        }
+        (void)dispatch_semaphore_wait(
+            d3, dispatch_time(DISPATCH_TIME_NOW, 5LL * NSEC_PER_SEC));
+        throw std::runtime_error("classic async-stage cb2 failed or timed out");
+      }
+      if (dispatch_semaphore_wait(
+              d3, dispatch_time(DISPATCH_TIME_NOW, 30LL * NSEC_PER_SEC)) != 0 ||
+          cb3.status == MTLCommandBufferStatusError) {
+        throw std::runtime_error("classic async-stage cb3 failed or timed out");
+      }
+      if (dispatch_semaphore_wait(
+              stage_state->done,
+              dispatch_time(DISPATCH_TIME_NOW, 30LL * NSEC_PER_SEC)) != 0) {
+        throw std::runtime_error(
+            "classic host stage callback timed out after cb3");
+      }
+      const double wake_s = host_clock_s();
+      timing.wall_ms = std::chrono::duration<double, std::milli>(
+                           std::chrono::steady_clock::now() - batch_start)
+                           .count();
+      const auto dur_ms = [](id<MTLCommandBuffer> cb) {
+        return (cb != nil && cb.GPUEndTime > cb.GPUStartTime)
+                   ? (cb.GPUEndTime - cb.GPUStartTime) * 1000.0
+                   : 0.0;
+      };
+      timing.gpu_ms = dur_ms(cb1) + dur_ms(cb2) + dur_ms(cb3);
+      timing.host_commit_s = commit_s;
+      timing.gpu_start_s = cb1.GPUStartTime;
+      timing.gpu_end_s = cb3.GPUEndTime;
+      timing.host_wake_s = wake_s;
+    }
+  }
+
+  for (auto *prof : all_profiles) {
+    ++prof->impl_->stats.replay_count;
+  }
+  {
+    std::scoped_lock lock(state.mutex);
+    state.stats.command_buffers_submitted += cmd_buffers_submitted;
+    if (all_metal4) {
+      state.stats.metal4_command_buffers_submitted += cmd_buffers_submitted;
+    } else {
+      state.stats.classic_command_buffers_submitted += cmd_buffers_submitted;
+      state.stats.last_shared_event_value =
+          std::max(state.stats.last_shared_event_value, event_value);
+    }
+    state.stats.dispatches_submitted += total_dispatches;
+    state.stats.icb_profile_replays += all_profiles.size();
+  }
+  if (stage_state->error) {
+    std::rethrow_exception(stage_state->error);
+  }
+  return {.timing = timing,
+          .shared_event_value = event_value,
           .dispatch_count = total_dispatches};
+}
+
+MetalSubmission MetalContext::replay_icb_with_async_host_stage(
+    MetalIcbProfile &profile, std::uint32_t split_dispatch_index,
+    std::function<void()> host_stage_fn,
+    std::function<void()> on_ready_fn) const {
+  if (!host_stage_fn) {
+    throw std::invalid_argument("async host stage callback must be non-empty");
+  }
+  if (profile.impl_ == nullptr ||
+      profile.impl_->owner.get() != impl_->state.get()) {
+    throw std::invalid_argument(
+        "Metal async-stage ICB profile is empty or foreign");
+  }
+  const std::uint32_t split_len = static_cast<std::uint32_t>(
+      profile.impl_->plan->descriptor.dispatches.size());
+  if (split_dispatch_index > split_len) {
+    throw std::out_of_range("split_dispatch_index exceeds ICB length");
+  }
+  if (split_dispatch_index == 0U || split_dispatch_index == split_len) {
+    host_stage_fn();
+    auto sub = replay_icb(profile);
+    if (on_ready_fn) {
+      try {
+        on_ready_fn();
+      } catch (...) {
+      }
+    }
+    return sub;
+  }
+
+  std::unique_lock<std::mutex> parameter_lock;
+  if (profile.impl_->parameters != nullptr) {
+    parameter_lock =
+        std::unique_lock<std::mutex>(profile.impl_->parameters->mutex);
+  }
+  std::unique_lock<std::mutex> profile_lock(profile.impl_->mutex);
+
+  auto &state = *impl_->state;
+
+  const bool use_metal4 = profile.impl_->metal4_outer;
+  const std::uint32_t split_post_len = split_len - split_dispatch_index;
+  GpuTiming timing;
+  std::uint64_t event_value = 0;
+  std::uint64_t cmd_buffers_submitted = 0;
+  std::exception_ptr stage_error;
+
+  @autoreleasepool {
+    std::scoped_lock submission_lock(state.submission_mutex);
+    const auto call_start = std::chrono::steady_clock::now();
+
+#if __MAC_OS_X_VERSION_MAX_ALLOWED >= 260000
+    if (use_metal4) {
+      if (@available(macOS 26.0, *)) {
+        std::vector<id<MTLResidencySet>> res{profile.impl_->residency};
+        const auto encode_range = [](id<MTL4CommandBuffer> cb,
+                                     MetalIcbProfile *prof, std::uint32_t loc,
+                                     std::uint32_t len) {
+          if (len == 0)
+            return;
+          const MTLStages queue_stages = MTLStageDispatch | MTLStageBlit;
+          id<MTL4ComputeCommandEncoder> encoder = [cb computeCommandEncoder];
+          if (encoder == nil) {
+            throw std::runtime_error(
+                "Metal 4 single-profile async-stage encoder failed");
+          }
+          encoder.label = cb.label != nil
+                              ? cb.label
+                              : @"omlx_m5.metal4.icb_single_stage";
+          [encoder barrierAfterQueueStages:queue_stages
+                              beforeStages:queue_stages
+                         visibilityOptions:MTL4VisibilityOptionDevice];
+          [encoder executeCommandsInBuffer:prof->impl_->commands
+                                 withRange:NSMakeRange(loc, len)];
+          [encoder barrierAfterStages:queue_stages
+                    beforeQueueStages:queue_stages
+                    visibilityOptions:MTL4VisibilityOptionDevice];
+          [encoder endEncoding];
+        };
+
+        id<MTL4CommandQueue> m4q = (id<MTL4CommandQueue>)state.metal4_queue;
+        auto commit_l0 = submit_metal4_work_async_raw(
+            state, @"omlx_m5.replay_icb_async_stage.l0", res,
+            /*signal_shared_event=*/true, false,
+            "Metal 4 single async-stage l0 command buffer failed",
+            [&](id<MTL4CommandBuffer> cb) {
+              encode_range(cb, &profile, 0, split_dispatch_index);
+            });
+        ++cmd_buffers_submitted;
+        event_value = commit_l0.event_value;
+
+        try {
+          host_stage_fn();
+        } catch (...) {
+          stage_error = std::current_exception();
+        }
+
+        Metal4PendingCommit commit_post{};
+        bool post_submitted = false;
+        if (!stage_error) {
+          try {
+            [m4q waitForEvent:state.shared_event value:commit_l0.event_value];
+            commit_post = submit_metal4_work_async_raw(
+                state, @"omlx_m5.replay_icb_async_stage.post", res,
+                /*signal_shared_event=*/false, false,
+                "Metal 4 single async-stage post command buffer failed",
+                [&](id<MTL4CommandBuffer> cb) {
+                  encode_range(cb, &profile, split_dispatch_index,
+                               split_post_len);
+                });
+            post_submitted = true;
+            ++cmd_buffers_submitted;
+          } catch (...) {
+            try {
+              (void)wait_metal4_commit(state, commit_l0, false, false,
+                                       "drain l0 timeout", "drain l0 error: ");
+            } catch (...) {
+            }
+            throw;
+          }
+          if (on_ready_fn) {
+            try {
+              on_ready_fn();
+            } catch (...) {
+            }
+          }
+        }
+
+        SubmittedWorkResult r_l0{};
+        SubmittedWorkResult r_post{};
+        try {
+          r_l0 = wait_metal4_commit(
+              state, commit_l0, false, false,
+              "Metal 4 single async-stage l0 timed out",
+              "Metal 4 single async-stage l0 failed: ");
+        } catch (...) {
+          if (post_submitted) {
+            try {
+              (void)wait_metal4_commit(state, commit_post, false, false,
+                                       "drain post timeout",
+                                       "drain post error: ");
+            } catch (...) {
+            }
+          }
+          throw;
+        }
+        if (post_submitted) {
+          r_post = wait_metal4_commit(
+              state, commit_post, false, false,
+              "Metal 4 single async-stage post timed out",
+              "Metal 4 single async-stage post failed: ");
+        }
+        timing.wall_ms = std::chrono::duration<double, std::milli>(
+                             std::chrono::steady_clock::now() - call_start)
+                             .count();
+        timing.gpu_ms = r_l0.timing.gpu_ms + r_post.timing.gpu_ms;
+        timing.host_commit_s = r_l0.timing.host_commit_s;
+        timing.gpu_start_s = r_l0.timing.gpu_start_s;
+        timing.gpu_end_s =
+            post_submitted ? r_post.timing.gpu_end_s : r_l0.timing.gpu_end_s;
+        timing.host_wake_s =
+            post_submitted ? r_post.timing.host_wake_s : r_l0.timing.host_wake_s;
+      } else {
+        throw std::runtime_error(
+            "Metal 4 async-stage ICB replay requires macOS 26+");
+      }
+    } else
+#endif
+    {
+      const auto encode_classic_range = [](id<MTLCommandBuffer> cb,
+                                           MetalIcbProfile *prof,
+                                           std::uint32_t loc,
+                                           std::uint32_t len) {
+        if (len == 0)
+          return;
+        id<MTLComputeCommandEncoder> encoder = [cb computeCommandEncoder];
+        if (encoder == nil) {
+          throw std::runtime_error(
+              "classic single async-stage encoder failed");
+        }
+        for (const auto &buffer : prof->impl_->retained_buffers) {
+          [encoder useResource:buffer
+                         usage:MTLResourceUsageRead | MTLResourceUsageWrite];
+        }
+        [encoder executeCommandsInBuffer:prof->impl_->commands
+                               withRange:NSMakeRange(loc, len)];
+        [encoder endEncoding];
+      };
+
+      id<MTLCommandBuffer> cb_l0 = [state.queue commandBuffer];
+      if (cb_l0 == nil) {
+        throw std::runtime_error("classic single async-stage cb_l0 failed");
+      }
+      cb_l0.label = @"omlx_m5.classic_single_async_stage.l0";
+      encode_classic_range(cb_l0, &profile, 0, split_dispatch_index);
+      dispatch_semaphore_t d_l0 = attach_classic_completion_semaphore(cb_l0);
+
+      const double commit_s = host_clock_s();
+      [cb_l0 commit];
+      ++cmd_buffers_submitted;
+
+      try {
+        host_stage_fn();
+      } catch (...) {
+        stage_error = std::current_exception();
+      }
+
+      id<MTLCommandBuffer> cb_post = nil;
+      dispatch_semaphore_t d_post = nil;
+      bool post_submitted = false;
+      if (!stage_error) {
+        cb_post = [state.queue commandBuffer];
+        if (cb_post == nil) {
+          (void)dispatch_semaphore_wait(
+              d_l0, dispatch_time(DISPATCH_TIME_NOW, 30LL * NSEC_PER_SEC));
+          throw std::runtime_error("classic single async-stage cb_post failed");
+        }
+        cb_post.label = @"omlx_m5.classic_single_async_stage.post";
+        encode_classic_range(cb_post, &profile, split_dispatch_index,
+                             split_post_len);
+        event_value = state.next_event_value.fetch_add(1) + 1;
+        [cb_post encodeSignalEvent:state.shared_event value:event_value];
+        d_post = attach_classic_completion_semaphore(cb_post);
+        [cb_post commit];
+        post_submitted = true;
+        ++cmd_buffers_submitted;
+
+        if (on_ready_fn) {
+          try {
+            on_ready_fn();
+          } catch (...) {
+          }
+        }
+      }
+
+      if (dispatch_semaphore_wait(
+              d_l0, dispatch_time(DISPATCH_TIME_NOW, 30LL * NSEC_PER_SEC)) !=
+              0 ||
+          cb_l0.status == MTLCommandBufferStatusError) {
+        if (post_submitted) {
+          (void)dispatch_semaphore_wait(
+              d_post, dispatch_time(DISPATCH_TIME_NOW, 5LL * NSEC_PER_SEC));
+        }
+        throw std::runtime_error(
+            "classic single async-stage cb_l0 failed or timed out");
+      }
+      if (post_submitted &&
+          (dispatch_semaphore_wait(
+               d_post, dispatch_time(DISPATCH_TIME_NOW, 30LL * NSEC_PER_SEC)) !=
+               0 ||
+           cb_post.status == MTLCommandBufferStatusError)) {
+        throw std::runtime_error(
+            "classic single async-stage cb_post failed or timed out");
+      }
+      const double wake_s = host_clock_s();
+      timing.wall_ms = std::chrono::duration<double, std::milli>(
+                           std::chrono::steady_clock::now() - call_start)
+                           .count();
+      const auto dur_ms = [](id<MTLCommandBuffer> cb) {
+        return (cb != nil && cb.GPUEndTime > cb.GPUStartTime)
+                   ? (cb.GPUEndTime - cb.GPUStartTime) * 1000.0
+                   : 0.0;
+      };
+      timing.gpu_ms = dur_ms(cb_l0) + (post_submitted ? dur_ms(cb_post) : 0.0);
+      timing.host_commit_s = commit_s;
+      timing.gpu_start_s = cb_l0.GPUStartTime;
+      timing.gpu_end_s = post_submitted ? cb_post.GPUEndTime : cb_l0.GPUEndTime;
+      timing.host_wake_s = wake_s;
+    }
+  }
+
+  ++profile.impl_->stats.replay_count;
+  {
+    std::scoped_lock lock(state.mutex);
+    state.stats.command_buffers_submitted += cmd_buffers_submitted;
+    if (use_metal4) {
+      state.stats.metal4_command_buffers_submitted += cmd_buffers_submitted;
+    } else {
+      state.stats.classic_command_buffers_submitted += cmd_buffers_submitted;
+    }
+    if (event_value > 0) {
+      state.stats.last_shared_event_value =
+          std::max(state.stats.last_shared_event_value, event_value);
+    }
+    state.stats.dispatches_submitted += split_len;
+    state.stats.icb_profile_replays += 1;
+  }
+  if (stage_error) {
+    std::rethrow_exception(stage_error);
+  }
+  return {.timing = timing,
+          .shared_event_value = event_value,
+          .dispatch_count = split_len};
 }
 
 MetalIcbCanaryReport
@@ -3499,6 +5078,7 @@ MetalContext::run_icb_canary(const std::string &stage_a_pipeline_key,
           use_metal4_outer = false;
           report.fallback_reason = "compute_icb_creation_failed";
         } else {
+          indirect_commands.label = @"omlx_m5.icb_canary";
           id<MTLIndirectComputeCommand> stage_a =
               [indirect_commands indirectComputeCommandAtIndex:0];
           id<MTLIndirectComputeCommand> stage_b =
@@ -3653,6 +5233,9 @@ MetalContext::run_icb_canary(const std::string &stage_a_pipeline_key,
                   throw std::runtime_error(
                       "Metal 4 compute encoder allocation failed");
                 }
+                encoder.label = command_buffer.label != nil
+                                    ? command_buffer.label
+                                    : @"omlx_m5.metal4.plan_icb";
                 [encoder executeCommandsInBuffer:indirect_commands
                                        withRange:NSMakeRange(0, 2)];
                 [encoder endEncoding];
@@ -3827,6 +5410,9 @@ GpuTiming MetalContext::submit_barrier() const {
                 throw std::runtime_error(
                     "Metal 4 barrier compute encoder allocation failed");
               }
+              encoder.label = command_buffer.label != nil
+                                  ? command_buffer.label
+                                  : @"omlx_m5.metal4.barrier";
               const MTLStages queue_stages = MTLStageDispatch | MTLStageBlit;
               [encoder barrierAfterQueueStages:queue_stages
                                   beforeStages:queue_stages
@@ -3907,6 +5493,80 @@ GpuTiming MetalContext::submit_classic_barrier() const {
             std::scoped_lock lock(state.mutex);
             ++state.stats.submission_failures;
             throw std::runtime_error("Metal classic barrier allocation failed");
+          }
+          [encoder endEncoding];
+        });
+    std::string async_err;
+    {
+      std::scoped_lock lock(state.mutex);
+      ++state.stats.command_buffers_submitted;
+      ++state.stats.classic_command_buffers_submitted;
+      state.stats.last_shared_event_value =
+          std::max(state.stats.last_shared_event_value, submitted.event_value);
+      if (!state.last_classic_async_error.empty()) {
+        async_err = std::move(state.last_classic_async_error);
+        state.last_classic_async_error.clear();
+      }
+    }
+    if (!async_err.empty()) {
+      throw std::runtime_error("Metal classic async submission failed: " +
+                               async_err);
+    }
+    return submitted.timing;
+  }
+}
+
+GpuTiming
+MetalContext::copy_buffers(std::span<const MetalBufferCopy> copies) const {
+  auto &state = *impl_->state;
+  std::vector<MetalBufferCopy> valid_copies;
+  valid_copies.reserve(copies.size());
+  for (const auto &c : copies) {
+    if (c.source == nullptr || c.source->impl_ == nullptr ||
+        c.source->impl_->buffer == nil || c.destination == nullptr ||
+        c.destination->impl_ == nullptr ||
+        c.destination->impl_->buffer == nil) {
+      throw std::invalid_argument("Metal copy_buffers buffer is null");
+    }
+    if (c.source->impl_->ledger != state.ledger ||
+        c.destination->impl_->ledger != state.ledger) {
+      throw std::invalid_argument(
+          "Metal copy_buffers buffer belongs to another context");
+    }
+    const std::uint64_t src_sz = c.source->impl_->length;
+    const std::uint64_t dst_sz = c.destination->impl_->length;
+    if (c.source_offset > src_sz || c.bytes > src_sz - c.source_offset ||
+        c.destination_offset > dst_sz || c.bytes > dst_sz - c.destination_offset) {
+      throw std::out_of_range("Metal copy_buffers range exceeds buffer bounds");
+    }
+    if (c.bytes > 0ULL) {
+      valid_copies.push_back(c);
+    }
+  }
+  if (valid_copies.empty()) {
+    return {};
+  }
+  // Ensure prior Metal 4 / Classic writes to source buffers are visible to the
+  // classic blit command buffer.
+  static_cast<void>(submit_barrier());
+  @autoreleasepool {
+    const auto submitted = submit_classic_work(
+        state, @"omlx_m5.copy_buffers", true,
+        "Metal buffer copy allocation failed", "Metal buffer copy failed: ",
+        [&](id<MTLCommandBuffer> command_buffer) {
+          id<MTLBlitCommandEncoder> encoder =
+              [command_buffer blitCommandEncoder];
+          if (encoder == nil) {
+            std::scoped_lock lock(state.mutex);
+            ++state.stats.submission_failures;
+            throw std::runtime_error("Metal buffer copy allocation failed");
+          }
+          for (const auto &c : valid_copies) {
+            [encoder copyFromBuffer:c.source->impl_->buffer
+                       sourceOffset:static_cast<NSUInteger>(c.source_offset)
+                           toBuffer:c.destination->impl_->buffer
+                  destinationOffset:static_cast<NSUInteger>(c.destination_offset)
+                               size:static_cast<NSUInteger>(c.bytes)];
           }
           [encoder endEncoding];
         });

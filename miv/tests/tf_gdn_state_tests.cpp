@@ -255,11 +255,11 @@ Json mode(const std::filesystem::path &fixtures,
   auto wb = materialize_model(artifact, plan_model_materialization(artifact, cb), cb);
   auto layers = build_qwen_layer_catalog(artifact, cfg, 2048, 64);
   const std::array<U32, 2> taps{0, 1};
-  QwenForward batch(ca, wa, layers, cfg, 2048, libs, taps, false, true, false,
+  QwenForward batch(ca, wa, layers, cfg, 2048, libs, taps, false, true,
                     {}, false, false, {}, LinearNumericPolicy::RowExactPortableV1,
                     SamplingContract::LegacyRejectionV1,
                     AttentionNumericPolicy::RowExactV1);
-  QwenForward solo(cb, wb, layers, cfg, 2048, libs, taps, false, true, false,
+  QwenForward solo(cb, wb, layers, cfg, 2048, libs, taps, false, true,
                    {}, false, false, {}, LinearNumericPolicy::RowExactPortableV1,
                    SamplingContract::LegacyRejectionV1,
                    AttentionNumericPolicy::RowExactV1);
@@ -1804,6 +1804,274 @@ Json run_p4a_verification(const std::filesystem::path &libs) {
     }
   }
 
+  // 10. [MODEL:Qwen3.8-Flash-Next] WI6.8a: T=9..16 verify_t16_s8_mega[_f16state]
+  //     0-ULP parity across T={9,12,16} vs two-step T=8 verify + replay + T<=8 verify,
+  //     plus 20x replay at T=16 confirming done_buf == 0 & bit-exact output.
+  Json wi68a_t16 = Json::object();
+  {
+    constexpr U32 T_MAX = 16U;
+    std::vector<std::uint16_t> qkv_16(U64(T_MAX) * conv), a_16(U64(T_MAX) * hv),
+        b_16(U64(T_MAX) * hv), z_16(U64(T_MAX) * gv);
+    for (auto &v : qkv_16) v = float_to_bf16_bits(rand_f32(rng, 0.7f));
+    for (auto &v : a_16) v = float_to_bf16_bits(rand_f32(rng, 0.5f) - 1.5f);
+    for (auto &v : b_16) v = float_to_bf16_bits(rand_f32(rng, 0.9f));
+    for (auto &v : z_16) v = float_to_bf16_bits(rand_f32(rng, 1.1f));
+
+    auto qkv16_b = ctx.upload(std::as_bytes(std::span(qkv_16)));
+    auto a16_b = ctx.upload(std::as_bytes(std::span(a_16)));
+    auto b16_b = ctx.upload(std::as_bytes(std::span(b_16)));
+    auto z16_b = ctx.upload(std::as_bytes(std::span(z_16)));
+    auto out16_b = ctx.make_buffer(U64(T_MAX) * gv * 2ULL);
+    auto rqkv16_b = ctx.make_buffer(U64(T_MAX) * conv * 2ULL);
+    auto rkeys16_b = ctx.make_buffer(U64(T_MAX) * kh * kd * 4ULL);
+    auto rdec16_b = ctx.make_buffer(U64(T_MAX) * hv * 4ULL);
+    auto rdel16_b = ctx.make_buffer(U64(T_MAX) * gv * 4ULL);
+    auto rec16_b = ctx.make_buffer(U64(hv) * 4096ULL);
+    auto done16_b = ctx.make_buffer(done_p4_bytes);
+
+    auto qkv_seg_b = ctx.make_buffer(8ULL * conv * 2ULL);
+    auto a_seg_b = ctx.make_buffer(8ULL * hv * 2ULL);
+    auto b_seg_b = ctx.make_buffer(8ULL * hv * 2ULL);
+    auto z_seg_b = ctx.make_buffer(8ULL * gv * 2ULL);
+    auto out_seg_b = ctx.make_buffer(8ULL * gv * 2ULL);
+    auto rqkv_seg_b = ctx.make_buffer(8ULL * conv * 2ULL);
+    auto rkeys_seg_b = ctx.make_buffer(8ULL * kh * kd * 4ULL);
+    auto rdec_seg_b = ctx.make_buffer(8ULL * hv * 4ULL);
+    auto rdel_seg_b = ctx.make_buffer(8ULL * gv * 4ULL);
+    const U64 fold_state_tgs = (U64(gv) * (kd >> 2U) + 127ULL) >> 7ULL;
+    const U64 fold_hist_tgs = (U64(conv >> 2U) + 127ULL) >> 7ULL;
+
+    for (bool f16_state : {false, true}) {
+      const char *fn_t16 = f16_state
+                               ? "omlx_m5_qwen4_gdn_verify_t16_s8_mega_f16state"
+                               : "omlx_m5_qwen4_gdn_verify_t16_s8_mega";
+      const char *fn_t8 = f16_state
+                              ? "omlx_m5_qwen4_gdn_verify_t8_s8_mega_f16state"
+                              : "omlx_m5_qwen4_gdn_verify_t8_s8_mega";
+      const char *fn_rep = f16_state
+                               ? "omlx_m5_gdn_replay_prefix_commit_history_f16state"
+                               : "omlx_m5_gdn_replay_prefix_commit_history";
+      const auto pinfo = ctx.warmup_pipeline(
+          {.key = std::string("wi68a.pso.") + fn_t16,
+           .library_key = "p4a.gdn_layer",
+           .function_name = fn_t16,
+           .variant = "test",
+           .support_indirect_command_buffers = icb_ok});
+      require(pinfo.max_threads_per_threadgroup >= 128U &&
+                  pinfo.static_threadgroup_memory_bytes <= 16384ULL * sram_scale,
+              std::string(fn_t16) + ": SRAM/threadgroup limit exceeded");
+
+      auto &st_t16_b = f16_state ? st_f16_b : st_opt_b;
+      auto st_ref_b_loc =
+          ctx.make_buffer(U64(state_elems) * (f16_state ? 2ULL : 4ULL));
+      for (const U32 T : {9U, 12U, 16U}) {
+        if (f16_state) {
+          st_t16_b.write(std::as_bytes(std::span(state_f16_bits)));
+          st_ref_b_loc.write(std::as_bytes(std::span(state_f16_bits)));
+        } else {
+          st_t16_b.write(std::as_bytes(std::span(state_f32)));
+          st_ref_b_loc.write(std::as_bytes(std::span(state_f32)));
+        }
+        hist_opt_b.write(std::as_bytes(std::span(hist_h)));
+        hist_ref_b.write(std::as_bytes(std::span(hist_h)));
+        done16_b.zero();
+        out16_b.zero();
+
+        const auto p_t = words({kh, hv, kd, vd, conv, 4U, T, word(1.0e-6f)});
+        {
+          Encoder e(ctx, libs, T, std::string("wi68a.") + fn_t16 + ".t" + std::to_string(T));
+          auto &d = e.emit("gdn_layer", fn_t16,
+                           {.width = 8ULL * 128ULL, .height = hv}, {.width = 128U},
+                           {{&qkv16_b, 0, qkv16_b.size()},
+                            {&cw_b, 0, cw_b.size()},
+                            {&hist_opt_b, 0, hist_opt_b.size()},
+                            {&a16_b, 0, a16_b.size()},
+                            {&b16_b, 0, b16_b.size()},
+                            {&alog_b, 0, alog_b.size()},
+                            {&dt_b, 0, dt_b.size()},
+                            {&st_t16_b, 0, st_t16_b.size()},
+                            {&z16_b, 0, z16_b.size()},
+                            {&nw_b, 0, nw_b.size()},
+                            {&out16_b, 0, out16_b.size()},
+                            {&rqkv16_b, 0, rqkv16_b.size()},
+                            {&rkeys16_b, 0, rkeys16_b.size()},
+                            {&rdec16_b, 0, rdec16_b.size()},
+                            {&rdel16_b, 0, rdel16_b.size()},
+                            {&rec16_b, 0, rec16_b.size()},
+                            {&done16_b, 0, done16_b.size()}});
+          e.dynamic(d, 17U, p_t, 6U);
+          auto prof = e.finish(false);
+          const std::array calls{MetalCommandInvocation{
+              .plan = &prof.plan, .bindings = prof.bindings, .parameters = &prof.parameters}};
+          (void)ctx.execute_batch(calls);
+        }
+        // State and conv history remain strictly read-only.
+        require(read_u16_buf(hist_opt_b, hist_h.size()) == hist_h,
+                std::string(fn_t16) + ": mutated persistent conv history");
+        if (f16_state) {
+          require(read_u16_buf(st_t16_b, state_elems) == state_f16_bits,
+                  std::string(fn_t16) + ": mutated persistent FP16 state");
+        } else {
+          require(max_abs_diff_f32(read_f32_buf(st_t16_b, state_elems), state_f32) == 0.0,
+                  std::string(fn_t16) + ": mutated persistent FP32 state");
+        }
+        for (const std::byte bv : done16_b.read(0, done_p4_bytes)) {
+          require(bv == std::byte{0}, std::string(fn_t16) + ": non-zero done_buf");
+        }
+
+        // Baseline reference: T=8 verify -> replay(8) -> (T-8) verify
+        const U32 t_rem = T - 8U;
+        const auto p_8 = words({kh, hv, kd, vd, conv, 4U, 8U, word(1.0e-6f)});
+        const auto p_rem = words({kh, hv, kd, vd, conv, 4U, t_rem, word(1.0e-6f)});
+        {
+          Encoder e1(ctx, libs, 8U, "wi68a.ref1");
+          auto &d1 = e1.emit("gdn_layer", fn_t8,
+                             {.width = 8ULL * 128ULL, .height = hv}, {.width = 128U},
+                             {{&qkv16_b, 0, qkv16_b.size()},
+                              {&cw_b, 0, cw_b.size()},
+                              {&hist_ref_b, 0, hist_ref_b.size()},
+                              {&a16_b, 0, a16_b.size()},
+                              {&b16_b, 0, b16_b.size()},
+                              {&alog_b, 0, alog_b.size()},
+                              {&dt_b, 0, dt_b.size()},
+                              {&st_ref_b_loc, 0, st_ref_b_loc.size()},
+                              {&z16_b, 0, z16_b.size()},
+                              {&nw_b, 0, nw_b.size()},
+                              {&out_seg_b, 0, out_seg_b.size()},
+                              {&rqkv_seg_b, 0, rqkv_seg_b.size()},
+                              {&rkeys_seg_b, 0, rkeys_seg_b.size()},
+                              {&rdec_seg_b, 0, rdec_seg_b.size()},
+                              {&rdel_seg_b, 0, rdel_seg_b.size()},
+                              {&rec16_b, 0, rec16_b.size()},
+                              {&done16_b, 0, done16_b.size()}});
+          e1.dynamic(d1, 17U, p_8, 6U);
+          auto &dr = e1.emit("gdn_layer", fn_rep,
+                             {.width = (fold_state_tgs + fold_hist_tgs) * 128ULL},
+                             {.width = 128U},
+                             {{&st_ref_b_loc, 0, st_ref_b_loc.size()},
+                              {&rkeys_seg_b, 0, rkeys_seg_b.size()},
+                              {&rdec_seg_b, 0, rdec_seg_b.size()},
+                              {&rdel_seg_b, 0, rdel_seg_b.size()},
+                              {&hist_ref_b, 0, hist_ref_b.size()},
+                              {&rqkv_seg_b, 0, rqkv_seg_b.size()}});
+          e1.dynamic(dr, 6U, p_8, 6U);
+          auto prof = e1.finish(false);
+          const std::array calls{MetalCommandInvocation{
+              .plan = &prof.plan, .bindings = prof.bindings, .parameters = &prof.parameters}};
+          (void)ctx.execute_batch(calls);
+        }
+        const auto ref0_out = read_u16_buf(out_seg_b, 8ULL * gv);
+        const auto ref0_rqkv = read_u16_buf(rqkv_seg_b, 8ULL * conv);
+        const auto ref0_rkeys = read_f32_buf(rkeys_seg_b, 8ULL * kh * kd);
+        const auto ref0_rdec = read_f32_buf(rdec_seg_b, 8ULL * hv);
+        const auto ref0_rdel = read_f32_buf(rdel_seg_b, 8ULL * gv);
+
+        qkv_seg_b.write(std::as_bytes(std::span(qkv_16).subspan(8ULL * conv, U64(t_rem) * conv)));
+        a_seg_b.write(std::as_bytes(std::span(a_16).subspan(8ULL * hv, U64(t_rem) * hv)));
+        b_seg_b.write(std::as_bytes(std::span(b_16).subspan(8ULL * hv, U64(t_rem) * hv)));
+        z_seg_b.write(std::as_bytes(std::span(z_16).subspan(8ULL * gv, U64(t_rem) * gv)));
+        {
+          Encoder e2(ctx, libs, t_rem, "wi68a.ref2");
+          auto &d2 = e2.emit("gdn_layer", fn_t8,
+                             {.width = 8ULL * 128ULL, .height = hv}, {.width = 128U},
+                             {{&qkv_seg_b, 0, qkv_seg_b.size()},
+                              {&cw_b, 0, cw_b.size()},
+                              {&hist_ref_b, 0, hist_ref_b.size()},
+                              {&a_seg_b, 0, a_seg_b.size()},
+                              {&b_seg_b, 0, b_seg_b.size()},
+                              {&alog_b, 0, alog_b.size()},
+                              {&dt_b, 0, dt_b.size()},
+                              {&st_ref_b_loc, 0, st_ref_b_loc.size()},
+                              {&z_seg_b, 0, z_seg_b.size()},
+                              {&nw_b, 0, nw_b.size()},
+                              {&out_seg_b, 0, out_seg_b.size()},
+                              {&rqkv_seg_b, 0, rqkv_seg_b.size()},
+                              {&rkeys_seg_b, 0, rkeys_seg_b.size()},
+                              {&rdec_seg_b, 0, rdec_seg_b.size()},
+                              {&rdel_seg_b, 0, rdel_seg_b.size()},
+                              {&rec16_b, 0, rec16_b.size()},
+                              {&done16_b, 0, done16_b.size()}});
+          e2.dynamic(d2, 17U, p_rem, 6U);
+          auto prof = e2.finish(false);
+          const std::array calls{MetalCommandInvocation{
+              .plan = &prof.plan, .bindings = prof.bindings, .parameters = &prof.parameters}};
+          (void)ctx.execute_batch(calls);
+        }
+        const auto ref1_out = read_u16_buf(out_seg_b, U64(t_rem) * gv);
+        const auto ref1_rqkv = read_u16_buf(rqkv_seg_b, U64(t_rem) * conv);
+        const auto ref1_rkeys = read_f32_buf(rkeys_seg_b, U64(t_rem) * kh * kd);
+        const auto ref1_rdec = read_f32_buf(rdec_seg_b, U64(t_rem) * hv);
+        const auto ref1_rdel = read_f32_buf(rdel_seg_b, U64(t_rem) * gv);
+
+        std::vector<std::uint16_t> exp_out(ref0_out);
+        exp_out.insert(exp_out.end(), ref1_out.begin(), ref1_out.end());
+        std::vector<std::uint16_t> exp_rqkv(ref0_rqkv);
+        exp_rqkv.insert(exp_rqkv.end(), ref1_rqkv.begin(), ref1_rqkv.end());
+        std::vector<float> exp_rkeys(ref0_rkeys);
+        exp_rkeys.insert(exp_rkeys.end(), ref1_rkeys.begin(), ref1_rkeys.end());
+        std::vector<float> exp_rdec(ref0_rdec);
+        exp_rdec.insert(exp_rdec.end(), ref1_rdec.begin(), ref1_rdec.end());
+        std::vector<float> exp_rdel(ref0_rdel);
+        exp_rdel.insert(exp_rdel.end(), ref1_rdel.begin(), ref1_rdel.end());
+
+        require(read_u16_buf(out16_b, U64(T) * gv) == exp_out,
+                std::string(fn_t16) + " out 0-ULP mismatch at T=" + std::to_string(T));
+        require(read_u16_buf(rqkv16_b, U64(T) * conv) == exp_rqkv,
+                std::string(fn_t16) + " replay_qkv mismatch at T=" + std::to_string(T));
+        require(max_abs_diff_f32(read_f32_buf(rkeys16_b, U64(T) * kh * kd), exp_rkeys) == 0.0,
+                std::string(fn_t16) + " replay_keys mismatch at T=" + std::to_string(T));
+        require(max_abs_diff_f32(read_f32_buf(rdec16_b, U64(T) * hv), exp_rdec) == 0.0,
+                std::string(fn_t16) + " replay_decays mismatch at T=" + std::to_string(T));
+        require(max_abs_diff_f32(read_f32_buf(rdel16_b, U64(T) * gv), exp_rdel) == 0.0,
+                std::string(fn_t16) + " replay_deltas mismatch at T=" + std::to_string(T));
+      }
+
+      // 20-replay ICB stress at T=16 (done_buf == 0, bit-exact)
+      const auto ref16_out = read_u16_buf(out16_b, U64(T_MAX) * gv);
+      const auto p16 = words({kh, hv, kd, vd, conv, 4U, T_MAX, word(1.0e-6f)});
+      Encoder e20(ctx, libs, T_MAX, std::string("wi68a.rep20.") + fn_t16);
+      auto &d20 = e20.emit("gdn_layer", fn_t16,
+                           {.width = 8ULL * 128ULL, .height = hv}, {.width = 128U},
+                           {{&qkv16_b, 0, qkv16_b.size()},
+                            {&cw_b, 0, cw_b.size()},
+                            {&hist_opt_b, 0, hist_opt_b.size()},
+                            {&a16_b, 0, a16_b.size()},
+                            {&b16_b, 0, b16_b.size()},
+                            {&alog_b, 0, alog_b.size()},
+                            {&dt_b, 0, dt_b.size()},
+                            {&st_t16_b, 0, st_t16_b.size()},
+                            {&z16_b, 0, z16_b.size()},
+                            {&nw_b, 0, nw_b.size()},
+                            {&out16_b, 0, out16_b.size()},
+                            {&rqkv16_b, 0, rqkv16_b.size()},
+                            {&rkeys16_b, 0, rkeys16_b.size()},
+                            {&rdec16_b, 0, rdec16_b.size()},
+                            {&rdel16_b, 0, rdel16_b.size()},
+                            {&rec16_b, 0, rec16_b.size()},
+                            {&done16_b, 0, done16_b.size()}});
+      e20.dynamic(d20, 17U, p16, 6U);
+      auto prof20 = e20.finish(icb_ok);
+      for (int rep = 0; rep < 20; ++rep) {
+        if (prof20.icb.has_value()) {
+          (void)ctx.replay_icb(*prof20.icb);
+        } else {
+          const std::array calls{MetalCommandInvocation{
+              .plan = &prof20.plan, .bindings = prof20.bindings, .parameters = &prof20.parameters}};
+          (void)ctx.execute_batch(calls);
+        }
+      }
+      require(read_u16_buf(out16_b, U64(T_MAX) * gv) == ref16_out,
+              std::string(fn_t16) + ": 20-replay drifted");
+      for (const std::byte bv : done16_b.read(0, done_p4_bytes)) {
+        require(bv == std::byte{0}, std::string(fn_t16) + ": 20-replay left non-zero done_buf");
+      }
+      wi68a_t16[f16_state ? "f16_state" : "f32_state"] = {
+          {"zero_ulp_out_and_4_replay_bufs", true},
+          {"replays_20_ok", true},
+          {"passed", true}};
+    }
+  }
+
   return {{"p4a1_max_bf16_ulp", p4a1_max_ulp_all},
           {"p4a1_max_state_diff", p4a1_max_state_diff},
           {"stress100_max_bf16_ulp", stress100_max_ulp},
@@ -1811,6 +2079,7 @@ Json run_p4a_verification(const std::filesystem::path &libs) {
           {"p4a2_t1_out_cosine", f16_t1_out_cos},
           {"p4a2_chunk_nax", chunk_nax_f16_stats},
           {"wi66_tree16_gdn", wi66_tree},
+          {"wi68a_t16_gdn", wi68a_t16},
           {"pso_stats", pso_stats},
           {"bench_36l_icb", bench36},
           {"passed", true}};

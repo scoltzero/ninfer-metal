@@ -10,6 +10,7 @@
 #include <chrono>
 #include <cmath>
 #include <cstdint>
+#include <cstdlib>
 #include <cstring>
 #include <iostream>
 #include <stdexcept>
@@ -1339,6 +1340,130 @@ void test_uma_host_guard_three_ceilings_and_pressure() {
          "Safe 87% hits Soft (>= 85%)");
 }
 
+void test_logical_table_incremental_parity_and_8x204k_bench(
+    const MetalContext &ctx) {
+  auto read_logical_table = [](const KvPagePool &pool) {
+    const auto bytes = pool.logical_table_buffer().read();
+    std::vector<std::uint32_t> values(bytes.size() / sizeof(std::uint32_t));
+    std::memcpy(values.data(), bytes.data(), bytes.size());
+    return values;
+  };
+  struct EnvGuard {
+    const char *prev = nullptr;
+    EnvGuard() { prev = std::getenv("OMLX_M5_DISABLE_Q4_S10_KV_HOST_TIER0"); }
+    ~EnvGuard() {
+      if (prev)
+        ::setenv("OMLX_M5_DISABLE_Q4_S10_KV_HOST_TIER0", prev, 1);
+      else
+        ::unsetenv("OMLX_M5_DISABLE_Q4_S10_KV_HOST_TIER0");
+    }
+  } env_guard;
+
+  auto run_parity_sequence = [&](bool disable_opt) {
+    if (disable_opt)
+      ::setenv("OMLX_M5_DISABLE_Q4_S10_KV_HOST_TIER0", "1", 1);
+    else
+      ::unsetenv("OMLX_M5_DISABLE_Q4_S10_KV_HOST_TIER0");
+    auto alloc = std::make_shared<SharedPhysicalPageAllocator>(32U);
+    KvPagePool a(ctx, 1024U, 64U, alloc, KvStorageFormat::Affine4Group128);
+    KvPagePool b(ctx, 1024U, 64U, alloc, KvStorageFormat::Affine4Group128);
+    a.enable_logical_table(ctx);
+    b.enable_logical_table(ctx);
+
+    std::vector<std::vector<std::uint32_t>> snapshots;
+    auto record = [&](const KvPagePool &p) {
+      snapshots.push_back(read_logical_table(p));
+    };
+    static_cast<void>(a.begin_append(200U));
+    record(a);
+    a.commit(150U); // 3 pages (0,1,2) partial tail
+    record(a);
+    static_cast<void>(a.begin_append(30U)); // still fits page 2
+    record(a);
+    a.abort();
+    record(a);
+    static_cast<void>(a.begin_append(90U)); // 150+90=240 -> crosses to page 3
+    record(a);
+    a.commit(20U); // 170 tokens -> page 3 must be unmapped
+    record(a);
+    b.install_shared_prefix(a.active_kv_tokens(), a.mapped_slots());
+    record(b);
+    const auto cow_c = b.begin_append(120U); // COW partial tail page 2 + page 3..4
+    expect(!cow_c.empty(), "expected COW copy on shared tail");
+    record(b);
+    b.abort();
+    record(b);
+    static_cast<void>(b.cow_page_if_shared(1U));
+    record(b);
+    const std::array<std::uint32_t, 1> keep_p{0U};
+    static_cast<void>(b.demote_active_pages_to_l1(keep_p, 1U, 64U));
+    record(b);
+    static_cast<void>(b.begin_append(100U));
+    record(b);
+    b.commit(100U);
+    record(b);
+    b.truncate(140U);
+    record(b);
+    return snapshots;
+  };
+  const auto off_snaps = run_parity_sequence(true);
+  const auto on_snaps = run_parity_sequence(false);
+  expect(off_snaps.size() == on_snaps.size(), "parity snapshot count");
+  for (std::size_t i = 0; i < off_snaps.size(); ++i) {
+    expect(off_snaps[i] == on_snaps[i],
+           "logical_table bit-identical parity mismatch at step " +
+               std::to_string(i));
+  }
+
+  // 8 x 204,800-token Host Batch-Prep Microbench (3,200 active pages x 8 slots).
+  auto run_8x204k_bench = [&](bool disable_opt) -> double {
+    if (disable_opt)
+      ::setenv("OMLX_M5_DISABLE_Q4_S10_KV_HOST_TIER0", "1", 1);
+    else
+      ::unsetenv("OMLX_M5_DISABLE_Q4_S10_KV_HOST_TIER0");
+    auto shared_alloc = std::make_shared<SharedPhysicalPageAllocator>(32768U);
+    std::vector<std::unique_ptr<KvPagePool>> pools;
+    pools.reserve(8U);
+    for (std::size_t s = 0; s < 8U; ++s) {
+      auto p = std::make_unique<KvPagePool>(ctx, 262144U, 64U, shared_alloc,
+                                            KvStorageFormat::Affine4Group128);
+      p->enable_logical_table(ctx);
+      append_tokens(*p, 204800U);
+      pools.push_back(std::move(p));
+    }
+    constexpr int kWarmup = 20;
+    constexpr int kSteps = 200;
+    std::vector<double> us_samples;
+    us_samples.reserve(kSteps);
+    for (int step = 0; step < kWarmup + kSteps; ++step) {
+      const auto t0 = std::chrono::steady_clock::now();
+      std::uint64_t acc = 0ULL;
+      for (std::size_t s = 0; s < 8U; ++s) {
+        static_cast<void>(pools[s]->begin_append(4U));
+        pools[s]->commit(3U);
+        const auto res = pools[s]->residency();
+        acc += res.active_pages + pools[s]->free_pages();
+      }
+      const auto t1 = std::chrono::steady_clock::now();
+      if (acc == UINT64_MAX)
+        throw std::runtime_error("unreachable");
+      if (step >= kWarmup) {
+        us_samples.push_back(
+            std::chrono::duration<double, std::micro>(t1 - t0).count());
+      }
+    }
+    std::sort(us_samples.begin(), us_samples.end());
+    return us_samples[us_samples.size() / 2U];
+  };
+  const double off_med_us = run_8x204k_bench(true);
+  const double on_med_us = run_8x204k_bench(false);
+  std::cout << "s6a_8x204k_bench: off_med_us=" << off_med_us
+            << " on_med_us=" << on_med_us
+            << " speedup=" << (off_med_us / std::max(0.001, on_med_us)) << "x\n";
+  expect(on_med_us <= 100.0,
+         "Stage 6A 8x204.8K host batch-prep median exceeds 0.10 ms (100 us)");
+}
+
 } // namespace
 
 int main() {
@@ -1356,6 +1481,7 @@ int main() {
     test_quest_perdim_sparse_head_multi_needle_recall(ctx);
     test_stage2_l1_uma_parked_and_uma_memory_arbiter(ctx);
     test_concurrent_residency_snapshot(ctx);
+    test_logical_table_incremental_parity_and_8x204k_bench(ctx);
     std::cout << "test_kv_page_pool_actkv passed\n";
     return 0;
   } catch (const std::exception &ex) {

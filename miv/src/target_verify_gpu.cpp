@@ -567,6 +567,11 @@ public:
   MetalBuffer *tree_accepted_path_buf = nullptr;
   const MetalBuffer *bound_tree_tokens = nullptr;
   const MetalBuffer *bound_tree_rows = nullptr;
+  const MetalBuffer *bound_q4_tree_obs = nullptr;
+  const MetalBuffer *bound_q4_cand_ids = nullptr;
+  const MetalBuffer *bound_q4_cand_q = nullptr;
+  std::array<Profile, 5> q4_tree_profiles{};
+  std::array<U64, 5> q4_tree_select_offsets{};
   Profile tree16_profile;
   U64 tree16_select_offset = 0;
   Profile profile;
@@ -656,6 +661,8 @@ TargetGpuVerifier::tree_handoff_buffers() const noexcept {
       .sample_rows = p.tree_sample_rows_buf,
       .tree_meta = p.tree_meta_in_buf,
       .accepted_path = p.tree_accepted_path_buf,
+      .licensed = p.licensed_buf,
+      .meta = p.meta_buf,
   };
 }
 
@@ -788,6 +795,445 @@ TargetGpuVerifyDecision TargetGpuVerifier::finish_prepared_select_tree16(
     throw std::runtime_error("tree16 verification metadata invalid");
   auto licensed = p.licensed_buf->view(0, U64(meta[0]) * 4);
   auto apath_view = p.tree_accepted_path_buf->view(0, U64(meta[0]) * 4);
+  result.host_read_bytes += licensed.size() + apath_view.size();
+  result.verification.licensed_outputs.resize(meta[0]);
+  result.accepted_path.resize(meta[0]);
+  std::memcpy(result.verification.licensed_outputs.data(), licensed.data(),
+              licensed.size());
+  std::memcpy(result.accepted_path.data(), apath_view.data(),
+              apath_view.size());
+  result.verification.accepted_proposals = meta[1];
+  result.verification.used_correction = meta[2] != 0;
+  return result;
+}
+
+namespace {
+constexpr std::array<U32, 5> kQ4TreeWidths = {4U, 6U, 8U, 12U, 16U};
+U32 q4_width_bucket(U32 width) noexcept {
+  if (width <= 4U)
+    return 0U;
+  if (width <= 6U)
+    return 1U;
+  if (width <= 8U)
+    return 2U;
+  if (width <= 12U)
+    return 3U;
+  return 4U;
+}
+} // namespace
+
+void TargetGpuVerifier::bind_q4_tree_inputs(const MetalBuffer *tree_tokens,
+                                            const MetalBuffer *tree_rows,
+                                            const MetalBuffer *tree_obs,
+                                            const MetalBuffer *tree_cand_ids,
+                                            const MetalBuffer *tree_cand_q,
+                                            MetalBuffer *accepted_path_slots) {
+  auto &p = *impl_;
+  if (p.contract != SamplingContract::PositionCoupledV1 ||
+      !p.fast_64tg_topk || p.max_coupled_width < 16U ||
+      tree_tokens == nullptr || tree_rows == nullptr || tree_obs == nullptr ||
+      tree_cand_ids == nullptr || tree_cand_q == nullptr) {
+    throw std::invalid_argument("TargetGpuVerifier Q4 tree binding unsupported");
+  }
+  if (accepted_path_slots != nullptr) {
+    if (accepted_path_slots->size() < 128ULL) {
+      throw std::invalid_argument(
+          "TargetGpuVerifier Q4 tree accepted_path_slots requires >= 128 bytes");
+    }
+    p.tree_accepted_path_buf = accepted_path_slots;
+  }
+  p.bound_tree_tokens = tree_tokens;
+  p.bound_tree_rows = tree_rows;
+  p.bound_q4_tree_obs = tree_obs;
+  p.bound_q4_cand_ids = tree_cand_ids;
+  p.bound_q4_cand_q = tree_cand_q;
+
+  const Ref logits_ref{&p.logits, 0, p.logits.size()};
+  for (U32 idx = 0U; idx < 5U; ++idx) {
+    const U32 w = kQ4TreeWidths[idx];
+    Encoder e(p.context, p.libraries, w,
+              "target.verify.q4tree.v1.w" + std::to_string(w) + ".ls" +
+                  std::to_string(p.logits.size()) + ".v" +
+                  std::to_string(p.vocab));
+    const auto geom = words({p.vocab, w, 16U, 0U});
+    e.begin_stage("sample_logits");
+    auto &s1 = e.emit(
+        "dflash_forward", "omlx_m5_coupled_verify_stage1_dev",
+        {.width = 64U * 256U, .height = w}, {.width = 256U},
+        {logits_ref, p.get("parts"), p.get("partial_ids"),
+         p.get("partial_scores"), p.get("tree_sample_rows")});
+    e.constant(s1, 5, geom);
+    auto &s2 = e.emit(
+        "dflash_forward", "omlx_m5_coupled_verify_stage2_dev",
+        {.width = 256U, .height = w}, {.width = 256U},
+        {logits_ref, p.get("parts"), p.get("partial_ids"),
+         p.get("partial_scores"), p.get("sampled"), p.get("compact_ids"),
+         p.get("compact_scores"), p.get("tree_sample_rows")});
+    e.constant(s2, 8, geom);
+    e.begin_stage("verify_option_a");
+    auto &sel = e.emit(
+        "dflash_forward", "omlx_m5_q4_verify_select_tree_option_a",
+        {.width = 32U}, {.width = 32U},
+        {p.get("sampled"), p.get("compact_ids"), p.get("compact_scores"),
+         Ref{p.bound_tree_tokens, 0, p.bound_tree_tokens->size()},
+         Ref{p.bound_tree_rows, 0, p.bound_tree_rows->size()},
+         Ref{p.bound_q4_tree_obs, 0, p.bound_q4_tree_obs->size()},
+         Ref{p.bound_q4_cand_ids, 0, p.bound_q4_cand_ids->size()},
+         Ref{p.bound_q4_cand_q, 0, p.bound_q4_cand_q->size()},
+         p.get("tree_meta_in"), p.get("tree_sample_rows"), p.get("licensed"),
+         Ref{p.tree_accepted_path_buf, 0, p.tree_accepted_path_buf->size()},
+         p.get("meta")});
+    p.q4_tree_select_offsets[idx] = e.dynamic(sel, 13, words({w, 0U, 0U, 0U}));
+    p.q4_tree_profiles[idx] = e.finish(true);
+  }
+}
+
+bool TargetGpuVerifier::can_enqueue_q4_tree_select(bool use_icb) const noexcept {
+  const auto &p = *impl_;
+  if (!use_icb || p.contract != SamplingContract::PositionCoupledV1 ||
+      p.bound_q4_tree_obs == nullptr) {
+    return false;
+  }
+  for (const auto &prof : p.q4_tree_profiles) {
+    if (!prof.icb.has_value())
+      return false;
+  }
+  return true;
+}
+
+TargetGpuPreparedSelect TargetGpuVerifier::prepare_select_tree_q4(
+    U32 width, U32 max_emit, U32 write_slot, bool use_icb) {
+  auto &p = *impl_;
+  if (p.contract != SamplingContract::PositionCoupledV1 ||
+      p.bound_q4_tree_obs == nullptr) {
+    throw std::logic_error("TargetGpuVerifier Q4 tree profiles not bound");
+  }
+  const U32 bidx = q4_width_bucket(width);
+  auto &prof = p.q4_tree_profiles[bidx];
+  if (!prof.icb.has_value()) {
+    throw std::logic_error("TargetGpuVerifier Q4 tree ICB profile unavailable");
+  }
+  const U32 eff_emit = std::clamp(max_emit, 1U, kQ4TreeWidths[bidx]);
+  const U32 slot = write_slot & 1U;
+  const std::array<U32, 4> tp{eff_emit, slot * 16U, 0U, 0U};
+  std::memcpy(prof.parameter_data.data() + p.q4_tree_select_offsets[bidx],
+              tp.data(), sizeof(tp));
+  prof.parameters.write("step", prof.parameter_data);
+  TargetGpuPreparedSelect prep;
+  prep.width = kQ4TreeWidths[bidx];
+  prep.proposal_count = eff_emit - 1U;
+  prep.use_icb = use_icb;
+  prep.coupled = true;
+  prep.q4_write_slot = slot;
+  prep.icb = use_icb ? &(*prof.icb) : nullptr;
+  return prep;
+}
+
+TargetGpuVerifyDecision TargetGpuVerifier::finish_prepared_select_tree_q4(
+    TargetGpuPreparedSelect &&prep, bool already_executed,
+    MetalSubmission batched_submission) {
+  auto &p = *impl_;
+  const U32 bidx = q4_width_bucket(prep.width);
+  auto &prof = p.q4_tree_profiles[bidx];
+  TargetGpuVerifyDecision result;
+  if (already_executed) {
+    result.submission = std::move(batched_submission);
+  } else if (prep.icb) {
+    result.submission = p.context.replay_icb(*prep.icb);
+  } else {
+    const std::array calls{
+        MetalCommandInvocation{.plan = &prof.plan,
+                               .bindings = prof.bindings,
+                               .parameters = &prof.parameters}};
+    result.submission = p.context.execute_batch(calls);
+  }
+  auto read_meta = [&] {
+    auto raw = p.meta_buf->view(0, 16);
+    result.host_read_bytes += 16;
+    std::array<U32, 4> m{};
+    std::memcpy(m.data(), raw.data(), 16);
+    return m;
+  };
+  const auto meta = read_meta();
+  if (meta[3] & 2U)
+    throw std::runtime_error("nonfinite coupled target logits");
+  const U32 eff_emit = std::clamp(prep.proposal_count + 1U, 1U, prep.width);
+  const U32 slot = prep.q4_write_slot & 1U;
+  const U64 apath_byte_off = U64(slot) * 16ULL * 4ULL;
+
+  if ((meta[3] & 5U) != 0U) {
+    result.compact_cpu_fallback = true;
+    constexpr std::uint64_t kRejectPurpose = 0x52454a31554e4946ULL;
+    std::array<PositionSamplingRow, 16> srows{};
+    {
+      auto sr = p.tree_sample_rows_buf->view(0, 16ULL * sizeof(PositionSamplingRow));
+      result.host_read_bytes += sr.size();
+      std::memcpy(srows.data(), sr.data(), sr.size());
+    }
+    std::array<U32, 4> tmeta{};
+    {
+      auto tm = p.tree_meta_in_buf->view(0, 16);
+      result.host_read_bytes += tm.size();
+      std::memcpy(tmeta.data(), tm.data(), 16);
+    }
+    const U32 tree_size = std::min(tmeta[0], 16U);
+    const bool is_greedy = (tmeta[3] != 0U);
+    std::array<U32, 16> ttoks{};
+    std::array<SpecTreeRow, 16> trows{};
+    std::array<Qwen4TreeNodeObs, 16> tobs{};
+    std::array<U32, 320> cids{};
+    std::array<float, 320> cq{};
+    {
+      auto tk = p.bound_tree_tokens->view(0, 64ULL);
+      auto tr = p.bound_tree_rows->view(0, 16ULL * sizeof(SpecTreeRow));
+      auto to = p.bound_q4_tree_obs->view(0, 16ULL * sizeof(Qwen4TreeNodeObs));
+      auto ci = p.bound_q4_cand_ids->view(0, 320ULL * 4ULL);
+      auto cqv = p.bound_q4_cand_q->view(0, 320ULL * 4ULL);
+      result.host_read_bytes +=
+          tk.size() + tr.size() + to.size() + ci.size() + cqv.size();
+      std::memcpy(ttoks.data(), tk.data(), 64ULL);
+      std::memcpy(trows.data(), tr.data(), tr.size());
+      std::memcpy(tobs.data(), to.data(), to.size());
+      std::memcpy(cids.data(), ci.data(), ci.size());
+      std::memcpy(cq.data(), cqv.data(), cqv.size());
+    }
+    std::vector<U32> all_ids(p.vocab);
+    std::vector<float> all_scores(p.vocab);
+    auto compute_full_dist = [&](U32 row, std::vector<float> &p_prob,
+                                 U32 &retained_out) {
+      auto rb = p.logits.view(U64(row) * p.vocab * 2ULL, U64(p.vocab) * 2ULL);
+      result.host_read_bytes += rb.size();
+      for (U32 t = 0; t < p.vocab; ++t) {
+        std::uint16_t code = 0;
+        std::memcpy(&code, rb.data() + U64(t) * 2ULL, 2);
+        all_scores[t] = std::bit_cast<float>(U32(code) << 16U);
+        if (!std::isfinite(all_scores[t]))
+          throw std::runtime_error("nonfinite coupled target logits");
+      }
+      std::iota(all_ids.begin(), all_ids.end(), 0U);
+      if (is_greedy || srows[row].temperature <= 0.0F || srows[row].top_k == 1U) {
+        auto best_it = std::max_element(all_ids.begin(), all_ids.end(),
+                                        [&](U32 a, U32 b) {
+                                          return all_scores[a] < all_scores[b] ||
+                                                 (all_scores[a] == all_scores[b] && a > b);
+                                        });
+        p_prob.assign(1U, 1.0F);
+        all_ids[0] = *best_it;
+        retained_out = 1U;
+        return;
+      }
+      const U32 count = srows[row].top_k == 0U
+                            ? p.vocab
+                            : std::min<U32>(srows[row].top_k, p.vocab);
+      std::partial_sort(all_ids.begin(), all_ids.begin() + count, all_ids.end(),
+                        [&](U32 a, U32 b) {
+                          return all_scores[a] > all_scores[b] ||
+                                 (all_scores[a] == all_scores[b] && a < b);
+                        });
+      const double max_s = double(all_scores[all_ids[0]]);
+      std::vector<double> w(count, 0.0);
+      double z0 = 0.0;
+      for (U32 i = 0; i < count; ++i) {
+        w[i] = std::exp((double(all_scores[all_ids[i]]) - max_s) /
+                        double(srows[row].temperature));
+        z0 += w[i];
+      }
+      U32 retained = count;
+      if (srows[row].top_p < 1.0F && z0 > 0.0) {
+        double cum = 0.0;
+        for (U32 i = 0; i < count; ++i) {
+          cum += w[i] / z0;
+          if (cum >= double(srows[row].top_p)) {
+            retained = i + 1U;
+            break;
+          }
+        }
+      }
+      if (srows[row].min_p > 0.0F) {
+        U32 keep = 1U;
+        for (U32 i = 1U; i < retained; ++i) {
+          if (w[i] >= double(srows[row].min_p))
+            keep = i + 1U;
+          else
+            break;
+        }
+        retained = std::min(retained, keep);
+      }
+      double kept_z = 0.0;
+      for (U32 i = 0; i < retained; ++i)
+        kept_z += w[i];
+      p_prob.resize(retained);
+      for (U32 i = 0; i < retained; ++i)
+        p_prob[i] = (kept_z > 0.0) ? float(w[i] / kept_z) : 0.0F;
+      retained_out = retained;
+    };
+
+    if (tree_size == 0U)
+      throw std::runtime_error("q4 tree CPU fallback: empty tree");
+    std::array<U32, 16> apath{};
+    apath[0] = 0U;
+    result.accepted_path.push_back(0U);
+    U32 cur = 0U;
+    std::vector<float> p_prob;
+    while (result.accepted_path.size() <= eff_emit) {
+      U32 retained = 0U;
+      compute_full_dist(cur, p_prob, retained);
+      if (is_greedy) {
+        const U32 want_tok = all_ids[0];
+        result.verification.licensed_outputs.push_back(std::int32_t(want_tok));
+        if (result.accepted_path.size() >= eff_emit)
+          break;
+        U32 match_row = 0U;
+        bool found = false;
+        bool has_child = false;
+        for (U32 c = cur + 1U; c < tree_size; ++c) {
+          if (U32(trows[c].parent) == cur &&
+              (tobs[c].pos_and_flags & 0x80000000U) != 0U) {
+            has_child = true;
+            if (ttoks[c] == want_tok) {
+              match_row = c;
+              found = true;
+              break;
+            }
+          }
+        }
+        if (!found) {
+          result.verification.used_correction = has_child;
+          break;
+        }
+        const U32 plen = U32(result.accepted_path.size());
+        apath[plen] = match_row;
+        result.accepted_path.push_back(match_row);
+        ++result.verification.accepted_proposals;
+        cur = match_row;
+        continue;
+      }
+
+      U32 used_mask = 0U;
+      bool had_child = false;
+      bool accepted_child = false;
+      if (result.accepted_path.size() < eff_emit) {
+        for (U32 child = cur + 1U; child < tree_size; ++child) {
+          if (U32(trows[child].parent) == cur &&
+              (tobs[child].pos_and_flags & 0x80000000U) != 0U) {
+            had_child = true;
+            break;
+          }
+        }
+        for (U32 want_ord = 0U; want_ord < 4U && !accepted_child; ++want_ord) {
+          for (U32 child = cur + 1U; child < tree_size; ++child) {
+            const U32 pflags = tobs[child].pos_and_flags;
+            if (U32(trows[child].parent) != cur ||
+                (pflags & 0x80000000U) == 0U)
+              continue;
+            const U32 cand_idx = (pflags >> 16U) & 0x1FU;
+            const U32 draw_ord = (pflags >> 21U) & 0x7U;
+            if (cand_idx >= 20U || draw_ord != want_ord)
+              continue;
+            const U32 tok = ttoks[child];
+            float left_k = 0.0F;
+            for (U32 j = 0U; j < 20U; ++j) {
+              if ((used_mask & (1U << j)) == 0U)
+                left_k += cq[cur * 20U + j];
+            }
+            float p_match = 0.0F;
+            for (U32 i = 0U; i < retained; ++i) {
+              if (all_ids[i] == tok)
+                p_match += p_prob[i];
+            }
+            const float q_tok =
+                (left_k > 1e-12F) ? (cq[cur * 20U + cand_idx] / left_k) : 0.0F;
+            const float alpha =
+                (q_tok > 1e-12F) ? std::min(1.0F, p_match / q_tok) : 0.0F;
+            const float u_k = position_sampling_uniform(
+                srows[cur].seed, srows[cur].position, (cur << 8U) | child,
+                kRejectPurpose);
+            if (u_k < alpha) {
+              const U32 plen = U32(result.accepted_path.size());
+              result.verification.licensed_outputs.push_back(std::int32_t(tok));
+              apath[plen] = child;
+              result.accepted_path.push_back(child);
+              ++result.verification.accepted_proposals;
+              cur = child;
+              accepted_child = true;
+              break;
+            }
+            if (left_k > 1e-12F) {
+              const float inv_left = 1.0F / left_k;
+              double z_rem = 0.0;
+              for (U32 i = 0U; i < retained; ++i) {
+                const U32 tid_i = all_ids[i];
+                float q_x = 0.0F;
+                for (U32 j = 0U; j < 20U; ++j) {
+                  if ((used_mask & (1U << j)) == 0U &&
+                      cids[cur * 20U + j] == tid_i) {
+                    q_x += cq[cur * 20U + j] * inv_left;
+                  }
+                }
+                p_prob[i] = std::max(0.0F, p_prob[i] - q_x);
+                z_rem += p_prob[i];
+              }
+              if (z_rem > 1e-12) {
+                const float inv_z = float(1.0 / z_rem);
+                for (U32 i = 0U; i < retained; ++i)
+                  p_prob[i] *= inv_z;
+              } else {
+                std::fill(p_prob.begin(), p_prob.end(), 0.0F);
+                p_prob[0] = 1.0F;
+              }
+            }
+            used_mask |= (1U << cand_idx);
+          }
+        }
+      }
+      if (!accepted_child) {
+        const float u_bon = position_sampling_uniform(
+            srows[cur].seed, srows[cur].position, 0xB0A05EEDU, kRejectPurpose);
+        float cum = 0.0F;
+        U32 bonus = all_ids[retained - 1U];
+        for (U32 i = 0U; i < retained; ++i) {
+          cum += p_prob[i];
+          if (u_bon < cum) {
+            bonus = all_ids[i];
+            break;
+          }
+        }
+        result.verification.licensed_outputs.push_back(std::int32_t(bonus));
+        U32 match_chain = 0xFFFFFFFFU;
+        if (result.accepted_path.size() < eff_emit) {
+          for (U32 c = cur + 1U; c < tree_size; ++c) {
+            const U32 cflags = tobs[c].pos_and_flags;
+            if (U32(trows[c].parent) == cur &&
+                (cflags & 0x80000000U) != 0U &&
+                ((cflags >> 16U) & 0x1FU) >= 20U &&
+                ttoks[c] == bonus) {
+              match_chain = c;
+              break;
+            }
+          }
+        }
+        if (match_chain != 0xFFFFFFFFU) {
+          const U32 plen = U32(result.accepted_path.size());
+          apath[plen] = match_chain;
+          result.accepted_path.push_back(match_chain);
+          ++result.verification.accepted_proposals;
+          cur = match_chain;
+          continue;
+        }
+        result.verification.used_correction = had_child;
+        break;
+      }
+    }
+    p.tree_accepted_path_buf->write(
+        std::as_bytes(std::span(apath).first(result.accepted_path.size())),
+        apath_byte_off);
+    return result;
+  }
+
+  if (!meta[0] || meta[0] > eff_emit || meta[1] > prep.proposal_count || meta[3])
+    throw std::runtime_error("q4 tree verification metadata invalid");
+  auto licensed = p.licensed_buf->view(0, U64(meta[0]) * 4);
+  auto apath_view = p.tree_accepted_path_buf->view(apath_byte_off, U64(meta[0]) * 4);
   result.host_read_bytes += licensed.size() + apath_view.size();
   result.verification.licensed_outputs.resize(meta[0]);
   result.accepted_path.resize(meta[0]);

@@ -543,6 +543,29 @@ void validate_format_contract(const ArtifactObject &object,
         checked_multiply(rows, row_bytes, "engram row table bytes")));
     return;
   }
+  const bool row_interleaved =
+      object.format == "oq_affine_q4_g32_bf16_row_v1" ||
+      object.format == "oq_affine_q6_g32_bf16_row_v1" ||
+      object.format == "fp8_e4m3_ue8m0_g32_row_v1";
+  if (row_interleaved || object.layout == "engram_row_interleaved_v1") {
+    if (!row_interleaved || object.layout != "engram_row_interleaved_v1" ||
+        container_version != kVersionV2 || object.has_fwht64() ||
+        object.shape.size() != 2 || object.shape.back() == 0 ||
+        (object.shape.back() % 32ULL) != 0 ||
+        object.padded_k != object.shape.back() || object.planes.size() != 1) {
+      throw std::runtime_error("invalid engram_row_interleaved_v1 layout");
+    }
+    const auto rows = flattened_rows(object);
+    const std::uint64_t w = object.shape.back();
+    const std::uint64_t g = w / 32ULL;
+    const std::uint64_t row_bytes =
+        object.format == "oq_affine_q4_g32_bf16_row_v1"   ? (w / 2ULL + g * 4ULL)
+        : object.format == "oq_affine_q6_g32_bf16_row_v1" ? ((w * 3ULL) / 4ULL + g * 4ULL)
+                                                          : (w + g);
+    static_cast<void>(
+        require_plane(object, 0, "data", checked_multiply(rows, row_bytes, "row interleaved")));
+    return;
+  }
   // [MODEL:DeepSeek-V4.1-Flash] Validate MIVT SyAv trellis containers (t2/t2p5/t3).
   if (mivt != nullptr) {
     if (container_version < kVersionV2 || object.has_fwht64() ||

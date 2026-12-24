@@ -448,7 +448,7 @@ def _run_full_pipeline_and_daemon_forward(
     )
 
     # 4. C++ mseries_backendd (ArtifactModel -> QwenForward -> Engine -> Metal GPU) load & forward!
-    with tempfile.TemporaryDirectory(prefix="miv-univ-e2e-") as sock_tmp:
+    with tempfile.TemporaryDirectory(prefix="miv-univ-e2e-", dir="/tmp") as sock_tmp:
         sock_path = Path(sock_tmp) / "provider.sock"
         proc = subprocess.Popen(
             [str(daemon_bin), "--socket", str(sock_path)],

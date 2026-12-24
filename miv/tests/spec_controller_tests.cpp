@@ -519,8 +519,8 @@ void test_qwen4_35b_dflash2_backoff_and_phase_reset() {
             "on_thinking_phase_exit must immediately restore full K=7");
   }
 
-  // 4. B=8 concurrent DFlash2 on M5 Ultra stays active (K=4 initial / K=3 trimmed
-  //    under moderate T=0.6 survival) instead of gating all 8 slots to K=0.
+  // 4. B=8 concurrent DFlash2 on M5 Ultra stays active inside fused t<=32
+  //    kernels (K=3, M=32) instead of spilling to M=40 or gating all slots to K=0.
   {
     AdaptiveSpecController ctrl(cfg35);
     std::array<SpecSlotQuery, 8> q_b8{};
@@ -529,19 +529,19 @@ void test_qwen4_35b_dflash2_backoff_and_phase_reset() {
     }
     const auto d_warm = ctrl.select_batch_depths(q_b8);
     for (const auto &d : d_warm) {
-      require(!d.gated && d.k == 4U,
-              "Qwen4-35B-A3B B=8 Auto must start at K=4 (M=40), got k=" +
+      require(!d.gated && d.k == 3U,
+              "Qwen4-35B-A3B B=8 Auto must start at K=3 (M=32), got k=" +
                   std::to_string(d.k));
     }
     for (std::uint32_t r = 0U; r < 6U; ++r) {
       for (std::size_t s = 0U; s < 8U; ++s) {
-        ctrl.observe_round(s, 4U, 1U, true, 2.8, 22.0, 0.3, 40U, false, 8U);
+        ctrl.observe_round(s, 3U, 1U, true, 2.8, 22.0, 0.3, 32U, false, 8U);
       }
     }
     const auto d_trim = ctrl.select_batch_depths(q_b8);
     for (const auto &d : d_trim) {
       require(!d.gated && d.k == 3U,
-              "Qwen4-35B-A3B B=8 moderate T=0.6 survival must trim to K=3 (M=32), got k=" +
+              "Qwen4-35B-A3B B=8 moderate T=0.6 survival must keep K=3 (M=32), got k=" +
                   std::to_string(d.k));
     }
   }
@@ -1327,6 +1327,153 @@ void test_qwen38_27b_stage6_dynamic_k_7_11_15() {
           "OMLX_M5_DISABLE_Q27B_DYN_K=1 must pin K=limit without dynamic trim");
 }
 
+void test_qwen4_35b_stage2_narrow_vocab_prior() {
+  SpecControllerConfig base_cfg{
+      .mode = SpecSearchMode::Auto,
+      .max_draft_tokens = 7U,
+      .max_slots = 4U,
+      .hidden_size = 2048U,
+      .num_layers = 40U,
+      .full_attn_layers = 10U,
+      .num_experts = 256U,
+      .experts_per_token = 8U,
+      .gpu_cores = 80U,
+      .is_qwen4_exp = true,
+      .qsa_kv_budget = 512U,
+      .draft_is_q8 = true,
+      .draft_narrow_vocab = false,
+  };
+  AdaptiveSpecController ctrl_full(base_cfg);
+  require(std::abs(ctrl_full.ema_draft_base_ms() - 1.44) < 1e-9,
+          "Stage 2 off must preserve Q8 ema_draft_base_ms=1.44");
+  base_cfg.draft_narrow_vocab = true;
+  AdaptiveSpecController ctrl_narrow(base_cfg);
+  require(std::abs(ctrl_narrow.ema_draft_base_ms() - 1.26) < 1e-9,
+          "Stage 2 narrow vocab must lower Q8 ema_draft_base_ms to 1.26");
+}
+
+void test_qwen4_35b_b8_k3_cap_and_rollback() {
+  struct EnvGuard {
+    ~EnvGuard() { unsetenv("OMLX_M5_DISABLE_Q4_B8_K3_CAP"); }
+  } guard;
+
+  SpecControllerConfig cfg{
+      .mode = SpecSearchMode::Auto,
+      .max_draft_tokens = 7U,
+      .max_slots = 8U,
+      .hidden_size = 2048U,
+      .num_layers = 40U,
+      .full_attn_layers = 10U,
+      .num_experts = 256U,
+      .experts_per_token = 8U,
+      .max_batch_verify_tokens = 64U,
+      .gpu_cores = 80U,
+      .is_qwen4_exp = true,
+      .qsa_kv_budget = 512U,
+      .draft_is_q8 = true,
+      .draft_narrow_vocab = true,
+  };
+
+  std::array<SpecSlotQuery, 8> q8{};
+  for (std::uint32_t i = 0; i < 8U; ++i) {
+    q8[i] = SpecSlotQuery{i, 7U, 1024U, 0.2F};
+  }
+  {
+    unsetenv("OMLX_M5_DISABLE_Q4_B8_K3_CAP");
+    AdaptiveSpecController ctrl(cfg);
+    const auto d8 = ctrl.select_batch_depths(q8);
+    for (std::size_t i = 0; i < 8U; ++i) {
+      require(d8[i].k <= 3U,
+              "Qwen4-35B-A3B B=8 must cap draft depth K<=3 (total_m<=32)");
+    }
+  }
+  {
+    setenv("OMLX_M5_DISABLE_Q4_B8_K3_CAP", "1", 1);
+    AdaptiveSpecController ctrl(cfg);
+    const auto d8 = ctrl.select_batch_depths(q8);
+    bool any_k4 = false;
+    for (std::size_t i = 0; i < 8U; ++i) {
+      if (d8[i].k == 4U) any_k4 = true;
+    }
+    require(any_k4,
+            "OMLX_M5_DISABLE_Q4_B8_K3_CAP=1 must restore B=8 K<=4 cap");
+  }
+  unsetenv("OMLX_M5_DISABLE_Q4_B8_K3_CAP");
+  {
+    AdaptiveSpecController ctrl(cfg);
+    std::array<SpecSlotQuery, 4> q4{};
+    for (std::uint32_t i = 0; i < 4U; ++i) {
+      q4[i] = SpecSlotQuery{i, 7U, 1024U, 0.2F};
+    }
+    const auto d4 = ctrl.select_batch_depths(q4);
+    for (std::size_t i = 0; i < 4U; ++i) {
+      require(d4[i].k <= 7U && d4[i].k >= 3U,
+              "Qwen4-35B-A3B B=4 must not be over-capped by B=8 K<=3 rule");
+    }
+  }
+}
+
+void test_multi_sku_spec_controller_tiering() {
+  struct SkuSpec {
+    std::uint32_t cores;
+    double bw;
+    std::uint32_t max_verify;
+    std::uint32_t b2_cap;
+    std::uint32_t b4_cap_high_t;
+  };
+  const std::array<SkuSpec, 4> skus{{
+      {80U, 1.0, 64U, 7U, 3U},
+      {64U, 0.9195, 64U, 7U, 3U},
+      {40U, 0.5117, 48U, 5U, 3U},
+      {20U, 0.2558, 32U, 3U, 0U},
+  }};
+  for (const auto &sku : skus) {
+    SpecControllerConfig cfg;
+    cfg.mode = SpecSearchMode::Auto;
+    cfg.max_draft_tokens = 7U;
+    cfg.max_slots = 8U;
+    cfg.hidden_size = 2048U;
+    cfg.num_layers = 40U;
+    cfg.full_attn_layers = 10U;
+    cfg.num_experts = 256U;
+    cfg.experts_per_token = 8U;
+    cfg.warmup_rounds = 4U;
+    cfg.max_batch_verify_tokens = sku.max_verify;
+    cfg.gpu_cores = sku.cores;
+    cfg.bandwidth_scale_vs_ultra = sku.bw;
+    cfg.is_qwen4_exp = true;
+    cfg.qsa_kv_budget = 2048U;
+    cfg.draft_is_dflash2 = true;
+    AdaptiveSpecController ctrl(cfg);
+
+    const std::array<SpecSlotQuery, 1> q1{{SpecSlotQuery{0U, 7U, 1024U, 0.0F}}};
+    const auto d1 = ctrl.select_batch_depths(q1);
+    require(d1[0].k == 7U, "dynamic_b1 warmup must stay K=7 across all SKUs");
+
+    const std::array<SpecSlotQuery, 2> q2{{
+        SpecSlotQuery{0U, 7U, 1024U, 0.0F},
+        SpecSlotQuery{1U, 7U, 1024U, 0.0F},
+    }};
+    const auto d2 = ctrl.select_batch_depths(q2);
+    require(d2[0].k == sku.b2_cap && d2[1].k == sku.b2_cap,
+            "Qwen4 B=2 bounded cap mismatch for gpu_cores=" +
+                std::to_string(sku.cores));
+
+    if (sku.cores >= 28U) {
+      const std::array<SpecSlotQuery, 4> q4{{
+          SpecSlotQuery{0U, 7U, 4096U, 0.6F},
+          SpecSlotQuery{1U, 7U, 4096U, 0.6F},
+          SpecSlotQuery{2U, 7U, 4096U, 0.6F},
+          SpecSlotQuery{3U, 7U, 4096U, 0.6F},
+      }};
+      const auto d4 = ctrl.select_batch_depths(q4);
+      require(d4[0].k == sku.b4_cap_high_t && d4[3].k == sku.b4_cap_high_t,
+              "Qwen4 B=4 high-T bounded cap mismatch for gpu_cores=" +
+                  std::to_string(sku.cores));
+    }
+  }
+}
+
 } // namespace
 
 int main(int argc, char **argv) {
@@ -1338,6 +1485,9 @@ int main(int argc, char **argv) {
     test_legacy_non_qwen4_invariants();
     test_qwen4_35b_dflash2_backoff_and_phase_reset();
     test_qwen4_35b_stage5_b1_dynamic_k();
+    test_qwen4_35b_stage2_narrow_vocab_prior();
+    test_qwen4_35b_b8_k3_cap_and_rollback();
+    test_multi_sku_spec_controller_tiering();
     test_qwen38_flash_next_stage4_dflash2_controller();
     test_qwen38_27b_dense_dflash2_priors_and_curve();
     test_qwen38_27b_stage6_dynamic_k_7_11_15();

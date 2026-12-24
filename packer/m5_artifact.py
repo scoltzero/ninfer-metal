@@ -95,6 +95,12 @@ _LUT_4X1_TO_4X2 = np.array(
 )
 _AFFINE_NAX_V2_LAYOUTS = ("oq_nax_lane_g64_v2", "oq_nax_lane_g128_v2")
 _AFFINE_NAX_ALL_LAYOUTS = ("oq_nax_tiled_g64_v1", *_AFFINE_NAX_V2_LAYOUTS)
+_ENGRAM_ROW_INTERLEAVED_LAYOUT = "engram_row_interleaved_v1"
+_ENGRAM_ROW_INTERLEAVED_FORMATS = (
+    "oq_affine_q4_g32_bf16_row_v1",
+    "oq_affine_q6_g32_bf16_row_v1",
+    "fp8_e4m3_ue8m0_g32_row_v1",
+)
 
 _MIVFP4_FORMATS = ("mivfp4_e2m1_g64_s16_v1", "mivfp4_gauss_g64_s16_v1")
 _MIVFP4_COLOCATED_LAYOUT = "mivfp4_expert_gate_up_colocated_g64_v1"
@@ -1365,7 +1371,7 @@ def quantize_oq_affine_f32(
     Returns (codes_u8 [rows, K], scales_bf16_u16 [rows, G], biases_bf16_u16 [rows, G], sse, sig_sq).
     """
     if bits not in (3, 4, 5, 6, 8) or (
-        group_size not in (64, 128) and not (group_size == 32 and bits in (4, 8))
+        group_size not in (64, 128) and not (group_size == 32 and bits in (4, 6, 8))
     ):
         raise ValueError(f"unsupported oQ affine spec bits={bits}, group_size={group_size}")
     w2d = np.asarray(w_f32, dtype=np.float32)
@@ -1532,6 +1538,172 @@ def quantize_mxfp4_e2m1_f32(
     )
     sse = float(np.sum(best_err, dtype=np.float64))
     return packed.reshape(*leading, k // 2), best_e.reshape(*leading, g32), sse, sig_sq
+
+
+def _ple_row_interleaved_row_bytes(fmt: str, width: int) -> int:
+    if width <= 0 or (width % 32) != 0:
+        raise ValueError(f"row-interleaved PLE requires width divisible by 32, got {width}")
+    groups = width // 32
+    if fmt == "oq_affine_q4_g32_bf16_row_v1":
+        return width // 2 + groups * 4
+    if fmt == "oq_affine_q6_g32_bf16_row_v1":
+        return (width * 3) // 4 + groups * 4
+    if fmt == "fp8_e4m3_ue8m0_g32_row_v1":
+        return width + groups
+    raise ValueError(f"unsupported row-interleaved PLE format: {fmt!r}")
+
+
+def pack_ple_row_interleaved_q4(
+    base_u8: np.ndarray, scale_u16: np.ndarray, bias_u16: np.ndarray
+) -> np.ndarray:
+    """Pack [rows, width//2] u8 nibbles + [rows, G] u16 BF16 scale/bias into single-plane row slots."""
+    base_arr = np.ascontiguousarray(base_u8, dtype=np.uint8)
+    sc_u8 = np.ascontiguousarray(scale_u16, dtype="<u2").view(np.uint8).reshape(base_arr.shape[0], -1)
+    bi_u8 = np.ascontiguousarray(bias_u16, dtype="<u2").view(np.uint8).reshape(base_arr.shape[0], -1)
+    if base_arr.ndim != 2 or sc_u8.shape != bi_u8.shape:
+        raise ValueError("invalid Q4 row-interleaved shapes")
+    return np.ascontiguousarray(np.concatenate([base_arr, sc_u8, bi_u8], axis=1))
+
+
+def pack_ple_row_interleaved_q6(
+    codes_u8: np.ndarray, scale_u16: np.ndarray, bias_u16: np.ndarray
+) -> np.ndarray:
+    """Pack [rows, width] u6 codes (0..63) + [rows, G] u16 BF16 scale/bias into single-plane row slots."""
+    c_arr = np.ascontiguousarray(codes_u8, dtype=np.uint8)
+    rows, width = c_arr.shape
+    base = (c_arr[:, 0::2] & np.uint8(0x0F)) | ((c_arr[:, 1::2] & np.uint8(0x0F)) << np.uint8(4))
+    h = (c_arr >> np.uint8(4)) & np.uint8(0x03)
+    high2 = (
+        h[:, 0::4]
+        | (h[:, 1::4] << np.uint8(2))
+        | (h[:, 2::4] << np.uint8(4))
+        | (h[:, 3::4] << np.uint8(6))
+    )
+    sc_u8 = np.ascontiguousarray(scale_u16, dtype="<u2").view(np.uint8).reshape(rows, -1)
+    bi_u8 = np.ascontiguousarray(bias_u16, dtype="<u2").view(np.uint8).reshape(rows, -1)
+    if sc_u8.shape != (rows, (width // 32) * 2) or bi_u8.shape != sc_u8.shape:
+        raise ValueError("invalid Q6 row-interleaved scale/bias shapes")
+    return np.ascontiguousarray(np.concatenate([base, high2, sc_u8, bi_u8], axis=1))
+
+
+def _decode_fp8_e4m3fn_f32(codes_u8: np.ndarray) -> np.ndarray:
+    c = codes_u8.astype(np.uint32)
+    exp = (c >> np.uint32(3)) & np.uint32(0xF)
+    man = c & np.uint32(0x7)
+    sign_f = np.where((c & np.uint32(0x80)) != 0, np.float32(-1.0), np.float32(1.0))
+    sub = sign_f * (man.astype(np.float32) * np.float32(0.001953125))
+    f32_bits = (
+        ((c & np.uint32(0x80)) << np.uint32(24))
+        | ((exp + np.uint32(120)) << np.uint32(23))
+        | (man << np.uint32(20))
+    )
+    norm = f32_bits.view(np.float32)
+    return np.where(exp == 0, sub, norm)
+
+
+def quantize_fp8_e4m3_ue8m0_g32_row(
+    w_f32: np.ndarray,
+) -> tuple[np.ndarray, float, float]:
+    """Quantize [..., width] FP32 into single-plane [rows, width + width//32] OCP FP8 E4M3FN + UE8M0."""
+    w_arr = np.asarray(w_f32, dtype=np.float32)
+    leading = w_arr.shape[:-1]
+    width = int(w_arr.shape[-1])
+    if width <= 0 or (width % 32) != 0:
+        raise ValueError(f"FP8 E4M3FN PLE requires width divisible by 32, got {width}")
+    rows = product(leading)
+    g32 = width // 32
+    u = w_arr.reshape(rows, g32, 32)
+    abs_u = np.abs(u)
+    m = np.max(abs_u, axis=2)
+    zero_mask = m == np.float32(0.0)
+    sig_sq = float(np.sum(u * u, dtype=np.float64))
+
+    safe_m = np.where(zero_mask, np.float32(448.0), np.maximum(m, np.float32(1e-38)))
+    e = np.clip(
+        np.ceil(np.log2(safe_m * np.float32(1.0 / 448.0))).astype(np.int32) + 127,
+        1,
+        254,
+    )
+    sc = _E8M0_LUT[e]
+    bump = (~zero_mask) & (m > (np.float32(448.0) * sc))
+    if np.any(bump):
+        e = np.clip(e + bump.astype(np.int32), 1, 254)
+    e_u8 = np.where(zero_mask, np.uint8(0), e.astype(np.uint8))
+    sc_eff = np.where(e_u8 == 0, np.float32(0.0), _E8M0_LUT[e_u8])
+    inv_sc = np.where(e_u8 == 0, np.float32(0.0), _E8M0_INV_LUT[e_u8])
+
+    val = u * inv_sc[:, :, None]
+    mag = np.minimum(np.abs(val), np.float32(448.0))
+    sign_u8 = np.where(val < np.float32(0.0), np.uint8(0x80), np.uint8(0))
+
+    # Normal E4M3FN range: >= 2^-6 (0.015625)
+    b_u32 = mag.astype(np.float32, copy=False).view(np.uint32)
+    lsb = (b_u32 >> np.uint32(20)) & np.uint32(1)
+    rounded = b_u32 + np.uint32(0x7FFFF) + lsb
+    f_exp = ((rounded >> np.uint32(23)) & np.uint32(0xFF)).astype(np.int32)
+    e4 = f_exp - 120
+    m3 = (rounded >> np.uint32(20)) & np.uint32(7)
+    norm_code = ((e4.astype(np.uint32) << np.uint32(3)) | m3).astype(np.uint8)
+    norm_code = np.minimum(norm_code, np.uint8(126))  # cap before NaN (0x7F)
+
+    # Subnormal E4M3FN range: < 2^-6, step 2^-9
+    sub_steps = np.rint(np.minimum(mag, np.float32(0.015625)) * np.float32(512.0)).astype(np.uint8)
+    is_sub = mag < np.float32(0.015625)
+    mag_code = np.where(is_sub, sub_steps, norm_code)
+    q_u8 = np.where((mag_code == 0) | zero_mask[:, :, None], np.uint8(0), sign_u8 | mag_code)
+
+    recon = _decode_fp8_e4m3fn_f32(q_u8) * sc_eff[:, :, None]
+    diff = recon - u
+    sse = float(np.sum(diff * diff, dtype=np.float64))
+
+    packed = np.ascontiguousarray(
+        np.concatenate([q_u8.reshape(rows, width), e_u8.reshape(rows, g32)], axis=1)
+    )
+    return packed, sse, sig_sq
+
+
+def decode_ple_row_interleaved_f32(
+    raw_u8: np.ndarray, width: int, fmt: str, weight_scale: float = 1.0
+) -> np.ndarray:
+    """Reference CPU decoder for single-plane engram_row_interleaved_v1 buffers."""
+    arr = np.asarray(raw_u8, dtype=np.uint8)
+    row_b = _ple_row_interleaved_row_bytes(fmt, width)
+    if arr.ndim != 2 or arr.shape[1] != row_b:
+        raise ValueError(f"expected shape [rows, {row_b}], got {arr.shape}")
+    rows = arr.shape[0]
+    g = width // 32
+    if fmt == "oq_affine_q4_g32_bf16_row_v1":
+        base = arr[:, : width // 2]
+        codes = np.empty((rows, width), dtype=np.float32)
+        codes[:, 0::2] = (base & np.uint8(0x0F)).astype(np.float32)
+        codes[:, 1::2] = ((base >> np.uint8(4)) & np.uint8(0x0F)).astype(np.float32)
+        sc_u16 = np.ascontiguousarray(arr[:, width // 2 : width // 2 + g * 2]).view("<u2")
+        bi_u16 = np.ascontiguousarray(arr[:, width // 2 + g * 2 :]).view("<u2")
+        sc = (sc_u16.astype(np.uint32) << np.uint32(16)).view(np.float32)
+        bi = (bi_u16.astype(np.uint32) << np.uint32(16)).view(np.float32)
+        out = (codes.reshape(rows, g, 32) * sc[:, :, None] + bi[:, :, None]).reshape(rows, width)
+    elif fmt == "oq_affine_q6_g32_bf16_row_v1":
+        base = arr[:, : width // 2]
+        hi2 = arr[:, width // 2 : (width * 3) // 4]
+        codes = np.empty((rows, width), dtype=np.uint8)
+        codes[:, 0::2] = base & np.uint8(0x0F)
+        codes[:, 1::2] = (base >> np.uint8(4)) & np.uint8(0x0F)
+        for s in range(4):
+            codes[:, s::4] |= ((hi2 >> np.uint8(s * 2)) & np.uint8(0x03)) << np.uint8(4)
+        sc_off = (width * 3) // 4
+        sc_u16 = np.ascontiguousarray(arr[:, sc_off : sc_off + g * 2]).view("<u2")
+        bi_u16 = np.ascontiguousarray(arr[:, sc_off + g * 2 :]).view("<u2")
+        sc = (sc_u16.astype(np.uint32) << np.uint32(16)).view(np.float32)
+        bi = (bi_u16.astype(np.uint32) << np.uint32(16)).view(np.float32)
+        out = (codes.astype(np.float32).reshape(rows, g, 32) * sc[:, :, None] + bi[:, :, None]).reshape(rows, width)
+    elif fmt == "fp8_e4m3_ue8m0_g32_row_v1":
+        q_u8 = arr[:, :width]
+        e_u8 = arr[:, width : width + g]
+        sc = np.where(e_u8 == 0, np.float32(0.0), _E8M0_LUT[e_u8])
+        out = (_decode_fp8_e4m3fn_f32(q_u8).reshape(rows, g, 32) * sc[:, :, None]).reshape(rows, width)
+    else:
+        raise ValueError(f"unsupported row-interleaved format: {fmt!r}")
+    return out * np.float32(weight_scale)
 
 
 def _mivfp4_codebook_spec(
@@ -2292,7 +2464,11 @@ def _compute_v2_flags_and_features(
         for obj in objects
     )
     has_mivt = any(obj.get("format") in _MIVT_FORMATS for obj in objects)
-    has_engram_row = any(obj.get("format") in _ENGRAM_ROW_FORMATS for obj in objects)
+    has_engram_row = any(
+        obj.get("layout") == _ENGRAM_ROW_INTERLEAVED_LAYOUT
+        or obj.get("format") in _ENGRAM_ROW_FORMATS
+        for obj in objects
+    )
     flags = (
         (FLAG_FWHT64 if has_fwht else 0)
         | (FLAG_NAX_LANE_V2 if has_lane_v2 else 0)
@@ -9121,6 +9297,17 @@ def _expected_plane_bytes(record: dict) -> dict[str, int] | None:
             "tq_osign": e_count * (padded_n // 8),
         }
     is_v21_pad64 = fmt in _MIVFP4_FORMATS or layout == "oq_nax_lane_g64_v2"
+    if fmt in _ENGRAM_ROW_INTERLEAVED_FORMATS or layout == _ENGRAM_ROW_INTERLEAVED_LAYOUT:
+        if (
+            fmt not in _ENGRAM_ROW_INTERLEAVED_FORMATS
+            or layout != _ENGRAM_ROW_INTERLEAVED_LAYOUT
+            or len(record["shape"]) != 2
+            or logical_k <= 0
+            or (logical_k % 32) != 0
+            or padded_k != logical_k
+        ):
+            raise ValueError("invalid engram_row_interleaved_v1 layout")
+        return {"data": rows * _ple_row_interleaved_row_bytes(fmt, logical_k)}
     compact = fmt in ("oq_affine_q4_g32_bf16_v1", "oq_affine_q8_g32_bf16_v1")
     if compact != (layout == "oq_rowsplit_k32_v1") or (
         compact and (len(record["shape"]) != 2 or logical_k % 32 or padded_k != logical_k)
@@ -9271,7 +9458,10 @@ def _validate_object_contract(
     fmt_id = record.get("format", "")
     layout_id = record.get("layout", "")
     is_v21_pad64 = fmt_id in _MIVFP4_FORMATS or layout_id == "oq_nax_lane_g64_v2"
-    if layout_id == "oq_rowsplit_k32_v1" and (container_version != VERSION_V2 or input_transform != "none"):
+    if (
+        layout_id in ("oq_rowsplit_k32_v1", _ENGRAM_ROW_INTERLEAVED_LAYOUT)
+        and (container_version != VERSION_V2 or input_transform != "none")
+    ):
         raise ValueError("compact g32 embedding requires an untransformed v2 matrix")
     if fmt_id in _ENGRAM_ROW_FORMATS and (container_version < VERSION_V2 or input_transform != "none"):
         raise ValueError("engram_row_interleaved requires an untransformed v2 matrix")
@@ -9335,6 +9525,8 @@ def _validate_object_contract(
             if (is_expert and fmt_id == "mxfp4_e2m1_g32_e8m0_v1")
             else ("mx_rowsplit_k128_v1", "mx_nax_tiled_bk128_v1")
             if fmt_id == "mxfp4_e2m1_g32_e8m0_v1"
+            else (_ENGRAM_ROW_INTERLEAVED_LAYOUT,)
+            if layout_id == _ENGRAM_ROW_INTERLEAVED_LAYOUT
             else ("oq_rowsplit_k32_v1",)
             if layout_id == "oq_rowsplit_k32_v1"
             else ("oq_expert_rowsplit_k128_v1",)
@@ -12688,6 +12880,13 @@ def _format_registry_for_objects(object_records: list[dict]) -> dict[str, dict]:
                 "group_size": int(fields[3].removeprefix("g")),
                 "scale": "BF16",
                 "bias": "BF16",
+            }
+        elif format_id == "fp8_e4m3_ue8m0_g32_row_v1":
+            registry[format_id] = {
+                "code": "FP8_E4M3FN",
+                "code_bits": 8,
+                "group_size": 32,
+                "scale": "UE8M0",
             }
         elif format_id == "mxfp4_e2m1_g32_e8m0_v1":
             registry[format_id] = {

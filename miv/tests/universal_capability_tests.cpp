@@ -1150,7 +1150,7 @@ void test_config_generalization_and_tied_lm_head(
         materialize_model(art, plan_model_materialization(art, ctx), ctx);
     auto catalog = build_qwen_layer_catalog(art, cfg, 256U);
     QwenForward fwd(ctx, weights, catalog, cfg, 256U, metallib_dir, {}, false,
-                    false, true, std::nullopt, false, false, std::nullopt,
+                    false, std::nullopt, false, false, std::nullopt,
                     LinearNumericPolicy::RowExactPortableV1,
                     SamplingContract::PositionCoupledV1,
                     AttentionNumericPolicy::RowExactV1, true, "bf16");
@@ -1184,7 +1184,7 @@ void test_config_generalization_and_tied_lm_head(
             "Engine(bf16) token mismatch on tied mode " + std::to_string(mode));
 
     QwenForward fwd_a4(ctx, weights, catalog, cfg, 256U, metallib_dir, {},
-                       false, false, true, std::nullopt, false, false,
+                       false, false, std::nullopt, false, false,
                        std::nullopt, LinearNumericPolicy::RowExactPortableV1,
                        SamplingContract::PositionCoupledV1,
                        AttentionNumericPolicy::RowExactV1, true,
@@ -1339,7 +1339,7 @@ void test_pure_gqa_ungated_optional_qknorm_and_kv_guard(
       }
       const auto &cur_ref = (kv_dt == "affine4_g128") ? ref_full_a4 : ref_full;
       QwenForward fwd(ctx, weights, catalog, cfg, 256U, metallib_dir, {}, false,
-                      false, true, std::nullopt, /*split=*/true, /*batch=*/true,
+                      false, std::nullopt, /*split=*/true, /*batch=*/true,
                       std::nullopt, LinearNumericPolicy::RowExactPortableV1,
                       SamplingContract::PositionCoupledV1,
                       AttentionNumericPolicy::RowExactV1, true, kv_dt, nullptr,
@@ -1374,8 +1374,7 @@ void test_pure_gqa_ungated_optional_qknorm_and_kv_guard(
       if (kv_dt == "bf16") {
         fwd.reset();
         QwenForward slot1(
-            ctx, weights, catalog, cfg, 256U, metallib_dir, {}, false, false,
-            true, std::nullopt, true, true, std::nullopt,
+            ctx, weights, catalog, cfg, 256U, metallib_dir, {}, false, false, std::nullopt, true, true, std::nullopt,
             LinearNumericPolicy::RowExactPortableV1,
             SamplingContract::PositionCoupledV1,
             AttentionNumericPolicy::RowExactV1, false, kv_dt, &fwd,
@@ -1548,7 +1547,7 @@ void test_generalized_moe_execution(const MetalContext &ctx,
         materialize_model(art, plan_model_materialization(art, ctx), ctx);
     auto catalog = build_qwen_layer_catalog(art, cfg, 256U);
     QwenForward fwd(ctx, weights, catalog, cfg, 256U, metallib_dir, {},
-                    /*inspect_routes=*/true, /*speculative=*/true, true,
+                    /*inspect_routes=*/true, /*speculative=*/true,
                     std::nullopt, false, true, std::nullopt,
                     LinearNumericPolicy::RowExactPortableV1,
                     SamplingContract::PositionCoupledV1,
@@ -1630,7 +1629,7 @@ void test_generalized_moe_execution(const MetalContext &ctx,
     // Test B=2 run_packed_batch on generalized MoE (exercises batched MoE)!
     fwd.reset();
     QwenForward slot1(ctx, weights, catalog, cfg, 256U, metallib_dir, {},
-                      /*inspect_routes=*/false, /*speculative=*/true, true,
+                      /*inspect_routes=*/false, /*speculative=*/true,
                       std::nullopt, false, true, std::nullopt,
                       LinearNumericPolicy::RowExactPortableV1,
                       SamplingContract::PositionCoupledV1,
@@ -1759,7 +1758,7 @@ void test_mixed_precision_and_direct_f16_execution(
   require(topo.quant_profile == QwenQuantProfile::oq_affine,
           "mixed Q4+Q8+F16+BF16 should classify as oq_affine");
   QwenForward fwd(ctx, weights, catalog, cfg, 256U, metallib_dir, {}, false,
-                  false, true, std::nullopt, false, false, std::nullopt,
+                  false, std::nullopt, false, false, std::nullopt,
                   LinearNumericPolicy::RowExactPortableV1,
                   SamplingContract::PositionCoupledV1,
                   AttentionNumericPolicy::RowExactV1, true, "bf16");

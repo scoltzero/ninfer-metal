@@ -418,6 +418,107 @@ void test_default_thinking_temperature() {
   check(!is_omitted_thinking_temperature_candidate(raw_omitted, pinned_defaults, &tmpl),
         "server-pinned generation_defaults temperature must not be overridden");
 
+  // Bug 1: Thinking-capable models missing generation_config.json temperature
+  // must still enter 3-phase routing instead of falling back to greedy 0.0.
+  const std::string kThinkTemplateSource =
+      "{{ messages[0]['content'] }}{% if add_generation_prompt %}<think>\n{% endif %}";
+  ChatTemplateMetadata think_no_temp_meta;
+  think_no_temp_meta.source_name = "thinking_no_temp";
+  auto think_no_temp_tmpl = ChatTemplate::from_source(
+      kThinkTemplateSource, "thinking_no_temp", think_no_temp_meta);
+  check(think_no_temp_tmpl.metadata().thinking.supported,
+        "synthetic think template must detect thinking.supported=true");
+  check(is_omitted_thinking_temperature_candidate(raw_omitted, empty_defaults,
+                                                  &think_no_temp_tmpl),
+        "thinking model omitting generation_config temperature must qualify for phase routing");
+
+  ChatTemplateMetadata think_greedy_meta;
+  think_greedy_meta.source_name = "thinking_greedy";
+  think_greedy_meta.generation_sampling_defaults = Json{{"temperature", 0.0}};
+  auto think_greedy_tmpl = ChatTemplate::from_source(
+      kThinkTemplateSource, "thinking_greedy", think_greedy_meta);
+  check(!is_omitted_thinking_temperature_candidate(raw_omitted, empty_defaults,
+                                                   &think_greedy_tmpl),
+        "thinking model with explicit generation_config temperature=0.0 must stay greedy");
+
+  ChatTemplateMetadata non_think_no_temp_meta;
+  non_think_no_temp_meta.source_name = "non_thinking_no_temp";
+  auto non_think_no_temp_tmpl = ChatTemplate::from_source(
+      "{{ messages[0]['content'] }}", "non_thinking_no_temp",
+      non_think_no_temp_meta);
+  check(!non_think_no_temp_tmpl.metadata().thinking.supported,
+        "plain template must detect thinking.supported=false");
+  check(!is_omitted_thinking_temperature_candidate(raw_omitted, empty_defaults,
+                                                   &non_think_no_temp_tmpl),
+        "non-thinking model without generation_config temperature must not trigger phase routing");
+
+  // Bug 2: ChatTemplate::load must load active sampling penalties from
+  // generation_config.json while ignoring no-op defaults and do_sample=false.
+  {
+    const auto gen_dir =
+        std::filesystem::temp_directory_path() /
+        ("ninfer_gen_cfg_penalties_" +
+         std::to_string(static_cast<std::uint64_t>(::getpid())));
+    struct DirCleanup {
+      std::filesystem::path p;
+      ~DirCleanup() {
+        std::error_code ec;
+        std::filesystem::remove_all(p, ec);
+      }
+    } dir_cleanup{gen_dir};
+    std::filesystem::create_directories(gen_dir);
+    auto syn = build_synthetic_assets();
+    Tokenizer syn_tok(TokenizerResources{
+        .tokenizer_json = syn.tokenizer_json,
+        .tokenizer_config_json = syn.tokenizer_config_json,
+    });
+    {
+      std::ofstream out(gen_dir / "chat_template.jinja");
+      out << "{{ messages[0]['content'] }}";
+    }
+    auto write_gen = [&](const Json &gc) {
+      std::ofstream out(gen_dir / "generation_config.json");
+      out << gc.dump();
+    };
+    write_gen(Json{{"do_sample", true},
+                   {"temperature", 1.0},
+                   {"top_p", 0.95},
+                   {"top_k", 20},
+                   {"presence_penalty", 1.5},
+                   {"repetition_penalty", 1.1},
+                   {"frequency_penalty", 0.25}});
+    auto ct_pen = ChatTemplate::load(gen_dir, syn_tok);
+    const auto &defs_pen = ct_pen.metadata().generation_sampling_defaults;
+    check(std::abs(defs_pen.at("presence_penalty").get<double>() - 1.5) < 1e-9 &&
+              std::abs(defs_pen.at("repetition_penalty").get<double>() - 1.1) < 1e-9 &&
+              std::abs(defs_pen.at("frequency_penalty").get<double>() - 0.25) < 1e-9,
+          "generation_config.json penalties must load into generation_sampling_defaults");
+
+    write_gen(Json{{"do_sample", true},
+                   {"temperature", 1.0},
+                   {"repetition_penalty", 1.0},
+                   {"presence_penalty", 0.0},
+                   {"frequency_penalty", 0.0}});
+    auto ct_noop = ChatTemplate::load(gen_dir, syn_tok);
+    const auto &defs_noop = ct_noop.metadata().generation_sampling_defaults;
+    check(!defs_noop.contains("repetition_penalty") &&
+              !defs_noop.contains("presence_penalty") &&
+              !defs_noop.contains("frequency_penalty"),
+          "no-op generation_config.json penalties must not be inserted");
+
+    write_gen(Json{{"do_sample", false},
+                   {"presence_penalty", 1.5},
+                   {"repetition_penalty", 1.2},
+                   {"frequency_penalty", 0.5}});
+    auto ct_greedy = ChatTemplate::load(gen_dir, syn_tok);
+    const auto &defs_greedy = ct_greedy.metadata().generation_sampling_defaults;
+    check(defs_greedy.at("temperature").get<double>() == 0.0 &&
+              !defs_greedy.contains("presence_penalty") &&
+              !defs_greedy.contains("repetition_penalty") &&
+              !defs_greedy.contains("frequency_penalty"),
+          "do_sample=false must not load sampling penalties");
+  }
+
   RequestIntentProfile main_intent;
   main_intent.kind = RequestIntentKind::MainInteractive;
   main_intent.suppress_thinking = false;
@@ -1229,6 +1330,262 @@ void test_http_server_e2e() {
   cleanup();
 }
 
+void test_stage6b_bpe_segment_cache(const std::filesystem::path &models_root) {
+  auto build_byte_tok_json = [](std::string_view split_regex, bool nfc) {
+    auto byte_enc = [](unsigned char b) -> std::string {
+      const bool vis = (b >= 33 && b <= 126) || (b >= 161 && b <= 172) ||
+                       (b >= 174 && b <= 255);
+      static std::array<int, 256> cp_map{};
+      static bool init = false;
+      if (!init) {
+        int next = 256;
+        for (int i = 0; i < 256; ++i) {
+          const bool v = (i >= 33 && i <= 126) || (i >= 161 && i <= 172) ||
+                         (i >= 174 && i <= 255);
+          cp_map[std::size_t(i)] = v ? i : next++;
+        }
+        init = true;
+      }
+      const int cp = vis ? int(b) : cp_map[std::size_t(b)];
+      if (cp < 0x80) {
+        return std::string(1, static_cast<char>(cp));
+      }
+      std::string s;
+      s.push_back(static_cast<char>(0xC0 | (cp >> 6)));
+      s.push_back(static_cast<char>(0x80 | (cp & 0x3F)));
+      return s;
+    };
+    Json vocab = Json::object();
+    for (int b = 0; b < 256; ++b) {
+      vocab[byte_enc(static_cast<unsigned char>(b))] = b;
+    }
+    // Add a few realistic BPE merges across spaces, letters, newlines, digits.
+    const std::string sp = byte_enc(' ');
+    const std::string th = "th";
+    const std::string the = "the";
+    const std::string sp_the = sp + "the";
+    const std::string in = "in";
+    const std::string ing = "ing";
+    vocab[th] = 256;
+    vocab[the] = 257;
+    vocab[sp_the] = 258;
+    vocab[in] = 259;
+    vocab[ing] = 260;
+    vocab[sp + "and"] = 261;
+    vocab[sp + "an"] = 262;
+    vocab["an"] = 263;
+    vocab[sp + "a"] = 264;
+    vocab["\xC4\x8A\xC4\x8A"] = 265; // "\n\n"
+    Json merges = Json::array({
+        "t h",
+        "th e",
+        sp + " the",
+        "i n",
+        "in g",
+        "a n",
+        sp + " a",
+        sp + "a n",
+        sp + "an d",
+        "\xC4\x8A \xC4\x8A",
+    });
+    Json added = Json::array({
+        {{"id", 270},
+         {"content", "<|im_start|>"},
+         {"single_word", false},
+         {"lstrip", false},
+         {"rstrip", false},
+         {"normalized", false},
+         {"special", true}},
+        {{"id", 271},
+         {"content", "<|im_end|>"},
+         {"single_word", false},
+         {"lstrip", false},
+         {"rstrip", false},
+         {"normalized", false},
+         {"special", true}},
+    });
+    Json root = {
+        {"version", "1.0"},
+        {"normalizer", nfc ? Json{{"type", "NFC"}} : Json(nullptr)},
+        {"pre_tokenizer",
+         {{"type", "Sequence"},
+          {"pretokenizers",
+           Json::array(
+               {{{"type", "Split"},
+                 {"pattern", {{"Regex", std::string(split_regex)}}},
+                 {"behavior", "Isolated"},
+                 {"invert", false}},
+                {{"type", "ByteLevel"},
+                 {"add_prefix_space", false},
+                 {"use_regex", false}}})}}},
+        {"decoder", {{"type", "ByteLevel"}}},
+        {"post_processor", nullptr},
+        {"added_tokens", std::move(added)},
+        {"model",
+         {{"type", "BPE"},
+          {"dropout", nullptr},
+          {"unk_token", nullptr},
+          {"continuing_subword_prefix", ""},
+          {"end_of_word_suffix", ""},
+          {"byte_fallback", false},
+          {"ignore_merges", false},
+          {"vocab", std::move(vocab)},
+          {"merges", std::move(merges)}}},
+    };
+    return root.dump();
+  };
+
+  auto build_corpus = [](std::string_view tail_tag) {
+    std::string out = "<|im_start|>user\n";
+    for (int i = 0; i < 900; ++i) {
+      out += "Section " + std::to_string(i) +
+             ": the running code's café e\xCC\x81 and 123456 items  {json: \"val\"} "
+             "don't fail\n";
+      if ((i % 7) == 0) {
+        out += "中文测试换行与英文 mixing words'll work.\n\n";
+      }
+      if (i == 700) {
+        out += "<|im_start|>literal_note<|im_end|>\n";
+      }
+    }
+    out += std::string(tail_tag) + "<|im_end|>\n";
+    return out;
+  };
+
+  const std::string prompt_a = build_corpus("QUESTION_ALPHA_42?");
+  const std::string prompt_b = build_corpus("QUESTION_BETA_99!");
+  const std::vector<std::size_t> bnds = {
+      100U, 32768U, 33000U, 65536U, 70000U, prompt_a.size() - 20U};
+  std::vector<ByteSpan> lit_spans;
+  if (const auto pos = prompt_a.find("<|im_start|>literal_note<|im_end|>");
+      pos != std::string::npos) {
+    lit_spans.push_back(ByteSpan{.begin = pos, .end = pos + 34U});
+  }
+
+  const std::array<std::string_view, 3> patterns = {
+      R"qwen((?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\r\n\p{L}\p{N}]?[\p{L}\p{M}]+|\p{N}| ?[^\s\p{L}\p{M}\p{N}]+[\r\n]*|\s*[\r\n]+|\s+(?!\S)|\s+)qwen",
+      R"glm((?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\r\n\p{L}\p{N}]?\p{L}+|\p{N}{1,3}| ?[^\s\p{L}\p{N}]+[\r\n]*|\s*[\r\n]+|\s+(?!\S)|\s+)glm",
+      R"ld1((?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\r\n\p{L}\p{N}]?\p{L}+|\p{N}| ?[^\s\p{L}\p{N}]+[\r\n]*|\s*[\r\n]+|\s+(?!\S)|\s+)ld1",
+  };
+
+  for (const auto pat : patterns) {
+    for (const bool nfc : {false, true}) {
+      const std::string tjson = build_byte_tok_json(pat, nfc);
+      Tokenizer tok(TokenizerResources{.tokenizer_json = tjson,
+                                       .tokenizer_config_json = "{}"});
+
+      // Reference (uncached)
+      ::setenv("OMLX_M5_DISABLE_Q4_S10_BPE_SEGMENT_CACHE", "1", 1);
+      const auto ref_a =
+          tok.encode_with_boundaries(prompt_a, bnds, {}, lit_spans);
+      const auto ref_b =
+          tok.encode_with_boundaries(prompt_b, bnds, {}, lit_spans);
+      EncodeOptions trunc_opts;
+      trunc_opts.max_tokens = 12000U;
+      const auto ref_trunc =
+          tok.encode_with_boundaries(prompt_a, bnds, trunc_opts, lit_spans);
+      check(tok.segment_cache_hits() == 0ULL && tok.segment_cache_misses() == 0ULL,
+            "S6B BPE cache disable flag must bypass cache");
+
+      // Master rollback switch also disables BPE cache.
+      ::unsetenv("OMLX_M5_DISABLE_Q4_S10_BPE_SEGMENT_CACHE");
+      ::setenv("OMLX_M5_DISABLE_Q4_S10_INFLIGHT_PREFIX_SHARE", "1", 1);
+      const auto ref_master =
+          tok.encode_with_boundaries(prompt_a, bnds, {}, lit_spans);
+      check(ref_master.input_ids == ref_a.input_ids &&
+                tok.segment_cache_hits() == 0ULL,
+            "S6B master rollback flag must bypass BPE cache");
+      ::unsetenv("OMLX_M5_DISABLE_Q4_S10_INFLIGHT_PREFIX_SHARE");
+
+      // Cold populate + warm hit on diverging tail.
+      const auto on_a =
+          tok.encode_with_boundaries(prompt_a, bnds, {}, lit_spans);
+      const auto on_b =
+          tok.encode_with_boundaries(prompt_b, bnds, {}, lit_spans);
+      const auto on_a2 =
+          tok.encode_with_boundaries(prompt_a, {}, {}, lit_spans);
+      const auto on_b2 =
+          tok.encode_with_boundaries(prompt_b, {}, {}, lit_spans);
+      const auto on_trunc =
+          tok.encode_with_boundaries(prompt_a, bnds, trunc_opts, lit_spans);
+
+      check(on_a.input_ids == ref_a.input_ids,
+            "S6B BPE cold input_ids mismatch");
+      check(on_b.input_ids == ref_b.input_ids,
+            "S6B BPE warm tail-diverged input_ids mismatch");
+      check(on_a2.input_ids == ref_a.input_ids,
+            "S6B BPE warm repeat input_ids mismatch");
+      check(on_b2.input_ids == ref_b.input_ids,
+            "S6B BPE warm tail-diverged no-bnd input_ids mismatch");
+      check(on_trunc.input_ids == ref_trunc.input_ids,
+            "S6B BPE max_tokens truncation mismatch");
+      for (std::size_t i = 0; i < bnds.size(); ++i) {
+        check(on_a.boundaries[i].exact_frontier ==
+                      ref_a.boundaries[i].exact_frontier &&
+                  on_a.boundaries[i].stable_frontier ==
+                      ref_a.boundaries[i].stable_frontier,
+              "S6B BPE cold boundary mismatch");
+        check(on_b.boundaries[i].exact_frontier ==
+                      ref_b.boundaries[i].exact_frontier &&
+                  on_b.boundaries[i].stable_frontier ==
+                      ref_b.boundaries[i].stable_frontier,
+              "S6B BPE warm boundary mismatch");
+      }
+      // Without internal boundaries (on_a2), segment cache must record hits.
+      check(tok.segment_cache_hits() > 0ULL && tok.segment_cache_misses() > 0ULL,
+            "S6B BPE segment cache recorded zero hits on >100 KiB prompt");
+
+      // Multi-threaded stress check.
+      std::vector<std::thread> workers;
+      std::atomic<bool> ok{true};
+      for (int t = 0; t < 4; ++t) {
+        workers.emplace_back([&, t]() {
+          const auto &p = (t & 1) ? prompt_b : prompt_a;
+          const auto &exp = (t & 1) ? ref_b.input_ids : ref_a.input_ids;
+          for (int k = 0; k < 4; ++k) {
+            auto r = tok.encode_with_boundaries(p, {}, {}, lit_spans);
+            if (r.input_ids != exp) {
+              ok.store(false, std::memory_order_relaxed);
+            }
+          }
+        });
+      }
+      for (auto &w : workers) {
+        w.join();
+      }
+      check(ok.load(), "S6B BPE segment cache multithreaded mismatch");
+    }
+  }
+
+  // Optional check against local real Qwen tokenizer if available.
+  const std::array<std::filesystem::path, 2> real_dirs = {
+      models_root / "mlx-community" / "Qwen3.8-27B-4bit",
+      models_root / "Qwen4-35B-A3B-MIVFP4e-v2",
+  };
+  for (const auto &d : real_dirs) {
+    if (!std::filesystem::is_regular_file(d / "tokenizer.json")) {
+      continue;
+    }
+    const std::string tj = read_file_text(d / "tokenizer.json");
+    const std::string tc =
+        std::filesystem::is_regular_file(d / "tokenizer_config.json")
+            ? read_file_text(d / "tokenizer_config.json")
+            : std::string{};
+    Tokenizer rtok(TokenizerResources{.tokenizer_json = tj,
+                                      .tokenizer_config_json = tc});
+    ::setenv("OMLX_M5_DISABLE_Q4_S10_BPE_SEGMENT_CACHE", "1", 1);
+    const auto r_ref = rtok.encode_with_boundaries(prompt_b, {}, {}, lit_spans);
+    ::unsetenv("OMLX_M5_DISABLE_Q4_S10_BPE_SEGMENT_CACHE");
+    const auto r_cold = rtok.encode_with_boundaries(prompt_a, {}, {}, lit_spans);
+    const auto r_warm = rtok.encode_with_boundaries(prompt_b, {}, {}, lit_spans);
+    (void)r_cold;
+    check(r_warm.input_ids == r_ref.input_ids && rtok.segment_cache_hits() > 0ULL,
+          "S6B real Qwen tokenizer BPE segment cache mismatch: " + d.string());
+  }
+  std::cout << "[serve_e2e] PASS: Stage 6B >32 KiB BPE segment cache "
+               "(3 splits x NFC x boundaries x truncation x threads)\n";
+}
+
 void test_real_local_qwen_models(const std::filesystem::path &models_root) {
   if (!std::filesystem::is_directory(models_root)) {
     std::cout << "[serve_e2e] models/ not present at " << models_root.string()
@@ -1459,6 +1816,245 @@ void test_multi_model_config_and_aliases(
         edited.rolling_prefix_cache == false && edited.prefix_cache_gb == 2.5 &&
         native.path_overrides.at("batch_mode") == "off" && edited.memory_budget_bytes == (5ULL << 29),
         "a model page setting did not reach the native load plan");
+
+  // [MODEL:Qwen4-35B-A3B] Dual-draft CLI flags, JSON overlay propagation & validation.
+  {
+    std::vector<std::string> dp_args = {
+        "ninfer-metal-serve", "--no-default-config",
+        "--model-dir", "/tmp/models/qwen4",
+        "--spec-backend", "dflash2",
+        "--draft-policy", "auto",
+        "--draft-dir-v1", "/tmp/models/qwen4-dflash2-q8-v1",
+        "--draft-dir-v2", "/tmp/models/qwen4-dflash2-q8-v2"};
+    std::vector<char *> dp_argv;
+    for (auto &arg : dp_args) dp_argv.push_back(arg.data());
+    const auto dp_models = resolve_model_configs(parse_serve_config(
+        static_cast<int>(dp_argv.size()), dp_argv.data()));
+    check(dp_models.size() == 1 && dp_models[0].draft_policy == "auto" &&
+              dp_models[0].draft_dir_v1 == "/tmp/models/qwen4-dflash2-q8-v1" &&
+              dp_models[0].draft_dir_v2 == "/tmp/models/qwen4-dflash2-q8-v2",
+          "CLI dual-draft flags were not resolved");
+    const auto dp_opts = to_load_options(dp_models[0]);
+    check(dp_opts.draft_policy == "auto" &&
+              dp_opts.draft_dir == "/tmp/models/qwen4-dflash2-q8-v1" &&
+              dp_opts.draft_dir_v1 == "/tmp/models/qwen4-dflash2-q8-v1" &&
+              dp_opts.draft_dir_v2 == "/tmp/models/qwen4-dflash2-q8-v2",
+          "CLI dual-draft flags did not reach LoadOptions");
+
+    const auto dp_overlay_path = tmp_dir / "app-models-dual-draft.json";
+    std::ofstream(dp_overlay_path) << R"({
+      "models":[{
+        "directory":"/tmp/models/qwen",
+        "source_id":"qwen-main",
+        "engine":{"spec_backend":"dflash2","draft_policy":"v2",
+          "draft_dir_v1":"/tmp/v1","draft_dir_v2":"/tmp/v2"}
+      }]
+    })";
+    auto dp_ov_args = args;
+    dp_ov_args.insert(dp_ov_args.end(),
+                      {"--model-overrides", dp_overlay_path.string()});
+    std::vector<char *> dp_ov_argv;
+    for (auto &arg : dp_ov_args) dp_ov_argv.push_back(arg.data());
+    const auto dp_ov_models = resolve_model_configs(parse_serve_config(
+        static_cast<int>(dp_ov_argv.size()), dp_ov_argv.data()));
+    const auto dp_ov_opts = to_load_options(dp_ov_models[0]);
+    check(dp_ov_opts.draft_policy == "v2" &&
+              dp_ov_opts.draft_dir_v1 == "/tmp/v1" &&
+              dp_ov_opts.draft_dir_v2 == "/tmp/v2",
+          "JSON overlay dual-draft settings did not reach LoadOptions");
+
+    bool bad_policy_threw = false;
+    try {
+      std::vector<std::string> bad_args = {
+          "ninfer-metal-serve", "--no-default-config",
+          "--model-dir", "/tmp/models/qwen4", "--draft-policy", "invalid"};
+      std::vector<char *> bad_argv;
+      for (auto &arg : bad_args) bad_argv.push_back(arg.data());
+      static_cast<void>(parse_serve_config(
+          static_cast<int>(bad_argv.size()), bad_argv.data()));
+    } catch (const std::invalid_argument &) {
+      bad_policy_threw = true;
+    }
+    check(bad_policy_threw, "invalid --draft-policy did not throw");
+  }
+
+  // Per-model SSD offload & companion engram_artifact isolation + ssd_offload alias.
+  {
+    const auto ple_overlay_path = tmp_dir / "app-models-ple.json";
+    std::ofstream(ple_overlay_path) << R"({
+      "models":[{
+        "directory":"/tmp/models/qwen",
+        "source_id":"qwen-main",
+        "engine":{"ple_residency":"mmap","engram_artifact":"/tmp/engram_q4.miv"}
+      }]
+    })";
+    auto ple_args = args;
+    ple_args.insert(ple_args.end(), {"--model-overrides", ple_overlay_path.string()});
+    std::vector<char *> ple_argv;
+    for (auto &arg : ple_args) ple_argv.push_back(arg.data());
+    const auto ple_layered = resolve_model_configs(parse_serve_config(
+        static_cast<int>(ple_argv.size()), ple_argv.data()));
+    check(ple_layered.size() == 2 &&
+              to_load_options(ple_layered[0]).ple_residency == "mmap" &&
+              to_load_options(ple_layered[0]).path_overrides.at("engram_artifact") ==
+                  "/tmp/engram_q4.miv" &&
+              to_load_options(ple_layered[1]).ple_residency == "auto" &&
+              ple_layered[1].engram_artifact.empty(),
+          "per-model ple_residency/engram_artifact did not stay isolated");
+
+    const auto dyn_on = resolve_dynamic_model_config(
+        parse_serve_config(static_cast<int>(ple_argv.size()), ple_argv.data()),
+        nlohmann::json::parse(R"({
+          "directory":"/tmp/models/dyn-ple",
+          "engine":{"ssd_offload":true,"engram_artifact":"/tmp/engram_q4.miv"}
+        })"),
+        nlohmann::json::object());
+    check(dyn_on.ple_residency == "mmap" &&
+              dyn_on.engram_artifact == "/tmp/engram_q4.miv",
+          "ssd_offload=true did not resolve to ple_residency=mmap");
+
+    const auto dyn_off = resolve_dynamic_model_config(
+        parse_serve_config(static_cast<int>(ple_argv.size()), ple_argv.data()),
+        nlohmann::json::parse(R"({
+          "directory":"/tmp/models/dyn-ple",
+          "engine":{"ssd_offload":false}
+        })"),
+        nlohmann::json::object());
+    check(dyn_off.ple_residency == "resident",
+          "ssd_offload=false did not resolve to ple_residency=resident");
+
+    const auto dyn_prec = resolve_dynamic_model_config(
+        parse_serve_config(static_cast<int>(ple_argv.size()), ple_argv.data()),
+        nlohmann::json::parse(R"({
+          "directory":"/tmp/models/dyn-ple",
+          "engine":{"ple_residency":"auto","ssd_offload":true}
+        })"),
+        nlohmann::json::object());
+    check(dyn_prec.ple_residency == "auto",
+          "explicit ple_residency must take precedence over ssd_offload alias");
+
+    // Stage 7C: --cached-states defaults to exact, supports per-model TOML/JSON
+    // override and CLI flag, and rejects invalid values.
+    {
+      auto cs_default_cfg =
+          parse_serve_config(static_cast<int>(ple_argv.size()), ple_argv.data());
+      check(cs_default_cfg.cached_states == "exact",
+            "default cached_states must be exact");
+      const auto cs_overlay_path = tmp_dir / "app-models-cached-states.json";
+      std::ofstream(cs_overlay_path) << R"({
+        "models":[{
+          "directory":"/tmp/models/qwen",
+          "source_id":"qwen-main",
+          "engine":{"cached_states":"int8"}
+        }]
+      })";
+      auto cs_args = args;
+      cs_args.insert(cs_args.end(),
+                     {"--model-overrides", cs_overlay_path.string()});
+      std::vector<char *> cs_argv;
+      for (auto &arg : cs_args) cs_argv.push_back(arg.data());
+      const auto cs_layered = resolve_model_configs(parse_serve_config(
+          static_cast<int>(cs_argv.size()), cs_argv.data()));
+      check(cs_layered.size() == 2 &&
+                to_load_options(cs_layered[0]).cached_states == "int8" &&
+                to_load_options(cs_layered[1]).cached_states == "exact",
+            "per-model cached_states override did not stay isolated");
+      auto cs_cli_args = args;
+      cs_cli_args.insert(cs_cli_args.end(), {"--cached-states", "int8"});
+      std::vector<char *> cs_cli_argv;
+      for (auto &arg : cs_cli_args) cs_cli_argv.push_back(arg.data());
+      const auto cs_cli_layered = resolve_model_configs(parse_serve_config(
+          static_cast<int>(cs_cli_argv.size()), cs_cli_argv.data()));
+      check(to_load_options(cs_cli_layered[0]).cached_states == "int8",
+            "CLI --cached-states int8 did not propagate to LoadOptions");
+      bool bad_cs_rejected = false;
+      try {
+        auto bad_args = args;
+        bad_args.insert(bad_args.end(), {"--cached-states", "fp8"});
+        std::vector<char *> bad_argv;
+        for (auto &arg : bad_args) bad_argv.push_back(arg.data());
+        static_cast<void>(parse_serve_config(
+            static_cast<int>(bad_argv.size()), bad_argv.data()));
+      } catch (const std::invalid_argument &) {
+        bad_cs_rejected = true;
+      }
+      check(bad_cs_rejected, "invalid --cached-states value must be rejected");
+    }
+
+    // Companion mtp.miv auto-discovery when spec_backend is explicitly "mtp"
+    // (must resolve sibling mtp.miv without explicit mtp_artifact override, and
+    // must NOT attach when spec_backend is "none").
+    const auto mtp_dir = tmp_dir / "decoupled-mtp-model";
+    std::filesystem::create_directories(mtp_dir);
+    const auto mtp_file = mtp_dir / "mtp.miv";
+    std::ofstream(mtp_file) << "stub-mtp";
+    const auto dyn_mtp = resolve_dynamic_model_config(
+        parse_serve_config(static_cast<int>(ple_argv.size()), ple_argv.data()),
+        nlohmann::json::parse(std::string(R"({"directory":")") +
+                              mtp_dir.string() +
+                              R"(","engine":{"spec_backend":"mtp"}})"),
+        nlohmann::json::object());
+    check(dyn_mtp.mtp_artifact == mtp_file.string() &&
+              to_load_options(dyn_mtp).path_overrides.at("mtp_artifact") ==
+                  mtp_file.string(),
+          "explicit spec_backend=mtp must auto-discover companion mtp.miv");
+    const auto dyn_mtp_none = resolve_dynamic_model_config(
+        parse_serve_config(static_cast<int>(ple_argv.size()), ple_argv.data()),
+        nlohmann::json::parse(std::string(R"({"directory":")") +
+                              mtp_dir.string() +
+                              R"(","engine":{"spec_backend":"none"}})"),
+        nlohmann::json::object());
+    check(dyn_mtp_none.mtp_artifact.empty(),
+          "spec_backend=none must not attach companion mtp.miv");
+
+    // Companion engram auto-discovery priority:
+    // 1) engram.miv beats engram_q4.miv
+    // 2) engram_q6.miv beats engram_q4.miv when engram.miv is absent
+    // 3) engram_q4.miv is used seamlessly when only Q4 was downloaded
+    // 4) companion engram_q4.miv is never selected as a main/draft artifact
+    const auto both_dir = tmp_dir / "engram-both-q6-q4";
+    std::filesystem::create_directories(both_dir);
+    std::ofstream(both_dir / "engram.miv") << "q6-default";
+    std::ofstream(both_dir / "engram_q4.miv") << "q4";
+    const auto dyn_both = resolve_dynamic_model_config(
+        parse_serve_config(static_cast<int>(ple_argv.size()), ple_argv.data()),
+        nlohmann::json::parse(std::string(R"({"directory":")") +
+                              both_dir.string() + R"("})"),
+        nlohmann::json::object());
+    check(dyn_both.engram_artifact == (both_dir / "engram.miv").string(),
+          "engram.miv (default Q6) must take precedence over engram_q4.miv");
+
+    const auto named_dir = tmp_dir / "engram-named-q6-q4";
+    std::filesystem::create_directories(named_dir);
+    std::ofstream(named_dir / "engram_q6.miv") << "q6-named";
+    std::ofstream(named_dir / "engram_q4.miv") << "q4";
+    const auto dyn_named = resolve_dynamic_model_config(
+        parse_serve_config(static_cast<int>(ple_argv.size()), ple_argv.data()),
+        nlohmann::json::parse(std::string(R"({"directory":")") +
+                              named_dir.string() + R"("})"),
+        nlohmann::json::object());
+    check(dyn_named.engram_artifact == (named_dir / "engram_q6.miv").string(),
+          "engram_q6.miv must take precedence over engram_q4.miv");
+
+    const auto q4_only_dir = tmp_dir / "engram-q4-only";
+    std::filesystem::create_directories(q4_only_dir);
+    std::ofstream(q4_only_dir / "engram_q4.miv") << "q4-only";
+    std::ofstream(q4_only_dir / "custom_weights.miv") << "weights";
+    const auto dyn_q4_only = resolve_dynamic_model_config(
+        parse_serve_config(static_cast<int>(ple_argv.size()), ple_argv.data()),
+        nlohmann::json::parse(std::string(R"({"directory":")") +
+                              q4_only_dir.string() + R"("})"),
+        nlohmann::json::object());
+    check(dyn_q4_only.engram_artifact == (q4_only_dir / "engram_q4.miv").string(),
+          "engram_q4.miv must auto-discover when engram.miv is absent");
+
+    auto q4_draft_probe = dyn_q4_only;
+    q4_draft_probe.spec_backend = SpeculativeBackend::dflash2;
+    q4_draft_probe.draft_dir = q4_only_dir.string();
+    check(to_load_options(q4_draft_probe).path_overrides.at("draft_artifact") ==
+              (q4_only_dir / "custom_weights.miv").string(),
+          "companion engram_q4.miv must be excluded from main/draft artifact discovery");
+  }
 
   // Repeatable --model-dir CLI & --kernel-dir alias
   std::vector<std::string> cli_args = {
@@ -2507,6 +3103,61 @@ void test_default_config_auto_discovery_tilde_and_auto_spec() {
             "to_load_options(--spec-backend dflash2) failed to auto-select causal Q8");
     }
 
+    // (c2) v1 BF16 companion beats v2 BF16 when Q8 is absent (workload-selective default = v1).
+    {
+      const auto bf_root = spec_root / "qwen4-35b-a3b-bf16-v2";
+      const auto bf_model = bf_root / "Qwen4-35B-A3B-MIVFP4e";
+      const auto bf_v1 = bf_root / "Qwen4-35B-A3B-MIVFP4e-DFlash2";
+      const auto bf_v2 = bf_root / "Qwen4-35B-A3B-DFlash2-v2";
+      std::filesystem::create_directories(bf_model);
+      std::filesystem::create_directories(bf_v1);
+      std::filesystem::create_directories(bf_v2);
+      std::filesystem::copy_file(q4_model / "config.json", bf_model / "config.json");
+      std::ofstream(bf_v1 / "config.json") << R"({"is_causal": true})";
+      std::ofstream(bf_v1 / "model.miv") << "dummy";
+      std::ofstream(bf_v2 / "config.json") << R"({"is_causal": true})";
+      std::ofstream(bf_v2 / "model.miv") << "dummy";
+      const auto r_bf_v1 = resolve_for(bf_model);
+      check(r_bf_v1.spec_backend == SpeculativeBackend::dflash2 &&
+                r_bf_v1.draft_dir == bf_v1.string() &&
+                r_bf_v1.draft_artifact == (bf_v1 / "model.miv").string(),
+            "v1 BF16 companion was not preferred over v2 BF16");
+    }
+
+    // (c3) v1 causal Q8 companion remains primary over v2 Q8 (both --spec-backend auto and dflash2).
+    const auto q4_q8_v2 = q4_root / "Qwen4-35B-A3B-MIVFP4e-DFlash2-Q8-v2";
+    std::filesystem::create_directories(q4_q8_v2);
+    std::ofstream(q4_q8_v2 / "config.json") << R"({"is_causal": true})";
+    std::ofstream(q4_q8_v2 / "model.miv") << "dummy";
+    const auto r_causal_q8_v1 = resolve_for(q4_model);
+    check(r_causal_q8_v1.spec_backend == SpeculativeBackend::dflash2 &&
+              r_causal_q8_v1.draft_dir == q4_q8.string() &&
+              r_causal_q8_v1.draft_artifact == (q4_q8 / "model.miv").string(),
+          "causal Q8 v1 companion was not kept as primary over Q8-v2");
+    {
+      const auto explicit_df_cfg = parse_args(
+          {"ninfer-metal-serve", "--no-default-config", "--model-dir",
+           q4_model.string(), "--spec-backend", "dflash2"});
+      const auto explicit_df_models = resolve_model_configs(explicit_df_cfg);
+      check(explicit_df_models.size() == 1, "expected 1 explicit dflash2 model");
+      const auto lo = to_load_options(explicit_df_models.front());
+      check(lo.draft_dir == q4_q8.string() &&
+                lo.draft_dir_v1 == q4_q8.string() &&
+                lo.draft_dir_v2 == q4_q8_v2.string(),
+            "to_load_options(--spec-backend dflash2) failed to populate dual Q8 v1/v2 with v1 primary");
+    }
+    {
+      const auto policy_v2_cfg = parse_args(
+          {"ninfer-metal-serve", "--no-default-config", "--model-dir",
+           q4_model.string(), "--spec-backend", "dflash2",
+           "--draft-policy", "v2"});
+      const auto policy_v2_models = resolve_model_configs(policy_v2_cfg);
+      check(policy_v2_models.size() == 1, "expected 1 policy v2 model");
+      const auto lo = to_load_options(policy_v2_models.front());
+      check(lo.draft_policy == "v2" && lo.draft_dir == q4_q8_v2.string(),
+            "to_load_options(--draft-policy v2) failed to select causal Q8-v2");
+    }
+
     // (d) Explicit --draft-dir overrides unconditionally.
     {
       const auto ov_cfg = parse_args(
@@ -2864,7 +3515,9 @@ public:
   std::uint64_t submit(SubmitRequest request) override {
     std::lock_guard lock(mutex_);
     const std::uint64_t id = next_id_++;
-    std::vector<std::int32_t> out_tokens = {301};
+    std::vector<std::int32_t> out_tokens =
+        override_out_tokens_.empty() ? std::vector<std::int32_t>{301}
+                                     : override_out_tokens_;
     if (request.grammar_constraint != nullptr &&
         request.grammar_constraint->is_active()) {
       auto &gc = *request.grammar_constraint;
@@ -2972,6 +3625,11 @@ public:
   std::string provider_id() const override { return "io.ninfer.metal"; }
   std::string backend_mode() const override { return "inproc"; }
 
+  void set_out_tokens(std::vector<std::int32_t> tokens) {
+    std::lock_guard lock(mutex_);
+    override_out_tokens_ = std::move(tokens);
+  }
+
   std::vector<SubmitRequest> recorded() const {
     std::lock_guard lock(mutex_);
     return recorded_;
@@ -2982,6 +3640,7 @@ private:
   std::condition_variable cv_;
   std::deque<TokenEvent> events_;
   std::vector<SubmitRequest> recorded_;
+  std::vector<std::int32_t> override_out_tokens_;
   std::uint64_t next_id_ = 1;
   bool stopped_ = false;
 };
@@ -5673,7 +6332,7 @@ void test_kv_accel_config_spi_http_and_metrics(
           << "actkv_adaptive_budget = true\n"
           << "actkv_lrfu_decay = 0.95\n"
           << "kvmem_disk_path = \"~/kvmem-global\"\n"
-          << "kvmem_disk_gb = 32.0\n"
+          << "kvmem_disk_gb = 4.0\n"
           << "kvmem_recall_top_pages = 16\n"
           << "rope_scaling_mode = \"off\"\n"
           << "rope_yarn_factor = 0.0\n"
@@ -5693,7 +6352,7 @@ void test_kv_accel_config_spi_http_and_metrics(
           << "actkv_adaptive_budget = false\n"
           << "actkv_lrfu_decay = 0.85\n"
           << "kvmem_disk_path = \"~/kvmem-custom\"\n"
-          << "kvmem_disk_gb = 12.5\n"
+          << "kvmem_disk_gb = 1.5\n"
           << "kvmem_recall_top_pages = 24\n"
           << "rope_scaling_mode = \"dynamic_yarn\"\n"
           << "rope_yarn_factor = 4.0\n"
@@ -5730,7 +6389,7 @@ void test_kv_accel_config_spi_http_and_metrics(
                 std::fabs(m_cus.actkv_lrfu_decay - 0.85) < 1e-9 &&
                 m_cus.kvmem_disk_path ==
                     (fake_home / "kvmem-custom").string() &&
-                std::fabs(m_cus.kvmem_disk_gb - 12.5) < 1e-9 &&
+                std::fabs(m_cus.kvmem_disk_gb - 1.5) < 1e-9 &&
                 m_cus.kvmem_recall_top_pages == 24U &&
                 m_cus.rope_scaling_mode == RopeScalingMode::dynamic_yarn &&
                 std::fabs(m_cus.rope_yarn_factor - 4.0) < 1e-9 &&
@@ -5747,7 +6406,7 @@ void test_kv_accel_config_spi_http_and_metrics(
                 lo.actkv_sink_pages == 4U && !lo.actkv_adaptive_budget &&
                 std::fabs(lo.actkv_lrfu_decay - 0.85F) < 1e-6F &&
                 lo.kvmem_disk_path == (fake_home / "kvmem-custom").string() &&
-                std::fabs(lo.kvmem_disk_gb - 12.5) < 1e-9 &&
+                std::fabs(lo.kvmem_disk_gb - 1.5) < 1e-9 &&
                 lo.kvmem_recall_top_pages == 24U &&
                 lo.rope_scaling_mode == RopeScalingMode::dynamic_yarn &&
                 std::fabs(lo.rope_yarn_factor - 4.0) < 1e-9 &&
@@ -5762,7 +6421,7 @@ void test_kv_accel_config_spi_http_and_metrics(
     //     still takes precedence over global env!
     ::setenv("NINFER_KV_ACCEL_MODE", "actkv_lite", 1);
     ::setenv("NINFER_ACTKV_BUDGET_TOKENS", "8192", 1);
-    ::setenv("NINFER_KVMEM_DISK_GB", "64.0", 1);
+    ::setenv("NINFER_KVMEM_DISK_GB", "6.0", 1);
     ::setenv("NINFER_ROPE_SCALING_MODE", "static_yarn", 1);
     ::setenv("NINFER_ROPE_YARN_FACTOR", "2.0", 1);
     ::setenv("NINFER_ROPE_YARN_ORIGINAL_MAX_POSITION_EMBEDDINGS", "131072", 1);
@@ -5777,7 +6436,7 @@ void test_kv_accel_config_spi_http_and_metrics(
         if (m.id == "m-inherit") {
           check(m.kv_accel_mode == KvAccelMode::actkv_lite &&
                     m.actkv_budget_tokens == 8192U &&
-                    std::fabs(m.kvmem_disk_gb - 64.0) < 1e-9 &&
+                    std::fabs(m.kvmem_disk_gb - 6.0) < 1e-9 &&
                     m.rope_scaling_mode == RopeScalingMode::static_yarn &&
                     std::fabs(m.rope_yarn_factor - 2.0) < 1e-9 &&
                     m.rope_yarn_original_max_position_embeddings == 131072U &&
@@ -5788,7 +6447,7 @@ void test_kv_accel_config_spi_http_and_metrics(
         } else if (m.id == "m-custom") {
           check(m.kv_accel_mode == KvAccelMode::kvmem_actkv &&
                     m.actkv_budget_tokens == 16384U &&
-                    std::fabs(m.kvmem_disk_gb - 12.5) < 1e-9 &&
+                    std::fabs(m.kvmem_disk_gb - 1.5) < 1e-9 &&
                     m.rope_scaling_mode == RopeScalingMode::dynamic_yarn &&
                     std::fabs(m.rope_yarn_factor - 4.0) < 1e-9 &&
                     m.rope_yarn_original_max_position_embeddings == 262144U &&
@@ -5819,7 +6478,7 @@ void test_kv_accel_config_spi_http_and_metrics(
             "actkv_adaptive_budget": true,
             "actkv_lrfu_decay": 0.9,
             "kvmem_disk_path": "~/kvmem-app",
-            "kvmem_disk_gb": 48,
+            "kvmem_disk_gb": 3.5,
             "kvmem_recall_top_pages": 20,
             "rope_scaling_mode": "dynamic_yarn",
             "rope_yarn_factor": 0,
@@ -5850,7 +6509,7 @@ void test_kv_accel_config_spi_http_and_metrics(
           "--kvmem-disk-path",
           "~/kvmem-cli",
           "--kvmem-disk-gb",
-          "20.0",
+          "2.5",
           "--kvmem-recall-top-pages",
           "10",
           "--rope-scaling-mode",
@@ -5877,7 +6536,7 @@ void test_kv_accel_config_spi_http_and_metrics(
                     m.actkv_sink_pages == 5U && !m.actkv_adaptive_budget &&
                     std::fabs(m.actkv_lrfu_decay - 0.8) < 1e-9 &&
                     m.kvmem_disk_path == (fake_home / "kvmem-cli").string() &&
-                    std::fabs(m.kvmem_disk_gb - 20.0) < 1e-9 &&
+                    std::fabs(m.kvmem_disk_gb - 2.5) < 1e-9 &&
                     m.kvmem_recall_top_pages == 10U &&
                     m.rope_scaling_mode == RopeScalingMode::static_yarn &&
                     std::fabs(m.rope_yarn_factor - 3.0) < 1e-9 &&
@@ -5894,7 +6553,7 @@ void test_kv_accel_config_spi_http_and_metrics(
                     m.actkv_sink_pages == 3U && m.actkv_adaptive_budget &&
                     std::fabs(m.actkv_lrfu_decay - 0.9) < 1e-9 &&
                     m.kvmem_disk_path == (fake_home / "kvmem-app").string() &&
-                    std::fabs(m.kvmem_disk_gb - 48.0) < 1e-9 &&
+                    std::fabs(m.kvmem_disk_gb - 3.5) < 1e-9 &&
                     m.kvmem_recall_top_pages == 20U &&
                     m.rope_scaling_mode == RopeScalingMode::dynamic_yarn &&
                     std::fabs(m.rope_yarn_factor) < 1e-9 &&
@@ -5928,7 +6587,7 @@ void test_kv_accel_config_spi_http_and_metrics(
       check(models.size() == 1 &&
                 models[0].kv_accel_mode == KvAccelMode::kvmem_actkv &&
                 models[0].actkv_budget_tokens == 24576U &&
-                std::fabs(models[0].kvmem_disk_gb - 64.0) < 1e-9 &&
+                std::fabs(models[0].kvmem_disk_gb - 6.0) < 1e-9 &&
                 models[0].rope_scaling_mode == RopeScalingMode::dynamic_yarn &&
                 std::fabs(models[0].rope_yarn_factor - 2.0) < 1e-9,
             "override-only [models.\"single-m\"] failed to beat env while inheriting unset env fields");
@@ -10722,6 +11381,1080 @@ void test_codex_claude_high_compat_e2e() {
   cleanup();
 }
 
+void test_compaction_p0_e2e() {
+  auto assets = build_synthetic_assets();
+  auto small_backend = std::make_shared<RecordingServeBackend>();
+  auto large_backend = std::make_shared<RecordingServeBackend>();
+
+  auto host = std::make_shared<MultiModelHost>(8ULL << 30);
+  host->add_model(ModelInstance{
+      .id = "compact-small-ctx",
+      .provider_id = "io.test.recording",
+      .backend_mode = "inproc",
+      .router = std::make_shared<EngineRouter>(small_backend, assets.eos_ids),
+      .tokenizer = assets.tokenizer,
+      .chat_template = assets.chat_template,
+      .max_context = 64,
+      .max_concurrency = 4,
+  });
+  host->add_model(ModelInstance{
+      .id = "compact-large-ctx",
+      .provider_id = "io.test.recording",
+      .backend_mode = "inproc",
+      .router = std::make_shared<EngineRouter>(large_backend, assets.eos_ids),
+      .tokenizer = assets.tokenizer,
+      .chat_template = assets.chat_template,
+      .max_context = 131072,
+      .max_concurrency = 4,
+  });
+
+  ServeConfig config;
+  config.host = "127.0.0.1";
+  config.port = 0;
+  config.model_id = "compact-small-ctx";
+  config.max_concurrency = 4;
+  config.max_context = 64;
+
+  ServeHttpServer server(config, host);
+  const int port = server.bind();
+  check(port > 0, "compaction P0 E2E server bind failed");
+  std::thread server_thread([&] { server.listen_after_bind(); });
+  const auto cleanup = [&] {
+    server.stop();
+    if (server_thread.joinable()) server_thread.join();
+    host->stop_all();
+  };
+
+  auto encode_b64 = [](std::string_view in) -> std::string {
+    static constexpr char kTbl[] =
+        "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    std::string out;
+    int val = 0;
+    int valb = -6;
+    for (unsigned char c : in) {
+      val = (val << 8) + c;
+      valb += 8;
+      while (valb >= 0) {
+        out.push_back(kTbl[(val >> valb) & 0x3F]);
+        valb -= 6;
+      }
+    }
+    if (valb > -6) out.push_back(kTbl[((val << 8) >> (valb + 8)) & 0x3F]);
+    while (out.size() % 4 != 0) out.push_back('=');
+    return out;
+  };
+
+  try {
+    httplib::Client client("127.0.0.1", port);
+    client.set_read_timeout(15, 0);
+
+    // 1) Over-context count_tokens & input_tokens must return 200 with exact count,
+    //    while actual generation on /v1/messages & /v1/responses still returns 400.
+    {
+      std::string long_text;
+      for (int i = 0; i < 90; ++i) {
+        long_text += "word ";
+      }
+      const Json anth_over = {
+          {"model", "compact-small-ctx"},
+          {"max_tokens", 16},
+          {"messages", {{{"role", "user"}, {"content", long_text}}}},
+      };
+      auto cnt_anth = client.Post("/v1/messages/count_tokens", anth_over.dump(),
+                                  "application/json");
+      check(cnt_anth && cnt_anth->status == 200,
+            "over-context /v1/messages/count_tokens must return 200: " +
+                (cnt_anth ? std::to_string(cnt_anth->status) + " " + cnt_anth->body
+                          : "null"));
+      const auto anth_tokens =
+          Json::parse(cnt_anth->body).at("input_tokens").get<std::size_t>();
+      check(anth_tokens > 64U,
+            "expected over-context count > 64, got " + std::to_string(anth_tokens));
+
+      auto gen_anth =
+          client.Post("/v1/messages", anth_over.dump(), "application/json");
+      check(gen_anth && gen_anth->status == 400 &&
+                gen_anth->body.find("prompt is too long") != std::string::npos,
+            "over-context /v1/messages generation must still return 400: " +
+                (gen_anth ? std::to_string(gen_anth->status) + " " + gen_anth->body
+                          : "null"));
+
+      const Json resp_over = {
+          {"model", "compact-small-ctx"},
+          {"input", long_text},
+          {"max_output_tokens", 16},
+          {"store", false},
+      };
+      auto cnt_resp = client.Post("/v1/responses/input_tokens", resp_over.dump(),
+                                  "application/json");
+      check(cnt_resp && cnt_resp->status == 200,
+            "over-context /v1/responses/input_tokens must return 200: " +
+                (cnt_resp ? std::to_string(cnt_resp->status) + " " + cnt_resp->body
+                          : "null"));
+      const auto resp_tokens =
+          Json::parse(cnt_resp->body).at("input_tokens").get<std::size_t>();
+      check(resp_tokens > 64U,
+            "expected over-context responses count > 64, got " +
+                std::to_string(resp_tokens));
+
+      auto gen_resp =
+          client.Post("/v1/responses", resp_over.dump(), "application/json");
+      check(gen_resp && gen_resp->status == 400 &&
+                gen_resp->body.find("context_length_exceeded") !=
+                    std::string::npos,
+            "over-context /v1/responses generation must still return 400: " +
+                (gen_resp ? std::to_string(gen_resp->status) + " " + gen_resp->body
+                          : "null"));
+    }
+
+    // 2) Responses compaction replay: miv-compact-v1.<b64> & opaque external blob.
+    {
+      const std::string blob =
+          std::string("miv-compact-v1.") + encode_b64("CODEX_SUMMARY_TOKEN_77");
+      const Json req_local = {
+          {"model", "compact-large-ctx"},
+          {"store", false},
+          {"max_output_tokens", 8},
+          {"input",
+           Json::array({
+               {{"type", "compaction"},
+                {"id", "cmp_1"},
+                {"encrypted_content", blob}},
+               {{"role", "user"}, {"content", "continue task"}},
+           })},
+      };
+      auto r_local =
+          client.Post("/v1/responses", req_local.dump(), "application/json");
+      check(r_local && r_local->status == 200,
+            "Responses miv-compact-v1 replay failed: " +
+                (r_local ? std::to_string(r_local->status) + " " + r_local->body
+                         : "null"));
+      const std::string prompt_local =
+          assets.tokenizer->decode(large_backend->recorded().back().prompt_tokens);
+      check(prompt_local.find("CODEX_SUMMARY_TOKEN_77") != std::string::npos,
+            "decoded miv-compact-v1 summary missing from prompt: " + prompt_local);
+
+      const Json req_foreign = {
+          {"model", "compact-large-ctx"},
+          {"store", false},
+          {"max_output_tokens", 8},
+          {"input",
+           Json::array({
+               {{"type", "compaction"},
+                {"id", "cmp_ext"},
+                {"encrypted_content", "gAAAAABforeign_cloud_blob"}},
+               {{"role", "user"}, {"content", "resume"}},
+           })},
+      };
+      auto r_foreign =
+          client.Post("/v1/responses", req_foreign.dump(), "application/json");
+      check(r_foreign && r_foreign->status == 200,
+            "Responses external compaction blob failed: " +
+                (r_foreign ? std::to_string(r_foreign->status) + " " + r_foreign->body
+                           : "null"));
+      const std::string prompt_foreign =
+          assets.tokenizer->decode(large_backend->recorded().back().prompt_tokens);
+      check(prompt_foreign.find("external provider") != std::string::npos,
+            "foreign compaction fallback notice missing from prompt: " +
+                prompt_foreign);
+    }
+
+    // 3) Anthropic /v1/messages compaction block replay, truncation & null cleanup.
+    {
+      const Json anth_compact = {
+          {"model", "compact-large-ctx"},
+          {"max_tokens", 16},
+          {"messages",
+           Json::array({
+               {{"role", "user"}, {"content", "OLD_SECRET_BEFORE_COMPACT"}},
+               {{"role", "assistant"},
+                {"content",
+                 Json::array({
+                     {{"type", "text"}, {"text", "OLD_ASSISTANT_LINE"}},
+                     {{"type", "compaction"},
+                      {"content", "ANTH_SUMMARY_99"},
+                      {"cache_control", {{"type", "ephemeral"}}}},
+                     {{"type", "text"}, {"text", "POST_COMPACT_REPLY"}},
+                 })}},
+               {{"role", "user"}, {"content", "FOLLOWUP_Q"}},
+           })},
+      };
+      auto ra =
+          client.Post("/v1/messages", anth_compact.dump(), "application/json");
+      check(ra && ra->status == 200,
+            "Anthropic compaction replay failed: " +
+                (ra ? std::to_string(ra->status) + " " + ra->body : "null"));
+      const std::string prompt_anth =
+          assets.tokenizer->decode(large_backend->recorded().back().prompt_tokens);
+      check(prompt_anth.find("OLD_SECRET_BEFORE_COMPACT") == std::string::npos &&
+                prompt_anth.find("OLD_ASSISTANT_LINE") == std::string::npos &&
+                prompt_anth.find("ANTH_SUMMARY_99") != std::string::npos &&
+                prompt_anth.find("POST_COMPACT_REPLY") != std::string::npos &&
+                prompt_anth.find("FOLLOWUP_Q") != std::string::npos,
+            "Anthropic compaction must drop pre-compaction history and keep summary+tail: " +
+                prompt_anth);
+
+      const Json anth_null = {
+          {"model", "compact-large-ctx"},
+          {"max_tokens", 16},
+          {"messages",
+           Json::array({
+               {{"role", "user"}, {"content", "start"}},
+               {{"role", "assistant"},
+                {"content",
+                 Json::array({
+                     {{"type", "compaction"}, {"content", nullptr}},
+                     {{"type", "text"}, {"text", "OK_AFTER_NULL"}},
+                 })}},
+               {{"role", "user"}, {"content", "next"}},
+           })},
+      };
+      auto rn = client.Post("/v1/messages", anth_null.dump(), "application/json");
+      check(rn && rn->status == 200,
+            "Anthropic null compaction block must be stripped cleanly: " +
+                (rn ? std::to_string(rn->status) + " " + rn->body : "null"));
+    }
+
+    // 4) Snippets & detect_harness calibration (Claude <100K vs >=100K, dsh maxTokens).
+    {
+      auto sc_small = client.Get(
+          "/v1/integrations/snippet?client=claude&model=compact-small-ctx");
+      check(sc_small && sc_small->status == 200,
+            "GET Claude small snippet failed");
+      const auto sj_small = Json::parse(sc_small->body);
+      const auto env_small =
+          Json::parse(sj_small.at("content").get<std::string>()).at("env");
+      check(env_small.value("CLAUDE_AUTOCOMPACT_PCT_OVERRIDE", "") == "85" &&
+                !env_small.contains("CLAUDE_CODE_AUTO_COMPACT_WINDOW"),
+            "small-context Claude snippet must emit CLAUDE_AUTOCOMPACT_PCT_OVERRIDE=85: " +
+                env_small.dump());
+
+      auto sc_large = client.Get(
+          "/v1/integrations/snippet?client=claude&model=compact-large-ctx");
+      check(sc_large && sc_large->status == 200,
+            "GET Claude large snippet failed");
+      const auto sj_large = Json::parse(sc_large->body);
+      const auto env_large =
+          Json::parse(sj_large.at("content").get<std::string>()).at("env");
+      check(env_large.contains("CLAUDE_CODE_AUTO_COMPACT_WINDOW"),
+            "large-context Claude snippet must emit CLAUDE_CODE_AUTO_COMPACT_WINDOW: " +
+                env_large.dump());
+
+      auto sd = client.Get(
+          "/v1/integrations/snippet?client=dsh&model=compact-small-ctx");
+      check(sd && sd->status == 200, "GET dsh snippet failed");
+      const auto sd_json = Json::parse(sd->body);
+      check(sd_json.at("max_output_tokens").get<int>() <= 16 &&
+                sd_json.at("content")
+                        .get<std::string>()
+                        .find("maxTokens: 16") != std::string::npos,
+            "dsh snippet must cap maxTokens <= max_context/4: " +
+                sd_json.dump());
+
+      check(MivControlPlane::detect_harness([](std::string_view k) -> std::string {
+              return k == "User-Agent" ? "dsh/1.0.0" : "";
+            }) == "DSH",
+            "detect_harness must recognize dsh");
+      check(MivControlPlane::detect_harness([](std::string_view k) -> std::string {
+              return k == "User-Agent" ? "pi-ai/0.5.0" : "";
+            }) == "DSH / pi-ai",
+            "detect_harness must recognize pi-ai");
+    }
+  } catch (...) {
+    cleanup();
+    throw;
+  }
+  cleanup();
+}
+
+void test_compaction_p1_responses_compact_e2e() {
+  auto assets = build_synthetic_assets();
+  auto small_backend = std::make_shared<RecordingServeBackend>();
+  auto large_backend = std::make_shared<RecordingServeBackend>();
+
+  LoadOptions slow_load_opts;
+  slow_load_opts.max_concurrency = 2;
+  slow_load_opts.max_context = 4096;
+  FakeBackendOptions slow_fake_opts;
+  slow_fake_opts.event_batch_size = 1;
+  slow_fake_opts.step_delay_us = 15'000;
+  slow_fake_opts.vocab_size = assets.vocab_size;
+  std::shared_ptr<Engine> slow_engine(
+      Engine::create_fake(slow_load_opts, slow_fake_opts));
+
+  auto host = std::make_shared<MultiModelHost>(8ULL << 30);
+  host->add_model(ModelInstance{
+      .id = "compact-p1-small",
+      .provider_id = "io.test.recording",
+      .backend_mode = "inproc",
+      .router = std::make_shared<EngineRouter>(small_backend, assets.eos_ids),
+      .tokenizer = assets.tokenizer,
+      .chat_template = assets.chat_template,
+      .max_context = 64,
+      .max_concurrency = 4,
+  });
+  host->add_model(ModelInstance{
+      .id = "compact-p1-large",
+      .provider_id = "io.test.recording",
+      .backend_mode = "inproc",
+      .router = std::make_shared<EngineRouter>(large_backend, assets.eos_ids),
+      .tokenizer = assets.tokenizer,
+      .chat_template = assets.chat_template,
+      .max_context = 32768,
+      .max_concurrency = 4,
+  });
+  host->add_model(ModelInstance{
+      .id = "compact-p1-slow",
+      .provider_id = "io.test.fake",
+      .backend_mode = "inproc",
+      .router = std::make_shared<EngineRouter>(
+          slow_engine, std::vector<std::int32_t>{291, 359}),
+      .tokenizer = assets.tokenizer,
+      .chat_template = assets.chat_template,
+      .max_context = 4096,
+      .max_concurrency = 2,
+  });
+
+  ServeConfig config;
+  config.host = "127.0.0.1";
+  config.port = 0;
+  config.model_id = "compact-p1-large";
+  config.max_concurrency = 4;
+  config.max_context = 32768;
+
+  ServeHttpServer server(config, host);
+  const int port = server.bind();
+  check(port > 0, "compaction P1 E2E server bind failed");
+  std::thread server_thread([&] { server.listen_after_bind(); });
+  const auto cleanup = [&] {
+    server.stop();
+    if (server_thread.joinable()) server_thread.join();
+    host->stop_all();
+  };
+
+  auto decode_b64 = [](std::string_view in) -> std::string {
+    auto val_of = [](unsigned char c) -> int {
+      if (c >= 'A' && c <= 'Z') return c - 'A';
+      if (c >= 'a' && c <= 'z') return c - 'a' + 26;
+      if (c >= '0' && c <= '9') return c - '0' + 52;
+      if (c == '+') return 62;
+      if (c == '/') return 63;
+      return -1;
+    };
+    std::string out;
+    int val = 0;
+    int valb = -8;
+    for (unsigned char c : in) {
+      if (c == '=') break;
+      const int d = val_of(c);
+      if (d < 0) continue;
+      val = (val << 6) + d;
+      valb += 6;
+      if (valb >= 0) {
+        out.push_back(static_cast<char>((val >> valb) & 0xFF));
+        valb -= 8;
+      }
+    }
+    return out;
+  };
+
+  try {
+    httplib::Client client("127.0.0.1", port);
+    client.set_read_timeout(15, 0);
+
+    // 1) Capability discovery on /v1/models
+    {
+      auto rm = client.Get("/v1/models");
+      check(rm && rm->status == 200, "GET /v1/models failed in P1 E2E");
+      const Json mj = Json::parse(rm->body);
+      bool found = false;
+      for (const auto &entry : mj.at("data")) {
+        if (entry.value("id", "") == "compact-p1-large") {
+          found = true;
+          const auto &eps = entry.at("supported_endpoints");
+          const bool has_compact_ep =
+              std::find(eps.begin(), eps.end(), "/v1/responses/compact") !=
+              eps.end();
+          check(has_compact_ep &&
+                    entry.at("capabilities").value("responses_compact", false),
+                "/v1/models must advertise /v1/responses/compact and capabilities.responses_compact: " +
+                    entry.dump());
+        }
+      }
+      check(found, "compact-p1-large missing from /v1/models");
+    }
+
+    // 2) Validation error on empty POST /v1/responses/compact
+    {
+      auto r400 = client.Post("/v1/responses/compact",
+                              Json{{"model", "compact-p1-large"}}.dump(),
+                              "application/json");
+      check(r400 && r400->status == 400,
+            "POST /v1/responses/compact without input/prev must return 400");
+    }
+
+    // 3) Direct POST /v1/responses/compact + <think> stripping + round-trip replay + 2nd-gen compaction
+    {
+      large_backend->set_out_tokens(assets.tokenizer->encode(
+          "<think>PRIVATE_COT_99</think>\nCOMPACTED_SUMMARY_OK_42"));
+      const Json compact_req = {
+          {"model", "compact-p1-large"},
+          {"instructions", "PRESERVE_FILE_PATHS_RULE"},
+          {"input",
+           Json::array({
+               {{"role", "user"}, {"content", "Fix compaction bug in compat.rs"}},
+               {{"type", "function_call"},
+                {"call_id", "call_read_1"},
+                {"name", "read_file"},
+                {"arguments", R"({"path":"compat.rs"})"}},
+               {{"type", "function_call_output"},
+                {"call_id", "call_read_1"},
+                {"output", "file contents ok"}},
+           })},
+      };
+      auto rc = client.Post("/v1/responses/compact", compact_req.dump(),
+                            "application/json");
+      check(rc && rc->status == 200,
+            "POST /v1/responses/compact failed: " +
+                (rc ? std::to_string(rc->status) + " " + rc->body : "null"));
+      const Json rj = Json::parse(rc->body);
+      check(rj.value("object", "") == "response.compaction" &&
+                rj.value("id", "").starts_with("resp_cmp_") &&
+                rj.at("output").is_array() && rj.at("output").size() == 1U,
+            "unexpected /v1/responses/compact envelope: " + rc->body);
+      const auto &cmp_item = rj.at("output")[0];
+      check(cmp_item.value("type", "") == "compaction" &&
+                cmp_item.value("id", "").starts_with("cmp_"),
+            "unexpected compaction output item: " + cmp_item.dump());
+      const std::string enc = cmp_item.value("encrypted_content", "");
+      check(enc.starts_with("miv-compact-v1."),
+            "encrypted_content must carry miv-compact-v1. prefix: " + enc);
+      const std::string decoded_summary =
+          decode_b64(std::string_view(enc).substr(15));
+      check(decoded_summary.find("COMPACTED_SUMMARY_OK_42") !=
+                    std::string::npos &&
+                decoded_summary.find("PRIVATE_COT_99") == std::string::npos &&
+                decoded_summary.find("<think>") == std::string::npos,
+            "compaction summary must strip <think> CoT: " + decoded_summary);
+      const auto &usage = rj.at("usage");
+      check(usage.at("input_tokens").get<std::uint64_t>() > 0 &&
+                usage.at("output_tokens").get<std::uint64_t>() > 0 &&
+                usage.at("output_tokens_details")
+                        .at("reasoning_tokens")
+                        .get<std::uint64_t>() > 0 &&
+                usage.at("total_tokens").get<std::uint64_t>() ==
+                    usage.at("input_tokens").get<std::uint64_t>() +
+                        usage.at("output_tokens").get<std::uint64_t>(),
+            "compaction usage mismatch: " + usage.dump());
+      const std::string compact_prompt =
+          assets.tokenizer->decode(large_backend->recorded().back().prompt_tokens);
+      check(compact_prompt.find("PRESERVE_FILE_PATHS_RULE") != std::string::npos,
+            "compaction instructions missing from prompt: " + compact_prompt);
+
+      // Round-trip replay into /v1/responses
+      large_backend->set_out_tokens({301});
+      const Json replay_req = {
+          {"model", "compact-p1-large"},
+          {"store", false},
+          {"max_output_tokens", 16},
+          {"input",
+           Json::array({
+               cmp_item,
+               {{"role", "user"}, {"content", "NEXT_STEP_AFTER_COMPACT"}},
+           })},
+      };
+      auto rr =
+          client.Post("/v1/responses", replay_req.dump(), "application/json");
+      check(rr && rr->status == 200,
+            "replay after /v1/responses/compact failed: " +
+                (rr ? std::to_string(rr->status) + " " + rr->body : "null"));
+      const std::string replay_prompt =
+          assets.tokenizer->decode(large_backend->recorded().back().prompt_tokens);
+      check(replay_prompt.find("COMPACTED_SUMMARY_OK_42") !=
+                    std::string::npos &&
+                replay_prompt.find("NEXT_STEP_AFTER_COMPACT") !=
+                    std::string::npos,
+            "replayed /v1/responses prompt missing compacted summary or follow-up: " +
+                replay_prompt);
+
+      // Second-generation compaction via legacy alias /responses/compact
+      const Json gen2_req = {
+          {"model", "compact-p1-large"},
+          {"input",
+           Json::array({
+               cmp_item,
+               {{"role", "user"}, {"content", "SECOND_GEN_TURN"}},
+           })},
+      };
+      auto rg2 =
+          client.Post("/responses/compact", gen2_req.dump(), "application/json");
+      check(rg2 && rg2->status == 200,
+            "2nd-gen /responses/compact failed: " +
+                (rg2 ? std::to_string(rg2->status) + " " + rg2->body : "null"));
+      const std::string gen2_prompt =
+          assets.tokenizer->decode(large_backend->recorded().back().prompt_tokens);
+      check(gen2_prompt.find("COMPACTED_SUMMARY_OK_42") != std::string::npos &&
+                gen2_prompt.find("miv-compact-v1.") == std::string::npos &&
+                gen2_prompt.find("SECOND_GEN_TURN") != std::string::npos,
+            "2nd-gen compaction must unpack 1st-gen blob rather than raw base64: " +
+                gen2_prompt);
+    }
+
+    // 4) previous_response_id compaction
+    {
+      auto r_turn1 = client.Post(
+          "/v1/responses",
+          Json{{"model", "compact-p1-large"},
+               {"store", true},
+               {"max_output_tokens", 8},
+               {"input", "STORED_TURN1_FACT_88"}}
+              .dump(),
+          "application/json");
+      check(r_turn1 && r_turn1->status == 200,
+            "stored Turn 1 for previous_response_id compact failed");
+      const std::string resp1_id = Json::parse(r_turn1->body).at("id");
+
+      auto rc_prev = client.Post(
+          "/v1/responses/compact",
+          Json{{"model", "compact-p1-large"},
+               {"previous_response_id", resp1_id}}
+              .dump(),
+          "application/json");
+      check(rc_prev && rc_prev->status == 200,
+            "previous_response_id /v1/responses/compact failed: " +
+                (rc_prev ? std::to_string(rc_prev->status) + " " + rc_prev->body
+                         : "null"));
+      const std::string prev_prompt =
+          assets.tokenizer->decode(large_backend->recorded().back().prompt_tokens);
+      check(prev_prompt.find("STORED_TURN1_FACT_88") != std::string::npos,
+            "previous_response_id compaction missing Turn 1 history: " +
+                prev_prompt);
+    }
+
+    // 5) Over-context anti-deadlock compaction on max_context=64 model
+    {
+      std::string bulky_output;
+      for (int i = 0; i < 180; ++i) {
+        bulky_output += "logline ";
+      }
+      const Json over_req = {
+          {"model", "compact-p1-small"},
+          {"input",
+           Json::array({
+               {{"role", "user"}, {"content", "Debug server crash"}},
+               {{"type", "function_call"},
+                {"call_id", "c_over"},
+                {"name", "cat"},
+                {"arguments", "{}"}},
+               {{"type", "function_call_output"},
+                {"call_id", "c_over"},
+                {"output", bulky_output}},
+               {{"role", "user"}, {"content", "Summarize root cause"}},
+           })},
+      };
+      auto r_over =
+          client.Post("/v1/responses/compact", over_req.dump(), "application/json");
+      check(r_over && r_over->status == 200,
+            "over-context /v1/responses/compact must not 400: " +
+                (r_over ? std::to_string(r_over->status) + " " + r_over->body
+                        : "null"));
+      const std::size_t used_tokens =
+          small_backend->recorded().back().prompt_tokens.size();
+      check(used_tokens < 64U,
+            "over-context compaction prompt must fit inside max_context=64, got " +
+                std::to_string(used_tokens));
+    }
+
+    // 6) Background concurrency safety: /v1/responses/compact on same session_id
+    //    must NOT preempt an active interactive turn.
+    {
+      std::atomic<bool> main_started{false};
+      int main_status = 0;
+      std::string main_sse;
+      std::thread t_main([&] {
+        httplib::Client cm("127.0.0.1", port);
+        cm.set_read_timeout(15, 0);
+        httplib::Request req;
+        req.method = "POST";
+        req.path = "/v1/responses";
+        req.headers = {
+            {"Content-Type", "application/json"},
+            {"session_id", "compact-concurrent-session"},
+        };
+        req.body = Json{
+            {"model", "compact-p1-slow"},
+            {"input", "Interactive work"},
+            {"max_output_tokens", 35},
+            {"stream", true},
+        }
+                       .dump();
+        req.content_receiver = [&](const char *data, std::size_t len,
+                                   std::uint64_t, std::uint64_t) {
+          main_sse.append(data, len);
+          if (main_sse.find("response.created") != std::string::npos) {
+            main_started.store(true, std::memory_order_release);
+          }
+          return true;
+        };
+        httplib::Response res;
+        httplib::Error err = httplib::Error::Success;
+        if (cm.send(req, res, err)) {
+          main_status = res.status;
+        }
+      });
+      struct JoinGuard {
+        ServeHttpServer *srv = nullptr;
+        std::thread *t = nullptr;
+        ~JoinGuard() {
+          if (t != nullptr && t->joinable()) {
+            if (srv != nullptr && std::uncaught_exceptions() > 0) {
+              srv->stop();
+            }
+            t->join();
+          }
+        }
+      } jg{&server, &t_main};
+
+      for (int i = 0; i < 100 && !main_started.load(std::memory_order_acquire);
+           ++i) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(10));
+      }
+      auto r_bg = client.Post(
+          "/v1/responses/compact",
+          httplib::Headers{{"session_id", "compact-concurrent-session"}},
+          Json{{"model", "compact-p1-slow"}, {"input", "Compact concurrent"}}
+              .dump(),
+          "application/json");
+      t_main.join();
+      check(r_bg && r_bg->status == 200,
+            "concurrent /v1/responses/compact must succeed");
+      check(main_status == 200 &&
+                main_sse.find("response.completed") != std::string::npos,
+            "concurrent /v1/responses/compact must not preempt active turn");
+    }
+  } catch (...) {
+    cleanup();
+    throw;
+  }
+  cleanup();
+}
+
+void test_compaction_p2_context_management_e2e() {
+  auto assets = build_synthetic_assets();
+  const std::string p2_tmpl_src =
+      "{%- for m in messages -%}"
+      "<|im_start|>{{ m.role }}\n"
+      "{%- if m.reasoning_content is defined and m.reasoning_content -%}"
+      "<think>{{ m.reasoning_content }}</think>"
+      "{%- endif -%}"
+      "{{ m.content }}"
+      "{%- if m.tool_calls is defined -%}"
+      "{%- for tc in m.tool_calls -%}<tc>{{ tc.function.arguments }}</tc>{%- endfor -%}"
+      "{%- endif -%}"
+      "<|im_end|>\n"
+      "{%- endfor -%}"
+      "{%- if add_generation_prompt -%}<|im_start|>assistant\n<|trig_plain|>{%- endif -%}";
+  ChatTemplateMetadata p2_meta;
+  p2_meta.source_name = "compact_p2_template";
+  p2_meta.eos_token = "<|im_end|>";
+  p2_meta.eos_token_ids = assets.eos_ids;
+  p2_meta.max_position_embeddings = 32768;
+  auto p2_tmpl = std::make_shared<ChatTemplate>(
+      ChatTemplate::from_source(p2_tmpl_src, p2_meta.source_name, p2_meta));
+
+  auto backend = std::make_shared<RecordingServeBackend>();
+  auto host = std::make_shared<MultiModelHost>(8ULL << 30);
+  host->add_model(ModelInstance{
+      .id = "compact-p2-model",
+      .provider_id = "io.test.recording",
+      .backend_mode = "inproc",
+      .router = std::make_shared<EngineRouter>(backend, assets.eos_ids),
+      .tokenizer = assets.tokenizer,
+      .chat_template = p2_tmpl,
+      .max_context = 32768,
+      .max_concurrency = 4,
+  });
+
+  ServeConfig config;
+  config.host = "127.0.0.1";
+  config.port = 0;
+  config.model_id = "compact-p2-model";
+  config.max_concurrency = 4;
+  config.max_context = 32768;
+
+  ServeHttpServer server(config, host);
+  const int port = server.bind();
+  check(port > 0, "compaction P2 E2E server bind failed");
+  std::thread server_thread([&] { server.listen_after_bind(); });
+  const auto cleanup = [&] {
+    server.stop();
+    if (server_thread.joinable()) server_thread.join();
+    host->stop_all();
+  };
+
+  auto parse_sse_json_events = [](const std::string &sse) {
+    std::vector<Json> out;
+    std::istringstream iss(sse);
+    std::string line;
+    while (std::getline(iss, line)) {
+      if (!line.starts_with("data: ")) continue;
+      const std::string payload = line.substr(6);
+      if (payload == "[DONE]" || payload == "[DONE]\r" ||
+          !payload.starts_with("{")) {
+        continue;
+      }
+      out.push_back(Json::parse(payload));
+    }
+    return out;
+  };
+
+  try {
+    httplib::Client client("127.0.0.1", port);
+    client.set_read_timeout(15, 0);
+
+    // 1) Capability discovery reports context_management: true
+    {
+      auto rm = client.Get("/v1/models");
+      check(rm && rm->status == 200, "GET /v1/models failed in P2 E2E");
+      const Json mj = Json::parse(rm->body);
+      bool ok = false;
+      for (const auto &entry : mj.at("data")) {
+        if (entry.value("id", "") == "compact-p2-model") {
+          ok = entry.at("capabilities").value("context_management", false);
+        }
+      }
+      check(ok, "capabilities.context_management must be true on /v1/models");
+    }
+
+    // 2) Anthropic deterministic clear_tool_uses_20250919 + clear_thinking_20251015
+    {
+      const Json req = {
+          {"model", "compact-p2-model"},
+          {"max_tokens", 16},
+          {"context_management",
+           {{"edits",
+             Json::array({
+                 {{"type", "clear_tool_uses_20250919"},
+                  {"trigger", {{"type", "tool_uses"}, {"value", 2}}},
+                  {"keep", {{"type", "tool_uses"}, {"value", 1}}},
+                  {"exclude_tools", Json::array({"tool_keep"})},
+                  {"clear_tool_inputs", true}},
+                 {{"type", "clear_thinking_20251015"},
+                  {"keep", {{"type", "thinking_turns"}, {"value", 1}}}},
+             })}}},
+          {"tools",
+           Json::array({
+               {{"name", "tool_a"}, {"input_schema", {{"type", "object"}}}},
+               {{"name", "tool_keep"}, {"input_schema", {{"type", "object"}}}},
+               {{"name", "tool_b"}, {"input_schema", {{"type", "object"}}}},
+           })},
+          {"messages",
+           Json::array({
+               {{"role", "user"}, {"content", "run tools"}},
+               {{"role", "assistant"},
+                {"content",
+                 Json::array({
+                     {{"type", "thinking"},
+                      {"thinking", "OLD_THINK_TO_CLEAR_1"},
+                      {"signature", "s1"}},
+                     {{"type", "tool_use"},
+                      {"id", "tu_1"},
+                      {"name", "tool_a"},
+                      {"input", {{"secret", "OLD_TOOL_A_INPUT"}}}},
+                     {{"type", "tool_use"},
+                      {"id", "tu_2"},
+                      {"name", "tool_keep"},
+                      {"input", {{"k", "KEEP_ARG"}}}},
+                 })}},
+               {{"role", "user"},
+                {"content",
+                 Json::array({
+                     {{"type", "tool_result"},
+                      {"tool_use_id", "tu_1"},
+                      {"content", "OLD_TOOL_A_RESULT"}},
+                     {{"type", "tool_result"},
+                      {"tool_use_id", "tu_2"},
+                      {"content", "EXCLUDED_TOOL_KEEP_RESULT"}},
+                 })}},
+               {{"role", "assistant"},
+                {"content",
+                 Json::array({
+                     {{"type", "thinking"},
+                      {"thinking", "LATEST_THINK_KEPT"},
+                      {"signature", "s2"}},
+                     {{"type", "tool_use"},
+                      {"id", "tu_3"},
+                      {"name", "tool_b"},
+                      {"input", {{"b", "LAST_ARG"}}}},
+                 })}},
+               {{"role", "user"},
+                {"content",
+                 Json::array({
+                     {{"type", "tool_result"},
+                      {"tool_use_id", "tu_3"},
+                      {"content", "LATEST_TOOL_B_RESULT"}},
+                 })}},
+           })},
+      };
+      auto r = client.Post("/v1/messages", req.dump(), "application/json");
+      check(r && r->status == 200,
+            "Anthropic clear_tool_uses + clear_thinking failed: " +
+                (r ? std::to_string(r->status) + " " + r->body : "null"));
+      const std::string prompt =
+          assets.tokenizer->decode(backend->recorded().back().prompt_tokens);
+      check(prompt.find("OLD_TOOL_A_RESULT") == std::string::npos &&
+                prompt.find("OLD_TOOL_A_INPUT") == std::string::npos &&
+                prompt.find("[Tool result cleared by context_management]") !=
+                    std::string::npos &&
+                prompt.find("EXCLUDED_TOOL_KEEP_RESULT") != std::string::npos &&
+                prompt.find("LATEST_TOOL_B_RESULT") != std::string::npos &&
+                prompt.find("OLD_THINK_TO_CLEAR_1") == std::string::npos &&
+                prompt.find("LATEST_THINK_KEPT") != std::string::npos,
+            "deterministic context_management edits mismatch in prompt: " +
+                prompt);
+    }
+
+    // 3) Anthropic compact_20260112 with pause_after_compaction: true (sync + SSE)
+    {
+      backend->set_out_tokens(assets.tokenizer->encode(
+          "<think>COT_P2</think>\nSUMMARY_P2_PAUSED"));
+      const Json req_sync = {
+          {"model", "compact-p2-model"},
+          {"max_tokens", 32},
+          {"context_management",
+           {{"edits",
+             Json::array({{{"type", "compact_20260112"},
+                           {"trigger", {{"type", "input_tokens"}, {"value", 10}}},
+                           {"pause_after_compaction", true}}})}}},
+          {"messages",
+           Json::array({
+               {{"role", "user"}, {"content", "Build module A"}},
+               {{"role", "assistant"}, {"content", "Done module A"}},
+               {{"role", "user"}, {"content", "Now build module B"}},
+           })},
+      };
+      auto r_sync =
+          client.Post("/v1/messages", req_sync.dump(), "application/json");
+      check(r_sync && r_sync->status == 200,
+            "Anthropic paused compaction sync failed: " +
+                (r_sync ? std::to_string(r_sync->status) + " " + r_sync->body
+                        : "null"));
+      const Json js = Json::parse(r_sync->body);
+      check(js.value("stop_reason", "") == "compaction" &&
+                js.at("content").size() == 1U &&
+                js.at("content")[0].value("type", "") == "compaction" &&
+                js.at("content")[0].value("content", "") == "SUMMARY_P2_PAUSED",
+            "unexpected Anthropic paused compaction JSON: " + r_sync->body);
+
+      Json req_sse = req_sync;
+      req_sse["stream"] = true;
+      std::string sse_buf;
+      httplib::Request sreq;
+      sreq.method = "POST";
+      sreq.path = "/v1/messages";
+      sreq.set_header("Content-Type", "application/json");
+      sreq.body = req_sse.dump();
+      sreq.content_receiver = [&](const char *data, std::size_t len,
+                                  std::uint64_t, std::uint64_t) {
+        sse_buf.append(data, len);
+        return true;
+      };
+      httplib::Response sres;
+      httplib::Error serr = httplib::Error::Success;
+      check(client.send(sreq, sres, serr) && sres.status == 200,
+            "Anthropic paused compaction SSE failed");
+      const auto evs = parse_sse_json_events(sse_buf);
+      check(evs.size() == 6U &&
+                evs[0].value("type", "") == "message_start" &&
+                evs[1].at("content_block").value("type", "") == "compaction" &&
+                evs[2].at("delta").value("type", "") == "compaction_delta" &&
+                evs[2].at("delta").value("content", "") == "SUMMARY_P2_PAUSED" &&
+                evs[4].at("delta").value("stop_reason", "") == "compaction" &&
+                evs[5].value("type", "") == "message_stop",
+            "unexpected Anthropic paused compaction SSE events: " + sse_buf);
+    }
+
+    // 4) Anthropic compact_20260112 with pause_after_compaction: false (sync + SSE)
+    {
+      backend->set_out_tokens(assets.tokenizer->encode(
+          "<think>COT_P2_CONT</think>\nSUMMARY_AND_REPLY_P2"));
+      const Json req_cont = {
+          {"model", "compact-p2-model"},
+          {"max_tokens", 32},
+          {"context_management",
+           {{"edits",
+             Json::array({{{"type", "compact_20260112"},
+                           {"trigger", {{"type", "input_tokens"}, {"value", 10}}},
+                           {"pause_after_compaction", false}}})}}},
+          {"messages",
+           Json::array({
+               {{"role", "user"}, {"content", "Earlier turn 1"}},
+               {{"role", "assistant"}, {"content", "Earlier reply 1"}},
+               {{"role", "user"}, {"content", "LATEST_ANTH_USER_ASK"}},
+           })},
+      };
+      auto r_sync =
+          client.Post("/v1/messages", req_cont.dump(), "application/json");
+      check(r_sync && r_sync->status == 200,
+            "Anthropic auto-continue compaction sync failed: " +
+                (r_sync ? std::to_string(r_sync->status) + " " + r_sync->body
+                        : "null"));
+      const Json jc = Json::parse(r_sync->body);
+      check(jc.at("content").size() >= 2U &&
+                jc.at("content")[0].value("type", "") == "compaction" &&
+                jc.at("content")[0].value("content", "") ==
+                    "SUMMARY_AND_REPLY_P2" &&
+                jc.at("content").back().value("type", "") == "text",
+            "Anthropic auto-continue JSON must prepend compaction block before text: " +
+                r_sync->body);
+      const std::string main_prompt =
+          assets.tokenizer->decode(backend->recorded().back().prompt_tokens);
+      check(main_prompt.find("[Compacted context]") != std::string::npos &&
+                main_prompt.find("SUMMARY_AND_REPLY_P2") != std::string::npos &&
+                main_prompt.find("LATEST_ANTH_USER_ASK") != std::string::npos,
+            "Anthropic auto-continue main turn prompt missing compacted context: " +
+                main_prompt);
+
+      Json req_sse = req_cont;
+      req_sse["stream"] = true;
+      std::string sse_buf;
+      httplib::Request sreq;
+      sreq.method = "POST";
+      sreq.path = "/v1/messages";
+      sreq.set_header("Content-Type", "application/json");
+      sreq.body = req_sse.dump();
+      sreq.content_receiver = [&](const char *data, std::size_t len,
+                                  std::uint64_t, std::uint64_t) {
+        sse_buf.append(data, len);
+        return true;
+      };
+      httplib::Response sres;
+      httplib::Error serr = httplib::Error::Success;
+      check(client.send(sreq, sres, serr) && sres.status == 200,
+            "Anthropic auto-continue compaction SSE failed");
+      const auto evs = parse_sse_json_events(sse_buf);
+      bool saw_cmp_idx0 = false;
+      bool saw_downstream_idx1 = false;
+      bool saw_stop = false;
+      for (const auto &ev : evs) {
+        const std::string t = ev.value("type", "");
+        if (t == "content_block_start" && ev.value("index", -1) == 0 &&
+            ev.at("content_block").value("type", "") == "compaction") {
+          saw_cmp_idx0 = true;
+        } else if (t == "content_block_start" && ev.value("index", -1) >= 1) {
+          saw_downstream_idx1 = true;
+        } else if (t == "message_stop") {
+          saw_stop = true;
+        }
+      }
+      check(saw_cmp_idx0 && saw_downstream_idx1 && saw_stop,
+            "Anthropic auto-continue SSE must emit compaction@0 and shift downstream blocks to index>=1: " +
+                sse_buf);
+    }
+
+    // 5) OpenAI /v1/responses in-band context_management (below threshold no-op, sync, SSE)
+    {
+      backend->set_out_tokens(assets.tokenizer->encode("RESP_INBAND_SUMMARY_77"));
+      const Json req_noop = {
+          {"model", "compact-p2-model"},
+          {"store", false},
+          {"max_output_tokens", 16},
+          {"context_management",
+           Json::array({{{"type", "compaction"}, {"compact_threshold", 999999}}})},
+          {"input", "hello"},
+      };
+      auto r_noop =
+          client.Post("/v1/responses", req_noop.dump(), "application/json");
+      check(r_noop && r_noop->status == 200,
+            "Responses below-threshold context_management failed");
+      const Json j_noop = Json::parse(r_noop->body);
+      for (const auto &item : j_noop.at("output")) {
+        check(item.value("type", "") != "compaction",
+              "below-threshold context_management must not emit compaction item");
+      }
+
+      const Json req_trig = {
+          {"model", "compact-p2-model"},
+          {"store", false},
+          {"max_output_tokens", 16},
+          {"context_management",
+           Json::array({{{"type", "compaction"}, {"compact_threshold", 10}}})},
+          {"input",
+           Json::array({
+               {{"role", "user"}, {"content", "Prior task step 1"}},
+               {{"role", "assistant"}, {"content", "Done step 1"}},
+               {{"role", "user"}, {"content", "LATEST_RESP_USER_ASK"}},
+           })},
+      };
+      auto r_sync =
+          client.Post("/v1/responses", req_trig.dump(), "application/json");
+      check(r_sync && r_sync->status == 200,
+            "Responses in-band compaction sync failed: " +
+                (r_sync ? std::to_string(r_sync->status) + " " + r_sync->body
+                        : "null"));
+      const Json js = Json::parse(r_sync->body);
+      check(js.at("output").size() >= 2U &&
+                js.at("output")[0].value("type", "") == "compaction" &&
+                js.at("output")[0]
+                    .value("encrypted_content", "")
+                    .starts_with("miv-compact-v1.") &&
+                js.at("output")[1].value("type", "") == "message",
+            "Responses in-band sync must prepend compaction item before message: " +
+                r_sync->body);
+
+      Json req_sse = req_trig;
+      req_sse["stream"] = true;
+      std::string sse_buf;
+      httplib::Request sreq;
+      sreq.method = "POST";
+      sreq.path = "/v1/responses";
+      sreq.set_header("Content-Type", "application/json");
+      sreq.body = req_sse.dump();
+      sreq.content_receiver = [&](const char *data, std::size_t len,
+                                  std::uint64_t, std::uint64_t) {
+        sse_buf.append(data, len);
+        return true;
+      };
+      httplib::Response sres;
+      httplib::Error serr = httplib::Error::Success;
+      check(client.send(sreq, sres, serr) && sres.status == 200,
+            "Responses in-band compaction SSE failed");
+      const auto evs = parse_sse_json_events(sse_buf);
+      bool saw_cmp_out0 = false;
+      bool saw_msg_out1 = false;
+      bool saw_completed_cmp0 = false;
+      std::int64_t prev_seq = -1;
+      for (const auto &ev : evs) {
+        const auto seq = ev.at("sequence_number").get<std::int64_t>();
+        check(seq > prev_seq,
+              "Responses in-band SSE sequence_number must be strictly increasing: " +
+                  sse_buf);
+        prev_seq = seq;
+        const std::string t = ev.value("type", "");
+        if (t == "response.output_item.added" &&
+            ev.value("output_index", -1) == 0 &&
+            ev.at("item").value("type", "") == "compaction") {
+          saw_cmp_out0 = true;
+        } else if (t == "response.output_item.added" &&
+                   ev.value("output_index", -1) >= 1) {
+          saw_msg_out1 = true;
+        } else if (t == "response.completed") {
+          const auto &out = ev.at("response").at("output");
+          saw_completed_cmp0 = !out.empty() &&
+                               out[0].value("type", "") == "compaction";
+        }
+      }
+      check(saw_cmp_out0 && saw_msg_out1 && saw_completed_cmp0,
+            "Responses in-band SSE must emit compaction@0, shift msg to >=1, and include compaction@0 in completed: " +
+                sse_buf);
+    }
+  } catch (...) {
+    cleanup();
+    throw;
+  }
+  cleanup();
+}
+
 void test_rolling_prefix_cache_default_budget_resolution() {
   auto parse_args = [](std::vector<std::string> args) {
     std::vector<char *> argv;
@@ -12976,6 +14709,64 @@ kvmem_disk_gb = 192.0
       check(clr_vis.has_value() && clr_vis->status == 200 && pre_entries == 0ULL &&
                 Json::parse(clr_vis->body).at("vision_evicted_entries").get<std::uint64_t>() == 2ULL,
             "cp scope=vision must clear vision_preprocess_cache");
+
+      // E) Slot telemetry fields on /health, /v1/models, POST /v1/models/{id}/slots,
+      //    and shrink_idle_slots flag on POST /v1/cache/clear
+      check(hj.contains("models") && hj.at("models").is_array() && !hj.at("models").empty(),
+            "/health models missing for slot telemetry check");
+      const auto &hm0 = hj.at("models").at(0);
+      const std::string mid = hm0.at("id").get<std::string>();
+      check(hm0.contains("configured_max_concurrency") &&
+                hm0.contains("ready_slots") &&
+                hm0.contains("building_slots") &&
+                hm0.contains("slot_memory_capped") &&
+                hm0.contains("slot_shortfall_bytes") &&
+                hm0.contains("top_external_processes"),
+            "/health model missing streaming slot telemetry fields: " + hm0.dump());
+
+      const auto m_res = cp.handle_route(MivControlRequest{.method = "GET", .path = "/v1/models"});
+      check(m_res.has_value() && m_res->status == 200, "cp /v1/models failed");
+      const Json mj = Json::parse(m_res->body);
+      check(mj.contains("data") && mj.at("data").is_array() && !mj.at("data").empty() &&
+                mj.at("data").at(0).contains("ready_slots") &&
+                mj.at("data").at(0).contains("configured_max_concurrency"),
+            "/v1/models missing slot telemetry fields: " + m_res->body);
+
+      const auto s_bad = cp.handle_route(MivControlRequest{
+          .method = "POST",
+          .path = "/v1/models/" + mid + "/slots",
+          .body = R"({"action":"bogus"})"});
+      check(s_bad.has_value() && s_bad->status == 400,
+            "POST /v1/models/{id}/slots invalid action must return 400");
+
+      const auto s_shrink = cp.handle_route(MivControlRequest{
+          .method = "POST",
+          .path = "/v1/models/" + mid + "/slots",
+          .body = R"({"action":"shrink_idle"})"});
+      check(s_shrink.has_value() && s_shrink->status == 200 &&
+                Json::parse(s_shrink->body).contains("ready_slots") &&
+                Json::parse(s_shrink->body).contains("slots_changed"),
+            "POST /v1/models/{id}/slots shrink_idle failed");
+
+      const auto s_expand = cp.handle_route(MivControlRequest{
+          .method = "POST",
+          .path = "/v1/models/" + mid + "/slots",
+          .body = R"({"action":"expand","target_slots":4})"});
+      check(s_expand.has_value() && s_expand->status == 200 &&
+                Json::parse(s_expand->body).contains("memory_capped") &&
+                Json::parse(s_expand->body).contains("top_external_processes"),
+            "POST /v1/models/{id}/slots expand failed");
+
+      const auto clr_slots = cp.handle_route(MivControlRequest{
+          .method = "POST",
+          .path = "/v1/cache/clear",
+          .body = R"({"scope":"hot","shrink_idle_slots":true})"});
+      check(clr_slots.has_value() && clr_slots->status == 200,
+            "POST /v1/cache/clear shrink_idle_slots failed");
+      const Json jcs = Json::parse(clr_slots->body);
+      check(jcs.contains("slots_shrunk") && jcs.contains("slots_freed_bytes") &&
+                jcs.at("shrink_idle_slots").get<bool>(),
+            "POST /v1/cache/clear shrink_idle_slots missing fields: " + clr_slots->body);
     }
 
     // C) memory_guard_loop invokes uma_arbiter->reclaim_warm on Soft/Hard pressure even for active models
@@ -13418,6 +15209,21 @@ int main(int argc, char **argv) {
                  "(32768 default max_output_tokens, instructions injection, "
                  "lenient tool_choice/history & best_effort JSON schema fallback)\n";
 
+    test_compaction_p0_e2e();
+    std::cout << "[serve_e2e] PASS: Context compaction P0 (over-context "
+                 "count_tokens/input_tokens, miv-compact-v1 & Anthropic "
+                 "compaction replay/truncation, Claude/dsh snippets & detect)\n";
+
+    test_compaction_p1_responses_compact_e2e();
+    std::cout << "[serve_e2e] PASS: Context compaction P1 (/v1/responses/compact "
+                 "<think> strip, replay, 2nd-gen, previous_response_id, "
+                 "over-context anti-deadlock & non-preemptive concurrency)\n";
+
+    test_compaction_p2_context_management_e2e();
+    std::cout << "[serve_e2e] PASS: Context compaction P2 (Anthropic "
+                 "clear_tool_uses/clear_thinking/compact_20260112 pause+cont "
+                 "sync+SSE & Responses in-band context_management)\n";
+
     const std::filesystem::path opt_mock_bin =
         (argc > 2 && std::string_view(argv[2]).size() > 0)
             ? std::filesystem::path(argv[2])
@@ -13477,6 +15283,143 @@ int main(int argc, char **argv) {
     std::cout << "[serve_e2e] PASS: L1 elastic config, /health hot_cache telemetry, "
                  "separate hot/cold clear & active UMA warm reclaim\n";
 
+    {
+      const std::filesystem::path serve_bin =
+          std::filesystem::path(argv[0]).parent_path() / "ninfer-metal-serve";
+      if (std::filesystem::is_regular_file(serve_bin)) {
+        const std::filesystem::path missing_dir =
+            std::filesystem::temp_directory_path() /
+            "miv_nonexistent_startup_model_e2e";
+        std::error_code ec;
+        std::filesystem::remove_all(missing_dir, ec);
+        const std::filesystem::path log_file =
+            std::filesystem::temp_directory_path() /
+            "miv_startup_missing_model_e2e.log";
+        std::filesystem::remove(log_file, ec);
+
+        // Pick an ephemeral free localhost port.
+        int probe_fd = ::socket(AF_INET, SOCK_STREAM, 0);
+        check(probe_fd >= 0, "startup resilience: socket() failed");
+        sockaddr_in addr{};
+        addr.sin_family = AF_INET;
+        addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+        addr.sin_port = 0;
+        check(::bind(probe_fd, reinterpret_cast<sockaddr *>(&addr),
+                     sizeof(addr)) == 0,
+              "startup resilience: bind(0) failed");
+        socklen_t addr_len = sizeof(addr);
+        check(::getsockname(probe_fd, reinterpret_cast<sockaddr *>(&addr),
+                            &addr_len) == 0,
+              "startup resilience: getsockname() failed");
+        const int free_port = ntohs(addr.sin_port);
+        ::close(probe_fd);
+
+#ifdef __APPLE__
+        char **spawn_env = *_NSGetEnviron();
+#else
+        char **spawn_env = environ;
+#endif
+        // 1) With --allow-empty: server must warn, emit failed LOAD_PROGRESS, and still serve /health.
+        {
+          const std::string bin_s = serve_bin.string();
+          const std::string missing_s = missing_dir.string();
+          const std::string port_s = std::to_string(free_port);
+          std::vector<std::string> args = {
+              bin_s, "--no-default-config", "--allow-empty",
+              "--explicit-providers-only", "--model-dir", missing_s,
+              "--host", "127.0.0.1", "--port", port_s};
+          std::vector<char *> cargv;
+          for (auto &a : args) cargv.push_back(a.data());
+          cargv.push_back(nullptr);
+
+          posix_spawn_file_actions_t fa;
+          ::posix_spawn_file_actions_init(&fa);
+          ::posix_spawn_file_actions_addopen(
+              &fa, STDERR_FILENO, log_file.c_str(),
+              O_WRONLY | O_CREAT | O_TRUNC, 0600);
+          ::posix_spawn_file_actions_addopen(
+              &fa, STDOUT_FILENO, "/dev/null", O_WRONLY, 0600);
+          pid_t pid = -1;
+          const int sp_rc = ::posix_spawn(&pid, bin_s.c_str(), &fa, nullptr,
+                                          cargv.data(), spawn_env);
+          ::posix_spawn_file_actions_destroy(&fa);
+          check(sp_rc == 0 && pid > 0,
+                "startup resilience: posix_spawn(--allow-empty) failed");
+
+          bool healthy = false;
+          httplib::Client hc("127.0.0.1", free_port);
+          hc.set_connection_timeout(1, 0);
+          hc.set_read_timeout(2, 0);
+          for (int i = 0; i < 60; ++i) {
+            int st = 0;
+            if (::waitpid(pid, &st, WNOHANG) == pid) {
+              break;
+            }
+            if (auto res = hc.Get("/health"); res && res->status == 200) {
+              const auto body = nlohmann::json::parse(res->body);
+              check(body.value("status", "") == "ok",
+                    "startup resilience: /health status must be ok");
+              check(body.contains("models") && body["models"].is_array() &&
+                        body["models"].empty(),
+                    "startup resilience: /health models must be empty");
+              healthy = true;
+              break;
+            }
+            std::this_thread::sleep_for(std::chrono::milliseconds(100));
+          }
+          ::kill(pid, SIGTERM);
+          int status = 0;
+          ::waitpid(pid, &status, 0);
+          check(healthy,
+                "startup resilience: --allow-empty must stay alive and serve /health when startup model dir is missing");
+
+          std::ifstream ifs(log_file);
+          std::ostringstream oss;
+          oss << ifs.rdbuf();
+          const std::string log_text = oss.str();
+          check(log_text.find("WARNING: skipping startup model") !=
+                    std::string::npos,
+                "startup resilience: stderr must log WARNING: skipping startup model");
+          check(log_text.find("LOAD_PROGRESS") != std::string::npos &&
+                    log_text.find("\"state\":\"failed\"") != std::string::npos,
+                "startup resilience: stderr must emit failed LOAD_PROGRESS");
+        }
+
+        // 2) Without --allow-empty: server must still fail non-zero on missing model dir.
+        {
+          const std::string bin_s = serve_bin.string();
+          const std::string missing_s = missing_dir.string();
+          std::vector<std::string> args = {
+              bin_s, "--no-default-config", "--explicit-providers-only",
+              "--model-dir", missing_s, "--host", "127.0.0.1",
+              "--port", std::to_string(free_port)};
+          std::vector<char *> cargv;
+          for (auto &a : args) cargv.push_back(a.data());
+          cargv.push_back(nullptr);
+
+          posix_spawn_file_actions_t fa;
+          ::posix_spawn_file_actions_init(&fa);
+          ::posix_spawn_file_actions_addopen(
+              &fa, STDERR_FILENO, "/dev/null", O_WRONLY, 0600);
+          ::posix_spawn_file_actions_addopen(
+              &fa, STDOUT_FILENO, "/dev/null", O_WRONLY, 0600);
+          pid_t pid = -1;
+          const int sp_rc = ::posix_spawn(&pid, bin_s.c_str(), &fa, nullptr,
+                                          cargv.data(), spawn_env);
+          ::posix_spawn_file_actions_destroy(&fa);
+          check(sp_rc == 0 && pid > 0,
+                "startup resilience: posix_spawn(strict) failed");
+          int status = 0;
+          ::waitpid(pid, &status, 0);
+          check(!WIFEXITED(status) || WEXITSTATUS(status) != 0,
+                "startup resilience: strict mode without --allow-empty must exit non-zero");
+        }
+        std::filesystem::remove(log_file, ec);
+        std::cout << "[serve_e2e] PASS: Startup missing-model resilience "
+                     "(--allow-empty warns & serves /health, strict mode fails)\n";
+      }
+    }
+
     if (argc > 2 && std::string_view(argv[2]).size() > 0) {
       const std::filesystem::path mock_bin(argv[2]);
       test_multi_microkernel_parallel_e2e(mock_bin);
@@ -13502,6 +15445,7 @@ int main(int argc, char **argv) {
                    "sun_path bounds\n";
     }
 
+    test_stage6b_bpe_segment_cache(models_root);
     test_real_local_qwen_models(models_root);
 
     std::cout << "[serve_e2e] ALL TESTS PASSED!\n";

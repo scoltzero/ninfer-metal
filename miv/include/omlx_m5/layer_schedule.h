@@ -79,7 +79,8 @@ private:
   friend QwenLayerCatalog build_qwen_layer_catalog(const ArtifactModel &,
                                                    const QwenModelConfig &,
                                                    std::uint32_t,
-                                                   std::uint32_t);
+                                                   std::uint32_t,
+                                                   const ArtifactModel *);
   std::vector<QwenLayerSchedule> layers_;
   std::vector<LayerStageRecord> global_stages_;
   QwenLayerCatalogStats stats_;
@@ -89,6 +90,7 @@ private:
 // schedule is immutable and performs zero artifact lookups in the token loop.
 [[nodiscard]] QwenLayerCatalog build_qwen_layer_catalog(
     const ArtifactModel &artifact, const QwenModelConfig &config,
-    std::uint32_t max_context, std::uint32_t kv_page_tokens = 64);
+    std::uint32_t max_context, std::uint32_t kv_page_tokens = 64,
+    const ArtifactModel *engram_artifact = nullptr);
 
 } // namespace omlx::m5

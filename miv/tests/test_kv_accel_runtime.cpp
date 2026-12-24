@@ -816,7 +816,7 @@ void test_off_mode_zero_regression_and_adapter_binding(
   for (std::string_view kv_dtype : {"bf16", "affine4_g128"}) {
     // Pure Full-Attn: default options vs explicit kv_accel_mode = off
     QwenForward base_pure(ctx, pure.weights, pure.catalog, pure.config, kMaxCtx,
-                          metallibs, {}, false, true, false, std::nullopt,
+                          metallibs, {}, false, true, std::nullopt,
                           false, false, std::nullopt,
                           LinearNumericPolicy::Legacy,
                           SamplingContract::LegacyRejectionV1,
@@ -824,7 +824,7 @@ void test_off_mode_zero_regression_and_adapter_binding(
     QwenPrefillOptions explicit_off{};
     explicit_off.kv_accel_config.mode = KvAccelMode::off;
     QwenForward off_pure(ctx, pure.weights, pure.catalog, pure.config, kMaxCtx,
-                         metallibs, {}, false, true, false, std::nullopt, false,
+                         metallibs, {}, false, true, std::nullopt, false,
                          false, std::nullopt, LinearNumericPolicy::Legacy,
                          SamplingContract::LegacyRejectionV1,
                          AttentionNumericPolicy::Legacy, false, kv_dtype,
@@ -853,13 +853,13 @@ void test_off_mode_zero_regression_and_adapter_binding(
 
     // Hybrid GDN + Full-Attn: default vs explicit off
     QwenForward base_hyb(ctx, hybrid.weights, hybrid.catalog, hybrid.config,
-                         kMaxCtx, metallibs, {}, false, true, false,
+                         kMaxCtx, metallibs, {}, false, true,
                          std::nullopt, false, false, std::nullopt,
                          LinearNumericPolicy::Legacy,
                          SamplingContract::LegacyRejectionV1,
                          AttentionNumericPolicy::Legacy, false, kv_dtype);
     QwenForward off_hyb(ctx, hybrid.weights, hybrid.catalog, hybrid.config,
-                        kMaxCtx, metallibs, {}, false, true, false,
+                        kMaxCtx, metallibs, {}, false, true,
                         std::nullopt, false, false, std::nullopt,
                         LinearNumericPolicy::Legacy,
                         SamplingContract::LegacyRejectionV1,
@@ -885,7 +885,7 @@ void test_off_mode_zero_regression_and_adapter_binding(
 
     if (kv_dtype == "affine4_g128") {
       QwenForward secondary(ctx, hybrid.weights, hybrid.catalog, hybrid.config,
-                            kMaxCtx, metallibs, {}, false, true, false,
+                            kMaxCtx, metallibs, {}, false, true,
                             std::nullopt, false, false, std::nullopt,
                             LinearNumericPolicy::Legacy,
                             SamplingContract::LegacyRejectionV1,
@@ -967,7 +967,7 @@ void test_p1_actkv_lite_hybrid_and_pure_full_attn_gpu(
       opts.kv_accel_config.actkv_adaptive_budget = false;
 
       QwenForward fwd(ctx, mdl.weights, mdl.catalog, mdl.config, kMaxCtx,
-                      metallibs, {}, false, /*speculative=*/true, false,
+                      metallibs, {}, false, /*speculative=*/true,
                       std::nullopt, /*enable_attention_split=*/true, false,
                       std::nullopt, LinearNumericPolicy::Legacy,
                       SamplingContract::LegacyRejectionV1,
@@ -1103,7 +1103,7 @@ void test_mla_latent_paged_runtime_and_explicit_fallback(
   paged_opts.kv_accel_config.actkv_adaptive_budget = false;
 
   QwenForward mla_paged(ctx, mla.weights, mla.catalog, mla.config, kMaxCtx,
-                        metallibs, {}, false, false, false, std::nullopt, false,
+                        metallibs, {}, false, false, std::nullopt, false,
                         false, std::nullopt, LinearNumericPolicy::Legacy,
                         SamplingContract::LegacyRejectionV1,
                         AttentionNumericPolicy::Legacy, false, "bf16", nullptr,
@@ -1170,7 +1170,7 @@ void test_mla_latent_paged_runtime_and_explicit_fallback(
 
   // 3) Unsupported MLA subpath (`affine4_g128`) must report explicit inactive_reason & fallback to off!
   QwenForward mla_fallback(ctx, mla.weights, mla.catalog, mla.config, kMaxCtx,
-                           metallibs, {}, false, false, false, std::nullopt,
+                           metallibs, {}, false, false, std::nullopt,
                            false, false, std::nullopt,
                            LinearNumericPolicy::Legacy,
                            SamplingContract::LegacyRejectionV1,
@@ -1211,7 +1211,7 @@ void test_speculative_isolation_dflash2_and_mtp(
 
   const std::array<U32, 2> taps{0U, 1U};
   QwenForward target(ctx, hybrid.weights, hybrid.catalog, hybrid.config, kMaxCtx,
-                     metallibs, taps, false, /*speculative=*/true, false,
+                     metallibs, taps, false, /*speculative=*/true,
                      std::nullopt, false, false, std::nullopt,
                      LinearNumericPolicy::Legacy,
                      SamplingContract::LegacyRejectionV1,
@@ -1226,7 +1226,7 @@ void test_speculative_isolation_dflash2_and_mtp(
   MtpForward mtp(ctx, hybrid.weights, hybrid.config, kMaxCtx,
                  target.embedding_weight(), target.head_weight(),
                  target.final_norm_weight(), target.trunk_hidden_buffer(),
-                 target.normalization_weight_offset(), metallibs, false,
+                 target.normalization_weight_offset(), metallibs,
                  LinearNumericPolicy::Legacy,
                  SamplingContract::LegacyRejectionV1, "bf16", &hybrid.catalog,
                  &hybrid.weights, nullptr, nullptr, /*shared_kv_pages=*/32U);
@@ -1344,7 +1344,7 @@ void test_p2_kvmem_session_cold_offload_and_crc_degradation(
 
   // Give the pool enough spare physical pages for prefix-cache leasing.
   QwenForward fwd(ctx, hybrid.weights, hybrid.catalog, hybrid.config, kMaxCtx,
-                  metallibs, {}, false, /*speculative=*/true, false,
+                  metallibs, {}, false, /*speculative=*/true,
                   std::nullopt, false, false, std::nullopt,
                   LinearNumericPolicy::Legacy,
                   SamplingContract::LegacyRejectionV1,
@@ -1355,7 +1355,7 @@ void test_p2_kvmem_session_cold_offload_and_crc_degradation(
   MtpForward mtp(ctx, hybrid.weights, hybrid.config, kMaxCtx,
                  fwd.embedding_weight(), fwd.head_weight(),
                  fwd.final_norm_weight(), fwd.trunk_hidden_buffer(),
-                 fwd.normalization_weight_offset(), metallibs, false,
+                 fwd.normalization_weight_offset(), metallibs,
                  LinearNumericPolicy::Legacy,
                  SamplingContract::LegacyRejectionV1, "bf16", &hybrid.catalog,
                  &hybrid.weights, nullptr, nullptr, /*shared_kv_pages=*/32U);
@@ -1634,7 +1634,7 @@ void test_p2_kvmem_actkv_page_offload_and_semantic_recall(
     opts.kv_accel_nvme_ready = true;
 
     QwenForward fwd(ctx, hybrid.weights, hybrid.catalog, hybrid.config, kMaxCtx,
-                    metallibs, {}, false, true, false, std::nullopt, true,
+                    metallibs, {}, false, true, std::nullopt, true,
                     false, std::nullopt, LinearNumericPolicy::Legacy,
                     SamplingContract::LegacyRejectionV1,
                     AttentionNumericPolicy::Legacy, false, kv_dtype, nullptr,
@@ -1935,7 +1935,10 @@ void test_mseries_backendd_uds_spi_contract_and_passthrough(
           "options_schema.rope_scaling_mode options mismatch");
 
   // 2) Live UDS daemon: test all 4 modes + all 10 runtime stats + validation errors.
-  const auto sock_path = tmp_root / "kv_accel_spi.sock";
+  // Keep UDS path under /tmp so long $TMPDIR values do not exceed macOS 104-byte sun_path.
+  const std::filesystem::path sock_path =
+      std::filesystem::path("/tmp") /
+      ("miv_kv_spi_" + std::to_string(::getpid()) + ".sock");
   std::error_code ec;
   std::filesystem::remove(sock_path, ec);
 
@@ -2311,14 +2314,14 @@ void test_dynamic_yarn_tier_switching_cache_isolation_and_mtp_inheritance(
     dyn_opts.rope_scaling_config.original_max_position_embeddings = kOrigMax;
 
     QwenForward fwd_off(ctx, hybrid.weights, hybrid.catalog, hybrid.config,
-                        kMaxCtx, metallibs, {}, false, true, false,
+                        kMaxCtx, metallibs, {}, false, true,
                         std::nullopt, false, false, std::nullopt,
                         LinearNumericPolicy::Legacy,
                         SamplingContract::LegacyRejectionV1,
                         AttentionNumericPolicy::Legacy, false, kv_dtype,
                         nullptr, false, 0, nullptr, nullptr, off_opts);
     QwenForward fwd_dyn(ctx, hybrid.weights, hybrid.catalog, hybrid.config,
-                        kMaxCtx, metallibs, {}, false, true, false,
+                        kMaxCtx, metallibs, {}, false, true,
                         std::nullopt, false, false, std::nullopt,
                         LinearNumericPolicy::Legacy,
                         SamplingContract::LegacyRejectionV1,
@@ -2348,7 +2351,7 @@ void test_dynamic_yarn_tier_switching_cache_isolation_and_mtp_inheritance(
                        fwd_off.embedding_weight(), fwd_off.head_weight(),
                        fwd_off.final_norm_weight(),
                        fwd_off.trunk_hidden_buffer(),
-                       fwd_off.normalization_weight_offset(), metallibs, false,
+                       fwd_off.normalization_weight_offset(), metallibs,
                        LinearNumericPolicy::Legacy,
                        SamplingContract::LegacyRejectionV1, kv_dtype,
                        &hybrid.catalog, &hybrid.weights);
@@ -2356,7 +2359,7 @@ void test_dynamic_yarn_tier_switching_cache_isolation_and_mtp_inheritance(
                        fwd_dyn.embedding_weight(), fwd_dyn.head_weight(),
                        fwd_dyn.final_norm_weight(),
                        fwd_dyn.trunk_hidden_buffer(),
-                       fwd_dyn.normalization_weight_offset(), metallibs, false,
+                       fwd_dyn.normalization_weight_offset(), metallibs,
                        LinearNumericPolicy::Legacy,
                        SamplingContract::LegacyRejectionV1, kv_dtype,
                        &hybrid.catalog, &hybrid.weights, nullptr, nullptr, 0U,
@@ -2520,7 +2523,7 @@ void test_dflash2_extended_context_local_rope_reanchoring(
 
   const std::array<U32, 2> taps{0U, 1U};
   QwenForward target(ctx, hybrid.weights, hybrid.catalog, hybrid.config, kMaxCtx,
-                     metallibs, taps, false, /*speculative=*/true, false,
+                     metallibs, taps, false, /*speculative=*/true,
                      std::nullopt, false, false, std::nullopt,
                      LinearNumericPolicy::Legacy,
                      SamplingContract::LegacyRejectionV1,
@@ -2773,7 +2776,7 @@ void test_decoupled_kv_pool_streaming_prefill_eviction_and_nvme_recall(
     opts.allow_decoupled_kv_pool = true;
 
     QwenForward target(ctx, hybrid.weights, hybrid.catalog, hybrid.config,
-                       kMaxCtx, metallibs, {}, false, true, false, std::nullopt,
+                       kMaxCtx, metallibs, {}, false, true, std::nullopt,
                        false, false, std::nullopt, LinearNumericPolicy::Legacy,
                        SamplingContract::LegacyRejectionV1,
                        AttentionNumericPolicy::Legacy, false, kv_dtype, nullptr,
@@ -2786,7 +2789,7 @@ void test_decoupled_kv_pool_streaming_prefill_eviction_and_nvme_recall(
     MtpForward mtp(ctx, hybrid.weights, hybrid.config, kMaxCtx,
                    target.embedding_weight(), target.head_weight(),
                    target.final_norm_weight(), target.trunk_hidden_buffer(),
-                   target.normalization_weight_offset(), metallibs, false,
+                   target.normalization_weight_offset(), metallibs,
                    LinearNumericPolicy::Legacy,
                    SamplingContract::LegacyRejectionV1, kv_dtype,
                    &hybrid.catalog, &hybrid.weights, nullptr, nullptr,
@@ -2952,7 +2955,7 @@ void test_stage2_uma_arbiter_pressure_l1_to_l2_and_head_dim64_gpu_summaries(
     pf.kv_accel_config.actkv_reserve_tokens = 64U;
     pf.kv_accel_config.actkv_sink_pages = 1U;
     QwenForward fwd(ctx, hd64_model.weights, hd64_model.catalog,
-                    hd64_model.config, 512U, metallibs, {}, false, true, false,
+                    hd64_model.config, 512U, metallibs, {}, false, true,
                     std::nullopt, false, false, std::nullopt,
                     LinearNumericPolicy::Legacy,
                     SamplingContract::LegacyRejectionV1,

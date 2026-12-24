@@ -3,6 +3,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <filesystem>
+#include <functional>
 #include <memory>
 #include <optional>
 #include <span>
@@ -23,6 +24,7 @@ struct MetalCapabilities {
   bool metal4_nax_runtime = false;
   std::string nax_capability_source = "unverified";
   MetalCapabilityProfile profile;
+  DeviceCapability device;
 };
 
 struct GpuTiming {
@@ -188,6 +190,9 @@ struct MetalSubmission {
   GpuTiming timing;
   std::uint64_t shared_event_value = 0;
   std::uint64_t dispatch_count = 0;
+  // Optional per-profile GPU durations (ms) populated when replay_icb_batch*
+  // is called with capture_profile_timings=true on Metal 4.
+  std::vector<double> profile_gpu_ms;
 };
 
 // In-flight asynchronous command-buffer submission handle for 2-deep pure-AR
@@ -261,12 +266,17 @@ public:
   ~MetalBuffer();
 
   [[nodiscard]] std::uint64_t size() const;
+  [[nodiscard]] bool is_released() const noexcept;
+  std::uint64_t release_backing() noexcept;
+  void restore_backing(std::uint64_t override_bytes = 0);
   [[nodiscard]] std::uint64_t gpu_address() const;
   [[nodiscard]] void *native_mtl_buffer() const noexcept;
   [[nodiscard]] std::vector<std::byte> read(std::uint64_t offset = 0,
                                             std::uint64_t length = 0) const;
   [[nodiscard]] std::span<const std::byte> view(std::uint64_t offset = 0,
                                                 std::uint64_t length = 0) const;
+  [[nodiscard]] std::span<std::byte> mutable_view(std::uint64_t offset = 0,
+                                                  std::uint64_t length = 0);
   void write(std::span<const std::byte> data, std::uint64_t offset = 0);
   void zero();
 
@@ -286,6 +296,19 @@ struct MetalBufferBinding {
   std::uint64_t offset = 0;
 };
 
+struct MetalIcbSubrange {
+  std::uint32_t location = 0;
+  std::uint32_t length = 0;
+};
+
+struct MetalBufferCopy {
+  const MetalBuffer *source = nullptr;
+  std::uint64_t source_offset = 0;
+  const MetalBuffer *destination = nullptr;
+  std::uint64_t destination_offset = 0;
+  std::uint64_t bytes = 0;
+};
+
 class MetalParameterTable final {
 public:
   MetalParameterTable();
@@ -303,6 +326,7 @@ public:
   [[nodiscard]] std::uint64_t field_count() const;
   void write(std::string_view field, std::span<const std::byte> data);
   [[nodiscard]] std::vector<std::byte> read(std::string_view field) const;
+  [[nodiscard]] const MetalBuffer &backing_buffer() const;
 
 private:
   class Impl;
@@ -421,6 +445,7 @@ private:
 
 class MetalContext final {
 public:
+  static void validate_supported_device();
   static MetalContext create();
   static MetalContext create(std::optional<bool> nax_runtime_override);
   static MetalContext create(MetalContextOptions options);
@@ -432,6 +457,7 @@ public:
   ~MetalContext();
 
   [[nodiscard]] const MetalCapabilities &capabilities() const;
+  [[nodiscard]] const DeviceCapability &device_capability() const;
   [[nodiscard]] std::uint64_t current_allocated_bytes() const;
   [[nodiscard]] std::uint64_t context_allocated_bytes() const noexcept;
   // Test-only ownership probe; does not retain the registry or expose data.
@@ -470,6 +496,11 @@ public:
   // dependencies between adjacent plans are preserved by encoder order.
   [[nodiscard]] MetalSubmission
   execute_batch(std::span<const MetalCommandInvocation> invocations) const;
+  // Executes a contiguous dispatch subrange [location, location + length) of a
+  // single command plan synchronously without requiring an ICB.
+  [[nodiscard]] MetalSubmission
+  execute_plan_range(const MetalCommandInvocation &invocation,
+                     std::uint32_t location, std::uint32_t length) const;
   // Asynchronous variant of execute_batch on the same primary queue.
   // Caller must synchronize via wait_submission() before reading outputs on CPU
   // or mutating shared parameter tables.
@@ -487,13 +518,34 @@ public:
   [[nodiscard]] MetalSubmission
   replay_icb_range(MetalIcbProfile &profile, std::uint32_t location,
                    std::uint32_t length) const;
+  // Executes multiple subranges of one ICB inside a single Metal 4 command
+  // buffer with per-subrange hardware timestamp boundaries (Stage 9-3 diag).
+  [[nodiscard]] MetalSubmission
+  replay_icb_subranges_timed(MetalIcbProfile &profile,
+                             std::span<const MetalIcbSubrange> ranges) const;
   [[nodiscard]] MetalPendingSubmission
   replay_icb_async(MetalIcbProfile &profile,
                    std::string_view range_key = "full") const;
+  [[nodiscard]] MetalPendingSubmission
+  replay_icb_batch_async(std::span<MetalIcbProfile *const> profiles,
+                         bool capture_profile_timings = false) const;
   [[nodiscard]] MetalSubmission
   wait_submission(MetalPendingSubmission &&pending) const;
   [[nodiscard]] MetalSubmission
-  replay_icb_batch(std::span<MetalIcbProfile *const> profiles) const;
+  replay_icb_batch(std::span<MetalIcbProfile *const> profiles,
+                   bool capture_profile_timings = false) const;
+  [[nodiscard]] MetalSubmission replay_icb_batch_with_async_host_stage(
+      std::span<MetalIcbProfile *const> pre_profiles,
+      MetalIcbProfile &split_profile,
+      std::uint32_t split_dispatch_index,
+      std::span<MetalIcbProfile *const> post_profiles,
+      std::function<void()> host_stage_fn,
+      std::function<void()> on_submitted_fn = {}) const;
+  [[nodiscard]] MetalSubmission replay_icb_with_async_host_stage(
+      MetalIcbProfile &profile,
+      std::uint32_t split_dispatch_index,
+      std::function<void()> host_stage_fn,
+      std::function<void()> on_ready_fn = {}) const;
   // B4.0 eligibility canary. The two supplied pipelines must opt into ICBs and
   // implement the fixed source->middle->output contract from icb_canary.metal.
   // A missing capability or dependency barrier fails closed to execute_batch.
@@ -506,6 +558,8 @@ public:
   void inject_gpu_fault_for_testing(std::string message) const;
   [[nodiscard]] GpuTiming submit_barrier() const;
   [[nodiscard]] GpuTiming submit_classic_barrier() const;
+  [[nodiscard]] GpuTiming
+  copy_buffers(std::span<const MetalBufferCopy> copies) const;
   [[nodiscard]] void *native_mtl_device() const noexcept;
   [[nodiscard]] void *native_mtl_command_queue() const noexcept;
   // Encodes invocations into a caller-owned classic id<MTLCommandBuffer>

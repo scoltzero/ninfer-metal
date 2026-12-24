@@ -2800,19 +2800,14 @@ int test_qwen_forward_auto_routing_and_calibration_guard(
     pf.artifact_digest = digest;
     return std::make_unique<QwenForward>(
         mctx, w, layers, mcfg, kMaxCtx, metallib_dir, std::span<const std::uint32_t>{},
-        false, false, false, std::nullopt, true, false, std::nullopt,
+        false, false, std::nullopt, true, false, std::nullopt,
         LinearNumericPolicy::RowExactPortableV1, SamplingContract::PositionCoupledV1,
         AttentionNumericPolicy::RowExactV1, /*inspect_tensors_workspace=*/false,
         "bf16", nullptr, /*enable_flash_nax_prefill=*/true, 0u, nullptr, nullptr, pf);
   };
 
   const bool hw_ane = is_ane_available();
-  const bool has_nax = mctx.capabilities().metal4_nax_runtime;
-  const bool metal4_force_apple10_ok =
-      !has_nax &&
-      mctx.capabilities().profile.probe.runtime_os_major >= 27 &&
-      mctx.capabilities().profile.probe.metal4_compiler &&
-      mctx.capabilities().profile.probe.tensor_api;
+  const bool has_nax = mctx.device_capability().nax_available;
 
   // Case A1: MoE model WITHOUT shared expert -> Off ("moe_shared_expert_unavailable")
   {
@@ -2861,51 +2856,35 @@ int test_qwen_forward_auto_routing_and_calibration_guard(
         REQUIRE(qf_moe_explicit_c->prefill_telemetry().prefill_ane_offload_tokens == 1024u);
       }
 
-      // Auto with 40c / 20c:
-      // - On Apple10 NAX: routes to UltraFp16SwiGlu (chunk=1024) + Canary guard.
-      // - On non-NAX Apple9: falls back safely to CompactInt8 (chunk=1024).
-      if (has_nax) {
-        for (const char *gc_str : {"40", "20"}) {
-          {
-            ScopedEnvVar e_cores("OMLX_M5_FAKE_GPU_CORES", gc_str);
-            ScopedEnvVar e_mode("OMLX_M5_ANE_MODE", nullptr);
-            ScopedEnvVar e_force("OMLX_M5_ANE_FORCE_ACTIVE", nullptr);
-            ScopedEnvVar e_recal("OMLX_M5_ANE_RECALIBRATE", "1");
-            ScopedEnvVar e_ratio("OMLX_M5_ANE_CAL_RATIO", "0.0001");
-            auto qf_moe_byp = make_qf(moe_w, moe_layers, moe_cfg, moe_digest,
-                                      QwenPrefillOptions{.ane_mode = PrefillAneMode::Auto});
-            REQUIRE(!qf_moe_byp->ane_offload_active());
-            REQUIRE(qf_moe_byp->ane_mode_effective() == PrefillAneMode::Off);
-            REQUIRE(qf_moe_byp->ane_inactive_reason() == "calibration_bypassed");
-          }
-          {
-            ScopedEnvVar e_cores("OMLX_M5_FAKE_GPU_CORES", gc_str);
-            ScopedEnvVar e_mode("OMLX_M5_ANE_MODE", nullptr);
-            ScopedEnvVar e_force("OMLX_M5_ANE_FORCE_ACTIVE", "1");
-            ScopedEnvVar e_recal("OMLX_M5_ANE_RECALIBRATE", "1");
-            auto qf_moe_u1k = make_qf(moe_w, moe_layers, moe_cfg, moe_digest,
-                                      QwenPrefillOptions{.ane_mode = PrefillAneMode::Auto});
-            REQUIRE(qf_moe_u1k->ane_offload_active());
-            REQUIRE(qf_moe_u1k->ane_mode_effective() == PrefillAneMode::UltraFp16SwiGlu);
-            REQUIRE(qf_moe_u1k->ane_chunk_tokens() == kAneDefaultChunkTokens);
-            const auto ane_l = run_moe1k(*qf_moe_u1k);
-            const double cos_u1k = cosine_similarity(ref_moe1k, ane_l);
-            REQUIRE(cos_u1k >= 0.99);
-            REQUIRE(qf_moe_u1k->prefill_telemetry().prefill_ane_offload_tokens == 1024u);
-          }
+      // Auto with 40c / 20c: Apple10+ NAX routes to UltraFp16SwiGlu (chunk=1024) + Canary guard.
+      for (const char *gc_str : {"40", "20"}) {
+        {
+          ScopedEnvVar e_cores("OMLX_M5_FAKE_GPU_CORES", gc_str);
+          ScopedEnvVar e_mode("OMLX_M5_ANE_MODE", nullptr);
+          ScopedEnvVar e_force("OMLX_M5_ANE_FORCE_ACTIVE", nullptr);
+          ScopedEnvVar e_recal("OMLX_M5_ANE_RECALIBRATE", "1");
+          ScopedEnvVar e_ratio("OMLX_M5_ANE_CAL_RATIO", "0.0001");
+          auto qf_moe_byp = make_qf(moe_w, moe_layers, moe_cfg, moe_digest,
+                                    QwenPrefillOptions{.ane_mode = PrefillAneMode::Auto});
+          REQUIRE(!qf_moe_byp->ane_offload_active());
+          REQUIRE(qf_moe_byp->ane_mode_effective() == PrefillAneMode::Off);
+          REQUIRE(qf_moe_byp->ane_inactive_reason() == "calibration_bypassed");
         }
-      } else {
-        ScopedEnvVar e_cores("OMLX_M5_FAKE_GPU_CORES", "40");
-        ScopedEnvVar e_mode("OMLX_M5_ANE_MODE", nullptr);
-        ScopedEnvVar e_nax("OMLX_M5_FORCE_NAX_APPLE10", nullptr);
-        auto qf_moe_compact = make_qf(moe_w, moe_layers, moe_cfg, moe_digest,
-                                      QwenPrefillOptions{.ane_mode = PrefillAneMode::Auto});
-        REQUIRE(qf_moe_compact->ane_offload_active());
-        REQUIRE(qf_moe_compact->ane_mode_effective() == PrefillAneMode::CompactInt8);
-        REQUIRE(qf_moe_compact->ane_chunk_tokens() == kAneDefaultChunkTokens);
-        const auto ane_l = run_moe1k(*qf_moe_compact);
-        REQUIRE(cosine_similarity(ref_moe1k, ane_l) >= 0.99);
-        REQUIRE(qf_moe_compact->prefill_telemetry().prefill_ane_offload_tokens == 1024u);
+        {
+          ScopedEnvVar e_cores("OMLX_M5_FAKE_GPU_CORES", gc_str);
+          ScopedEnvVar e_mode("OMLX_M5_ANE_MODE", nullptr);
+          ScopedEnvVar e_force("OMLX_M5_ANE_FORCE_ACTIVE", "1");
+          ScopedEnvVar e_recal("OMLX_M5_ANE_RECALIBRATE", "1");
+          auto qf_moe_u1k = make_qf(moe_w, moe_layers, moe_cfg, moe_digest,
+                                    QwenPrefillOptions{.ane_mode = PrefillAneMode::Auto});
+          REQUIRE(qf_moe_u1k->ane_offload_active());
+          REQUIRE(qf_moe_u1k->ane_mode_effective() == PrefillAneMode::UltraFp16SwiGlu);
+          REQUIRE(qf_moe_u1k->ane_chunk_tokens() == kAneDefaultChunkTokens);
+          const auto ane_l = run_moe1k(*qf_moe_u1k);
+          const double cos_u1k = cosine_similarity(ref_moe1k, ane_l);
+          REQUIRE(cos_u1k >= 0.99);
+          REQUIRE(qf_moe_u1k->prefill_telemetry().prefill_ane_offload_tokens == 1024u);
+        }
       }
       {
         ScopedEnvVar e_cores("OMLX_M5_FAKE_GPU_CORES", "80");
@@ -3010,8 +2989,7 @@ int test_qwen_forward_auto_routing_and_calibration_guard(
         b.add_mivfp4_2d(p + ".mlp.down_proj.weight", h, f, s + 23u);
       }
       qf_test::write_file(miv_dir / "model.miv",
-                          b.serialize("mivfp4", "test/m4-mivfp4-gdn"));
-      ScopedEnvVar e_nax("OMLX_M5_FORCE_NAX_APPLE10", "1");
+                          b.serialize("mivfp4", "test/a10-mivfp4-gdn"));
       auto [miv_cfg, miv_w, miv_layers, miv_digest] = load_model(miv_dir);
       auto qf_miv_gpu = make_qf(
           miv_w, miv_layers, miv_cfg, miv_digest,
@@ -3044,10 +3022,8 @@ int test_qwen_forward_auto_routing_and_calibration_guard(
       REQUIRE(tmiv.prefill_ane_offload_tokens == 1024u &&
               tmiv.prefill_w4a8_tokens >= 1024u);
     }
-    // Case B: "auto" with 40c / 20c (Max / Pro):
-    //   - On Apple10 NAX (M5): routes to UltraFp16SwiGlu (chunk=1024) + Canary guard!
-    //   - On non-NAX Apple9 (M4): safely falls back to CompactInt8 (chunk=1024);
-    //     also exercises simulated Apple10 via OMLX_M5_FORCE_NAX_APPLE10=1 on macOS 27!
+    // Case B: "auto" with 40c / 20c (Max / Pro) on Apple10+ NAX:
+    //   routes to UltraFp16SwiGlu (chunk=1024) + Canary guard.
     {
       auto run_apple10_sub64_dense_checks = [&]() -> int {
         auto qf_gpu_bf16 = make_qf(
@@ -3107,27 +3083,8 @@ int test_qwen_forward_auto_routing_and_calibration_guard(
         return 0;
       };
 
-      if (has_nax) {
-        if (run_apple10_sub64_dense_checks() != 0) {
-          return 1;
-        }
-      } else {
-        for (const char *gc_str : {"40", "20"}) {
-          ScopedEnvVar e_cores("OMLX_M5_FAKE_GPU_CORES", gc_str);
-          ScopedEnvVar e_mode("OMLX_M5_ANE_MODE", nullptr);
-          ScopedEnvVar e_nax("OMLX_M5_FORCE_NAX_APPLE10", nullptr);
-          auto qf_compact = make_qf(dense_w, dense_layers, dense_cfg, dense_digest,
-                                    QwenPrefillOptions{.ane_mode = PrefillAneMode::Auto});
-          REQUIRE(qf_compact->ane_offload_active());
-          REQUIRE(qf_compact->ane_mode_effective() == PrefillAneMode::CompactInt8);
-          REQUIRE(qf_compact->ane_chunk_tokens() == kAneDefaultChunkTokens);
-        }
-        if (metal4_force_apple10_ok) {
-          ScopedEnvVar e_nax("OMLX_M5_FORCE_NAX_APPLE10", "1");
-          if (run_apple10_sub64_dense_checks() != 0) {
-            return 1;
-          }
-        }
+      if (run_apple10_sub64_dense_checks() != 0) {
+        return 1;
       }
     }
 

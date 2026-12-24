@@ -49,6 +49,7 @@ struct MIVServerHero: View {
     private var subtitleText: String {
         if let msg = service.serviceMessage, !msg.isEmpty { return msg }
         if let err = service.healthError, !err.isEmpty { return err }
+        if let warn = service.modelTransitionNotice, !warn.isEmpty { return warn }
         if service.settings.mode == .managed {
             let host = service.settings.bindHost
             let port = String(service.settings.port)
@@ -198,6 +199,8 @@ struct MIVStatusScreen: View {
     @State private var hotClearBusy = false
     @State private var coldClearBusy = false
     @State private var visionClearBusy = false
+    @State private var slotActionBusyModelID: String?
+    @State private var slotActionNotices: [String: String] = [:]
     @State private var cacheNotice: String?
     @State private var coldCacheNotice: String?
     @State private var visionCacheNotice: String?
@@ -336,7 +339,7 @@ struct MIVStatusScreen: View {
                     }))
                 }
                 Row(label: "后台自动下载",
-                    sublabel: "发现新版本时自动在后台静默下载 DMG 并暂存，就绪后可一键重启替换") {
+                    sublabel: "关闭时（默认）发现更新先弹窗确认再下载；开启后自动静默下载并在就绪后提示重启") {
                     RowSwitch(isOn: Binding(get: { autoDownloadUpdates }, set: { v in
                         autoDownloadUpdates = v
                         var s = MIVManagement.settings; s.autoDownloadUpdates = v; MIVManagement.settings = s
@@ -353,6 +356,13 @@ struct MIVStatusScreen: View {
             }
 
             FooterBar(error: service.healthError)
+        }
+        .onAppear {
+            let s = MIVManagement.settings
+            autoCheckUpdates = s.autoCheckUpdates
+            autoDownloadUpdates = s.autoDownloadUpdates
+            autoNotifyUpdates = s.autoNotifyUpdates
+            updateChannel = s.updateChannel
         }
         .confirmationDialog(
             String(localized: "status.confirm.clear_alltime", defaultValue: "Clear all-time stats? This cannot be undone."),
@@ -488,11 +498,30 @@ struct MIVStatusScreen: View {
                             .lineLimit(1)
                     }
                     Spacer(minLength: 8)
-                    Text("\(active) / \(model.maxConcurrency ?? 0)")
-                        .font(.omlxMono(DesignTokens.FontSize.callout))
-                        .foregroundStyle(theme.textSecondary)
-                        .help("活跃请求 / 最大并发")
+                    let cfgConc = model.configuredMaxConcurrency ?? model.maxConcurrency ?? 0
+                    let readySlots = model.readySlots ?? cfgConc
+                    let buildingSlots = model.buildingSlots ?? 0
+                    let capped = model.slotMemoryCapped ?? false
+                    HStack(spacing: 5) {
+                        Text(readySlots < cfgConc ? "\(active) / \(readySlots) (\(cfgConc))" : "\(active) / \(cfgConc)")
+                            .font(.omlxMono(DesignTokens.FontSize.callout))
+                            .foregroundStyle(theme.textSecondary)
+                            .help(String(localized: "status.slots.counter.help", defaultValue: "Active / ready (configured) concurrency slots"))
+                        if buildingSlots > 0 {
+                            Text(String(localized: "status.slots.expanding", defaultValue: "Expanding…"))
+                                .font(.omlxText(DesignTokens.FontSize.caption, weight: .medium))
+                                .foregroundStyle(theme.blueDot)
+                        } else if capped {
+                            Text(String(localized: "status.slots.memory_capped", defaultValue: "Memory-capped"))
+                                .font(.omlxText(DesignTokens.FontSize.caption, weight: .medium))
+                                .foregroundStyle(theme.amberDot)
+                        }
+                    }
                     StatusPill(status: pillBadge)
+                }
+
+                if (model.slotMemoryCapped == true) || !(model.slotCapacityWarning ?? "").isEmpty {
+                    slotMemoryAdvisoryCard(model)
                 }
 
                 // Inline merged Key + Long Prefill progress cards (zero duplication with Key capsules).
@@ -522,6 +551,98 @@ struct MIVStatusScreen: View {
                 }
             }
         }
+    }
+
+    @ViewBuilder
+    private func slotMemoryAdvisoryCard(_ model: CoreModel) -> some View {
+        let isBusy = slotActionBusyModelID == model.id
+        let topProcs = model.topExternalProcesses ?? []
+        let warningText = (model.slotCapacityWarning?.isEmpty == false)
+            ? (model.slotCapacityWarning ?? "")
+            : String(localized: "status.slots.memory_capped_banner", defaultValue: "Slot expansion paused to protect UMA headroom.")
+        VStack(alignment: .leading, spacing: 6) {
+            HStack(alignment: .top, spacing: 6) {
+                Image(systemName: "exclamationmark.triangle.fill")
+                    .font(.system(size: 11, weight: .semibold))
+                    .foregroundStyle(theme.amberDot)
+                VStack(alignment: .leading, spacing: 2) {
+                    Text(warningText)
+                        .font(.omlxText(DesignTokens.FontSize.subheadline, weight: .medium))
+                        .foregroundStyle(theme.text)
+                    if model.slotRecommendMmapPle == true {
+                        Text(String(localized: "status.slots.recommend_mmap_ple", defaultValue: "Tip: switching PLE residency to mmap frees RAM for additional concurrency slots."))
+                            .font(.omlxText(DesignTokens.FontSize.caption))
+                            .foregroundStyle(theme.textSecondary)
+                    }
+                }
+            }
+            if !topProcs.isEmpty {
+                VStack(alignment: .leading, spacing: 2) {
+                    Text(String(localized: "status.slots.top_external_title", defaultValue: "Top external memory consumers (read-only):"))
+                        .font(.omlxText(DesignTokens.FontSize.caption, weight: .medium))
+                        .foregroundStyle(theme.textSecondary)
+                    ForEach(topProcs) { proc in
+                        HStack(spacing: 6) {
+                            Text("\(proc.name) (PID \(proc.pid))")
+                                .font(.omlxMono(DesignTokens.FontSize.caption))
+                                .foregroundStyle(theme.textSecondary)
+                            Spacer(minLength: 4)
+                            Text(SystemStatsSampler.formatBytes(proc.physFootprintBytes))
+                                .font(.omlxMono(DesignTokens.FontSize.caption))
+                                .foregroundStyle(theme.textTertiary)
+                        }
+                    }
+                }
+            }
+            if let notice = slotActionNotices[model.id], !notice.isEmpty {
+                Text(notice)
+                    .font(.omlxText(DesignTokens.FontSize.caption))
+                    .foregroundStyle(theme.textSecondary)
+            }
+            HStack(spacing: 8) {
+                Button(String(localized: "status.slots.action.reprobe_expand", defaultValue: "Recheck & Expand Slots")) {
+                    slotActionBusyModelID = model.id
+                    Task {
+                        defer { slotActionBusyModelID = nil }
+                        do {
+                            let res = try await service.controlModelSlots(modelID: model.id, action: "expand")
+                            if res.memoryCapped {
+                                slotActionNotices[model.id] = res.warning ?? String(localized: "status.slots.memory_capped", defaultValue: "Memory-capped")
+                            } else {
+                                slotActionNotices[model.id] = String(format: String(localized: "status.slots.expand_started_fmt", defaultValue: "Expanding slots (%lld ready, %lld building)."), Int64(res.readySlots), Int64(res.buildingSlots))
+                            }
+                        } catch {
+                            slotActionNotices[model.id] = error.localizedDescription
+                        }
+                    }
+                }
+                .buttonStyle(.omlx(.normal, size: .small))
+                .disabled(isBusy)
+
+                Button(String(localized: "status.slots.action.shrink_and_clear", defaultValue: "Release Idle Slots & Cache")) {
+                    slotActionBusyModelID = model.id
+                    Task {
+                        defer { slotActionBusyModelID = nil }
+                        do {
+                            let res = try await service.clearHotCacheAndShrinkIdleSlots(includePinned: true)
+                            let freed = UInt64(max(0, res.freedBytes))
+                            let shrunk = res.slotsShrunk ?? 0
+                            slotActionNotices[model.id] = String(format: String(localized: "status.slots.shrink_done_fmt", defaultValue: "Released %lld idle slots & cache (%@ freed)."), Int64(shrunk), SystemStatsSampler.formatBytes(freed))
+                        } catch {
+                            slotActionNotices[model.id] = error.localizedDescription
+                        }
+                    }
+                }
+                .buttonStyle(.omlx(.destructive, size: .small))
+                .disabled(isBusy)
+            }
+        }
+        .padding(9)
+        .background(theme.amberDot.opacity(0.09), in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+        .overlay(
+            RoundedRectangle(cornerRadius: 8, style: .continuous)
+                .strokeBorder(theme.amberDot.opacity(0.28), lineWidth: 0.75)
+        )
     }
 
     @ViewBuilder
@@ -857,6 +978,24 @@ struct MIVStatusScreen: View {
                             .lineLimit(2)
                     }
                     Spacer()
+                    if activeModels.contains(where: { ($0.readySlots ?? 1) > 1 }) {
+                        Button(String(localized: "status.slots.action.shrink_idle", defaultValue: "Release Idle Slots")) {
+                            hotClearBusy = true
+                            Task {
+                                defer { hotClearBusy = false }
+                                do {
+                                    let res = try await service.clearHotCacheAndShrinkIdleSlots(includePinned: false)
+                                    let freed = UInt64(max(0, res.slotsFreedBytes ?? res.freedBytes))
+                                    let shrunk = res.slotsShrunk ?? 0
+                                    cacheNotice = String(format: String(localized: "status.slots.shrink_done_fmt", defaultValue: "Released %lld idle slots & cache (%@ freed)."), Int64(shrunk), SystemStatsSampler.formatBytes(freed))
+                                } catch {
+                                    cacheNotice = error.localizedDescription
+                                }
+                            }
+                        }
+                        .buttonStyle(.omlx(.normal, size: .small))
+                        .disabled(service.health == nil || hotClearBusy)
+                    }
                     Button(hotClearBusy ? "清空中…" : "清空内存缓存") {
                         showingClearHotConfirm = true
                     }
@@ -1097,6 +1236,8 @@ struct MIVStatusScreen: View {
             return "发现新版本 MIV \(u.version)"
         case .downloading(let u, let pct):
             return "正在下载 MIV \(u.version)（\(pct)%）"
+        case .verifying(let u):
+            return "正在校验 MIV \(u.version)…"
         case .ready(let u, _):
             return "MIV \(u.version) 已下载就绪"
         case .error:
@@ -1118,6 +1259,8 @@ struct MIVStatusScreen: View {
             return "\(cur) → \(u.tagName)"
         case .downloading(_, let pct):
             return "正在后台下载 DMG 安装包（\(pct)%）…"
+        case .verifying:
+            return "正在解压并校验更新包签名…"
         case .ready(let u, _):
             return "\(cur) → \(u.tagName) · 已校验签名，点击立即安装并重启"
         case .error(let msg):
@@ -1133,9 +1276,11 @@ struct MIVStatusScreen: View {
                 .buttonStyle(.omlx(.normal, size: .small))
                 .disabled(true)
         case .downloading(_, let pct):
-            Button("下载中 \(pct)%") {}
+            Button("查看进度 \(pct)%") { updater.openConfirmation() }
                 .buttonStyle(.omlx(.normal, size: .small))
-                .disabled(true)
+        case .verifying:
+            Button("校验中…") { updater.openConfirmation() }
+                .buttonStyle(.omlx(.normal, size: .small))
         case .available:
             Button("查看更新") { updater.openConfirmation() }
                 .buttonStyle(.omlx(.primary, size: .small))

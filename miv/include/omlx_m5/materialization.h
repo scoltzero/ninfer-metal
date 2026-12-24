@@ -35,9 +35,11 @@ struct AutoPleResidencyInputs {
   double high_watermark_ratio = 0.90;
 };
 
-// Resolves ple_residency="auto": promotes resident Engram whenever the full
-// single-model footprint fits within `high_watermark_ratio` of live UMA
-// headroom (<=256K context fuse preserved), falling back to mmap otherwise.
+// Resolves ple_residency="auto": defaults to SSD offload (mmap + PleRowCache)
+// to save 12-18 GiB of UMA and startup upload time with parity throughput.
+// When OMLX_M5_PLE_AUTO_PROMOTE_RESIDENT=1 is set, promotes resident Engram
+// whenever the full single-model footprint fits within `high_watermark_ratio`
+// of live UMA headroom (`peer_model_count == 0`).
 [[nodiscard]] bool
 resolve_auto_ple_residency(const AutoPleResidencyInputs &inputs) noexcept;
 

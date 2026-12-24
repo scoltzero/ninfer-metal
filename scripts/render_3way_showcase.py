@@ -55,6 +55,9 @@ C_MIV = "#059669"
 C_MIV_TXT = "#047857"
 C_SPL = "#2563eb"
 C_SPL_TXT = "#1d4ed8"
+C_SPL182 = "#38bdf8"
+C_SPL182_STROKE = "#0284c7"
+C_SPL182_TXT = "#0284c7"
 C_OML = "#ea580c"
 C_OML_STROKE = "#c2410c"
 C_OML_TXT = "#c2410c"
@@ -127,6 +130,7 @@ def build_dashboard_payload(results_root: Path) -> dict[str, Any]:
             "rec_conc": rec_conc,
             "miv_spec": (s_miv.get("meta") or {}).get("format_tag") or "MIVFP4e",
             "splash_format_label": (s_spl.get("meta") or {}).get("format_tag") or "Splash MLX",
+            "splash_version": (s_spl.get("meta") or {}).get("engine_version") or "1.7.7",
             "prefill_points": points,
             "prefill": {
                 "miv": _align_prefill(s_miv.get("prefill") or [], points),
@@ -185,13 +189,15 @@ def render_prefill_ladder_svg(payload: dict[str, Any]) -> str:
         f'  <line x1="24" y1="62" x2="{W-24}" y2="62" stroke="{C_BORDER}" stroke-width="1"/>',
         # Legend
         f'  <rect x="24" y="72" width="11" height="11" rx="2.5" fill="{C_MIV}"/>',
-        f'  <text x="40" y="81.5" font-family="{FONT_SANS}" font-size="10.8" font-weight="600" fill="{C_INK}">ninfer-metal (miv) · MIVFP4e</text>',
-        f'  <rect x="220" y="72" width="11" height="11" rx="2.5" fill="{C_SPL}"/>',
-        f'  <text x="236" y="81.5" font-family="{FONT_SANS}" font-size="10.8" font-weight="600" fill="{C_INK}">Splash 1.7.7 · MLX</text>',
-        f'  <line x1="366" y1="77.5" x2="386" y2="77.5" stroke="{C_SPL}" stroke-width="1.8" stroke-dasharray="4 3"/>',
-        f'  <text x="392" y="81.5" font-family="{FONT_SANS}" font-size="10.5" fill="{C_MUTE}">Splash GGUF (+8% est.)</text>',
-        f'  <rect x="536" y="72" width="11" height="11" rx="2.5" fill="{C_OML}" stroke="{C_OML_STROKE}" stroke-width="0.8"/>',
-        f'  <text x="552" y="81.5" font-family="{FONT_SANS}" font-size="10.8" font-weight="600" fill="{C_INK}">oMLX v0.8.5 · oQ4e</text>',
+        f'  <text x="40" y="81.5" font-family="{FONT_SANS}" font-size="10.0" font-weight="600" fill="{C_INK}">ninfer-metal (miv) · MIVFP4e</text>',
+        f'  <rect x="200" y="72" width="11" height="11" rx="2.5" fill="{C_SPL}"/>',
+        f'  <text x="216" y="81.5" font-family="{FONT_SANS}" font-size="10.0" font-weight="600" fill="{C_INK}">Splash 1.7.7 · MLX</text>',
+        f'  <rect x="326" y="72" width="11" height="11" rx="2.5" fill="{C_SPL182}" stroke="{C_SPL182_STROKE}" stroke-width="0.9"/>',
+        f'  <text x="342" y="81.5" font-family="{FONT_SANS}" font-size="10.0" font-weight="600" fill="{C_INK}">Splash 1.8.2 · af4g64 INT8KV (Q4)</text>',
+        f'  <line x1="544" y1="77.5" x2="564" y2="77.5" stroke="{C_SPL}" stroke-width="1.8" stroke-dasharray="4 3"/>',
+        f'  <text x="570" y="81.5" font-family="{FONT_SANS}" font-size="9.8" fill="{C_MUTE}">Splash 1.7.7 GGUF (+8% est.)</text>',
+        f'  <rect x="738" y="72" width="11" height="11" rx="2.5" fill="{C_OML}" stroke="{C_OML_STROKE}" stroke-width="0.8"/>',
+        f'  <text x="754" y="81.5" font-family="{FONT_SANS}" font-size="10.0" font-weight="600" fill="{C_INK}">oMLX v0.8.5 · oQ4e</text>',
     ]
 
     model_order = [("qwen38-27b", "Qwen3.8-27B (512K)"), ("qwen38-flash-next", "Qwen3.8-Flash-Next"), ("qwen4-35b-a3b", "Qwen4-35B-A3B")]
@@ -236,16 +242,21 @@ def render_prefill_ladder_svg(payload: dict[str, Any]) -> str:
                 hi = pt in ("70K", "512K")
                 parts.append(f'  <text x="{xx:.1f}" y="{gb + 14}" text-anchor="middle" font-family="{FONT_MONO}" font-size="8.2" font-weight="{"700" if hi else "500"}" fill="{C_MIV_TXT if hi else C_MUTE}">{escape(pt)}</text>')
 
-        # Plot Splash GGUF +8% dashed reference first
-        sp_gguf = [
-            f"{gl + (i / n_pts) * gw:.1f},{gb - (d['prefill_tps'] * 1.08 / max_y) * gh:.1f}"
-            for i, d in enumerate(m["prefill"]["splash"])
-            if d.get("prefill_tps")
-        ]
-        if len(sp_gguf) > 1:
-            parts.append(f'  <polyline fill="none" stroke="{C_SPL}" stroke-opacity="0.55" stroke-width="1.4" stroke-dasharray="3.5 3" points="{" ".join(sp_gguf)}"/>')
+        is_spl182 = m.get("splash_version") == "1.8.2"
+        spl_color = C_SPL182 if is_spl182 else C_SPL
+        spl_circle_stroke = C_SPL182_STROKE if is_spl182 else "#ffffff"
 
-        for eng_key, color, sw in (("omlx", C_OML, 2.1), ("splash", C_SPL, 2.2), ("miv", C_MIV, 2.6)):
+        # Plot Splash 1.7.7 GGUF +8% dashed reference only for 1.7.7 panels
+        if not is_spl182:
+            sp_gguf = [
+                f"{gl + (i / n_pts) * gw:.1f},{gb - (d['prefill_tps'] * 1.08 / max_y) * gh:.1f}"
+                for i, d in enumerate(m["prefill"]["splash"])
+                if d.get("prefill_tps")
+            ]
+            if len(sp_gguf) > 1:
+                parts.append(f'  <polyline fill="none" stroke="{C_SPL}" stroke-opacity="0.55" stroke-width="1.4" stroke-dasharray="3.5 3" points="{" ".join(sp_gguf)}"/>')
+
+        for eng_key, color, sw, c_stroke in (("omlx", C_OML, 2.1, "#ffffff"), ("splash", spl_color, 2.2, spl_circle_stroke), ("miv", C_MIV, 2.6, "#ffffff")):
             coords = []
             for i, d in enumerate(m["prefill"][eng_key]):
                 if d.get("prefill_tps"):
@@ -256,7 +267,7 @@ def render_prefill_ladder_svg(payload: dict[str, Any]) -> str:
                 pts_str = " ".join(f"{x:.1f},{y:.1f}" for x, y, _ in coords)
                 parts.append(f'  <polyline fill="none" stroke="{color}" stroke-width="{sw}" points="{pts_str}"/>')
             for xx, yy, _ in coords:
-                parts.append(f'  <circle cx="{xx:.1f}" cy="{yy:.1f}" r="3.2" fill="{color}" stroke="#ffffff" stroke-width="1.1"/>')
+                parts.append(f'  <circle cx="{xx:.1f}" cy="{yy:.1f}" r="3.2" fill="{color}" stroke="{c_stroke}" stroke-width="1.1"/>')
 
         # Annotate peak miv tok/s
         miv_vals = [d["prefill_tps"] for d in m["prefill"]["miv"] if d.get("prefill_tps")]
@@ -277,11 +288,13 @@ def render_harness_decode_svg(payload: dict[str, Any]) -> str:
         f'  <text x="24" y="50" font-family="{FONT_SANS}" font-size="11" fill="{C_SUB}">Apple M5 Ultra (80-GPU Apple10 NAX) · Identical client SSE timing &amp; official tokenizer · tok/s (higher = better)</text>',
         f'  <line x1="24" y1="62" x2="{W-24}" y2="62" stroke="{C_BORDER}" stroke-width="1"/>',
         f'  <rect x="24" y="72" width="11" height="11" rx="2.5" fill="{C_MIV}"/>',
-        f'  <text x="40" y="81.5" font-family="{FONT_SANS}" font-size="10.8" font-weight="600" fill="{C_INK}">ninfer-metal (miv) · MIVFP4e + DFlash2</text>',
-        f'  <rect x="278" y="72" width="11" height="11" rx="2.5" fill="{C_SPL}"/>',
-        f'  <text x="294" y="81.5" font-family="{FONT_SANS}" font-size="10.8" font-weight="600" fill="{C_INK}">Splash 1.7.7 · MLX + DFlash2</text>',
-        f'  <rect x="478" y="72" width="11" height="11" rx="2.5" fill="{C_OML}" stroke="{C_OML_STROKE}" stroke-width="0.8"/>',
-        f'  <text x="494" y="81.5" font-family="{FONT_SANS}" font-size="10.8" font-weight="600" fill="{C_INK}">oMLX v0.8.5 · oQ4e (MTP / DFlash2)</text>',
+        f'  <text x="40" y="81.5" font-family="{FONT_SANS}" font-size="10.0" font-weight="600" fill="{C_INK}">ninfer-metal (miv) · DF2 (Q4: v1/v2)</text>',
+        f'  <rect x="268" y="72" width="11" height="11" rx="2.5" fill="{C_SPL}"/>',
+        f'  <text x="284" y="81.5" font-family="{FONT_SANS}" font-size="10.0" font-weight="600" fill="{C_INK}">Splash 1.7.7 · MLX + DF2</text>',
+        f'  <rect x="434" y="72" width="11" height="11" rx="2.5" fill="{C_SPL182}" stroke="{C_SPL182_STROKE}" stroke-width="0.9"/>',
+        f'  <text x="450" y="81.5" font-family="{FONT_SANS}" font-size="10.0" font-weight="600" fill="{C_INK}">Splash 1.8.2 · af4g64 INT8KV (Q4)</text>',
+        f'  <rect x="664" y="72" width="11" height="11" rx="2.5" fill="{C_OML}" stroke="{C_OML_STROKE}" stroke-width="0.8"/>',
+        f'  <text x="680" y="81.5" font-family="{FONT_SANS}" font-size="10.0" font-weight="600" fill="{C_INK}">oMLX v0.8.5 · oQ4e (MTP / DF2)</text>',
     ]
 
     model_order = [("qwen38-27b", "Qwen3.8-27B"), ("qwen38-flash-next", "Qwen3.8-Flash-Next"), ("qwen4-35b-a3b", "Qwen4-35B-A3B")]
@@ -296,6 +309,8 @@ def render_harness_decode_svg(payload: dict[str, Any]) -> str:
         parts.append(f'  <text x="{px + 12}" y="{top_y + 20}" font-family="{FONT_SANS}" font-size="12" font-weight="600" fill="{C_INK}">{escape(title)}</text>')
         if mkey == "qwen38-flash-next":
             parts.append(f'  <text x="{px + panel_w - 10}" y="{top_y + 20}" text-anchor="end" font-family="{FONT_SANS}" font-size="8.6" fill="{C_MUTE}">Splash oQ4e (MLX +8% est.)</text>')
+        elif m.get("splash_version") == "1.8.2":
+            parts.append(f'  <text x="{px + panel_w - 10}" y="{top_y + 20}" text-anchor="end" font-family="{FONT_SANS}" font-size="7.9" fill="{C_SPL182_TXT}">v1(W1)/v2(W2) · Spl af4g64 (9/9)</text>')
 
         w1 = m["workloads"]["w1_coding_math"]
         w2 = m["workloads"]["w2_thinking"]
@@ -328,9 +343,10 @@ def render_harness_decode_svg(payload: dict[str, Any]) -> str:
             gx_center = gl + (gi + 0.5) * grp_w
             start_x = gx_center - (3 * bar_w + 2 * bar_gap) / 2.0
             parts.append(f'  <text x="{gx_center:.1f}" y="{gb + 15}" text-anchor="middle" font-family="{FONT_SANS}" font-size="9.5" font-weight="600" fill="{C_SUB}">{escape(glabel)}</text>')
+            spl_bar_style = (C_SPL182, C_SPL182_STROKE, C_SPL182_TXT) if m.get("splash_version") == "1.8.2" else (C_SPL, C_SPL, C_SPL_TXT)
             for bi, (val, fill, stroke, txt_c) in enumerate([
                 (vm, C_MIV, C_MIV, C_MIV_TXT),
-                (vs, C_SPL, C_SPL, C_SPL_TXT),
+                (vs, spl_bar_style[0], spl_bar_style[1], spl_bar_style[2]),
                 (vo, C_OML, C_OML_STROKE, C_OML_TXT),
             ]):
                 bx = start_x + bi * (bar_w + bar_gap)
@@ -353,11 +369,13 @@ def render_claudecode_concurrency_svg(payload: dict[str, Any]) -> str:
         f'  <text x="24" y="50" font-family="{FONT_SANS}" font-size="11" fill="{C_SUB}">Left: W3 12-turn follow-up TTFT p50 (ms, lower = better) · Right: Aggregate Pure Decode at Rec. B (tok/s, higher = better)</text>',
         f'  <line x1="24" y1="62" x2="{W-24}" y2="62" stroke="{C_BORDER}" stroke-width="1"/>',
         f'  <rect x="24" y="72" width="11" height="11" rx="2.5" fill="{C_MIV}"/>',
-        f'  <text x="40" y="81.5" font-family="{FONT_SANS}" font-size="10.8" font-weight="600" fill="{C_INK}">ninfer-metal (miv)</text>',
-        f'  <rect x="164" y="72" width="11" height="11" rx="2.5" fill="{C_SPL}"/>',
-        f'  <text x="180" y="81.5" font-family="{FONT_SANS}" font-size="10.8" font-weight="600" fill="{C_INK}">Splash 1.7.7</text>',
-        f'  <rect x="272" y="72" width="11" height="11" rx="2.5" fill="{C_OML}" stroke="{C_OML_STROKE}" stroke-width="0.8"/>',
-        f'  <text x="288" y="81.5" font-family="{FONT_SANS}" font-size="10.8" font-weight="600" fill="{C_INK}">oMLX v0.8.5</text>',
+        f'  <text x="40" y="81.5" font-family="{FONT_SANS}" font-size="10.1" font-weight="600" fill="{C_INK}">ninfer-metal (miv) · Q4: v2(W3) / v1(B=4)</text>',
+        f'  <rect x="294" y="72" width="11" height="11" rx="2.5" fill="{C_SPL}"/>',
+        f'  <text x="310" y="81.5" font-family="{FONT_SANS}" font-size="10.1" font-weight="600" fill="{C_INK}">Splash 1.7.7</text>',
+        f'  <rect x="400" y="72" width="11" height="11" rx="2.5" fill="{C_SPL182}" stroke="{C_SPL182_STROKE}" stroke-width="0.9"/>',
+        f'  <text x="416" y="81.5" font-family="{FONT_SANS}" font-size="10.1" font-weight="600" fill="{C_INK}">Splash 1.8.2 · af4g64 INT8KV (Q4)</text>',
+        f'  <rect x="646" y="72" width="11" height="11" rx="2.5" fill="{C_OML}" stroke="{C_OML_STROKE}" stroke-width="0.8"/>',
+        f'  <text x="662" y="81.5" font-family="{FONT_SANS}" font-size="10.1" font-weight="600" fill="{C_INK}">oMLX v0.8.5</text>',
     ]
 
     model_order = [("qwen38-27b", "27B (B=4)"), ("qwen38-flash-next", "Flash-Next (B=4)"), ("qwen4-35b-a3b", "35B-A3B (B=4)")]
@@ -376,14 +394,15 @@ def render_claudecode_concurrency_svg(payload: dict[str, Any]) -> str:
         groups = []
         for mkey, mlbl in model_order:
             m = payload["models"][mkey]
+            is_spl182 = m.get("splash_version") == "1.8.2"
             if is_conc:
                 cu = m["concurrency_uma"]
-                groups.append((mlbl, cu["miv"].get("rec_b_agg_decode_tps"), cu["splash"].get("rec_b_agg_decode_tps"), cu["omlx"].get("rec_b_agg_decode_tps")))
+                groups.append((mlbl, cu["miv"].get("rec_b_agg_decode_tps"), cu["splash"].get("rec_b_agg_decode_tps"), cu["omlx"].get("rec_b_agg_decode_tps"), is_spl182))
             else:
                 w3 = m["workloads"]["w3_claudecode"]
-                groups.append((mlbl.split(" ")[0], w3["miv"].get("followup_ttft_p50_ms"), w3["splash"].get("followup_ttft_p50_ms"), w3["omlx"].get("followup_ttft_p50_ms")))
+                groups.append((mlbl.split(" ")[0], w3["miv"].get("followup_ttft_p50_ms"), w3["splash"].get("followup_ttft_p50_ms"), w3["omlx"].get("followup_ttft_p50_ms"), is_spl182))
 
-        vals = [v for _, a, b, c in groups for v in (a, b, c) if v]
+        vals = [v for _, a, b, c, _ in groups for v in (a, b, c) if v]
         max_y = _nice_ceil(max(vals)) if vals else 500.0
         gl = px + 46
         gr = px + pw - 14
@@ -402,13 +421,14 @@ def render_claudecode_concurrency_svg(payload: dict[str, Any]) -> str:
         grp_w = gw / 3.0
         bar_w = 28.0
         bar_gap = 6.0
-        for gi, (glabel, vm, vs, vo) in enumerate(groups):
+        for gi, (glabel, vm, vs, vo, is_spl182) in enumerate(groups):
             gx_center = gl + (gi + 0.5) * grp_w
             start_x = gx_center - (3 * bar_w + 2 * bar_gap) / 2.0
             parts.append(f'  <text x="{gx_center:.1f}" y="{gb + 16}" text-anchor="middle" font-family="{FONT_SANS}" font-size="10.2" font-weight="600" fill="{C_SUB}">{escape(glabel)}</text>')
+            spl_bar_style = (C_SPL182, C_SPL182_STROKE, C_SPL182_TXT) if is_spl182 else (C_SPL, C_SPL, C_SPL_TXT)
             for bi, (val, fill, stroke, txt_c) in enumerate([
                 (vm, C_MIV, C_MIV, C_MIV_TXT),
-                (vs, C_SPL, C_SPL, C_SPL_TXT),
+                (vs, spl_bar_style[0], spl_bar_style[1], spl_bar_style[2]),
                 (vo, C_OML, C_OML_STROKE, C_OML_TXT),
             ]):
                 bx = start_x + bi * (bar_w + bar_gap)

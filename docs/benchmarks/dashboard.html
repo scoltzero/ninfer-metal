@@ -21,6 +21,10 @@
       --slate: #2563eb;
       --slate-bg: #eff6ff;
       --slate-bd: #93c5fd;
+      --sky: #38bdf8;
+      --sky-strong: #0284c7;
+      --sky-bg: #f0f9ff;
+      --sky-bd: #7dd3fc;
       --taupe: #ea580c;
       --taupe-bg: #fff7ed;
       --taupe-bd: #fdba74;
@@ -48,6 +52,10 @@
       --slate: #3b82f6;
       --slate-bg: rgba(59, 130, 246, 0.14);
       --slate-bd: rgba(59, 130, 246, 0.32);
+      --sky: #38bdf8;
+      --sky-strong: #7dd3fc;
+      --sky-bg: rgba(56, 189, 248, 0.14);
+      --sky-bd: rgba(56, 189, 248, 0.35);
       --taupe: #f97316;
       --taupe-bg: rgba(249, 115, 22, 0.14);
       --taupe-bd: rgba(249, 115, 22, 0.32);
@@ -263,7 +271,7 @@
 
     const BENCHMARK_DATA = {
       "schema": "ninfer-metal-3way-v0.2.0",
-      "measured_at": "2026-12-13",
+      "measured_at": "2026-12-19",
       "hardware": "Apple M5 Ultra (80-GPU Apple10 NAX · 1,100 GB/s UMA · 256 GiB)",
       "engines": [
         {
@@ -293,6 +301,7 @@
           "rec_conc": "B = 1–4",
           "miv_spec": "MIVFP4e + DFlash2-MIVFP4",
           "splash_format_label": "MLX-MXFP4 + DFlash2",
+          "splash_version": "1.7.7",
           "prefill_points": [
             "≤512",
             "4K",
@@ -654,6 +663,7 @@
           "rec_conc": "B = 1–4",
           "miv_spec": "MIVFP4e-P3 + DFlash2-Q8",
           "splash_format_label": "oQ4e + DFlash2",
+          "splash_version": "1.7.7",
           "prefill_points": [
             "≤512",
             "4K",
@@ -994,8 +1004,9 @@
           "arch_en": "Arch-3b · GDN + QSA + 4-Stream HC + PLE (35B-A3B, 256×8, H=2048)",
           "arch_zh": "Arch-3b · GDN + QSA + 4-Stream HC + PLE (35B-A3B, 256×8, H=2048)",
           "rec_conc": "B = 1–4 (Batch 8)",
-          "miv_spec": "MIVFP4e + DFlash2-Q8",
-          "splash_format_label": "MLX-MXFP4 + DFlash2",
+          "miv_spec": "MIVFP4e + DFlash2-Q8 (v1 no-think/B≥2 · v2 think)",
+          "splash_format_label": "MLX-4bit (af4g64) + incoai-DF2 (INT8KV, lossless 9/9)",
+          "splash_version": "1.8.2",
           "prefill_points": [
             "≤512",
             "4K",
@@ -1010,116 +1021,116 @@
             "miv": [
               {
                 "len": "≤512",
-                "ttft_ms": 76.47,
-                "prefill_tps": 6898.2,
-                "peak_uma_gib": 55.4,
+                "ttft_ms": 76.95,
+                "prefill_tps": 6836.15,
+                "peak_uma_gib": 41.27,
                 "status": "ok"
               },
               {
                 "len": "4K",
-                "ttft_ms": 321.34,
-                "prefill_tps": 12096.25,
-                "peak_uma_gib": 57.26,
+                "ttft_ms": 317.27,
+                "prefill_tps": 12251.2,
+                "peak_uma_gib": 41.98,
                 "status": "ok"
               },
               {
                 "len": "16K",
-                "ttft_ms": 1395.7,
-                "prefill_tps": 11589.5,
-                "peak_uma_gib": 58.67,
+                "ttft_ms": 1375.84,
+                "prefill_tps": 11756.8,
+                "peak_uma_gib": 42.98,
                 "status": "ok"
               },
               {
                 "len": "32K",
-                "ttft_ms": 2865.78,
-                "prefill_tps": 11361.1,
-                "peak_uma_gib": 57.96,
+                "ttft_ms": 2824.69,
+                "prefill_tps": 11526.65,
+                "peak_uma_gib": 44.61,
                 "status": "ok"
               },
               {
                 "len": "64K",
-                "ttft_ms": 5867.86,
-                "prefill_tps": 11133.05,
-                "peak_uma_gib": 60.9,
+                "ttft_ms": 5883.59,
+                "prefill_tps": 11105.25,
+                "peak_uma_gib": 48.02,
                 "status": "ok"
               },
               {
                 "len": "70K",
-                "ttft_ms": 6440.42,
-                "prefill_tps": 11097.25,
-                "peak_uma_gib": 60.24,
+                "ttft_ms": 6557.14,
+                "prefill_tps": 10903.35,
+                "peak_uma_gib": 55.34,
                 "status": "ok"
               },
               {
                 "len": "128K",
-                "ttft_ms": 12134.09,
-                "prefill_tps": 10784.75,
-                "peak_uma_gib": 62.76,
+                "ttft_ms": 12122.14,
+                "prefill_tps": 10795.3,
+                "peak_uma_gib": 54.68,
                 "status": "ok"
               },
               {
                 "len": "256K",
-                "ttft_ms": 25662.34,
-                "prefill_tps": 10207.0,
-                "peak_uma_gib": 65.17,
+                "ttft_ms": 25805.94,
+                "prefill_tps": 10150.65,
+                "peak_uma_gib": 66.0,
                 "status": "ok"
               }
             ],
             "splash": [
               {
                 "len": "≤512",
-                "ttft_ms": 93.5,
-                "prefill_tps": 5641.75,
-                "peak_uma_gib": 31.35,
+                "ttft_ms": 87.82,
+                "prefill_tps": 5999.5,
+                "peak_uma_gib": 23.42,
                 "status": "ok"
               },
               {
                 "len": "4K",
-                "ttft_ms": 422.0,
-                "prefill_tps": 9211.05,
-                "peak_uma_gib": 31.51,
+                "ttft_ms": 378.82,
+                "prefill_tps": 10260.95,
+                "peak_uma_gib": 23.56,
                 "status": "ok"
               },
               {
                 "len": "16K",
-                "ttft_ms": 1831.78,
-                "prefill_tps": 8829.9,
-                "peak_uma_gib": 32.14,
+                "ttft_ms": 1649.84,
+                "prefill_tps": 9804.1,
+                "peak_uma_gib": 24.21,
                 "status": "ok"
               },
               {
                 "len": "32K",
-                "ttft_ms": 3815.28,
-                "prefill_tps": 8533.7,
-                "peak_uma_gib": 33.21,
+                "ttft_ms": 3425.15,
+                "prefill_tps": 9505.8,
+                "peak_uma_gib": 25.24,
                 "status": "ok"
               },
               {
                 "len": "64K",
-                "ttft_ms": 7945.7,
-                "prefill_tps": 8221.65,
-                "peak_uma_gib": 35.31,
+                "ttft_ms": 7160.34,
+                "prefill_tps": 9123.6,
+                "peak_uma_gib": 27.42,
                 "status": "ok"
               },
               {
                 "len": "70K",
-                "ttft_ms": 8730.71,
-                "prefill_tps": 8186.2,
-                "peak_uma_gib": 37.62,
-                "status": "ok"
+                "ttft_ms": null,
+                "prefill_tps": null,
+                "peak_uma_gib": null,
+                "status": "not_measured"
               },
               {
                 "len": "128K",
-                "ttft_ms": 16673.1,
-                "prefill_tps": 7848.75,
-                "peak_uma_gib": 40.41,
+                "ttft_ms": 15035.35,
+                "prefill_tps": 8703.6,
+                "peak_uma_gib": 30.17,
                 "status": "ok"
               },
               {
                 "len": "256K",
-                "ttft_ms": 35533.76,
-                "prefill_tps": 7371.45,
-                "peak_uma_gib": 45.93,
+                "ttft_ms": 32171.11,
+                "prefill_tps": 8141.95,
+                "peak_uma_gib": 35.68,
                 "status": "ok"
               }
             ],
@@ -1185,17 +1196,17 @@
           "workloads": {
             "w1_coding_math": {
               "miv": {
-                "decode_tps": 395.41,
-                "al": null,
-                "ttft_ms": 666.02,
-                "format_tag": "MIVFP4e + DFlash2-Q8",
+                "decode_tps": 418.4,
+                "al": 4.5823,
+                "ttft_ms": 655.24,
+                "format_tag": "MIVFP4e + DFlash2-Q8-v1",
                 "samples": 8
               },
               "splash": {
-                "decode_tps": 383.06,
+                "decode_tps": 403.88,
                 "al": null,
-                "ttft_ms": 855.9,
-                "format_tag": "MLX-MXFP4 + DFlash2",
+                "ttft_ms": 767.27,
+                "format_tag": "MLX-4bit (af4g64) + incoai-DF2 (INT8KV)",
                 "samples": 8
               },
               "omlx": {
@@ -1208,21 +1219,21 @@
             },
             "w2_thinking": {
               "miv": {
-                "think_tps": 264.14,
-                "answer_tps": 278.34,
-                "overall_tps": 267.14,
-                "al": null,
-                "max_gap_ms": 18.17,
-                "format_tag": "MIVFP4e + DFlash2-Q8",
+                "think_tps": 289.52,
+                "answer_tps": 292.71,
+                "overall_tps": 291.8,
+                "al": 3.0274,
+                "max_gap_ms": 14.82,
+                "format_tag": "MIVFP4e + DFlash2-Q8-v2",
                 "samples": 6
               },
               "splash": {
-                "think_tps": 235.33,
-                "answer_tps": 264.62,
-                "overall_tps": 246.88,
+                "think_tps": 298.28,
+                "answer_tps": 298.99,
+                "overall_tps": 294.15,
                 "al": null,
-                "max_gap_ms": 20.64,
-                "format_tag": "MLX-MXFP4 + DFlash2",
+                "max_gap_ms": 22.01,
+                "format_tag": "MLX-4bit (af4g64) + incoai-DF2 (INT8KV)",
                 "samples": 6
               },
               "omlx": {
@@ -1237,26 +1248,26 @@
             },
             "w3_claudecode": {
               "miv": {
-                "followup_ttft_p50_ms": 180.29,
-                "followup_ttft_p95_ms": 1975.06,
+                "followup_ttft_p50_ms": 169.56,
+                "followup_ttft_p95_ms": 1936.34,
                 "l3_hit_pct": 90.9,
-                "recomputed_tok_turn": 958.0,
-                "max_gap_ms": 65.92,
-                "tpot_p95_ms": 65.92,
-                "wall_time_s": 12.3,
+                "recomputed_tok_turn": 951.0,
+                "max_gap_ms": 32.27,
+                "tpot_p95_ms": 32.27,
+                "wall_time_s": 11.35,
                 "tool_json_pass": "11/11",
-                "format_tag": "MIVFP4e + DFlash2-Q8"
+                "format_tag": "MIVFP4e + DFlash2-Q8-v2 (v1 tied 11.30s)"
               },
               "splash": {
-                "followup_ttft_p50_ms": 172.24,
-                "followup_ttft_p95_ms": 2438.3,
+                "followup_ttft_p50_ms": 161.69,
+                "followup_ttft_p95_ms": 2212.21,
                 "l3_hit_pct": 90.9,
-                "recomputed_tok_turn": 994.0,
-                "max_gap_ms": 95.48,
-                "tpot_p95_ms": 73.88,
-                "wall_time_s": 18.3,
-                "tool_json_pass": "9/11",
-                "format_tag": "MLX-MXFP4 + DFlash2"
+                "recomputed_tok_turn": 993.0,
+                "max_gap_ms": 65.58,
+                "tpot_p95_ms": 58.79,
+                "wall_time_s": 19.0,
+                "tool_json_pass": "8/11",
+                "format_tag": "MLX-4bit + incoai-DF2 (INT8KV)"
               },
               "omlx": {
                 "followup_ttft_p50_ms": 214.39,
@@ -1272,14 +1283,15 @@
             },
             "w4_temp0_nothink": {
               "miv": {
-                "ar_tps": 200.7,
-                "spec_tps": 488.34,
-                "format_tag": "MIVFP4e + DFlash2-Q8"
+                "ar_tps": 204.4,
+                "spec_tps": 587.51,
+                "format_tag": "MIVFP4e + DFlash2-Q8-v1",
+                "al": 6.1021
               },
               "splash": {
                 "ar_tps": null,
-                "spec_tps": 285.25,
-                "format_tag": "MLX-MXFP4 + DFlash2"
+                "spec_tps": 356.15,
+                "format_tag": "MLX-4bit + incoai-DF2 (INT8KV)"
               },
               "omlx": {
                 "ar_tps": 181.75,
@@ -1291,32 +1303,34 @@
           "concurrency_uma": {
             "rec_b": 4,
             "miv": {
-              "peak_uma_gib": 72.68,
-              "b1_decode_tps": 250.49,
-              "rec_b_per_stream_tps": 120.09,
-              "rec_b_agg_decode_tps": 458.25,
-              "rec_b_e2e_tps": 200.79,
+              "peak_uma_gib": 52.04,
+              "b1_decode_tps": 360.84,
+              "rec_b_per_stream_tps": 149.53,
+              "rec_b_agg_decode_tps": 572.6,
+              "rec_b_e2e_tps": 116.37,
               "ppl_delta": "0-ULP",
               "niah": "9/9",
               "tool_json_pass": "11/11",
               "rec_b": 4,
-              "b8_per_stream_tps": 52.45,
-              "b8_agg_decode_tps": 402.29,
-              "b8_e2e_tps": 190.46
+              "rec_b_al": 2.6357,
+              "format_tag": "MIVFP4e + DFlash2-Q8-v1",
+              "b8_per_stream_tps": 64.02,
+              "b8_agg_decode_tps": 488.51,
+              "b8_e2e_tps": 129.97
             },
             "splash": {
-              "peak_uma_gib": 60.25,
-              "b1_decode_tps": 248.95,
-              "rec_b_per_stream_tps": 109.95,
-              "rec_b_agg_decode_tps": 201.02,
-              "rec_b_e2e_tps": 171.73,
+              "peak_uma_gib": 49.96,
+              "b1_decode_tps": 331.15,
+              "rec_b_per_stream_tps": 128.91,
+              "rec_b_agg_decode_tps": 217.97,
+              "rec_b_e2e_tps": 186.8,
               "ppl_delta": "—",
               "niah": "9/9",
-              "tool_json_pass": "9/11",
+              "tool_json_pass": "8/11",
               "rec_b": 4,
-              "b8_per_stream_tps": 82.03,
-              "b8_agg_decode_tps": 194.85,
-              "b8_e2e_tps": 180.27
+              "b8_per_stream_tps": 93.43,
+              "b8_agg_decode_tps": 220.63,
+              "b8_e2e_tps": 203.74
             },
             "omlx": {
               "peak_uma_gib": 69.97,
@@ -1401,6 +1415,21 @@
     let activeTab3Way = 'prefill_ladder';
     let activeTabArchive = 'decode';
 
+    function splashColorVar(m) {
+      return m && m.splash_version === '1.8.2' ? '--sky' : '--slate';
+    }
+
+    function splashEngLabel(m) {
+      const zh = lang === 'zh';
+      if (m && m.splash_version === '1.8.2') {
+        return zh
+          ? 'Splash 1.8.2 · 无损 KV (af4g64 + INT8KV, 9/9)'
+          : 'Splash 1.8.2 · Lossless KV (af4g64 + INT8KV, 9/9)';
+      }
+      const e = BENCHMARK_DATA.engines.find(x => x.key === 'splash');
+      return zh ? e.zh : e.en;
+    }
+
     function applyTheme() {
       document.documentElement.setAttribute('data-theme', theme);
       document.getElementById('themeBtn').textContent = theme === 'dark' ? 'Light' : 'Dark';
@@ -1478,15 +1507,16 @@
           </text>`;
       } else {
         [...BENCHMARK_DATA.engines].reverse().forEach(eng => {
+          const engColor = eng.key === 'splash' ? splashColorVar(model) : eng.color;
           const pts = model.prefill[eng.key]
             .map((d, i) => (d.prefill_tps !== null ? `${xPos(i).toFixed(1)},${yPos(d.prefill_tps).toFixed(1)}` : null))
             .filter(Boolean);
           if (pts.length > 1) {
-            seriesSvg += `<polyline fill="none" stroke="var(${eng.color})" stroke-width="${eng.key === 'miv' ? '2.8' : '2.2'}" points="${pts.join(' ')}" />`;
+            seriesSvg += `<polyline fill="none" stroke="var(${engColor})" stroke-width="${eng.key === 'miv' ? '2.8' : '2.2'}" points="${pts.join(' ')}" />`;
           }
           model.prefill[eng.key].forEach((d, i) => {
             if (d.prefill_tps !== null) {
-              seriesSvg += `<circle cx="${xPos(i).toFixed(1)}" cy="${yPos(d.prefill_tps).toFixed(1)}" r="4" fill="var(${eng.color})" stroke="var(--card)" stroke-width="1.4" />`;
+              seriesSvg += `<circle cx="${xPos(i).toFixed(1)}" cy="${yPos(d.prefill_tps).toFixed(1)}" r="4" fill="var(${engColor})" stroke="var(--card)" stroke-width="1.4" />`;
             }
           });
         });
@@ -1505,7 +1535,10 @@
       const zh = lang === 'zh';
       const m = BENCHMARK_DATA.models[activeModel];
       const points = m.prefill_points || PREFILL_POINTS_256K;
+      const isSpl182 = m.splash_version === '1.8.2';
+      const splColor = splashColorVar(m);
       const engLabel = k => {
+        if (k === 'splash') return splashEngLabel(m);
         const e = BENCHMARK_DATA.engines.find(x => x.key === k);
         return zh ? e.zh : e.en;
       };
@@ -1515,14 +1548,19 @@
           const mv = m.prefill.miv[i], sp = m.prefill.splash[i], om = m.prefill.omlx[i];
           const fmtCell = (obj, field, u = '') => {
             if (obj && obj.status === 'oom_or_exceeded') return `<td class="tbd" style="color:var(--amber)">${zh ? '超限 / OOM' : 'Cap / OOM'}</td>`;
+            if (obj && obj.status === 'not_measured') return `<td class="tbd">—</td>`;
             const v = obj ? obj[field] : null;
             return v === null || v === undefined ? `<td class="tbd">${I18N[lang].tbd}</td>` : `<td class="num">${v}${u}</td>`;
           };
           const spPrefillCell = sp && sp.status === 'oom_or_exceeded'
             ? `<td class="tbd" style="color:var(--amber)">${zh ? '超限 / OOM' : 'Cap / OOM'}</td>`
-            : (sp.prefill_tps === null
-              ? `<td class="tbd">${I18N[lang].tbd}</td>`
-              : `<td class="num">${sp.prefill_tps} tok/s <span class="bar-sub">(GGUF ~${(sp.prefill_tps * 1.08).toFixed(0)})</span></td>`);
+            : (sp && sp.status === 'not_measured'
+              ? `<td class="tbd">—</td>`
+              : (sp.prefill_tps === null
+                ? `<td class="tbd">${I18N[lang].tbd}</td>`
+                : (isSpl182
+                  ? `<td class="num">${sp.prefill_tps} tok/s</td>`
+                  : `<td class="num">${sp.prefill_tps} tok/s <span class="bar-sub">(GGUF ~${(sp.prefill_tps * 1.08).toFixed(0)})</span></td>`)));
           return `<tr>
             <td><strong>${len}</strong>${len === '70K' ? ` <span class="badge">${zh ? '64K 越界点' : 'Post-64K'}</span>` : ''}${len === '512K' ? ` <span class="badge">512K</span>` : ''}</td>
             ${fmtCell(mv, 'prefill_tps', ' tok/s')}${fmtCell(mv, 'ttft_ms', ' ms')}
@@ -1546,8 +1584,8 @@
                   <th>${zh ? '上下文' : 'Context'}</th>
                   <th style="text-align:right">miv (MIVFP4e) tok/s</th>
                   <th style="text-align:right">miv TTFT</th>
-                  <th style="text-align:right">Splash (MLX/GGUF) tok/s</th>
-                  <th style="text-align:right">Splash TTFT</th>
+                  <th style="text-align:right">${isSpl182 ? 'Splash 1.8.2 tok/s' : 'Splash (MLX/GGUF) tok/s'}</th>
+                  <th style="text-align:right">${isSpl182 ? 'Splash 1.8.2 TTFT' : 'Splash TTFT'}</th>
                   <th style="text-align:right">oMLX (oQ4e) tok/s</th>
                   <th style="text-align:right">oMLX TTFT</th>
                   <th style="text-align:right">miv Peak UMA</th>
@@ -1580,7 +1618,7 @@
             <div class="panel-head"><h2>W1 · ${zh ? '写代码 & 数学公式（Harness 实测）' : 'Coding & Mathematical Formulas (Harness)'}</h2><span class="pill neutral">Decode tok/s</span></div>
             <p class="panel-note">${zh ? '高结构化代码与 LaTeX 数学公式生成，检验真实解码速度与冷启动延迟。' : 'Structured code & LaTeX formula generation measuring live decode speed and latency.'}</p>
             ${barRow(engLabel('miv'), `${m.miv_spec}`, w1.miv.decode_tps, maxW1, ' tok/s', '--pine', w1.miv.ttft_ms ? `TTFT ${w1.miv.ttft_ms}ms` : I18N[lang].tbd)}
-            ${barRow(engLabel('splash'), `${w1.splash.format_tag || m.splash_format_label}${oq4Est(w1.splash.decode_tps)}`, w1.splash.decode_tps, maxW1, ' tok/s', '--slate', w1.splash.ttft_ms ? `TTFT ${w1.splash.ttft_ms}ms` : I18N[lang].tbd)}
+            ${barRow(engLabel('splash'), `${w1.splash.format_tag || m.splash_format_label}${oq4Est(w1.splash.decode_tps)}`, w1.splash.decode_tps, maxW1, ' tok/s', splColor, w1.splash.ttft_ms ? `TTFT ${w1.splash.ttft_ms}ms` : I18N[lang].tbd)}
             ${barRow(engLabel('omlx'), `oQ4e`, w1.omlx.decode_tps, maxW1, ' tok/s', '--taupe', w1.omlx.ttft_ms ? `TTFT ${w1.omlx.ttft_ms}ms` : I18N[lang].tbd)}
           </div>
 
@@ -1588,7 +1626,7 @@
             <div class="panel-head"><h2>W2 · ${zh ? '深度思考链路 (Thinking ON, temp=0.6)' : 'Long Thinking Chain (Thinking ON, temp=0.6)'}</h2><span class="pill neutral">&lt;think&gt; vs Answer</span></div>
             <p class="panel-note">${zh ? '区分高熵思考段 (&lt;think&gt;) 与正文输出段速率，并监控 max_gap_ms 卡顿。' : 'Splits high-entropy <think> tokens vs final answer tokens alongside max_gap_ms jitter.'}</p>
             ${barRow(`${engLabel('miv')} · <think>`, `Overall: ${fmtNum(w2.miv.overall_tps, ' tok/s')} · Answer: ${fmtNum(w2.miv.answer_tps, ' tok/s')} · Gap: ${fmtNum(w2.miv.max_gap_ms, ' ms', 0)}`, w2.miv.think_tps, maxW2, ' tok/s', '--pine', `Ans ${fmtNum(w2.miv.answer_tps)}`)}
-            ${barRow(`${engLabel('splash')} · <think>`, `Overall: ${fmtNum(w2.splash.overall_tps, ' tok/s')} · Answer: ${fmtNum(w2.splash.answer_tps, ' tok/s')}${oq4Est(w2.splash.think_tps)} · Gap: ${fmtNum(w2.splash.max_gap_ms, ' ms', 0)}`, w2.splash.think_tps, maxW2, ' tok/s', '--slate', `Ans ${fmtNum(w2.splash.answer_tps)}`)}
+            ${barRow(`${engLabel('splash')} · <think>`, `Overall: ${fmtNum(w2.splash.overall_tps, ' tok/s')} · Answer: ${fmtNum(w2.splash.answer_tps, ' tok/s')}${oq4Est(w2.splash.think_tps)} · Gap: ${fmtNum(w2.splash.max_gap_ms, ' ms', 0)}`, w2.splash.think_tps, maxW2, ' tok/s', splColor, `Ans ${fmtNum(w2.splash.answer_tps)}`)}
             ${barRow(`${engLabel('omlx')} · <think>`, `Overall: ${fmtNum(w2.omlx.overall_tps, ' tok/s')} · Answer: ${fmtNum(w2.omlx.answer_tps, ' tok/s')} · Gap: ${fmtNum(w2.omlx.max_gap_ms, ' ms', 0)}`, w2.omlx.think_tps, maxW2, ' tok/s', '--taupe', `Ans ${fmtNum(w2.omlx.answer_tps)}`)}
           </div>
 
@@ -1596,16 +1634,16 @@
             <div class="panel-head"><h2>W4 · ${zh ? '理论基线 (temp=0.0, 不开思考 · Spec)' : 'Deterministic Baseline (temp=0.0, No-Think · Spec)'}</h2><span class="pill neutral">Spec Decode</span></div>
             <p class="panel-note">${zh ? '关闭采样随机性与思考链路，测试引擎与投机解码的纯净理论上限。' : 'Zero-temperature non-thinking baseline isolating pure kernel + speculative ceiling.'}</p>
             ${barRow(engLabel('miv'), m.miv_spec, w4.miv.spec_tps, maxW4, ' tok/s', '--pine', `AR ${fmtNum(w4.miv.ar_tps)}`)}
-            ${barRow(engLabel('splash'), `${w4.splash.format_tag || m.splash_format_label}${oq4Est(w4.splash.spec_tps)}`, w4.splash.spec_tps, maxW4, ' tok/s', '--slate', splashArBadge)}
+            ${barRow(engLabel('splash'), `${w4.splash.format_tag || m.splash_format_label}${oq4Est(w4.splash.spec_tps)}`, w4.splash.spec_tps, maxW4, ' tok/s', splColor, splashArBadge)}
             ${barRow(engLabel('omlx'), 'oQ4e', w4.omlx.spec_tps, maxW4, ' tok/s', '--taupe', `AR ${fmtNum(w4.omlx.ar_tps)}`)}
             ${activeModel === 'qwen38-27b' ? `<p class="panel-note" style="margin-top:2px">${zh ? '注：W4 开放式续写受随机 uuid4 触发“复述抄写 (~374–409)”与“新生成 (~180–215)”双峰分叉（miv 1 抄 3 新 = 202.3 vs Splash 2 抄 2 新 = 291.4）；受控 W4_SPLIT 实测：16K 新写 215.7 &gt; Splash 215.1，4K 新写 233.7，4K 复述 351.4–385.3 tok/s。' : 'Note: Open-ended W4 uuid4 prompts fork between verbatim copy (~374–409 tok/s) and novel generation (~180–215 tok/s) across quant formats (miv WI9.6 landed 1-copy/3-novel = 202.3 vs Splash 2-copy/2-novel = 291.4; controlled W4_SPLIT: 16K novel 215.7 > Splash 215.1, 4K novel 233.7, 4K copy 351.4–385.3 tok/s).'}</p>` : ''}
           </div>
 
           <div class="panel">
             <div class="panel-head"><h2>W4 · ${zh ? '理论基线 (temp=0.0, 不开思考 · 纯 AR)' : 'Deterministic Baseline (temp=0.0, No-Think · Pure AR)'}</h2><span class="pill neutral">Pure AR Bandwidth</span></div>
-            <p class="panel-note">${zh ? '无投机草稿纯自回归吞吐，直接反映 Apple10 活跃字节带宽利用率（Splash 1.7.7 固定绑定 DFlash2，无纯 AR 模式）。' : 'Unassisted autoregressive decode reflecting Apple10 active-byte bandwidth attainment (Splash 1.7.7 always pairs with DFlash2).'}</p>
+            <p class="panel-note">${zh ? '无投机草稿纯自回归吞吐，直接反映 Apple10 活跃字节带宽利用率（Splash 1.7.7 / 1.8.2 固定绑定 DFlash2，无纯 AR 模式）。' : 'Unassisted autoregressive decode reflecting Apple10 active-byte bandwidth attainment (Splash 1.7.7 / 1.8.2 always pairs with DFlash2).'}</p>
             ${barRow(engLabel('miv'), 'MIVFP4e Pure AR', w4.miv.ar_tps, maxW4, ' tok/s', '--pine', '')}
-            ${barRow(engLabel('splash'), w4.splash.format_tag || m.splash_format_label, w4.splash.ar_tps, maxW4, ' tok/s', '--slate', w4.splash.spec_tps !== null ? (zh ? '仅 DFlash2' : 'DFlash2-only') : '')}
+            ${barRow(engLabel('splash'), w4.splash.format_tag || m.splash_format_label, w4.splash.ar_tps, maxW4, ' tok/s', splColor, w4.splash.spec_tps !== null ? (zh ? '仅 DFlash2' : 'DFlash2-only') : '')}
             ${barRow(engLabel('omlx'), 'oQ4e Pure AR', w4.omlx.ar_tps, maxW4, ' tok/s', '--taupe', '')}
           </div>
         </div>`;
@@ -1615,9 +1653,11 @@
         const w3 = m.workloads.w3_claudecode;
         const rows = BENCHMARK_DATA.engines.map(eng => {
           const r = w3[eng.key];
+          const dotColor = eng.key === 'splash' ? splColor : eng.color;
+          const label = eng.key === 'splash' ? splashEngLabel(m) : (zh ? eng.zh : eng.en);
           const c = (v, u = '', d = 1) => v === null ? `<td class="tbd">${I18N[lang].tbd}</td>` : `<td class="num">${Number(v).toFixed(d)}${u}</td>`;
           return `<tr>
-            <td><span class="dot" style="background:var(${eng.color});margin-right:6px"></span><strong>${zh ? eng.zh : eng.en}</strong></td>
+            <td><span class="dot" style="background:var(${dotColor});margin-right:6px"></span><strong>${label}</strong></td>
             ${c(r.followup_ttft_p50_ms, ' ms', 1)}
             ${c(r.followup_ttft_p95_ms, ' ms', 1)}
             ${c(r.l3_hit_pct, '%', 1)}
@@ -1659,9 +1699,11 @@
       const maxAgg = Math.max(300, cu.miv.rec_b_agg_decode_tps || 0, cu.splash.rec_b_agg_decode_tps || 0, cu.omlx.rec_b_agg_decode_tps || 0) * 1.15;
       const qualRows = BENCHMARK_DATA.engines.map(eng => {
         const r = cu[eng.key];
+        const dotColor = eng.key === 'splash' ? splColor : eng.color;
+        const label = eng.key === 'splash' ? splashEngLabel(m) : (zh ? eng.zh : eng.en);
         const cell = v => v === null ? `<td class="tbd">${I18N[lang].tbd}</td>` : `<td class="num">${v}</td>`;
         return `<tr>
-          <td><span class="dot" style="background:var(${eng.color});margin-right:6px"></span><strong>${zh ? eng.zh : eng.en}</strong></td>
+          <td><span class="dot" style="background:var(${dotColor});margin-right:6px"></span><strong>${label}</strong></td>
           ${cell(r.peak_uma_gib !== null ? `${r.peak_uma_gib} GiB` : null)}
           ${cell(r.rec_b_per_stream_tps !== null ? `${r.rec_b_per_stream_tps} tok/s` : null)}
           ${cell(r.rec_b_agg_decode_tps !== null ? `${r.rec_b_agg_decode_tps} tok/s` : null)}
@@ -1676,14 +1718,14 @@
         <div class="panel">
           <div class="panel-head"><h2>${zh ? '峰值物理统一内存 (Peak UMA · 越低越好)' : 'Peak Physical Unified Memory (Peak UMA · Lower = Better)'}</h2><span class="pill neutral">GiB (phys_footprint)</span></div>
           ${barRow(engLabel('miv'), m.miv_spec, cu.miv.peak_uma_gib, maxUma, ' GiB', '--pine', '')}
-          ${barRow(engLabel('splash'), m.splash_format_label, cu.splash.peak_uma_gib, maxUma, ' GiB', '--slate', '')}
+          ${barRow(engLabel('splash'), m.splash_format_label, cu.splash.peak_uma_gib, maxUma, ' GiB', splColor, '')}
           ${barRow(engLabel('omlx'), 'oQ4e', cu.omlx.peak_uma_gib, maxUma, ' GiB', '--taupe', '')}
         </div>
         <div class="panel">
           <div class="panel-head"><h2>${zh ? `推荐并发纯解码合计吞吐 (B=${cu.rec_b})` : `Aggregate Pure Decode @ Rec. Concurrency (B=${cu.rec_b})`}</h2><span class="pill neutral">Decoupled Decode</span></div>
           <p class="panel-note">${zh ? '纯解码并发窗口（剔除冷预填 TTFT），与含预填 E2E 严格分列。' : 'Pure concurrent decode window excluding cold prefill TTFT (reported separately from E2E).'}</p>
           ${barRow(engLabel('miv'), `Per-stream: ${fmtNum(cu.miv.rec_b_per_stream_tps, ' tok/s')}`, cu.miv.rec_b_agg_decode_tps, maxAgg, ' tok/s', '--pine', `E2E ${fmtNum(cu.miv.rec_b_e2e_tps)}`)}
-          ${barRow(engLabel('splash'), `Per-stream: ${fmtNum(cu.splash.rec_b_per_stream_tps, ' tok/s')}`, cu.splash.rec_b_agg_decode_tps, maxAgg, ' tok/s', '--slate', `E2E ${fmtNum(cu.splash.rec_b_e2e_tps)}`)}
+          ${barRow(engLabel('splash'), `Per-stream: ${fmtNum(cu.splash.rec_b_per_stream_tps, ' tok/s')}`, cu.splash.rec_b_agg_decode_tps, maxAgg, ' tok/s', splColor, `E2E ${fmtNum(cu.splash.rec_b_e2e_tps)}`)}
           ${barRow(engLabel('omlx'), `Per-stream: ${fmtNum(cu.omlx.rec_b_per_stream_tps, ' tok/s')}`, cu.omlx.rec_b_agg_decode_tps, maxAgg, ' tok/s', '--taupe', `E2E ${fmtNum(cu.omlx.rec_b_e2e_tps)}`)}
         </div>
       </div>
@@ -1704,6 +1746,67 @@
               </tr>
             </thead>
             <tbody>${qualRows}</tbody>
+          </table>
+        </div>
+      </div>`;
+    }
+
+    function renderQwen4Splash182Panel() {
+      const zh = lang === 'zh';
+      const rows = zh ? [
+        ['精度 / 大海捞针', '<code>Passkey 9/9</code> (<code>KL==0</code>；同草稿 <code>2×T=0</code> 同哈希)', '<code>Passkey 9/9</code> (<code>KL==0</code>；同草稿 <code>2×T=0</code> 同哈希)', '<code>Passkey 9/9</code>', '<code>Passkey 8/9</code>（丢 1 针）', '100% 无损（跨草稿因验证宽度不同，SHA 不保证一致）'],
+        ['<strong><code>W1_SEEDED AL</code>（主指标）</strong>', '<strong><code>4.5823</code> (+4.8%, 推荐)</strong>', '<code>4.3718</code>', '—', '—', '<strong><code>v1</code> 胜（<code>+4.8% AL</code>）</strong>'],
+        ['<code>W1</code> 代码与数学 (tok/s)', '<code>418.4</code> (ABAB) / <code>441.3</code> (seeded)', '<code>428.4</code> (<code>med 442.5</code>)', '<code>403.9</code> (<code>767.3ms</code>)', '<code>427.0</code> (<code>679.9ms</code>)', '均赢无损 Splash；按 seeded AL 选 <code>v1</code>'],
+        ['<strong><code>W2_SEEDED AL</code>（主指标）</strong>', '<code>2.9008</code>', '<strong><code>3.0274</code> (+4.4%, 推荐)</strong>', '—', '—', '<strong><code>v2</code> 胜（<code>+4.4% AL</code>）</strong>'],
+        ['<code>W2</code> Thinking / <code>w2_extra</code>', '<code>ovr 297.4 / ex 281.7</code>', '<code>ovr 285.7–297.9 / ex 290.9 (th 288.3)</code>', '<code>th 298.3 / ex 288.1</code>', '<code>th 288.9 / ex 325.6</code>', '<code>v2</code> 追平无损 Splash (<code>288.3 vs 288.1</code>)'],
+        ['<code>W3</code> Claude Code 工具流', '<code>11.30 s</code> (<code>11/11</code>)', '<code>11.35 s</code> (<code>11/11</code>, <code>p50 169.6ms</code>)', '<code>19.0 s</code> (仅 <code>8/11</code>)', '<code>15.8 s</code> (<code>10/11</code>)', '<code>v1 / v2</code> 持平；快 <code>1.39×–1.67×</code>，唯一 <code>11/11</code>'],
+        ['<strong><code>W4 (T=0) AL</code>（主指标）</strong>', '<strong><code>6.1021</code> (+37.3%, 推荐)</strong>', '<code>4.4435</code>', '—', '—', '<strong><code>v1</code> 胜（3 轮零噪声 <code>+37.3% AL</code>）</strong>'],
+        ['<code>W4</code> <code>T=0</code> 确定性 / 复述', '<strong><code>587.5 tok/s</code></strong> (3 轮中位)', '<code>466.6 tok/s</code> (3 轮中位)', '<code>356.2 tok/s</code> (<code>16K 792</code>)', '<code>307.4 tok/s</code> (<code>16K 754</code>)', '<code>v1</code> 领先 Splash <code>+65% ~ +91%</code>'],
+        ['<strong><code>Conc B=4</code> 聚合与 AL</strong>', '<strong><code>572.6 tok/s</code> (<code>AL 2.6357</code>, +4.7%, 推荐)</strong>', '<code>547.2 tok/s</code> (<code>AL 2.5436</code>)', '<code>218.0*</code> (<code>e2e 186.8</code>)', '<code>249.3*</code> (<code>e2e 213.5</code>)', '<strong><code>v1</code> 胜（<code>+4.7%</code>）；碾压 Splash <code>2.30×–2.63×</code></strong>'],
+        ['<code>Prefill 4K / 64K / 256K</code>', '<code>12,251 / 11,105 / 10,151</code>', '<code>12,251 / 11,105 / 10,151</code>', '<code>10,261 / 9,124 / 8,142</code>', '<code>11,804 / 10,127 / 8,910</code>', '全长度领先，<code>256K</code> 唯一破万 (<code>+14%~+25%</code>)'],
+        ['常驻 / 峰值 <code>UMA</code>', '单流 <code>41.1–47.2</code> / <code>B=4 52.04 GiB</code>', '单流 <code>41.1–47.2</code> / <code>B=4 52.04 GiB</code>', '<code>49.96 GiB</code> (<code>ex 56.38</code>)', '<code>51.05 GiB</code> (<code>ex 55.88</code>)', '单流更省 (<code>-3~-9 GiB</code>)，并发峰值持平'],
+      ] : [
+        ['Precision / Passkey', '<code>Passkey 9/9</code> (<code>KL==0</code>; same-draft <code>2×T=0</code> identical SHA)', '<code>Passkey 9/9</code> (<code>KL==0</code>; same-draft <code>2×T=0</code> identical SHA)', '<code>Passkey 9/9</code>', '<code>Passkey 8/9</code> (misses 1 needle)', '100% lossless (cross-draft SHA differs on BF16 tie-breaks)'],
+        ['<strong><code>W1_SEEDED AL</code> (Primary)</strong>', '<strong><code>4.5823</code> (+4.8%, rec.)</strong>', '<code>4.3718</code>', '—', '—', '<strong><code>v1</code> wins (<code>+4.8% AL</code>)</strong>'],
+        ['<code>W1</code> Coding &amp; Math (tok/s)', '<code>418.4</code> (ABAB) / <code>441.3</code> (seeded)', '<code>428.4</code> (<code>med 442.5</code>)', '<code>403.9</code> (<code>767.3ms</code>)', '<code>427.0</code> (<code>679.9ms</code>)', 'Both beat lossless Splash; pick <code>v1</code> by seeded AL'],
+        ['<strong><code>W2_SEEDED AL</code> (Primary)</strong>', '<code>2.9008</code>', '<strong><code>3.0274</code> (+4.4%, rec.)</strong>', '—', '—', '<strong><code>v2</code> wins (<code>+4.4% AL</code>)</strong>'],
+        ['<code>W2</code> Thinking / <code>w2_extra</code>', '<code>ovr 297.4 / ex 281.7</code>', '<code>ovr 285.7–297.9 / ex 290.9 (th 288.3)</code>', '<code>th 298.3 / ex 288.1</code>', '<code>th 288.9 / ex 325.6</code>', '<code>v2</code> matches lossless Splash (<code>288.3 vs 288.1</code>)'],
+        ['<code>W3</code> Claude Code Tool Flow', '<code>11.30 s</code> (<code>11/11</code>)', '<code>11.35 s</code> (<code>11/11</code>, <code>p50 169.6ms</code>)', '<code>19.0 s</code> (only <code>8/11</code>)', '<code>15.8 s</code> (<code>10/11</code>)', '<code>v1 / v2</code> tied; <code>1.39×–1.67×</code> faster, only <code>11/11</code>'],
+        ['<strong><code>W4 (T=0) AL</code> (Primary)</strong>', '<strong><code>6.1021</code> (+37.3%, rec.)</strong>', '<code>4.4435</code>', '—', '—', '<strong><code>v1</code> wins (3-rnd zero-noise <code>+37.3% AL</code>)</strong>'],
+        ['<code>W4</code> <code>T=0</code> Deterministic / Copy', '<strong><code>587.5 tok/s</code></strong> (3-rnd med)', '<code>466.6 tok/s</code> (3-rnd med)', '<code>356.2 tok/s</code> (<code>16K 792</code>)', '<code>307.4 tok/s</code> (<code>16K 754</code>)', '<code>v1</code> leads Splash by <code>+65% ~ +91%</code>'],
+        ['<strong><code>Conc B=4</code> Agg &amp; AL</strong>', '<strong><code>572.6 tok/s</code> (<code>AL 2.6357</code>, +4.7%, rec.)</strong>', '<code>547.2 tok/s</code> (<code>AL 2.5436</code>)', '<code>218.0*</code> (<code>e2e 186.8</code>)', '<code>249.3*</code> (<code>e2e 213.5</code>)', '<strong><code>v1</code> wins (<code>+4.7%</code>); <code>2.30×–2.63×</code> vs Splash</strong>'],
+        ['<code>Prefill 4K / 64K / 256K</code>', '<code>12,251 / 11,105 / 10,151</code>', '<code>12,251 / 11,105 / 10,151</code>', '<code>10,261 / 9,124 / 8,142</code>', '<code>11,804 / 10,127 / 8,910</code>', 'Leads all lengths; only engine <code>&gt;10K</code> at <code>256K</code>'],
+        ['Resident / Peak <code>UMA</code>', 'single <code>41.1–47.2</code> / <code>B=4 52.04 GiB</code>', 'single <code>41.1–47.2</code> / <code>B=4 52.04 GiB</code>', '<code>49.96 GiB</code> (<code>ex 56.38</code>)', '<code>51.05 GiB</code> (<code>ex 55.88</code>)', 'Lighter single-stream (<code>-3~-9 GiB</code>); tied peak'],
+      ];
+      const bodyHtml = rows.map(r => `<tr>
+        <td style="white-space:normal"><strong>${r[0]}</strong></td>
+        <td style="white-space:normal">${r[1]}</td>
+        <td style="white-space:normal">${r[2]}</td>
+        <td style="white-space:normal">${r[3]}</td>
+        <td style="white-space:normal">${r[4]}</td>
+        <td style="white-space:normal">${r[5]}</td>
+      </tr>`).join('');
+      return `<div class="panel" style="margin-top:14px">
+        <div class="panel-head">
+          <h2>${zh ? 'Qwen4-35B-A3B · MIV 无损模式 (v1 / v2 按负载择优) vs Splash 1.8.2 (af4g64 INT8KV / 有损全速)' : 'Qwen4-35B-A3B · Lossless miv (v1 / v2 Workload-Selective) vs. Splash 1.8.2 (af4g64 INT8KV & Lossy Full-Speed)'}</h2>
+          <span class="pill">${zh ? 'Passkey 9/9 · KL == 0 · 同草稿 2× T=0 同哈希' : 'Passkey 9/9 · KL == 0 · Same-Draft 2× T=0 Bit-Exact'}</span>
+        </div>
+        <p class="panel-note">${zh
+          ? '按 <strong>seeded AL</strong> 统一裁决：<strong>开 Thinking (<code>B=1</code>) 用 <code>v2</code> (<code>ThinkDistill-Q8</code>)</strong>；<strong>不开 Thinking (<code>W1/W4</code>) 与 <code>B≥2</code> 并发用 <code>v1</code> (<code>incoai-Q8</code>)</strong>。注：<code>2× Cold T=0</code> 同 SHA-256 指<strong>同一草稿</strong>内可复现；跨草稿因验证树宽度不同导致 BF16 规约平局分叉，SHA 不保证一致。'
+          : 'Selected strictly by <strong>seeded AL</strong>: <strong>Thinking ON (<code>B=1</code>) → <code>v2</code> (<code>ThinkDistill-Q8</code>)</strong>; <strong>Thinking OFF (<code>W1/W4</code>) &amp; <code>B≥2</code> concurrency → <code>v1</code> (<code>incoai-Q8</code>)</strong>. Note: <code>2× Cold T=0</code> identical SHA-256 holds <strong>within the same draft</strong>; cross-draft verify width differences can trigger BF16 reduction tie-breaks.'}</p>
+        <div class="tbl-wrap">
+          <table>
+            <thead>
+              <tr>
+                <th style="white-space:normal">${zh ? '维度' : 'Dimension'}</th>
+                <th style="white-space:normal">${zh ? 'MIV · v1 (incoai-Q8)' : 'MIV · v1 (incoai-Q8)'}</th>
+                <th style="white-space:normal">${zh ? 'MIV · v2 (ThinkDistill-Q8)' : 'MIV · v2 (ThinkDistill-Q8)'}</th>
+                <th style="white-space:normal">${zh ? 'Splash 1.8.2 无损 KV (af4g64 + INT8KV)' : 'Splash 1.8.2 Lossless KV (af4g64 + INT8KV)'}</th>
+                <th style="white-space:normal">${zh ? 'Splash 1.8.2 全速有损 (nvfp4 + ResPLE + A8)' : 'Splash 1.8.2 Full-Speed Lossy (nvfp4 + ResPLE + A8)'}</th>
+                <th style="white-space:normal">${zh ? '结论' : 'Verdict'}</th>
+              </tr>
+            </thead>
+            <tbody>${bodyHtml}</tbody>
           </table>
         </div>
       </div>`;
@@ -1854,7 +1957,10 @@
         }));
 
         legendEl.innerHTML = `<div class="legend">
-          ${BENCHMARK_DATA.engines.map(e => `<span class="legend-item"><span class="dot" style="background:var(${e.color})"></span>${zh ? e.zh : e.en}</span>`).join('')}
+          <span class="legend-item"><span class="dot" style="background:var(--pine)"></span>ninfer-metal (miv) · MIVFP4e (Q4: v1/v2)</span>
+          <span class="legend-item"><span class="dot" style="background:var(--slate)"></span>${zh ? 'Splash 1.7.7 · MLX' : 'Splash 1.7.7 · MLX'}</span>
+          <span class="legend-item"><span class="dot" style="background:var(--sky);border:1px solid var(--sky-strong)"></span>${zh ? 'Splash 1.8.2 · af4g64 INT8KV (Qwen4)' : 'Splash 1.8.2 · af4g64 INT8KV (Qwen4)'}</span>
+          <span class="legend-item"><span class="dot" style="background:var(--taupe)"></span>oMLX v0.8.5 · oQ4e</span>
           <span class="legend-meta">${zh ? m.arch_zh : m.arch_en} · ${zh ? '推荐并发' : 'Rec.'} ${m.rec_conc}</span>
         </div>`;
 
@@ -1888,7 +1994,7 @@
         tabsEl.querySelectorAll('button').forEach(b => b.addEventListener('click', () => {
           activeTab3Way = b.dataset.id; render();
         }));
-        document.getElementById('panel').innerHTML = render3WayPanel();
+        document.getElementById('panel').innerHTML = render3WayPanel() + (activeModel === 'qwen4-35b-a3b' ? renderQwen4Splash182Panel() : '');
       } else {
         statusPill.textContent = 'v0.1.0 Archive · 0-ULP 100%';
         statusPill.className = 'pill';

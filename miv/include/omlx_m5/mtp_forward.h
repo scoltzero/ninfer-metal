@@ -256,7 +256,6 @@ public:
              const MetalBuffer &target_trunk_hidden,
              float target_norm_offset,
              const std::filesystem::path &libraries,
-             bool enable_m4_short_routes = false,
              LinearNumericPolicy linear_policy = LinearNumericPolicy::Legacy,
              SamplingContract sampling_contract =
                  SamplingContract::LegacyRejectionV1,

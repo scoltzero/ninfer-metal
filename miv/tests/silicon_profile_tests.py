@@ -90,7 +90,6 @@ class SiliconProfileTests(unittest.TestCase):
             ("Apple M5 Pro", 16, 48, "apple-m5-pro-16gpu", 0.20),
             ("Apple M5", 10, 32, "apple-m5-10gpu", 0.125),
             ("Apple M5", 8, 24, "apple-m5-8gpu", 0.10),
-            ("Apple M4", 10, 16, "apple-m4-dev", 0.0),
         ]
         for chip, gpus, ram, expected_id, expected_scale in cases:
             profile = sp.resolve_silicon_profile(
@@ -101,6 +100,12 @@ class SiliconProfileTests(unittest.TestCase):
                 profile["silicon_spec_prior"]["compute_scale_vs_ultra_80"],
                 expected_scale,
             )
+
+        m4_profile = sp.resolve_silicon_profile(
+            self._facts("Apple M4", 10, 16), auto_load_calibration=False
+        )
+        self.assertEqual(m4_profile["profile_id"], "apple-unknown-host")
+        self.assertEqual(m4_profile["matched_by"], "unrecognized_host")
 
         # Unlisted binned M5 Ultra (e.g. hypothetical 72 GPU) synthesizes ratio prior
         dyn = sp.resolve_silicon_profile(

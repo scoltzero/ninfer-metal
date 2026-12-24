@@ -10,6 +10,12 @@
 
 #include "omlx_m5/engine.h"
 #include "omlx_m5/metal.h"
+#include "../src/native_request_controls.h"
+#include "../src/prefill_command_cost.h"
+#include "../src/spec_controller.h"
+
+#include <bit>
+#include <cstring>
 
 namespace {
 
@@ -83,7 +89,9 @@ void test_ar_native(const std::filesystem::path &fixtures,
          "native AR request failed");
   const auto stats = engine->stats();
   expect(stats.backend_kind == "native" && !stats.artifact_id.empty() &&
-             !stats.route_table_id.empty() && stats.actual_t == 1 &&
+             !stats.route_table_id.empty() &&
+             stats.route_table_id.find(":m4-short") == std::string::npos &&
+             stats.actual_t == 1 &&
              stats.actual_m == 1 && stats.actual_k == 0 &&
              stats.kernel_family == "qwen_forward_a16_metal4" &&
              stats.model_execution_kind == "qwen_dense",
@@ -93,19 +101,7 @@ void test_ar_native(const std::filesystem::path &fixtures,
              stats.short_lane_calls == 0,
          "native AR did not execute every layer or read only selected tokens");
 
-  auto legacy_options = ar_options(fixtures, qwen_metallib);
-  legacy_options.path_overrides["m4_short_routes"] = "off";
-  auto legacy = Engine::create(legacy_options);
-  const auto legacy_tokens = emitted(collect(*legacy, legacy->submit(request)));
-  expect(legacy_tokens == first_tokens &&
-             legacy->stats().route_table_id.find(":m4-short-off") !=
-                 std::string::npos,
-         "forced legacy short route changed model output or identity");
-  legacy->shutdown();
-
-  if (omlx::m5::MetalContext::create()
-          .capabilities()
-          .profile.probe.apple_gpu_family >= 9) {
+  {
     auto split_options = ar_options(fixtures, qwen_metallib);
     split_options.path_overrides["attention_split_kv"] = "on";
     auto split = Engine::create(split_options);
@@ -115,16 +111,6 @@ void test_ar_native(const std::filesystem::path &fixtures,
                    "attention-split-diagnostic-") != std::string::npos,
            "P06 actual Engine split profile changed control output/route");
     split->shutdown();
-
-    auto short_on_options = ar_options(fixtures, qwen_metallib);
-    short_on_options.path_overrides["m4_short_routes"] = "on";
-    auto short_on = Engine::create(short_on_options);
-    expect(emitted(collect(*short_on, short_on->submit(request))) ==
-                   first_tokens &&
-               short_on->stats().route_table_id.find(":m4-short-on") !=
-                   std::string::npos,
-           "explicit m4_short_routes=on failed on Apple9+ GPU");
-    short_on->shutdown();
   }
 
   request.stop_token_seqs = {{first_tokens.front()}};
@@ -187,10 +173,7 @@ void test_real_dflash(const std::filesystem::path &fixtures,
          "real DFlash failed: " + first.back().error);
   expect(emitted(first) == baseline,
          "real DFlash greedy continuation differs from AR");
-  const bool gpu_capable = omlx::m5::MetalContext::create()
-                               .capabilities()
-                               .profile.probe.apple_gpu_family >= 9;
-  if (gpu_capable) {
+  {
     auto split_options = options;
     split_options.path_overrides["attention_split_kv"] = "on";
     auto split_engine = Engine::create(split_options);
@@ -219,12 +202,10 @@ void test_real_dflash(const std::filesystem::path &fixtures,
            "P04 K=0..7 request budget changed greedy continuation");
   }
   request.max_new_tokens = 24;
-  expect(stats.route_table_id.find(gpu_capable ? "selector-gpu-"
-                                               : "selector-cpu-pending-target") !=
-                 std::string::npos &&
-             (!gpu_capable ||
-              (stats.spec_host_read_bytes > 0 &&
-               stats.spec_host_read_bytes < stats.spec_rounds * 6000)),
+  expect(stats.route_table_id.find("selector-gpu-") != std::string::npos &&
+             stats.route_table_id.find(":m4-short") == std::string::npos &&
+             stats.spec_host_read_bytes > 0 &&
+             stats.spec_host_read_bytes < stats.spec_rounds * 6000,
          "P03 production selector route/readback mismatch");
   request.stop_token_seqs = {{baseline[4], baseline[5], baseline[6]}};
   auto stopped = collect(*engine, engine->submit(request));
@@ -247,7 +228,7 @@ void test_real_dflash(const std::filesystem::path &fixtures,
   expect(sampled.size() == 24 &&
              emitted(collect(*engine, engine->submit(request))) == sampled,
          "DFlash seeded sampling failed");
-  if (gpu_capable) {
+  {
     auto gpu_fresh = Engine::create(options);
     const auto new_tokens =
         emitted(collect(*gpu_fresh, gpu_fresh->submit(request)));
@@ -364,6 +345,526 @@ void test_prompt_lookup_tree_fork() {
          "SAM empirical observation packing mismatch");
 }
 
+// [MODEL:Qwen4-35B-A3B] Stage 5B (WI-D4): Synthetic GrammarConstraint forcing
+// deterministic multi-token chains across committed positions.
+class ScriptedForcedGrammar final : public omlx::m5::GrammarConstraint {
+public:
+  struct Segment {
+    std::size_t start_pos = 0U;
+    std::vector<std::uint32_t> tokens;
+  };
+
+  ScriptedForcedGrammar(std::uint32_t vocab_size, std::vector<Segment> segments)
+      : vocab_size_(vocab_size),
+        words_((static_cast<std::size_t>(vocab_size) + 31U) / 32U),
+        segments_(std::move(segments)) {}
+
+  [[nodiscard]] std::size_t mask_words() const noexcept override {
+    return words_;
+  }
+  [[nodiscard]] bool is_active() const noexcept override { return true; }
+  [[nodiscard]] bool is_terminated() const noexcept override { return false; }
+
+  void fill_lookahead_bitmasks(
+      std::span<const std::int32_t> draft_tokens,
+      std::span<std::uint32_t> out_words,
+      std::uint32_t &out_active_rows_bitmask) override {
+    out_active_rows_bitmask = 0U;
+    const std::size_t rows = std::min<std::size_t>(1U + draft_tokens.size(), 32U);
+    std::size_t pos = committed_pos_;
+    for (std::size_t r = 0U; r < rows; ++r) {
+      const auto forced = forced_at(pos);
+      if (forced.has_value()) {
+        auto *row = out_words.data() + r * words_;
+        std::fill_n(row, words_, 0U);
+        const std::uint32_t tok = *forced;
+        row[tok >> 5U] = std::uint32_t{1U} << (tok & 31U);
+        out_active_rows_bitmask |= (std::uint32_t{1U} << r);
+      }
+      if (r < draft_tokens.size()) {
+        if (forced.has_value() &&
+            std::uint32_t(draft_tokens[r]) != *forced) {
+          break;
+        }
+        ++pos;
+      }
+    }
+  }
+
+  void accept_committed(
+      std::span<const std::int32_t> committed_tokens) override {
+    committed_pos_ += committed_tokens.size();
+  }
+
+private:
+  [[nodiscard]] std::optional<std::uint32_t> forced_at(std::size_t pos) const {
+    for (const auto &seg : segments_) {
+      if (pos >= seg.start_pos && pos < seg.start_pos + seg.tokens.size()) {
+        return seg.tokens[pos - seg.start_pos];
+      }
+    }
+    return std::nullopt;
+  }
+
+  std::uint32_t vocab_size_ = 0U;
+  std::size_t words_ = 0U;
+  std::size_t committed_pos_ = 0U;
+  std::vector<Segment> segments_;
+};
+
+void test_dflash_forced_grammar_skip(const std::filesystem::path &fixtures,
+                                     const std::filesystem::path &library) {
+  using omlx::m5::GrammarConstraint;
+  using omlx::m5::SamplingSpec;
+  using omlx::m5::StatsReport;
+  using omlx::m5::ThinkingBudget;
+  auto base_opts = ar_options(fixtures, library);
+  base_opts.sampling_contract = "position_coupled_v1";
+  auto draft = fixtures.parent_path() / "dflash-execution";
+  auto df_opts = base_opts;
+  df_opts.draft_dir = (draft / "source").string();
+  df_opts.path_overrides["draft_artifact"] = (draft / "model.omlxm5").string();
+  df_opts.speculative = {.backend = SpeculativeBackend::dflash2,
+                         .draft_tokens = 7};
+
+  const std::vector<ScriptedForcedGrammar::Segment> segs{
+      {.start_pos = 1U, .tokens = {11U, 12U, 13U, 14U}},
+      {.start_pos = 7U, .tokens = {21U, 22U, 23U}},
+  };
+  const std::vector<ScriptedForcedGrammar::Segment> single_seg{
+      {.start_pos = 1U, .tokens = {11U}},
+  };
+
+  std::vector<std::int32_t> prompt;
+  for (int i = 0; i < 33; ++i) {
+    prompt.push_back((71 * i + 256) % 257);
+  }
+
+  auto run_once = [&](const LoadOptions &opts, bool disable_skip,
+                      const SubmitRequest &req_tmpl,
+                      std::shared_ptr<GrammarConstraint> gc)
+      -> std::pair<std::vector<std::int32_t>, StatsReport> {
+    if (disable_skip) {
+      setenv("OMLX_M5_DISABLE_Q4_S10_GRAMMAR_SKIP_DRAFT", "1", 1);
+    } else {
+      unsetenv("OMLX_M5_DISABLE_Q4_S10_GRAMMAR_SKIP_DRAFT");
+    }
+    auto eng = Engine::create(opts);
+    SubmitRequest req = req_tmpl;
+    req.grammar_constraint = std::move(gc);
+    auto ev = collect(*eng, eng->submit(req));
+    expect(ev.back().kind == EventKind::finished,
+           "forced grammar test failed: " + ev.back().error);
+    auto st = eng->stats();
+    eng->shutdown();
+    unsetenv("OMLX_M5_DISABLE_Q4_S10_GRAMMAR_SKIP_DRAFT");
+    return {emitted(ev), st};
+  };
+
+  // 1) Multi-token forced grammar chains: greedy (T=0) and sampled (T=0.6, seed=42).
+  for (const float temp : {0.0F, 0.6F}) {
+    SubmitRequest req;
+    req.prompt_tokens = prompt;
+    req.max_new_tokens = 18;
+    req.sampling = (temp == 0.0F)
+                       ? SamplingSpec{}
+                       : SamplingSpec{.temperature = 0.6F,
+                                      .top_p = 0.95F,
+                                      .top_k = 16,
+                                      .seed = 42};
+    const auto [ar_toks, ar_st] = run_once(
+        base_opts, false, req,
+        std::make_shared<ScriptedForcedGrammar>(257U, segs));
+    (void)ar_st;
+    const auto [on_toks, on_st] = run_once(
+        df_opts, false, req,
+        std::make_shared<ScriptedForcedGrammar>(257U, segs));
+    const auto [off_toks, off_st] = run_once(
+        df_opts, true, req,
+        std::make_shared<ScriptedForcedGrammar>(257U, segs));
+    expect(on_toks == off_toks && on_toks == ar_toks,
+           "Stage 5B forced grammar E-class output mismatch at T=" +
+               std::to_string(temp));
+    expect(on_toks[1] == 11 && on_toks[2] == 12 && on_toks[3] == 13 &&
+               on_toks[4] == 14 && on_toks[7] == 21 && on_toks[8] == 22 &&
+               on_toks[9] == 23,
+           "Stage 5B forced grammar tokens not emitted at expected positions");
+    expect(on_st.spec_forced_draft_skip_rounds >= 2U &&
+               on_st.spec_forced_draft_skip_tokens >= 7U &&
+               off_st.spec_forced_draft_skip_rounds == 0U &&
+               (on_st.spec_draft_v1_rounds + on_st.spec_draft_v2_rounds) <
+                   (off_st.spec_draft_v1_rounds + off_st.spec_draft_v2_rounds),
+           "Stage 5B did not skip expected DFlash2 rounds at T=" +
+               std::to_string(temp));
+  }
+
+  // 2) Single forced token (m == 1) must NOT skip draft (no skip counter bump).
+  {
+    SubmitRequest req;
+    req.prompt_tokens = prompt;
+    req.max_new_tokens = 12;
+    const auto [on_toks, on_st] = run_once(
+        df_opts, false, req,
+        std::make_shared<ScriptedForcedGrammar>(257U, single_seg));
+    const auto [off_toks, off_st] = run_once(
+        df_opts, true, req,
+        std::make_shared<ScriptedForcedGrammar>(257U, single_seg));
+    expect(on_toks == off_toks && on_toks[1] == 11 &&
+               on_st.spec_forced_draft_skip_rounds == 0U &&
+               off_st.spec_forced_draft_skip_rounds == 0U,
+           "Stage 5B m==1 forced token mismatch or unexpected draft skip");
+  }
+
+  // 3) ThinkingBudget forced close sequence of length 3 skips draft cleanly.
+  {
+    SubmitRequest req;
+    req.prompt_tokens = prompt;
+    req.max_new_tokens = 12;
+    req.thinking_budget = ThinkingBudget{
+        .budget = 2,
+        .start_in_thinking = true,
+        .start_token_ids = {30},
+        .end_token_ids = {32},
+        .force_token_ids = {31, 32, 33},
+    };
+    const auto [on_toks, on_st] = run_once(df_opts, false, req, nullptr);
+    const auto [off_toks, off_st] = run_once(df_opts, true, req, nullptr);
+    expect(on_toks == off_toks &&
+               on_st.spec_forced_draft_skip_rounds >= 1U &&
+               on_st.spec_forced_draft_skip_tokens >= 3U &&
+               off_st.spec_forced_draft_skip_rounds == 0U,
+           "Stage 5B ThinkingBudget forced chain skip mismatch");
+  }
+
+  // 4) Cost-aware skip gate on realistic Qwen4-35B-A3B geometry.
+  {
+    using omlx::m5::detail::AdaptiveSpecController;
+    using omlx::m5::detail::SpecControllerConfig;
+    using omlx::m5::detail::SpecSlotQuery;
+    SpecControllerConfig cfg;
+    cfg.is_qwen4_exp = true;
+    cfg.hidden_size = 2048U;
+    cfg.num_layers = 40U;
+    cfg.full_attn_layers = 10U;
+    cfg.num_experts = 256U;
+    cfg.experts_per_token = 8U;
+    cfg.draft_is_dflash2 = true;
+    cfg.draft_is_q8 = true;
+    cfg.gpu_cores = 80U;
+    cfg.max_draft_tokens = 7U;
+    AdaptiveSpecController ctl(cfg);
+    ctl.reset_slot(0U, 0.0F);
+    const SpecSlotQuery q{.slot = 0U,
+                          .max_k = 7U,
+                          .context_tokens = 1024U,
+                          .temperature = 0.0F};
+    expect(!ctl.should_skip_draft_for_forced_chain(q, 1U, false),
+           "skip gate must not skip m=1");
+    expect(!ctl.should_skip_draft_for_forced_chain(q, 2U, false),
+           "skip gate must not skip m=2 at T=0 warmup");
+    expect(ctl.should_skip_draft_for_forced_chain(q, 4U, false),
+           "skip gate should skip m=4 at T=0 warmup");
+    expect(ctl.should_skip_draft_for_forced_chain(q, 5U, false),
+           "skip gate should skip m=5 at T=0 warmup");
+    expect(ctl.should_skip_draft_for_forced_chain(q, 7U, false),
+           "skip gate should skip m=7 at T=0 warmup");
+    expect(ctl.should_skip_draft_for_forced_chain(q, 2U, true),
+           "skip gate must skip m=2 for ThinkingBudget");
+  }
+}
+
+void test_request_sampler_vocab_padding_masked(
+    const std::filesystem::path &library) {
+  using omlx::m5::GpuSamplingOptions;
+  using omlx::m5::MetalContext;
+  using omlx::m5::SamplingContract;
+  using omlx::m5::detail::RequestGpuSampler;
+  auto ctx = MetalContext::create();
+  constexpr std::uint32_t kVocab = 257U;  // > 32 -> mask_words_per_row_ = 9
+  constexpr std::size_t kShortWords = 1U; // tokens 0..31 valid, 32..256 padding
+  constexpr std::uint32_t kAllowedTok = 5U;
+
+  auto float_to_bf16 = [](float v) -> std::uint16_t {
+    const std::uint32_t bits = std::bit_cast<std::uint32_t>(v);
+    return static_cast<std::uint16_t>(bits >> 16U);
+  };
+  std::vector<std::uint16_t> host_logits(kVocab, float_to_bf16(0.0F));
+  host_logits[kAllowedTok] = float_to_bf16(1.0F);
+  // Simulate unmasked padding tokens >= kShortWords*32 with huge logits.
+  for (std::uint32_t t = 32U; t < kVocab; ++t) {
+    host_logits[t] = float_to_bf16(20.0F);
+  }
+  auto raw_buf = ctx.make_buffer(std::uint64_t(kVocab) * 2ULL);
+  raw_buf.write(std::as_bytes(std::span<const std::uint16_t>(host_logits)));
+
+  const auto lib_dir = library.parent_path();
+  RequestGpuSampler sampler(ctx, lib_dir, raw_buf, kVocab, 0U);
+  const std::vector<std::uint32_t> short_mask{1U << kAllowedTok};
+  const std::array<std::array<std::uint32_t, 2>, 1> ranges{{{0U, 0U}}};
+
+  for (const float temp : {0.0F, 0.6F}) {
+    GpuSamplingOptions opts;
+    opts.temperature = temp;
+    opts.top_k = (temp > 0.0F) ? 20U : 1U;
+    opts.top_p = 1.0F;
+    opts.seed = (temp > 0.0F) ? 42ULL : 0ULL;
+    opts.contract = SamplingContract::PositionCoupledV1;
+    const auto row = omlx::m5::make_position_sampling_row(
+        omlx::m5::make_target_coupling_key(opts,
+                                           SamplingContract::PositionCoupledV1),
+        1ULL, true);
+
+    const auto r_sample = sampler.sample(std::span(&row, 1), ranges, {}, 0U,
+                                         short_mask, kShortWords, 1U);
+    expect(r_sample.tokens.size() == 1U && r_sample.tokens[0] == kAllowedTok,
+           "RequestGpuSampler::sample leaked out-of-vocab padding token at T=" +
+               std::to_string(temp) +
+               " got=" + std::to_string(r_sample.tokens[0]));
+
+    const auto r_cached = sampler.sample_cached(
+        row, std::as_bytes(std::span<const std::uint16_t>(host_logits)), {},
+        short_mask, kShortWords, 1U);
+    expect(r_cached.tokens.size() == 1U && r_cached.tokens[0] == kAllowedTok,
+           "RequestGpuSampler::sample_cached leaked out-of-vocab padding token "
+           "at T=" +
+               std::to_string(temp) +
+               " got=" + std::to_string(r_cached.tokens[0]));
+  }
+}
+
+void test_prefill_command_cost_stage6a() {
+  using omlx::m5::CommandAttentionReach;
+  using omlx::m5::PrefillCommandCost;
+  using CutCause = PrefillCommandCost::CutCause;
+
+  const CommandAttentionReach q4_reach{
+      .full_attention_layers = 10U,
+      .window_tokens = 0U,
+      .dense_history_tokens = 2048U,
+      .selected_tokens = 2048U,
+      .block_tokens = 4U,
+      .include_indexer_pairs = true,
+  };
+  expect(PrefillCommandCost::kDefaultDecodeGapMs == 250.0 &&
+             PrefillCommandCost::kDefaultDecodeShare == 0.90,
+         "Stage 6A default decode gap/share mismatch");
+
+  // 1. Unmeasured cold start returns floor=512.
+  {
+    PrefillCommandCost model(q4_reach);
+    expect(!model.has_observations(), "fresh model must have no observations");
+    const auto cold = model.cut_rows(0U, 16384U, 4096U, 300.0, 512U);
+    expect(cold.rows == 512U && cold.cause == CutCause::UnmeasuredFloor,
+           "unmeasured cold start should return 512 UnmeasuredFloor, got " +
+               std::to_string(cold.rows));
+
+    // Sub-64 observations must be ignored.
+    model.observe(0U, 32U, 50.0);
+    expect(!model.has_observations(), "sub-64 observation must be ignored");
+  }
+
+  // 2. Online linear fit & 64-tok alignment (synthetic M5U-like Qwen4).
+  {
+    PrefillCommandCost model(q4_reach);
+    for (int i = 0; i < 12; ++i) {
+      const std::uint32_t rows = (i % 2 == 0) ? 512U : 4096U;
+      const double ms = 30.0 + 0.072 * double(rows);
+      model.observe(0U, rows, ms);
+    }
+    const auto c250 = model.cut_rows(0U, 16384U, 4096U, 250.0, 512U);
+    expect(c250.rows % 64U == 0U && c250.rows >= 2560U && c250.rows <= 3200U,
+           "expected 64-aligned cut in [2560, 3200] for gap=250ms, got " +
+               std::to_string(c250.rows));
+    const auto c300 = model.cut_rows(0U, 16384U, 4096U, 300.0, 512U);
+    expect(c300.rows % 64U == 0U && c300.rows > c250.rows && c300.rows <= 4096U,
+           "expected gap=300ms cut > gap=250ms cut and <= 4096, got " +
+               std::to_string(c300.rows));
+  }
+
+  // 2b. Slow hardware clamps to floor=512 (CutCause::Floor).
+  {
+    PrefillCommandCost slow(q4_reach);
+    for (int i = 0; i < 10; ++i) {
+      const std::uint32_t rows = (i % 2 == 0) ? 512U : 2048U;
+      slow.observe(0U, rows, 100.0 + 0.8 * double(rows));
+    }
+    const auto cslow = slow.cut_rows(0U, 16384U, 4096U, 300.0, 512U);
+    expect(cslow.rows == 512U && cslow.cause == CutCause::Floor,
+           "slow hardware should clamp to 512 Floor, got " +
+               std::to_string(cslow.rows));
+  }
+
+  // 3. Deep-context shrinking tracks indexer pairs across 0..200K.
+  {
+    PrefillCommandCost deep(q4_reach);
+    for (int i = 0; i < 20; ++i) {
+      const std::uint64_t pos = std::uint64_t(i % 4) * 65536ULL;
+      const std::uint32_t rows = (i % 2 == 0) ? 1024U : 3072U;
+      const std::uint64_t pairs =
+          omlx::m5::compute_prefill_attention_pairs(q4_reach, pos, rows);
+      const double ms = 25.0 + 0.065 * double(rows) + 1.2e-7 * double(pairs);
+      deep.observe(pos, rows, ms);
+    }
+    const auto near_cut = deep.cut_rows(0U, 16384U, 4096U, 250.0, 512U);
+    const auto far_cut = deep.cut_rows(196608U, 16384U, 4096U, 250.0, 512U);
+    expect(near_cut.rows % 64U == 0U && far_cut.rows % 64U == 0U &&
+               far_cut.rows >= 512U && far_cut.rows < near_cut.rows,
+           "deep-context cut should shrink below pos=0 cut: near=" +
+               std::to_string(near_cut.rows) +
+               " far=" + std::to_string(far_cut.rows));
+  }
+
+  // 4. Tail smoothing, <64 sliver avoidance, natural <64 prompt, unaligned pos.
+  {
+    PrefillCommandCost model(q4_reach);
+    for (int i = 0; i < 12; ++i) {
+      const std::uint32_t rows = (i % 2 == 0) ? 512U : 4096U;
+      model.observe(0U, rows, 30.0 + 0.072 * double(rows));
+    }
+    const auto base = model.cut_rows(0U, 16384U, 4096U, 250.0, 512U);
+    // Whole rest: 5% over unit and <= most.
+    const std::uint32_t rem_whole =
+        std::min<std::uint32_t>(4096U, base.rows + 128U);
+    const auto whole = model.cut_rows(0U, rem_whole, 4096U, 250.0, 512U);
+    expect(whole.rows == rem_whole && whole.cause == CutCause::Rest,
+           "expected whole rest within kWholeRest, got " +
+               std::to_string(whole.rows));
+
+    // Balanced half split: remaining = 3200 with fits ~3008 -> ~1600.
+    const auto half = model.cut_rows(0U, 3200U, 2048U, 250.0, 512U);
+    expect(half.cause == CutCause::HalfRest && half.rows == 1600U,
+           "expected balanced HalfRest=1600, got " +
+               std::to_string(half.rows));
+
+    // Avoid <64 trailing sliver when remaining > most.
+    const auto base_capped = model.cut_rows(0U, 16384U, 2048U, 250.0, 512U);
+    const std::uint32_t rem_sliver = base_capped.rows + 32U;
+    const auto nosliver =
+        model.cut_rows(0U, rem_sliver, base_capped.rows, 250.0, 512U);
+    expect(nosliver.rows % 64U == 0U && rem_sliver - nosliver.rows >= 64U,
+           "expected sliver trim leaving >=64 tail, got cut=" +
+               std::to_string(nosliver.rows) +
+               " rem=" + std::to_string(rem_sliver));
+
+    // Natural <64 prompt runs whole without inflating.
+    const auto tiny = model.cut_rows(0U, 40U, 4096U, 250.0, 512U);
+    expect(tiny.rows == 40U && tiny.cause == CutCause::Rest,
+           "natural <64 prompt must run whole");
+
+    // Unaligned pos=100 snaps non-final cut to 64-tok KV boundary.
+    const auto unal = model.cut_rows(100U, 16384U, 4096U, 250.0, 512U);
+    expect((100U + unal.rows) % 64U == 0U && unal.rows >= 64U,
+           "unaligned cut must land on 64-tok boundary, got " +
+               std::to_string(unal.rows));
+  }
+
+  // 5. Outlier spike resistance via kMostOverPrice=2.0.
+  {
+    PrefillCommandCost model(q4_reach);
+    for (int i = 0; i < 12; ++i) {
+      const std::uint32_t rows = (i % 2 == 0) ? 512U : 4096U;
+      model.observe(0U, rows, 30.0 + 0.072 * double(rows));
+    }
+    const auto before = model.cut_rows(0U, 16384U, 4096U, 250.0, 512U);
+    model.observe(0U, 3072U, 2500.0); // 10x stall spike
+    const auto after = model.cut_rows(0U, 16384U, 4096U, 250.0, 512U);
+    expect(after.rows >= 1536U && after.rows <= before.rows,
+           "outlier spike should be damped without collapsing to 512: before=" +
+               std::to_string(before.rows) +
+               " after=" + std::to_string(after.rows));
+  }
+}
+
+void test_request_control_state_penalties() {
+  using omlx::m5::detail::RequestControlState;
+  using omlx::m5::detail::RequestPenaltyToken;
+  auto find_tok = [](const std::vector<RequestPenaltyToken> &entries,
+                     std::uint32_t tok) -> const RequestPenaltyToken * {
+    for (const auto &e : entries) {
+      if (e.token == tok)
+        return &e;
+    }
+    return nullptr;
+  };
+
+  // 1. Presence/frequency penalties must apply to all completion tokens beyond
+  //    the old 20-token window, never leak prompt tokens, and isolate trial copies.
+  {
+    SubmitRequest req;
+    req.prompt_tokens = {1, 2, 3};
+    req.sampling.presence_penalty = 1.5F;
+    req.sampling.frequency_penalty = 0.25F;
+    req.sampling.repetition_penalty = 1.0F;
+    RequestControlState ctrl(req, 512U);
+    std::vector<RequestPenaltyToken> entries;
+    ctrl.append_penalties(entries);
+    expect(entries.empty(),
+           "presence/frequency penalties must not include prompt tokens before generation");
+
+    ctrl.accept(10);
+    ctrl.accept(10);
+    for (std::int32_t t = 100; t < 130; ++t) {
+      ctrl.accept(t);
+    }
+    entries.clear();
+    ctrl.append_penalties(entries);
+    expect(find_tok(entries, 1) == nullptr && find_tok(entries, 2) == nullptr &&
+               find_tok(entries, 3) == nullptr,
+           "prompt tokens must stay absent from presence/frequency penalties");
+    const auto *p10 = find_tok(entries, 10);
+    expect(p10 != nullptr && std::abs(p10->presence - 1.5F) < 1e-6F &&
+               std::abs(p10->frequency - 0.5F) < 1e-6F,
+           "generated token beyond 20-token window must keep full presence/frequency penalty");
+    expect(entries.size() == 31U,
+           "expected exactly 31 unique completion tokens in penalties");
+
+    auto trial = ctrl;
+    trial.accept(10);
+    std::vector<RequestPenaltyToken> trial_entries;
+    trial.append_penalties(trial_entries);
+    const auto *tp10 = find_tok(trial_entries, 10);
+    expect(tp10 != nullptr && std::abs(tp10->frequency - 0.75F) < 1e-6F,
+           "speculative trial copy must accumulate frequency penalty locally");
+    entries.clear();
+    ctrl.append_penalties(entries);
+    const auto *mp10 = find_tok(entries, 10);
+    expect(mp10 != nullptr && std::abs(mp10->frequency - 0.5F) < 1e-6F,
+           "speculative trial copy must not mutate master completion counts");
+  }
+
+  // 2. Combined repetition_penalty (windowed, includes prompt tail) and
+  //    presence_penalty (unbounded completion-only) must stay cleanly separated.
+  {
+    SubmitRequest req;
+    req.prompt_tokens = {1, 2, 3};
+    req.sampling.repetition_penalty = 1.2F;
+    req.sampling.repetition_context_size = 2;
+    req.sampling.presence_penalty = 1.0F;
+    req.sampling.frequency_penalty = 0.0F;
+    RequestControlState ctrl(req, 512U);
+    std::vector<RequestPenaltyToken> entries;
+    ctrl.append_penalties(entries);
+    const auto *p3 = find_tok(entries, 3);
+    expect(p3 != nullptr && std::abs(p3->repetition - 1.2F) < 1e-6F &&
+               std::abs(p3->presence - 0.0F) < 1e-6F,
+           "prompt token in repetition window must have repetition penalty only");
+    expect(find_tok(entries, 1) == nullptr && find_tok(entries, 2) != nullptr,
+           "repetition window must honor repetition_context_size=2");
+
+    ctrl.accept(10);
+    ctrl.accept(11);
+    ctrl.accept(12);
+    entries.clear();
+    ctrl.append_penalties(entries);
+    expect(find_tok(entries, 3) == nullptr,
+           "evicted prompt token must leave repetition_penalty window");
+    const auto *g10 = find_tok(entries, 10);
+    expect(g10 != nullptr && std::abs(g10->presence - 1.0F) < 1e-6F &&
+               std::abs(g10->repetition - 1.0F) < 1e-6F,
+           "evicted generated token must keep presence_penalty without repetition_penalty");
+  }
+}
+
 } // namespace
 
 int main(int argc, char **argv) {
@@ -373,9 +874,13 @@ int main(int argc, char **argv) {
           "usage: omlx_m5_b6_native_backend_tests TARGET_FIXTURES "
           "QWEN_METALLIB DRAFT_ARTIFACT DRAFT_CONFIG DFLASH_METALLIB");
     }
+    test_prefill_command_cost_stage6a();
     test_prompt_lookup_tree_fork();
+    test_request_control_state_penalties();
     test_ar_native(argv[1], argv[2]);
     test_real_dflash(argv[1], argv[2]);
+    test_dflash_forced_grammar_skip(argv[1], argv[2]);
+    test_request_sampler_vocab_padding_masked(argv[2]);
     test_dflash_native(argv[1], argv[2], argv[3], argv[4], argv[5]);
     std::cout << "B6 native backend tests passed\n";
     return 0;

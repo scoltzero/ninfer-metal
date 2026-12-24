@@ -256,13 +256,15 @@ target_link_libraries(
   omlx_m5_core_runtime)
 add_dependencies(
   omlx_m5_serve_e2e
-  omlx_m5_mock_spi_provider)
+  omlx_m5_mock_spi_provider
+  ninfer-metal-serve)
 add_test(
   NAME omlx_m5_serve_e2e
   COMMAND
     $<TARGET_FILE:omlx_m5_serve_e2e>
     "${CMAKE_SOURCE_DIR}/models"
     $<TARGET_FILE:omlx_m5_mock_spi_provider>)
+set_tests_properties(omlx_m5_serve_e2e PROPERTIES LABELS core)
 
 # [MODEL:DeepSeek-V4.1-Flash] Stage 6 1214 Jinja & Serve Test Suite
 add_executable(
@@ -294,6 +296,7 @@ target_link_libraries(
 add_test(
   NAME omlx_m5_dsv41_stage6_serve
   COMMAND $<TARGET_FILE:omlx_m5_dsv41_stage6_serve_tests>)
+set_tests_properties(omlx_m5_dsv41_stage6_serve PROPERTIES LABELS core)
 
 add_executable(
   omlx_m5_prefill_switches_spi_tests
@@ -322,6 +325,7 @@ add_test(
   COMMAND
     $<TARGET_FILE:omlx_m5_prefill_switches_spi_tests>
     $<TARGET_FILE:mseries_backendd>)
+set_tests_properties(prefill_switches_spi_tests PROPERTIES LABELS core)
 
 add_executable(
   omlx_m5_prefill_matrix_bench

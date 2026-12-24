@@ -201,8 +201,12 @@ pub(crate) struct MivQwen3ReasoningParser {
 
 impl MivQwen3ReasoningParser {
     pub(crate) fn new() -> Self {
+        Self::new_with_initial_state(false)
+    }
+
+    pub(crate) fn new_with_initial_state(in_reasoning: bool) -> Self {
         Self {
-            in_reasoning: false,
+            in_reasoning,
             stripped_start: false,
             closed_reasoning: false,
             emitted_reasoning: false,

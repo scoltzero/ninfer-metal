@@ -251,29 +251,6 @@ SILICON_PRESETS: dict[str, SiliconPreset] = {
         moe_grouped_vs_fallback_active_tokens_prior=8,
         notes="Binned base Apple M5 (8 GPU/NAX, 153 GB/s nominal). 27B/35B full residency requires >=32 GB and tight context limits.",
     ),
-    "apple-m4-dev": SiliconPreset(
-        profile_id="apple-m4-dev",
-        chip_family="M4",
-        chip_variant="Dev-Host",
-        generation="Apple9",
-        support_tier_prior="Tier C (dev/correctness only; no NAX)",
-        gpu_cores_nominal=10,
-        nax_units_nominal=0,
-        die_count_nominal=1,
-        fusion_topology="single_die",
-        memory_bandwidth_gbs_nominal=120.0,
-        compute_scale_vs_ultra_80=0.0,
-        bandwidth_scale_vs_ultra_80=0.10,
-        linear_nax_min_tokens_prior=0,
-        linear_split_k_target_slices_prior=1,
-        attention_split_kv_min_context_prior=32768,
-        attention_split_kv_partitions_prior=2,
-        gdn_prefill_tb8_min_tokens_prior=512,
-        moe_prefill_nax_min_tokens_prior=8,
-        dflash2_draft_tokens_prior=0,
-        moe_grouped_vs_fallback_active_tokens_prior=8,
-        notes="Development and correctness host (Apple9). Not a performance qualification target.",
-    ),
 }
 
 # Exact workload memory figures aligned with m5-ultra-arrival-runbook.md (Section 3.1/3.2)
@@ -530,9 +507,6 @@ def match_silicon_preset(
         if gpu_core_count == 8:
             return SILICON_PRESETS["apple-m5-8gpu"], "exact_chip_and_gpu_cores"
         return _synthesize_m5_ratio_prior(chip, gpu_core_count), "dynamic_m5_ratio_prior"
-
-    if "m4" in lower:
-        return SILICON_PRESETS["apple-m4-dev"], "exact_chip_family_dev_host"
 
     fallback = SiliconPreset(
         profile_id="apple-unknown-host",

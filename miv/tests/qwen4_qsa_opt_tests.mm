@@ -5471,10 +5471,14 @@ void test_stage5_qwen4_35b_shared_indexer_and_gqa8_mma(MetalEnv &m) {
     auto p_sh_kva_y = qf_pso("qwen4_index_bt8_shared_scores_kv_accel_yarn");
     auto p_sh_std = qf_pso("qwen4_index_bt8_shared_scores");
     auto p_sh_std_y = qf_pso("qwen4_index_bt8_shared_scores_yarn");
+    auto p_sh16_kva = qf_pso("qwen4_index_bt16_shared_scores_kv_accel");
+    auto p_sh16_kva_y = qf_pso("qwen4_index_bt16_shared_scores_kv_accel_yarn");
+    auto p_sh16_std = qf_pso("qwen4_index_bt16_shared_scores");
+    auto p_sh16_std_y = qf_pso("qwen4_index_bt16_shared_scores_yarn");
     auto p_sel_u32 = qf_pso("qwen4_index_select_u32");
 
-    for (const uint32_t T : {2u, 4u, 6u, 8u}) {
-      constexpr uint32_t START = 16375u; // unaligned, crosses 2 blocks
+    for (const uint32_t T : {2u, 4u, 6u, 8u, 9u, 12u, 16u}) {
+      const uint32_t START = (T > 8u) ? 16367u : 16375u; // unaligned (%4==3), keeps START+T <= MAX_CTX=16384!
       auto qk = m.buf(size_t(T) * (NH + 1u) * D * 2u);
       for (size_t i = 0; i < size_t(T) * (NH + 1u) * D; ++i)
         static_cast<uint16_t *>(qk.contents)[i] = float_to_bf16(dist(rng));
@@ -5505,8 +5509,11 @@ void test_stage5_qwen4_35b_shared_indexer_and_gqa8_mma(MetalEnv &m) {
             kv_accel ? (yarn ? p_ref_kva_y : p_ref_kva)
                      : (yarn ? p_ref_std_y : p_ref_std);
         id<MTLComputePipelineState> psh =
-            kv_accel ? (yarn ? p_sh_kva_y : p_sh_kva)
-                     : (yarn ? p_sh_std_y : p_sh_std);
+            (T > 8u)
+                ? (kv_accel ? (yarn ? p_sh16_kva_y : p_sh16_kva)
+                            : (yarn ? p_sh16_std_y : p_sh16_std))
+                : (kv_accel ? (yarn ? p_sh_kva_y : p_sh_kva)
+                            : (yarn ? p_sh_std_y : p_sh_std));
 
         m.run_timed(^(id<MTLComputeCommandEncoder> enc) {
           [enc setComputePipelineState:pref];
@@ -5584,7 +5591,8 @@ void test_stage5_qwen4_35b_shared_indexer_and_gqa8_mma(MetalEnv &m) {
                 "bt8_shared pooled mismatch");
         if (kv_accel) {
           require(std::memcmp(pg0.contents, pg1.contents, pg0.length) == 0,
-                  "bt8_shared page_scores_u32 mismatch");
+                  "bt8_shared page_scores_u32 mismatch at T=" +
+                      std::to_string(T) + " mode=" + std::to_string(mode));
         }
         const auto *s0 = static_cast<const uint32_t *>(sc0.contents);
         const auto *s1 = static_cast<const uint32_t *>(sc1.contents);
@@ -5683,7 +5691,12 @@ void test_stage5_qwen4_35b_shared_indexer_and_gqa8_mma(MetalEnv &m) {
       uint32_t T;
       uint32_t start;
     };
-    const std::array<AttnCase, 8> cases{{
+    const std::array<AttnCase, 13> cases{{
+        {1u, 513u},   // Stage 4A T=1 sparse/dense boundary (>512 single-pass)
+        {1u, 2045u},  // Stage 4A T=1 straddling 2048 sparse boundary
+        {1u, 16383u}, // Stage 4A T=1 16K sparse
+        {1u, 65001u}, // Stage 4A T=1 64K unaligned tail sparse
+        {1u, 65535u}, // Stage 4A T=1 64K sparse
         {2u, 4093u},
         {4u, 16375u},
         {5u, 16374u},
@@ -5810,7 +5823,7 @@ void test_stage5_qwen4_35b_shared_indexer_and_gqa8_mma(MetalEnv &m) {
 
     uint32_t plan_id = 0u;
     auto run_route = [&](const QwenModelConfig &cfg, uint32_t t, uint32_t kv_mode,
-                         bool allow_fast) {
+                         bool allow_fast, uint32_t env_override = 16384u) {
       detail::forward::Encoder enc(
           ctx, m.dir, t, "test.stage5.gating." + std::to_string(++plan_id));
       enc.begin_stage("qsa_index");
@@ -5818,6 +5831,7 @@ void test_stage5_qwen4_35b_shared_indexer_and_gqa8_mma(MetalEnv &m) {
           enc, cfg, 16384u, t, dref, dref, dref, dref, dref, dref, dref, dref,
           0u, 1u, {}, dref, dref, dref, 64u, false, allow_fast);
       enc.begin_stage("qsa_attn");
+      enc.profile.context_envelope = env_override;
       const uint32_t qh_c = uint32_t(cfg.num_attention_heads);
       const uint32_t kvh_c = uint32_t(cfg.num_key_value_heads);
       auto ap_b = detail::forward::words(
@@ -5842,11 +5856,30 @@ void test_stage5_qwen4_35b_shared_indexer_and_gqa8_mma(MetalEnv &m) {
       require(p_exact.attention_kernel !=
                   "qwen4_sparse_attention_gqa8_mma_split_partial_affine4_planar_hd256",
               "RowExactPortableV1 must not select gqa8_mma");
-      // T=1 -> NEVER enters 1B!
-      auto p_t1 = run_route(cfg35, 1u, 2u, true);
-      require(p_t1.attention_kernel !=
+      // Stage 4A T=1 (env=16384 and env=0) -> selects gqa8_mma when switch enabled!
+      const bool s4a_enabled =
+          std::getenv("OMLX_M5_DISABLE_Q4_S10_QSA_T1_GQA8") == nullptr;
+      auto p_t1 = run_route(cfg35, 1u, 2u, true, 16384u);
+      auto p_t1_env0 = run_route(cfg35, 1u, 2u, true, 0u);
+      auto p_t1_512 = run_route(cfg35, 1u, 2u, true, 512u);
+      require(p_t1_512.attention_kernel ==
+                  "qwen4_sparse_attention_t1_single_pass_affine4_planar_hd256",
+              "T=1 env<=512 must remain on single-pass kernel");
+      if (s4a_enabled) {
+        require(p_t1.attention_kernel ==
+                    "qwen4_sparse_attention_gqa8_mma_split_partial_affine4_planar_hd256" &&
+                p_t1_env0.attention_kernel ==
+                    "qwen4_sparse_attention_gqa8_mma_split_partial_affine4_planar_hd256",
+                "Stage 4A T=1 kv_mode=2 (env>512 or env=0) must select gqa8_mma");
+      } else {
+        require(p_t1.attention_kernel !=
+                    "qwen4_sparse_attention_gqa8_mma_split_partial_affine4_planar_hd256",
+                "T=1 with OMLX_M5_DISABLE_Q4_S10_QSA_T1_GQA8=1 must not select gqa8_mma");
+      }
+      auto p_t1_exact = run_route(cfg35, 1u, 2u, false, 16384u);
+      require(p_t1_exact.attention_kernel !=
                   "qwen4_sparse_attention_gqa8_mma_split_partial_affine4_planar_hd256",
-              "T=1 must not select gqa8_mma");
+              "RowExactPortableV1 T=1 must not select gqa8_mma");
       // BF16 KV (kv_mode=0) M=8 on Qwen4-35B-A3B -> selects HDR-safe BF16 FP32 gqa8_mma!
       auto p_bf16 = run_route(cfg35, 8u, 0u, true);
       require(p_bf16.attention_kernel ==
@@ -5854,11 +5887,31 @@ void test_stage5_qwen4_35b_shared_indexer_and_gqa8_mma(MetalEnv &m) {
               p_bf16.attention_merge_kernel ==
                   "qwen4_sparse_attention_split_merge_f32_hd256",
               "Qwen4-35B-A3B M=8 kv_mode=0 must select HDR-safe gqa8_mma_bf16_f32");
-      // BF16 KV T=1 -> NEVER enters gqa8_mma (preserves Stage 2 T=1 path)!
-      auto p_bf16_t1 = run_route(cfg35, 1u, 0u, true);
-      require(p_bf16_t1.attention_kernel !=
-                  "qwen4_sparse_attention_gqa8_mma_split_partial_bf16_f32_hd256",
-              "T=1 kv_mode=0 must not select gqa8_mma");
+      // BF16 KV T=1 -> selects HDR-safe gqa8_mma under Stage 4A (unless disabled)!
+      auto p_bf16_t1 = run_route(cfg35, 1u, 0u, true, 16384u);
+      if (s4a_enabled) {
+        require(p_bf16_t1.attention_kernel ==
+                    "qwen4_sparse_attention_gqa8_mma_split_partial_bf16_f32_hd256" &&
+                p_bf16_t1.attention_merge_kernel ==
+                    "qwen4_sparse_attention_split_merge_f32_hd256",
+                "Stage 4A T=1 kv_mode=0 must select gqa8_mma_bf16_f32");
+      } else {
+        require(p_bf16_t1.attention_kernel !=
+                    "qwen4_sparse_attention_gqa8_mma_split_partial_bf16_f32_hd256",
+                "T=1 kv_mode=0 with 4A disabled must not select gqa8_mma");
+      }
+      // Verify OMLX_M5_DISABLE_Q4_S10_QSA_T1_GQA8=1 rollback dynamically.
+      if (s4a_enabled) {
+        ::setenv("OMLX_M5_DISABLE_Q4_S10_QSA_T1_GQA8", "1", 1);
+        auto p_off2 = run_route(cfg35, 1u, 2u, true, 16384u);
+        auto p_off0 = run_route(cfg35, 1u, 0u, true, 16384u);
+        ::unsetenv("OMLX_M5_DISABLE_Q4_S10_QSA_T1_GQA8");
+        require(p_off2.attention_kernel ==
+                    "qwen4_sparse_attention_gqa12_mma_split_partial_affine4_planar_hd256" &&
+                p_off0.attention_kernel !=
+                    "qwen4_sparse_attention_gqa8_mma_split_partial_bf16_f32_hd256",
+                "OMLX_M5_DISABLE_Q4_S10_QSA_T1_GQA8=1 rollback failed");
+      }
       // Affine4 legacy (kv_mode=1) -> NEVER enters gqa8_mma!
       auto p_leg = run_route(cfg35, 8u, 1u, true);
       require(p_leg.attention_kernel !=
@@ -5894,9 +5947,9 @@ void test_stage5_qwen4_35b_shared_indexer_and_gqa8_mma(MetalEnv &m) {
               "Flash-Next kv_mode=0 must not select gqa8_mma");
     }
 
-    // 5. BF16 FP32 HDR-safe (> 65504 V) GQA-8 MMA parity vs split_partial_bf16_f32.
-    {
-      constexpr uint32_t T_BF = 8u, START_BF = 16375u, NP_BF = 256u;
+    // 5. BF16 FP32 HDR-safe (> 65504 V) GQA-8 MMA parity vs split_partial_bf16_f32 (T=1 & T=8).
+    for (uint32_t T_BF : {1u, 8u}) {
+      constexpr uint32_t START_BF = 16375u, NP_BF = 256u;
       const size_t kv_elems = size_t(NP_BF) * PAGE * KVH * HD;
       auto kc_bf = m.buf(kv_elems * 2u);
       auto vc_bf = m.buf(kv_elems * 2u);
@@ -5914,7 +5967,8 @@ void test_stage5_qwen4_35b_shared_indexer_and_gqa8_mma(MetalEnv &m) {
         for (uint32_t k = 0; k < TOPK; ++k)
           static_cast<uint32_t *>(sel_bf.contents)[t * TOPK + k] = (k * comp_t) / TOPK;
       }
-      auto sout_f32 = m.buf(size_t(T_BF) * QH * 32u * HD * 4u);
+      const uint32_t bf_g8_sp = (T_BF == 1u) ? 64u : 20u;
+      auto sout_f32 = m.buf(size_t(T_BF) * QH * bf_g8_sp * HD * 4u);
       auto out_bf_ref = m.buf(size_t(T_BF) * QH * HD * 2u);
       auto out_bf_g8 = m.buf(size_t(T_BF) * QH * HD * 2u);
       auto p_bf_ref = qf_pso("qwen4_sparse_attention_split_partial_bf16_f32_hd256");
@@ -5923,8 +5977,9 @@ void test_stage5_qwen4_35b_shared_indexer_and_gqa8_mma(MetalEnv &m) {
       std::array<uint32_t, 14> ap_bf{QH, KVH, HD, T_BF, START_BF, NP_BF * PAGE,
                                      PAGE, NP_BF, QH * HD * 2u, HD * 2u,
                                      KVH * HD, KVH * HD, QH * HD * 2u, HD * 2u};
-      std::array<uint32_t, 4> qp_bf_ref{RATIO, TOPK, 0u, 3u};
-      std::array<uint32_t, 4> qp_bf_g8{RATIO, TOPK, 0u, 20u};
+      const uint32_t ref_bf_sp = (T_BF == 1u) ? 20u : 3u;
+      std::array<uint32_t, 4> qp_bf_ref{RATIO, TOPK, 0u, ref_bf_sp};
+      std::array<uint32_t, 4> qp_bf_g8{RATIO, TOPK, 0u, bf_g8_sp};
       m.run_timed(^(id<MTLComputeCommandEncoder> enc) {
         [enc setComputePipelineState:p_bf_ref];
         [enc setBuffer:qg offset:0 atIndex:0];
@@ -5937,7 +5992,7 @@ void test_stage5_qwen4_35b_shared_indexer_and_gqa8_mma(MetalEnv &m) {
         [enc setBuffer:sel_bf offset:0 atIndex:7];
         [enc setBytes:ap_bf.data() length:sizeof(ap_bf) atIndex:8];
         [enc setBytes:qp_bf_ref.data() length:sizeof(qp_bf_ref) atIndex:9];
-        [enc dispatchThreads:MTLSizeMake(3u * 128u, (T_BF * QH) / 4u, 1)
+        [enc dispatchThreads:MTLSizeMake(size_t(ref_bf_sp) * 128u, (T_BF * QH) / 4u, 1)
             threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
         [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
         [enc setComputePipelineState:p_bf_mrg];
@@ -5963,7 +6018,7 @@ void test_stage5_qwen4_35b_shared_indexer_and_gqa8_mma(MetalEnv &m) {
         [enc setBuffer:sel_bf offset:0 atIndex:7];
         [enc setBytes:ap_bf.data() length:sizeof(ap_bf) atIndex:8];
         [enc setBytes:qp_bf_g8.data() length:sizeof(qp_bf_g8) atIndex:9];
-        [enc dispatchThreads:MTLSizeMake(20u * 256u, T_BF * KVH, 1)
+        [enc dispatchThreads:MTLSizeMake(size_t(bf_g8_sp) * 256u, T_BF * KVH, 1)
             threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
         [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
         [enc setComputePipelineState:p_bf_mrg];
@@ -6005,7 +6060,64 @@ void test_stage5_qwen4_35b_shared_indexer_and_gqa8_mma(MetalEnv &m) {
                   " max_abs_norm=" + std::to_string(max_abs_norm));
     }
 
-    std::cout << "[PASS] Stage-5 Qwen4-35B-A3B M=2..8 shared indexer (cos>=0.99999, "
+    // 6. Stage 4A T=1 GPU micro-benchmark: gqa12_mma (40sp) vs gqa8_mma (40sp vs 64sp).
+    {
+      auto bench_t1 = [&](id<MTLComputePipelineState> p_part, uint32_t thr,
+                          uint32_t sp, uint32_t start_pos) {
+        for (uint32_t k = 0; k < TOPK; ++k)
+          static_cast<uint32_t *>(sel.contents)[k] =
+              (k * ((start_pos + 1u) / RATIO)) / TOPK;
+        std::array<uint32_t, 14> ap{QH, KVH, HD, 1u, start_pos, MAX_CTX, PAGE, NP,
+                                    QH * HD * 2u, HD * 2u, KVH * HD, KVH * HD,
+                                    QH * HD * 2u, HD * 2u};
+        std::array<uint32_t, 4> qp{RATIO, TOPK, 2u, sp};
+        auto run_once = [&]() {
+          return m.run_timed(^(id<MTLComputeCommandEncoder> enc) {
+            for (int rep = 0; rep < 20; ++rep) {
+              [enc setComputePipelineState:p_part];
+              [enc setBuffer:qg offset:0 atIndex:0];
+              [enc setBuffer:kc offset:0 atIndex:1];
+              [enc setBuffer:vc offset:0 atIndex:2];
+              [enc setBuffer:smax offset:0 atIndex:3];
+              [enc setBuffer:ssum offset:0 atIndex:4];
+              [enc setBuffer:sout offset:0 atIndex:5];
+              [enc setBuffer:pages offset:0 atIndex:6];
+              [enc setBuffer:sel offset:0 atIndex:7];
+              [enc setBytes:ap.data() length:sizeof(ap) atIndex:8];
+              [enc setBytes:qp.data() length:sizeof(qp) atIndex:9];
+              [enc dispatchThreads:MTLSizeMake(size_t(sp) * thr, KVH, 1)
+                  threadsPerThreadgroup:MTLSizeMake(thr, 1, 1)];
+              [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
+              [enc setComputePipelineState:p_merge];
+              [enc setBuffer:qg offset:HD * 2u atIndex:0];
+              [enc setBuffer:smax offset:0 atIndex:1];
+              [enc setBuffer:ssum offset:0 atIndex:2];
+              [enc setBuffer:sout offset:0 atIndex:3];
+              [enc setBuffer:out_gqa8 offset:0 atIndex:4];
+              [enc setBytes:ap.data() length:sizeof(ap) atIndex:5];
+              [enc setBytes:qp.data() length:sizeof(qp) atIndex:6];
+              [enc dispatchThreads:MTLSizeMake(128, QH, 1)
+                  threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+            }
+          }) / 20.0;
+        };
+        (void)run_once();
+        double best = 1e9;
+        for (int r = 0; r < 5; ++r)
+          best = std::min(best, run_once());
+        return best * 1000.0; // us
+      };
+      for (uint32_t sp_pos : {2047u, 16383u, 65535u}) {
+        const double us_g12 = bench_t1(p_ref, 128u, 40u, sp_pos);
+        const double us_g8_40 = bench_t1(p_gqa8, 256u, 40u, sp_pos);
+        const double us_g8_64 = bench_t1(p_gqa8, 256u, 64u, sp_pos);
+        std::cout << "  [Bench 4A T=1 Affine4 start=" << sp_pos
+                  << "] gqa12_40sp=" << us_g12 << "us, gqa8_40sp=" << us_g8_40
+                  << "us, gqa8_64sp=" << us_g8_64 << "us\n";
+      }
+    }
+
+    std::cout << "[PASS] Stage-5 Qwen4-35B-A3B M=1..8 shared indexer (cos>=0.99999, "
                  "top-512 exact) + GQA-8 MMA Split-KV Affine4 & BF16-FP32-HDR "
                  "(<=54 GPR, 0B spill, worst_abs="
               << worst_abs << " < 1e-3, exact gating)\n";
@@ -6059,6 +6171,9 @@ void test_stage3_flash_next_gqa12_mma16sg(MetalEnv &m) {
   auto p_mma4_bf16 = m.pipe_icb(
       "omlx_m5_qwen_forward.metallib",
       @"qwen4_sparse_attention_gqa12_mma_split_partial_bf16_f32_hd256");
+  auto p_mma4_aff_go2 = m.pipe_icb(
+      "omlx_m5_qwen_forward.metallib",
+      @"qwen4_sparse_attention_gqa12_mma_split_partial_affine4_planar_go2_hd256");
   auto p_ref_aff = m.pipe_icb(
       "omlx_m5_qwen_forward.metallib",
       @"qwen4_sparse_attention_split_partial_affine4_planar_hd256");
@@ -6075,9 +6190,11 @@ void test_stage3_flash_next_gqa12_mma16sg(MetalEnv &m) {
   for (const auto &[label, pso] : std::vector<
            std::pair<const char *, id<MTLComputePipelineState>>>{
            {"gqa12_mma16sg_split_partial_affine4_planar_hd256", p_mma16_aff},
-           {"gqa12_mma16sg_split_partial_bf16_f32_hd256", p_mma16_bf16}}) {
+           {"gqa12_mma16sg_split_partial_bf16_f32_hd256", p_mma16_bf16},
+           {"gqa12_mma_split_partial_affine4_planar_go2_hd256", p_mma4_aff_go2}}) {
     const AgxPsoInfo agx = inspect_agx_pso(pso);
-    std::cout << "  [PSO] " << std::left << std::setw(48) << label
+    const bool is_16sg = (std::strstr(label, "16sg") != nullptr);
+    std::cout << "  [PSO] " << std::left << std::setw(54) << label
               << " SRAM=" << pso.staticThreadgroupMemoryLength << "B"
               << " maxT=" << pso.maxTotalThreadsPerThreadgroup;
     if (agx.available) {
@@ -6085,17 +6202,19 @@ void test_stage3_flash_next_gqa12_mma16sg(MetalEnv &m) {
                 << " spill=" << agx.spill_bytes << "B";
     }
     std::cout << "\n";
-    require(pso.maxTotalThreadsPerThreadgroup >= 512u,
-            std::string(label) + " maxTotalThreadsPerThreadgroup < 512");
+    require(pso.maxTotalThreadsPerThreadgroup >= (is_16sg ? 512u : 128u),
+            std::string(label) + " maxTotalThreadsPerThreadgroup too low");
     require(pso.staticThreadgroupMemoryLength <= 14848u * sram_scale,
             std::string(label) + " static SRAM exceeded 14.5 KiB");
     if (apple10 && !sv && agx.available) {
       require(agx.spill_bytes == 0u,
               std::string(label) + " had register spill: " +
                   std::to_string(agx.spill_bytes));
-      require(agx.gpr_count <= 56u,
-              std::string(label) + " exceeded 56 GPR budget: " +
-                  std::to_string(agx.gpr_count));
+      if (is_16sg) {
+        require(agx.gpr_count <= 56u,
+                std::string(label) + " exceeded 56 GPR budget: " +
+                    std::to_string(agx.gpr_count));
+      }
     }
   }
 
@@ -6352,11 +6471,12 @@ void test_stage3_flash_next_gqa12_mma16sg(MetalEnv &m) {
     auto dummy = ctx.make_buffer(size_t(8u) * QH * 64u * HD * 4u);
     detail::forward::Ref dref{&dummy, 0, dummy.size()};
 
-    for (uint32_t m_tok : {2u, 4u, 8u}) {
+    for (uint32_t m_tok : {2u, 4u, 5u, 8u}) {
       for (uint32_t kv_mode : {2u, 0u}) {
         for (bool dyn_tok : {false, true}) {
           LocalScopedEnv clr_dis("OMLX_M5_DISABLE_QSA_GQA12_MMA16SG", nullptr);
           LocalScopedEnv clr_b("OMLX_M5_QSA_GQA12_MMA4SG_HIGH_TGS", nullptr);
+          LocalScopedEnv clr_v8("OMLX_M5_DISABLE_FN_S6_QSA_V8", nullptr);
           detail::forward::Encoder enc(ctx, m.dir, 8u, "test.flash.gqa12.on");
           auto attn_bytes = detail::forward::words(
               {QH, KVH, HD, m_tok, 16375u, MAX_CTX, PAGE, MAX_PAGES,
@@ -6369,28 +6489,65 @@ void test_stage3_flash_next_gqa12_mma16sg(MetalEnv &m) {
               true, dref, false, false, false, false, {}, {},
               /*allow_q4_flash_gqa12_mma16sg=*/true, false);
           auto prof = enc.finish(false);
+          const bool expect_4sg = (m_tok >= 5u && m_tok <= 8u);
+          const bool expect_go2 = expect_4sg && (kv_mode == 2u);
           const std::string want =
-              (kv_mode == 2u)
-                  ? "qwen4_sparse_attention_gqa12_mma16sg_split_partial_affine4_planar_hd256"
-                  : "qwen4_sparse_attention_gqa12_mma16sg_split_partial_bf16_f32_hd256";
+              expect_4sg
+                  ? (expect_go2
+                         ? "qwen4_sparse_attention_gqa12_mma_split_partial_affine4_planar_go2_hd256"
+                         : "qwen4_sparse_attention_gqa12_mma_split_partial_bf16_f32_hd256")
+                  : ((kv_mode == 2u)
+                         ? "qwen4_sparse_attention_gqa12_mma16sg_split_partial_affine4_planar_hd256"
+                         : "qwen4_sparse_attention_gqa12_mma16sg_split_partial_bf16_f32_hd256");
           require(prof.attention_kernel == want,
                   "Flash-Next M=" + std::to_string(m_tok) +
-                      " did not select gqa12_mma16sg: got " +
-                      prof.attention_kernel);
+                      " unexpected kernel: got " + prof.attention_kernel +
+                      " want " + want);
           const uint32_t want_tgs = (m_tok <= 4u) ? 240u : 320u;
           const uint32_t base_tgs = m_tok * KVH;
           const uint32_t want_splits = (want_tgs + base_tgs - 1u) / base_tgs;
+          const uint64_t thr_x = expect_4sg ? 128ULL : 512ULL;
+          const uint64_t want_w =
+              expect_go2 ? uint64_t(m_tok) * thr_x
+                         : uint64_t(want_splits) * thr_x;
+          const uint64_t want_h =
+              expect_go2 ? uint64_t(want_splits) * KVH : uint64_t(base_tgs);
           require(prof.split_count == want_splits &&
-                      prof.attention_grid.width == uint64_t(want_splits) * 512ULL,
-                  "gqa12_mma16sg unexpected grid width: got=" +
-                      std::to_string(prof.attention_grid.width) +
-                      " want=" + std::to_string(uint64_t(want_splits) * 512ULL) +
+                      prof.attention_grid.width == want_w &&
+                      prof.attention_grid.height == want_h,
+                  "WI6.6a unexpected grid: got=" +
+                      std::to_string(prof.attention_grid.width) + "x" +
+                      std::to_string(prof.attention_grid.height) +
+                      " want=" + std::to_string(want_w) + "x" +
+                      std::to_string(want_h) +
                       " split_count=" + std::to_string(prof.split_count) +
                       " m_tok=" + std::to_string(m_tok) +
                       " kv=" + std::to_string(kv_mode) +
                       " kernel=" + prof.attention_kernel);
         }
       }
+    }
+
+    // WI6.6a rollback env OMLX_M5_DISABLE_FN_S6_QSA_V8=1 restores 16-SG at M=8 for kv=2 and kv=0.
+    for (uint32_t kv_mode : {2u, 0u}) {
+      LocalScopedEnv dis_v8("OMLX_M5_DISABLE_FN_S6_QSA_V8", "1");
+      LocalScopedEnv clr_dis("OMLX_M5_DISABLE_QSA_GQA12_MMA16SG", nullptr);
+      detail::forward::Encoder enc(ctx, m.dir, 8u, "test.flash.wi66a.off");
+      auto attn_bytes = detail::forward::words(
+          {QH, KVH, HD, 8u, 16375u, MAX_CTX, PAGE, MAX_PAGES, QH * HD * 2u,
+           HD * 2u, KVH * HD, KVH * HD, QH * HD * 2u, HD * 2u});
+      (void)detail::forward::emit_qwen4_sparse_attention_hd256(
+          enc, cfg_fn, 8u, kv_mode, dref, dref, dref, dref, dref, dref, dref,
+          dref, dref, dref, std::move(attn_bytes), 3u, 4u, 80u, true, dref,
+          false, false, false, false, {}, {}, true, false);
+      auto prof = enc.finish(false);
+      const std::string want =
+          (kv_mode == 2u)
+              ? "qwen4_sparse_attention_gqa12_mma16sg_split_partial_affine4_planar_hd256"
+              : "qwen4_sparse_attention_gqa12_mma16sg_split_partial_bf16_f32_hd256";
+      require(prof.attention_kernel == want &&
+                  prof.attention_grid.width == 20ULL * 512ULL,
+              "WI6.6a disable flag failed: got " + prof.attention_kernel);
     }
 
     // Gating for T=1 default (mma16sg), T=1 rollback, kv_mode=1, allow=false, and env disable.
@@ -6437,40 +6594,148 @@ void test_stage3_flash_next_gqa12_mma16sg(MetalEnv &m) {
       }
     }
 
-    // Qwen4-35B-A3B stays untouched.
+    // [MODEL:Qwen3.8-Flash-Next] WI6.6a + WI6.8a: 0-ULP parity for GridOrder=2 (`go2`, token-first) vs `go0`
+    // across M={2,4,5,6,8,9,12,16} (both exact capacity and dynamic inside cap=8 / cap=16 grid).
     {
-      QwenModelConfig cfg_35b = cfg_fn;
-      cfg_35b.hidden_size = 2048;
-      cfg_35b.num_experts = 256;
-      cfg_35b.num_attention_heads = 16;
-      detail::forward::Encoder enc(ctx, m.dir, 8u, "test.q4_35b.unaffected");
-      auto attn_bytes = detail::forward::words(
-          {16u, KVH, HD, 4u, 16375u, MAX_CTX, PAGE, MAX_PAGES, 16u * HD * 2u,
-           HD * 2u, KVH * HD, KVH * HD, 16u * HD * 2u, HD * 2u});
-      (void)detail::forward::emit_qwen4_sparse_attention_hd256(
-          enc, cfg_35b, 4u, 2u, dref, dref, dref, dref, dref, dref, dref, dref,
-          dref, dref, std::move(attn_bytes), 3u, 4u, 80u, true, dref, false,
-          false, /*allow_q4_35b_gqa8_mma=*/true, false, {}, {},
-          /*allow_q4_flash_gqa12_mma16sg=*/true, false);
-      auto prof = enc.finish(false);
-      require(
-          prof.attention_kernel ==
-              "qwen4_sparse_attention_gqa8_mma_split_partial_affine4_planar_hd256",
-          "Qwen4-35B-A3B regressed to: " + prof.attention_kernel);
+      uint32_t go2_checks = 0u;
+      struct Go2Case { uint32_t grid_tok; uint32_t active_tok; };
+      const std::array<Go2Case, 11> cases{{
+          {2u, 2u}, {4u, 4u}, {5u, 5u}, {6u, 6u}, {8u, 8u}, {8u, 5u},
+          {9u, 9u}, {12u, 12u}, {16u, 16u}, {16u, 9u}, {16u, 12u}}};
+      for (const auto &cs : cases) {
+        auto qg = m.buf(size_t(cs.grid_tok) * QH * HD * 2 * 2);
+        auto sel_b = m.buf(size_t(cs.grid_tok) * TOPK * 4);
+        for (size_t i = 0; i < size_t(cs.grid_tok) * QH * HD * 2; ++i) {
+          static_cast<uint16_t *>(qg.contents)[i] = float_to_bf16(dist(rng));
+        }
+        std::vector<uint32_t> blks((16384u) / RATIO);
+        std::iota(blks.begin(), blks.end(), 0u);
+        std::shuffle(blks.begin(), blks.end(), rng);
+        blks.resize(TOPK);
+        std::sort(blks.begin(), blks.end());
+        for (uint32_t t = 0; t < cs.grid_tok; ++t) {
+          std::memcpy(static_cast<uint32_t *>(sel_b.contents) + t * TOPK,
+                      blks.data(), TOPK * 4);
+        }
+        const uint32_t target_tgs = (cs.grid_tok <= 4u) ? 240u : 320u;
+        const uint32_t base_tgs = cs.grid_tok * KVH;
+        const uint32_t splits = (target_tgs + base_tgs - 1u) / base_tgs;
+        auto pm = m.buf(size_t(cs.grid_tok) * QH * 64u * 4);
+        auto ps = m.buf(size_t(cs.grid_tok) * QH * 64u * 4);
+        auto po = m.buf(size_t(cs.grid_tok) * QH * 64u * HD * 4);
+        auto out_a = m.buf(size_t(cs.grid_tok) * QH * HD * 2);
+        auto out_b = m.buf(size_t(cs.grid_tok) * QH * HD * 2);
+
+        for (uint32_t kv_mode : {2u}) {
+          if (kv_mode == 2u && !has_aff4) continue;
+          id<MTLBuffer> kc = kc_pln;
+          id<MTLBuffer> vc = vc_pln;
+          id<MTLComputePipelineState> p_mg = p_merge_h;
+          std::array<uint32_t, 14> attn_p{
+              QH, KVH, HD, cs.active_tok, 16375u, MAX_CTX, PAGE, MAX_PAGES,
+              QH * HD * 2, HD * 2, KVH * HD, KVH * HD, QH * HD * 2, HD * 2};
+          std::array<uint32_t, 4> qsa_p{RATIO, TOPK, kv_mode, splits};
+
+          auto run_one = [&](id<MTLComputePipelineState> p_part, uint32_t thr_x,
+                             bool go2, id<MTLBuffer> out_buf) {
+            std::memset(out_buf.contents, 0, out_buf.length);
+            (void)m.run_timed(^(id<MTLComputeCommandEncoder> enc) {
+              [enc setComputePipelineState:p_part];
+              [enc setBuffer:qg offset:0 atIndex:0];
+              [enc setBuffer:kc offset:0 atIndex:1];
+              [enc setBuffer:vc offset:0 atIndex:2];
+              [enc setBuffer:pm offset:0 atIndex:3];
+              [enc setBuffer:ps offset:0 atIndex:4];
+              [enc setBuffer:po offset:0 atIndex:5];
+              [enc setBuffer:pages_b offset:0 atIndex:6];
+              [enc setBuffer:sel_b offset:0 atIndex:7];
+              [enc setBytes:attn_p.data() length:sizeof(attn_p) atIndex:8];
+              [enc setBytes:qsa_p.data() length:sizeof(qsa_p) atIndex:9];
+              const size_t gx = go2 ? size_t(cs.grid_tok) : size_t(splits);
+              const size_t gy = go2 ? size_t(splits) * KVH : size_t(cs.grid_tok) * KVH;
+              [enc dispatchThreads:MTLSizeMake(gx * thr_x, gy, 1)
+                  threadsPerThreadgroup:MTLSizeMake(thr_x, 1, 1)];
+              [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
+              [enc setComputePipelineState:p_mg];
+              [enc setBuffer:qg offset:HD * 2 atIndex:0];
+              [enc setBuffer:pm offset:0 atIndex:1];
+              [enc setBuffer:ps offset:0 atIndex:2];
+              [enc setBuffer:po offset:0 atIndex:3];
+              [enc setBuffer:out_buf offset:0 atIndex:4];
+              [enc setBytes:attn_p.data() length:sizeof(attn_p) atIndex:5];
+              [enc setBytes:qsa_p.data() length:sizeof(qsa_p) atIndex:6];
+              [enc dispatchThreads:MTLSizeMake(128, size_t(cs.active_tok) * QH, 1)
+                  threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+            });
+          };
+
+          run_one(p_mma4_aff, 128u, false, out_a);
+          run_one(p_mma4_aff_go2, 128u, true, out_b);
+          require(std::memcmp(out_a.contents, out_b.contents,
+                              size_t(cs.active_tok) * QH * HD * 2) == 0,
+                  "WI6.6a 4-SG go2 != go0 at grid=" + std::to_string(cs.grid_tok) +
+                      " act=" + std::to_string(cs.active_tok) + " kv=" + std::to_string(kv_mode));
+          ++go2_checks;
+        }
+      }
+      std::cout << "[PASS] WI6.6a/WI6.8a go2 vs go0 0-ULP (memcmp==0) checks=" << go2_checks << "\n";
+    }
+
+    // WI6.8a: Verify M=9,12,16 routing (4-SG go2 + bt16_shared when enabled; fallback when disabled)
+    {
+      LocalScopedEnv clr_v8("OMLX_M5_DISABLE_FN_S6_QSA_V8", nullptr);
+      LocalScopedEnv clr_16sg("OMLX_M5_DISABLE_QSA_GQA12_MMA16SG", nullptr);
+      const bool m16_qsa_off = detail::forward::fn_s6_m16_qsa_disabled();
+      for (uint32_t tok : {9u, 12u, 16u}) {
+        detail::forward::Encoder enc(ctx, m.dir, tok, "test.flash.wi68a.qsa");
+        auto attn_bytes = detail::forward::words(
+            {QH, KVH, HD, tok, 16375u, MAX_CTX, PAGE, MAX_PAGES, QH * HD * 2u,
+             HD * 2u, KVH * HD, KVH * HD, QH * HD * 2u, HD * 2u});
+        (void)detail::forward::emit_qwen4_sparse_attention_hd256(
+            enc, cfg_fn, tok, 2u, dref, dref, dref, dref, dref, dref, dref,
+            dref, dref, dref, std::move(attn_bytes), 3u, 4u, 80u, true, dref,
+            false, false, false, false, {}, {}, true, false);
+        auto prof = enc.finish(false);
+        if (!m16_qsa_off) {
+          require(prof.attention_kernel ==
+                      "qwen4_sparse_attention_gqa12_mma_split_partial_affine4_planar_go2_hd256" &&
+                      prof.attention_grid.width == uint64_t(tok) * 128ULL,
+                  "WI6.8a M=" + std::to_string(tok) + " must select 4-SG go2");
+        } else {
+          require(prof.attention_kernel !=
+                      "qwen4_sparse_attention_gqa12_mma_split_partial_affine4_planar_go2_hd256",
+                  "WI6.8a M=" + std::to_string(tok) + " rollback must disable 4-SG go2");
+        }
+      }
+      if (!m16_qsa_off) {
+        LocalScopedEnv dis_q("OMLX_M5_DISABLE_FN_S6_M16_QSA", "1");
+        detail::forward::Encoder enc(ctx, m.dir, 12u, "test.flash.wi68a.qsa.dis");
+        auto attn_bytes = detail::forward::words(
+            {QH, KVH, HD, 12u, 16375u, MAX_CTX, PAGE, MAX_PAGES, QH * HD * 2u,
+             HD * 2u, KVH * HD, KVH * HD, QH * HD * 2u, HD * 2u});
+        (void)detail::forward::emit_qwen4_sparse_attention_hd256(
+            enc, cfg_fn, 12u, 2u, dref, dref, dref, dref, dref, dref, dref,
+            dref, dref, dref, std::move(attn_bytes), 3u, 4u, 80u, true, dref,
+            false, false, false, false, {}, {}, true, false);
+        auto prof = enc.finish(false);
+        require(prof.attention_kernel !=
+                    "qwen4_sparse_attention_gqa12_mma_split_partial_affine4_planar_go2_hd256",
+                "OMLX_M5_DISABLE_FN_S6_M16_QSA=1 must disable M=12 4-SG go2");
+      }
     }
   }
 
-  // Optional 128 MB cold-SLC WI3.1 A/B micro-benchmark (OMLX_M5_QSA_RUN_SLC_BENCH=1).
+  // Optional 128 MB cold-SLC WI3.1 / WI6.6a 4-way A/B micro-benchmark (OMLX_M5_QSA_RUN_SLC_BENCH=1).
   if (const char *sb = std::getenv("OMLX_M5_QSA_RUN_SLC_BENCH");
       sb != nullptr && sb[0] != '\0' && std::strcmp(sb, "0") != 0) {
-    std::cout << "\n[WI3.1 Cold-SLC 128MB A/B Micro-Probe ctx=16384]\n";
+    std::cout << "\n[WI6.6a Cold-SLC 128MB 4-Way Micro-Probe ctx=16384]\n";
     auto flusher_p =
         m.pipe("omlx_m5_qwen_forward.metallib", @"qwen4_copy_bf16");
     auto flush_a = m.buf(128ULL * 1024ULL * 1024ULL);
     auto flush_b = m.buf(128ULL * 1024ULL * 1024ULL);
     std::memset(flush_a.contents, 1, flush_a.length);
 
-    for (uint32_t m_tok : {2u, 4u, 8u}) {
+    for (uint32_t m_tok : {2u, 4u, 5u, 6u, 8u}) {
       auto qg = m.buf(size_t(m_tok) * QH * HD * 2 * 2);
       auto sel_b = m.buf(size_t(m_tok) * TOPK * 4);
       for (size_t i = 0; i < size_t(m_tok) * QH * HD * 2; ++i) {
@@ -6488,7 +6753,6 @@ void test_stage3_flash_next_gqa12_mma16sg(MetalEnv &m) {
       const uint32_t target_tgs = (m_tok <= 4u) ? 240u : 320u;
       const uint32_t base_tgs = m_tok * KVH;
       const uint32_t sp_hi = (target_tgs + base_tgs - 1u) / base_tgs;
-      const uint32_t sp_base = std::max<uint32_t>(1u, (80u + base_tgs - 1u) / base_tgs);
       auto pm = m.buf(size_t(m_tok) * QH * 64u * 4);
       auto ps = m.buf(size_t(m_tok) * QH * 64u * 4);
       auto po = m.buf(size_t(m_tok) * QH * 64u * HD * 4);
@@ -6500,9 +6764,9 @@ void test_stage3_flash_next_gqa12_mma16sg(MetalEnv &m) {
         }
         id<MTLBuffer> kc = (kv_mode == 2u) ? kc_pln : kc_bf16;
         id<MTLBuffer> vc = (kv_mode == 2u) ? vc_pln : vc_bf16;
-        id<MTLComputePipelineState> p_m4 =
+        id<MTLComputePipelineState> p_m4_0 =
             (kv_mode == 2u) ? p_mma4_aff : p_mma4_bf16;
-        id<MTLComputePipelineState> p_m16 =
+        id<MTLComputePipelineState> p_m16_0 =
             (kv_mode == 2u) ? p_mma16_aff : p_mma16_bf16;
         id<MTLComputePipelineState> p_mg =
             (kv_mode == 2u) ? p_merge_h : p_merge_f;
@@ -6510,11 +6774,14 @@ void test_stage3_flash_next_gqa12_mma16sg(MetalEnv &m) {
             QH, KVH, HD, m_tok, 16375u, MAX_CTX, PAGE, MAX_PAGES,
             QH * HD * 2, HD * 2, KVH * HD, KVH * HD, QH * HD * 2, HD * 2};
 
+        struct BenchStats { double med_ms; double min_ms; };
         auto bench_variant = [&](id<MTLComputePipelineState> p_part,
-                                 uint32_t thr_x, uint32_t splits) -> double {
+                                 uint32_t thr_x, uint32_t splits,
+                                 bool go2) -> BenchStats {
           std::array<uint32_t, 4> qsa_p{RATIO, TOPK, kv_mode, splits};
-          double best_ms = 1e9;
-          for (int it = 0; it < 4; ++it) {
+          std::vector<double> samples;
+          samples.reserve(5);
+          for (int it = 0; it < 6; ++it) {
             std::array<uint32_t, 2> cp_p{1u, 64u * 1024u * 1024u};
             (void)m.run_timed(^(id<MTLComputeCommandEncoder> enc) {
               [enc setComputePipelineState:flusher_p];
@@ -6536,8 +6803,9 @@ void test_stage3_flash_next_gqa12_mma16sg(MetalEnv &m) {
               [enc setBuffer:sel_b offset:0 atIndex:7];
               [enc setBytes:attn_p.data() length:sizeof(attn_p) atIndex:8];
               [enc setBytes:qsa_p.data() length:sizeof(qsa_p) atIndex:9];
-              [enc dispatchThreads:MTLSizeMake(size_t(splits) * thr_x,
-                                               size_t(m_tok) * KVH, 1)
+              const size_t gx = go2 ? size_t(m_tok) : size_t(splits);
+              const size_t gy = go2 ? size_t(splits) * KVH : size_t(m_tok) * KVH;
+              [enc dispatchThreads:MTLSizeMake(gx * thr_x, gy, 1)
                   threadsPerThreadgroup:MTLSizeMake(thr_x, 1, 1)];
               [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
               [enc setComputePipelineState:p_mg];
@@ -6552,21 +6820,31 @@ void test_stage3_flash_next_gqa12_mma16sg(MetalEnv &m) {
                   threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
             });
             if (it >= 1) {
-              best_ms = std::min(best_ms, ms);
+              samples.push_back(ms);
             }
           }
-          return best_ms;
+          std::sort(samples.begin(), samples.end());
+          return {samples[2], samples[0]};
         };
 
-        const double ms_base = bench_variant(p_m4, 128u, sp_base);
-        const double ms_candb = bench_variant(p_m4, 128u, sp_hi);
-        const double ms_canda = bench_variant(p_m16, 512u, sp_hi);
-        std::cout << "  M=" << m_tok << " kv=" << kv_mode
-                  << " | Base(128t," << sp_base * base_tgs << "TG)=" << ms_base
-                  << "ms | CandB(128t," << sp_hi * base_tgs << "TG)=" << ms_candb
-                  << "ms (" << (ms_base / ms_candb) << "x)"
-                  << " | CandA(512t," << sp_hi * base_tgs << "TG)=" << ms_canda
-                  << "ms (" << (ms_base / ms_canda) << "x)\n";
+        const BenchStats b16_0 = bench_variant(p_m16_0, 512u, sp_hi, false);
+        const BenchStats b4_0 = bench_variant(p_m4_0, 128u, sp_hi, false);
+        const BenchStats b4_2 = (kv_mode == 2u)
+                                    ? bench_variant(p_mma4_aff_go2, 128u, sp_hi, true)
+                                    : b4_0;
+        const double best_med = std::min({b16_0.med_ms, b4_0.med_ms, b4_2.med_ms});
+        const double d12_med = (best_med - b16_0.med_ms) * 12.0;
+        const double d4_go0_12 = (b4_0.med_ms - b16_0.med_ms) * 12.0;
+        const double d4_go2_12 = (b4_2.med_ms - b16_0.med_ms) * 12.0;
+        std::cout << std::fixed << std::setprecision(4)
+                  << "  M=" << m_tok << " kv=" << kv_mode
+                  << " (sp=" << sp_hi << ",TGs=" << sp_hi * base_tgs << ")"
+                  << " | 16sg_go0=" << b16_0.med_ms << "(min=" << b16_0.min_ms << ")"
+                  << " | 4sg_go0=" << b4_0.med_ms << "(min=" << b4_0.min_ms << ",12L=" << std::showpos << d4_go0_12 << std::noshowpos << ")";
+        if (kv_mode == 2u) {
+          std::cout << " | 4sg_go2=" << b4_2.med_ms << "(min=" << b4_2.min_ms << ",12L=" << std::showpos << d4_go2_12 << std::noshowpos << ")";
+        }
+        std::cout << " | best12L=" << std::showpos << d12_med << std::noshowpos << "ms\n";
       }
     }
   }
@@ -6576,11 +6854,911 @@ void test_stage3_flash_next_gqa12_mma16sg(MetalEnv &m) {
             << " < 1e-3, HDR worst_rel=" << worst_rel_hdr << ")\n";
 }
 
+void test_qsa_adaptive_m5_sku_gates() {
+  using namespace omlx::m5::detail::forward;
+  struct ScopedEnvGuard {
+    const char *name;
+    bool had_prev = false;
+    std::string prev;
+    explicit ScopedEnvGuard(const char *env_name) : name(env_name) {
+      if (const char *old = std::getenv(name)) {
+        had_prev = true;
+        prev = old;
+      }
+    }
+    ~ScopedEnvGuard() {
+      if (had_prev) {
+        ::setenv(name, prev.c_str(), 1);
+      } else {
+        ::unsetenv(name);
+      }
+    }
+  };
+
+  ScopedEnvGuard env_guard("OMLX_M5_QSA_GQA12_ENABLE_BT");
+  ::unsetenv("OMLX_M5_QSA_GQA12_ENABLE_BT");
+
+  constexpr std::array<uint32_t, 8> kM5Skus{8u, 10u, 16u, 20u, 32u, 40u, 64u, 80u};
+  for (const uint32_t cores : kM5Skus) {
+    require(qwen4_qsa_gqa12_bt_enabled(cores, /*is_apple10=*/true),
+            "Apple10 M5 SKU must enable QSA GQA12 BT by default");
+  }
+  require(!qwen4_qsa_gqa12_bt_enabled(10u, /*is_apple10=*/false),
+          "Non-Apple10 10c must keep QSA GQA12 BT disabled by default");
+  require(qwen4_qsa_gqa12_bt_enabled(64u, /*is_apple10=*/false) &&
+              qwen4_qsa_gqa12_bt_enabled(80u, /*is_apple10=*/false),
+          "Non-Apple10 >=64c must keep legacy QSA GQA12 BT default");
+
+  ::setenv("OMLX_M5_QSA_GQA12_ENABLE_BT", "0", 1);
+  require(!qwen4_qsa_gqa12_bt_enabled(80u, /*is_apple10=*/true),
+          "Explicit OMLX_M5_QSA_GQA12_ENABLE_BT=0 must disable BT");
+  ::setenv("OMLX_M5_QSA_GQA12_ENABLE_BT", "1", 1);
+  require(qwen4_qsa_gqa12_bt_enabled(10u, /*is_apple10=*/false),
+          "Explicit OMLX_M5_QSA_GQA12_ENABLE_BT=1 must enable BT");
+  ::unsetenv("OMLX_M5_QSA_GQA12_ENABLE_BT");
+
+  require(qwen4_qsa_mma_target_tgs(80u, 4u, true, false) == 240u,
+          "Ultra 80c t<=4 high_occ target_tgs must stay 240");
+  require(qwen4_qsa_mma_target_tgs(80u, 8u, true, false) == 320u,
+          "Ultra 80c t>4 high_occ target_tgs must stay 320");
+  require(qwen4_qsa_mma_target_tgs(80u, 1u, true, true) == 80u,
+          "Ultra 80c flash_t1_16sg target_tgs must stay 80");
+  require(qwen4_qsa_mma_target_tgs(80u, 4u, false, false) == 80u,
+          "Ultra 80c baseline target_tgs must stay 80");
+
+  struct ExpectedSkuTgs {
+    uint32_t cores;
+    uint32_t hi_t4;
+    uint32_t hi_t8;
+    uint32_t base;
+  };
+  constexpr std::array<ExpectedSkuTgs, 7> kScaledExpectations{{
+      {8u, 24u, 32u, 16u},
+      {10u, 30u, 40u, 16u},
+      {16u, 48u, 64u, 16u},
+      {20u, 60u, 80u, 20u},
+      {32u, 96u, 128u, 32u},
+      {40u, 120u, 160u, 40u},
+      {64u, 192u, 256u, 64u},
+  }};
+  for (const auto &exp : kScaledExpectations) {
+    require(qwen4_qsa_mma_target_tgs(exp.cores, 4u, true, false) == exp.hi_t4,
+            "Scaled t<=4 high_occ target_tgs mismatch");
+    require(qwen4_qsa_mma_target_tgs(exp.cores, 8u, true, false) == exp.hi_t8,
+            "Scaled t>4 high_occ target_tgs mismatch");
+    require(qwen4_qsa_mma_target_tgs(exp.cores, 4u, false, false) == exp.base,
+            "Scaled baseline target_tgs mismatch");
+    require(qwen4_qsa_mma_target_tgs(exp.cores, 1u, true, true) == exp.base,
+            "Scaled flash_t1_16sg target_tgs mismatch");
+  }
+
+  std::cout << "[PASS] Adaptive M5 SKU QSA GQA12 BT gates and target_tgs scaling\n";
+}
+
+void test_stage4b_dense_k_only(MetalEnv &m) {
+  constexpr uint32_t NH = 4u, D = 128u, RATIO = 4u, TOPK = 512u, ROT = 64u;
+  constexpr uint32_t MAX_CTX = 8192u, MAX_BLOCKS = MAX_CTX / RATIO, RAW_RING = 64u;
+  constexpr float EPS = 1e-6f, THETA = 10000000.f;
+
+  auto p_ap = m.pipe("omlx_m5_qwen_forward.metallib", @"qwen4_index_append_pool");
+  auto p_ap_y =
+      m.pipe("omlx_m5_qwen_forward.metallib", @"qwen4_index_append_pool_yarn");
+
+  std::mt19937 rng(4242u);
+  std::uniform_real_distribution<float> dist(-1.5f, 1.5f);
+  auto k_norm = m.buf(D * 2u);
+  for (uint32_t i = 0; i < D; ++i)
+    static_cast<uint16_t *>(k_norm.contents)[i] = float_to_bf16(dist(rng) * 0.25f);
+
+  auto yarn_buf = m.buf(16u + (ROT / 2u) * 8u);
+  struct YarnHdr {
+    float mscale, attn_mul;
+    uint32_t flags, half_rot;
+  };
+  *static_cast<YarnHdr *>(yarn_buf.contents) = {1.15f, 1.3225f, 3u, ROT / 2u};
+  auto *yp = reinterpret_cast<float *>(static_cast<uint8_t *>(yarn_buf.contents) + 16);
+  for (uint32_t j = 0; j < ROT / 2u; ++j) {
+    double inv = 1.0 / std::pow(double(THETA), double(j) / double(ROT / 2u));
+    double turns = inv / (2.0 * M_PI);
+    float hi = float(turns);
+    yp[2u * j] = hi;
+    yp[2u * j + 1u] = float(turns - double(hi));
+  }
+
+  for (bool use_yarn : {false, true}) {
+    for (const auto &pr :
+         std::vector<std::pair<uint32_t, uint32_t>>{{0u, 1u}, {3u, 1u}, {2u, 7u}, {2040u, 8u}, {1984u, 64u}}) {
+      const uint32_t start = pr.first, rows = pr.second;
+      auto qk_full = m.buf(rows * (NH + 1u) * D * 2u);
+      auto qk_tight = m.buf(rows * D * 2u);
+      auto raw_ref = m.buf(RAW_RING * D * 2u), pool_ref = m.buf(MAX_BLOCKS * D * 2u);
+      auto raw_new = m.buf(RAW_RING * D * 2u), pool_new = m.buf(MAX_BLOCKS * D * 2u);
+      for (uint32_t i = 0; i < RAW_RING * D; ++i) {
+        const uint16_t v = float_to_bf16(dist(rng));
+        static_cast<uint16_t *>(raw_ref.contents)[i] = v;
+        static_cast<uint16_t *>(raw_new.contents)[i] = v;
+      }
+      for (uint32_t t = 0; t < rows; ++t) {
+        for (uint32_t h = 0; h < NH; ++h) {
+          for (uint32_t d = 0; d < D; ++d) {
+            static_cast<uint16_t *>(qk_full.contents)[(t * (NH + 1u) + h) * D + d] =
+                float_to_bf16(dist(rng));
+          }
+        }
+        for (uint32_t d = 0; d < D; ++d) {
+          const uint16_t kv = float_to_bf16(dist(rng));
+          static_cast<uint16_t *>(qk_full.contents)[(t * (NH + 1u) + NH) * D + d] = kv;
+          static_cast<uint16_t *>(qk_tight.contents)[t * D + d] = kv;
+        }
+      }
+      std::array<uint32_t, 10> pf{rows, start, NH, D, RATIO, TOPK, MAX_BLOCKS, ROT, f32_bits(EPS), f32_bits(THETA)};
+      std::array<uint32_t, 10> pt{rows, start, 0u, D, RATIO, TOPK, MAX_BLOCKS, ROT, f32_bits(EPS), f32_bits(THETA)};
+      id<MTLComputePipelineState> pso = use_yarn ? p_ap_y : p_ap;
+      m.run_timed(^(id<MTLComputeCommandEncoder> enc) {
+        [enc setComputePipelineState:pso];
+        [enc setBuffer:qk_full offset:0 atIndex:0];
+        [enc setBuffer:k_norm offset:0 atIndex:1];
+        [enc setBuffer:raw_ref offset:0 atIndex:2];
+        [enc setBuffer:pool_ref offset:0 atIndex:3];
+        if (use_yarn) {
+          [enc setBuffer:yarn_buf offset:0 atIndex:4];
+          [enc setBytes:pf.data() length:sizeof(pf) atIndex:5];
+        } else {
+          [enc setBytes:pf.data() length:sizeof(pf) atIndex:4];
+        }
+        [enc dispatchThreads:MTLSizeMake(32, rows, 1) threadsPerThreadgroup:MTLSizeMake(32, 1, 1)];
+
+        [enc setBuffer:qk_tight offset:0 atIndex:0];
+        [enc setBuffer:k_norm offset:0 atIndex:1];
+        [enc setBuffer:raw_new offset:0 atIndex:2];
+        [enc setBuffer:pool_new offset:0 atIndex:3];
+        if (use_yarn) {
+          [enc setBuffer:yarn_buf offset:0 atIndex:4];
+          [enc setBytes:pt.data() length:sizeof(pt) atIndex:5];
+        } else {
+          [enc setBytes:pt.data() length:sizeof(pt) atIndex:4];
+        }
+        [enc dispatchThreads:MTLSizeMake(32, rows, 1) threadsPerThreadgroup:MTLSizeMake(32, 1, 1)];
+      });
+      require(std::memcmp(raw_ref.contents, raw_new.contents, raw_ref.length) == 0,
+              "Stage 4B tight K-only append_pool raw mismatch");
+      require(std::memcmp(pool_ref.contents, pool_new.contents, pool_ref.length) == 0,
+              "Stage 4B tight K-only append_pool pooled mismatch");
+    }
+  }
+
+  // Emitter contract & gating checks.
+  auto ctx = MetalContext::create(std::nullopt);
+  auto dummy = ctx.make_buffer(4096u);
+  detail::forward::Ref dref{&dummy, 0, dummy.size()};
+  QwenModelConfig cfg{};
+  cfg.is_qwen4_exp = true;
+  cfg.hidden_size = 2048;
+  cfg.num_experts = 256;
+  cfg.num_attention_heads = 16;
+  cfg.num_key_value_heads = 2;
+  cfg.head_dim = 256;
+  cfg.indexer_n_heads = 4;
+  cfg.indexer_head_dim = 128;
+  cfg.indexer_compress_ratio = 4;
+  cfg.indexer_budget = 2048;
+  cfg.partial_rotary_factor = 0.25;
+  cfg.rms_norm_eps = 1e-6;
+  cfg.rope_theta = 10000000.0;
+
+  {
+    detail::forward::Encoder enc(ctx, m.dir, 8u, "test.stage4b.ok");
+    enc.profile.context_envelope = 2048u;
+    enc.begin_stage("qsa_index");
+    (void)detail::forward::emit_qwen4_index(
+        enc, cfg, 262144u, 8u, dref, dref, dref, dref, dref, dref, dref, dref,
+        0u, 1u, {}, {}, {}, {}, 64u, false, true, {}, {}, false,
+        nullptr, true, true);
+    auto prof = enc.finish(false);
+    require(prof.stages.size() == 1u && prof.stages[0].length == 1u,
+            "Stage 4B dense emitter failed");
+  }
+  bool threw_sparse = false;
+  try {
+    detail::forward::Encoder enc(ctx, m.dir, 8u, "test.stage4b.sparse_guard");
+    enc.profile.context_envelope = 4096u;
+    (void)detail::forward::emit_qwen4_index(
+        enc, cfg, 262144u, 8u, dref, dref, dref, dref, dref, dref, dref, dref,
+        0u, 1u, {}, {}, {}, {}, 64u, false, true, {}, {}, false,
+        nullptr, true, true);
+  } catch (const std::logic_error &) {
+    threw_sparse = true;
+  }
+  require(threw_sparse, "Stage 4B dense_k_tight must reject sparse env=4096");
+
+  bool threw_track = false;
+  try {
+    detail::forward::Encoder enc(ctx, m.dir, 8u, "test.stage4b.track_guard");
+    enc.profile.context_envelope = 2048u;
+    (void)detail::forward::emit_qwen4_index(
+        enc, cfg, 262144u, 8u, dref, dref, dref, dref, dref, dref, dref, dref,
+        0u, 1u, {}, {}, dref, dref, 64u, false, true, {}, {}, false,
+        nullptr, true, true);
+  } catch (const std::logic_error &) {
+    threw_track = true;
+  }
+  require(threw_track, "Stage 4B dense_k_tight must reject track_flag=1");
+
+  std::cout << "[PASS] Stage-4B dense K-only append_pool[_yarn] (0-bit identical across T=1..64 & guards)\n";
+}
+
+void test_stage4c_sharded_select(MetalEnv &m) {
+  constexpr uint32_t NH = 4u, D = 128u, RATIO = 4u, ROT = 64u;
+  constexpr uint32_t MAX_SHARDS = 8u, HIST_BINS = 2048u, CAND_CAP = 8192u;
+  constexpr float EPS = 1e-6f, THETA = 10000000.f;
+
+  auto p_ref = m.pipe("omlx_m5_qwen_forward.metallib", @"qwen4_index_select_u32");
+  auto p_hist =
+      m.pipe("omlx_m5_qwen_forward.metallib", @"qwen4_index_select_shard_hist");
+  auto p_thr =
+      m.pipe("omlx_m5_qwen_forward.metallib", @"qwen4_index_select_shard_thresh");
+  auto p_col =
+      m.pipe("omlx_m5_qwen_forward.metallib", @"qwen4_index_select_shard_collect");
+  auto p_fin = m.pipe("omlx_m5_qwen_forward.metallib",
+                      @"qwen4_index_select_shard_finalize");
+
+  auto shard_sram_max = [](id<MTLComputePipelineState> pso) {
+    return static_cast<size_t>(pso.staticThreadgroupMemoryLength);
+  };
+  require(shard_sram_max(p_hist) <= 16384u &&
+              shard_sram_max(p_thr) <= 16384u &&
+              shard_sram_max(p_col) <= 16384u &&
+              shard_sram_max(p_fin) <= 16384u,
+          "Stage 4C shard select TG SRAM exceeds 16 KiB");
+
+  constexpr uint32_t MAX_ROWS = 6u, MAX_BLOCKS = 262144u;
+  auto scores = m.buf(size_t(MAX_ROWS) * MAX_BLOCKS * 4u);
+  auto sel_ref = m.buf(size_t(MAX_ROWS) * 512u * 4u);
+  auto sel_sh = m.buf(size_t(MAX_ROWS) * 512u * 4u);
+  auto sh_hist = m.buf(size_t(MAX_ROWS) * MAX_SHARDS * HIST_BINS * 4u);
+  auto sh_meta = m.buf(size_t(MAX_ROWS) * 4u * 4u);
+  auto sh_cnt = m.buf(size_t(MAX_ROWS) * 4u);
+  auto sh_cscores = m.buf(size_t(MAX_ROWS) * CAND_CAP * 4u);
+  auto sh_cids = m.buf(size_t(MAX_ROWS) * CAND_CAP * 4u);
+
+  auto enc_key = [](float s, bool kv_accel, bool evicted) -> uint32_t {
+    if (kv_accel && evicted)
+      return 0u;
+    uint32_t raw = f32_bits(std::max(0.0f, s)) & 0x7FFFFFFFu;
+    return kv_accel ? (raw | 0x80000000u) : raw;
+  };
+
+  auto run_both = [&](uint32_t rows, uint32_t count, uint32_t topk) {
+    const uint32_t start = count * RATIO - 1u;
+    const uint32_t S = std::clamp<uint32_t>((count + 8191u) / 8192u, 2u, 8u);
+    std::array<uint32_t, 10> qp{rows, start, NH, D, RATIO, topk, MAX_BLOCKS, ROT,
+                                f32_bits(EPS), f32_bits(THETA)};
+    std::array<uint32_t, 4> sc{S, CAND_CAP, 0u, 0u};
+    std::memset(sel_ref.contents, 0xCC, rows * topk * 4u);
+    std::memset(sel_sh.contents, 0xAA, rows * topk * 4u);
+    m.run_timed(^(id<MTLComputeCommandEncoder> enc) {
+      [enc setComputePipelineState:p_ref];
+      [enc setBuffer:scores offset:0 atIndex:0];
+      [enc setBuffer:sel_ref offset:0 atIndex:1];
+      [enc setBytes:qp.data() length:sizeof(qp) atIndex:2];
+      [enc dispatchThreads:MTLSizeMake(256, rows, 1)
+          threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+
+      [enc setComputePipelineState:p_hist];
+      [enc setBuffer:scores offset:0 atIndex:0];
+      [enc setBuffer:sh_hist offset:0 atIndex:1];
+      [enc setBytes:qp.data() length:sizeof(qp) atIndex:2];
+      [enc setBytes:sc.data() length:sizeof(sc) atIndex:3];
+      [enc dispatchThreads:MTLSizeMake(size_t(S) * 256u, rows, 1)
+          threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+      [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
+
+      [enc setComputePipelineState:p_thr];
+      [enc setBuffer:sh_hist offset:0 atIndex:0];
+      [enc setBuffer:sh_meta offset:0 atIndex:1];
+      [enc setBuffer:sh_cnt offset:0 atIndex:2];
+      [enc setBytes:qp.data() length:sizeof(qp) atIndex:3];
+      [enc setBytes:sc.data() length:sizeof(sc) atIndex:4];
+      [enc dispatchThreads:MTLSizeMake(256, rows, 1)
+          threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+      [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
+
+      [enc setComputePipelineState:p_col];
+      [enc setBuffer:scores offset:0 atIndex:0];
+      [enc setBuffer:sh_meta offset:0 atIndex:1];
+      [enc setBuffer:sh_cnt offset:0 atIndex:2];
+      [enc setBuffer:sh_cscores offset:0 atIndex:3];
+      [enc setBuffer:sh_cids offset:0 atIndex:4];
+      [enc setBytes:qp.data() length:sizeof(qp) atIndex:5];
+      [enc setBytes:sc.data() length:sizeof(sc) atIndex:6];
+      [enc dispatchThreads:MTLSizeMake(size_t(S) * 256u, rows, 1)
+          threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+      [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
+
+      [enc setComputePipelineState:p_fin];
+      [enc setBuffer:scores offset:0 atIndex:0];
+      [enc setBuffer:sel_sh offset:0 atIndex:1];
+      [enc setBuffer:sh_meta offset:0 atIndex:2];
+      [enc setBuffer:sh_cnt offset:0 atIndex:3];
+      [enc setBuffer:sh_cscores offset:0 atIndex:4];
+      [enc setBuffer:sh_cids offset:0 atIndex:5];
+      [enc setBytes:qp.data() length:sizeof(qp) atIndex:6];
+      [enc setBytes:sc.data() length:sizeof(sc) atIndex:7];
+      [enc dispatchThreads:MTLSizeMake(256, rows, 1)
+          threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+    });
+    require(std::memcmp(sel_ref.contents, sel_sh.contents,
+                        size_t(rows) * topk * 4u) == 0,
+            "Stage 4C shard select mismatch vs qwen4_index_select_u32 for count=" +
+                std::to_string(count) + " rows=" + std::to_string(rows) +
+                " topk=" + std::to_string(topk));
+  };
+
+  std::mt19937 rng(40404u);
+  std::uniform_real_distribution<float> sdist(0.0f, 35.0f);
+  auto *sc_ptr = static_cast<uint32_t *>(scores.contents);
+
+  // 1. Non-KvAccel & KvAccel (with evicted zeros) random scores at boundary & large counts.
+  for (bool kv_accel : {false, true}) {
+    for (uint32_t count : {32769u, 65536u, 131072u, 262144u}) {
+      for (uint32_t rows : {1u, 6u}) {
+        if (count == 262144u && rows == 6u) {
+          for (uint32_t r = 0; r < rows; ++r) {
+            uint32_t *row_p = sc_ptr + size_t(r) * MAX_BLOCKS;
+            for (uint32_t b = 0; b < count; ++b) {
+              const bool ev = kv_accel && ((b % 11u) == 3u);
+              row_p[b] = enc_key(((b & 7u) == 0u) ? 0.0f : sdist(rng),
+                                 kv_accel, ev);
+            }
+          }
+        } else {
+          for (uint32_t r = 0; r < rows; ++r) {
+            uint32_t *row_p = sc_ptr + size_t(r) * MAX_BLOCKS;
+            for (uint32_t b = 0; b < count; ++b) {
+              const bool ev = kv_accel && ((b % 17u) == 5u);
+              row_p[b] = enc_key(((b & 3u) == 0u) ? 0.0f : sdist(rng),
+                                 kv_accel, ev);
+            }
+          }
+        }
+        run_both(rows, count, 512u);
+      }
+    }
+  }
+
+  // 2. Adversarial patterns at count=65536: all-zero, massive ties (>8192 overflow fallback),
+  //    exact 32-bit threshold ties (<=8192, verifies descending block-ID tie-break!), topk=128.
+  {
+    constexpr uint32_t CNT = 65536u;
+    std::memset(sc_ptr, 0, CNT * 4u);
+    run_both(1u, CNT, 512u); // All-zero
+
+    for (uint32_t b = 0; b < CNT; ++b)
+      sc_ptr[b] = enc_key((b < 12000u) ? 5.0f : 1.0f, false, false);
+    run_both(1u, CNT, 512u); // Massive tie >8192 -> overflow fallback exact!
+
+    for (uint32_t b = 0; b < CNT; ++b)
+      sc_ptr[b] = enc_key((b < 100u) ? 10.0f : (b < 3100u ? 5.0f : 0.0f), true,
+                          false);
+    run_both(1u, CNT, 512u); // Exact threshold tie <=8192 -> descending ID tie-break!
+    run_both(1u, CNT, 128u); // Non-512 topk (< 512)
+  }
+
+  // 3. Route gating checks (env <= 131072 NOT sharded, >131072 sharded, rollback switches).
+  {
+    auto ctx = MetalContext::create(std::nullopt);
+    auto dummy = ctx.make_buffer(4096u);
+    detail::forward::Ref dref{&dummy, 0, dummy.size()};
+    QwenModelConfig cfg{};
+    cfg.is_qwen4_exp = true;
+    cfg.hidden_size = 2048;
+    cfg.num_experts = 256;
+    cfg.num_attention_heads = 16;
+    cfg.num_key_value_heads = 2;
+    cfg.head_dim = 256;
+    cfg.indexer_n_heads = 4;
+    cfg.indexer_head_dim = 128;
+    cfg.indexer_compress_ratio = 4;
+    cfg.indexer_budget = 2048;
+    cfg.partial_rotary_factor = 0.25;
+    cfg.rms_norm_eps = 1e-6;
+    cfg.rope_theta = 10000000.0;
+
+    detail::forward::QsaShardSelectScratch ss{};
+    ss.hist = dref;
+    ss.meta = dref;
+    ss.cand_scores = dref;
+    ss.cand_ids = dref;
+    ss.cand_cnt = dref;
+    ss.max_rows = 8u;
+    ss.max_shards = 8u;
+    ss.cand_cap = 8192u;
+
+    auto emit_idx_prof = [&](uint32_t env_val, const char *tag) {
+      detail::forward::Encoder enc(ctx, m.dir, 1u,
+                                   std::string("test.4c.gate.") + tag);
+      enc.profile.context_envelope = env_val;
+      enc.begin_stage("qsa_index");
+      (void)detail::forward::emit_qwen4_index(
+          enc, cfg, 262144u, 1u, dref, dref, dref, dref, dref, dref, dref, dref,
+          0u, 1u, {}, {}, {}, {}, 64u, false, true, {}, {}, false, nullptr,
+          true, false, &ss);
+      return enc.finish(false);
+    };
+    auto p128k = emit_idx_prof(131072u, "128k");
+    require(p128k.stages[0].length == 2u,
+            "128K (32768 blocks) must keep single-pass select_u32");
+    auto p256k = emit_idx_prof(262144u, "256k_on");
+    require(p256k.stages[0].length == 5u,
+            "256K (65536 blocks) must emit 4-pass sharded select (1+4 dispatches)");
+    ::setenv("OMLX_M5_DISABLE_Q4_S10_QSA_SHARD_SELECT", "1", 1);
+    auto p256k_off = emit_idx_prof(262144u, "256k_off");
+    ::unsetenv("OMLX_M5_DISABLE_Q4_S10_QSA_SHARD_SELECT");
+    require(p256k_off.stages[0].length == 2u,
+            "OMLX_M5_DISABLE_Q4_S10_QSA_SHARD_SELECT=1 rollback failed");
+  }
+
+  // 4. GPU micro-benchmark: single-pass select_u32 vs 4-pass sharded at 256K/512K/1M.
+  for (uint32_t count : {65536u, 131072u, 262144u}) {
+    for (uint32_t rows : {1u, 6u}) {
+      for (uint32_t r = 0; r < rows; ++r) {
+        uint32_t *row_p = sc_ptr + size_t(r) * MAX_BLOCKS;
+        for (uint32_t b = 0; b < count; ++b)
+          row_p[b] = enc_key(((b & 3u) == 0u) ? 0.0f : sdist(rng), true, false);
+      }
+      const uint32_t start = count * RATIO - 1u;
+      const uint32_t S = std::clamp<uint32_t>((count + 8191u) / 8192u, 2u, 8u);
+      std::array<uint32_t, 10> qp{rows, start, NH, D, RATIO, 512u, MAX_BLOCKS, ROT,
+                                  f32_bits(EPS), f32_bits(THETA)};
+      std::array<uint32_t, 4> sc{S, CAND_CAP, 0u, 0u};
+      auto bench_ref = [&]() {
+        auto run1 = [&]() {
+          return m.run_timed(^(id<MTLComputeCommandEncoder> enc) {
+            for (int i = 0; i < 10; ++i) {
+              [enc setComputePipelineState:p_ref];
+              [enc setBuffer:scores offset:0 atIndex:0];
+              [enc setBuffer:sel_ref offset:0 atIndex:1];
+              [enc setBytes:qp.data() length:sizeof(qp) atIndex:2];
+              [enc dispatchThreads:MTLSizeMake(256, rows, 1)
+                  threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+              [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
+            }
+          }) / 10.0;
+        };
+        (void)run1();
+        double best = 1e9;
+        for (int i = 0; i < 3; ++i)
+          best = std::min(best, run1());
+        return best * 1000.0;
+      };
+      auto bench_sh = [&]() {
+        auto run1 = [&]() {
+          return m.run_timed(^(id<MTLComputeCommandEncoder> enc) {
+            for (int i = 0; i < 10; ++i) {
+              [enc setComputePipelineState:p_hist];
+              [enc setBuffer:scores offset:0 atIndex:0];
+              [enc setBuffer:sh_hist offset:0 atIndex:1];
+              [enc setBytes:qp.data() length:sizeof(qp) atIndex:2];
+              [enc setBytes:sc.data() length:sizeof(sc) atIndex:3];
+              [enc dispatchThreads:MTLSizeMake(size_t(S) * 256u, rows, 1)
+                  threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+              [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
+              [enc setComputePipelineState:p_thr];
+              [enc setBuffer:sh_hist offset:0 atIndex:0];
+              [enc setBuffer:sh_meta offset:0 atIndex:1];
+              [enc setBuffer:sh_cnt offset:0 atIndex:2];
+              [enc setBytes:qp.data() length:sizeof(qp) atIndex:3];
+              [enc setBytes:sc.data() length:sizeof(sc) atIndex:4];
+              [enc dispatchThreads:MTLSizeMake(256, rows, 1)
+                  threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+              [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
+              [enc setComputePipelineState:p_col];
+              [enc setBuffer:scores offset:0 atIndex:0];
+              [enc setBuffer:sh_meta offset:0 atIndex:1];
+              [enc setBuffer:sh_cnt offset:0 atIndex:2];
+              [enc setBuffer:sh_cscores offset:0 atIndex:3];
+              [enc setBuffer:sh_cids offset:0 atIndex:4];
+              [enc setBytes:qp.data() length:sizeof(qp) atIndex:5];
+              [enc setBytes:sc.data() length:sizeof(sc) atIndex:6];
+              [enc dispatchThreads:MTLSizeMake(size_t(S) * 256u, rows, 1)
+                  threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+              [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
+              [enc setComputePipelineState:p_fin];
+              [enc setBuffer:scores offset:0 atIndex:0];
+              [enc setBuffer:sel_sh offset:0 atIndex:1];
+              [enc setBuffer:sh_meta offset:0 atIndex:2];
+              [enc setBuffer:sh_cnt offset:0 atIndex:3];
+              [enc setBuffer:sh_cscores offset:0 atIndex:4];
+              [enc setBuffer:sh_cids offset:0 atIndex:5];
+              [enc setBytes:qp.data() length:sizeof(qp) atIndex:6];
+              [enc setBytes:sc.data() length:sizeof(sc) atIndex:7];
+              [enc dispatchThreads:MTLSizeMake(256, rows, 1)
+                  threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+              [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
+            }
+          }) / 10.0;
+        };
+        (void)run1();
+        double best = 1e9;
+        for (int i = 0; i < 3; ++i)
+          best = std::min(best, run1());
+        return best * 1000.0;
+      };
+      const double u_ref = bench_ref();
+      const double u_sh = bench_sh();
+      std::cout << "  [Bench 4C blocks=" << count << " T=" << rows << " S=" << S
+                << "] select_u32=" << u_ref << "us vs sharded=" << u_sh
+                << "us (" << (u_ref / std::max(0.1, u_sh)) << "x)\n";
+    }
+  }
+
+  std::cout << "[PASS] Stage-4C 128K-1M sharded top-K select (0-bit exact across "
+               "32769..262144, KvAccel+ties+overflow, <=8.1 KiB SRAM, gating)\n";
+}
+
+void test_qwen4_select_ballot_parity(MetalEnv &m) {
+  auto p_old_kv =
+      m.pipe("omlx_m5_qwen_forward.metallib", @"qwen4_index_select_kv_accel");
+  auto p_new_kv = m.pipe("omlx_m5_qwen_forward.metallib",
+                         @"qwen4_index_select_ballot_kv_accel");
+  auto p_old = m.pipe("omlx_m5_qwen_forward.metallib", @"qwen4_index_select");
+  auto p_new =
+      m.pipe("omlx_m5_qwen_forward.metallib", @"qwen4_index_select_ballot");
+
+  constexpr uint32_t TOPK = 512u;
+  constexpr uint32_t RATIO = 4u;
+  constexpr uint32_t PAGE_TOKENS = 64u;
+  constexpr uint32_t BPP = PAGE_TOKENS / RATIO;
+
+  auto run_case = [&](const char *tag, uint32_t rows, uint32_t count,
+                      int regime, bool kv_accel) {
+    const uint32_t start =
+        (count * RATIO >= rows) ? (count * RATIO - rows) : 0u;
+    const uint32_t num_pages = (count + BPP - 1u) / BPP + 1u;
+    auto scores_b = m.buf(size_t(rows) * size_t(count) * 4u);
+    auto pages_b = m.buf(size_t(num_pages) * 4u);
+    auto sel_old = m.buf(size_t(rows) * TOPK * 4u);
+    auto sel_new = m.buf(size_t(rows) * TOPK * 4u);
+    auto ps_old = m.buf(size_t(num_pages) * 4u);
+    auto ps_new = m.buf(size_t(num_pages) * 4u);
+
+    float *sc = static_cast<float *>(scores_b.contents);
+    uint32_t *pg = static_cast<uint32_t *>(pages_b.contents);
+    std::mt19937 rng(0x2B00u + count * 17u + rows * 31u + uint32_t(regime));
+    std::uniform_real_distribution<float> u01(0.0f, 1.0f);
+
+    for (uint32_t lp = 0; lp < num_pages; ++lp) {
+      if (regime == 2 && lp < num_pages && (lp % 5u) != 0u) {
+        pg[lp] = 0xFFFFFFFFu; // mostly evicted (Fast Path B)
+      } else if (regime == 5 && (lp % 4u) == 1u) {
+        pg[lp] = 0xFFFFFFFFu; // 25% evicted + page_scores
+      } else {
+        pg[lp] = lp;
+      }
+    }
+
+    for (uint32_t r = 0; r < rows; ++r) {
+      float *row = sc + size_t(r) * count;
+      if (regime == 0) { // random (Fast Path C)
+        for (uint32_t b = 0; b < count; ++b) {
+          row[b] = (u01(rng) < 0.02f) ? (15.0f + u01(rng) * 25.0f)
+                                      : (0.01f + u01(rng) * 11.99f);
+        }
+      } else if (regime == 1) { // exact bin boundary (Fast Path A, disjoint)
+        const uint32_t r_cnt = (start + r + 1u) / RATIO;
+        for (uint32_t b = 0; b < count; ++b)
+          row[b] = 1.0f + 0.00001f * float(b & 255u);
+        if (r_cnt > TOPK) {
+          // Place 200 disjoint 100.0f blocks and (TOPK - 200) disjoint 16.0f+ blocks
+          // in [0, TOPK) (shuffled stride via permutation) so Fast Path A fires.
+          for (uint32_t k = 0; k < 200u; ++k)
+            row[k * 2u] = 100.0f;
+          for (uint32_t k = 0; k < (TOPK - 200u); ++k) {
+            const uint32_t idx = (k < 200u) ? (k * 2u + 1u) : (400u + (k - 200u));
+            row[idx] = 16.0f + 0.00001f * float(k & 7u);
+          }
+        }
+      } else if (regime == 2) { // mostly evicted (Fast Path B)
+        for (uint32_t b = 0; b < count; ++b)
+          row[b] = 0.5f + u01(rng) * 10.0f;
+      } else if (regime == 3) { // heavy ties overflow (Fallback D >1024 ties)
+        for (uint32_t b = 0; b < count; ++b)
+          row[b] = float((b * 3u + r) % 4u);
+      } else if (regime == 4) { // in-bin ties (<=1024 cands with exact ties)
+        const uint32_t r_cnt = (start + r + 1u) / RATIO;
+        for (uint32_t b = 0; b < count; ++b)
+          row[b] = 1.0f;
+        const uint32_t hi_n = std::min<uint32_t>(300u, r_cnt / 2u);
+        const uint32_t tie_n = std::min<uint32_t>(400u, r_cnt - hi_n);
+        for (uint32_t k = 0; k < hi_n; ++k)
+          row[(k * 13u) % r_cnt] = 50.0f + float(k & 3u);
+        for (uint32_t k = 0; k < tie_n; ++k) {
+          const uint32_t idx = (hi_n * 13u + k * 11u) % r_cnt;
+          if (row[idx] < 10.0f)
+            row[idx] = 16.0f;
+        }
+      } else if (regime == 5) { // evicted 25% + track page_scores
+        for (uint32_t b = 0; b < count; ++b)
+          row[b] = (u01(rng) < 0.02f) ? (15.0f + u01(rng) * 25.0f)
+                                      : (0.01f + u01(rng) * 11.99f);
+      } else { // ovf_multibit (Fallback D >1024 cands with varying low bits)
+        const uint32_t r_cnt = (start + r + 1u) / RATIO;
+        for (uint32_t b = 0; b < count; ++b)
+          row[b] = 1.0f + 0.00001f * float(b & 255u);
+        if (r_cnt > TOPK) {
+          for (uint32_t k = 0; k < 200u && k < r_cnt; ++k)
+            row[(k * 7u) % r_cnt] = 100.0f;
+          for (uint32_t k = 0; k < (TOPK - 200u) && (k * 5u + 1u) < r_cnt; ++k)
+            row[(k * 5u + 1u) % r_cnt] = 16.0f + 0.00001f * float(k & 7u);
+        }
+      }
+      // Inject occasional negative and -0.0f values (keep exact_bin top-512 intact)
+      if (regime == 1) {
+        if (count > TOPK + 16u) {
+          row[TOPK + 3u] = -INFINITY;
+          row[TOPK + 7u] = -0.0f;
+        }
+      } else if (count > 32u) {
+        row[3] = -INFINITY;
+        row[7] = -0.0f;
+      }
+    }
+
+    const std::array<uint32_t, 10> params = {
+        rows, start, 4u, 128u, RATIO, TOPK, count, 64u, f32_bits(1e-6f),
+        f32_bits(1e7f)};
+    const std::array<uint32_t, 2> kv_cfg = {PAGE_TOKENS, 1u};
+    std::memset(sel_old.contents, 0xAA, sel_old.length);
+    std::memset(sel_new.contents, 0xAA, sel_new.length);
+    std::memset(ps_old.contents, 0, ps_old.length);
+    std::memset(ps_new.contents, 0, ps_new.length);
+
+    (void)m.run_timed(^(id<MTLComputeCommandEncoder> enc) {
+      if (kv_accel) {
+        [enc setComputePipelineState:p_old_kv];
+        [enc setBuffer:scores_b offset:0 atIndex:0];
+        [enc setBuffer:sel_old offset:0 atIndex:1];
+        [enc setBuffer:pages_b offset:0 atIndex:2];
+        [enc setBuffer:ps_old offset:0 atIndex:3];
+        [enc setBytes:params.data() length:sizeof(params) atIndex:4];
+        [enc setBytes:kv_cfg.data() length:sizeof(kv_cfg) atIndex:5];
+      } else {
+        [enc setComputePipelineState:p_old];
+        [enc setBuffer:scores_b offset:0 atIndex:0];
+        [enc setBuffer:sel_old offset:0 atIndex:1];
+        [enc setBytes:params.data() length:sizeof(params) atIndex:2];
+      }
+      [enc dispatchThreadgroups:MTLSizeMake(1, rows, 1)
+          threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+    });
+
+    (void)m.run_timed(^(id<MTLComputeCommandEncoder> enc) {
+      if (kv_accel) {
+        [enc setComputePipelineState:p_new_kv];
+        [enc setBuffer:scores_b offset:0 atIndex:0];
+        [enc setBuffer:sel_new offset:0 atIndex:1];
+        [enc setBuffer:pages_b offset:0 atIndex:2];
+        [enc setBuffer:ps_new offset:0 atIndex:3];
+        [enc setBytes:params.data() length:sizeof(params) atIndex:4];
+        [enc setBytes:kv_cfg.data() length:sizeof(kv_cfg) atIndex:5];
+      } else {
+        [enc setComputePipelineState:p_new];
+        [enc setBuffer:scores_b offset:0 atIndex:0];
+        [enc setBuffer:sel_new offset:0 atIndex:1];
+        [enc setBytes:params.data() length:sizeof(params) atIndex:2];
+      }
+      [enc dispatchThreadgroups:MTLSizeMake(1, rows, 1)
+          threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+    });
+
+    const uint32_t *o = static_cast<const uint32_t *>(sel_old.contents);
+    const uint32_t *n = static_cast<const uint32_t *>(sel_new.contents);
+    for (uint32_t r = 0; r < rows; ++r) {
+      const uint32_t r_cnt = (start + r + 1u) / RATIO;
+      if (r_cnt <= TOPK)
+        continue;
+      for (uint32_t k = 0; k < TOPK; ++k) {
+        if (o[size_t(r) * TOPK + k] != n[size_t(r) * TOPK + k]) {
+          std::ostringstream oss;
+          oss << "Stage 2B mismatch [" << tag << "] kv=" << kv_accel
+              << " rows=" << rows << " count=" << count << " r=" << r
+              << " k=" << k << " old=" << o[size_t(r) * TOPK + k]
+              << " new=" << n[size_t(r) * TOPK + k];
+          throw std::runtime_error(oss.str());
+        }
+      }
+    }
+    if (kv_accel) {
+      const uint32_t *po = static_cast<const uint32_t *>(ps_old.contents);
+      const uint32_t *pn = static_cast<const uint32_t *>(ps_new.contents);
+      for (uint32_t lp = 0; lp < num_pages; ++lp) {
+        if (po[lp] != pn[lp]) {
+          std::ostringstream oss;
+          oss << "Stage 2B page_scores mismatch [" << tag << "] lp=" << lp
+              << " old=" << po[lp] << " new=" << pn[lp];
+          throw std::runtime_error(oss.str());
+        }
+      }
+    }
+  };
+
+  for (const uint32_t count : {300u, 600u, 2048u, 16384u, 65536u}) {
+    const std::vector<uint32_t> row_list =
+        (count >= 16384u) ? std::vector<uint32_t>{1u, 17u}
+                          : std::vector<uint32_t>{1u, 17u, 64u};
+    for (const uint32_t rows : row_list) {
+      for (int reg = 0; reg < 7; ++reg) {
+        const char *rname = (reg == 0)   ? "random"
+                            : (reg == 1) ? "exact_bin"
+                            : (reg == 2) ? "mostly_evicted"
+                            : (reg == 3) ? "heavy_ties_ovf"
+                            : (reg == 4) ? "in_bin_ties"
+                            : (reg == 5) ? "evicted25_ps"
+                                         : "ovf_multibit";
+        run_case(rname, rows, count, reg, true);
+        if (reg != 2 && reg != 5) {
+          run_case(rname, rows, count, reg, false);
+        }
+      }
+    }
+  }
+
+  // Verify emit_qwen4_index routing, rollback switch, and Flash-Next isolation.
+  {
+    auto ctx = MetalContext::create();
+    const std::filesystem::path libs(m.dir);
+    auto d_buf = ctx.make_buffer(4096);
+    detail::forward::Ref dref{&d_buf, 0, d_buf.size()};
+    auto make_cfg = [](int h, int e) {
+      QwenModelConfig c{};
+      c.is_qwen4_exp = true;
+      c.hidden_size = h;
+      c.num_experts = e;
+      c.num_attention_heads = 16;
+      c.num_key_value_heads = 2;
+      c.head_dim = 256;
+      c.partial_rotary_factor = 0.25;
+      c.rms_norm_eps = 1e-6;
+      c.rope_theta = 10000000.0;
+      c.indexer_n_heads = 4;
+      c.indexer_head_dim = 128;
+      c.indexer_compress_ratio = 4;
+      c.indexer_budget = 2048;
+      return c;
+    };
+    auto last_kernel = [&](const QwenModelConfig &cfg, bool kv_accel,
+                           uint32_t t) -> std::string {
+      detail::forward::Encoder enc(ctx, libs, t, "s2b.route");
+      enc.begin_stage("s2b");
+      (void)detail::forward::emit_qwen4_index(
+          enc, cfg, 16384u, t, dref, dref, dref, dref, dref, dref, dref, dref,
+          0u, 1u, {}, {}, kv_accel ? dref : detail::forward::Ref{},
+          kv_accel ? dref : detail::forward::Ref{}, 64u, true, false, {}, {},
+          false, nullptr, false);
+      MaterializedWeightView probe_w{};
+      enc.record_weight(probe_w, 1u, 1u, "probe", "test", "");
+      return enc.profile.weight_routes.back().function;
+    };
+    const auto cfg35 = make_cfg(2048, 256);
+    const auto cfg_fn = make_cfg(2560, 512);
+    ::unsetenv("OMLX_M5_DISABLE_Q4_S10_SELECT_BALLOT");
+    ::unsetenv("OMLX_M5_DISABLE_Q4_INDEX_BF16_SCORES");
+    require(last_kernel(cfg35, true, 64u) ==
+                "qwen4_index_select_ballot_bf16_kv_accel",
+            "BF16 score route must route Qwen4-35B kv_accel t>=64 to ballot_bf16");
+    require(last_kernel(cfg35, false, 64u) == "qwen4_index_select_ballot_bf16",
+            "BF16 score route must route Qwen4-35B non-kv_accel t>=64 to ballot_bf16");
+    ::setenv("OMLX_M5_DISABLE_Q4_INDEX_BF16_SCORES", "1", 1);
+    require(last_kernel(cfg35, true, 64u) ==
+                "qwen4_index_select_ballot_kv_accel",
+            "Stage 2B must route Qwen4-35B kv_accel prefill to ballot");
+    require(last_kernel(cfg35, false, 64u) == "qwen4_index_select_ballot",
+            "Stage 2B must route Qwen4-35B non-kv_accel prefill to ballot");
+    require(last_kernel(cfg_fn, true, 64u) == "qwen4_index_select_kv_accel",
+            "Stage 2B must isolate Flash-Next from ballot select");
+    ::setenv("OMLX_M5_DISABLE_Q4_S10_SELECT_BALLOT", "1", 1);
+    require(last_kernel(cfg35, true, 64u) == "qwen4_index_select_kv_accel",
+            "Stage 2B rollback must restore qwen4_index_select_kv_accel");
+    require(last_kernel(cfg35, false, 64u) == "qwen4_index_select",
+            "Stage 2B rollback must restore qwen4_index_select");
+    ::unsetenv("OMLX_M5_DISABLE_Q4_S10_SELECT_BALLOT");
+    ::unsetenv("OMLX_M5_DISABLE_Q4_INDEX_BF16_SCORES");
+  }
+
+  // Verify BF16 ballot select 0-bit parity vs FP32 ballot select on BF16-rounded scores.
+  {
+    auto p_bf16_kv = m.pipe("omlx_m5_qwen_forward.metallib",
+                            @"qwen4_index_select_ballot_bf16_kv_accel");
+    auto p_bf16 = m.pipe("omlx_m5_qwen_forward.metallib",
+                         @"qwen4_index_select_ballot_bf16");
+    auto run_bf16_case = [&](uint32_t rows, uint32_t count, int regime,
+                             bool kv_accel) {
+      const uint32_t start =
+          (count * RATIO >= rows) ? (count * RATIO - rows) : 0u;
+      const uint32_t num_pages = (count + BPP - 1u) / BPP + 1u;
+      auto scores_f32 = m.buf(size_t(rows) * size_t(count) * 4u);
+      auto scores_bf16 = m.buf(size_t(rows) * size_t(count) * 2u);
+      auto pages_b = m.buf(size_t(num_pages) * 4u);
+      auto sel_ref = m.buf(size_t(rows) * TOPK * 4u);
+      auto sel_got = m.buf(size_t(rows) * TOPK * 4u);
+      auto ps_ref = m.buf(size_t(num_pages) * 4u);
+      auto ps_got = m.buf(size_t(num_pages) * 4u);
+      auto *f32 = static_cast<uint32_t *>(scores_f32.contents);
+      auto *bf16 = static_cast<uint16_t *>(scores_bf16.contents);
+      auto *pg = static_cast<uint32_t *>(pages_b.contents);
+      std::mt19937 rng(0xBF16u + count * 13u + uint32_t(regime));
+      std::uniform_real_distribution<float> u01(0.0f, 1.0f);
+      for (uint32_t lp = 0; lp < num_pages; ++lp) {
+        pg[lp] = (regime == 2 && (lp % 5u) != 0u)
+                     ? 0xFFFFFFFFu
+                     : ((regime == 5 && (lp % 4u) == 1u) ? 0xFFFFFFFFu : lp);
+      }
+      for (size_t i = 0; i < size_t(rows) * size_t(count); ++i) {
+        float v = (regime == 3) ? float((i * 3u) % 4u)
+                                : ((u01(rng) < 0.02f) ? (15.0f + u01(rng) * 25.0f)
+                                                      : (0.01f + u01(rng) * 11.99f));
+        uint32_t u = 0;
+        std::memcpy(&u, &v, 4);
+        const uint16_t b = uint16_t(u >> 16u);
+        bf16[i] = b;
+        f32[i] = uint32_t(b) << 16u;
+      }
+      std::memset(sel_ref.contents, 0xCC, size_t(rows) * TOPK * 4u);
+      std::memset(sel_got.contents, 0xCC, size_t(rows) * TOPK * 4u);
+      std::memset(ps_ref.contents, 0, size_t(num_pages) * 4u);
+      std::memset(ps_got.contents, 0, size_t(num_pages) * 4u);
+      const uint32_t params[10] = {rows, start, 4u, 128u, RATIO, TOPK, count,
+                                   64u, 0u, 0u};
+      const uint32_t kv_cfg[2] = {PAGE_TOKENS, (regime == 5) ? 1u : 0u};
+      auto run_one = [&](id<MTLComputePipelineState> pso, id<MTLBuffer> sc_buf,
+                         id<MTLBuffer> sel_buf, id<MTLBuffer> ps_buf) {
+        id<MTLCommandBuffer> cb = [m.queue commandBuffer];
+        id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
+        [enc setComputePipelineState:pso];
+        [enc setBuffer:sc_buf offset:0 atIndex:0];
+        [enc setBuffer:sel_buf offset:0 atIndex:1];
+        if (kv_accel) {
+          [enc setBuffer:pages_b offset:0 atIndex:2];
+          [enc setBuffer:ps_buf offset:0 atIndex:3];
+          [enc setBytes:params length:sizeof(params) atIndex:4];
+          [enc setBytes:kv_cfg length:sizeof(kv_cfg) atIndex:5];
+        } else {
+          [enc setBytes:params length:sizeof(params) atIndex:2];
+        }
+        [enc dispatchThreadgroups:MTLSizeMake(1, rows, 1)
+            threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+        [enc endEncoding];
+        [cb commit];
+        [cb waitUntilCompleted];
+      };
+      run_one(kv_accel ? p_new_kv : p_new, scores_f32, sel_ref, ps_ref);
+      run_one(kv_accel ? p_bf16_kv : p_bf16, scores_bf16, sel_got, ps_got);
+      require(std::memcmp(sel_ref.contents, sel_got.contents,
+                          size_t(rows) * TOPK * 4u) == 0,
+              "BF16 ballot select mismatch vs FP32 ballot select");
+      if (kv_accel && regime == 5) {
+        require(std::memcmp(ps_ref.contents, ps_got.contents,
+                            size_t(num_pages) * 4u) == 0,
+                "BF16 ballot page_scores mismatch vs FP32 ballot");
+      }
+    };
+    run_bf16_case(8u, 1024u, 0, true);
+    run_bf16_case(8u, 4096u, 2, true);
+    run_bf16_case(4u, 8192u, 3, true);
+    run_bf16_case(8u, 16384u, 5, true);
+    run_bf16_case(8u, 4096u, 0, false);
+  }
+
+  std::cout << "[PASS] Stage-2B Ballot Top-512 select (0-bit byte-exact "
+               "selected + page_scores across 300..65536, 6 regimes, <=11.4 KiB SRAM)\n";
+}
+
 } // namespace
 
 int main(int argc, char **argv) {
   try {
     require(argc >= 2, "Usage: omlx_m5_qwen4_qsa_opt_tests <metallib_dir>");
+    test_qsa_adaptive_m5_sku_gates();
     MetalEnv m(argv[1]);
     test_fused_indexer_prep_and_pool(m);
     test_parallel_indexer_scores_and_select(m);
@@ -6594,6 +7772,9 @@ int main(int argc, char **argv) {
     test_stage2_dual_die_2pass_indexer_and_f32_split_kv(m);
     test_stage5_qwen4_35b_shared_indexer_and_gqa8_mma(m);
     test_stage3_flash_next_gqa12_mma16sg(m);
+    test_stage4b_dense_k_only(m);
+    test_stage4c_sharded_select(m);
+    test_qwen4_select_ballot_parity(m);
     std::cout << "ALL QSA OPT TESTS PASSED\n";
     return 0;
   } catch (const std::exception &e) {

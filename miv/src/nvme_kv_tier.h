@@ -83,6 +83,13 @@ struct NvmeSessionCheckpointData {
   std::uint64_t session_id_hash = 0;
   std::uint8_t checkpoint_kind = 1; // PrefixCheckpointKind::SessionAnchor
   bool pinned = false;
+  // Layer-major v3 session KV layout (optional; enables sparse per-layer
+  // demand-paged restore). When true, kv_pages_span() holds kv_layer_count
+  // contiguous layers each spaced by kv_layer_stride_bytes (4 KiB aligned).
+  bool kv_pages_layer_major = false;
+  std::uint32_t kv_layer_count = 0;
+  std::uint64_t kv_page_layer_bytes = 0;
+  std::uint64_t kv_layer_stride_bytes = 0;
   // Optional zero-copy backing storage (e.g. AlignedByteBuffer from
   // read_session) for large KV/GDN payloads without vector allocation/memcpy.
   // Readers should access via kv_pages_span() / gdn_uma_slab_span().
@@ -181,8 +188,83 @@ struct NvmeKvTierStats {
   bool nocache_enabled = false;
   std::uint64_t stale_sessions_evicted = 0;
   std::uint64_t persisted_sessions_loaded = 0;
+  std::uint64_t sparse_kv_bytes_read = 0;
+  std::uint64_t sparse_kv_bytes_full = 0;
+  std::uint64_t sparse_kv_slices_loaded = 0;
+  std::uint64_t sparse_kv_slices_total = 0;
   std::string init_failure_reason;
   std::vector<NvmeVolumeStats> volumes;
+};
+
+// Demand-paged reader over a layer-major v3 `.kvsc` session file's KV data.
+// Holds an open F_NOCACHE read-only descriptor and per-(layer,page) CRC32s.
+class NvmeSparseKvReader final {
+public:
+  struct Impl;
+  explicit NvmeSparseKvReader(std::unique_ptr<Impl> impl);
+  ~NvmeSparseKvReader();
+  NvmeSparseKvReader(const NvmeSparseKvReader &) = delete;
+  NvmeSparseKvReader &operator=(const NvmeSparseKvReader &) = delete;
+
+  // Reads strictly sorted unique page indices for a single QSA layer,
+  // coalescing contiguous runs into 4 KiB-aligned F_NOCACHE pread calls and
+  // verifying per-slice CRC32 before invoking `consumer(page_idx, slice)`.
+  // Safe to invoke `consumer` concurrently across disjoint page indices.
+  [[nodiscard]] bool read_layer_pages(
+      std::uint32_t layer_idx,
+      std::span<const std::uint32_t> sorted_page_indices,
+      const std::function<void(std::uint32_t page_idx,
+                               std::span<const std::byte> slice)> &consumer);
+
+  [[nodiscard]] std::uint32_t layer_count() const noexcept;
+  [[nodiscard]] std::uint32_t page_count() const noexcept;
+  [[nodiscard]] std::uint64_t page_layer_bytes() const noexcept;
+  [[nodiscard]] std::uint64_t kv_data_bytes() const noexcept;
+
+private:
+  std::unique_ptr<Impl> impl_;
+};
+
+// Non-KV metadata + UMA slab + open sparse KV reader loaded from a v3 `.kvsc`
+// session without reading the bulk KV blob from NVMe.
+struct NvmeSparseSessionData {
+  std::string execution_identity;
+  std::uint64_t prompt_hash = 0;
+  std::uint32_t position = 0;
+  std::uint32_t logical_rope_tokens = 0;
+  std::uint32_t active_kv_tokens = 0;
+  std::uint32_t kv_page_count = 0;
+  std::uint64_t kv_page_bytes = 0;
+  std::uint32_t kv_layer_count = 0;
+  std::uint64_t kv_page_layer_bytes = 0;
+  std::uint64_t kv_layer_stride_bytes = 0;
+  std::uint32_t mtp_tokens = 0;
+  std::uint32_t mtp_kv_page_count = 0;
+  std::uint64_t mtp_kv_page_bytes = 0;
+  std::uint32_t sampled_token = 0;
+  bool has_anchor_logits = false;
+  RopeScalingMode rope_scaling_mode = RopeScalingMode::off;
+  double rope_yarn_factor = 1.0;
+  std::vector<std::uint32_t> prompt_tokens;
+  std::vector<std::byte> mtp_kv_blob;
+  std::vector<std::byte> mtp_pending_trunk;
+  std::vector<std::byte> anchor_logits;
+  std::vector<std::byte> user_metadata;
+  std::vector<std::uint32_t> kv_page_rope_positions;
+  std::uint64_t session_id_hash = 0;
+  std::uint8_t checkpoint_kind = 1;
+  bool pinned = false;
+  std::shared_ptr<void> backing_owner;
+  const std::byte *gdn_uma_slab_ptr = nullptr;
+  std::size_t gdn_uma_slab_size = 0;
+  std::shared_ptr<NvmeSparseKvReader> kv_reader;
+
+  [[nodiscard]] std::span<const std::byte> gdn_uma_slab_span() const noexcept {
+    if (gdn_uma_slab_ptr != nullptr) {
+      return {gdn_uma_slab_ptr, gdn_uma_slab_size};
+    }
+    return {};
+  }
 };
 
 // Uninitialized 4 KiB-aligned pre-framed page buffer (`[64 B header][payload][pad]`)
@@ -342,6 +424,14 @@ public:
   read_session(std::uint64_t session_key,
                RopeScalingMode expected_rope_mode = RopeScalingMode::off,
                double expected_yarn_factor = 1.0);
+  // Metadata-only sparse open for layer-major v3 `.kvsc` files. Returns
+  // std::nullopt cleanly (without invalidating the file) for v1/v2 files so
+  // callers fall back to full read_session().
+  [[nodiscard]] std::optional<NvmeSparseSessionData>
+  read_session_sparse_metadata(
+      std::uint64_t session_key,
+      RopeScalingMode expected_rope_mode = RopeScalingMode::off,
+      double expected_yarn_factor = 1.0);
   [[nodiscard]] std::future<std::optional<NvmeSessionCheckpointData>>
   read_session_async(std::uint64_t session_key,
                      RopeScalingMode expected_rope_mode = RopeScalingMode::off,

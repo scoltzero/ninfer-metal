@@ -330,7 +330,8 @@ std::uint32_t contended_prefill_chunk_cap(const ModelScaleProfile &profile) noex
 
 std::pair<std::uint64_t, std::uint64_t> inspect_artifact_ple_split(
     const std::filesystem::path &model_dir,
-    const std::string &explicit_artifact = {}) noexcept {
+    const std::string &explicit_artifact = {},
+    const std::string &explicit_engram_artifact = {}) noexcept {
   std::filesystem::path cand;
   std::error_code ec;
   if (!explicit_artifact.empty() &&
@@ -359,6 +360,62 @@ std::pair<std::uint64_t, std::uint64_t> inspect_artifact_ple_split(
           ple_bytes += pl.bytes;
         } else {
           base_bytes += pl.bytes;
+        }
+      }
+    }
+    if (ple_bytes == 0ULL) {
+      std::filesystem::path engram_cand;
+      if (!explicit_engram_artifact.empty() &&
+          std::filesystem::is_regular_file(explicit_engram_artifact, ec)) {
+        engram_cand = explicit_engram_artifact;
+      } else {
+        static constexpr std::array<const char *, 14> kPreferredNames = {
+            "engram.miv",     "engram.omlxm5",
+            "engram_q6.miv",  "engram-q6.miv",  "engram_q6.omlxm5",  "engram-q6.omlxm5",
+            "engram_fp8.miv", "engram-fp8.miv", "engram_fp8.omlxm5", "engram-fp8.omlxm5",
+            "engram_q4.miv",  "engram-q4.miv",  "engram_q4.omlxm5",  "engram-q4.omlxm5",
+        };
+        for (const char *ename : kPreferredNames) {
+          const auto ep = model_dir / ename;
+          if (std::filesystem::is_regular_file(ep, ec)) {
+            engram_cand = ep;
+            break;
+          }
+        }
+        if (engram_cand.empty()) {
+          std::vector<std::filesystem::path> extra;
+          for (const auto &entry :
+               std::filesystem::directory_iterator(model_dir, ec)) {
+            if (!entry.is_regular_file(ec)) {
+              continue;
+            }
+            const auto ext = entry.path().extension().string();
+            if (ext != ".miv" && ext != ".omlxm5") {
+              continue;
+            }
+            const auto fname = entry.path().filename().string();
+            if (fname.starts_with("engram_") || fname.starts_with("engram-")) {
+              extra.push_back(entry.path());
+            }
+          }
+          if (!extra.empty()) {
+            std::sort(extra.begin(), extra.end());
+            engram_cand = extra.front();
+          }
+        }
+      }
+      if (!engram_cand.empty()) {
+        try {
+          const auto engram_art = omlx::m5::ArtifactModel::open(engram_cand, false);
+          for (const auto &obj : engram_art.objects()) {
+            const auto comp = omlx::m5::classify_model_component(obj.name);
+            if (comp == omlx::m5::ModelComponent::ple_ngram) {
+              for (const auto &pl : obj.planes) {
+                ple_bytes += pl.bytes;
+              }
+            }
+          }
+        } catch (...) {
         }
       }
     }
@@ -722,6 +779,62 @@ MultiModelHost::trim_model_cache(std::string_view model_id,
   return report;
 }
 
+SlotControlReport
+MultiModelHost::shrink_model_idle_slots(std::string_view model_id,
+                                        std::uint64_t target_free_bytes) {
+  auto model = find_model(model_id);
+  if (model == nullptr || model->router == nullptr) {
+    throw std::invalid_argument("unknown model id for shrink_idle_slots: " +
+                                std::string(model_id));
+  }
+  auto report = model->router->shrink_idle_secondary_slots(target_free_bytes);
+  if (report.resident_bytes > 0) {
+    std::lock_guard lock(models_mutex_);
+    model->allocated_budget_bytes = report.resident_bytes;
+  }
+  if (report.freed_bytes > 0ULL && uma_arbiter_ != nullptr) {
+    uma_arbiter_->record_memory_release(report.freed_bytes);
+  }
+  return report;
+}
+
+SlotControlReport
+MultiModelHost::expand_model_slots(std::string_view model_id,
+                                   std::size_t target_slots) {
+  auto model = find_model(model_id);
+  if (model == nullptr || model->router == nullptr) {
+    throw std::invalid_argument("unknown model id for expand_slots: " +
+                                std::string(model_id));
+  }
+  return model->router->expand_slots_to_budget(target_slots);
+}
+
+SlotControlReport MultiModelHost::shrink_all_idle_slots() {
+  const auto snapshot = models();
+  SlotControlReport agg{};
+  agg.action = "shrink_idle";
+  for (const auto &m : snapshot) {
+    if (m == nullptr || m->router == nullptr || !m->router->is_running()) {
+      continue;
+    }
+    try {
+      const auto report = m->router->shrink_idle_secondary_slots(0ULL);
+      if (report.resident_bytes > 0) {
+        std::lock_guard lock(models_mutex_);
+        m->allocated_budget_bytes = report.resident_bytes;
+      }
+      agg.slots_changed += report.slots_changed;
+      agg.freed_bytes += report.freed_bytes;
+      agg.resident_bytes += report.resident_bytes;
+    } catch (...) {
+    }
+  }
+  if (agg.freed_bytes > 0ULL && uma_arbiter_ != nullptr) {
+    uma_arbiter_->record_memory_release(agg.freed_bytes);
+  }
+  return agg;
+}
+
 std::uint64_t
 MultiModelHost::compute_model_load_budget(const ModelServeConfig &model_cfg) {
   const std::uint64_t explicit_budget = model_cfg.memory_budget_bytes;
@@ -827,7 +940,7 @@ MultiModelHost::load_model(const ModelServeConfig &model_cfg,
   const std::uint64_t raw_est_bytes = estimate_model_artifact_bytes(
       model_dir, resolution.resolved_artifact_path);
   const auto [base_art_bytes, ple_art_bytes] = inspect_artifact_ple_split(
-      model_dir, resolution.resolved_artifact_path);
+      model_dir, resolution.resolved_artifact_path, model_cfg.engram_artifact);
   const std::size_t loaded_peers = model_count();
   const std::size_t total_peers =
       std::max<std::size_t>(loaded_peers,
@@ -890,11 +1003,15 @@ MultiModelHost::load_model(const ModelServeConfig &model_cfg,
       resolved_ple_residency = "mmap";
     }
   }
+  const std::uint64_t resident_est_bytes =
+      (base_art_bytes > 0ULL && ple_art_bytes > 0ULL)
+          ? std::max(raw_est_bytes, base_art_bytes + ple_art_bytes)
+          : raw_est_bytes;
   const std::uint64_t initial_est_bytes =
       (resolved_ple_residency == "mmap" && base_art_bytes > 0ULL &&
        ple_art_bytes > 0ULL)
           ? base_art_bytes
-          : raw_est_bytes;
+          : resident_est_bytes;
 
   std::optional<QwenModelConfig> pre_parsed_cfg;
   dsv41::DeepSeekV41RuntimePolicy pre_dsv41_policy{};
@@ -1394,6 +1511,52 @@ MultiModelHost::add_model(ModelInstance instance) {
           std::max(instance.estimated_resident_bytes_override,
                    instance.router->resident_memory_bytes());
     } catch (...) {
+    }
+    if (instance.max_concurrency > 1 && uma_arbiter_ != nullptr) {
+      try {
+        const auto snap = uma_arbiter_->snapshot();
+        const auto st = instance.router->stats();
+        const std::uint64_t resident = instance.estimated_resident_bytes_override;
+        if (resident >= (2ULL << 30) || st.per_extra_slot_bytes > 0ULL) {
+          const std::uint64_t est_per_slot =
+              st.per_extra_slot_bytes > 0ULL ? st.per_extra_slot_bytes
+                                             : (2400ULL << 20);
+          const std::uint64_t extra_needed =
+              est_per_slot *
+              static_cast<std::uint64_t>(instance.max_concurrency - 1);
+          const std::uint64_t need_bytes = extra_needed + (1ULL << 30);
+          const std::uint64_t avail =
+              snap.host_guard_enabled
+                  ? std::min(snap.free_headroom_bytes,
+                             snap.host_free_headroom_bytes)
+                  : snap.free_headroom_bytes;
+          if (avail < need_bytes) {
+            instance.preflight_slot_shortfall_bytes = need_bytes - avail;
+            instance.preflight_recommend_mmap_ple =
+                (st.ple_residency_effective == "resident" &&
+                 st.ple_resident_bytes > 0ULL);
+            instance.preflight_top_external_processes =
+                omlx::m5::sample_top_external_memory_processes(
+                    3U, uma_arbiter_->tracked_pids());
+            const double short_gib =
+                double(instance.preflight_slot_shortfall_bytes) /
+                double(1ULL << 30);
+            char buf[256];
+            std::snprintf(
+                buf, sizeof(buf),
+                "Preflight: max_concurrency=%d may exceed UMA headroom "
+                "(shortfall ~%.2f GiB)%s",
+                instance.max_concurrency, short_gib,
+                instance.preflight_recommend_mmap_ple
+                    ? "; consider PLE mmap offload"
+                    : "");
+            instance.preflight_slot_warning = buf;
+            std::fprintf(stderr, "[serve][preflight] %s: %s\n",
+                         instance.id.c_str(), buf);
+          }
+        }
+      } catch (...) {
+      }
     }
   }
 

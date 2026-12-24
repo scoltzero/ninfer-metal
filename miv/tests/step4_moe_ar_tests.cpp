@@ -202,14 +202,16 @@ Json test_pso_sram_and_moe_schedulers(const MetalContext &ctx,
                   2048, 256);
   (void)check_pso("position_sampling", "omlx_m5_position_argmax_stage1_64tg",
                   256, 256);
+  // Commit 895da65f moved float prob[256] (+1,024 B) into TG SRAM for 0 B spill (SV=0: 3,184 B).
   (void)check_pso("position_sampling", "omlx_m5_position_sample_logits_stage2",
-                  2048, 256);
+                  3584, 256);
   (void)check_pso("position_sampling",
                   "omlx_m5_position_sample_logits_feed_stage2", 512, 256);
-  (void)check_pso("vocab", "omlx_m5_sample_logits_feed", 2048, 256);
+  // Commit 895da65f moved sampling scratch into TG SRAM for 0 B spill (SV=0/SV=1: 2,160 B).
+  (void)check_pso("vocab", "omlx_m5_sample_logits_feed", 2304, 256);
   (void)check_pso("vocab", "omlx_m5_vocab_argmax_stage1_64tg", 256, 256);
-  (void)check_pso("vocab", "omlx_m5_sample_logits_stage2", 2048, 256);
-  (void)check_pso("vocab", "omlx_m5_sample_logits_feed_stage2", 2048, 256);
+  (void)check_pso("vocab", "omlx_m5_sample_logits_stage2", 2304, 256);
+  (void)check_pso("vocab", "omlx_m5_sample_logits_feed_stage2", 2304, 256);
 
   bool moe_nax_checked = false;
   if (std::filesystem::is_regular_file(libs / "omlx_m5_moe_nax.metallib")) {
@@ -351,7 +353,7 @@ Json test_pso_sram_and_moe_schedulers(const MetalContext &ctx,
     (void)check_pso(
         "moe_nax",
         "omlx_m5_moe11_mivfp4_gauss_q4_routed_down_v4_add_r4_mlp4_s4_k10_bt",
-        1200, 128);
+        1280, 128);
     if (std::filesystem::is_regular_file(libs /
                                          "omlx_m5_w4a8_moe_nax.metallib")) {
       for (const char *cb : {"mivfp4_gauss_coloc", "mivfp4_e2m1_coloc"}) {
@@ -878,7 +880,7 @@ ma.pretile_artifact(pathlib.Path(sys.argv[3]), pathlib.Path(sys.argv[4]))
     {
       ScopedEnv env_pt_off("OMLX_M5_ENABLE_PRETILED_QMV_T1", "0");
       QwenForward mx_p_off(ctx, w_mx_p, cat_mx_p, cfg, 256, libs, {}, true,
-                           false, false, std::nullopt, false, false,
+                           false, std::nullopt, false, false,
                            std::nullopt,
                            LinearNumericPolicy::RowExactPortableV1,
                            SamplingContract::PositionCoupledV1);
@@ -894,12 +896,11 @@ ma.pretile_artifact(pathlib.Path(sys.argv[3]), pathlib.Path(sys.argv[4]))
       ScopedEnv env_ref("OMLX_M5_ENABLE_PRETILED_QMV_T1", "0");
       mx_u_ptr = std::make_unique<QwenForward>(
           ctx, w_mx_u, cat_mx_u, cfg, 256, libs, std::span<const U32>{}, false,
-          false, false, std::nullopt, false, false, std::nullopt,
+          false, std::nullopt, false, false, std::nullopt,
           LinearNumericPolicy::Legacy);
     }
     auto &mx_u = *mx_u_ptr;
-    QwenForward mx_p(ctx, w_mx_p, cat_mx_p, cfg, 256, libs, {}, false, false,
-                     false, std::nullopt, false, false, std::nullopt,
+    QwenForward mx_p(ctx, w_mx_p, cat_mx_p, cfg, 256, libs, {}, false, false, std::nullopt, false, false, std::nullopt,
                      LinearNumericPolicy::Legacy);
 
     const auto prof_mx1 = mx_p.inspect_profile(1);
@@ -930,7 +931,7 @@ ma.pretile_artifact(pathlib.Path(sys.argv[3]), pathlib.Path(sys.argv[4]))
     // Verify speculative=true and batch=true NEVER activate pretiled_qmv_t1 even when T_DOMAIN_DISPATCH=1!
     const std::array<U32, 1> taps{1U};
     QwenForward mx_spec(ctx, w_mx_p, cat_mx_p, cfg, 256, libs, taps, false,
-                        true, false, std::nullopt, false, false, std::nullopt,
+                        true, std::nullopt, false, false, std::nullopt,
                         LinearNumericPolicy::RowExactPortableV1,
                         SamplingContract::PositionCoupledV1);
     for (const auto &r : mx_spec.inspect_profile(1).weights) {
@@ -938,7 +939,7 @@ ma.pretile_artifact(pathlib.Path(sys.argv[3]), pathlib.Path(sys.argv[4]))
               "speculative=true must never enter pretiled_qmv_t1");
     }
     QwenForward mx_batch(ctx, w_mx_p, cat_mx_p, cfg, 256, libs, {}, false,
-                         false, false, std::nullopt, false, true, std::nullopt,
+                         false, std::nullopt, false, true, std::nullopt,
                          LinearNumericPolicy::RowExactPortableV1,
                          SamplingContract::PositionCoupledV1);
     for (const auto &r : mx_batch.inspect_profile(1).weights) {
@@ -950,7 +951,7 @@ ma.pretile_artifact(pathlib.Path(sys.argv[3]), pathlib.Path(sys.argv[4]))
     // (solo AR: speculative=false, batch=false) ALSO activates pretiled_qmv_t1
     // while keeping untiled weights on row_exact v3!
     QwenForward mx_p_coupled(ctx, w_mx_p, cat_mx_p, cfg, 256, libs, {}, true,
-                             false, false, std::nullopt, false, false,
+                             false, std::nullopt, false, false,
                              std::nullopt,
                              LinearNumericPolicy::RowExactPortableV1,
                              SamplingContract::PositionCoupledV1);
@@ -962,7 +963,7 @@ ma.pretile_artifact(pathlib.Path(sys.argv[3]), pathlib.Path(sys.argv[4]))
             "RowExactPortableV1 + T_DOMAIN_DISPATCH=1 solo AR must activate MXFP4 pretiled_qmv_t1");
 
     QwenForward oq_u_coupled(ctx, w_oq_u, cat_oq_u, cfg, 256, libs, {}, true,
-                             false, false, std::nullopt, false, false,
+                             false, std::nullopt, false, false,
                              std::nullopt,
                              LinearNumericPolicy::RowExactPortableV1,
                              SamplingContract::PositionCoupledV1);
@@ -975,7 +976,7 @@ ma.pretile_artifact(pathlib.Path(sys.argv[3]), pathlib.Path(sys.argv[4]))
             "RowExactPortableV1 + T_DOMAIN_DISPATCH=1 untiled weights must route to row_exact v3 or RAM-tiled pretiled_qmv_t1");
 
     QwenForward oq_p_coupled(ctx, w_oq_p, cat_oq_p, cfg, 256, libs, {}, true,
-                             false, false, std::nullopt, false, false,
+                             false, std::nullopt, false, false,
                              std::nullopt,
                              LinearNumericPolicy::RowExactPortableV1,
                              SamplingContract::PositionCoupledV1);
@@ -1056,12 +1057,11 @@ ma.pretile_artifact(pathlib.Path(sys.argv[3]), pathlib.Path(sys.argv[4]))
       ScopedEnv env_ref("OMLX_M5_ENABLE_PRETILED_QMV_T1", "0");
       oq_u_ptr = std::make_unique<QwenForward>(
           ctx, w_oq_u, cat_oq_u, cfg, 256, libs, std::span<const U32>{}, false,
-          false, false, std::nullopt, false, false, std::nullopt,
+          false, std::nullopt, false, false, std::nullopt,
           LinearNumericPolicy::Legacy);
     }
     auto &oq_u = *oq_u_ptr;
-    QwenForward oq_p(ctx, w_oq_p, cat_oq_p, cfg, 256, libs, {}, false, false,
-                     false, std::nullopt, false, false, std::nullopt,
+    QwenForward oq_p(ctx, w_oq_p, cat_oq_p, cfg, 256, libs, {}, false, false, std::nullopt, false, false, std::nullopt,
                      LinearNumericPolicy::Legacy);
     bool saw_aff_concat3 = false, saw_aff_concat2 = false,
          saw_aff_swiglu = false, saw_aff_t1 = false;
@@ -1197,20 +1197,17 @@ Json test_shared_kv_arena_and_moe_packed_batch(
     const auto attn_pol = sv_on ? AttentionNumericPolicy::Legacy
                                 : AttentionNumericPolicy::RowExactV1;
     const U32 shared_pages = 72U;
-    QwenForward slot0(ctx, weights, layers, cfg, 1024, libs, {}, false, false,
-                      false, std::nullopt, false, true, std::nullopt,
+    QwenForward slot0(ctx, weights, layers, cfg, 1024, libs, {}, false, false, std::nullopt, false, true, std::nullopt,
                       LinearNumericPolicy::RowExactPortableV1,
                       SamplingContract::PositionCoupledV1, attn_pol, false,
                       "bf16", nullptr, false, shared_pages);
     const U64 alloc_after_slot0 = ctx.current_allocated_bytes();
-    QwenForward slot1(ctx, weights, layers, cfg, 1024, libs, {}, false, false,
-                      false, std::nullopt, false, true, std::nullopt,
+    QwenForward slot1(ctx, weights, layers, cfg, 1024, libs, {}, false, false, std::nullopt, false, true, std::nullopt,
                       LinearNumericPolicy::RowExactPortableV1,
                       SamplingContract::PositionCoupledV1, attn_pol, false,
                       "bf16", &slot0, false);
     const U64 slot1_delta = ctx.current_allocated_bytes() - alloc_after_slot0;
-    QwenForward slot2(ctx, weights, layers, cfg, 1024, libs, {}, false, false,
-                      false, std::nullopt, false, true, std::nullopt,
+    QwenForward slot2(ctx, weights, layers, cfg, 1024, libs, {}, false, false, std::nullopt, false, true, std::nullopt,
                       LinearNumericPolicy::RowExactPortableV1,
                       SamplingContract::PositionCoupledV1, attn_pol, false,
                       "bf16", &slot0, false);
@@ -1282,8 +1279,7 @@ Json test_shared_kv_arena_and_moe_packed_batch(
 
     // Compare each slot 0-ULP against standalone solo QwenForward oracle!
     for (int s = 0; s < 3; ++s) {
-      QwenForward solo(ctx, weights, layers, cfg, 1024, libs, {}, false, false,
-                       false, std::nullopt, false, false, std::nullopt,
+      QwenForward solo(ctx, weights, layers, cfg, 1024, libs, {}, false, false, std::nullopt, false, false, std::nullopt,
                        LinearNumericPolicy::RowExactPortableV1,
                        SamplingContract::PositionCoupledV1, attn_pol);
       (void)solo.run(pfx70, samp);
@@ -1306,8 +1302,7 @@ Json test_shared_kv_arena_and_moe_packed_batch(
     if (std::string_view(variant) == "moe-mxfp4") {
       ScopedEnv env_td1("OMLX_M5_T_DOMAIN_DISPATCH", "1");
       ScopedEnv env_mnax("OMLX_M5_MOE_NAX_MIN_T", nullptr);
-      QwenForward moe_td(ctx, weights, layers, cfg, 1024, libs, {}, true, false,
-                         false, std::nullopt, false, false, std::nullopt,
+      QwenForward moe_td(ctx, weights, layers, cfg, 1024, libs, {}, true, false, std::nullopt, false, false, std::nullopt,
                          LinearNumericPolicy::RowExactPortableV1,
                          SamplingContract::PositionCoupledV1, attn_pol);
       bool saw_grouped_moe = false;
@@ -1443,6 +1438,7 @@ Json test_async_ar_pipelining(const std::filesystem::path &qwen_fixtures,
   {
     SubmitRequest long_req = greedy_req;
     long_req.max_new_tokens = 96;
+    long_req.sampling.auto_generated_seed = true;
     std::vector<std::int32_t> long_sync;
     {
       ScopedEnv dis("OMLX_M5_DISABLE_ASYNC_AR", "1");
@@ -1452,11 +1448,13 @@ Json test_async_ar_pipelining(const std::filesystem::path &qwen_fixtures,
     }
 
     ScopedEnv en("OMLX_M5_DISABLE_ASYNC_AR", nullptr);
+    ScopedEnv no_lazy("OMLX_M5_DISABLE_Q4_S10_6D_LAZY_SLOTS", "1");
     auto eng = Engine::create(make_opts(primary_contract, 2));
     const auto rid0 = eng->submit(long_req);
     SubmitRequest req1 = greedy_req;
     req1.prompt_tokens = {9, 11, 13, 15, 17, 19}; // distinct short batchable prompt!
     req1.max_new_tokens = 16;
+    req1.sampling.auto_generated_seed = true;
 
     std::uint64_t rid1 = 0;
     bool submitted_req1 = false;
@@ -1569,12 +1567,10 @@ Json test_moe_bm64_and_2048_async_prefill(
 
     const auto attn_pol = sv_on ? AttentionNumericPolicy::Legacy
                                 : AttentionNumericPolicy::RowExactV1;
-    QwenForward slot0(ctx, weights, layers, cfg, 4096, libs, {}, true, false,
-                      false, std::nullopt, false, true, std::nullopt,
+    QwenForward slot0(ctx, weights, layers, cfg, 4096, libs, {}, true, false, std::nullopt, false, true, std::nullopt,
                       LinearNumericPolicy::RowExactPortableV1,
                       SamplingContract::PositionCoupledV1, attn_pol);
-    QwenForward slot1(ctx, weights, layers, cfg, 4096, libs, {}, false, false,
-                      false, std::nullopt, false, true, std::nullopt,
+    QwenForward slot1(ctx, weights, layers, cfg, 4096, libs, {}, false, false, std::nullopt, false, true, std::nullopt,
                       LinearNumericPolicy::RowExactPortableV1,
                       SamplingContract::PositionCoupledV1, attn_pol, false,
                       "bf16", &slot0);
@@ -1806,21 +1802,38 @@ Json test_moe_bm64_and_2048_async_prefill(
 
     SubmitRequest req2080_b = req2080;
     req2080_b.prompt_tokens.back() = (req2080_b.prompt_tokens.back() + 3) % 250;
+    req2080.checkpoint_targets.push_back(PrefixCheckpointTarget{
+        .token_offset = 2048U,
+        .kind = PrefixCheckpointKind::SessionAnchor,
+        .pin = false,
+    });
 
+    auto make_2080_opts = [&](std::uint64_t cache_bytes) {
+      auto o = make_pf_opts(cache_bytes);
+      o.path_overrides["prefill_chunk_size"] = "2048";
+      return o;
+    };
     std::vector<std::int32_t> cold_b, warm_b;
     {
-      auto cold_eng = Engine::create(make_pf_opts(0));
+      auto cold_eng = Engine::create(make_2080_opts(0));
       cold_b = run_single_sync(*cold_eng, req2080_b);
       cold_eng->shutdown();
     }
     {
-      auto cached_eng = Engine::create(make_pf_opts(64ULL << 20));
+      auto cached_eng = Engine::create(make_2080_opts(64ULL << 20));
       (void)run_single_sync(*cached_eng, req2080);
+      const auto restored_before_b = cached_eng->stats().prefix_restored_tokens;
       warm_b = run_single_sync(*cached_eng, req2080_b);
       const auto st = cached_eng->stats();
+      const auto restored_b = st.prefix_restored_tokens - restored_before_b;
       cached_eng->shutdown();
-      require(warm_b == cold_b && st.prefix_restored_tokens == 2048U,
-              "2080 sparse 2048-anchor prefix hit diverged from cold 2048 prefill");
+      require(warm_b == cold_b && restored_b == 2048U,
+              "2080 sparse 2048-anchor prefix hit diverged from cold 2048 prefill (warm_eq_cold=" +
+                  std::to_string(warm_b == cold_b) + ", restored_b=" +
+                  std::to_string(restored_b) + ", restored_total=" +
+                  std::to_string(st.prefix_restored_tokens) + ", cold_len=" +
+                  std::to_string(cold_b.size()) + ", warm_len=" +
+                  std::to_string(warm_b.size()) + ")");
     }
   }
 
@@ -5652,11 +5665,11 @@ Json test_stage2_flash_next_moe11_v4(const MetalContext &ctx,
   std::vector<std::unique_ptr<MetalBuffer>> ws_bufs;
   MoeNaxWorkspace ws{};
   ws.allocate(ctx, M_CAP, H, F, ws_bufs, E, K);
-  require(ws.fused_sync.buffer != nullptr && ws.fused_sync.bytes >= 65536ULL,
-          "MoeNaxWorkspace fused_sync must be >= 64 KiB for Flash-Next");
+  require(ws.fused_sync.buffer != nullptr && ws.fused_sync.bytes >= 131072ULL,
+          "MoeNaxWorkspace fused_sync must be >= 128 KiB for Flash-Next BM<=16");
   require(ws.mid_f32.buffer != nullptr &&
-              ws.mid_f32.bytes >= U64(TMAX) * 11ULL * F * 4ULL,
-          "MoeNaxWorkspace mid_f32 too small for Flash-Next");
+              ws.mid_f32.bytes >= 16ULL * 12ULL * F * 4ULL,
+          "MoeNaxWorkspace mid_f32 too small for Flash-Next BM<=16");
 
   std::vector<std::uint16_t> norm_bf16(U64(M_CAP) * H);
   for (U64 i = 0; i < norm_bf16.size(); ++i) {
@@ -6125,7 +6138,153 @@ Json test_stage2_flash_next_moe11_v4(const MetalContext &ctx,
     }
   }
 
-  // 4. WI2.3: Validate M=16 and M=32 fused_router (cap=64) + bucket_512 + moe_nax_ffn on E=512, K=10, F=640, H=2560
+  // 7. WI6.8a: Validate M=9,12 Flash-Next MoE v4 (0-ULP vs T=1 routed-only & M<=8 prefix,
+  //    M=13,16 rejection to bucketed moe_nax, dynamic cap=12 patching, 20x ICB replay,
+  //    and OMLX_M5_DISABLE_FN_S6_M16_MOE_V4=1 rollback).
+  {
+    const bool m16_moe_off = detail::forward::fn_s6_m16_moe_v4_disabled();
+    if (m16_moe_off) {
+      Encoder enc_dis(ctx, libs, 12U, "wi68a.v4.dis");
+      enc_dis.begin_stage("moe11_v4_dis");
+      require(!emit_moe11_q4_flash_v4_bt(
+                  enc_dis, ws, rw, sgw, gw, uw_al, dw, sh_gw, sh_uw, sh_dw_miv,
+                  aff_cache.get(), Ref{&b_norm, 0, 12ULL * H * 2ULL},
+                  Ref{&b_rlogits, 0, 12ULL * E * 2ULL},
+                  Ref{&b_rids, 0, 12ULL * K * 4ULL},
+                  Ref{&b_rsc, 0, 12ULL * K * 2ULL},
+                  Ref{&b_sg, 0, 12ULL * 2ULL},
+                  Ref{&b_out, 0, 12ULL * H * 2ULL}, 12U, H, F, K, E, true, 12U),
+              "OMLX_M5_DISABLE_FN_S6_M16_MOE_V4/CLIFF=1 must reject M=12");
+    } else {
+      for (bool q8_sd : {false, true}) {
+        const auto ob8_ref = run_flash_v4(8U, 0U, q8_sd, false, sh_gw);
+        for (U32 rows : {9U, 12U}) {
+          const auto ob_m = run_flash_v4(rows, 0U, q8_sd, false, sh_gw);
+          require(max_bf16_ulp(ob8_ref, std::vector<std::byte>(
+                                            ob_m.begin(),
+                                            ob_m.begin() + ob8_ref.size())) == 0U,
+                  "WI6.8a M=" + std::to_string(rows) + " vs M=8[0..7] non-zero ULP");
+          ++parity_checks;
+        }
+      }
+      // Routed-only T=1 vs M={9,12} (<= 1 ULP for r4_1pass_u4)
+      std::vector<std::byte> t1_rz12;
+      t1_rz12.reserve(12ULL * H * 2ULL);
+      for (U32 r = 0; r < 12U; ++r) {
+        const auto o1 = run_flash_v4(1U, r, false, false, sh_gw_zero);
+        t1_rz12.insert(t1_rz12.end(), o1.begin(), o1.end());
+      }
+      for (U32 rows : {9U, 12U}) {
+        const auto ob = run_flash_v4(rows, 0U, false, false, sh_gw_zero);
+        std::vector<std::byte> ref_slice(t1_rz12.begin(),
+                                         t1_rz12.begin() + U64(rows) * H * 2ULL);
+        const U32 ulp = max_bf16_ulp(ref_slice, ob);
+        worst_ulp = std::max(worst_ulp, ulp);
+        require(ulp <= 1U,
+                "WI6.8a routed-only T=1 vs M=" + std::to_string(rows) +
+                    " ULP exceeded (" + std::to_string(ulp) + " > 1)");
+        ++parity_checks;
+      }
+      // Verify M=13 and M=16 route out of v4_bt to bucketed moe_nax
+      for (U32 rej_rows : {13U, 16U}) {
+        Encoder enc_rej(ctx, libs, rej_rows,
+                        "wi68a.v4.rej" + std::to_string(rej_rows));
+        enc_rej.begin_stage("moe11_v4_rej");
+        require(!emit_moe11_q4_flash_v4_bt(
+                    enc_rej, ws, rw, sgw, gw, uw_al, dw, sh_gw, sh_uw, sh_dw_miv,
+                    aff_cache.get(), Ref{&b_norm, 0, U64(rej_rows) * H * 2ULL},
+                    Ref{&b_rlogits, 0, U64(rej_rows) * E * 2ULL},
+                    Ref{&b_rids, 0, U64(rej_rows) * K * 4ULL},
+                    Ref{&b_rsc, 0, U64(rej_rows) * K * 2ULL},
+                    Ref{&b_sg, 0, U64(rej_rows) * 2ULL},
+                    Ref{&b_out, 0, U64(rej_rows) * H * 2ULL}, rej_rows, H, F, K,
+                    E, true, rej_rows),
+                "WI6.8a v4_bt must reject M=" + std::to_string(rej_rows) +
+                    " in favor of bucketed moe_nax");
+        ++parity_checks;
+      }
+      // Dynamic cap=12 patching + 20x ICB replay
+      Encoder enc12(ctx, libs, 12U, "wi68a.v4.dyn12");
+      enc12.begin_stage("dyn12");
+      require(emit_moe11_q4_flash_v4_bt(
+                  enc12, ws, rw, sgw, gw, uw_al, dw, sh_gw, sh_uw, sh_dw_miv,
+                  aff_cache.get(), Ref{&b_norm, 0, 12ULL * H * 2ULL},
+                  Ref{&b_rlogits, 0, 12ULL * E * 2ULL},
+                  Ref{&b_rids, 0, 12ULL * K * 4ULL},
+                  Ref{&b_rsc, 0, 12ULL * K * 2ULL},
+                  Ref{&b_sg, 0, 12ULL * 2ULL},
+                  Ref{&b_out, 0, 12ULL * H * 2ULL}, 12U, H, F, K, E, true,
+                  std::nullopt),
+              "WI6.8a dyn cap=12 emit failed");
+      auto prof12 = enc12.finish();
+      ensure_profile_icb(ctx, prof12);
+      for (U32 rt_rows : {9U, 12U}) {
+        b_out.zero();
+        auto pdata = prof12.parameter_data;
+        for (const auto &pt : prof12.patches) {
+          const U32 val = resolve_patch_value(pt, rt_rows, 0U, 0U);
+          std::memcpy(pdata.data() + pt.offset + U64(pt.word) * 4ULL, &val, 4U);
+        }
+        prof12.parameters.write("step", pdata);
+        if (prof12.icb.has_value()) {
+          (void)ctx.replay_icb(*prof12.icb);
+        } else {
+          const std::array inv{MetalCommandInvocation{
+              .plan = &prof12.plan, .bindings = prof12.bindings, .parameters = &prof12.parameters}};
+          (void)ctx.execute_batch(inv);
+        }
+        auto ob = b_out.read();
+        ob.resize(U64(rt_rows) * H * 2ULL);
+        const auto ref = run_flash_v4(rt_rows, 0U, false, false, sh_gw);
+        require(max_bf16_ulp(ref, ob) == 0U,
+                "WI6.8a dyn12 rt_rows=" + std::to_string(rt_rows) + " mismatch");
+        ++parity_checks;
+      }
+      const auto ref12 = run_flash_v4(12U, 0U, false, false, sh_gw);
+      auto pdata = prof12.parameter_data;
+      for (const auto &pt : prof12.patches) {
+        const U32 val = resolve_patch_value(pt, 12U, 0U, 0U);
+        std::memcpy(pdata.data() + pt.offset + U64(pt.word) * 4ULL, &val, 4U);
+      }
+      prof12.parameters.write("step", pdata);
+      for (U32 rep = 0U; rep < 20U; ++rep) {
+        b_out.zero();
+        if (prof12.icb.has_value()) {
+          (void)ctx.replay_icb(*prof12.icb);
+        } else {
+          const std::array inv{MetalCommandInvocation{
+              .plan = &prof12.plan, .bindings = prof12.bindings, .parameters = &prof12.parameters}};
+          (void)ctx.execute_batch(inv);
+        }
+        ++icb_replays;
+      }
+      auto ob12 = b_out.read();
+      ob12.resize(12ULL * H * 2ULL);
+      require(max_bf16_ulp(ref12, ob12) == 0U, "WI6.8a 20-replay ICB drifted");
+      auto fs_bytes = ws.fused_sync.buffer->read();
+      for (U64 i = 0; i < fs_bytes.size(); i += 4ULL) {
+        U32 v = 0;
+        std::memcpy(&v, fs_bytes.data() + i, 4ULL);
+        require(v == 0U, "WI6.8a 20-replay ICB stale fused_sync");
+      }
+      {
+        ScopedEnv dis_m16("OMLX_M5_DISABLE_FN_S6_M16_MOE_V4", "1");
+        Encoder enc_d(ctx, libs, 12U, "wi68a.v4.dis2");
+        enc_d.begin_stage("dis");
+        require(!emit_moe11_q4_flash_v4_bt(
+                    enc_d, ws, rw, sgw, gw, uw_al, dw, sh_gw, sh_uw, sh_dw_miv,
+                    aff_cache.get(), Ref{&b_norm, 0, 12ULL * H * 2ULL},
+                    Ref{&b_rlogits, 0, 12ULL * E * 2ULL},
+                    Ref{&b_rids, 0, 12ULL * K * 4ULL},
+                    Ref{&b_rsc, 0, 12ULL * K * 2ULL},
+                    Ref{&b_sg, 0, 12ULL * 2ULL},
+                    Ref{&b_out, 0, 12ULL * H * 2ULL}, 12U, H, F, K, E, true, 12U),
+                "OMLX_M5_DISABLE_FN_S6_M16_MOE_V4=1 must reject M=12");
+      }
+    }
+  }
+
+  // 8. WI2.3: Validate M=16 and M=32 fused_router (cap=64) + bucket_512 + moe_nax_ffn on E=512, K=10, F=640, H=2560
   {
     auto b_exp_out = ctx.make_buffer(U64(M_CAP) * K * H * 2ULL);
     auto b_red_out = ctx.make_buffer(U64(M_CAP) * H * 2ULL);
@@ -6213,6 +6372,8 @@ int main(int argc, char **argv) {
                {"omlx_m5_moe11_mivfp4_gauss_q4_shared_swiglu_fwht_from_gu_bt", 0, 32},
                {"omlx_m5_moe11_mivfp4_gauss_q4_shared_down_bm8_f32_miv_f640", 1024, 128},
                {"omlx_m5_moe11_mivfp4_gauss_q4_shared_down_bm8_f32_q8_f640", 0, 128},
+               {"omlx_m5_moe11_mivfp4_gauss_q4_shared_down_bm16_f32_miv_f640", 2048, 128},
+               {"omlx_m5_moe11_mivfp4_gauss_q4_shared_down_bm16_f32_q8_f640", 1024, 128},
                {"omlx_m5_moe11_mivfp4_gauss_q4_routed_notopk_swiglu_fwht_t128_a4_k10_bt", 1024, 128},
                {"omlx_m5_moe11_mivfp4_gauss_q4_routed_swiglu_fwht64_t256_mlp2_k10_bt", 1280, 256},
                {"omlx_m5_moe11_mivfp4_gauss_q4_routed_down_v4_add_r4_mlp4_s4_k10_bt", 1280, 128},

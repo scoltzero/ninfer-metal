@@ -2,6 +2,7 @@
 //! to the MIV C++ engine via `serve/src/serve/c_bridge.h`.
 
 mod aux_proxy;
+mod compaction;
 mod compat;
 mod control_routes;
 mod error_json;

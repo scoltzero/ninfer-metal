@@ -17,11 +17,16 @@
 #include <nlohmann/json.hpp>
 
 #include <algorithm>
+#include <atomic>
+#include <bit>
 #include <cctype>
 #include <charconv>
 #include <cstddef>
 #include <cstdint>
+#include <cstdlib>
 #include <limits>
+#include <list>
+#include <mutex>
 #include <stdexcept>
 #include <string>
 #include <string_view>
@@ -956,6 +961,131 @@ load_byte_token_ids(const std::unordered_map<std::string, int> &token_to_id) {
 }
 
 constexpr std::size_t kCancelCheckByteStride = 16U * 1024U;
+constexpr std::size_t kBpeSegmentBytes = 32U * 1024U;
+constexpr std::size_t kBpeSegmentScanBytes = 8U * 1024U;
+constexpr std::size_t kBpeSegmentCacheMaxBytes = 32U * 1024U * 1024U;
+
+// [MODEL:Qwen4-35B-A3B] Stage 6B (WI-S2): rollback toggle for >32 KiB BPE
+// segment caching (also disabled by master INFLIGHT_PREFIX_SHARE toggle).
+[[nodiscard]] bool q4_s10_bpe_segment_cache_disabled() noexcept {
+  if (const char *env =
+          std::getenv("OMLX_M5_DISABLE_Q4_S10_INFLIGHT_PREFIX_SHARE");
+      env != nullptr && std::string_view(env) == "1") {
+    return true;
+  }
+  if (const char *env = std::getenv("OMLX_M5_DISABLE_Q4_S10_BPE_SEGMENT_CACHE");
+      env != nullptr && std::string_view(env) == "1") {
+    return true;
+  }
+  return false;
+}
+
+[[nodiscard]] bool is_ascii_alnum(unsigned char ch) noexcept {
+  return (ch >= 'a' && ch <= 'z') || (ch >= 'A' && ch <= 'Z') ||
+         (ch >= '0' && ch <= '9');
+}
+
+// Safe cut predicate guaranteed invariant across uni::normalize_nfc and all
+// three BpeSplit variants (LetterMarkDigit1, LetterDigit3, LetterDigit1).
+[[nodiscard]] bool is_safe_bpe_segment_cut(std::string_view text,
+                                           std::size_t cut) noexcept {
+  if (cut == 0U || cut >= text.size()) {
+    return false;
+  }
+  const unsigned char prev = static_cast<unsigned char>(text[cut - 1U]);
+  const unsigned char next = static_cast<unsigned char>(text[cut]);
+  // Rule 1: ASCII alphanumeric before ASCII space.
+  if (is_ascii_alnum(prev) && next == ' ') {
+    return true;
+  }
+  // Rule 2: Newline before non-whitespace ASCII printable.
+  if (prev == '\n' && next >= 0x21U && next <= 0x7EU) {
+    return true;
+  }
+  // Rule 3: Newline before valid non-ASCII UTF-8 letter starter (non-mark).
+  if (prev == '\n' && next >= 0x80U) {
+    std::int32_t cp = -1;
+    std::size_t len = 0U;
+    if (next >= 0xC2U && next <= 0xDFU) {
+      if (cut + 2U <= text.size()) {
+        const unsigned char b1 = static_cast<unsigned char>(text[cut + 1U]);
+        if ((b1 & 0xC0U) == 0x80U) {
+          cp = ((next & 0x1FU) << 6U) | (b1 & 0x3FU);
+          len = 2U;
+        }
+      }
+    } else if (next >= 0xE0U && next <= 0xEFU) {
+      if (cut + 3U <= text.size()) {
+        const unsigned char b1 = static_cast<unsigned char>(text[cut + 1U]);
+        const unsigned char b2 = static_cast<unsigned char>(text[cut + 2U]);
+        if ((b1 & 0xC0U) == 0x80U && (b2 & 0xC0U) == 0x80U) {
+          cp = ((next & 0x0FU) << 12U) | ((b1 & 0x3FU) << 6U) | (b2 & 0x3FU);
+          if (cp >= 0x800 && !(cp >= 0xD800 && cp <= 0xDFFF)) {
+            len = 3U;
+          }
+        }
+      }
+    } else if (next >= 0xF0U && next <= 0xF4U) {
+      if (cut + 4U <= text.size()) {
+        const unsigned char b1 = static_cast<unsigned char>(text[cut + 1U]);
+        const unsigned char b2 = static_cast<unsigned char>(text[cut + 2U]);
+        const unsigned char b3 = static_cast<unsigned char>(text[cut + 3U]);
+        if ((b1 & 0xC0U) == 0x80U && (b2 & 0xC0U) == 0x80U &&
+            (b3 & 0xC0U) == 0x80U) {
+          cp = ((next & 0x07U) << 18U) | ((b1 & 0x3FU) << 12U) |
+               ((b2 & 0x3FU) << 6U) | (b3 & 0x3FU);
+          if (cp >= 0x10000 && cp <= 0x10FFFF) {
+            len = 4U;
+          }
+        }
+      }
+    }
+    if (len > 0U && uni::is_letter(cp) && !uni::is_mark(cp)) {
+      return true;
+    }
+  }
+  return false;
+}
+
+struct SegmentCacheKey {
+  std::uint64_t lo = 0;
+  std::uint64_t hi = 0;
+  std::size_t size = 0;
+  bool operator==(const SegmentCacheKey &) const noexcept = default;
+};
+
+struct SegmentCacheKeyHash {
+  std::size_t operator()(const SegmentCacheKey &k) const noexcept {
+    return static_cast<std::size_t>(k.lo ^ (k.hi * 0x9e3779b97f4a7c15ULL) ^
+                                    (std::uint64_t(k.size) * 0xbf58476d1ce4e5b9ULL));
+  }
+};
+
+[[nodiscard]] SegmentCacheKey hash_segment_key(std::string_view text) noexcept {
+  std::uint64_t h1 = 0xcbf29ce484222325ULL;
+  std::uint64_t h2 = 0x517cc1b727220a95ULL;
+  for (unsigned char b : text) {
+    h1 ^= std::uint64_t(b);
+    h1 *= 0x100000001b3ULL;
+    h2 ^= std::uint64_t(b) + 0x9e3779b97f4a7c15ULL;
+    h2 *= 0x9e3779b185ebca87ULL;
+    h2 = std::rotl(h2, 27);
+  }
+  auto mix = [](std::uint64_t x) noexcept {
+    x ^= x >> 30U;
+    x *= 0xbf58476d1ce4e5b9ULL;
+    x ^= x >> 27U;
+    x *= 0x94d049bb133111ebULL;
+    return x ^ (x >> 31U);
+  };
+  return SegmentCacheKey{.lo = mix(h1), .hi = mix(h2), .size = text.size()};
+}
+
+struct CachedBpeSegment {
+  std::string text;
+  std::vector<int> token_ids;
+  std::size_t accounted_bytes = 0;
+};
 
 inline void check_cancelled(const std::function<bool()> *is_cancelled) {
   if (is_cancelled != nullptr && (*is_cancelled)()) {
@@ -1222,7 +1352,99 @@ bool append_ordinary_text(
 
 } // namespace
 
-Tokenizer::Tokenizer(TokenizerResources resources) {
+class BpeSegmentCache {
+public:
+  [[nodiscard]] std::shared_ptr<const CachedBpeSegment>
+  find(std::string_view text, const SegmentCacheKey &key) {
+    std::shared_ptr<const CachedBpeSegment> candidate;
+    {
+      std::lock_guard<std::mutex> lock(mutex_);
+      const auto it = index_.find(key);
+      if (it == index_.end()) {
+        return nullptr;
+      }
+      candidate = it->second->payload;
+      if (candidate && candidate->text == text) {
+        lru_.splice(lru_.begin(), lru_, it->second);
+        hits_.fetch_add(1U, std::memory_order_relaxed);
+        return candidate;
+      }
+    }
+    return nullptr;
+  }
+
+  void insert(const SegmentCacheKey &key, std::string_view text,
+              std::span<const int> ids) {
+    const std::size_t entry_bytes = text.size() + ids.size() * sizeof(int);
+    if (entry_bytes == 0U || entry_bytes > kBpeSegmentCacheMaxBytes) {
+      return;
+    }
+    auto payload = std::make_shared<CachedBpeSegment>();
+    payload->text.assign(text.data(), text.size());
+    payload->token_ids.assign(ids.begin(), ids.end());
+    payload->accounted_bytes = entry_bytes;
+
+    std::lock_guard<std::mutex> lock(mutex_);
+    if (const auto it = index_.find(key); it != index_.end()) {
+      if (it->second->payload->text == text) {
+        lru_.splice(lru_.begin(), lru_, it->second);
+        return;
+      }
+      total_bytes_ -= it->second->payload->accounted_bytes;
+      lru_.erase(it->second);
+      index_.erase(it);
+    }
+    while (!lru_.empty() &&
+           total_bytes_ + entry_bytes > kBpeSegmentCacheMaxBytes) {
+      total_bytes_ -= lru_.back().payload->accounted_bytes;
+      index_.erase(lru_.back().key);
+      lru_.pop_back();
+    }
+    lru_.push_front(Entry{.key = key, .payload = std::move(payload)});
+    index_.emplace(key, lru_.begin());
+    total_bytes_ += entry_bytes;
+  }
+
+  void record_miss() noexcept {
+    misses_.fetch_add(1U, std::memory_order_relaxed);
+  }
+
+  [[nodiscard]] std::uint64_t hits() const noexcept {
+    return hits_.load(std::memory_order_relaxed);
+  }
+
+  [[nodiscard]] std::uint64_t misses() const noexcept {
+    return misses_.load(std::memory_order_relaxed);
+  }
+
+  void clear() {
+    std::lock_guard<std::mutex> lock(mutex_);
+    index_.clear();
+    lru_.clear();
+    total_bytes_ = 0U;
+  }
+
+private:
+  struct Entry {
+    SegmentCacheKey key;
+    std::shared_ptr<const CachedBpeSegment> payload;
+  };
+  std::mutex mutex_;
+  std::list<Entry> lru_;
+  std::unordered_map<SegmentCacheKey, std::list<Entry>::iterator,
+                     SegmentCacheKeyHash>
+      index_;
+  std::size_t total_bytes_ = 0U;
+  std::atomic<std::uint64_t> hits_{0};
+  std::atomic<std::uint64_t> misses_{0};
+};
+
+Tokenizer::~Tokenizer() = default;
+Tokenizer::Tokenizer(Tokenizer &&) noexcept = default;
+Tokenizer &Tokenizer::operator=(Tokenizer &&) noexcept = default;
+
+Tokenizer::Tokenizer(TokenizerResources resources)
+    : segment_cache_(std::make_unique<BpeSegmentCache>()) {
   if (resources.tokenizer_json.empty()) {
     throw std::invalid_argument("tokenizer.json content is empty");
   }
@@ -1351,8 +1573,102 @@ BoundaryEncodedText Tokenizer::encode_with_boundaries(
   };
   const auto append_ordinary = [&](std::size_t begin, std::size_t end) {
     const std::size_t request_end = boundary_end_through(end);
+    const std::size_t span_len = end - begin;
+    if (!q4_s10_bpe_segment_cache_disabled() && segment_cache_ != nullptr &&
+        span_len >= kBpeSegmentBytes) {
+      const std::string_view ordinary = text.substr(begin, span_len);
+      std::size_t seg_start = 0U;
+      bool complete = true;
+      while (seg_start < ordinary.size()) {
+        check_cancelled(is_cancelled);
+        std::size_t seg_end = ordinary.size();
+        bool cacheable_seg = false;
+        if (ordinary.size() - seg_start >= kBpeSegmentBytes) {
+          const std::size_t scan_begin = seg_start + kBpeSegmentBytes;
+          const std::size_t scan_end =
+              std::min(ordinary.size(), scan_begin + kBpeSegmentScanBytes);
+          for (std::size_t cut = scan_begin; cut < scan_end; ++cut) {
+            if (is_safe_bpe_segment_cut(ordinary, cut)) {
+              seg_end = cut;
+              cacheable_seg = true;
+              break;
+            }
+          }
+        }
+        const std::size_t abs_start = begin + seg_start;
+        const std::size_t abs_end = begin + seg_end;
+        const std::size_t seg_bnd_end = boundary_end_through(abs_end);
+        const auto seg_bnds =
+            std::span<const IndexedByteBoundary>(boundaries)
+                .subspan(boundary_cursor, seg_bnd_end - boundary_cursor);
+        const bool has_internal_bnd = std::any_of(
+            seg_bnds.begin(), seg_bnds.end(), [&](IndexedByteBoundary b) {
+              return b.offset > abs_start && b.offset < abs_end;
+            });
+        const std::string_view seg = ordinary.substr(seg_start, seg_end - seg_start);
+        if (cacheable_seg && !has_internal_bnd) {
+          const std::size_t token_base = encoded.input_ids.size();
+          const SegmentCacheKey key = hash_segment_key(seg);
+          if (const auto cached = segment_cache_->find(seg, key)) {
+            const std::size_t avail =
+                (options.max_tokens > encoded.input_ids.size())
+                    ? (options.max_tokens - encoded.input_ids.size())
+                    : 0U;
+            if (cached->token_ids.size() > avail) {
+              encoded.input_ids.insert(encoded.input_ids.end(),
+                                       cached->token_ids.begin(),
+                                       cached->token_ids.begin() +
+                                           static_cast<std::ptrdiff_t>(avail));
+              complete = false;
+              boundary_cursor = seg_bnd_end;
+              break;
+            }
+            encoded.input_ids.insert(encoded.input_ids.end(),
+                                     cached->token_ids.begin(),
+                                     cached->token_ids.end());
+            const std::size_t token_end = encoded.input_ids.size();
+            for (const IndexedByteBoundary b : seg_bnds) {
+              const std::size_t frontier =
+                  (b.offset == abs_start) ? token_base : token_end;
+              encoded.boundaries[b.index] = TokenBoundaryResult{
+                  .exact_frontier = frontier, .stable_frontier = frontier};
+            }
+          } else {
+            segment_cache_->record_miss();
+            if (!append_ordinary_text(encoded, seg, abs_start, seg_bnds,
+                                      pipeline_, whole_token_ids_,
+                                      bpe_merge_rules_, byte_token_ids_,
+                                      options.max_tokens, scratch,
+                                      is_cancelled)) {
+              complete = false;
+              boundary_cursor = seg_bnd_end;
+              break;
+            }
+            const std::size_t token_end = encoded.input_ids.size();
+            segment_cache_->insert(
+                key, seg,
+                std::span<const int>(encoded.input_ids)
+                    .subspan(token_base, token_end - token_base));
+          }
+        } else {
+          if (!append_ordinary_text(encoded, seg, abs_start, seg_bnds,
+                                    pipeline_, whole_token_ids_,
+                                    bpe_merge_rules_, byte_token_ids_,
+                                    options.max_tokens, scratch,
+                                    is_cancelled)) {
+            complete = false;
+            boundary_cursor = seg_bnd_end;
+            break;
+          }
+        }
+        boundary_cursor = seg_bnd_end;
+        seg_start = seg_end;
+      }
+      boundary_cursor = request_end;
+      return complete;
+    }
     const bool complete = append_ordinary_text(
-        encoded, text.substr(begin, end - begin), begin,
+        encoded, text.substr(begin, span_len), begin,
         std::span<const IndexedByteBoundary>(boundaries)
             .subspan(boundary_cursor, request_end - boundary_cursor),
         pipeline_, whole_token_ids_, bpe_merge_rules_, byte_token_ids_,
@@ -1501,6 +1817,20 @@ bool Tokenizer::has_exact_token_domain(std::size_t size) const noexcept {
   return valid_token_ids_.size() == size &&
          std::find(valid_token_ids_.begin(), valid_token_ids_.end(), false) ==
              valid_token_ids_.end();
+}
+
+std::uint64_t Tokenizer::segment_cache_hits() const noexcept {
+  return segment_cache_ ? segment_cache_->hits() : 0ULL;
+}
+
+std::uint64_t Tokenizer::segment_cache_misses() const noexcept {
+  return segment_cache_ ? segment_cache_->misses() : 0ULL;
+}
+
+void Tokenizer::clear_segment_cache() const {
+  if (segment_cache_) {
+    segment_cache_->clear();
+  }
 }
 
 } // namespace omlx::m5::serve

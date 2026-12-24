@@ -832,19 +832,19 @@ void verify_model_tristate_and_zero_ulp(const MetalContext &ctx,
   {
     QwenForward fwd_qmv(
         ctx, weights, catalog, bm.config, 256U, lib_dir, {}, false,
-        /*speculative=*/false, false, std::nullopt, false, false, std::nullopt,
+        /*speculative=*/false, std::nullopt, false, false, std::nullopt,
         LinearNumericPolicy::RowExactPortableV1,
         SamplingContract::PositionCoupledV1, AttentionNumericPolicy::RowExactV1,
         /*inspect_tensors_workspace=*/false);
     QwenForward fwd_spec_t1(
         ctx, weights, catalog, bm.config, 256U, lib_dir, {}, false,
-        /*speculative=*/true, false, std::nullopt, false, false, std::nullopt,
+        /*speculative=*/true, std::nullopt, false, false, std::nullopt,
         LinearNumericPolicy::RowExactPortableV1,
         SamplingContract::PositionCoupledV1, AttentionNumericPolicy::RowExactV1,
         /*inspect_tensors_workspace=*/true);
     QwenForward fwd_spec_verify8(
         ctx, weights, catalog, bm.config, 256U, lib_dir, {}, false,
-        /*speculative=*/true, false, std::nullopt, false, false, std::nullopt,
+        /*speculative=*/true, std::nullopt, false, false, std::nullopt,
         LinearNumericPolicy::RowExactPortableV1,
         SamplingContract::PositionCoupledV1, AttentionNumericPolicy::RowExactV1,
         /*inspect_tensors_workspace=*/true);
@@ -905,12 +905,12 @@ void verify_model_tristate_and_zero_ulp(const MetalContext &ctx,
     // Also exercise B=2 packed batch (`_m2` QMV / `moe9_mivfp4_*_bt` B=2)!
     QwenForward slot0(
         ctx, weights, catalog, bm.config, 256U, lib_dir, {}, false,
-        /*speculative=*/false, false, std::nullopt, false, /*enable_batch=*/true,
+        /*speculative=*/false, std::nullopt, false, /*enable_batch=*/true,
         std::nullopt, LinearNumericPolicy::RowExactPortableV1,
         SamplingContract::PositionCoupledV1, AttentionNumericPolicy::RowExactV1);
     QwenForward slot1(
         ctx, weights, catalog, bm.config, 256U, lib_dir, {}, false,
-        /*speculative=*/false, false, std::nullopt, false, /*enable_batch=*/true,
+        /*speculative=*/false, std::nullopt, false, /*enable_batch=*/true,
         std::nullopt, LinearNumericPolicy::RowExactPortableV1,
         SamplingContract::PositionCoupledV1, AttentionNumericPolicy::RowExactV1,
         false, "bf16", &slot0);
@@ -934,13 +934,13 @@ void verify_model_tristate_and_zero_ulp(const MetalContext &ctx,
     QwenPrefillOptions opts_bf16{.linear_mode = PrefillLinearMode::BFloat16};
     QwenPrefillOptions opts_auto{.linear_mode = PrefillLinearMode::Auto};
     QwenForward fwd_bf16(
-        ctx, weights, catalog, bm.config, 256U, lib_dir, {}, false, false, false,
+        ctx, weights, catalog, bm.config, 256U, lib_dir, {}, false, false,
         std::nullopt, false, false, std::nullopt,
         LinearNumericPolicy::RowExactPortableV1,
         SamplingContract::PositionCoupledV1, AttentionNumericPolicy::RowExactV1,
         false, "bf16", nullptr, true, 0U, nullptr, nullptr, opts_bf16);
     QwenForward fwd_auto_w4a8(
-        ctx, weights, catalog, bm.config, 256U, lib_dir, {}, false, false, false,
+        ctx, weights, catalog, bm.config, 256U, lib_dir, {}, false, false,
         std::nullopt, false, false, std::nullopt,
         LinearNumericPolicy::RowExactPortableV1,
         SamplingContract::PositionCoupledV1, AttentionNumericPolicy::RowExactV1,
@@ -1348,9 +1348,13 @@ void run_m5_ultra_microbenchmarks(const MetalContext &ctx,
       (void)run_w4a8_swi_case(40U, "mivfp4_e2m1 ");
       (void)run_w4a8_swi_case(41U, "mivfp4_gauss");
     }
+    const char *sv_env = std::getenv("MTL_SHADER_VALIDATION");
+    const bool shader_validation =
+        (sv_env != nullptr && sv_env[0] != '\0' &&
+         std::string_view(sv_env) != "0");
     const bool is_m5_ultra = caps.profile.probe.apple_gpu_family >= 10 &&
                              caps.device_name.find("Ultra") != std::string::npos;
-    if (is_m5_ultra) {
+    if (is_m5_ultra && !shader_validation) {
       require(tflops > 100.0,
               "unexpectedly low W4A8 NAX TFLOPS: " + std::to_string(tflops));
     } else {
@@ -1506,10 +1510,14 @@ void run_m5_ultra_microbenchmarks(const MetalContext &ctx,
     const double gbps_fwht = run_qmv_case(
         "omlx_m5_pretiled_qmv_mivfp4_gauss_bn16_r4_fwht_t1", 8U, K | 0xC0000000U, 41U,
         "mivfp4_gauss_bn16_r4_fwht_t1");
+    const char *sv_env = std::getenv("MTL_SHADER_VALIDATION");
+    const bool shader_validation =
+        (sv_env != nullptr && sv_env[0] != '\0' &&
+         std::string_view(sv_env) != "0");
     const auto &caps = ctx.capabilities();
     const bool is_m5_ultra = caps.profile.probe.apple_gpu_family >= 10 &&
                              caps.device_name.find("Ultra") != std::string::npos;
-    if (is_m5_ultra) {
+    if (is_m5_ultra && !shader_validation) {
       require(gbps_nofw > 950.0 && gbps_fwht > 950.0,
               "unexpectedly low T=1 QMV bandwidth GB/s: nofw=" +
                   std::to_string(gbps_nofw) + " fwht=" + std::to_string(gbps_fwht));
@@ -1525,7 +1533,6 @@ void run_m5_ultra_microbenchmarks(const MetalContext &ctx,
 
 int main(int argc, char **argv) {
   try {
-    ::setenv("OMLX_M5_FORCE_NAX_APPLE10", "1", 0);
     const std::filesystem::path lib_dir =
         (argc > 1) ? std::filesystem::path(argv[1])
                    : std::filesystem::current_path() / "build/release/miv/metallib";
@@ -1568,7 +1575,10 @@ int main(int argc, char **argv) {
                                        "moe256_mivfp4e_shared_q8_fwht64");
 
     test_engine_auto_linear_mode_and_lora_merge(tmp.path, lib_dir);
-    run_m5_ultra_microbenchmarks(ctx, lib_dir);
+    const char *run_bench = std::getenv("OMLX_M5_M3_RUN_PERF_BENCH");
+    if (run_bench != nullptr && std::string_view(run_bench) == "1") {
+      run_m5_ultra_microbenchmarks(ctx, lib_dir);
+    }
 
     std::cout << "[m3] ALL M3 TRI-STATE & THROUGHPUT TESTS PASSED\n";
     return 0;

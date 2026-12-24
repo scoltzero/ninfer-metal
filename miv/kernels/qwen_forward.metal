@@ -1,5 +1,6 @@
 #include "fp4_codec.h"
 #include "rope_yarn_common.h"
+#include "spec_tree_shared.h"
 #include <metal_simdgroup>
 #include <metal_stdlib>
 using namespace metal;
@@ -415,6 +416,32 @@ kernel void omlx_m5_forward_copy_tree_rows_ring(
   const uint row = i / p.width;
   const uint col = i % p.width;
   const uint src_row = accepted_path[row];
+  const uint dst_row = (p.start_position + row) % p.ring_rows;
+  destination[ulong(dst_row) * p.width + col] =
+      source[ulong(src_row) * p.width + col];
+}
+
+struct CopyRingRowsSlotParams {
+  uint tokens;
+  uint width;
+  uint start_position;
+  uint ring_rows;
+  uint slot_offset;
+  uint pad;
+};
+
+kernel void omlx_m5_forward_copy_tree_rows_ring_slot(
+    device const bfloat *source [[buffer(0)]],
+    device bfloat *destination [[buffer(1)]],
+    device const uint *accepted_path_slots [[buffer(2)]],
+    constant CopyRingRowsSlotParams &p [[buffer(3)]],
+    uint i [[thread_position_in_grid]]) {
+  const ulong total = ulong(p.tokens) * p.width;
+  if (ulong(i) >= total || p.ring_rows == 0u)
+    return;
+  const uint row = i / p.width;
+  const uint col = i % p.width;
+  const uint src_row = accepted_path_slots[p.slot_offset + row];
   const uint dst_row = (p.start_position + row) % p.ring_rows;
   destination[ulong(dst_row) * p.width + col] =
       source[ulong(src_row) * p.width + col];
@@ -925,6 +952,78 @@ kernel void omlx_m5_forward_copy_bytes(device const uchar *source [[buffer(0)]],
     const ulong limit = min(base + 16ul, ulong(count));
     for (ulong pos = base; pos < limit; ++pos)
       destination[pos] = source[pos];
+  }
+}
+
+// [MODEL:Qwen4-35B-A3B] Stage 7C (opt-in --cached-states int8):
+// Block-32 symmetric int8 + bf16-scale GDN recurrent state codec matching
+// Splash 1.9.1's IEEE-exact arithmetic (64 / 17 = 3.7647x compression).
+// Layout: codes[0 .. num_elements - 1] (char), followed by
+// scales[0 .. num_elements/32 - 1] (bfloat) at byte offset num_elements.
+inline uint qf_gdn_state_mag(float v) {
+  return as_type<uint>(v) & 0x7fffffffu;
+}
+inline bfloat qf_gdn_state_scale(uint amax) {
+  return amax < 0x7f800000u
+             ? bfloat(as_type<float>(amax) * (1.0f / 127.0f))
+             : as_type<bfloat>(ushort(0x7fc0u));
+}
+inline char qf_gdn_state_code(float v, float scale) {
+  return scale > 0.0f
+             ? char(clamp(precise::rint(precise::divide(v, scale)), -127.0f,
+                          127.0f))
+             : char(0);
+}
+
+kernel void omlx_m5_forward_gdn_state_quantize_f32_i8(
+    device const float *state [[buffer(0)]],
+    device char *codes [[buffer(1)]],
+    constant uint &num_elements [[buffer(2)]],
+    uint i [[thread_position_in_grid]]) {
+  const ulong num_threads = ulong(num_elements) / 16ul;
+  if (ulong(i) >= num_threads)
+    return;
+  device const float4 *in4 =
+      reinterpret_cast<device const float4 *>(state + ulong(i) * 16ul);
+  uint amax = 0u;
+  for (uint k = 0u; k < 4u; ++k) {
+    const float4 four = in4[k];
+    amax = max(amax, max(max(qf_gdn_state_mag(four.x), qf_gdn_state_mag(four.y)),
+                         max(qf_gdn_state_mag(four.z), qf_gdn_state_mag(four.w))));
+  }
+  amax = max(amax, simd_shuffle_xor(amax, 1));
+  const bfloat scale = qf_gdn_state_scale(amax);
+  const float wide = float(scale);
+  device char4 *out4 =
+      reinterpret_cast<device char4 *>(codes + ulong(i) * 16ul);
+  for (uint k = 0u; k < 4u; ++k) {
+    const float4 four = in4[k];
+    out4[k] = char4(qf_gdn_state_code(four.x, wide),
+                    qf_gdn_state_code(four.y, wide),
+                    qf_gdn_state_code(four.z, wide),
+                    qf_gdn_state_code(four.w, wide));
+  }
+  if ((i & 1u) == 0u) {
+    reinterpret_cast<device bfloat *>(codes + ulong(num_elements))[i >> 1u] =
+        scale;
+  }
+}
+
+kernel void omlx_m5_forward_gdn_state_dequantize_i8_f32(
+    device const char *codes [[buffer(0)]],
+    device float *state [[buffer(1)]],
+    constant uint &num_elements [[buffer(2)]],
+    uint i [[thread_position_in_grid]]) {
+  if (ulong(i) >= ulong(num_elements) / 16ul)
+    return;
+  const float scale = float(
+      reinterpret_cast<device const bfloat *>(codes + ulong(num_elements))[i >> 1u]);
+  device const char4 *in4 =
+      reinterpret_cast<device const char4 *>(codes + ulong(i) * 16ul);
+  device float4 *out4 =
+      reinterpret_cast<device float4 *>(state + ulong(i) * 16ul);
+  for (uint k = 0u; k < 4u; ++k) {
+    out4[k] = float4(in4[k]) * scale;
   }
 }
 struct CopyRows {

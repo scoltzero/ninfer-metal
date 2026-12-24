@@ -47,18 +47,20 @@ enum MenubarMetricPrefs {
         ) ?? .all
     }
 
-    // Host-metric bar items (CPU / GPU / MEM). These drive the system
-    // sampler, not the server-stats poller.
+    // Host-metric bar items (CPU / GPU / MEM) and network speed item (NET).
+    // These drive the system sampler, not the server-stats poller.
     static let cpuItemKey = "menubar.showCPU"
     static let gpuItemKey = "menubar.showGPU"
     static let memoryItemKey = "menubar.showMemory"
+    static let networkItemKey = "menubar.showNetwork"
 
     static var enabledSystemItems: EnabledSystemItems {
         let defaults = UserDefaults.standard
         return EnabledSystemItems(
             cpu: defaults.bool(forKey: cpuItemKey),
             gpu: defaults.bool(forKey: gpuItemKey),
-            memory: defaults.bool(forKey: memoryItemKey)
+            memory: defaults.bool(forKey: memoryItemKey),
+            network: defaults.bool(forKey: networkItemKey)
         )
     }
 }
@@ -67,8 +69,9 @@ struct EnabledSystemItems: Equatable, Sendable {
     var cpu: Bool
     var gpu: Bool
     var memory: Bool
+    var network: Bool
 
-    var any: Bool { cpu || gpu || memory }
+    var any: Bool { cpu || gpu || memory || network }
 }
 
 /// Unknown raw values (corrupt writes, future removals) fall back to .all —

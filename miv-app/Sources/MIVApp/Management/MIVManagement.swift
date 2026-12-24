@@ -82,7 +82,7 @@ struct MIVManagementSettings: Codable, Equatable {
 
     // Updates
     var autoCheckUpdates = true
-    var autoDownloadUpdates = true
+    var autoDownloadUpdates = false
     var autoNotifyUpdates = true
     var updateChannel = "stable"
 
@@ -161,7 +161,7 @@ struct MIVManagementSettings: Codable, Equatable {
         mcpExposeTools = try c.decodeIfPresent(Bool.self, forKey: .mcpExposeTools) ?? true
 
         autoCheckUpdates = try c.decodeIfPresent(Bool.self, forKey: .autoCheckUpdates) ?? true
-        autoDownloadUpdates = try c.decodeIfPresent(Bool.self, forKey: .autoDownloadUpdates) ?? true
+        autoDownloadUpdates = try c.decodeIfPresent(Bool.self, forKey: .autoDownloadUpdates) ?? false
         autoNotifyUpdates = try c.decodeIfPresent(Bool.self, forKey: .autoNotifyUpdates) ?? true
         updateChannel = try c.decodeIfPresent(String.self, forKey: .updateChannel) ?? "stable"
     }

@@ -323,17 +323,16 @@ bool is_omitted_thinking_temperature_candidate(
   if (chat_template == nullptr) {
     return false;
   }
-  const auto &model_defaults =
-      chat_template->metadata().generation_sampling_defaults;
-  if (!model_defaults.is_object()) {
-    return false;
+  const auto &meta = chat_template->metadata();
+  const auto &model_defaults = meta.generation_sampling_defaults;
+  if (model_defaults.is_object()) {
+    if (const auto temp_it = model_defaults.find("temperature");
+        temp_it != model_defaults.end() && temp_it->is_number()) {
+      const double model_temp = temp_it->get<double>();
+      return std::isfinite(model_temp) && model_temp > 0.0;
+    }
   }
-  const auto temp_it = model_defaults.find("temperature");
-  if (temp_it == model_defaults.end() || !temp_it->is_number()) {
-    return false;
-  }
-  const double model_temp = temp_it->get<double>();
-  return std::isfinite(model_temp) && model_temp > 0.0;
+  return meta.thinking.supported;
 }
 
 void apply_routed_temperature_if_omitted(

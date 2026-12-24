@@ -29,6 +29,7 @@ struct BlendSegmentConfig;
 } // namespace detail
 
 class KvPagePool;
+class NvmeSparseKvReader;
 class QwenForward;
 struct QwenMergedLoraOverrides;
 struct QwenBypassLoraRuntime;
@@ -105,6 +106,24 @@ struct QwenPrefillOptions {
   // Flash-Next H=2560,E=512 -> 4-stream HC mean), 1=HcStreamMean, 2=PostPleAttnHcReadLPlus1.
   std::uint8_t dflash2_qwen4_tap_mode = 0;
   std::uint64_t physical_memory_override_bytes = 0;
+  // Optional cap on cyclic feature_history ring rows (0 => default min(max_ctx, 4096)).
+  std::uint32_t feature_ring_rows = 0;
+  // Optional dynamic shared KV slab upper bound in physical pages (0 => fixed at initial size).
+  std::uint32_t max_kv_pool_pages = 0;
+  // Defer Tree16 verify buffer allocation & profile compilation until solo B=1
+  // straggler activation via QwenForward::ensure_tree_verify_ready().
+  bool defer_tree_verify_init = false;
+  // When true (and MTP is disabled so full-row trunk_hidden_buffer() is not
+  // consumed), prune Qwen4 Layer L-1 dead-row MLP work during prefill:
+  // - trunk_only chunks skip Layer L-1 mlp_hc_read + mlp + hc_write entirely.
+  // - final chunks with extract_last_row_head (capacity > 1) inject only the
+  //   last active row (p.rows - 1) into row 0 and execute Layer L-1 mlp at M=1.
+  // Default false keeps standalone QwenForward tests inspecting all rows of
+  // hc_hidden / trunk_hidden_buffer() 100% unchanged.
+  bool allow_qwen4_last_layer_prune = false;
+  // [MODEL:Qwen4-35B-A3B] Stage 7C (opt-in): store cached GDN fp32 recurrent
+  // states as block-32 symmetric int8 + bf16 scale. Default false = exact.
+  bool cached_states_int8 = false;
 };
 
 struct QwenPrefillTelemetry {
@@ -211,7 +230,7 @@ struct QwenMoeRouteOverride {
   std::uint32_t n = 0, k = 0, capacity = 0;
 };
 // Diagnostic A/B on one exact weight and one installed profile. The override
-// is rejected off Apple M4 and cannot silently change another shape or width.
+// requires Apple10+ and cannot silently change another shape or width.
 struct QwenLinearRouteOverride {
   std::string object, format, choice;
   std::uint32_t n = 0, k = 0, capacity = 0;
@@ -271,6 +290,8 @@ struct QwenForwardResult {
   std::vector<std::uint32_t> layer_routes;
   std::vector<float> router_logits;
   std::vector<float> router_scores;
+  // Populated only when OMLX_M5_Q4_DEBUG_MOE_UNIQUE=1 on Qwen4-35B-A3B.
+  std::vector<std::uint16_t> moe_unique_experts_per_layer;
   QwenPrefillTelemetry prefill_delta;
 };
 
@@ -314,6 +335,7 @@ struct QwenUmaContinuation {
   std::uint64_t slab_bytes = 0;
   std::shared_ptr<MetalBuffer> uma_slab;
   std::uint64_t accounted_bytes = 0;
+  bool cached_states_int8 = false;
 };
 
 struct QwenSharedPrefixState {
@@ -342,6 +364,32 @@ struct PackedBatchResult {
   std::uint32_t compact_fallback_rows = 0;
 };
 using QwenPackedBatchResult = PackedBatchResult;
+
+struct PackedVerifyGpuSlice {
+  QwenForward *slot_program = nullptr;
+  std::uint32_t slot_index = 0;
+  std::uint32_t width = 0;
+  GpuSamplingOptions sampling{};
+};
+
+struct QwenPreparedPackedVerify {
+  MetalIcbProfile *icb = nullptr;
+  std::uint32_t capacity = 0;
+  std::uint32_t total_m = 0;
+  std::uint32_t short_matrix_calls = 0;
+  std::uint32_t short_lane_calls = 0;
+  bool use_packed_verify_logits = false;
+  std::optional<std::uint32_t> ple_split_index;
+  std::vector<QwenForward *> slot_programs;
+  std::vector<std::uint32_t> widths;
+  std::vector<std::uint32_t> row_offsets;
+};
+
+struct PackedPleAnchorHint {
+  std::array<std::uint32_t, 4> prior{};
+  std::uint32_t prior_len = 0;
+  std::uint32_t anchor = 0;
+};
 
 // One prepared row in a P10 multi-invocation command buffer. Destruction
 // rolls back a reserved KV append if the batch was not completed.
@@ -414,7 +462,6 @@ public:
               const std::filesystem::path &library_directory,
               std::span<const std::uint32_t> feature_layers = {},
               bool inspect_routes = false, bool speculative = false,
-              bool enable_m4_short_routes = false,
               std::optional<QwenLinearRouteOverride> diagnostic_override = {},
               bool enable_attention_split = false,
               bool enable_batch = false,
@@ -429,7 +476,8 @@ public:
               std::uint32_t kv_pool_pages = 0,
               std::shared_ptr<const QwenMergedLoraOverrides> merged_lora = nullptr,
               std::shared_ptr<const QwenBypassLoraRuntime> bypass_lora = nullptr,
-              QwenPrefillOptions prefill_options = {});
+              QwenPrefillOptions prefill_options = {},
+              const MaterializedModel *engram_weights = nullptr);
   ~QwenForward();
   QwenForward(QwenForward &&) noexcept;
   QwenForward &operator=(QwenForward &&) noexcept;
@@ -502,6 +550,16 @@ public:
   [[nodiscard]] PackedBatchResult
   run_packed_batch_and_sample(std::span<const PackedSlotSlice> slices,
                               bool use_icb = true);
+  [[nodiscard]] bool can_prepare_packed_verify_gpu_tokens(
+      bool allow_ple_staging = false) const noexcept;
+  [[nodiscard]] QwenPreparedPackedVerify
+  prepare_packed_verify_gpu_tokens(std::span<const PackedVerifyGpuSlice> slices,
+                                   bool allow_ple_staging = false);
+  void stage_ple_packed_from_gpu_tokens(const QwenPreparedPackedVerify &prep);
+  [[nodiscard]] PackedBatchResult
+  finish_prepared_packed_verify(QwenPreparedPackedVerify &&prepared,
+                                MetalSubmission submission);
+  void abort_packed_verify(QwenPreparedPackedVerify &&prepared) noexcept;
   [[nodiscard]] const MetalBuffer &packed_logits_buffer() const;
   // P10 multi-row submit: call prepare for every row, submit all invocations
   // once on the shared context, then finish each row. W>8 uses the old path.
@@ -519,7 +577,9 @@ public:
                                          const GpuSamplingOptions & = {},
                                          bool inspect_tensors = false,
                                          bool profile_stages = false);
-  [[nodiscard]] bool can_enqueue_verify(std::size_t count) const noexcept;
+  [[nodiscard]] bool
+  can_enqueue_verify(std::size_t count,
+                     bool allow_ple_staging = false) const noexcept;
   [[nodiscard]] MetalPendingSubmission
   enqueue_verify(std::span<const std::uint32_t> tokens,
                  const GpuSamplingOptions &sampling = {});
@@ -555,13 +615,22 @@ public:
     MetalBuffer *rope_positions = nullptr;
     MetalBuffer *kv_positions = nullptr;
     MetalBuffer *accepted_path = nullptr;
+    const MetalBuffer *verify_features = nullptr;
+    std::uint64_t verify_features_offset = 0;
+    std::uint64_t verify_features_bytes = 0;
   };
   [[nodiscard]] bool supports_tree_verify() const noexcept;
+  [[nodiscard]] bool tree_verify_eligible() const noexcept;
+  void ensure_tree_verify_ready();
+  [[nodiscard]] bool supports_q4_deferred_tree() const noexcept;
+  [[nodiscard]] std::uint32_t current_tree_write_slot() const noexcept;
+  void flush_deferred_gdn_tree_state();
   [[nodiscard]] QwenTreeHandoffBuffers tree_handoff_buffers() const noexcept;
   [[nodiscard]] MetalIcbProfile *
-  prepare_commit_tree_prefix(std::uint32_t count);
+  prepare_commit_tree_prefix(std::uint32_t count, bool defer_gdn_fold = false);
   [[nodiscard]] MetalSubmission
-  finish_commit_tree_prefix(std::uint32_t count, bool already_executed);
+  finish_commit_tree_prefix(std::uint32_t count, bool already_executed,
+                            bool defer_gdn_fold = false);
   [[nodiscard]] MetalSubmission commit_tree_prefix(std::uint32_t count);
   void abort_verify();
   [[nodiscard]] const MetalBuffer &feature_history() const;
@@ -650,6 +719,32 @@ public:
       std::span<const std::byte> uma_slab_blob,
       std::span<const std::uint32_t> kv_page_rope_positions = {},
       bool dense_history = true);
+  // [MODEL:Qwen4-35B-A3B] Stage 7A (WI-S3): Layer-major v3 NVMe KV gather,
+  // full restore, and exact QSA top_blocks=512 sparse demand-paged restore.
+  [[nodiscard]] bool supports_sparse_nvme_restore() const noexcept;
+  [[nodiscard]] static std::uint32_t sparse_nvme_min_pages() noexcept;
+  [[nodiscard]] std::uint32_t kv_full_attention_layer_count() const noexcept;
+  [[nodiscard]] std::uint64_t kv_page_layer_bytes() const;
+  void gather_kv_pages_layer_major_into(
+      std::span<const std::uint32_t> physical_slots, std::byte *dst,
+      std::size_t dst_bytes, std::uint64_t layer_stride_bytes) const;
+  void restore_from_cold_session_blobs_layer_major(
+      std::uint32_t logical_position, std::uint32_t active_kv_tokens,
+      std::uint32_t kv_page_count, std::uint32_t kv_layer_count,
+      std::uint64_t kv_page_layer_bytes, std::uint64_t kv_layer_stride_bytes,
+      std::span<const std::byte> kv_pages_blob,
+      std::span<const std::byte> uma_slab_blob,
+      std::span<const std::uint32_t> kv_page_rope_positions = {},
+      bool dense_history = true);
+  void restore_from_sparse_cold_session(
+      std::uint32_t logical_position, std::uint32_t kv_page_count,
+      std::uint32_t kv_layer_count, std::uint64_t kv_page_layer_bytes,
+      std::shared_ptr<NvmeSparseKvReader> kv_reader,
+      std::span<const std::byte> uma_slab_blob,
+      std::span<const std::uint32_t> kv_page_rope_positions = {});
+  [[nodiscard]] bool has_sparse_cold_kv() const noexcept;
+  void materialize_all_sparse_cold_kv();
+  [[nodiscard]] MetalSubmission execute_prepared_verify_sparse();
   void share_prefill_workspace(QwenForward &donor);
   void share_kv_arena(QwenForward &primary);
   [[nodiscard]] const MaterializedWeightView &embedding_weight() const;
@@ -704,22 +799,46 @@ public:
   [[nodiscard]] std::uint64_t uma_checkpoint_pool_total_bytes() const noexcept;
   [[nodiscard]] std::uint64_t uma_checkpoint_pool_free_bytes() const noexcept;
   [[nodiscard]] std::uint64_t current_kv_arena_bytes() const noexcept;
+  [[nodiscard]] std::uint32_t max_kv_pool_pages() const noexcept;
+  [[nodiscard]] bool can_grow_kv_pool() const noexcept;
+  [[nodiscard]] bool grow_kv_pool_for_free_pages(std::uint32_t min_free_pages);
   std::uint64_t shrink_kv_pool_when_idle(std::uint32_t standby_pages = 64);
   void expand_kv_pool_on_wake();
   [[nodiscard]] bool is_kv_hibernated() const noexcept;
+  // [MODEL:Qwen4-35B-A3B] Stage 7B (WI-S4): idle scratch release & unified wake.
+  std::uint64_t release_idle_scratch(bool also_hibernate_empty_kv = true,
+                                     std::uint32_t standby_kv_pages = 64);
+  void ensure_scratch_awake();
+  [[nodiscard]] bool is_scratch_released() const noexcept;
   void reset();
   void prefetch_ple(std::span<const std::uint32_t> preceding,
                     std::span<const std::uint32_t> upcoming) const;
+  void set_next_ple_prefetch_hint(std::span<const std::uint32_t> preceding,
+                                  std::span<const std::uint32_t> upcoming);
+  [[nodiscard]] std::uint64_t ple_layer0_overlap_chunks() const noexcept;
+  [[nodiscard]] bool cached_states_int8_active() const noexcept;
   [[nodiscard]] std::uint32_t position() const;
   [[nodiscard]] const QwenForwardMemoryPlan &memory_plan() const;
   [[nodiscard]] const MetalBuffer &token_ids_buffer() const;
   [[nodiscard]] MetalIcbProfile *
   prepare_verify_gpu_tokens(std::uint32_t count,
                             const GpuSamplingOptions &sampling = {},
-                            std::uint32_t *out_capacity = nullptr);
+                            std::uint32_t *out_capacity = nullptr,
+                            bool allow_ple_staging = false);
+  [[nodiscard]] std::optional<std::uint32_t>
+  prepared_verify_ple_split_index() const noexcept;
+  void stage_ple_from_gpu_tokens(std::uint32_t count, std::uint32_t position);
+  void stage_ple_tree_from_gpu_tokens(std::uint32_t count,
+                                      std::uint32_t position);
+  [[nodiscard]] PackedPleAnchorHint
+  capture_ple_anchor_hint(std::uint32_t anchor) const;
+  void prefault_ple_anchor_hints(
+      std::span<const PackedPleAnchorHint> hints) const;
   [[nodiscard]] MetalIcbProfile *
   prepare_tree_verify_gpu_tokens(const GpuSamplingOptions &sampling = {},
-                                 std::uint32_t *out_capacity = nullptr);
+                                 std::uint32_t *out_capacity = nullptr,
+                                 std::uint32_t target_width = 16U,
+                                 bool allow_ple_staging = false);
   [[nodiscard]] QwenForwardResult
   finish_prepared_verify(std::uint32_t count, MetalSubmission submission);
 

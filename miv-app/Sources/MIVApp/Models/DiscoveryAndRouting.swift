@@ -153,7 +153,7 @@ struct MIVFallbackRow: View {
     @State private var error: String?
     var body: some View {
         let ids = Set(
-            service.libraryRows.map(\.apiID)
+            service.partitionedLibraryRows().mainModels.map(\.apiID)
             + service.models.map(\.id)
             + [service.fallbackPolicy.preferred, service.fallbackPolicy.fastModel]
         ).subtracting([""]).sorted()

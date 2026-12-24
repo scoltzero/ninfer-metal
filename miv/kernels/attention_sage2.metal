@@ -392,23 +392,6 @@ static inline short2 sage2_frag_coord(ushort lane) {
   return short2(short(fn), short(fm));
 }
 
-// Compile-time const-foldable Apple10 (M5) NAX layout predicate (identical idiom
-// to gdn_chunk_nax.metal / affine_nax.metal). Because c2[0]-c0[0] is lane-invariant,
-// AGX LLVM folds this to constant true on Apple10 and completely DCEs the Apple9
-// fallback (guaranteeing 0 B register spills on Apple10!).
-SAGE2_ALWAYS_INLINE
-static inline bool sage2_has_apple10_nax_layout() {
-  constexpr auto desc = matmul2d_descriptor(
-      16, 32, 16, false, true, true,
-      matmul2d_descriptor::mode::multiply_accumulate);
-  matmul2d<desc, execution_simdgroup> gemm_op;
-  auto ct_a =
-      gemm_op.template get_left_input_cooperative_tensor<bfloat, bfloat, float>();
-  const auto c0 = ct_a.get_multidimensional_index(ushort(0u));
-  const auto c2 = ct_a.get_multidimensional_index(ushort(2u));
-  return (int(c2[0]) - int(c0[0]) == 2) && (int(c2[1]) == int(c0[1]));
-}
-
 SAGE2_ALWAYS_INLINE
 static inline vec<half, 8> sage2_dequant_v_ptr_h(device const ushort *p0,
                                                  device const ushort *p1,
@@ -481,8 +464,8 @@ static inline float ue8m0_inv_scale(uchar sc) {
 }
 
 template <bool IsAffine4>
-SAGE2_ALWAYS_INLINE
-static inline void prepare_v_mxfp8_half_4k(
+__attribute__((noinline))
+static void prepare_v_mxfp8_half_4k(
     device const uchar *cache_value, uint phys_page, uint sub_off,
     uint page_tokens, ulong page_bytes, ulong kvh_code_base,
     ulong all_codes_bytes, ulong bf16_kv_stride, uint kvh, short valid_k,
@@ -559,8 +542,8 @@ static inline void prepare_v_mxfp8_half_4k(
 
 // Amortized 16-Block Delta for MXFP8 path reading tQ directly from tg_mem.q_i8 (0 ct_q GPRs, 4 KiB s_xchg, FP16 del_tile!)
 template <bool SparseMInference>
-SAGE2_ALWAYS_INLINE
-static inline void refresh_delta16_mxfp8_sram(
+__attribute__((noinline))
+static void refresh_delta16_mxfp8_sram(
     const threadgroup int8_t *tg_q_i8_8k, device const float *mu_k_base,
     uint step, uint kvh, uint pad_kv_blocks, uint flat_tid, uint sg,
     uint rg, uint dp, ushort lane, const threadgroup float *tg_sq,
@@ -836,312 +819,6 @@ static inline bool decode_m_row(uint rm, uint q_m_base, uint q_base,
 
 // ============================================================================
 
-SAGE2_ALWAYS_INLINE
-static inline float decode_fp8_e4m3_scalar(uchar b) {
-  const uint sign = uint(b >> 7u);
-  const uint exp = uint((b >> 3u) & 0xFu);
-  const uint man = uint(b & 0x7u);
-  if (exp == 15u && man == 7u) return 0.0f;
-  float v = (exp == 0u) ? ldexp(float(man) * 0.125f, -6)
-                        : ldexp(1.0f + float(man) * 0.125f, int(exp) - 7);
-  return (sign != 0u) ? -v : v;
-}
-
-template <uint WM, bool IsAffine4, bool UseMxfp8PV, bool SparseMInference>
-SAGE2_ALWAYS_INLINE
-static inline void paged_flash_prefill_sage2_apple9_fallback(
-    device const bfloat *query, device const bfloat *gate,
-    device const int8_t *k_int8, device const uchar *cache_value,
-    device bfloat *output, device const uint *page_table,
-    device const float *mu_k, device const float *s_k,
-    device const ushort *active_indices, constant Sage2AttentionParams &sp,
-    threadgroup Sage2TgStorage<WM, UseMxfp8PV> &tg_mem, ushort lane, ushort sg) {
-  constexpr uint BD = 256u;
-  constexpr uint BK = 32u;
-  constexpr uint M_TILE = WM * 16u;
-  constexpr bool kFlattened = !SparseMInference;
-  using PVValT = typename conditional<IsAffine4, half, bfloat>::type;
-
-  const uint flat_tid = uint(sg) * 32u + uint(lane);
-  const uint rg = uint(sg) >> 2u;
-  const uint dp = uint(sg) & 3u;
-  const uint tm = rg * 16u;
-  const uint lane_u = uint(lane);
-  const uint kvh_cnt = sp.base.key_value_heads;
-  const uint kvh = tg_mem.meta[5];
-  const uint q_blk = tg_mem.meta[6];
-  const uint repeat = sp.base.query_heads / kvh_cnt;
-  const uint bm_tok = M_TILE / repeat;
-  const uint q_m_base = q_blk * M_TILE;
-  const uint q_base = kFlattened ? (q_m_base / repeat) : (q_blk * bm_tok);
-  const uint total_m_rows =
-      kFlattened ? (sp.base.tokens * repeat)
-                 : (min(bm_tok, sp.base.tokens - q_base) * repeat);
-
-  // Quantize Q into local 64-ch int8 per lane (r_me = lane>>1, h_me = lane&1 -> 32 ch)
-  // Wait: even simpler! Reload q_i8 from tg_mem.q_i8 (UseMxfp8PV) OR quantize directly from query (0 ct_q)!
-  const uint r_me = lane_u >> 1u;
-  const uint h_me = lane_u & 1u;
-  float4 o0(0.0f), o1(0.0f), o2(0.0f), o3(0.0f);
-  float4 o4(0.0f), o5(0.0f), o6(0.0f), o7(0.0f);
-
-  if (flat_tid < M_TILE) {
-    tg_mem.ml[flat_tid] = kNegInf;
-    tg_mem.ml[M_TILE + flat_tid] = 0.0f;
-  }
-  threadgroup_barrier(mem_flags::mem_threadgroup);
-
-  // Use simple exact INT8-Q x INT8-K + Delta reference loop on Apple9 (zero get_multidimensional_index, zero 8K scratch assumption!)
-  constexpr auto qk_desc = matmul2d_descriptor(
-      16, 32, 64, false, true, false, matmul2d_descriptor::mode::multiply);
-  matmul2d<qk_desc, execution_simdgroup> qk_op;
-
-  for (uint step = 0u; step < tg_mem.meta[3]; ++step) {
-    const uint nk_blocks = tg_mem.meta[1];
-    const uint kb =
-        SparseMInference ? uint(active_indices[tg_mem.meta[4] + step]) : step;
-    if (kb >= nk_blocks) continue;
-
-    // 1. Compute Q_i8 (per-row) into s_xchg? Even simpler: compute QK + Delta directly for each (rg, dp_g)!
-    // Wait: for UseMxfp8PV, tg_mem.q_i8[8 KiB] ALREADY holds quantized Q!
-    // For !UseMxfp8PV, re-quantize into s_xchg[1024..2047] (4 KiB) 1 rg at a time!
-    SAGE2_NOUNROLL
-    for (uint rg_p = 0u; rg_p < WM; ++rg_p) {
-      SAGE2_NOUNROLL
-      for (uint dp_g = 0u; dp_g < 4u; ++dp_g) {
-        if constexpr (!UseMxfp8PV) {
-          if (rg == rg_p && dp == dp_g) {
-            const uint rm = rg_p * 16u + r_me;
-            uint q_tok = 0u, g_sub = 0u;
-            const bool qv = decode_m_row<kFlattened>(rm, q_m_base, q_base, total_m_rows, repeat, q_tok, g_sub);
-            const float sq_val = tg_mem.sq[dp_g * M_TILE + rm];
-            const float inv_sq = (sq_val > 0.0f) ? ((0.0625f * kLog2e) / sq_val) : 0.0f;
-            threadgroup char4 *q_dst = reinterpret_cast<threadgroup char4 *>(
-                reinterpret_cast<threadgroup uchar *>(tg_mem.s_xchg + 1536u) + r_me * 64u + h_me * 32u);
-            if (qv) {
-              const uint qh_l = kvh * repeat + g_sub;
-              device const bfloat4 *qp = reinterpret_cast<device const bfloat4 *>(
-                  query + ulong(q_tok) * sp.base.query_token_stride +
-                  ulong(qh_l) * sp.base.query_head_stride + dp_g * 64u + h_me * 32u);
-              SAGE2_UNROLL for (uint k = 0u; k < 8u; ++k) {
-                const float4 qf = clamp(rint(float4(clean_bf4(qp[k])) * inv_sq), float4(-127.0f), float4(127.0f));
-                q_dst[k] = char4(char(int(qf.x)), char(int(qf.y)), char(int(qf.z)), char(int(qf.w)));
-              }
-            } else {
-              SAGE2_UNROLL for (uint k = 0u; k < 8u; ++k) q_dst[k] = char4(0);
-            }
-            simdgroup_barrier(mem_flags::mem_threadgroup);
-            tensor<threadgroup int8_t, dextents<int32_t, 2>, tensor_inline> tQ_sg(
-                reinterpret_cast<threadgroup int8_t *>(tg_mem.s_xchg + 1536u), dextents<int32_t, 2>(64, 16));
-            tensor<device int8_t, dextents<int32_t, 2>, tensor_inline> tK_dev(
-                const_cast<device int8_t *>(k_int8 + ((ulong(kvh) * sp.max_kv_blocks + kb) * 4ul + dp_g) * 2048ul),
-                dextents<int32_t, 2>(64, 32));
-            threadgroup int32_t *s_i32 = reinterpret_cast<threadgroup int32_t *>(tg_mem.s_xchg + 1024u);
-            tensor<threadgroup int32_t, dextents<int32_t, 2>, tensor_inline> tS(s_i32, dextents<int32_t, 2>(32, 16));
-            qk_op.run(tQ_sg, tK_dev, tS);
-            simdgroup_barrier(mem_flags::mem_threadgroup);
-            // Also compute exact Delta_dp_g for this kb (16 rows x 64 ch dot mu_k)
-            device const float *mu_ptr = mu_k + ((ulong(kvh) * 4ul + dp_g) * sp.pad_kv_blocks + kb) * 64ul;
-            const threadgroup int8_t *q_row_ptr = reinterpret_cast<const threadgroup int8_t *>(tg_mem.s_xchg + 1536u) + r_me * 64u + h_me * 32u;
-            float d_part = 0.0f;
-            for (uint c = 0u; c < 32u; ++c) d_part = fma(float(q_row_ptr[c]), mu_ptr[h_me * 32u + c], d_part);
-            d_part += simd_shuffle_xor(d_part, ushort(1));
-            if (h_me == 0u) {
-              const float dv = d_part * sq_val;
-              if (dp_g == 0u) tg_mem.del_tile[rm * 16u] = dv;
-              else tg_mem.del_tile[rm * 16u] += dv;
-            }
-            simdgroup_barrier(mem_flags::mem_threadgroup);
-            device const float *sk_ptr = s_k + ((ulong(kvh) * sp.max_kv_blocks + kb) * 4ul + dp_g) * 32ul;
-            for (uint e = lane_u; e < 512u; e += 32u) {
-              const uint r = e >> 5u;
-              const uint c = e & 31u;
-              const float val = float(s_i32[e]) * tg_mem.sq[dp_g * M_TILE + rg_p * 16u + r] * sk_ptr[c];
-              if (dp_g == 0u) tg_mem.s_xchg[rg_p * 512u + e] = val;
-              else tg_mem.s_xchg[rg_p * 512u + e] += val;
-            }
-          }
-          threadgroup_barrier(mem_flags::mem_threadgroup);
-        } else {
-          if (rg == rg_p && dp == dp_g) {
-            threadgroup int8_t *q_sg_ptr = tg_mem.q_i8 + (rg_p * 4u + dp_g) * 1024u;
-            tensor<threadgroup int8_t, dextents<int32_t, 2>, tensor_inline> tQ_sg(
-                q_sg_ptr, dextents<int32_t, 2>(64, 16));
-            tensor<device int8_t, dextents<int32_t, 2>, tensor_inline> tK_dev(
-                const_cast<device int8_t *>(k_int8 + ((ulong(kvh) * sp.max_kv_blocks + kb) * 4ul + dp_g) * 2048ul),
-                dextents<int32_t, 2>(64, 32));
-            threadgroup int32_t *s_i32 = reinterpret_cast<threadgroup int32_t *>(tg_mem.s_xchg + 512u);
-            tensor<threadgroup int32_t, dextents<int32_t, 2>, tensor_inline> tS(s_i32, dextents<int32_t, 2>(32, 16));
-            qk_op.run(tQ_sg, tK_dev, tS);
-            simdgroup_barrier(mem_flags::mem_threadgroup);
-            const uint rm = rg_p * 16u + r_me;
-            device const float *mu_ptr = mu_k + ((ulong(kvh) * 4ul + dp_g) * sp.pad_kv_blocks + kb) * 64ul;
-            float d_part = 0.0f;
-            for (uint c = 0u; c < 32u; ++c) d_part = fma(float(q_sg_ptr[r_me * 64u + h_me * 32u + c]), mu_ptr[h_me * 32u + c], d_part);
-            d_part += simd_shuffle_xor(d_part, ushort(1));
-            if (h_me == 0u) {
-              const float dv = d_part * tg_mem.sq[dp_g * M_TILE + rm];
-              if (dp_g == 0u) tg_mem.del_tile[rm * 16u] = half(dv);
-              else tg_mem.del_tile[rm * 16u] = half(float(tg_mem.del_tile[rm * 16u]) + dv);
-            }
-            simdgroup_barrier(mem_flags::mem_threadgroup);
-            device const float *sk_ptr = s_k + ((ulong(kvh) * sp.max_kv_blocks + kb) * 4ul + dp_g) * 32ul;
-            for (uint e = lane_u; e < 512u; e += 32u) {
-              const uint r = e >> 5u;
-              const uint c = e & 31u;
-              const float val = float(s_i32[e]) * tg_mem.sq[dp_g * M_TILE + rg_p * 16u + r] * sk_ptr[c];
-              if (dp_g == 0u) tg_mem.s_xchg[e] = val;
-              else tg_mem.s_xchg[e] += val;
-            }
-          }
-          threadgroup_barrier(mem_flags::mem_threadgroup);
-        }
-      }
-
-      // Softmax for rg_p immediately (so s_xchg[0..511] can be reused for next rg_p in UseMxfp8PV!)
-      if (rg == rg_p && dp == 0u) {
-        const uint max_valid_kv = tg_mem.meta[0];
-        const uint kb_col_base = kb * BK;
-        const threadgroup float *s_row_base = tg_mem.s_xchg + (UseMxfp8PV ? 0u : rg_p * 512u);
-        for (uint r = 0u; r < 16u; ++r) {
-          const uint c = lane_u;
-          float s = s_row_base[r * 32u + c] + float(tg_mem.del_tile[(tm + r) * 16u]);
-          const uint qp_raw = tg_mem.q_pos[tm + r];
-          const bool rv = (qp_raw & 0x80000000u) != 0u;
-          const uint rp = qp_raw & 0x7fffffffu;
-          if (!(rv && (kb_col_base + c < max_valid_kv) && (kb_col_base + c <= rp))) {
-            s = kNegInf;
-          }
-          const float rmax = simd_max(s);
-          const float old_m = tg_mem.ml[tm + r];
-          const float nm = max(old_m, rmax);
-          const float fac = (old_m <= kNegInfHalf) ? 0.0f : fast::exp2(old_m - nm);
-          const float pv = (nm <= kNegInfHalf || s <= kNegInfHalf) ? 0.0f : fast::exp2(s - nm);
-          const float ts = simd_sum(pv);
-          if (c == 0u) {
-            tg_mem.ml[tm + r] = nm;
-            tg_mem.ml[M_TILE + tm + r] = fma(tg_mem.ml[M_TILE + tm + r], fac, ts);
-            tg_mem.fac[tm + r] = fac;
-          }
-          if constexpr (UseMxfp8PV) {
-            tg_mem.p_bcast[(tm + r) * 32u + c] =
-                pack<metal_fp8_e4m3_format>(float4(pv * kFp8E4M3Max)).as_storage_type().x;
-          } else {
-            reinterpret_cast<threadgroup PVValT *>(tg_mem.p_bcast)[(tm + r) * 32u + c] = PVValT(pv);
-          }
-        }
-      }
-      threadgroup_barrier(mem_flags::mem_threadgroup);
-    }
-
-    // 3. Rescale + PV Accumulate
-    {
-      const float fv = tg_mem.fac[tm + r_me];
-      o0 *= fv; o1 *= fv; o2 *= fv; o3 *= fv;
-      o4 *= fv; o5 *= fv; o6 *= fv; o7 *= fv;
-
-      const uint hbp = sp.base.page_tokens / BK;
-      const uint phys_page = page_table[kb / hbp];
-      const uint sub_off = (kb % hbp) * BK;
-      const short valid_k = short(min(BK, tg_mem.meta[0] - kb * BK));
-      const ulong page_bytes = IsAffine4 ? affine4_page_byte_stride(sp.base.page_tokens, kvh_cnt, BD) : 0ul;
-      const ulong all_codes_bytes = IsAffine4 ? (ulong(kvh_cnt) * ulong(sp.base.page_tokens) * 128ul) : 0ul;
-      const ulong kvh_code_base = IsAffine4 ? (ulong(kvh) * ulong(sp.base.page_tokens) * 128ul) : 0ul;
-      const ulong bf16_kv_stride = IsAffine4 ? 0ul : (ulong(kvh_cnt) * BD);
-
-      if constexpr (UseMxfp8PV) {
-        SAGE2_NOUNROLL
-        for (uint half_d = 0u; half_d < 2u; ++half_d) {
-          prepare_v_mxfp8_half_4k<IsAffine4>(
-              cache_value, phys_page, sub_off, sp.base.page_tokens, page_bytes,
-              kvh_code_base, all_codes_bytes, bf16_kv_stride, kvh, valid_k,
-              half_d, flat_tid, tg_mem.s_xchg, tg_mem.vt_sc);
-          if (h_me == half_d) {
-            const threadgroup uchar *vt_fp8 = reinterpret_cast<const threadgroup uchar *>(tg_mem.s_xchg);
-            const uint sc_base = dp * 32u;
-            const auto load_vt4 = [&](uint d4_idx, uint k) -> float4 {
-              const uint d0 = sc_base + d4_idx * 4u;
-              const float s0 = as_type<float>(uint(tg_mem.vt_sc[d0 + 0u]) << 23u);
-              const float s1 = as_type<float>(uint(tg_mem.vt_sc[d0 + 1u]) << 23u);
-              const float s2 = as_type<float>(uint(tg_mem.vt_sc[d0 + 2u]) << 23u);
-              const float s3 = as_type<float>(uint(tg_mem.vt_sc[d0 + 3u]) << 23u);
-              return float4(
-                  decode_fp8_e4m3_scalar(vt_fp8[(d0 + 0u) * 32u + k]) * s0,
-                  decode_fp8_e4m3_scalar(vt_fp8[(d0 + 1u) * 32u + k]) * s1,
-                  decode_fp8_e4m3_scalar(vt_fp8[(d0 + 2u) * 32u + k]) * s2,
-                  decode_fp8_e4m3_scalar(vt_fp8[(d0 + 3u) * 32u + k]) * s3);
-            };
-            for (uint k = 0u; k < 32u; ++k) {
-              const float pk = decode_fp8_e4m3_scalar(tg_mem.p_bcast[(tm + r_me) * 32u + k]);
-              if (pk != 0.0f) {
-                o0 = fma(float4(pk), load_vt4(0u, k), o0);
-                o1 = fma(float4(pk), load_vt4(1u, k), o1);
-                o2 = fma(float4(pk), load_vt4(2u, k), o2);
-                o3 = fma(float4(pk), load_vt4(3u, k), o3);
-                o4 = fma(float4(pk), load_vt4(4u, k), o4);
-                o5 = fma(float4(pk), load_vt4(5u, k), o5);
-                o6 = fma(float4(pk), load_vt4(6u, k), o6);
-                o7 = fma(float4(pk), load_vt4(7u, k), o7);
-              }
-            }
-          }
-          threadgroup_barrier(mem_flags::mem_threadgroup);
-        }
-      } else {
-        const threadgroup PVValT *p_row =
-            reinterpret_cast<const threadgroup PVValT *>(tg_mem.p_bcast) + (tm + r_me) * 32u;
-        const uint col_v4_base = h_me * 8u;
-        for (uint k = 0u; k < 32u; ++k) {
-          const float pk = float(p_row[k]);
-          if (pk != 0.0f) {
-            o0 = fma(float4(pk), load_kv64_vec4_safe<IsAffine4>(cache_value, phys_page, sub_off, sp.base.page_tokens, page_bytes, kvh_code_base, all_codes_bytes, bf16_kv_stride, kvh, dp, k, col_v4_base + 0u, valid_k), o0);
-            o1 = fma(float4(pk), load_kv64_vec4_safe<IsAffine4>(cache_value, phys_page, sub_off, sp.base.page_tokens, page_bytes, kvh_code_base, all_codes_bytes, bf16_kv_stride, kvh, dp, k, col_v4_base + 1u, valid_k), o1);
-            o2 = fma(float4(pk), load_kv64_vec4_safe<IsAffine4>(cache_value, phys_page, sub_off, sp.base.page_tokens, page_bytes, kvh_code_base, all_codes_bytes, bf16_kv_stride, kvh, dp, k, col_v4_base + 2u, valid_k), o2);
-            o3 = fma(float4(pk), load_kv64_vec4_safe<IsAffine4>(cache_value, phys_page, sub_off, sp.base.page_tokens, page_bytes, kvh_code_base, all_codes_bytes, bf16_kv_stride, kvh, dp, k, col_v4_base + 3u, valid_k), o3);
-            o4 = fma(float4(pk), load_kv64_vec4_safe<IsAffine4>(cache_value, phys_page, sub_off, sp.base.page_tokens, page_bytes, kvh_code_base, all_codes_bytes, bf16_kv_stride, kvh, dp, k, col_v4_base + 4u, valid_k), o4);
-            o5 = fma(float4(pk), load_kv64_vec4_safe<IsAffine4>(cache_value, phys_page, sub_off, sp.base.page_tokens, page_bytes, kvh_code_base, all_codes_bytes, bf16_kv_stride, kvh, dp, k, col_v4_base + 5u, valid_k), o5);
-            o6 = fma(float4(pk), load_kv64_vec4_safe<IsAffine4>(cache_value, phys_page, sub_off, sp.base.page_tokens, page_bytes, kvh_code_base, all_codes_bytes, bf16_kv_stride, kvh, dp, k, col_v4_base + 6u, valid_k), o6);
-            o7 = fma(float4(pk), load_kv64_vec4_safe<IsAffine4>(cache_value, phys_page, sub_off, sp.base.page_tokens, page_bytes, kvh_code_base, all_codes_bytes, bf16_kv_stride, kvh, dp, k, col_v4_base + 7u, valid_k), o7);
-          }
-        }
-        threadgroup_barrier(mem_flags::mem_threadgroup);
-      }
-    }
-  }
-
-  // Epilogue
-  uint tok = 0u, g_sub = 0u;
-  if (decode_m_row<kFlattened>(tm + r_me, q_m_base, q_base, total_m_rows, repeat, tok, g_sub)) {
-    const float l_val = tg_mem.ml[M_TILE + tm + r_me];
-    const float rcp = (l_val > 0.0f) ? ((UseMxfp8PV ? kInvFp8E4M3Max : 1.0f) / l_val) : 0.0f;
-    const uint qh_o = kvh * repeat + g_sub;
-    const uint d_off = dp * 64u + h_me * 32u;
-    device bfloat4 *op = reinterpret_cast<device bfloat4 *>(
-        output + (ulong(tok) * sp.base.query_heads + qh_o) * BD + d_off);
-    if (sp.base.gate_head_stride != 0u) {
-      device const bfloat4 *gp = reinterpret_cast<device const bfloat4 *>(
-          gate + ulong(tok) * sp.base.gate_token_stride + ulong(qh_o) * sp.base.gate_head_stride + d_off);
-      op[0] = bfloat4((o0 * rcp) / (float4(1.0f) + fast::exp(-float4(gp[0]))));
-      op[1] = bfloat4((o1 * rcp) / (float4(1.0f) + fast::exp(-float4(gp[1]))));
-      op[2] = bfloat4((o2 * rcp) / (float4(1.0f) + fast::exp(-float4(gp[2]))));
-      op[3] = bfloat4((o3 * rcp) / (float4(1.0f) + fast::exp(-float4(gp[3]))));
-      op[4] = bfloat4((o4 * rcp) / (float4(1.0f) + fast::exp(-float4(gp[4]))));
-      op[5] = bfloat4((o5 * rcp) / (float4(1.0f) + fast::exp(-float4(gp[5]))));
-      op[6] = bfloat4((o6 * rcp) / (float4(1.0f) + fast::exp(-float4(gp[6]))));
-      op[7] = bfloat4((o7 * rcp) / (float4(1.0f) + fast::exp(-float4(gp[7]))));
-    } else {
-      op[0] = bfloat4(o0 * rcp);
-      op[1] = bfloat4(o1 * rcp);
-      op[2] = bfloat4(o2 * rcp);
-      op[3] = bfloat4(o3 * rcp);
-      op[4] = bfloat4(o4 * rcp);
-      op[5] = bfloat4(o5 * rcp);
-      op[6] = bfloat4(o6 * rcp);
-      op[7] = bfloat4(o7 * rcp);
-    }
-  }
-}
-
 // Unified WP2.2 Zero-Spill Production Engine (WN=4, WM in {2, 3})
 // ============================================================================
 template <uint WM, bool IsAffine4, bool UseMxfp8PV, bool SparseMInference>
@@ -1294,12 +971,6 @@ static inline void paged_flash_prefill_sage2_hd256_impl(
     threadgroup_barrier(mem_flags::mem_threadgroup);
   }
 
-  if (!sage2_has_apple10_nax_layout()) {
-    paged_flash_prefill_sage2_apple9_fallback<WM, IsAffine4, UseMxfp8PV, SparseMInference>(
-        query, gate, k_int8, cache_value, output, page_table, mu_k, s_k,
-        active_indices, sp, tg_mem, lane, sg);
-    return;
-  }
 
   const short2 sc = sage2_frag_coord(lane);
   const short sm = sc.y;
@@ -1518,7 +1189,8 @@ static inline void paged_flash_prefill_sage2_hd256_impl(
     {
       const uint kvh_e = tg_mem.meta[5];
       const uint q_blk_e = tg_mem.meta[6];
-      const uint repeat = sp.base.query_heads / kvh_cnt;
+      const uint kvh_cnt_e = sp.base.key_value_heads;
+      const uint repeat = sp.base.query_heads / kvh_cnt_e;
       const uint bm_tok = M_TILE / repeat;
       const uint q_m_base = q_blk_e * M_TILE;
       const uint q_base = kFlattened ? (q_m_base / repeat) : (q_blk_e * bm_tok);
@@ -1857,7 +1529,8 @@ static inline void paged_flash_prefill_sage2_hd256_impl(
     {
       const uint kvh_e = tg_mem.meta[5];
       const uint q_blk_e = tg_mem.meta[6];
-      const uint repeat = sp.base.query_heads / kvh_cnt;
+      const uint kvh_cnt_e = sp.base.key_value_heads;
+      const uint repeat = sp.base.query_heads / kvh_cnt_e;
       const uint bm_tok = M_TILE / repeat;
       const uint q_m_base = q_blk_e * M_TILE;
       const uint q_base = kFlattened ? (q_m_base / repeat) : (q_blk_e * bm_tok);
@@ -2193,6 +1866,14 @@ struct QsaIndexScoresNaxTg {
 static_assert(sizeof(QsaIndexScoresNaxTg) == 8256u &&
                   sizeof(QsaIndexScoresNaxTg) <= 15872u,
               "QSA index_scores_nax SRAM must be <= 15.5 KiB");
+
+struct QsaIndexScoresBm64Tg {
+  alignas(16) bfloat k[32u * 128u];        // 8,192 B: 32 pooled keys x 128
+};
+
+static_assert(sizeof(QsaIndexScoresBm64Tg) == 8192u &&
+                  sizeof(QsaIndexScoresBm64Tg) <= 15872u,
+              "QSA index_scores_bm64_nax SRAM must be <= 8.0 KiB");
 
 template <uint KV_MODE>
 struct QsaPrefillTraits {
@@ -3001,133 +2682,7 @@ static inline void qsa_g4_fill_blk_meta(
   dst.mask4[b] = m4;
 }
 
-template <uint KV_MODE>
-SAGE2_ALWAYS_INLINE
-static inline void sparse_attention_prefill_g4_apple9_fallback(
-    device const bfloat *q, device const bfloat *gate, device const uchar *kc,
-    device const uchar *vc, device bfloat *out, device const uint *pages,
-    device const uint *union_packed, device const uint *union_count,
-    constant PagedAttentionParams &p, uint tid, uint lane, uint sg, uint grp,
-    uint t_base, uint kvh, uint g_valid) {
-  // Exact 0-SRAM scalar fallback for non-Apple10 hosts (DCE'd on Apple10).
-  const uint uc_raw = union_count[grp];
-  const bool is_dense = ((uc_raw & 0x80000000u) != 0u);
-  const uint num_blocks = uc_raw & 0x7FFFFFFFu;
-  const uint tok_r = sg >> 1u; // 0..3 (2 SGs per token -> 4 heads each? No: 8 SGs -> loop!)
-  (void)tok_r;
-  const ulong page_bytes =
-      (KV_MODE == 2u)
-          ? sage2::affine4_page_byte_stride(p.page_tokens, p.key_value_heads, 256u)
-          : ulong(p.page_tokens) * ulong(p.key_value_heads) * 512ul;
-  const ulong all_codes_bytes =
-      ulong(p.key_value_heads) * ulong(p.page_tokens) * 128ul;
-  const bool has_gate = (p.gate_token_stride != 0u && p.gate_head_stride != 0u);
-  for (uint r = 0u; r < g_valid; ++r) {
-    const uint tok = t_base + r;
-    const uint head = kvh * 8u + sg;
-    const uint end_r = p.cache_start + tok + 1u;
-    const uint r_bit = 1u << r;
-    device const bfloat4 *q4 = reinterpret_cast<device const bfloat4 *>(
-        q + ulong(tok) * ulong(p.query_token_stride) +
-        ulong(head) * ulong(p.query_head_stride));
-    const float4 qv0 = float4(q4[lane]);
-    const float4 qv1 = float4(q4[32u + lane]);
-    float m_run = sage2::kNegInf;
-    float l_run = 0.0f;
-    float4 o0(0.0f), o1(0.0f);
-    for (uint bi = 0u; bi < num_blocks; ++bi) {
-      uint blk_id, m4;
-      if (is_dense) {
-        blk_id = bi;
-        m4 = 0xFu;
-      } else {
-        const uint pk =
-            union_packed[ulong(grp) * ulong(kQsaUnionG4Stride) + ulong(bi)];
-        blk_id = pk >> 4u;
-        m4 = pk & 0xFu;
-      }
-      if ((m4 & r_bit) == 0u) continue;
-      const uint at0 = blk_id << 2u;
-      if (at0 >= end_r) continue;
-      const uint lpage = at0 / p.page_tokens;
-      const uint phys = pages[lpage];
-      if (phys == 0xFFFFFFFFu) continue;
-      const uint within0 = at0 - lpage * p.page_tokens;
-      const uint sub_lim = min(4u, end_r - at0);
-      for (uint sub = 0u; sub < sub_lim; ++sub) {
-        const uint row = within0 + sub;
-        float4 kv0, kv1, vv0, vv1;
-        if constexpr (KV_MODE == 2u) {
-          device const uchar *kp = kc + ulong(phys) * page_bytes;
-          device const uchar *vp = vc + ulong(phys) * page_bytes;
-          device const KvAffine4VecMeta *km =
-              reinterpret_cast<device const KvAffine4VecMeta *>(kp + all_codes_bytes) +
-              ulong(kvh) * p.page_tokens;
-          device const KvAffine4VecMeta *vm =
-              reinterpret_cast<device const KvAffine4VecMeta *>(vp + all_codes_bytes) +
-              ulong(kvh) * p.page_tokens;
-          const ulong kbase = ulong(kvh) * ulong(p.page_tokens) * 128ul;
-          const ushort kpk0 = reinterpret_cast<device const ushort *>(kp + kbase)[row * 32u + lane];
-          const ushort kpk1 = reinterpret_cast<device const ushort *>(
-              kp + kbase + ulong(p.page_tokens) * 64ul)[row * 32u + lane];
-          kv0 = fma(float4(float(kpk0 & 15u), float((kpk0 >> 4u) & 15u),
-                           float((kpk0 >> 8u) & 15u), float(kpk0 >> 12u)),
-                    float4(float(km[row].scale[0])), float4(float(km[row].zero[0])));
-          kv1 = fma(float4(float(kpk1 & 15u), float((kpk1 >> 4u) & 15u),
-                           float((kpk1 >> 8u) & 15u), float(kpk1 >> 12u)),
-                    float4(float(km[row].scale[1])), float4(float(km[row].zero[1])));
-          const ushort vpk0 = reinterpret_cast<device const ushort *>(vp + kbase)[row * 32u + lane];
-          const ushort vpk1 = reinterpret_cast<device const ushort *>(
-              vp + kbase + ulong(p.page_tokens) * 64ul)[row * 32u + lane];
-          vv0 = fma(float4(float(vpk0 & 15u), float((vpk0 >> 4u) & 15u),
-                           float((vpk0 >> 8u) & 15u), float(vpk0 >> 12u)),
-                    float4(float(vm[row].scale[0])), float4(float(vm[row].zero[0])));
-          vv1 = fma(float4(float(vpk1 & 15u), float((vpk1 >> 4u) & 15u),
-                           float((vpk1 >> 8u) & 15u), float(vpk1 >> 12u)),
-                    float4(float(vm[row].scale[1])), float4(float(vm[row].zero[1])));
-        } else {
-          const ulong off =
-              (ulong(phys) * ulong(p.page_tokens) + ulong(row)) *
-                  ulong(p.key_value_heads) * 256ul +
-              ulong(kvh) * 256ul;
-          device const bfloat4 *kb = reinterpret_cast<device const bfloat4 *>(
-              reinterpret_cast<device const bfloat *>(kc) + off);
-          device const bfloat4 *vb = reinterpret_cast<device const bfloat4 *>(
-              reinterpret_cast<device const bfloat *>(vc) + off);
-          kv0 = float4(kb[lane]);
-          kv1 = float4(kb[32u + lane]);
-          vv0 = float4(vb[lane]);
-          vv1 = float4(vb[32u + lane]);
-        }
-        const float sc = simd_sum(dot(qv0, kv0) + dot(qv1, kv1)) * 0.0625f;
-        const float nm = max(m_run, sc);
-        const float alpha = (m_run <= sage2::kNegInfHalf) ? 0.0f : exp(m_run - nm);
-        const float pv = exp(sc - nm);
-        m_run = nm;
-        l_run = fma(l_run, alpha, pv);
-        o0 = fma(o0, float4(alpha), vv0 * pv);
-        o1 = fma(o1, float4(alpha), vv1 * pv);
-      }
-    }
-    const float inv_l = (l_run > 0.0f) ? (1.0f / l_run) : 0.0f;
-    float4 r0 = o0 * inv_l;
-    float4 r1 = o1 * inv_l;
-    if (has_gate) {
-      device const bfloat4 *g4 = reinterpret_cast<device const bfloat4 *>(
-          gate + ulong(tok) * ulong(p.gate_token_stride) +
-          ulong(head) * ulong(p.gate_head_stride));
-      r0 /= (float4(1.0f) + precise::exp(-float4(g4[lane])));
-      r1 /= (float4(1.0f) + precise::exp(-float4(g4[32u + lane])));
-    }
-    device bfloat4 *dst4 = reinterpret_cast<device bfloat4 *>(
-        out + (ulong(tok) * ulong(p.query_heads) + ulong(head)) * 256ul);
-    dst4[lane] = bfloat4(r0);
-    dst4[32u + lane] = bfloat4(r1);
-  }
-  (void)tid;
-}
-
-template <uint KV_MODE>
+template <uint KV_MODE, bool SPLIT_MODE = false>
 SAGE2_ALWAYS_INLINE
 static inline void sparse_attention_prefill_g4_nax_hd256_impl(
     device const bfloat *q, device const bfloat *gate, device const uchar *kc,
@@ -3135,7 +2690,9 @@ static inline void sparse_attention_prefill_g4_nax_hd256_impl(
     device const uint *union_packed, device const uint *union_count,
     constant PagedAttentionParams &p, constant QsaPrefillNaxParams &qsa,
     threadgroup QsaPrefillG4NaxTg<KV_MODE> &tg, uint tid, uint lane, uint sg,
-    uint3 g) {
+    uint3 g, device float *partial_max = nullptr,
+    device float *partial_sum = nullptr,
+    device half *partial_output = nullptr) {
   using Traits = QsaPrefillG4Traits<KV_MODE>;
   using ValT = typename Traits::ValT;
   using Val4 = typename Traits::Val4;
@@ -3145,6 +2702,14 @@ static inline void sparse_attention_prefill_g4_nax_hd256_impl(
   if (p.tokens == 0u || p.query_heads == 0u || p.key_value_heads == 0u ||
       qsa.ratio != 4u) {
     return;
+  }
+  const uint split_count = SPLIT_MODE ? max(1u, qsa.flags & 0xFFFFu) : 1u;
+  const uint min_entries = SPLIT_MODE ? ((qsa.flags >> 16u) & 0xFFFFu) : 0u;
+  const uint split = SPLIT_MODE ? g.x : 0u;
+  if constexpr (SPLIT_MODE) {
+    if (split >= split_count) {
+      return;
+    }
   }
   const uint base_id = g.y;
   const uint num_groups = (p.tokens + 3u) >> 2u;
@@ -3158,27 +2723,50 @@ static inline void sparse_attention_prefill_g4_nax_hd256_impl(
   const uint kvh = base_id - grp_rev * p.key_value_heads;
   const uint g_valid = min(4u, p.tokens - t_base);
 
-  if (!sage2::sage2_has_apple10_nax_layout()) {
-    sparse_attention_prefill_g4_apple9_fallback<KV_MODE>(
-        q, gate, kc, vc, out, pages, union_packed, union_count, p, tid, lane,
-        sg, grp, t_base, kvh, g_valid);
-    return;
-  }
-
   const uint uc_raw = union_count[grp];
   const bool is_dense = ((uc_raw & 0x80000000u) != 0u);
   const uint num_blocks = uc_raw & 0x7FFFFFFFu;
   const uint total_tiles = max(1u, (num_blocks + 7u) >> 3u);
+  uint tile_begin = 0u;
+  uint tile_end = total_tiles;
+  if constexpr (SPLIT_MODE) {
+    if (num_blocks < min_entries || split_count <= 1u) {
+      tile_begin = 0u;
+      tile_end = (split == 0u) ? total_tiles : 0u;
+    } else {
+      const uint tiles_per_split =
+          (total_tiles + split_count - 1u) / split_count;
+      tile_begin = split * tiles_per_split;
+      tile_end = min(total_tiles, tile_begin + tiles_per_split);
+    }
+    if (tile_begin >= tile_end) {
+      if (tid < 32u) {
+        const uint r = tid >> 3u;
+        const uint h = tid & 7u;
+        if (r < g_valid) {
+          const ulong rec =
+              (ulong(t_base + r) * ulong(p.query_heads) +
+               ulong(kvh * 8u + h)) *
+                  ulong(split_count) +
+              ulong(split);
+          partial_max[rec] = -INFINITY;
+          partial_sum[rec] = 0.0f;
+        }
+      }
+      return;
+    }
+  }
   const uint end_max = p.cache_start + t_base + g_valid;
+
 
   const bool pt_pow2 = (p.page_tokens & (p.page_tokens - 1u)) == 0u;
   const uint pt_shift = ctz(p.page_tokens);
   const uint pt_mask = p.page_tokens - 1u;
 
   if (tid < 8u) {
-    qsa_g4_fill_blk_meta(tg.blk[0], tid, 0u, grp, num_blocks, is_dense, end_max,
-                         pt_pow2, pt_shift, pt_mask, p.page_tokens, pages,
-                         union_packed);
+    qsa_g4_fill_blk_meta(tg.blk[0], tid, tile_begin, grp, num_blocks, is_dense,
+                         end_max, pt_pow2, pt_shift, pt_mask, p.page_tokens,
+                         pages, union_packed);
   }
   if (tid == 0u) {
     tg.meta[0] = grp;
@@ -3186,7 +2774,7 @@ static inline void sparse_attention_prefill_g4_nax_hd256_impl(
     tg.meta[2] = kvh;
     tg.meta[3] = num_blocks;
     tg.meta[4] = is_dense ? 1u : 0u;
-    tg.meta[5] = total_tiles;
+    tg.meta[5] = tile_end;
     tg.meta[6] = g_valid;
     tg.meta[7] = end_max;
   }
@@ -3279,8 +2867,8 @@ static inline void sparse_attention_prefill_g4_nax_hd256_impl(
   const uint b_lo = uint(sn) >> 2u; // 0..3
   const uint b_hi = 4u + b_lo;      // 4..7
 
-  for (uint ti = 0u; ti < m_total_tiles; ++ti) {
-    const uint cur_slot = ti & 1u;
+  for (uint ti = tile_begin; ti < m_total_tiles; ++ti) {
+    const uint cur_slot = (ti - tile_begin) & 1u;
     const threadgroup QsaG4BlkMeta &bm = tg.blk[cur_slot];
 
     // 1. Direct-L1 BK=32 (2x16) Apple10 NAX Q @ K^T (0 K SRAM, 0 K barriers!)
@@ -3551,6 +3139,87 @@ static inline void sparse_attention_prefill_g4_nax_hd256_impl(
     rcp1 = r.y;
   }
 
+  if constexpr (SPLIT_MODE) {
+    constexpr float kLn2 = 0.6931471805599453f;
+    if (dp == 0u && sn == 0) {
+      if (qv0) {
+        const ulong rec0 =
+            (ulong(tok0) * ulong(p.query_heads) + ulong(qh)) *
+                ulong(split_count) +
+            ulong(split);
+        const bool a0 = (sum_s0 > 0.0f && max_s0 > sage2::kNegInfHalf);
+        partial_max[rec0] = a0 ? (max_s0 * kLn2) : -INFINITY;
+        partial_sum[rec0] = a0 ? sum_s0 : 0.0f;
+      }
+      if (qv1) {
+        const ulong rec1 =
+            (ulong(tok1) * ulong(p.query_heads) + ulong(qh)) *
+                ulong(split_count) +
+            ulong(split);
+        const bool a1 = (sum_s1 > 0.0f && max_s1 > sage2::kNegInfHalf);
+        partial_max[rec1] = a1 ? (max_s1 * kLn2) : -INFINITY;
+        partial_sum[rec1] = a1 ? sum_s1 : 0.0f;
+      }
+    }
+    if (qv0) {
+      const ulong rec0 =
+          (ulong(tok0) * ulong(p.query_heads) + ulong(qh)) *
+              ulong(split_count) +
+          ulong(split);
+      const float4 v0 = float4(O0[0], O0[1], O0[2], O0[3]) * rcp0;
+      const float4 v1 = float4(O1[0], O1[1], O1[2], O1[3]) * rcp0;
+      const float4 v2 = float4(O2[0], O2[1], O2[2], O2[3]) * rcp0;
+      const float4 v3 = float4(O3[0], O3[1], O3[2], O3[3]) * rcp0;
+      if constexpr (KV_MODE == 2u) {
+        device half *po = partial_output + rec0 * 256ul + d_offset + uint(sn);
+        *reinterpret_cast<device half4 *>(po + 0u) =
+            half4(clamp(v0, float4(-65504.0f), float4(65504.0f)));
+        *reinterpret_cast<device half4 *>(po + 16u) =
+            half4(clamp(v1, float4(-65504.0f), float4(65504.0f)));
+        *reinterpret_cast<device half4 *>(po + 32u) =
+            half4(clamp(v2, float4(-65504.0f), float4(65504.0f)));
+        *reinterpret_cast<device half4 *>(po + 48u) =
+            half4(clamp(v3, float4(-65504.0f), float4(65504.0f)));
+      } else {
+        device float *po = reinterpret_cast<device float *>(partial_output) +
+                           rec0 * 256ul + d_offset + uint(sn);
+        *reinterpret_cast<device float4 *>(po + 0u) = v0;
+        *reinterpret_cast<device float4 *>(po + 16u) = v1;
+        *reinterpret_cast<device float4 *>(po + 32u) = v2;
+        *reinterpret_cast<device float4 *>(po + 48u) = v3;
+      }
+    }
+    if (qv1) {
+      const ulong rec1 =
+          (ulong(tok1) * ulong(p.query_heads) + ulong(qh)) *
+              ulong(split_count) +
+          ulong(split);
+      const float4 v0 = float4(O0[4], O0[5], O0[6], O0[7]) * rcp1;
+      const float4 v1 = float4(O1[4], O1[5], O1[6], O1[7]) * rcp1;
+      const float4 v2 = float4(O2[4], O2[5], O2[6], O2[7]) * rcp1;
+      const float4 v3 = float4(O3[4], O3[5], O3[6], O3[7]) * rcp1;
+      if constexpr (KV_MODE == 2u) {
+        device half *po = partial_output + rec1 * 256ul + d_offset + uint(sn);
+        *reinterpret_cast<device half4 *>(po + 0u) =
+            half4(clamp(v0, float4(-65504.0f), float4(65504.0f)));
+        *reinterpret_cast<device half4 *>(po + 16u) =
+            half4(clamp(v1, float4(-65504.0f), float4(65504.0f)));
+        *reinterpret_cast<device half4 *>(po + 32u) =
+            half4(clamp(v2, float4(-65504.0f), float4(65504.0f)));
+        *reinterpret_cast<device half4 *>(po + 48u) =
+            half4(clamp(v3, float4(-65504.0f), float4(65504.0f)));
+      } else {
+        device float *po = reinterpret_cast<device float *>(partial_output) +
+                           rec1 * 256ul + d_offset + uint(sn);
+        *reinterpret_cast<device float4 *>(po + 0u) = v0;
+        *reinterpret_cast<device float4 *>(po + 16u) = v1;
+        *reinterpret_cast<device float4 *>(po + 32u) = v2;
+        *reinterpret_cast<device float4 *>(po + 48u) = v3;
+      }
+    }
+    return;
+  }
+
   const bool has_gate = (p.gate_token_stride != 0u && p.gate_head_stride != 0u);
   if (qv0) {
     device bfloat *op =
@@ -3700,129 +3369,6 @@ static inline void qsa_g4_gqa12_fill_blk_meta(
 
 template <uint KV_MODE>
 SAGE2_ALWAYS_INLINE
-static inline void sparse_attention_prefill_g4_gqa12_apple9_fallback(
-    device const bfloat *q, device const bfloat *gate, device const uchar *kc,
-    device const uchar *vc, device bfloat *out, device const uint *pages,
-    device const uint *union_packed, device const uint *union_count,
-    constant PagedAttentionParams &p, uint tid, uint lane, uint sg, uint grp,
-    uint t_base, uint kvh, uint g_valid) {
-  const uint uc_raw = union_count[grp];
-  const bool is_dense = ((uc_raw & 0x80000000u) != 0u);
-  const uint num_blocks = uc_raw & 0x7FFFFFFFu;
-  const ulong page_bytes =
-      (KV_MODE == 2u)
-          ? sage2::affine4_page_byte_stride(p.page_tokens, p.key_value_heads, 256u)
-          : ulong(p.page_tokens) * ulong(p.key_value_heads) * 512ul;
-  const ulong all_codes_bytes =
-      ulong(p.key_value_heads) * ulong(p.page_tokens) * 128ul;
-  const bool has_gate = (p.gate_token_stride != 0u && p.gate_head_stride != 0u);
-  for (uint r = 0u; r < g_valid; ++r) {
-    const uint tok = t_base + r;
-    const uint head = kvh * 12u + sg;
-    const uint end_r = p.cache_start + tok + 1u;
-    const uint r_bit = 1u << r;
-    device const bfloat4 *q4 = reinterpret_cast<device const bfloat4 *>(
-        q + ulong(tok) * ulong(p.query_token_stride) +
-        ulong(head) * ulong(p.query_head_stride));
-    const float4 qv0 = float4(q4[lane]);
-    const float4 qv1 = float4(q4[32u + lane]);
-    float m_run = sage2::kNegInf;
-    float l_run = 0.0f;
-    float4 o0(0.0f), o1(0.0f);
-    for (uint bi = 0u; bi < num_blocks; ++bi) {
-      uint blk_id, m4;
-      if (is_dense) {
-        blk_id = bi;
-        m4 = 0xFu;
-      } else {
-        const uint pk =
-            union_packed[ulong(grp) * ulong(kQsaUnionG4Stride) + ulong(bi)];
-        blk_id = pk >> 4u;
-        m4 = pk & 0xFu;
-      }
-      if ((m4 & r_bit) == 0u) continue;
-      const uint at0 = blk_id << 2u;
-      if (at0 >= end_r) continue;
-      const uint lpage = at0 / p.page_tokens;
-      const uint phys = pages[lpage];
-      if (phys == 0xFFFFFFFFu) continue;
-      const uint within0 = at0 - lpage * p.page_tokens;
-      const uint sub_lim = min(4u, end_r - at0);
-      for (uint sub = 0u; sub < sub_lim; ++sub) {
-        const uint row = within0 + sub;
-        float4 kv0, kv1, vv0, vv1;
-        if constexpr (KV_MODE == 2u) {
-          device const uchar *kp = kc + ulong(phys) * page_bytes;
-          device const uchar *vp = vc + ulong(phys) * page_bytes;
-          device const KvAffine4VecMeta *km =
-              reinterpret_cast<device const KvAffine4VecMeta *>(kp + all_codes_bytes) +
-              ulong(kvh) * p.page_tokens;
-          device const KvAffine4VecMeta *vm =
-              reinterpret_cast<device const KvAffine4VecMeta *>(vp + all_codes_bytes) +
-              ulong(kvh) * p.page_tokens;
-          const ulong kbase = ulong(kvh) * ulong(p.page_tokens) * 128ul;
-          const ushort kpk0 = reinterpret_cast<device const ushort *>(kp + kbase)[row * 32u + lane];
-          const ushort kpk1 = reinterpret_cast<device const ushort *>(
-              kp + kbase + ulong(p.page_tokens) * 64ul)[row * 32u + lane];
-          kv0 = fma(float4(float(kpk0 & 15u), float((kpk0 >> 4u) & 15u),
-                           float((kpk0 >> 8u) & 15u), float(kpk0 >> 12u)),
-                    float4(float(km[row].scale[0])), float4(float(km[row].zero[0])));
-          kv1 = fma(float4(float(kpk1 & 15u), float((kpk1 >> 4u) & 15u),
-                           float((kpk1 >> 8u) & 15u), float(kpk1 >> 12u)),
-                    float4(float(km[row].scale[1])), float4(float(km[row].zero[1])));
-          const ushort vpk0 = reinterpret_cast<device const ushort *>(vp + kbase)[row * 32u + lane];
-          const ushort vpk1 = reinterpret_cast<device const ushort *>(
-              vp + kbase + ulong(p.page_tokens) * 64ul)[row * 32u + lane];
-          vv0 = fma(float4(float(vpk0 & 15u), float((vpk0 >> 4u) & 15u),
-                           float((vpk0 >> 8u) & 15u), float(vpk0 >> 12u)),
-                    float4(float(vm[row].scale[0])), float4(float(vm[row].zero[0])));
-          vv1 = fma(float4(float(vpk1 & 15u), float((vpk1 >> 4u) & 15u),
-                           float((vpk1 >> 8u) & 15u), float(vpk1 >> 12u)),
-                    float4(float(vm[row].scale[1])), float4(float(vm[row].zero[1])));
-        } else {
-          const ulong off =
-              (ulong(phys) * ulong(p.page_tokens) + ulong(row)) *
-                  ulong(p.key_value_heads) * 256ul +
-              ulong(kvh) * 256ul;
-          device const bfloat4 *kb = reinterpret_cast<device const bfloat4 *>(
-              reinterpret_cast<device const bfloat *>(kc) + off);
-          device const bfloat4 *vb = reinterpret_cast<device const bfloat4 *>(
-              reinterpret_cast<device const bfloat *>(vc) + off);
-          kv0 = float4(kb[lane]);
-          kv1 = float4(kb[32u + lane]);
-          vv0 = float4(vb[lane]);
-          vv1 = float4(vb[32u + lane]);
-        }
-        const float sc = simd_sum(dot(qv0, kv0) + dot(qv1, kv1)) * 0.0625f;
-        const float nm = max(m_run, sc);
-        const float alpha = (m_run <= sage2::kNegInfHalf) ? 0.0f : exp(m_run - nm);
-        const float pv = exp(sc - nm);
-        m_run = nm;
-        l_run = fma(l_run, alpha, pv);
-        o0 = fma(o0, float4(alpha), vv0 * pv);
-        o1 = fma(o1, float4(alpha), vv1 * pv);
-      }
-    }
-    const float inv_l = (l_run > 0.0f) ? (1.0f / l_run) : 0.0f;
-    float4 r0 = o0 * inv_l;
-    float4 r1 = o1 * inv_l;
-    if (has_gate) {
-      device const bfloat4 *g4 = reinterpret_cast<device const bfloat4 *>(
-          gate + ulong(tok) * ulong(p.gate_token_stride) +
-          ulong(head) * ulong(p.gate_head_stride));
-      r0 /= (float4(1.0f) + precise::exp(-float4(g4[lane])));
-      r1 /= (float4(1.0f) + precise::exp(-float4(g4[32u + lane])));
-    }
-    device bfloat4 *dst4 = reinterpret_cast<device bfloat4 *>(
-        out + (ulong(tok) * ulong(p.query_heads) + ulong(head)) * 256ul);
-    dst4[lane] = bfloat4(r0);
-    dst4[32u + lane] = bfloat4(r1);
-  }
-  (void)tid;
-}
-
-template <uint KV_MODE>
-SAGE2_ALWAYS_INLINE
 static inline void sparse_attention_prefill_g4_gqa12_nax_hd256_impl(
     device const bfloat *q, device const bfloat *gate, device const uchar *kc,
     device const uchar *vc, device bfloat *out, device const uint *pages,
@@ -3851,12 +3397,6 @@ static inline void sparse_attention_prefill_g4_gqa12_nax_hd256_impl(
   const uint kvh = base_id - grp_rev * p.key_value_heads;
   const uint g_valid = min(4u, p.tokens - t_base);
 
-  if (!sage2::sage2_has_apple10_nax_layout()) {
-    sparse_attention_prefill_g4_gqa12_apple9_fallback<KV_MODE>(
-        q, gate, kc, vc, out, pages, union_packed, union_count, p, tid, lane,
-        sg, grp, t_base, kvh, g_valid);
-    return;
-  }
 
   const uint uc_raw = union_count[grp];
   const bool is_dense = ((uc_raw & 0x80000000u) != 0u);
@@ -4484,6 +4024,319 @@ kernel void qwen4_index_scores_nax(
   }
 }
 
+// ============================================================================
+// Stage 2A (WI-P2a): BM=64 x BN=32 x K=128 Zero-Q-SRAM NAX Block Indexer
+//   - Only 32 pooled keys (8,192 B) live in TG SRAM; 4 SGs stream 4 Q rows each
+//     directly from device memory -> 4x less pooled DRAM traffic vs BM=16.
+//   - Apple10 fast path reduces 4 heads via simd_shuffle_xor in registers
+//     (zero TG SRAM writes, zero barriers inside the 4-part loop).
+// ============================================================================
+template <bool Bf16>
+__attribute__((always_inline)) inline void qwen4_index_scores_bm64_nax_impl(
+    device const bfloat *query,
+    device const bfloat *pooled,
+    device float *scores,
+    device const uint *pages,
+    constant QsaIndexScoresNaxParams &p,
+    threadgroup qsa_rtb::QsaIndexScoresBm64Tg &tg_mem,
+    uint tid,
+    uint lane,
+    uint sg,
+    uint3 tg,
+    uint3 tpg) {
+  const uint max_blocks_clean = p.max_blocks & 0x7FFFFFFFu;
+  if (p.rows == 0u || p.nh != 4u || p.d != 128u || p.ratio == 0u ||
+      max_blocks_clean == 0u) {
+    return;
+  }
+
+  const uint t0 = tg.y * 64u;
+  if (t0 >= p.rows) {
+    return;
+  }
+  const uint valid_m = min(64u, p.rows - t0);
+  const uint t_max = t0 + valid_m - 1u;
+  const uint count_max = min(
+      max_blocks_clean,
+      uint((ulong(p.start) + ulong(t_max) + 1ul) / ulong(p.ratio)));
+  if (count_max <= p.topk) {
+    return;
+  }
+
+  const uint total_steps = (count_max + 31u) >> 5u;
+  const uint per = (total_steps + tpg.x - 1u) / tpg.x;
+  const uint s0 = min(total_steps, tg.x * per);
+  const uint s1 = min(total_steps, s0 + per);
+  if (s0 >= s1) {
+    return;
+  }
+
+  const float sqrt_d = precise::sqrt(float(p.d));
+  const bool row_aligned4 = ((max_blocks_clean & 3u) == 0u);
+  const bool mask_evicted = ((p.flags & 1u) != 0u) && (p.page_tokens > 0u);
+
+  constexpr auto desc = matmul2d_descriptor(
+      16, 32, 128, false, true, false, matmul2d_descriptor::mode::multiply);
+  matmul2d<desc, execution_simdgroup> op;
+
+  const uint h_slot = (uint(lane) >> 1u) & 3u;
+  const uint r_base_sg = uint(lane) >> 4u;
+  const uint sn = (((uint(lane) >> 2u) & 2u) | (uint(lane) & 1u)) << 2u;
+
+  SAGE2_NOUNROLL
+  for (uint s = s0; s < s1; ++s) {
+    const uint block0 = s * 32u;
+
+    // 1. Cooperative load of 32 pooled keys x 128 bf16 (512 uint4s / 128 thr = 4).
+    SAGE2_UNROLL
+    for (uint i = 0u; i < 4u; ++i) {
+      const uint chunk = i * 128u + tid;
+      const uint b_loc = chunk >> 4u;
+      const uint c_off = chunk & 15u;
+      const uint blk = block0 + b_loc;
+      uint4 val = uint4(0u);
+      if (blk < count_max) {
+        val = reinterpret_cast<device const uint4 *>(
+            pooled + ulong(blk) * 128ul)[c_off];
+      }
+      reinterpret_cast<threadgroup uint4 *>(tg_mem.k)[chunk] = val;
+    }
+
+    // 2. Register-resident 32-bit evicted mask (0 B TG SRAM, 0 barriers).
+    uint evicted_mask = 0u;
+    if (mask_evicted) {
+      const uint blk = block0 + uint(lane);
+      bool ev = false;
+      if (blk < count_max) {
+        const uint lpage =
+            uint((ulong(blk) * ulong(p.ratio)) / ulong(p.page_tokens));
+        ev = (pages[lpage] == 0xFFFFFFFFu);
+      }
+      evicted_mask = uint(static_cast<simd_vote::vote_t>(simd_ballot(ev)));
+    }
+
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    tensor<threadgroup bfloat, dextents<int32_t, 2>, tensor_inline> tK(
+        tg_mem.k, dextents<int32_t, 2>(128, 32));
+
+    // 3. 4 parts x 4 SGs x 4 Q rows = 64 query rows per TG against staged tK.
+    SAGE2_NOUNROLL
+    for (uint part = 0u; part < 4u; ++part) {
+      const uint sg_t0 = t0 + part * 16u + sg * 4u;
+      const uint sg_valid = (sg_t0 < p.rows) ? min(4u, p.rows - sg_t0) : 0u;
+      const uint sg_count_max =
+          (sg_valid > 0u)
+              ? min(max_blocks_clean,
+                    uint((ulong(p.start) + ulong(sg_t0 + sg_valid - 1u) + 1ul) /
+                         ulong(p.ratio)))
+              : 0u;
+      const bool sg_active =
+          (sg_valid > 0u) && (sg_count_max > p.topk) && (block0 < sg_count_max);
+
+        if (sg_active) {
+          if (sg_valid == 4u) {
+            tensor<device bfloat, dextents<int32_t, 2>, tensor_inline> tQ_sg(
+                const_cast<device bfloat *>(query + ulong(sg_t0) * 512ul),
+                dextents<int32_t, 2>(128, 16));
+            auto ct_d = op.template get_destination_cooperative_tensor<
+                decltype(tQ_sg), decltype(tK), float>();
+            op.run(tQ_sg, tK, ct_d);
+
+            float4 lo0 = max(float4(ct_d[0], ct_d[1], ct_d[2], ct_d[3]),
+                             float4(0.0f));
+            float4 lo1 = max(float4(ct_d[4], ct_d[5], ct_d[6], ct_d[7]),
+                             float4(0.0f));
+            float4 hi0 = max(float4(ct_d[8], ct_d[9], ct_d[10], ct_d[11]),
+                             float4(0.0f));
+            float4 hi1 = max(float4(ct_d[12], ct_d[13], ct_d[14], ct_d[15]),
+                             float4(0.0f));
+
+            lo0 += simd_shuffle_xor(lo0, ushort(2));
+            lo0 += simd_shuffle_xor(lo0, ushort(4));
+            lo1 += simd_shuffle_xor(lo1, ushort(2));
+            lo1 += simd_shuffle_xor(lo1, ushort(4));
+            hi0 += simd_shuffle_xor(hi0, ushort(2));
+            hi0 += simd_shuffle_xor(hi0, ushort(4));
+            hi1 += simd_shuffle_xor(hi1, ushort(2));
+            hi1 += simd_shuffle_xor(hi1, ushort(4));
+
+            uint w_r;
+            uint w_col;
+            float4 val;
+            if (h_slot == 0u) {
+              w_r = r_base_sg;
+              w_col = sn;
+              val = lo0;
+            } else if (h_slot == 1u) {
+              w_r = r_base_sg + 2u;
+              w_col = sn;
+              val = lo1;
+            } else if (h_slot == 2u) {
+              w_r = r_base_sg;
+              w_col = sn + 16u;
+              val = hi0;
+            } else {
+              w_r = r_base_sg + 2u;
+              w_col = sn + 16u;
+              val = hi1;
+            }
+
+            const uint t_glob = sg_t0 + w_r;
+            const uint count_t = min(
+                max_blocks_clean,
+                uint((ulong(p.start) + ulong(t_glob) + 1ul) / ulong(p.ratio)));
+            const uint b_col = block0 + w_col;
+            if (count_t > p.topk && b_col < count_t) {
+              val = precise::divide(val, float4(sqrt_d));
+              uint4 bits = as_type<uint4>(val);
+              if (Bf16) {
+                const uint4 rne = select(bits + ((bits >> 16u) & 1u) + 0x7FFFu,
+                                         bits, bits >= uint4(0x7F7F8000u));
+                ushort4 out16 =
+                    ushort4(ushort(rne.x >> 16u), ushort(rne.y >> 16u),
+                            ushort(rne.z >> 16u), ushort(rne.w >> 16u));
+                if (mask_evicted) {
+                  const uint ev4 = (evicted_mask >> w_col) & 0xFu;
+                  if (ev4 & 1u) out16.x = 0xFF80u;
+                  if (ev4 & 2u) out16.y = 0xFF80u;
+                  if (ev4 & 4u) out16.z = 0xFF80u;
+                  if (ev4 & 8u) out16.w = 0xFF80u;
+                }
+                device ushort *out_s =
+                    reinterpret_cast<device ushort *>(scores) +
+                    ulong(t_glob) * ulong(max_blocks_clean) + ulong(b_col);
+                if (row_aligned4 &&
+                    ((reinterpret_cast<ulong>(out_s) & 7ul) == 0ul) &&
+                    (b_col + 4u <= count_t)) {
+                  *reinterpret_cast<device ushort4 *>(out_s) = out16;
+                } else {
+                  if (b_col + 0u < count_t) out_s[0] = out16.x;
+                  if (b_col + 1u < count_t) out_s[1] = out16.y;
+                  if (b_col + 2u < count_t) out_s[2] = out16.z;
+                  if (b_col + 3u < count_t) out_s[3] = out16.w;
+                }
+              } else {
+                if (mask_evicted) {
+                  const uint ev4 = (evicted_mask >> w_col) & 0xFu;
+                  if (ev4 & 1u) bits.x = 0xFF800000u;
+                  if (ev4 & 2u) bits.y = 0xFF800000u;
+                  if (ev4 & 4u) bits.z = 0xFF800000u;
+                  if (ev4 & 8u) bits.w = 0xFF800000u;
+                }
+                device uint *out_u = reinterpret_cast<device uint *>(
+                    scores + ulong(t_glob) * ulong(max_blocks_clean) +
+                    ulong(b_col));
+                if (row_aligned4 &&
+                    ((reinterpret_cast<ulong>(out_u) & 15ul) == 0ul) &&
+                    (b_col + 4u <= count_t)) {
+                  *reinterpret_cast<device uint4 *>(out_u) = bits;
+                } else {
+                  if (b_col + 0u < count_t) out_u[0] = bits.x;
+                  if (b_col + 1u < count_t) out_u[1] = bits.y;
+                  if (b_col + 2u < count_t) out_u[2] = bits.z;
+                  if (b_col + 3u < count_t) out_u[3] = bits.w;
+                }
+              }
+            }
+          } else {
+            // Bounds-checked ragged tail for final 1..3 rows (p.rows % 4 != 0).
+            const uint b_loc = uint(lane);
+            const uint blk = block0 + b_loc;
+            const bool is_ev =
+                mask_evicted && ((evicted_mask & (1u << b_loc)) != 0u);
+            threadgroup const bfloat4 *k_ptr =
+                reinterpret_cast<threadgroup const bfloat4 *>(
+                    tg_mem.k + b_loc * 128u);
+            for (uint r_loc = 0u; r_loc < sg_valid; ++r_loc) {
+              const uint t_glob = sg_t0 + r_loc;
+              const uint count_t = min(
+                  max_blocks_clean,
+                  uint((ulong(p.start) + ulong(t_glob) + 1ul) / ulong(p.ratio)));
+              if (count_t > p.topk && blk < count_t) {
+                uint bits;
+                if (is_ev) {
+                  bits = 0xFF800000u;
+                } else {
+                  float sum = 0.0f;
+                  for (uint h = 0u; h < 4u; ++h) {
+                    device const bfloat4 *q_ptr =
+                        reinterpret_cast<device const bfloat4 *>(
+                            query + (ulong(t_glob) * 4ul + ulong(h)) * 128ul);
+                    float dot = 0.0f;
+                    for (uint c = 0u; c < 32u; ++c) {
+                      const float4 qv = float4(q_ptr[c]);
+                      const float4 kv = float4(k_ptr[c]);
+                      dot = fma(qv.x, kv.x, dot);
+                      dot = fma(qv.y, kv.y, dot);
+                      dot = fma(qv.z, kv.z, dot);
+                      dot = fma(qv.w, kv.w, dot);
+                    }
+                    sum += max(dot, 0.0f);
+                  }
+                  bits = as_type<uint>(precise::divide(sum, sqrt_d));
+                }
+                if (Bf16) {
+                  const uint rne =
+                      (bits >= 0x7F7F8000u)
+                          ? bits
+                          : (bits + ((bits >> 16u) & 1u) + 0x7FFFu);
+                  const ushort s16 = is_ev ? ushort(0xFF80u) : ushort(rne >> 16u);
+                  reinterpret_cast<device ushort *>(
+                      scores)[ulong(t_glob) * ulong(max_blocks_clean) + blk] =
+                      s16;
+                } else {
+                  reinterpret_cast<device uint *>(
+                      scores + ulong(t_glob) * ulong(max_blocks_clean))[blk] =
+                      bits;
+                }
+              }
+            }
+          }
+        }
+      
+    }
+
+    if (s + 1u < s1) {
+      threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+  }
+}
+
+[[max_total_threads_per_threadgroup(128)]]
+kernel void qwen4_index_scores_bm64_nax(
+    device const bfloat *query [[buffer(0)]],
+    device const bfloat *pooled [[buffer(1)]],
+    device float *scores [[buffer(2)]],
+    device const uint *pages [[buffer(3)]],
+    constant QsaIndexScoresNaxParams &p [[buffer(4)]],
+    uint tid [[thread_index_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]],
+    uint sg [[simdgroup_index_in_threadgroup]],
+    uint3 tg [[threadgroup_position_in_grid]],
+    uint3 tpg [[threadgroups_per_grid]]) {
+  threadgroup qsa_rtb::QsaIndexScoresBm64Tg tg_mem;
+  qwen4_index_scores_bm64_nax_impl<false>(query, pooled, scores, pages, p,
+                                          tg_mem, tid, lane, sg, tg, tpg);
+}
+
+[[max_total_threads_per_threadgroup(128)]]
+kernel void qwen4_index_scores_bm64_nax_bf16(
+    device const bfloat *query [[buffer(0)]],
+    device const bfloat *pooled [[buffer(1)]],
+    device float *scores [[buffer(2)]],
+    device const uint *pages [[buffer(3)]],
+    constant QsaIndexScoresNaxParams &p [[buffer(4)]],
+    uint tid [[thread_index_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]],
+    uint sg [[simdgroup_index_in_threadgroup]],
+    uint3 tg [[threadgroup_position_in_grid]],
+    uint3 tpg [[threadgroups_per_grid]]) {
+  threadgroup qsa_rtb::QsaIndexScoresBm64Tg tg_mem;
+  qwen4_index_scores_bm64_nax_impl<true>(query, pooled, scores, pages, p,
+                                         tg_mem, tid, lane, sg, tg, tpg);
+}
+
 [[max_total_threads_per_threadgroup(128)]]
 kernel void qwen4_sparse_attention_prefill_nax_affine4_planar_hd256(
     device const bfloat *q [[buffer(0)]],
@@ -4765,6 +4618,56 @@ kernel void qwen4_sparse_attention_prefill_g4_nax_bf16_hd256(
   qsa_rtb::sparse_attention_prefill_g4_nax_hd256_impl<0u>(
       q, gate, kc, vc, out, pages, union_packed, union_count, p, qsa, tg, tid,
       lane, sg, g);
+}
+
+// ============================================================================
+// [MODEL:Qwen4-35B-A3B] Stage 3B (WI-P3b): G=4 Split-KV Entry Points
+//   qsa.flags = (min_entries << 16) | split_count
+// ============================================================================
+[[max_total_threads_per_threadgroup(256)]]
+kernel void qwen4_sparse_attention_prefill_g4_nax_split_partial_affine4_planar_hd256(
+    device const bfloat *q [[buffer(0)]],
+    device const uchar *kc [[buffer(1)]],
+    device const uchar *vc [[buffer(2)]],
+    device float *partial_max [[buffer(3)]],
+    device float *partial_sum [[buffer(4)]],
+    device half *partial_output [[buffer(5)]],
+    device const uint *pages [[buffer(6)]],
+    device const uint *union_packed [[buffer(7)]],
+    device const uint *union_count [[buffer(8)]],
+    constant PagedAttentionParams &p [[buffer(9)]],
+    constant QsaPrefillNaxParams &qsa [[buffer(10)]],
+    uint tid [[thread_index_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]],
+    uint sg [[simdgroup_index_in_threadgroup]],
+    uint3 g [[threadgroup_position_in_grid]]) {
+  threadgroup qsa_rtb::QsaPrefillG4NaxTg<2u> tg;
+  qsa_rtb::sparse_attention_prefill_g4_nax_hd256_impl<2u, true>(
+      q, nullptr, kc, vc, nullptr, pages, union_packed, union_count, p, qsa, tg,
+      tid, lane, sg, g, partial_max, partial_sum, partial_output);
+}
+
+[[max_total_threads_per_threadgroup(256)]]
+kernel void qwen4_sparse_attention_prefill_g4_nax_split_partial_bf16_hd256(
+    device const bfloat *q [[buffer(0)]],
+    device const uchar *kc [[buffer(1)]],
+    device const uchar *vc [[buffer(2)]],
+    device float *partial_max [[buffer(3)]],
+    device float *partial_sum [[buffer(4)]],
+    device half *partial_output [[buffer(5)]],
+    device const uint *pages [[buffer(6)]],
+    device const uint *union_packed [[buffer(7)]],
+    device const uint *union_count [[buffer(8)]],
+    constant PagedAttentionParams &p [[buffer(9)]],
+    constant QsaPrefillNaxParams &qsa [[buffer(10)]],
+    uint tid [[thread_index_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]],
+    uint sg [[simdgroup_index_in_threadgroup]],
+    uint3 g [[threadgroup_position_in_grid]]) {
+  threadgroup qsa_rtb::QsaPrefillG4NaxTg<0u> tg;
+  qsa_rtb::sparse_attention_prefill_g4_nax_hd256_impl<0u, true>(
+      q, nullptr, kc, vc, nullptr, pages, union_packed, union_count, p, qsa, tg,
+      tid, lane, sg, g, partial_max, partial_sum, partial_output);
 }
 
 // ============================================================================

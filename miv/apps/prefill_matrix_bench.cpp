@@ -652,6 +652,7 @@ struct LoadedModel {
   std::string artifact_digest;
   SamplingContract contract = SamplingContract::PositionCoupledV1;
   std::optional<MaterializedModel> weights;
+  std::optional<MaterializedModel> engram_weights;
   std::optional<QwenLayerCatalog> layers;
   // Declared LAST so it is destroyed FIRST while context/weights/layers live.
   std::unique_ptr<QwenForward> forward;
@@ -679,8 +680,46 @@ std::unique_ptr<LoadedModel> load_forward_model(const CliOptions &o,
                                   .ple_residency = o.ple_residency});
   loaded->weights.emplace(
       materialize_model(artifact, std::move(mat_plan), *loaded->context));
-  loaded->layers.emplace(
-      build_qwen_layer_catalog(artifact, loaded->config, max_context, 64));
+  std::optional<ArtifactModel> engram_art;
+  if (loaded->config.is_qwen4_exp && !loaded->config.ple_layer_ids.empty()) {
+    const bool has_embedded_ple = std::any_of(
+        artifact.objects().begin(), artifact.objects().end(),
+        [](const ArtifactObject &obj) {
+          return classify_model_component(obj.name) == ModelComponent::ple_ngram;
+        });
+    if (!has_embedded_ple) {
+      std::error_code ec;
+      const std::array<std::filesystem::path, 2> dirs{
+          loaded->artifact_path.parent_path(), o.model_dir};
+      for (const auto &dir : dirs) {
+        if (dir.empty()) {
+          continue;
+        }
+        for (const char *ename : {"engram.miv", "engram.omlxm5"}) {
+          const auto cand = dir / ename;
+          if (std::filesystem::is_regular_file(cand, ec)) {
+            engram_art.emplace(ArtifactModel::open(cand, false));
+            break;
+          }
+        }
+        if (engram_art.has_value()) {
+          break;
+        }
+      }
+      if (engram_art.has_value() && o.ple_residency != "mmap") {
+        engram_art->verify_payload();
+        auto eplan = plan_model_materialization(
+            *engram_art, *loaded->context,
+            {.components = {ModelComponent::ple_ngram},
+             .require_verified_payload = true});
+        loaded->engram_weights.emplace(
+            materialize_model(*engram_art, std::move(eplan), *loaded->context));
+      }
+    }
+  }
+  loaded->layers.emplace(build_qwen_layer_catalog(
+      artifact, loaded->config, max_context, 64,
+      engram_art.has_value() ? &*engram_art : nullptr));
 
   loaded->contract = parse_sampling_contract(o.sampling_contract);
   const bool coupled = loaded->contract == SamplingContract::PositionCoupledV1;
@@ -689,12 +728,7 @@ std::unique_ptr<LoadedModel> load_forward_model(const CliOptions &o,
   const auto attn_policy =
       coupled ? AttentionNumericPolicy::RowExactV1 : AttentionNumericPolicy::Legacy;
   const auto &cap = loaded->context->capabilities();
-  const bool apple9_or_newer = cap.profile.probe.apple_gpu_family >= 9;
-  const bool apple10_nax =
-      (cap.device_name.starts_with("Apple M5") ||
-       cap.profile.probe.apple_gpu_family >= 10) &&
-      cap.profile.probe.runtime_os_major >= 27 &&
-      cap.profile.probe.metal4_compiler && cap.profile.probe.tensor_api;
+  const bool apple10_nax = cap.device.nax_available;
   const bool affine4_kv = (o.kv_dtype == "affine4_g128");
   const bool flash_nax_eligible =
       loaded->config.hidden_size >= 1024 &&
@@ -726,10 +760,10 @@ std::unique_ptr<LoadedModel> load_forward_model(const CliOptions &o,
   loaded->forward = std::make_unique<QwenForward>(
       *loaded->context, *loaded->weights, *loaded->layers, loaded->config,
       max_context, loaded->metallib_dir, o.capture_layers, false, false,
-      cap.device_name == "Apple M4", std::nullopt, apple9_or_newer, false,
+      std::nullopt, cap.device.is_apple10_or_newer, false,
       std::nullopt, lin_policy, loaded->contract, attn_policy, false,
       o.kv_dtype, nullptr, enable_flash_nax_prefill, 0U, nullptr, nullptr,
-      pf_opts);
+      pf_opts, loaded->engram_weights ? &*loaded->engram_weights : nullptr);
 
   loaded->load_wall_s =
       std::chrono::duration<double>(std::chrono::steady_clock::now() - t0)
@@ -791,7 +825,9 @@ int run_ppl(const CliOptions &o) {
   auto loaded = load_forward_model(o, effective_ctx);
   const std::uint32_t ws_rows = loaded->forward->memory_plan().workspace_rows;
   const std::uint32_t chunk_cap =
-      std::clamp<std::uint32_t>(o.chunk_size, 16U, ws_rows);
+      (o.chunk_size == 1U)
+          ? 1U
+          : std::clamp<std::uint32_t>(o.chunk_size, 16U, ws_rows);
   const std::size_t vocab_size = loaded->forward->vocabulary_size();
 
   std::uint64_t peak_phys = current_phys_footprint_bytes();

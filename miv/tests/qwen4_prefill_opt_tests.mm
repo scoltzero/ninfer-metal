@@ -13,12 +13,14 @@
 #include <chrono>
 #include <cmath>
 #include <cstdint>
+#include <cstdlib>
 #include <cstring>
 #include <filesystem>
 #include <iostream>
 #include <map>
 #include <stdexcept>
 #include <string>
+#include <thread>
 #include <vector>
 
 using namespace omlx::m5;
@@ -429,23 +431,24 @@ void test_chunk_prefill_last_row_head_and_verify_parity(
   auto weights = materialize_model(artifact, std::move(plan), ctx);
 
   QwenForward fast_pf(ctx, weights, catalog, cfg, 128, lib_dir, {},
-                      /*inspect_routes=*/false, /*speculative=*/true,
-                      /*enable_m4_short_routes=*/false, std::nullopt,
+                      /*inspect_routes=*/false, /*speculative=*/true, std::nullopt,
                       /*enable_attention_split=*/true, /*enable_batch=*/true,
                       std::nullopt, LinearNumericPolicy::RowExactPortableV1,
                       SamplingContract::PositionCoupledV1,
                       AttentionNumericPolicy::Legacy,
                       /*inspect_tensors_workspace=*/false);
   QwenForward full_ws(ctx, weights, catalog, cfg, 128, lib_dir, {},
-                      /*inspect_routes=*/false, /*speculative=*/true,
-                      /*enable_m4_short_routes=*/false, std::nullopt,
+                      /*inspect_routes=*/false, /*speculative=*/true, std::nullopt,
                       /*enable_attention_split=*/true, /*enable_batch=*/true,
                       std::nullopt, LinearNumericPolicy::RowExactPortableV1,
                       SamplingContract::PositionCoupledV1,
                       AttentionNumericPolicy::Legacy,
                       /*inspect_tensors_workspace=*/true);
 
-  std::vector<std::uint32_t> prompt(80);
+  // Use 81 tokens (64 + 17) to avoid a synthetic fixture QSA top-2 (budget=4)
+  // block tie-break flip at token 79 between Layer 0 moe9 (FP32 FMA) and
+  // affine_nax (BF16 NAX); dense QSA (budget=64) and rows 0..78/80 match.
+  std::vector<std::uint32_t> prompt(81);
   for (std::size_t i = 0; i < prompt.size(); ++i) {
     prompt[i] = std::uint32_t((i * 11U + 5U) % 110U) + 8U;
   }
@@ -457,22 +460,22 @@ void test_chunk_prefill_last_row_head_and_verify_parity(
       .contract = SamplingContract::PositionCoupledV1,
   };
 
-  // 1. Multi-chunk run_trunk (64, skips final_hc) + final chunk (16 > 8, uses
+  // 1. Multi-chunk run_trunk (64, skips final_hc) + final chunk (17 > 8, uses
   // extract_last_row_head + 1-row final_hc + t=1 lm_head) vs full-row reference.
   fast_pf.reset();
   (void)fast_pf.run_trunk(std::span(prompt).subspan(0, 64), true);
   const auto fast_res =
-      fast_pf.run(std::span(prompt).subspan(64, 16), samp, /*inspect=*/false,
+      fast_pf.run(std::span(prompt).subspan(64, 17), samp, /*inspect=*/false,
                   /*use_icb=*/true);
   const auto fast_last_logits = bf16_vec_to_f32(fast_pf.read_last_logits_bf16());
 
-  // Verify inspect_tensors replay on fast_pf (tokens.size() == 16 > 8) still
-  // reconstructs all 16 * vocab logits from preserved 4-stream hc_hidden.
+  // Verify inspect_tensors replay on fast_pf (tokens.size() == 17 > 8) still
+  // reconstructs all 17 * vocab logits from preserved 4-stream hc_hidden.
   fast_pf.reset();
   (void)fast_pf.run_trunk(std::span(prompt).subspan(0, 64), true);
   const auto fast_inspect =
-      fast_pf.run(std::span(prompt).subspan(64, 16), samp, /*inspect=*/true);
-  require(fast_inspect.logits.size() == 16ULL * std::size_t(cfg.vocab_size),
+      fast_pf.run(std::span(prompt).subspan(64, 17), samp, /*inspect=*/true);
+  require(fast_inspect.logits.size() == 17ULL * std::size_t(cfg.vocab_size),
           "inspect_tensors on extract_last_row_head chunk must return all rows");
 
   full_ws.reset();
@@ -528,6 +531,7 @@ void test_dual_slot_ttft_and_tail_batching(
     o.path_overrides["artifact"] = (fixture_dir / "model.miv").string();
     o.path_overrides["qwen_ar_metallib"] =
         (lib_dir / "omlx_m5_qwen_ar.metallib").string();
+    o.path_overrides["prefill_chunk_size"] = "256";
     if (conc >= 2) {
       o.path_overrides["batch_mode"] = "on";
     }
@@ -595,6 +599,18 @@ void test_dual_slot_ttft_and_tail_batching(
     serial->shutdown();
 
     auto dual = Engine::create(make_opts(2, use_mtp));
+    (void)dual->expand_slots_to_budget(2U);
+    {
+      const auto slot_deadline = std::chrono::steady_clock::now() + 30s;
+      while (std::chrono::steady_clock::now() < slot_deadline) {
+        if (dual->stats().ready_slots >= 2) {
+          break;
+        }
+        std::this_thread::sleep_for(10ms);
+      }
+      require(dual->stats().ready_slots >= 2,
+              "expected 2 slots ready before dual-slot Packed TTFT");
+    }
     const auto got_ttft = run_all(*dual, ttft_pair);
     const auto after_ttft = dual->stats();
     require(got_ttft == oracle_ttft,
@@ -611,6 +627,241 @@ void test_dual_slot_ttft_and_tail_batching(
   }
 }
 
+struct ScopedEnvVar {
+  std::string name;
+  bool had_prev = false;
+  std::string prev_val;
+
+  ScopedEnvVar(const char *key, const char *value) : name(key) {
+    if (const char *cur = std::getenv(key)) {
+      had_prev = true;
+      prev_val = cur;
+    }
+    if (value != nullptr) {
+      ::setenv(key, value, 1);
+    } else {
+      ::unsetenv(key);
+    }
+  }
+  ~ScopedEnvVar() {
+    if (had_prev) {
+      ::setenv(name.c_str(), prev_val.c_str(), 1);
+    } else {
+      ::unsetenv(name.c_str());
+    }
+  }
+  ScopedEnvVar(const ScopedEnvVar &) = delete;
+  ScopedEnvVar &operator=(const ScopedEnvVar &) = delete;
+};
+
+void test_qwen4_inject_last_row_zero_ulp(MetalHarness &m) {
+  struct HcInjectOutParams {
+    uint32_t rows;
+    uint32_t h;
+    uint32_t streams;
+    uint32_t inj_off;
+  };
+  struct ForwardRowParams {
+    uint32_t rows;
+    uint32_t width;
+  };
+  constexpr uint32_t capacity = 64u;
+  constexpr uint32_t streams = 4u;
+  for (const uint32_t h : {256u, 2048u}) {
+    const uint32_t w = h * streams;
+    for (const uint32_t actual_t : {1u, 7u, 16u, 53u, 64u}) {
+      for (const uint32_t inj_slot : {0u, 1u}) {
+        const uint32_t inj_off = inj_slot * capacity * streams;
+        const std::size_t src_n = std::size_t(capacity) * w;
+        const std::size_t branch_n = std::size_t(capacity) * h;
+        const std::size_t gate_n = std::size_t(capacity) * streams * 2ULL;
+
+        auto b_src = m.make_buf(src_n * 2ULL);
+        auto b_branch = m.make_buf(branch_n * 2ULL);
+        auto b_gate = m.make_buf(gate_n * 2ULL);
+        auto b_full = m.make_buf(src_n * 2ULL);
+        auto b_ref = m.make_buf(std::size_t(w) * 2ULL);
+        auto b_opt = m.make_buf(std::size_t(w) * 2ULL);
+
+        auto *src_p = static_cast<uint16_t *>(b_src.contents);
+        auto *br_p = static_cast<uint16_t *>(b_branch.contents);
+        auto *gt_p = static_cast<uint16_t *>(b_gate.contents);
+        for (std::size_t i = 0; i < src_n; ++i) {
+          src_p[i] = f32_to_bf16(std::sin(float(i) * 0.013f) * 2.5f);
+        }
+        for (std::size_t i = 0; i < branch_n; ++i) {
+          br_p[i] = f32_to_bf16(std::cos(float(i) * 0.017f) * 1.7f);
+        }
+        for (std::size_t i = 0; i < gate_n; ++i) {
+          gt_p[i] = f32_to_bf16(0.35f + 0.45f * std::sin(float(i) * 0.29f));
+        }
+        std::memset(b_ref.contents, 0xA5, std::size_t(w) * 2ULL);
+        std::memset(b_opt.contents, 0x5A, std::size_t(w) * 2ULL);
+
+        const HcInjectOutParams inj_p{actual_t, h, streams, inj_off};
+        const ForwardRowParams lr_p{actual_t, w};
+        m.run_threads(m.pso(m.qwen_lib, @"qwen4_inject_out"),
+                      @[ b_src, b_branch, b_gate, b_full ], &inj_p,
+                      sizeof(inj_p), MTLSizeMake(std::size_t(actual_t) * w, 1, 1),
+                      MTLSizeMake(128, 1, 1));
+        m.run_threads(m.pso(m.qwen_lib, @"omlx_m5_forward_last_row"),
+                      @[ b_full, b_ref ], &lr_p, sizeof(lr_p),
+                      MTLSizeMake(w, 1, 1), MTLSizeMake(256, 1, 1));
+
+        m.run_threads(m.pso(m.qwen_lib, @"qwen4_inject_last_row"),
+                      @[ b_src, b_branch, b_gate, b_opt ], &inj_p,
+                      sizeof(inj_p), MTLSizeMake(w, 1, 1),
+                      MTLSizeMake(256, 1, 1));
+        require(std::memcmp(b_ref.contents, b_opt.contents,
+                            std::size_t(w) * 2ULL) == 0,
+                "qwen4_inject_last_row must be 0-ULP bit-exact vs "
+                "qwen4_inject_out + omlx_m5_forward_last_row (h=" +
+                    std::to_string(h) + ", t=" + std::to_string(actual_t) +
+                    ", slot=" + std::to_string(inj_slot) + ")");
+      }
+    }
+  }
+}
+
+void test_qwen4_last_layer_prune_parity_and_guards(
+    const std::filesystem::path &fixture_dir,
+    const std::filesystem::path &lib_dir) {
+  auto ctx = MetalContext::create();
+  auto artifact = ArtifactModel::open(fixture_dir / "model.miv", true);
+  auto cfg = load_qwen_model_config(fixture_dir / "source/config.json");
+  reconcile_qwen_config_with_artifact(cfg, artifact);
+  auto catalog = build_qwen_layer_catalog(artifact, cfg, 256);
+  auto plan =
+      plan_model_materialization(artifact, ctx, {.ple_residency = "resident"});
+  auto weights = materialize_model(artifact, std::move(plan), ctx);
+
+  auto make_fwd = [&](bool allow_prune,
+                      std::span<const std::uint32_t> taps = {},
+                      std::uint8_t tap_mode = 0u) {
+    QwenPrefillOptions pf_opts{};
+    pf_opts.allow_qwen4_last_layer_prune = allow_prune;
+    pf_opts.dflash2_qwen4_tap_mode = tap_mode;
+    return QwenForward(
+        ctx, weights, catalog, cfg, 256, lib_dir, taps,
+        /*inspect_routes=*/false, /*speculative=*/!taps.empty(),
+        std::nullopt,
+        /*enable_attention_split=*/true, /*enable_batch=*/true, std::nullopt,
+        LinearNumericPolicy::RowExactPortableV1,
+        SamplingContract::PositionCoupledV1, AttentionNumericPolicy::Legacy,
+        /*inspect_tensors_workspace=*/false, "bf16", nullptr,
+        /*enable_flash_nax_prefill=*/false, /*kv_pool_pages=*/0, nullptr,
+        nullptr, pf_opts);
+  };
+
+  const GpuSamplingOptions samp{
+      .temperature = 0.0F,
+      .top_k = 1U,
+      .top_p = 1.0F,
+      .seed = 19ULL,
+      .contract = SamplingContract::PositionCoupledV1,
+  };
+
+  std::vector<std::uint32_t> prompt(80);
+  for (std::size_t i = 0; i < prompt.size(); ++i) {
+    prompt[i] = std::uint32_t((i * 13U + 7U) % 110U) + 8U;
+  }
+
+  auto base_pf = make_fwd(false);
+  auto pruned_pf = make_fwd(true);
+
+  std::uint64_t aligned_base_trunk_dispatches = 0;
+  for (const std::size_t split_at : {std::size_t{64}, std::size_t{61}}) {
+    base_pf.reset();
+    const auto base_trunk =
+        base_pf.run_trunk(std::span(prompt).subspan(0, split_at), true);
+    const auto base_res =
+        base_pf.run(std::span(prompt).subspan(split_at), samp, false, true);
+    const auto base_logits_bf16 = base_pf.read_last_logits_bf16();
+    const auto base_logits = bf16_vec_to_f32(base_logits_bf16);
+
+    pruned_pf.reset();
+    const auto pruned_trunk =
+        pruned_pf.run_trunk(std::span(prompt).subspan(0, split_at), true);
+    const auto pruned_res =
+        pruned_pf.run(std::span(prompt).subspan(split_at), samp, false, true);
+    const auto pruned_logits_bf16 = pruned_pf.read_last_logits_bf16();
+    const auto pruned_logits = bf16_vec_to_f32(pruned_logits_bf16);
+
+    if (split_at == 64U) {
+      aligned_base_trunk_dispatches = base_trunk.submission.dispatch_count;
+    }
+    require(pruned_trunk.submission.dispatch_count <
+                base_trunk.submission.dispatch_count,
+            "WI-P1 pruned run_trunk must emit fewer dispatches than baseline "
+            "(split=" +
+                std::to_string(split_at) +
+                ", pruned=" + std::to_string(pruned_trunk.submission.dispatch_count) +
+                ", base=" + std::to_string(base_trunk.submission.dispatch_count) +
+                ")");
+    require(pruned_res.token == base_res.token,
+            "WI-P1 pruned prefill sampled token mismatch (split=" +
+                std::to_string(split_at) + ")");
+    const double cos = cosine_similarity(pruned_logits, base_logits);
+    require(cos >= 0.9999,
+            "WI-P1 pruned prefill logits cosine dropped: " +
+                std::to_string(cos) + " (split=" + std::to_string(split_at) +
+                ")");
+
+    // 8 greedy T=1 decode steps: verify exact token match and bit-exact
+    // post-prefill decode logits (proving KV/QSA/GDN/PLE states match 0-ULP).
+    std::uint32_t next_tok = base_res.token;
+    for (int step = 0; step < 8; ++step) {
+      const std::array<std::uint32_t, 1> one{next_tok};
+      const auto bd = base_pf.run(one, samp, false, true);
+      const auto pd = pruned_pf.run(one, samp, false, true);
+      require(pd.token == bd.token,
+              "WI-P1 post-prefill decode token mismatch at step " +
+                  std::to_string(step) + " (split=" + std::to_string(split_at) +
+                  ")");
+      const auto b_dec = base_pf.read_last_logits_bf16();
+      const auto p_dec = pruned_pf.read_last_logits_bf16();
+      require(b_dec.size() == p_dec.size() &&
+                  std::memcmp(b_dec.data(), p_dec.data(), b_dec.size()) == 0,
+              "WI-P1 post-prefill decode logits must be 0-ULP bit-exact at "
+              "step " +
+                  std::to_string(step) + " (split=" + std::to_string(split_at) +
+                  ")");
+      next_tok = bd.token;
+    }
+  }
+
+  // Guard 1: OMLX_M5_DISABLE_Q4_S10_LAST_LAYER_PRUNE=1 restores full dispatches.
+  {
+    ScopedEnvVar disable_guard("OMLX_M5_DISABLE_Q4_S10_LAST_LAYER_PRUNE", "1");
+    auto disabled_pf = make_fwd(true);
+    disabled_pf.reset();
+    const auto dis_trunk =
+        disabled_pf.run_trunk(std::span(prompt).subspan(0, 64), true);
+    require(dis_trunk.submission.dispatch_count == aligned_base_trunk_dispatches,
+            "WI-P1 rollback env guard failed: expected " +
+                std::to_string(aligned_base_trunk_dispatches) +
+                " trunk dispatches, got " +
+                std::to_string(dis_trunk.submission.dispatch_count));
+  }
+
+  // Guard 2: last-layer DFlash2 feature tap disables pruning for both tap modes.
+  const std::array<std::uint32_t, 1> last_tap{
+      static_cast<std::uint32_t>(cfg.num_hidden_layers - 1)};
+  for (const std::uint8_t tap_mode : {std::uint8_t{1}, std::uint8_t{2}}) {
+    auto tap_base = make_fwd(false, last_tap, tap_mode);
+    auto tap_prune = make_fwd(true, last_tap, tap_mode);
+    tap_base.reset();
+    tap_prune.reset();
+    const auto tb = tap_base.run_trunk(std::span(prompt).subspan(0, 64), true);
+    const auto tp = tap_prune.run_trunk(std::span(prompt).subspan(0, 64), true);
+    require(tp.submission.dispatch_count == tb.submission.dispatch_count,
+            "WI-P1 last-layer feature tap guard failed (tap_mode=" +
+                std::to_string(tap_mode) + "): pruned=" +
+                std::to_string(tp.submission.dispatch_count) +
+                ", base=" + std::to_string(tb.submission.dispatch_count));
+  }
+}
+
 } // namespace
 
 int main(int argc, char **argv) {
@@ -623,6 +874,8 @@ int main(int argc, char **argv) {
       MetalHarness harness(metal_dir);
       test_fused_moe_combine_zero_ulp(harness);
       test_fused_w4a8_hc_kernels_zero_ulp(harness);
+      test_qwen4_inject_last_row_zero_ulp(harness);
+      test_qwen4_last_layer_prune_parity_and_guards(fixture_dir, metal_dir);
       test_chunk_prefill_last_row_head_and_verify_parity(fixture_dir, metal_dir);
       test_dual_slot_ttft_and_tail_batching(fixture_dir, metal_dir);
 

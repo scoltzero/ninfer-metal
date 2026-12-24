@@ -12,6 +12,7 @@
 #include <algorithm>
 #include <cstdlib>
 #include <filesystem>
+#include <functional>
 #include <memory>
 #include <stdexcept>
 #include <string>
@@ -243,6 +244,7 @@ struct MoeNaxWorkspace {
   Ref router_done;
   Ref dedup_table;
   Ref fused_sync;
+  Ref bucket_scratch;
   U32 max_t = 0;
   U32 max_rows = 0;
   U32 max_experts = 256;
@@ -278,9 +280,14 @@ struct MoeNaxWorkspace {
     row_scale = mk(U64(max_rows) * 4u);
     mid_f16 = mk(U64(max_rows) * f * 2u);
     // Dedicated FP32 pre-rotated intermediate buffer for P4d moe9 v3 (T=1..8,
-    // top_k<=11): 8 * 12 * f * 4 B (240 KiB for Qwen3.8 f=640).
-    mid_f32 =
-        mk(8ULL * U64(std::max<U32>(top_k + 1u, 12u)) * U64(f) * 4ULL);
+    // top_k<=11), Stage 5.5 Q4 v4 (M<=16), and Flash-Next BM<=16 v4 (T=1..16).
+    const U64 mid_f32_rows =
+        ((num_experts == 512u && f == 640u) ||
+         (num_experts == 256u && f == 512u))
+            ? 16ULL
+            : 8ULL;
+    mid_f32 = mk(mid_f32_rows * U64(std::max<U32>(top_k + 1u, 12u)) * U64(f) *
+                 4ULL);
     xsum = mk(U64(max_rows) * h_groups * 4u);
     mid_xsum = mk(U64(max_rows) * f_groups * 4u);
     mid_qa = mk(U64(max_rows) * f);
@@ -303,16 +310,114 @@ struct MoeNaxWorkspace {
       // persistent fused MoE mega-kernels and Wave-2 atomic FWHT sync:
       //   Qwen4-35B (K=8, F=512, 8 blocks):  8 * 8 * 8 * 64 B   = 32,768 B
       //   Flash-Next (K=10, F=640, 10 blks): 8 * 10 * 10 * 64 B = 51,200 B -> 64 KiB
-      const U64 need_fs = 8ULL * U64(top_k) * U64(f_groups) * 64ULL;
-      const U64 fs_bytes = (need_fs > 32768ULL) ? 65536ULL : 32768ULL;
+      const U64 fs_rows = (num_experts == 512u && f == 640u) ? 16ULL : 8ULL;
+      const U64 need_fs = fs_rows * U64(top_k) * U64(f_groups) * 64ULL;
+      const U64 fs_bytes = (need_fs > 65536ULL)
+                               ? 131072ULL
+                               : ((need_fs > 32768ULL) ? 65536ULL : 32768ULL);
       auto fbuf = std::make_unique<MetalBuffer>(ctx.make_buffer(fs_bytes));
       fbuf->zero();
       fused_sync = Ref{fbuf.get(), 0, fs_bytes};
       buffers.push_back(std::move(fbuf));
     }
+    // [MODEL:Qwen4-35B-A3B] Stage 4 (WI-P4): allocate 130 KiB par64 bucket scratch for E=256 (H=2048, F=512, K=8).
+    if (num_experts > 256u ||
+        (num_experts == 256u && h == 2048u && f == 512u && top_k == 8u)) {
+      auto bs = std::make_unique<MetalBuffer>(
+          ctx.make_private_buffer(65ULL * 512ULL * 4ULL));
+      bucket_scratch = Ref{bs.get(), 0, 65ULL * 512ULL * 4ULL};
+      buffers.push_back(std::move(bs));
+    }
     active = true;
   }
 };
+
+// [MODEL:Qwen3.8-Flash-Next] WI6.7: Parallel 512-expert BM=64 bucketing helpers & rollback gate.
+inline constexpr U64 kBucket512ParScratchBytes = 65ULL * 512ULL * 4ULL;
+inline constexpr U32 kBucket512ParMinCap = 768u;
+
+[[nodiscard]] inline bool fn_s6_par_bucket_disabled() noexcept {
+  if (const char *env = std::getenv("OMLX_M5_DISABLE_FN_S6_PAR_BUCKET");
+      env != nullptr && std::string_view(env) == "1") {
+    return true;
+  }
+  return false;
+}
+
+// [MODEL:Qwen4-35B-A3B] Stage 4 (WI-P4): 64-TG parallel BM=64 bucketing for E=256 (par64, E-class 0-bit exact).
+inline constexpr U32 kQ4S10Bucket256ParMinCap = 256u;
+
+[[nodiscard]] inline bool q4_s10_moe_par64_disabled() noexcept {
+  if (const char *env = std::getenv("OMLX_M5_DISABLE_Q4_S10_MOE_PAR64");
+      env != nullptr && std::string_view(env) == "1") {
+    return true;
+  }
+  return false;
+}
+
+inline bool emit_moe_bucket_256_par64_bm64(
+    Encoder &e, const MoeNaxWorkspace &ws, Ref route_ids, U32 t, U32 top_k,
+    U32 h, U32 f, U32 num_experts, U32 max_tiles,
+    std::optional<U32> tok_w0) {
+  if (num_experts != 256u || top_k != 8u || h != 2048u || f != 512u ||
+      e.profile.capacity < kQ4S10Bucket256ParMinCap ||
+      ws.bucket_scratch.buffer == nullptr ||
+      ws.bucket_scratch.bytes < kBucket512ParScratchBytes ||
+      q4_s10_moe_par64_disabled()) {
+    return false;
+  }
+  auto &p1 = e.emit("moe_nax", "omlx_m5_moe_bucket_512_par64_hist",
+                    {.width = 64u * 256u}, {.width = 256u},
+                    {route_ids, ws.bucket_scratch});
+  e.dynamic(p1, 2, words({t, top_k, h, max_tiles}), tok_w0);
+  auto &p2 = e.emit("moe_nax", "omlx_m5_moe_bucket_512_par64_scan_bm64",
+                    {.width = 512u}, {.width = 512u},
+                    {ws.bucket_scratch, ws.tile_expert, ws.tile_valid_rows,
+                     ws.tile_assign, ws.total_tiles});
+  e.dynamic(p2, 5, words({t, top_k, h, max_tiles}), tok_w0);
+  auto &p3 = e.emit("moe_nax", "omlx_m5_moe_bucket_512_par64_scatter",
+                    {.width = 64u * 256u}, {.width = 256u},
+                    {route_ids, ws.bucket_scratch, ws.tile_assign});
+  e.dynamic(p3, 3, words({t, top_k, h, max_tiles}), tok_w0);
+  return true;
+}
+
+inline void emit_moe_bucket_512_bm64(Encoder &e, const MoeNaxWorkspace &ws,
+                                     Ref route_ids, U32 t, U32 top_k, U32 h,
+                                     U32 max_tiles,
+                                     std::optional<U32> tok_w0) {
+  if (fn_s6_par_bucket_disabled()) {
+    auto &sched = e.emit("moe_nax", "omlx_m5_moe_bucket_512_bm64",
+                         {.width = 256u}, {.width = 256u},
+                         {route_ids, ws.tile_expert, ws.tile_valid_rows,
+                          ws.tile_assign, ws.total_tiles});
+    e.dynamic(sched, 5, words({t, top_k, h, max_tiles}), tok_w0);
+    return;
+  }
+  if (e.profile.capacity >= kBucket512ParMinCap &&
+      ws.bucket_scratch.buffer != nullptr &&
+      ws.bucket_scratch.bytes >= kBucket512ParScratchBytes) {
+    auto &p1 = e.emit("moe_nax", "omlx_m5_moe_bucket_512_par64_hist",
+                      {.width = 64u * 256u}, {.width = 256u},
+                      {route_ids, ws.bucket_scratch});
+    e.dynamic(p1, 2, words({t, top_k, h, max_tiles}), tok_w0);
+    auto &p2 = e.emit("moe_nax", "omlx_m5_moe_bucket_512_par64_scan_bm64",
+                      {.width = 512u}, {.width = 512u},
+                      {ws.bucket_scratch, ws.tile_expert, ws.tile_valid_rows,
+                       ws.tile_assign, ws.total_tiles});
+    e.dynamic(p2, 5, words({t, top_k, h, max_tiles}), tok_w0);
+    auto &p3 = e.emit("moe_nax", "omlx_m5_moe_bucket_512_par64_scatter",
+                      {.width = 64u * 256u}, {.width = 256u},
+                      {route_ids, ws.bucket_scratch, ws.tile_assign});
+    e.dynamic(p3, 3, words({t, top_k, h, max_tiles}), tok_w0);
+    return;
+  }
+  auto &sched = e.emit("moe_nax", "omlx_m5_moe_bucket_512_1tg256_bm64",
+                       {.width = 256u}, {.width = 256u},
+                       {route_ids, ws.tile_expert, ws.tile_valid_rows,
+                        ws.tile_assign, ws.total_tiles});
+  e.dynamic(sched, 5, words({t, top_k, h, max_tiles}), tok_w0);
+}
 
 // Unified MoE NAX FFN lowering helper supporting both MXFP4 and zero-repack
 // oq_affine (q3/q4/q5/q6/q8 x g64/g128) across T=1..2048 and packed B=2..8.
@@ -386,11 +491,15 @@ inline bool emit_moe_nax_ffn(Encoder &e, const MoeNaxWorkspace &ws,
                {router_logits, route_ids, route_scores, ws.tile_expert,
                 ws.tile_valid_rows, ws.tile_assign, ws.total_tiles});
     e.dynamic(sched, 7, words({t, top_k, h, max_tiles}), tok_w0);
+  } else if (num_experts > 256u && use_wide && use_wide_bm64) {
+    emit_moe_bucket_512_bm64(e, ws, route_ids, t, top_k, h, max_tiles, tok_w0);
+  } else if (use_wide && use_wide_bm64 &&
+             emit_moe_bucket_256_par64_bm64(e, ws, route_ids, t, top_k, h, f,
+                                            num_experts, max_tiles, tok_w0)) {
   } else {
     const char *sched_fn =
         num_experts > 256u
-            ? (use_wide ? (use_wide_bm64 ? "omlx_m5_moe_bucket_512_bm64"
-                                         : "omlx_m5_moe_bucket_512_bm32")
+            ? (use_wide ? "omlx_m5_moe_bucket_512_bm32"
                         : "omlx_m5_moe_bucket_512_bm8")
         : use_wide ? (use_wide_bm64 ? "omlx_m5_moe_nax_bucket_schedule_bm64"
                                     : "omlx_m5_moe_nax_bucket_schedule_bm32")
@@ -812,7 +921,9 @@ inline bool emit_moe_w4a8_nax_ffn(
     U32 t, U32 h, U32 f, U32 top_k = 8u, U32 num_experts = 256u,
     std::optional<U32> explicit_t = {}, Ref router_logits = {},
     bool emit_reduce = true, bool w4a8_down_proj = false,
-    bool qwen4_round = false) {
+    bool qwen4_round = false, bool qwen4_router = false,
+    bool norm_topk_prob = true,
+    const std::function<void()> &after_router_hist = {}) {
   if (!ws.active || t == 0u || t > ws.max_t || top_k == 0u || top_k > 16u ||
       num_experts == 0u || num_experts > 512u || a8_mp > 0x00FFFFFFu ||
       !moe_nax_weight_eligible(gw, uw, dw, h, f) ||
@@ -877,18 +988,61 @@ inline bool emit_moe_w4a8_nax_ffn(
 
   const U32 packed_a8_mp = (a8_mp & 0x00FFFFFFu) | (top_k << 24u);
   if (router_logits.buffer != nullptr && top_k == 8u && num_experts == 256u) {
-    auto &sched = e.emit(
-        "moe_nax", "omlx_m5_moe_nax_router_top8_bucket_schedule_bm64",
-        {.width = 256u}, {.width = 256u},
-        {router_logits, route_ids, route_scores, ws.tile_expert,
-         ws.tile_valid_rows, ws.tile_assign, ws.total_tiles});
-    e.dynamic(sched, 7, words({t, top_k, h, max_tiles}), tok_w0);
+    if (qwen4_router) {
+      const U32 h_word = h | (norm_topk_prob ? 0x80000000u : 0u);
+      if (wbm == 64u && ws.bucket_scratch.buffer != nullptr &&
+          ws.bucket_scratch.bytes >= (17ULL * 256ULL * 4ULL)) {
+        auto &hist = e.emit(
+            "moe_nax", "omlx_m5_moe_qwen4_router_top8_par16_hist",
+            {.width = 16ULL * 256ULL}, {.width = 256u},
+            {router_logits, route_ids, route_scores, ws.bucket_scratch});
+        e.dynamic(hist, 4, words({t, top_k, h_word, max_tiles}), tok_w0);
+        if (after_router_hist) {
+          after_router_hist();
+        }
+        auto &scan = e.emit(
+            "moe_nax", "omlx_m5_moe_bucket_256_par16_scan_bm64",
+            {.width = 256u}, {.width = 256u},
+            {ws.bucket_scratch, ws.tile_expert, ws.tile_valid_rows,
+             ws.tile_assign, ws.total_tiles});
+        e.dynamic(scan, 5, words({t, top_k, h, max_tiles}), tok_w0);
+        auto &scat = e.emit(
+            "moe_nax", "omlx_m5_moe_bucket_256_par16_scatter",
+            {.width = 16ULL * 256ULL}, {.width = 256u},
+            {route_ids, ws.bucket_scratch, ws.tile_assign});
+        e.dynamic(scat, 3, words({t, top_k, h, max_tiles}), tok_w0);
+      } else {
+        auto &sched = e.emit(
+            "moe_nax", "omlx_m5_moe_nax_qwen4_router_top8_bucket_schedule_bm64",
+            {.width = 256u}, {.width = 256u},
+            {router_logits, route_ids, route_scores, ws.tile_expert,
+             ws.tile_valid_rows, ws.tile_assign, ws.total_tiles});
+        e.dynamic(sched, 7, words({t, top_k, h_word, max_tiles}), tok_w0);
+        if (after_router_hist) {
+          after_router_hist();
+        }
+      }
+    } else {
+      auto &sched = e.emit(
+          "moe_nax", "omlx_m5_moe_nax_router_top8_bucket_schedule_bm64",
+          {.width = 256u}, {.width = 256u},
+          {router_logits, route_ids, route_scores, ws.tile_expert,
+           ws.tile_valid_rows, ws.tile_assign, ws.total_tiles});
+      e.dynamic(sched, 7, words({t, top_k, h, max_tiles}), tok_w0);
+      if (after_router_hist) {
+        after_router_hist();
+      }
+    }
+  } else if (num_experts > 256u && wbm == 64u) {
+    emit_moe_bucket_512_bm64(e, ws, route_ids, t, top_k, h, max_tiles, tok_w0);
+  } else if (wbm == 64u &&
+             emit_moe_bucket_256_par64_bm64(e, ws, route_ids, t, top_k, h, f,
+                                            num_experts, max_tiles, tok_w0)) {
   } else {
     const char *sched_fn =
         num_experts > 256u
             ? (wbm == 16u ? "omlx_m5_moe_bucket_512_bm16"
-                          : (wbm == 32u ? "omlx_m5_moe_bucket_512_bm32"
-                                        : "omlx_m5_moe_bucket_512_bm64"))
+                          : "omlx_m5_moe_bucket_512_bm32")
             : "omlx_m5_moe_nax_bucket_schedule_bm64";
     auto &sched = e.emit(
         "moe_nax", sched_fn, {.width = 256u}, {.width = 256u},
@@ -1285,12 +1439,12 @@ inline bool emit_moe_w4a4_nax_ffn(
         {router_logits, route_ids, route_scores, ws.tile_expert,
          ws.tile_valid_rows, ws.tile_assign, ws.total_tiles});
     e.dynamic(sched, 7, words({t, top_k, h, max_tiles}), tok_w0);
+  } else if (num_experts > 256u) {
+    emit_moe_bucket_512_bm64(e, ws, route_ids, t, top_k, h, max_tiles, tok_w0);
   } else {
-    const char *sched_fn = num_experts > 256u
-                               ? "omlx_m5_moe_bucket_512_bm64"
-                               : "omlx_m5_moe_nax_bucket_schedule_bm64";
     auto &sched = e.emit(
-        "moe_nax", sched_fn, {.width = 256u}, {.width = 256u},
+        "moe_nax", "omlx_m5_moe_nax_bucket_schedule_bm64", {.width = 256u},
+        {.width = 256u},
         {route_ids, ws.tile_expert, ws.tile_valid_rows, ws.tile_assign,
          ws.total_tiles});
     e.dynamic(sched, 5, words({t, top_k, h, max_tiles}), tok_w0);
@@ -2929,7 +3083,6 @@ inline bool emit_moe9_mivfp4_bt(
   // - rows == 1 on >= 64c: 160 TGs x 4 SGs = only 8 SGs/core; down_v2_r4
   //   (640 TGs x 2 SGs = 16 SGs/core at h=2560) wins by -0.316 ms, while at
   //   h <= 2048 down_v2_r2 launches 1,024 TGs x 2 SGs = 25.6 SGs/core on 80c!
-  const U32 phys_cores = moe9_fused_physical_gpu_cores();
   const U32 eff_cores = moe9_effective_gpu_cores();
   const bool use_down_r8 = []() {
     const char *env = std::getenv("OMLX_M5_MOE9_DOWN_R8");
@@ -2945,7 +3098,7 @@ inline bool emit_moe9_mivfp4_bt(
   const bool use_down_v3_bf16mid =
       !use_swiglu_v3 && !use_dedup && !use_down_r2 && !use_down_r8 &&
       moe9_v3_enabled() &&
-      (rows >= 2u || phys_cores < 64u || moe9_v3_t1_env_enabled()) &&
+      (rows >= 2u || eff_cores < 64u || moe9_v3_t1_env_enabled()) &&
       (f % 64u) == 0u && is_moe_mivfp4_pretiled_layout(dw.layout) &&
       dn_smode != 0u && mid_buf.buffer != nullptr &&
       (mid_buf.offset & 7ULL) == 0ULL;
@@ -3207,9 +3360,10 @@ inline bool emit_moe9_q4_v4_bt(
     Ref norm, Ref router_logits, Ref route_ids, Ref route_scores,
     Ref shared_gate_logit, Ref delta_out, U32 rows, U32 h, U32 f, U32 top_k,
     U32 num_experts, bool norm_topk_prob,
-    std::optional<U32> explicit_t = {}, Ref fallback_mid = {}) {
+    std::optional<U32> explicit_t = {}, Ref fallback_mid = {},
+    bool allow_chained = true, Ref forced_router_logits = {}) {
   if (h != 2048u || f != 512u || top_k != 8u || num_experts != 256u ||
-      rows == 0u || rows > 8u) {
+      rows == 0u || rows > 16u) {
     return false;
   }
   if (const char *env = std::getenv("OMLX_M5_Q4_MOE_V4");
@@ -3230,7 +3384,7 @@ inline bool emit_moe9_q4_v4_bt(
   }
   if (!can_moe9_mivfp4(ws, gw, uw, dw, shared_gw, shared_uw, shared_dw,
                        affine_cache, rows, h, f, f, top_k, num_experts,
-                       fallback_mid, 8u)) {
+                       fallback_mid, 16u)) {
     return false;
   }
   if (!norm.buffer || norm.bytes < U64(rows) * U64(h) * 2ULL ||
@@ -3332,15 +3486,44 @@ inline bool emit_moe9_q4_v4_bt(
                         "moe9_nax4_shared_router", {},
                         "linear_row_exact_portable_v1", {}, true, explicit_t);
 
-        // Wave 1.5 (co-dispatched, 0 barrier): standalone route_e256 + shared SwiGLU+FWHT64.
-        auto &rt_d = e.emit(
-            "moe_nax", "omlx_m5_moe9_q4_route_e256_only_bt",
-            {.width = 32ULL, .height = rows}, {.width = 32u},
-            {router_logits, route_ids, route_scores});
-        e.dynamic(rt_d, 3,
-                  words({f, h, U32(gw.padded_k), up_spad, up_smode, 256u, 8u,
-                         fwht_flags, rows}),
-                  tok_w8);
+        const bool use_m8_opt =
+            !detail::forward::env_flag_enabled("OMLX_M5_DISABLE_Q4_S9_VERIFY_M8");
+        // [MODEL:Qwen4-35B-A3B] Stage 5B: single-dispatch chained dual-path grouped NAX MoE (M=2..16).
+        const bool use_chained =
+            allow_chained && use_m8_opt && rows >= 2u && rows <= 16u &&
+            fallback_mid.buffer != nullptr &&
+            fallback_mid.bytes >= U64(rows) * 8ULL * U64(h) * 2ULL &&
+            ws.fused_sync.bytes >= 18432ULL &&
+            !detail::forward::env_flag_enabled(
+                "OMLX_M5_DISABLE_Q4_S10_MOE_CHAINED");
+
+        // Wave 1.5 (co-dispatched, 0 barrier): standalone route (+ group if chained) + shared SwiGLU+FWHT64.
+        const Ref eff_router_logits =
+            (forced_router_logits.buffer != nullptr) ? forced_router_logits
+                                                     : router_logits;
+        const std::optional<bool> rt_barrier =
+            (forced_router_logits.buffer != nullptr) ? std::optional<bool>{true}
+                                                     : std::nullopt;
+        if (use_chained) {
+          auto &rt_d = e.emit(
+              "moe_nax", "omlx_m5_moe9_q4_route_group_e256_bt",
+              {.width = 256ULL, .height = 1ULL}, {.width = 256u},
+              {eff_router_logits, route_ids, route_scores, ws.fused_sync},
+              rt_barrier);
+          e.dynamic(rt_d, 4,
+                    words({f, h, U32(gw.padded_k), up_spad, up_smode, 256u, 8u,
+                           fwht_flags, rows}),
+                    tok_w8);
+        } else {
+          auto &rt_d = e.emit(
+              "moe_nax", "omlx_m5_moe9_q4_route_e256_only_bt",
+              {.width = 32ULL, .height = rows}, {.width = 32u},
+              {eff_router_logits, route_ids, route_scores}, rt_barrier);
+          e.dynamic(rt_d, 3,
+                    words({f, h, U32(gw.padded_k), up_spad, up_smode, 256u, 8u,
+                           fwht_flags, rows}),
+                    tok_w8);
+        }
         auto &sh_fg = e.emit(
             "moe_nax",
             "omlx_m5_moe9_mivfp4_gauss_q4_shared_swiglu_fwht_from_gu_bt",
@@ -3351,11 +3534,15 @@ inline bool emit_moe9_q4_v4_bt(
                          fwht_flags, rows}),
                   tok_w8);
 
-        // Wave 2 (co-dispatched, 0 barrier): 1x-read shared_down_bm8_f32 + L2-coalesced routed_notopk_swiglu.
+        // Wave 2 (co-dispatched, 0 barrier): 1x-read shared_down_bm{8,16}_f32 + routed SwiGLU(+chained Down).
         const char *sh_dn_fn =
-            (dn_smode == 1u)
-                ? "omlx_m5_moe9_mivfp4_gauss_q4_shared_down_bm8_f32_miv"
-                : "omlx_m5_moe9_mivfp4_gauss_q4_shared_down_bm8_f32_q8";
+            (rows > 8u)
+                ? ((dn_smode == 1u)
+                       ? "omlx_m5_moe9_mivfp4_gauss_q4_shared_down_bm16_f32_miv"
+                       : "omlx_m5_moe9_mivfp4_gauss_q4_shared_down_bm16_f32_q8")
+                : ((dn_smode == 1u)
+                       ? "omlx_m5_moe9_mivfp4_gauss_q4_shared_down_bm8_f32_miv"
+                       : "omlx_m5_moe9_mivfp4_gauss_q4_shared_down_bm8_f32_q8");
         auto &sh_dn = e.emit(
             "moe_nax", sh_dn_fn,
             {.width = U64((h + 3u) / 4u) * 128ULL, .height = 1ULL},
@@ -3369,8 +3556,53 @@ inline bool emit_moe9_q4_v4_bt(
                         "moe9_mivfp4_q4_v4_shared_down_bm8", {},
                         "legacy_route_v1", {}, false, explicit_t);
 
-        const bool use_m8_opt =
-            !detail::forward::env_flag_enabled("OMLX_M5_DISABLE_Q4_S9_VERIFY_M8");
+        if (use_chained) {
+          U32 polls = 512u;
+          if (const char *env_p = std::getenv("OMLX_M5_Q4_MOE_CHAINED_POLLS")) {
+            const int pv = std::atoi(env_p);
+            if (pv >= 0 && pv <= 65535) {
+              polls = U32(pv);
+            }
+          }
+          const U64 max_tiles = U64(std::min<U32>(rows * 8u, 256u));
+          const char *chained_fn =
+              (rows > 8u)
+                  ? "omlx_m5_moe9_mivfp4_gauss_q4_routed_chained_m16_bt"
+                  : "omlx_m5_moe9_mivfp4_gauss_q4_routed_chained_m8_bt";
+          auto &ch_d = e.emit(
+              "moe_nax", chained_fn,
+              {.width = max_tiles * 40ULL * 256ULL, .height = 1ULL},
+              {.width = 256u},
+              {norm, route_scores, gw_c, gw_ms, moe_mivfp4_codes_plane(dw),
+               moe_mivfp4_ms_plane(dw), ws.mid_f32, fallback_mid,
+               ws.fused_sync},
+              std::optional<bool>{false});
+          e.dynamic(ch_d, 9,
+                    words({f, h, U32(gw.padded_k), U32(dw.padded_k), polls,
+                           256u, 8u, fwht_flags, rows}),
+                    tok_w8);
+          e.record_weight(gw, f, h, "moe9_bt_v1",
+                          "moe9_mivfp4_q4_v4_swiglu_fwht", {},
+                          "legacy_route_v1", {}, false, explicit_t);
+          e.record_weight(uw, f, h, "moe9_bt_v1",
+                          "moe9_mivfp4_q4_v4_swiglu_fwht", {},
+                          "legacy_route_v1", {}, false, explicit_t);
+          e.record_weight(dw, h, f, "moe9_bt_v1",
+                          "moe9_mivfp4_q4_v4_routed_down_add", {},
+                          "legacy_route_v1", {}, false, explicit_t);
+
+          // Wave 3: 128-thr/TG combine8 + add into precomputed shared delta_out.
+          auto &cb_d = e.emit(
+              "moe_nax", "omlx_m5_moe9_q4_combine8_add_delta_bt",
+              {.width = U64(h / 2u), .height = rows}, {.width = 128u},
+              {fallback_mid, delta_out});
+          e.dynamic(cb_d, 2,
+                    words({f, h, U32(gw.padded_k), U32(dw.padded_k), polls,
+                           256u, 8u, fwht_flags, rows}),
+                    tok_w8);
+          return true;
+        }
+
         if (use_m8_opt) {
           auto &up_d = e.emit(
               "moe_nax",
@@ -3403,7 +3635,7 @@ inline bool emit_moe9_q4_v4_bt(
         e.record_weight(uw, f, h, "moe9_bt_v1", "moe9_mivfp4_q4_v4_swiglu_fwht",
                         {}, "legacy_route_v1", {}, false, explicit_t);
 
-        // Wave 3: L2-coalesced preloaded MLP routed-only down + add into precomputed shared delta_out.
+        // Wave 3: routed down + add into precomputed shared delta_out.
         // Empirical hw_counter_probe A/B: r2 (256*rows TGs) beats r4 by -0.082 ms at M=5 (7.974 vs 8.056 ms),
         // while r4 holds at M>=6 (M=8: 9.370 vs 9.483 ms).
         bool use_down_r2 = use_m8_opt && rows <= 5u;
@@ -3501,7 +3733,8 @@ inline bool emit_moe9_q4_v4_bt(
 // - T=1: 3-dispatch MoE (lock-free router_gemv_{s1,s2} -> u11_topk_swiglu_fwht_t512 -> <=48-GPR par11_{miv,q8}_r8)
 // - M=2..8: NAX Wave-1 hybrid_concat4_bm8 -> Wave 1.5 route_e512 + shared_swiglu -> Wave 2 hidden 1x-read
 //   shared_down_bm8_f32_{miv,q8}_f640 + routed_notopk_swiglu_fwht_t128_a4_k10 -> Wave 3 4-way MLP routed_down_add.
-// 0-ULP row-exact across T=1..8 (identical SIMD binary-tree FP32 reduction + bfloat rounding).
+// - WI6.8a M=9..12: uses v4_bt with shared_down_bm16; M=13..16 routes to bucketed moe_nax n32_sk4 (1,157 GB/s at M=16).
+// 0-ULP row-exact across T=1..12 (identical SIMD binary-tree FP32 reduction + bfloat rounding).
 inline bool emit_moe11_q4_flash_v4_bt(
     Encoder &e, const MoeNaxWorkspace &ws,
     const MaterializedWeightView &router_w,
@@ -3514,8 +3747,9 @@ inline bool emit_moe11_q4_flash_v4_bt(
     Ref shared_gate_logit, Ref delta_out, U32 rows, U32 h, U32 f, U32 top_k,
     U32 num_experts, bool norm_topk_prob,
     std::optional<U32> explicit_t = {}, Ref fallback_mid = {}) {
+  const U32 max_v4_rows = fn_s6_m16_moe_v4_disabled() ? 8u : 12u;
   if (h != 2560u || f != 640u || top_k != 10u || num_experts != 512u ||
-      rows == 0u || rows > 8u || !flash_moe_v4_enabled()) {
+      rows == 0u || rows > max_v4_rows || !flash_moe_v4_enabled()) {
     return false;
   }
   if (!ws.active || ws.mid_f32.buffer == nullptr ||
@@ -3531,7 +3765,7 @@ inline bool emit_moe11_q4_flash_v4_bt(
   }
   if (!can_moe9_mivfp4(ws, gw, uw, dw, shared_gw, shared_uw, shared_dw,
                        affine_cache, rows, h, f, f, top_k, num_experts,
-                       fallback_mid, 8u)) {
+                       fallback_mid, max_v4_rows)) {
     return false;
   }
   if (!norm.buffer || norm.bytes < U64(rows) * U64(h) * 2ULL ||
@@ -3694,11 +3928,15 @@ inline bool emit_moe11_q4_flash_v4_bt(
                          fwht_flags, rows}),
                   tok_w8);
 
-        // Wave 2 (co-dispatched, 0 barrier): 1x-read shared_down_bm8_f32 + routed SwiGLU.
+        // Wave 2 (co-dispatched, 0 barrier): 1x-read shared_down_bm{8,16}_f32 + routed SwiGLU.
         const char *sh_dn_fn =
-            (dn_smode == 1u)
-                ? "omlx_m5_moe11_mivfp4_gauss_q4_shared_down_bm8_f32_miv_f640"
-                : "omlx_m5_moe11_mivfp4_gauss_q4_shared_down_bm8_f32_q8_f640";
+            (rows > 8u)
+                ? ((dn_smode == 1u)
+                       ? "omlx_m5_moe11_mivfp4_gauss_q4_shared_down_bm16_f32_miv_f640"
+                       : "omlx_m5_moe11_mivfp4_gauss_q4_shared_down_bm16_f32_q8_f640")
+                : ((dn_smode == 1u)
+                       ? "omlx_m5_moe11_mivfp4_gauss_q4_shared_down_bm8_f32_miv_f640"
+                       : "omlx_m5_moe11_mivfp4_gauss_q4_shared_down_bm8_f32_q8_f640");
         auto &sh_dn = e.emit(
             "moe_nax", sh_dn_fn,
             {.width = U64((h + 3u) / 4u) * 128ULL, .height = 1ULL},

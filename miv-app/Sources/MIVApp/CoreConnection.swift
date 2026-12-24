@@ -92,12 +92,35 @@ struct CoreModelTransition: Decodable, Identifiable, Equatable, Sendable {
     var isActive: Bool { isLoading || isUnloading }
 }
 
+struct CoreExternalMemoryProcess: Decodable, Equatable, Hashable, Identifiable {
+    let pid: Int
+    let name: String
+    let physFootprintBytes: UInt64
+    var id: Int { pid }
+}
+
+struct CoreSlotControlResult: Decodable, Equatable {
+    let action: String
+    let configuredMaxConcurrency: Int
+    let readySlots: Int
+    let buildingSlots: Int
+    let slotsChanged: Int
+    let freedBytes: UInt64
+    let residentBytes: UInt64
+    let memoryCapped: Bool
+    let shortfallBytes: UInt64
+    let warning: String?
+    let recommendMmapPle: Bool?
+    let topExternalProcesses: [CoreExternalMemoryProcess]?
+}
+
 struct CoreMemoryPressure: Decodable, Equatable {
     let enabled: Bool?
     let tier, level: String?
     let osPressureLevel: Int?
     let staticCeilingBytes, dynamicCeilingBytes, metalCapEffectiveBytes, effectiveBudgetBytes: UInt64?
     let abortLimitBytes, ownPhysFootprintBytes, ownGraphicsFootprintBytes, freeHeadroomBytes, releaseCreditBytes: UInt64?
+    let topExternalProcesses: [CoreExternalMemoryProcess]?
 }
 
 struct CoreYieldedModel: Decodable, Identifiable, Equatable {
@@ -219,6 +242,9 @@ struct CoreCacheClearResult: Codable, Equatable {
     let coldDeletedSessions: Int?
     let visionFreedBytes: Int64?
     let visionEvictedEntries: Int?
+    let shrinkIdleSlots: Bool?
+    let slotsShrunk: Int?
+    let slotsFreedBytes: Int64?
 }
 
 struct CoreCacheReapVolumeSummary: Codable, Equatable {
@@ -290,10 +316,21 @@ struct CoreModel: Decodable, Identifiable {
     let ropeYarnFactorEffective: Double?
     let ropeYarnActive: Bool?
     let kvPhysicalPoolPages, kvLogicalMaxPages: UInt64?
+    let pleResidencyEffective, pleFormat, pleArtifactFile: String?
+    let pleTableBytes, pleResidentBytes, pleRowsRead, pleReadBytes: UInt64?
     let reasoningEfforts: [String]?
     let capabilities: CoreModelCapabilities?
     /// In-flight requests per API key (from /health `models[].clients`).
     let clients: [CoreModelClient]?
+    let configuredMaxConcurrency: Int?
+    let readySlots: Int?
+    let buildingSlots: Int?
+    let slotMemoryCapped: Bool?
+    let slotShortfallBytes: UInt64?
+    let perExtraSlotBytes: UInt64?
+    let slotCapacityWarning: String?
+    let slotRecommendMmapPle: Bool?
+    let topExternalProcesses: [CoreExternalMemoryProcess]?
 }
 
 struct CoreActiveRequest: Decodable, Hashable, Identifiable {
@@ -461,15 +498,33 @@ struct CoreConnection {
         try await clearCache(scope: "hot", includePinned: true).freedBytes
     }
 
-    func clearCache(scope: String, includePinned: Bool = false) async throws -> CoreCacheClearResult {
-        let payload: [String: Any] = [
+    func clearCache(scope: String, includePinned: Bool = false, shrinkIdleSlots: Bool = false) async throws -> CoreCacheClearResult {
+        var payload: [String: Any] = [
             "scope": scope,
             "include_pinned": includePinned,
         ]
+        if shrinkIdleSlots {
+            payload["shrink_idle_slots"] = true
+        }
         let body = try JSONSerialization.data(withJSONObject: payload)
         return try await decode(
             CoreCacheClearResult.self,
             from: request("v1/cache/clear", method: "POST", body: body, admin: true).0
+        )
+    }
+
+    func controlModelSlots(modelID: String, action: String, targetSlots: Int? = nil) async throws -> CoreSlotControlResult {
+        var payload: [String: Any] = ["action": action]
+        if let targetSlots {
+            payload["target_slots"] = targetSlots
+        }
+        let body = try JSONSerialization.data(withJSONObject: payload)
+        var allowed = CharacterSet.urlPathAllowed
+        allowed.remove("/")
+        let encoded = modelID.addingPercentEncoding(withAllowedCharacters: allowed) ?? modelID
+        return try await decode(
+            CoreSlotControlResult.self,
+            from: request("v1/models/\(encoded)/slots", method: "POST", body: body, admin: true).0
         )
     }
 

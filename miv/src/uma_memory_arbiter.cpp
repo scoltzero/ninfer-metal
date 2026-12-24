@@ -1099,6 +1099,109 @@ void UmaMemoryArbiter::notify_usage_changed() noexcept {
   drain_cv_.notify_one();
 }
 
+std::vector<std::int32_t> UmaMemoryArbiter::tracked_pids() const {
+  std::vector<std::int32_t> pids;
+#ifdef __APPLE__
+  pids.push_back(static_cast<std::int32_t>(::getpid()));
+#endif
+  std::scoped_lock lock(child_pids_mu_);
+  pids.reserve(pids.size() + child_pids_.size());
+  for (std::int32_t pid : child_pids_) {
+    if (pid > 0) {
+      pids.push_back(pid);
+    }
+  }
+  return pids;
+}
+
+std::vector<ExternalMemoryProcess> sample_top_external_memory_processes(
+    std::size_t limit, const std::vector<std::int32_t> &exclude_pids,
+    std::uint64_t min_bytes) {
+  std::vector<ExternalMemoryProcess> out;
+  if (limit == 0U) {
+    return out;
+  }
+#ifdef __APPLE__
+  std::unordered_set<std::int32_t> excluded;
+  excluded.insert(static_cast<std::int32_t>(::getpid()));
+  for (std::int32_t pid : exclude_pids) {
+    if (pid > 0) {
+      excluded.insert(pid);
+    }
+  }
+  const int est_bytes = ::proc_listpids(PROC_ALL_PIDS, 0, nullptr, 0);
+  if (est_bytes <= 0) {
+    return out;
+  }
+  std::vector<pid_t> pids(
+      static_cast<std::size_t>(est_bytes) / sizeof(pid_t) + 64U, 0);
+  const int actual_bytes = ::proc_listpids(
+      PROC_ALL_PIDS, 0, pids.data(),
+      static_cast<int>(pids.size() * sizeof(pid_t)));
+  if (actual_bytes <= 0) {
+    return out;
+  }
+  const std::size_t count =
+      static_cast<std::size_t>(actual_bytes) / sizeof(pid_t);
+  for (std::size_t i = 0; i < count; ++i) {
+    const std::int32_t pid = static_cast<std::int32_t>(pids[i]);
+    if (pid <= 0 || excluded.contains(pid)) {
+      continue;
+    }
+    rusage_info_v4 ri{};
+    if (::proc_pid_rusage(pid, RUSAGE_INFO_V4,
+                          reinterpret_cast<rusage_info_t *>(&ri)) != 0) {
+      continue;
+    }
+    const std::uint64_t footprint =
+        static_cast<std::uint64_t>(ri.ri_phys_footprint);
+    if (footprint < min_bytes) {
+      continue;
+    }
+    char name_buf[256] = {};
+    if (::proc_name(pid, name_buf, sizeof(name_buf)) <= 0 ||
+        name_buf[0] == '\0') {
+      char path_buf[PROC_PIDPATHINFO_MAXSIZE] = {};
+      if (::proc_pidpath(pid, path_buf, sizeof(path_buf)) > 0 &&
+          path_buf[0] != '\0') {
+        std::string_view psv(path_buf);
+        const std::size_t slash = psv.find_last_of('/');
+        const std::string_view base =
+            (slash != std::string_view::npos) ? psv.substr(slash + 1U) : psv;
+        out.push_back(ExternalMemoryProcess{
+            .pid = pid,
+            .name = std::string(base),
+            .phys_footprint_bytes = footprint,
+        });
+        continue;
+      }
+      out.push_back(ExternalMemoryProcess{
+          .pid = pid,
+          .name = "pid-" + std::to_string(pid),
+          .phys_footprint_bytes = footprint,
+      });
+      continue;
+    }
+    out.push_back(ExternalMemoryProcess{
+        .pid = pid,
+        .name = std::string(name_buf),
+        .phys_footprint_bytes = footprint,
+    });
+  }
+  std::sort(out.begin(), out.end(),
+            [](const ExternalMemoryProcess &a, const ExternalMemoryProcess &b) {
+              return a.phys_footprint_bytes > b.phys_footprint_bytes;
+            });
+  if (out.size() > limit) {
+    out.resize(limit);
+  }
+#else
+  (void)exclude_pids;
+  (void)min_bytes;
+#endif
+  return out;
+}
+
 void UmaMemoryArbiter::drain_worker_loop() {
   std::unique_lock lock(drain_mu_);
   for (;;) {

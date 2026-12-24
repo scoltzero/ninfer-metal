@@ -39,6 +39,7 @@
 #include <nlohmann/json.hpp>
 
 #include "omlx_m5/engine.h"
+#include "omlx_m5/metal.h"
 #include "omlx_m5/request_stats_json.h"
 #include "omlx_m5/vision_ipc.h"
 
@@ -449,9 +450,13 @@ omlx::m5::LoadOptions load_options(const Json &value,
   const bool is_fake = value.value("fake", false);
   result.model_dir = expand_user_path(value.value("model_dir", ""));
   result.draft_dir = expand_user_path(value.value("draft_dir", ""));
+  result.draft_policy = value.value("draft_policy", std::string("auto"));
+  result.draft_dir_v1 = expand_user_path(value.value("draft_dir_v1", ""));
+  result.draft_dir_v2 = expand_user_path(value.value("draft_dir_v2", ""));
   result.max_concurrency = value.value("max_concurrency", is_fake ? 1 : 4);
   result.max_context = value.value("max_context", 32768);
   result.ple_residency = value.value("ple_residency", std::string("auto"));
+  result.cached_states = value.value("cached_states", std::string("exact"));
   result.kv_dtype = value.value("kv_dtype", is_fake ? "bf16" : "affine4_g128");
   result.prefill_engine = value.value("prefill_engine", "auto");
   result.prefix_cache_nvme_spill = value.value("prefix_cache_nvme_spill", result.prefix_cache_nvme_spill);
@@ -503,7 +508,7 @@ omlx::m5::LoadOptions load_options(const Json &value,
 
   // Expose all runtime/backend load tunables cleanly at top-level as well as
   // through path_overrides so sidecar clients can pass structured JSON fields.
-  constexpr std::array<std::pair<std::string_view, std::string_view>, 23>
+  constexpr std::array<std::pair<std::string_view, std::string_view>, 25>
       kTopLevelOverrideAliases{{
           {"prefix_cache_bytes", "prefix_cache_bytes"},
           {"pin_prefix_min_tokens", "pin_prefix_min_tokens"},
@@ -511,7 +516,6 @@ omlx::m5::LoadOptions load_options(const Json &value,
           {"flash_nax_prefill", "flash_nax_prefill"},
           {"batch_mode", "batch_mode"},
           {"batch_projection_prototype", "batch_projection_prototype"},
-          {"m4_short_routes", "m4_short_routes"},
           {"attention_split_kv", "attention_split_kv"},
           {"target_verify_selector", "target_verify_selector"},
           {"artifact", "artifact"},
@@ -528,6 +532,8 @@ omlx::m5::LoadOptions load_options(const Json &value,
           {"mtp_fixed_depth", "mtp_fixed_depth"},
           {"mtp_artifact", "mtp_artifact"},
           {"mtp_artifact_path", "mtp_artifact_path"},
+          {"engram_artifact", "engram_artifact"},
+          {"engram_artifact_path", "engram_artifact_path"},
       }};
   for (const auto &[json_key, override_key] : kTopLevelOverrideAliases) {
     const std::string key_str(json_key);
@@ -906,6 +912,25 @@ omlx::m5::SubmitRequest submit_request(const Json &value) {
   result.sampling.frequency_penalty = sampling.value("frequency_penalty", 0.0F);
   result.sampling.repetition_context_size =
       sampling.value("repetition_context_size", 20);
+  result.sampling.phase_temp_enabled =
+      sampling.value("phase_temp_enabled", false);
+  result.sampling.temp_phase_thinking =
+      sampling.value("temp_phase_thinking", 0.65F);
+  result.sampling.temp_phase_answer =
+      sampling.value("temp_phase_answer", 0.4F);
+  result.sampling.temp_phase_tool_call =
+      sampling.value("temp_phase_tool_call", 0.2F);
+  result.sampling.start_in_thinking =
+      sampling.value("start_in_thinking", false);
+  if (result.sampling.phase_temp_enabled &&
+      (!std::isfinite(result.sampling.temp_phase_thinking) ||
+       result.sampling.temp_phase_thinking < 0.0F ||
+       !std::isfinite(result.sampling.temp_phase_answer) ||
+       result.sampling.temp_phase_answer < 0.0F ||
+       !std::isfinite(result.sampling.temp_phase_tool_call) ||
+       result.sampling.temp_phase_tool_call < 0.0F)) {
+    throw std::invalid_argument("phase temperatures must be finite and >= 0");
+  }
   if (value.contains("thinking_budget") && !value.at("thinking_budget").is_null()) {
     const auto &thinking = value.at("thinking_budget");
     if (!thinking.is_object() || !thinking.contains("budget") ||
@@ -962,10 +987,17 @@ Json stats_json(const omlx::m5::StatsReport &value) {
       {"max_concurrency", value.max_concurrency},
       {"kv_dtype", value.kv_dtype},
       {"ple_residency_effective", value.ple_residency_effective},
+      {"cached_states_effective", value.cached_states_effective},
+      {"ple_format", value.ple_format},
+      {"ple_artifact_file", value.ple_artifact_file},
       {"ple_table_bytes", value.ple_table_bytes},
       {"ple_resident_bytes", value.ple_resident_bytes},
       {"ple_rows_read", value.ple_rows_read},
       {"ple_read_bytes", value.ple_read_bytes},
+      {"ple_disk_read_bytes", value.ple_disk_read_bytes},
+      {"ple_cache_hits", value.ple_cache_hits},
+      {"ple_cache_misses", value.ple_cache_misses},
+      {"ple_cache_bytes", value.ple_cache_bytes},
       {"speculative_backend", value.speculative_backend},
       {"max_draft_tokens", value.max_draft_tokens},
       {"model_execution_kind", value.model_execution_kind},
@@ -985,6 +1017,8 @@ Json stats_json(const omlx::m5::StatsReport &value) {
 
       {"spec_gpu_timed_rounds", value.spec_gpu_timed_rounds},
       {"spec_rounds", value.spec_rounds},
+      {"spec_draft_v1_rounds", value.spec_draft_v1_rounds},
+      {"spec_draft_v2_rounds", value.spec_draft_v2_rounds},
       {"spec_cost_completed_rounds", value.spec_cost_completed_rounds},
       {"spec_cost_aborted_rounds", value.spec_cost_aborted_rounds},
       {"spec_cost_committed_tokens", value.spec_cost_committed_tokens},
@@ -1103,6 +1137,11 @@ Json stats_json(const omlx::m5::StatsReport &value) {
       {"kvmem_written_bytes_total", value.kvmem_written_bytes_total},
       {"kvmem_recalled_pages_total", value.kvmem_recalled_pages_total},
       {"kvmem_session_restores_total", value.kvmem_session_restores_total},
+      {"kvmem_bytes_read_total", value.kvmem_bytes_read_total},
+      {"kvmem_sparse_kv_bytes_read_total",
+       value.kvmem_sparse_kv_bytes_read_total},
+      {"kvmem_sparse_kv_bytes_full_total",
+       value.kvmem_sparse_kv_bytes_full_total},
       {"rope_scaling_mode", value.rope_scaling_mode},
       {"rope_yarn_factor_effective", value.rope_yarn_factor_effective},
       {"rope_yarn_active", value.rope_yarn_active},
@@ -1116,6 +1155,23 @@ Json stats_json(const omlx::m5::StatsReport &value) {
       {"vision_feature_cache_budget_bytes",
        value.vision_feature_cache_budget_bytes},
       {"vision_feature_cache_entries", value.vision_feature_cache_entries},
+      {"configured_max_concurrency", value.configured_max_concurrency},
+      {"ready_slots", value.ready_slots},
+      {"building_slots", value.building_slots},
+      {"slot_memory_capped", value.slot_memory_capped},
+      {"slot_shortfall_bytes", value.slot_shortfall_bytes},
+      {"per_extra_slot_bytes", value.per_extra_slot_bytes},
+      {"slot_capacity_warning", value.slot_capacity_warning},
+      {"slot_recommend_mmap_ple", value.slot_recommend_mmap_ple},
+      {"top_external_processes", [&value]() {
+         Json arr = Json::array();
+         for (const auto &p : value.top_external_processes) {
+           arr.push_back({{"pid", p.pid},
+                          {"name", p.name},
+                          {"phys_footprint_bytes", p.phys_footprint_bytes}});
+         }
+         return arr;
+       }()},
   };
 }
 
@@ -1155,7 +1211,8 @@ Json provider_contract() {
         "reap_kv_cache",
         "clear_cold_cache",
         "clear_hot_cache",
-        "clear_vision_cache"}},
+        "clear_vision_cache",
+        "slot_control"}},
       {"architecture_capabilities",
        {{"topologies",
          Json::array({"gdn_hybrid_gqa", "pure_gqa_swiglu", "dflash2_draft",
@@ -1190,6 +1247,7 @@ Json provider_contract() {
         {"max_context", 262144},
         {"kv_dtype", "affine4_g128"},
         {"ple_residency", "auto"},
+        {"cached_states", "exact"},
         {"sampling_contract", omlx::m5::kDefaultServingSamplingContract},
         {"draft_tokens", 0},
         {"prefill_linear_mode", "auto"},
@@ -1505,7 +1563,8 @@ bool base_load_options_equal(const omlx::m5::LoadOptions &a,
          a.max_context == b.max_context &&
          a.speculative.backend == b.speculative.backend &&
          a.speculative.draft_tokens == b.speculative.draft_tokens &&
-         a.ple_residency == b.ple_residency && a.kv_dtype == b.kv_dtype &&
+         a.ple_residency == b.ple_residency &&
+         a.cached_states == b.cached_states && a.kv_dtype == b.kv_dtype &&
          a.prefix_cache_nvme_spill == b.prefix_cache_nvme_spill &&
          a.prefix_cache_persist_on_shutdown == b.prefix_cache_persist_on_shutdown &&
          a.prefill_engine == b.prefill_engine &&
@@ -1933,6 +1992,40 @@ public:
           {"phys_footprint_bytes", phys},
       };
     }
+    auto slot_control_report_json =
+        [](const omlx::m5::SlotControlReport &r) -> Json {
+      Json procs = Json::array();
+      for (const auto &p : r.top_external_processes) {
+        procs.push_back({{"pid", p.pid},
+                         {"name", p.name},
+                         {"phys_footprint_bytes", p.phys_footprint_bytes}});
+      }
+      return {
+          {"action", r.action},
+          {"configured_max_concurrency", r.configured_max_concurrency},
+          {"ready_slots", r.ready_slots},
+          {"building_slots", r.building_slots},
+          {"slots_changed", r.slots_changed},
+          {"freed_bytes", r.freed_bytes},
+          {"resident_bytes", r.resident_bytes},
+          {"memory_capped", r.memory_capped},
+          {"shortfall_bytes", r.shortfall_bytes},
+          {"warning", r.warning},
+          {"recommend_mmap_ple", r.recommend_mmap_ple},
+          {"top_external_processes", std::move(procs)},
+      };
+    };
+    if (method == "shrink_idle_slots") {
+      const std::uint64_t target_free_bytes =
+          params.value("target_free_bytes", 0ULL);
+      return slot_control_report_json(
+          engine->shrink_idle_secondary_slots(target_free_bytes));
+    }
+    if (method == "expand_slots") {
+      const std::size_t target_slots = params.value("target_slots", 0U);
+      return slot_control_report_json(
+          engine->expand_slots_to_budget(target_slots));
+    }
     if (method == "set_scheduler_hint") {
       bool gpu_contended = false;
       if (params.contains("gpu_contended") &&
@@ -2289,6 +2382,8 @@ CliOptions parse_cli(int argc, char **argv) {
 }
 
 int run(const CliOptions &options) {
+  omlx::m5::MetalContext::validate_supported_device();
+
   int pipe_fds[2] = {-1, -1};
   if (::pipe(pipe_fds) != 0) {
     system_error("pipe");

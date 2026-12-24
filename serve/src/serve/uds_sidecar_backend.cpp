@@ -716,6 +716,7 @@ struct UdsSidecarBackend::Impl {
         {"max_context", lo.max_context},
         {"kv_dtype", lo.kv_dtype},
         {"ple_residency", lo.ple_residency},
+        {"cached_states", lo.cached_states},
         {"prefix_cache_nvme_spill", lo.prefix_cache_nvme_spill},
         {"prefix_cache_persist_on_shutdown", lo.prefix_cache_persist_on_shutdown},
         {"prefill_engine", lo.prefill_engine},
@@ -766,6 +767,15 @@ struct UdsSidecarBackend::Impl {
     if (!lo.draft_dir.empty()) {
       params["draft_dir"] = lo.draft_dir;
     }
+    if (!lo.draft_policy.empty()) {
+      params["draft_policy"] = lo.draft_policy;
+    }
+    if (!lo.draft_dir_v1.empty()) {
+      params["draft_dir_v1"] = lo.draft_dir_v1;
+    }
+    if (!lo.draft_dir_v2.empty()) {
+      params["draft_dir_v2"] = lo.draft_dir_v2;
+    }
     if (!lo.kvmem_volumes.empty()) {
       Json vols = Json::array();
       for (const auto &v : lo.kvmem_volumes) {
@@ -801,6 +811,10 @@ struct UdsSidecarBackend::Impl {
     if (const auto it = lo.path_overrides.find("mtp_artifact");
         it != lo.path_overrides.end() && !it->second.empty()) {
       params["mtp_artifact"] = it->second;
+    }
+    if (const auto it = lo.path_overrides.find("engram_artifact");
+        it != lo.path_overrides.end() && !it->second.empty()) {
+      params["engram_artifact"] = it->second;
     }
     if (const auto it = lo.path_overrides.find("kernel_directory");
         it != lo.path_overrides.end() && !it->second.empty()) {
@@ -1164,6 +1178,14 @@ std::uint64_t UdsSidecarBackend::submit(SubmitRequest request) {
     sampling["presence_penalty"] = request.sampling.presence_penalty;
     sampling["frequency_penalty"] = request.sampling.frequency_penalty;
   }
+  if (request.sampling.phase_temp_enabled) {
+    auto &sampling = params.at("sampling");
+    sampling["phase_temp_enabled"] = true;
+    sampling["temp_phase_thinking"] = request.sampling.temp_phase_thinking;
+    sampling["temp_phase_answer"] = request.sampling.temp_phase_answer;
+    sampling["temp_phase_tool_call"] = request.sampling.temp_phase_tool_call;
+    sampling["start_in_thinking"] = request.sampling.start_in_thinking;
+  }
   if (const auto &budget = request.thinking_budget) {
     params["thinking_budget"] = {
         {"budget", budget->budget},
@@ -1283,10 +1305,18 @@ StatsReport UdsSidecarBackend::stats() const {
   }
   st.ple_residency_effective =
       res.value("ple_residency_effective", std::string{});
+  st.cached_states_effective =
+      res.value("cached_states_effective", std::string{});
+  st.ple_format = res.value("ple_format", std::string{});
+  st.ple_artifact_file = res.value("ple_artifact_file", std::string{});
   st.ple_table_bytes = res.value("ple_table_bytes", uint64_t{});
   st.ple_resident_bytes = res.value("ple_resident_bytes", uint64_t{});
   st.ple_rows_read = res.value("ple_rows_read", uint64_t{});
   st.ple_read_bytes = res.value("ple_read_bytes", uint64_t{});
+  st.ple_disk_read_bytes = res.value("ple_disk_read_bytes", uint64_t{});
+  st.ple_cache_hits = res.value("ple_cache_hits", uint64_t{});
+  st.ple_cache_misses = res.value("ple_cache_misses", uint64_t{});
+  st.ple_cache_bytes = res.value("ple_cache_bytes", uint64_t{});
   if (const auto it = res.find("kv_dtype"); it != res.end() && it->is_string()) {
     st.kv_dtype = it->get<std::string>();
   }
@@ -1321,6 +1351,8 @@ StatsReport UdsSidecarBackend::stats() const {
       read_u64_field(res, "vision_feature_cache_entries");
   st.packed_mtp_classifier_calls = read_u64_field(res, "packed_mtp_classifier_calls");
   st.spec_rounds = read_u64_field(res, "spec_rounds");
+  st.spec_draft_v1_rounds = read_u64_field(res, "spec_draft_v1_rounds");
+  st.spec_draft_v2_rounds = read_u64_field(res, "spec_draft_v2_rounds");
   st.spec_proposal_tokens = read_u64_field(res, "spec_proposal_tokens");
   st.spec_accepted_tokens = read_u64_field(res, "spec_accepted_tokens");
   st.contended_prefill_chunks = read_u64_field(res, "contended_prefill_chunks");
@@ -1433,6 +1465,11 @@ StatsReport UdsSidecarBackend::stats() const {
       read_u64_field(res, "kvmem_recalled_pages_total");
   st.kvmem_session_restores_total =
       read_u64_field(res, "kvmem_session_restores_total");
+  st.kvmem_bytes_read_total = read_u64_field(res, "kvmem_bytes_read_total");
+  st.kvmem_sparse_kv_bytes_read_total =
+      read_u64_field(res, "kvmem_sparse_kv_bytes_read_total");
+  st.kvmem_sparse_kv_bytes_full_total =
+      read_u64_field(res, "kvmem_sparse_kv_bytes_full_total");
   if (const auto it = res.find("rope_scaling_mode");
       it != res.end() && it->is_string()) {
     st.rope_scaling_mode = it->get<std::string>();
@@ -1462,6 +1499,49 @@ StatsReport UdsSidecarBackend::stats() const {
     st.vision_max_pixels = it->get<std::int64_t>();
   }
   st.vision_weight_bytes = read_u64_field(res, "vision_weight_bytes");
+  if (const auto it = res.find("configured_max_concurrency");
+      it != res.end() && it->is_number_integer()) {
+    st.configured_max_concurrency = it->get<std::int32_t>();
+  }
+  if (const auto it = res.find("ready_slots");
+      it != res.end() && it->is_number_integer()) {
+    st.ready_slots = it->get<std::int32_t>();
+  }
+  if (const auto it = res.find("building_slots");
+      it != res.end() && it->is_number_integer()) {
+    st.building_slots = it->get<std::int32_t>();
+  }
+  if (const auto it = res.find("slot_memory_capped");
+      it != res.end() && it->is_boolean()) {
+    st.slot_memory_capped = it->get<bool>();
+  }
+  st.slot_shortfall_bytes = read_u64_field(res, "slot_shortfall_bytes");
+  st.per_extra_slot_bytes = read_u64_field(res, "per_extra_slot_bytes");
+  if (const auto it = res.find("slot_capacity_warning");
+      it != res.end() && it->is_string()) {
+    st.slot_capacity_warning = it->get<std::string>();
+  }
+  if (const auto it = res.find("slot_recommend_mmap_ple");
+      it != res.end() && it->is_boolean()) {
+    st.slot_recommend_mmap_ple = it->get<bool>();
+  }
+  if (const auto it = res.find("top_external_processes");
+      it != res.end() && it->is_array()) {
+    for (const auto &item : *it) {
+      if (!item.is_object()) continue;
+      ExternalMemoryProcess ep;
+      if (const auto pit = item.find("pid");
+          pit != item.end() && pit->is_number_integer()) {
+        ep.pid = pit->get<std::int32_t>();
+      }
+      if (const auto nit = item.find("name");
+          nit != item.end() && nit->is_string()) {
+        ep.name = nit->get<std::string>();
+      }
+      ep.phys_footprint_bytes = read_u64_field(item, "phys_footprint_bytes");
+      st.top_external_processes.push_back(std::move(ep));
+    }
+  }
   return st;
 }
 
@@ -1518,6 +1598,90 @@ TrimCacheReport UdsSidecarBackend::clear_vision_cache() {
                                 std::memory_order_relaxed);
   }
   return report;
+}
+
+namespace {
+SlotControlReport parse_slot_control_report(const Json &res) {
+  SlotControlReport report;
+  if (const auto it = res.find("action"); it != res.end() && it->is_string()) {
+    report.action = it->get<std::string>();
+  }
+  if (const auto it = res.find("configured_max_concurrency");
+      it != res.end() && it->is_number_integer()) {
+    report.configured_max_concurrency = it->get<std::int32_t>();
+  }
+  if (const auto it = res.find("ready_slots");
+      it != res.end() && it->is_number_integer()) {
+    report.ready_slots = it->get<std::int32_t>();
+  }
+  if (const auto it = res.find("building_slots");
+      it != res.end() && it->is_number_integer()) {
+    report.building_slots = it->get<std::int32_t>();
+  }
+  if (const auto it = res.find("slots_changed");
+      it != res.end() && it->is_number_integer()) {
+    report.slots_changed = it->get<std::int32_t>();
+  }
+  report.freed_bytes = read_u64_field(res, "freed_bytes");
+  report.resident_bytes = read_u64_field(res, "resident_bytes");
+  if (const auto it = res.find("memory_capped");
+      it != res.end() && it->is_boolean()) {
+    report.memory_capped = it->get<bool>();
+  }
+  report.shortfall_bytes = read_u64_field(res, "shortfall_bytes");
+  if (const auto it = res.find("warning"); it != res.end() && it->is_string()) {
+    report.warning = it->get<std::string>();
+  }
+  if (const auto it = res.find("recommend_mmap_ple");
+      it != res.end() && it->is_boolean()) {
+    report.recommend_mmap_ple = it->get<bool>();
+  }
+  if (const auto it = res.find("top_external_processes");
+      it != res.end() && it->is_array()) {
+    for (const auto &item : *it) {
+      if (!item.is_object()) continue;
+      ExternalMemoryProcess ep;
+      if (const auto pit = item.find("pid");
+          pit != item.end() && pit->is_number_integer()) {
+        ep.pid = pit->get<std::int32_t>();
+      }
+      if (const auto nit = item.find("name");
+          nit != item.end() && nit->is_string()) {
+        ep.name = nit->get<std::string>();
+      }
+      ep.phys_footprint_bytes = read_u64_field(item, "phys_footprint_bytes");
+      report.top_external_processes.push_back(std::move(ep));
+    }
+  }
+  return report;
+}
+} // namespace
+
+SlotControlReport UdsSidecarBackend::shrink_idle_secondary_slots(
+    std::uint64_t target_free_bytes) {
+  if (impl_->shutdown_requested.load(std::memory_order_acquire) ||
+      !impl_->capabilities.contains("slot_control")) {
+    return {};
+  }
+  const Json res = impl_->control_call(
+      "shrink_idle_slots", {{"target_free_bytes", target_free_bytes}});
+  auto report = parse_slot_control_report(res);
+  if (report.resident_bytes > 0) {
+    impl_->resident_bytes.store(report.resident_bytes,
+                                std::memory_order_relaxed);
+  }
+  return report;
+}
+
+SlotControlReport
+UdsSidecarBackend::expand_slots_to_budget(std::size_t target_slots) {
+  if (impl_->shutdown_requested.load(std::memory_order_acquire) ||
+      !impl_->capabilities.contains("slot_control")) {
+    return {};
+  }
+  const Json res =
+      impl_->control_call("expand_slots", {{"target_slots", target_slots}});
+  return parse_slot_control_report(res);
 }
 
 KvCacheReapReport

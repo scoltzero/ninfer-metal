@@ -60,7 +60,7 @@ void exercise(const std::filesystem::path &fixture,
   QwenForward baseline(context, weights, layers, config, 1024, libs, taps,
                        true, true);
   QwenForward candidate(context, weights, layers, config, 1024, libs, taps,
-                        true, true, false, {}, false, false, fallback);
+                        true, true, {}, false, false, fallback);
   const auto baseline_route = find_route(baseline.inspect_profile(8), name);
   const auto candidate_route = find_route(candidate.inspect_profile(8), name);
   require(baseline_route.function.ends_with("_grouped") &&
@@ -102,17 +102,17 @@ void exercise(const std::filesystem::path &fixture,
   mismatch.format += "-wrong";
   rejected([&] {
     QwenForward program(context, weights, layers, config, 1024, libs, taps,
-                        true, true, false, {}, false, false, mismatch);
+                        true, true, {}, false, false, mismatch);
   }, "P12 mismatched format installed");
   mismatch = fallback; mismatch.capacity = 129;
   rejected([&] {
     QwenForward program(context, weights, layers, config, 1024, libs, taps,
-                        true, true, false, {}, false, false, mismatch);
+                        true, true, {}, false, false, mismatch);
   }, "P12 wrong capacity installed");
   mismatch = fallback; mismatch.choice = "other";
   rejected([&] {
     QwenForward program(context, weights, layers, config, 1024, libs, taps,
-                        true, true, false, {}, false, false, mismatch);
+                        true, true, {}, false, false, mismatch);
   }, "P12 unknown expert family installed");
 
   // The same exact key is reachable through the Native request entrance, but

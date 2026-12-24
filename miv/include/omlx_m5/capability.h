@@ -54,6 +54,41 @@ struct MetalCapabilityProfile {
   std::vector<std::string> icb_fallback_reasons;
 };
 
+inline constexpr std::uint32_t kMinSupportedAppleGpuFamily = 10;
+
+enum class AppleSiliconTier : std::uint8_t {
+  Unknown = 0,
+  Base,
+  Pro,
+  Max,
+  Ultra,
+};
+
+// Unified, read-only, cached device capability snapshot.
+// All model routing, kernel selection, and tuning gates query this struct
+// instead of inspecting raw device_name / apple_gpu_family / env vars directly.
+struct DeviceCapability {
+  std::uint32_t apple_gpu_family = 0;
+  std::uint32_t gpu_cores = 0;
+  AppleSiliconTier silicon_tier = AppleSiliconTier::Unknown;
+  bool is_apple10_or_newer = false;
+  bool metal4_runtime_ready = false;
+  bool metal4_diagnostic_ready = false;
+  bool nax_available = false;
+  bool nax_i8_fp8_layout_available = false;
+  bool nax_diagnostic_available = false;
+};
+
+[[nodiscard]] DeviceCapability
+resolve_device_capability(const MetalCapabilityProbe &probe,
+                          std::string_view device_name,
+                          std::uint32_t probed_gpu_cores) noexcept;
+
+// Validates that the physical GPU meets the Apple10+ (Apple M5 series or newer)
+// requirement. Throws std::runtime_error on pre-Apple10 devices.
+void validate_apple10_runtime_device(std::uint32_t apple_gpu_family,
+                                     std::string_view device_name);
+
 [[nodiscard]] MetalCapabilityProfile
 select_metal_capability_profile(MetalCapabilityProbe probe);
 
