@@ -9,7 +9,7 @@
 <p align="center">
   <a href="https://github.com/scoltzero/ninfer-metal/stargazers"><img src="https://img.shields.io/github/stars/scoltzero/ninfer-metal?style=flat-square&logo=github" alt="GitHub Stars" /></a>
   <a href="https://github.com/scoltzero/ninfer-metal/releases"><img src="https://img.shields.io/github/downloads/scoltzero/ninfer-metal/total?style=flat-square" alt="GitHub Downloads" /></a>
-  <a href="https://github.com/scoltzero/ninfer-metal/releases/tag/v0.2.2"><img src="https://img.shields.io/badge/release-v0.2.2-264742?style=flat-square" alt="Latest Release v0.2.2" /></a>
+  <a href="https://github.com/scoltzero/ninfer-metal/releases/tag/v0.2.3"><img src="https://img.shields.io/badge/release-v0.2.3-264742?style=flat-square" alt="Latest Release v0.2.3" /></a>
   <img src="https://img.shields.io/badge/platform-Apple%20M5%20Series%20%C2%B7%20macOS%2027%2B-18181b?style=flat-square" alt="Platform Apple M5 Series macOS 27+" />
   <img src="https://img.shields.io/badge/backend-Pure%20Metal%204%20%2F%20NAX%20%2B%20Dual--ANE-4b6268?style=flat-square" alt="Backend Pure Metal 4 / NAX + Dual-ANE" />
   <a href="../../../LICENSE"><img src="https://img.shields.io/badge/License-GPLv3-52525b.svg?style=flat-square" alt="License GPL-3.0" /></a>
@@ -188,7 +188,7 @@ python3 encoder/m5_mivfp4_quantize.py --source /path/to/bf16-or-fp8 --output-dir
 
 *(전체 57개 `.metal` 셰이더 및 `miv/src/` 모듈의 파일별 전체 목록: [`docs/architecture.md`](../../architecture.md).)*
 
-### 2. 버전 진화 (`v0.0.1` → `v0.1.0` → `v0.2.0` → `v0.2.1` → `v0.2.2`)
+### 2. 버전 진화 (`v0.0.1` → `v0.1.0` → `v0.2.0` → `v0.2.1` → `v0.2.2` → `v0.2.3`)
 
 | 버전 | 아키텍처 진화 |
 |---|---|
@@ -196,7 +196,8 @@ python3 encoder/m5_mivfp4_quantize.py --source /path/to/bf16-or-fp8 --output-dir
 | **`v0.1.0`** | 완전한 독립 제품 라인(`MIV.app` + `ninfer-metal-serve`); **Arch-1 (순수 GQA Dense/MoE)** & **Arch-4 (MLA 기반)** 일반화; 자체 **`MIVFP4/MIVFP4e`** 5단계 인코더; `174.9 TF` `W4A8` + `Sage2` + `MInference` + `CacheBlend` + Dual-ANE 2.0; `512K/1M` `ActKV-Lite + KVMem + Dynamic YaRN`; 4계층 `<= 16 KiB` SRAM / `0 B` 스필 CI 감사. |
 | **`v0.2.0`** | **`Arch-3a` (`Qwen3.8-Flash-Next`)**와 **`Arch-3b` (`Qwen4-35B-A3B`)** 간의 **엄격한 물리적 지오메트리 격리**를 적용한 **Arch-3 (GDN + QSA + 4-Stream HC + N-gram PLE)** 추가; 업스트림 정렬 이중 `DFlash2` 탭; 병렬 `mmap` PLE 스테이징; 9-Harness 호환성 & L3 표준 도구 턴 `PostDecode` 캐싱을 탑재한 내장 Rust **Shepherd Model Gateway (`smg`)**. |
 | **`v0.2.1`** | **Qwen4-35B-A3B Stage 1–9**: 등조 상오목 포락선 우선순위 기반 `16-row` 하이브리드 추측 트리, `DraftAhead` GPU 테일 파이프라인(`99.83%` 가동률), `80-TG 62-GPR hc_read _r6`, Stage 6D 동적 KV Slab(단일 `41.1–47.2 GiB` UMA). **Stage 9C** 자가증류 `DFlash2-Q8-v2` 및 워크로드별 듀얼 드래프트 **`--draft-policy {v1,v2,auto}`**(`B=1` Thinking은 `v2`, 코드/비사고/`T=0`/`B≥2`는 `v1`). **`MIV.app`** Qwen4 3단 드래프트 선택기 및 플래그십 3모델 다운로드 카탈로그 추가. |
-| **`v0.2.2`** *(현재 릴리스)* | **스트리밍 슬롯 확장 및 UMA 헤드룸 브레이크**: 콜드 `B=4`/`B=8` TTFT 장벽 제거, 워커 외 점진적 슬롯 할당, Stage 6D-D KV Slab 성장 보호, `libproc` Top-3 진단, 유휴 슬롯 축소 및 `POST /v1/models/{id}/slots` 추가. **`MIV.app`**: 누락된 시작 모델 경고 건너뛰기, 3단계 다운로드 식별, 실시간 **Network Activity (`NET`)** 메뉴바 모니터 추가. |
+| **`v0.2.2`** | **스트리밍 슬롯 확장 및 UMA 헤드룸 브레이크**: 콜드 `B=4`/`B=8` TTFT 장벽 제거, 워커 외 점진적 슬롯 할당, Stage 6D-D KV Slab 성장 보호, `libproc` Top-3 진단, 유휴 슬롯 축소 및 `POST /v1/models/{id}/slots` 추가. **`MIV.app`**: 누락된 시작 모델 경고 건너뛰기, 3단계 다운로드 식별, 실시간 **Network Activity (`NET`)** 메뉴바 모니터 추가. |
+| **`v0.2.3`** *(현재 릴리스)* | **Apple10+(`M5` 시리즈) 전용 엔진, Qwen4-35B-A3B P4 Prefill & SSD Offload, 멀티 SKU 최적화**: Apple10+ 빠른 실패 검사(Apple9/M4 추론 경로 제거); P4 Prefill이 `≤512 → 256K` 전 구간에서 Splash 1.9.1 상회, `PleRowCache` Q4/Q6 SSD Offload(`auto` 기본), Tree16 `mmap` PLE 중첩, 지연 병렬 `B=4` 슬롯(`659–685 tok/s`), BF16 계층형 `index_scores`, Stage 4–7 KV/프리픽스 최적화; `64c Ultra / 40c Max / 20c Pro` 적응; **`Qwen4-35B-A3B-MIVFP4e-heretic-mlx-trial33`** 배포. |
 
 ### 3. 두 가지 마이크로커널 확장 경로, 작성 규칙 & 크로스 에이전트 Skill
 

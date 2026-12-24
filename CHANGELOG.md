@@ -5,7 +5,9 @@ Official releases: [GitHub Releases](https://github.com/scoltzero/ninfer-metal/r
 
 ---
 
-## [Unreleased]
+## [v0.2.3] — 2026-12-24
+
+Apple10+ (`M5` series) bare-metal engine focus, **Qwen4-35B-A3B** P4 prefill & `PleRowCache` SSD offload & Tree16 `mmap` PLE & lazy parallel `B=4` slots & Stage 4–7 KV/prefix optimizations, Multi-SKU Apple M5 (`64c / 40c / 20c`) performance adaptation, verified **`heretic-mlx` Trial 33** derivative ([`scoltzero/Qwen4-35B-A3B-MIVFP4e-heretic-mlx-trial33`](https://huggingface.co/scoltzero/Qwen4-35B-A3B-MIVFP4e-heretic-mlx-trial33)), and official **`MIV-v0.2.3-macos-arm64.dmg`** packaging.
 
 > **Breaking Change — System Requirements**: The **`ninfer-metal` / `ninfer-metal-serve`** inference engine now supports **Apple10 (`MTLGPUFamilyApple10+`, Apple M5 series and newer)** on `macOS 27+` (`arm64`) **only** and fails fast at startup on Apple9 and older GPUs (`M1–M4`). Pre-Apple10 Macs remain supported **as remote clients only** (via `MIV.app` External mode or HTTP client scripts).
 >
@@ -31,6 +33,16 @@ Official releases: [GitHub Releases](https://github.com/scoltzero/ninfer-metal/r
   - **Fused `par16` Qwen4 router + bucket schedule (`t <= 1024`, rollback `OMLX_M5_DISABLE_Q4_ROUTER_PAR16_FUSE=1`)** and **concurrent `shared_expert` DAG overlap (`t >= 64`, rollback `OMLX_M5_DISABLE_Q4_MOE_SHARED_OVERLAP=1`)**: Overlapped `moe_shared_gate` + `gate+up` with `moe_router` and `moe_shared_mlp_down` with `par16_hist` / `qwen4_router` (`-40` dispatches @ 527; `shared_overlap` `-2.60 ms @ 527` / `-3.39 ms @ 3887`; `par16` `-0.46 ms @ 527`; 0-ULP drift).
   - **Offload `trunk_pipe` & lazy ICB rebuild**: Enabled `num_pf_slots=1` offload trunk pipeline, `576U/768U` caps, router cap `t <= 4096U`, and `ensure_profile_icb_ready` lazy rebuild (`OMLX_M5_DISABLE_Q4_OFFLOAD_TRUNK_PIPE`).
   - **Reverted A/B losers**: Dropped `up_mix_bm64` (`+0.53 / +1.66 ms`), `down_scatter_bm64_bn128_sk1` (`+2.70 / +7.80 ms`), and `hc_down_mix_bm64` (`+1.72 ms @ 3887`).
+
+### Stage 4–7 Runtime & Prefix Engine Improvements
+- **Compressed reverse prefix trie PLD (`0fe2247a`)**: replaced `sets10/6/5/4` and SAM with a compressed reverse prefix trie.
+- **Grammar-chain DFlash2 draft skip (`b4ee6810`)**: skips DFlash2 draft steps on forced grammar chains with real BPE and cost gating.
+- **Dynamic contended prefill chunking (`53079459`)**: cost-model driven chunking under concurrent load.
+- **In-flight prefix fork mounting & 32 KiB BPE segment cache (`fadb0ec7`)**: reduced redundant prefill and tokenization overhead.
+- **QSA top-512 sparse NVMe KV restore (`1472ee08`)**: layer-major sparse restore with Tree16 support.
+- **Idle scratch release & mmap PLE Layer-0 overlap (`bd644e30`)**: releases scratch buffers after 10 s idle and overlaps Layer-0 `mmap` PLE prefetch.
+- **Opt-in `int8` cached GDN states compression (`91c8dbc5`)**: reduces cached recurrent state footprint when enabled.
+- **Server & runtime hardening (`548553cb`)**: hardened omitted thinking temperature handling, penalty loading/windowing, and UDS phase routing.
 
 ### Multi-SKU Apple M5 Performance Adaptation (`88b1035f`)
 - **HC `_r6` eligibility guard**: Gated `hc_nax_all_h2048_r256_bm8/bm16_t256_r6` to `grid_tgs >= 80` via `hc_nax_r6_grid_eligible()` and fixed `hc_all_select_grid_tgs` / `mtp_hc_all_select_grid_tgs` to respect `configured_cores == 64` — fixing `<64c` silent `mixed` column omission (`40c`: 37.5%, `20c`: 68.75%) and the `64c` wave-2 idle stall (48/64 cores idle).
@@ -78,6 +90,9 @@ Official releases: [GitHub Releases](https://github.com/scoltzero/ninfer-metal/r
 | **PLE Residency / Cache / 读盘** | MLX-4bit Q4 offload | `mmap/q4` (176.5 MiB, hit 98.3%, disk 49.5 MiB) | `mmap/q6` (240.5 MiB, hit 98.3%, disk 69.3 MiB) | `resident/q6` (`engram.miv`) |
 
 *P4 验证门禁*：Apple10 strict 4-lib SRAM/spill `910/910` PSOs (`max_spill_bytes = 0`), `moe_nax` 新增 4 个 kernel 均为 `spill = 0`, `MTL_SHADER_VALIDATION=1` Targeted CTest `5/5`, Layer-1 `core` CTest `49/49`, `T=3887` bit-exact (`cos=1.000000, kl=0.0`), `T=527` 3× 确定性一致且相对 BF16 oracle `kl_ref_to_cand = 3.147e-6` (`top1_match = True`)。
+
+### CI & Packaging
+- Official **`MIV-v0.2.3-macos-arm64.dmg`** + `.dmg.sha256` built and published alongside `ninfer-metal-v0.2.3-macos27-arm64.tar.gz` + `.tar.gz.sha256`, `provider.json`, and `latest.json`.
 
 ---
 

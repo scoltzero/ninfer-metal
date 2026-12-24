@@ -12,7 +12,7 @@ option(OMLX_M5_BUILD_MLX_FIXTURES "Build Python MLX/dflash-mlx oracle fixtures a
 
 set(
   NINFER_METAL_DISPLAY_VERSION
-  "v0.2.2"
+  "v0.2.3"
   CACHE STRING
   "Display version string reported by mseries_backendd")
 set(
@@ -22,7 +22,7 @@ set(
   "Codename reported by mseries_backendd")
 set(
   NINFER_METAL_SEMVER
-  "0.2.2"
+  "0.2.3"
   CACHE STRING
   "Semantic version reported by mseries_backendd")
 set(
