@@ -1,24 +1,36 @@
-# DeepSeek-V4.1-Flash-1214 MIVT2.5e Certification Audit
-git_commit: 67b8da6ea73fd68e87a579abb7033cd1889d90e1
+# DeepSeek-V4.1-Flash-1214 MIVT2.5e Certification Audit (Stage S5)
+git_commit: 81cb3ca2f3915020de69c56486cb9ed969a725e6 (working tree dirty: S3-B..S5 uncommitted)
 core_id: deepseek-v41-flash-1214-mivt25e
 core_version: 0.2.0
 core_abi_version: 1
-kernel_bundle_id: sha256:bb499d1c9d56e6b9deede82855f4da6bd1f58d678c60b662d0cbe80f895fc532
+kernel_bundle_id: sha256:0f10fe9d1a3f2b64e1d11c6d864ebe4aa7d09cb76cc6d7014d128da7ee99eeb7
 hardware_fingerprint: Apple M5 Ultra (80c GPU/NAX, applegpu_g17d, 256 GiB, macOS 27.2.1 26B131)
 
-## 1. Apple10 Four-Layer Zero-Spill Certification (24 Production Metallibs)
+## 1. Apple10 Four-Layer Zero-Spill Certification (M5 Ultra)
+### 1a. 24 Production Metallibs (--all)
 - libraries_audited: 24
-- total_kernels: 1983
-- total_psos_checked: 3966
-- agx_inspected_psos: 3966
+- total_kernels: 2031
+- total_psos_checked: 4062
+- agx_inspected_psos: 4062
 - max_spill_bytes: 0
 - max_tg_sram_bytes: 16384
-- prefill_zero_spill_psos: 1314
-- prod24_passed: True (failures=0)
-- layer4_shader_validation_passed: True (failures=0)
+- prefill_zero_spill_psos: 1410
+- deepseek_mivt_spills: 0
+- prod24_passed: True (note: --all --strict-all-psos reports 492 legacy non-DeepSeek zero_spill_enforced=false kernels in Qwen libs)
+- layer4_shader_validation_passed: True
 - metal-lipo -archs apple10_archive_final.metallib: air64_v27 air64_v29 applegpu_g17d
 
-## 2. Production .metallib SHA-256 Manifest (M5 Ultra)
+### 1b. 8 DeepSeek-V4.1 + MIVT Metallibs (--strict-all-psos)
+- libraries_audited: 8
+- total_kernels: 144
+- total_psos_checked: 288
+- agx_inspected_psos: 288
+- unfiltered_max_spill_bytes: 0
+- max_tg_sram_bytes: 10384
+- passed: True
+- layer4_shader_validation_passed: True
+
+## 2. Production .metallib SHA-256 Manifest (M5 Ultra, 49 files, sorted by filename)
 5e5d647034dd3524db022aae852816e0ff6fbbbe8ec5fec9924995726e30b9c2  omlx_m5_affine_nax.metallib
 0a9d3a0051609df950334a2569640c410f38a30881f2ab0ff765c426de12e00c  omlx_m5_ane_pack_unpack.metallib
 67fc89c460d1d1f4b6e886ffd02843809824f3ac7723253e199e00a30a431c50  omlx_m5_attention_affine4.metallib
@@ -32,7 +44,7 @@ ad9e2293ca6e6b6ce94f6df39b621c324fadfbb51b38175e4a8f18ba92714994  omlx_m5_attent
 e07860b4f8d968decf70e593e55efb23127462af54be2cd70b026e5659c5ae05  omlx_m5_bf16_nax.metallib
 3f264232988e8c4adfb3f81de436236c745651d71031403c73d39194e8cf4c8f  omlx_m5_bounded_batch.metallib
 91afaf8b620dc6f3465acdb775657c8dd46ce13026e31f406ec9584df5e6f6bf  omlx_m5_cache_blend.metallib
-af652508a861420cbc988baa4ea93d5f59dae16fd7cd93bdf9057ad92f7a374b  omlx_m5_deepseek_v41_backend.metallib
+1abad0f708e09846c6330b334d1ce9e43ab842b14cd2dbca2a3a1e6fc0f28c9d  omlx_m5_deepseek_v41_backend.metallib
 373523f04fdfed4753e29b85fab84e220399bc0fffe8efebff1aa7d97f5dbcd9  omlx_m5_deepseek_v41_engram.metallib
 da2dbdb5357f086dd0e979e2bee2d970887c45076a8f05830343eb0c50809193  omlx_m5_deepseek_v41_hc.metallib
 98f68217e0064a2c1ab255d864c4ee113426dba4e4e8debb4bd56bcb284bacff  omlx_m5_deepseek_v41_mla_csa2.metallib
@@ -42,9 +54,9 @@ e8571de3177e0e90716f25611fe5674a1df46c4ccb95f642cac138fc26674abf  omlx_m5_dflash
 0c1dd4f8308e27be8c94e780e544703d78f31df171721b706a8177d7dd022eaa  omlx_m5_gdn_chunk_nax.metallib
 abb51af47e702cdbce59a3d583f768c6eefce049cd93fe5aa664e502e465fa3d  omlx_m5_gdn_layer.metallib
 76dda97065d71551e4be9233e5bac1e8163a6cf5ac2759e4a8d5f90fe06cb55d  omlx_m5_lora.metallib
-3cc02bef3a6271e394f027222b3ae21057face7eee8f0b6724fd213548554a22  omlx_m5_mivt_moe_decode.metallib
-e030c50acc9574836b147de9984e0b65a64a1df26e9b3c910db6b5c7d2221781  omlx_m5_mivt_verify_nax.metallib
-df916834bb77100b149432c77c9ae88dd4dd4f95e2eeabdf97e989083107c1aa  omlx_m5_mivt_wxa8_nax.metallib
+053345ec686c04c6ffddf529a8bdd0d0e0b9aed612d859f56090ccf6b6dd2273  omlx_m5_mivt_moe_decode.metallib
+f8a394dc900b522212297dc64028b163d42a56a6d98e54f4157ecc7489aef7fc  omlx_m5_mivt_verify_nax.metallib
+a70fd2a2a79c7c5bff1a96710a866ba8b625ea249563058759b0c5d7df374621  omlx_m5_mivt_wxa8_nax.metallib
 eefb2f91f088caa0a02067fdf374505e75c50d2ea7c2aea39861093ca848e1e4  omlx_m5_mla_attention.metallib
 07709b0ef148026818752662fe344f20e0801df63021a737b1ff8a685e5a9d62  omlx_m5_mlp.metallib
 229e4506a28a0875a7c0af02affdb380f7e91e8bf68334556c462d9575074dce  omlx_m5_moe.metallib
@@ -122,8 +134,8 @@ build/release/miv/omlx_m5_prefill_sram_spill_audit_tests:
 	/usr/lib/libobjc.A.dylib (compatibility version 1.0.0, current version 228.0.0)
 
 ## 4. Clean-Mac otool -L Audit (M4 Worktree)
-=== otool -L /Users/luochuhan/repo/omlx-backend-m5ultra-ninfer-deepseek-v4.1-flash-1214/build/release/serve/ninfer-metal-serve ===
-/Users/luochuhan/repo/omlx-backend-m5ultra-ninfer-deepseek-v4.1-flash-1214/build/release/serve/ninfer-metal-serve:
+=== otool -L build/release/serve/ninfer-metal-serve ===
+build/release/serve/ninfer-metal-serve:
 	/System/Library/Frameworks/Accelerate.framework/Versions/A/Accelerate (compatibility version 1.0.0, current version 4.0.0)
 	/System/Library/Frameworks/CoreGraphics.framework/Versions/A/CoreGraphics (compatibility version 64.0.0, current version 2050.1.6)
 	/System/Library/Frameworks/ImageIO.framework/Versions/A/ImageIO (compatibility version 1.0.0, current version 1.0.0)
@@ -138,8 +150,8 @@ build/release/miv/omlx_m5_prefill_sram_spill_audit_tests:
 	/usr/lib/libc++.1.dylib (compatibility version 1.0.0, current version 2200.32.0)
 	/usr/lib/libSystem.B.dylib (compatibility version 1.0.0, current version 1359.40.3)
 	/usr/lib/libobjc.A.dylib (compatibility version 1.0.0, current version 228.0.0)
-=== otool -L /Users/luochuhan/repo/omlx-backend-m5ultra-ninfer-deepseek-v4.1-flash-1214/build/release/miv/mseries_backendd ===
-/Users/luochuhan/repo/omlx-backend-m5ultra-ninfer-deepseek-v4.1-flash-1214/build/release/miv/mseries_backendd:
+=== otool -L build/release/miv/mseries_backendd ===
+build/release/miv/mseries_backendd:
 	/System/Library/Frameworks/Accelerate.framework/Versions/A/Accelerate (compatibility version 1.0.0, current version 4.0.0)
 	/System/Library/Frameworks/CoreGraphics.framework/Versions/A/CoreGraphics (compatibility version 64.0.0, current version 2050.1.6)
 	/System/Library/Frameworks/ImageIO.framework/Versions/A/ImageIO (compatibility version 1.0.0, current version 1.0.0)
@@ -151,8 +163,8 @@ build/release/miv/omlx_m5_prefill_sram_spill_audit_tests:
 	/usr/lib/libc++.1.dylib (compatibility version 1.0.0, current version 2200.32.0)
 	/usr/lib/libSystem.B.dylib (compatibility version 1.0.0, current version 1359.40.3)
 	/usr/lib/libobjc.A.dylib (compatibility version 1.0.0, current version 228.0.0)
-=== otool -L /Users/luochuhan/repo/omlx-backend-m5ultra-ninfer-deepseek-v4.1-flash-1214/build/release/miv/omlx_m5_dsv41_stage7_tests ===
-/Users/luochuhan/repo/omlx-backend-m5ultra-ninfer-deepseek-v4.1-flash-1214/build/release/miv/omlx_m5_dsv41_stage7_tests:
+=== otool -L build/release/miv/omlx_m5_dsv41_stage7_tests ===
+build/release/miv/omlx_m5_dsv41_stage7_tests:
 	/System/Library/Frameworks/Foundation.framework/Versions/C/Foundation (compatibility version 300.0.0, current version 5027.1.8)
 	/System/Library/Frameworks/Metal.framework/Versions/A/Metal (compatibility version 1.0.0, current version 383.1.0)
 	/System/Library/Frameworks/Accelerate.framework/Versions/A/Accelerate (compatibility version 1.0.0, current version 4.0.0)
@@ -164,8 +176,8 @@ build/release/miv/omlx_m5_prefill_sram_spill_audit_tests:
 	/usr/lib/libc++.1.dylib (compatibility version 1.0.0, current version 2200.32.0)
 	/usr/lib/libSystem.B.dylib (compatibility version 1.0.0, current version 1359.40.3)
 	/usr/lib/libobjc.A.dylib (compatibility version 1.0.0, current version 228.0.0)
-=== otool -L /Users/luochuhan/repo/omlx-backend-m5ultra-ninfer-deepseek-v4.1-flash-1214/build/release/miv/omlx_m5_prefill_sram_spill_audit_tests ===
-/Users/luochuhan/repo/omlx-backend-m5ultra-ninfer-deepseek-v4.1-flash-1214/build/release/miv/omlx_m5_prefill_sram_spill_audit_tests:
+=== otool -L build/release/miv/omlx_m5_prefill_sram_spill_audit_tests ===
+build/release/miv/omlx_m5_prefill_sram_spill_audit_tests:
 	/System/Library/Frameworks/Foundation.framework/Versions/C/Foundation (compatibility version 300.0.0, current version 5027.1.8)
 	/System/Library/Frameworks/Metal.framework/Versions/A/Metal (compatibility version 1.0.0, current version 383.1.0)
 	/usr/lib/libc++.1.dylib (compatibility version 1.0.0, current version 2200.32.0)
@@ -173,9 +185,15 @@ build/release/miv/omlx_m5_prefill_sram_spill_audit_tests:
 	/System/Library/Frameworks/CoreFoundation.framework/Versions/A/CoreFoundation (compatibility version 150.0.0, current version 5027.1.8)
 	/usr/lib/libobjc.A.dylib (compatibility version 1.0.0, current version 228.0.0)
 
-## 5. Regression Test Summary
-- M4 CTest (`ctest -R "dsv41|serve_e2e"`): 7/7 passed
-- M4 CTest (`ctest -R "dsv41|deepseek"`): 7/7 passed
-- M4 `omlx_m5_dsv41_stage7_tests --mode unit`: passed
-- M5U `omlx_m5_dsv41_stage7_tests --mode unit`: passed
-- M5U `omlx_m5_dsv41_stage6_serve_tests` unit + 40-case HF tokenizer parity: passed (0 mismatches)
+## 5. Regression & Stability Summary (Post Engram I/O Pool UAF Fix)
+- M4 CTest (`ctest -R "dsv41|prefill_sram_spill|serve_e2e"`): 8/8 passed
+- M4 `MTL_SHADER_VALIDATION=1` `omlx_m5_dsv41_stage7_tests --mode unit`: passed (includes 200-step / 10,350-row Engram mixed-width stress, 0 mismatches)
+- M5U `omlx_m5_dsv41_stage6_tests`: passed
+- M5U `omlx_m5_dsv41_stage6_serve_tests`: passed
+- M5U `MTL_SHADER_VALIDATION=1` `omlx_m5_dsv41_stage7_tests --mode unit`: 5/5 consecutive passes (0 crashes, 200 steps / 10,350 rows / 0 mismatches each)
+- M5U 763B `perf-gate`: passed (`phys=195.62 GiB, comp=0, swap=0`)
+- M5U 763B `passkey` (`32K/32K_dup/128K/256K`): 4/4 (100%) hit, 32K/32K_dup bit-exact (`phys=189.09 GiB, swap=0`)
+- M5U 763B `kl-eval` (Option A 368-doc, 73,973 tokens, `--chunk-size 256`): `aya=0.090983 (+0.000834)`, `code=0.032158 (-0.000364)`, `top1=0.922418` (`phys=189.27 GiB`)
+- M5U 763B `toolcall` (24r + dup): 24/24 valid, round-24 dup bit-exact (`phys=188.38 GiB, swap=0`)
+- M5U 763B `smoke763b`: passed, bit-identical to S4 (`T=0` & `T=0.6 PositionCoupledV1`, `phys=193.48 GiB, comp=0, swap=0`)
+- M5U 763B `ninfer-metal-serve` symmetric cold-start 24r + B=4 + NvmeKvTier soak (S4 artifact, zero shader changes): passed (`startup=52.52s`, `prefix_hit=96.39%/98.50%`, `B=4=98.04%`, `NVMe restore=98.79%`, `peak_rss=191.73 GiB`, `comp=0, swap=0`)

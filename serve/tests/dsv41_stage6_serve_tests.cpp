@@ -6,6 +6,7 @@
 #include "omlx_m5/uma_memory_arbiter.h"
 #include "serve/chat_template.h"
 #include "serve/config.h"
+#include "serve/prompt_prep_cache.h"
 #include "serve/tokenizer.h"
 
 #include <nlohmann/json.hpp>
@@ -286,6 +287,106 @@ int run_unit_mode() {
             "DeepSeekV3 added/special token encode mismatch");
     require(dsv3_tok.decode(dsml_ids, DecodeOptions{.skip_special_tokens = false}) == dsml_sample,
             "DeepSeekV3 decode round-trip mismatch");
+
+    // 5. S4: DeepSeek-V4.1 L2 + L3 PromptPreparationCache delta splice parity
+    {
+      Json tok_ds = tok_json;
+      tok_ds["added_tokens"].push_back(
+          {{"id", next_id + 2}, {"content", "<｜User｜>"}, {"single_word", false}, {"lstrip", false}, {"rstrip", false}, {"normalized", false}, {"special", true}});
+      tok_ds["added_tokens"].push_back(
+          {{"id", next_id + 3}, {"content", "<｜Assistant｜>"}, {"single_word", false}, {"lstrip", false}, {"rstrip", false}, {"normalized", false}, {"special", true}});
+      tok_ds["added_tokens"].push_back(
+          {{"id", next_id + 4}, {"content", "<think>"}, {"single_word", false}, {"lstrip", false}, {"rstrip", false}, {"normalized", false}, {"special", true}});
+      tok_ds["added_tokens"].push_back(
+          {{"id", next_id + 5}, {"content", "</think>"}, {"single_word", false}, {"lstrip", false}, {"rstrip", false}, {"normalized", false}, {"special", true}});
+      Tokenizer ds_tok(TokenizerResources{.tokenizer_json = tok_ds.dump()});
+
+      const std::string ds_tmpl_src =
+          "{%- set DSML = \"｜DSML｜\" -%}\n"
+          "{%- set thinking = true -%}\n"
+          "{{- \"<｜begin▁of▁sentence｜>\" -}}\n"
+          "{%- for m in messages -%}\n"
+          "{%- if m.role == \"system\" -%}{{- \"<｜System｜>\" ~ (m.content or \"\") -}}"
+          "{%- if tools -%}{{- \"<｜DSML｜ calls>\" ~ tools[0].function.name ~ \"</｜DSML｜ calls>\" -}}{%- endif -%}"
+          "{%- elif m.role == \"user\" -%}{{- \"<｜User｜>\" ~ (m.content or \"\") -}}"
+          "{%- elif m.role == \"tool\" -%}{{- \"<｜User｜>\" ~ \"<tool_result>\" ~ (m.content or \"\") ~ \"</tool_result>\" -}}"
+          "{%- elif m.role == \"assistant\" -%}{{- (m.reasoning_content or \"\") ~ \"</think>\" ~ (m.content or \"\") ~ \"<｜end▁of▁sentence｜>\" -}}"
+          "{%- endif -%}"
+          "{%- if loop.last and add_generation_prompt -%}{{- \"<｜Assistant｜><think>\" -}}{%- elif not loop.last and messages[loop.index0 + 1].role == \"assistant\" -%}{{- \"<｜Assistant｜><think>\" -}}{%- endif -%}"
+          "{%- endfor -%}";
+      const auto ds_tmpl = ChatTemplate::from_source(ds_tmpl_src, "deepseek_v41");
+      const OrderedJson ds_tools = OrderedJson::array({
+          {{"type", "function"}, {"function", {{"name", "read_file"}}}},
+      });
+      PromptPreparationCache warm_cache;
+      OrderedJson msgs1 = OrderedJson::array({
+          {{"role", "system"}, {"content", "s0"}},
+          {{"role", "user"}, {"content", "abc"}},
+      });
+      const auto p1 = warm_cache.prepare_chat_prompt(
+          "dsv41", ds_tmpl, ds_tok, msgs1, ds_tools, OrderedJson::object(),
+          {}, true, true, "sess1");
+      require(p1.pregen_history_token_offset > 0U,
+              "S4 DS41 Turn 1 missing pregen_history_token_offset");
+
+      // Record Turn 1 assistant turn verbatim using <｜end▁of▁sentence｜>
+      OrderedJson asst1 = OrderedJson{
+          {"role", "assistant"},
+          {"reasoning_content", "foo"},
+          {"content", "123"},
+      };
+      std::vector<std::int32_t> turn1_toks(
+          p1.prompt_tokens->begin() + static_cast<std::ptrdiff_t>(p1.pregen_history_token_offset),
+          p1.prompt_tokens->end());
+      for (int id : ds_tok.encode("foo</think>123<｜end▁of▁sentence｜>")) {
+        turn1_toks.push_back(static_cast<std::int32_t>(id));
+      }
+      warm_cache.record_assistant_turn_tokens(asst1, turn1_toks, "dsv41");
+
+      OrderedJson msgs2 = msgs1;
+      msgs2.push_back(asst1);
+      msgs2.push_back(OrderedJson{{"role", "tool"}, {"content", "abc"}});
+      const auto p2_warm = warm_cache.prepare_chat_prompt(
+          "dsv41", ds_tmpl, ds_tok, msgs2, ds_tools, OrderedJson::object(),
+          {}, true, true, "sess1");
+
+      PromptPreparationCache cold_cache;
+      const auto p2_cold = cold_cache.prepare_chat_prompt(
+          "dsv41", ds_tmpl, ds_tok, msgs2, ds_tools, OrderedJson::object(),
+          {}, true, true, "sess1");
+      require(*p2_warm.prompt_tokens == *p2_cold.prompt_tokens,
+              "S4 DS41 L2+L3 Turn 2 tokens diverged from cold full render");
+      require(warm_cache.l2_hits() >= 1U && warm_cache.l3_hits() >= 1U,
+              "S4 DS41 expected l2_hits >= 1 and l3_hits >= 1 on Turn 2");
+
+      // Turn 3
+      OrderedJson asst2 = OrderedJson{
+          {"role", "assistant"},
+          {"reasoning_content", "abc"},
+          {"content", "123"},
+      };
+      std::vector<std::int32_t> turn2_toks(
+          p2_warm.prompt_tokens->begin() + static_cast<std::ptrdiff_t>(p2_warm.pregen_history_token_offset),
+          p2_warm.prompt_tokens->end());
+      for (int id : ds_tok.encode("abc</think>123<｜end▁of▁sentence｜>")) {
+        turn2_toks.push_back(static_cast<std::int32_t>(id));
+      }
+      warm_cache.record_assistant_turn_tokens(asst2, turn2_toks, "dsv41");
+      OrderedJson msgs3 = msgs2;
+      msgs3.push_back(asst2);
+      msgs3.push_back(OrderedJson{{"role", "user"}, {"content", "  123"}});
+      const auto p3_warm = warm_cache.prepare_chat_prompt(
+          "dsv41", ds_tmpl, ds_tok, msgs3, ds_tools, OrderedJson::object(),
+          {}, true, true, "sess1");
+      PromptPreparationCache cold_cache3;
+      const auto p3_cold = cold_cache3.prepare_chat_prompt(
+          "dsv41", ds_tmpl, ds_tok, msgs3, ds_tools, OrderedJson::object(),
+          {}, true, true, "sess1");
+      require(*p3_warm.prompt_tokens == *p3_cold.prompt_tokens,
+              "S4 DS41 L2+L3 Turn 3 tokens diverged from cold full render");
+      require(warm_cache.l2_hits() >= 2U && warm_cache.l3_hits() >= 2U,
+              "S4 DS41 expected l2_hits >= 2 and l3_hits >= 2 on Turn 3");
+    }
   }
 
   std::cout << Json{{"mode", "unit"}, {"passed", true}}.dump(2) << '\n';

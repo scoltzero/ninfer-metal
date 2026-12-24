@@ -76,6 +76,14 @@ public:
   void read_single_row_packed(std::int64_t row_id, std::span<std::uint8_t> dst,
                               bool prefer_pread = true) const;
 
+  // Reads a contiguous batch of rows (ideally sorted ascending) into `dst`
+  // (size >= row_ids.size() * row_bytes()), coalescing nearby sorted rows
+  // within a 16 KiB window into a single ::pread and flushing atomic counters
+  // once at exit.
+  void read_sorted_rows_packed_range(std::span<const std::int64_t> row_ids,
+                                     std::uint8_t *dst,
+                                     bool coalesce_pages = true) const;
+
   // Prefill bulk lookup: sorts & deduplicates row_ids, coalesces page advises,
   // executes parallel pread on SSD-offload paths, and scatters back in order.
   [[nodiscard]] std::vector<std::uint8_t>

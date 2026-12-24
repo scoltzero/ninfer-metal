@@ -14,6 +14,9 @@ constexpr std::string_view kImStart = "<|im_start|>";
 constexpr std::string_view kImEnd = "<|im_end|>";
 constexpr std::string_view kImStartSystem = "<|im_start|>system";
 constexpr std::string_view kImStartAssistant = "<|im_start|>assistant";
+constexpr std::string_view kDsUser = "<｜User｜>";
+constexpr std::string_view kDsSystem = "<｜System｜>";
+constexpr std::string_view kDsEos = "<｜end▁of▁sentence｜>";
 constexpr std::string_view kDeltaAnchorContent = "__MIV_DELTA_ANCHOR__";
 constexpr std::size_t kAutoPinSystemMinTokens = 256U;
 constexpr std::size_t kMaxExplicitCacheControlBreakpoints = 4U;
@@ -509,6 +512,157 @@ bool template_kwargs_clear_history_thinking(const OrderedJson &kwargs) {
   return false;
 }
 
+bool dsv41_effective_drop_thinking(const OrderedJson &normalized_tools,
+                                   const OrderedJson &kwargs) {
+  if (normalized_tools.is_array() && !normalized_tools.empty()) {
+    return false;
+  }
+  bool thinking = true;
+  if (kwargs.is_object()) {
+    if (const auto it = kwargs.find("thinking_mode");
+        it != kwargs.end() && it->is_string()) {
+      thinking = (it->get_ref<const std::string &>() == "thinking");
+    } else if (const auto it2 = kwargs.find("thinking");
+               it2 != kwargs.end() && it2->is_boolean()) {
+      thinking = it2->get<bool>();
+    } else if (const auto it3 = kwargs.find("enable_thinking");
+               it3 != kwargs.end() && it3->is_boolean()) {
+      thinking = it3->get<bool>();
+    } else if (const auto it4 = kwargs.find("reasoning_effort");
+               it4 != kwargs.end() && it4->is_string() &&
+               it4->get_ref<const std::string &>() == "none") {
+      thinking = false;
+    }
+  }
+  bool drop_thinking = true;
+  if (kwargs.is_object()) {
+    if (const auto it = kwargs.find("drop_thinking");
+        it != kwargs.end() && it->is_boolean()) {
+      drop_thinking = it->get<bool>();
+    }
+  }
+  return thinking && drop_thinking;
+}
+
+std::optional<DeltaTurnEncodeResult> try_render_and_encode_dsv41_delta_turns(
+    const ChatTemplate &tmpl, const Tokenizer &tok,
+    std::string_view prev_last_role, const OrderedJson *prev_assistant_msg,
+    const OrderedJson &delta_messages, const OrderedJson &normalized_tools,
+    const OrderedJson &template_kwargs, bool add_generation_prompt,
+    const std::function<bool()> &is_cancelled) {
+  if (!delta_messages.is_array() || delta_messages.empty()) {
+    return std::nullopt;
+  }
+  if (prev_last_role != "assistant") {
+    return std::nullopt;
+  }
+  if (dsv41_effective_drop_thinking(normalized_tools, template_kwargs)) {
+    return std::nullopt;
+  }
+  const std::string delta_first_role = message_role(delta_messages[0]);
+  if (delta_first_role != "user" && delta_first_role != "tool" &&
+      delta_first_role != "system") {
+    return std::nullopt;
+  }
+
+  check_cancelled(is_cancelled);
+
+  OrderedJson anchor_only = OrderedJson::array();
+  anchor_only.push_back(OrderedJson{
+      {"role", "system"},
+      {"content", ""},
+  });
+  anchor_only.push_back(OrderedJson{
+      {"role", "user"},
+      {"content", std::string(kDeltaAnchorContent)},
+  });
+  if (prev_assistant_msg != nullptr && prev_assistant_msg->is_object()) {
+    anchor_only.push_back(*prev_assistant_msg);
+  } else {
+    anchor_only.push_back(OrderedJson{
+        {"role", "assistant"},
+        {"content", "ok"},
+    });
+  }
+
+  OrderedJson anchored_delta = anchor_only;
+  for (const auto &msg : delta_messages) {
+    anchored_delta.push_back(msg);
+  }
+
+  ChatRenderResult anchor_rendered = tmpl.render_ordered(
+      anchor_only, normalized_tools, template_kwargs,
+      /*add_generation_prompt=*/false);
+  if (anchor_rendered.prompt_text.empty() ||
+      !anchor_rendered.prompt_text.ends_with(kDsEos)) {
+    return std::nullopt;
+  }
+
+  check_cancelled(is_cancelled);
+
+  ChatRenderResult anchored_nogen = tmpl.render_ordered(
+      anchored_delta, normalized_tools, template_kwargs,
+      /*add_generation_prompt=*/false);
+  ChatRenderResult anchored_gen = add_generation_prompt
+                                      ? tmpl.render_ordered(
+                                            anchored_delta, normalized_tools,
+                                            template_kwargs,
+                                            /*add_generation_prompt=*/true)
+                                      : anchored_nogen;
+  const std::size_t strip_len = anchor_rendered.prompt_text.size();
+  if (anchored_gen.prompt_text.size() <= strip_len ||
+      anchored_nogen.prompt_text.size() <= strip_len ||
+      !anchored_gen.prompt_text.starts_with(anchor_rendered.prompt_text) ||
+      !anchored_nogen.prompt_text.starts_with(anchor_rendered.prompt_text) ||
+      !anchored_gen.prompt_text.starts_with(anchored_nogen.prompt_text)) {
+    return std::nullopt;
+  }
+
+  std::string delta_text = anchored_gen.prompt_text.substr(strip_len);
+  const std::size_t delta_history_byte_end =
+      anchored_nogen.prompt_text.size() - strip_len;
+  std::vector<ByteSpan> delta_spans;
+  delta_spans.reserve(anchored_gen.literal_spans.size());
+  for (const ByteSpan span : anchored_gen.literal_spans) {
+    if (span.end <= strip_len) {
+      continue;
+    }
+    if (span.begin < strip_len) {
+      return std::nullopt;
+    }
+    delta_spans.push_back(
+        ByteSpan{.begin = span.begin - strip_len, .end = span.end - strip_len});
+  }
+
+  const bool starts_user =
+      delta_text.starts_with(kDsUser) && !overlaps(delta_spans, 0, kDsUser.size());
+  const bool starts_sys =
+      delta_text.starts_with(kDsSystem) && !overlaps(delta_spans, 0, kDsSystem.size());
+  if (!starts_user && !starts_sys) {
+    return std::nullopt;
+  }
+
+  std::vector<std::size_t> byte_boundaries = {delta_history_byte_end};
+  EncodeOptions encode_opts;
+  encode_opts.is_cancelled = is_cancelled;
+  const BoundaryEncodedText encoded = tok.encode_with_boundaries(
+      delta_text, byte_boundaries, encode_opts, delta_spans);
+
+  DeltaTurnEncodeResult out;
+  out.delta_text = std::move(delta_text);
+  out.delta_literal_spans = std::move(delta_spans);
+  out.delta_tokens.reserve(encoded.input_ids.size());
+  for (const int id : encoded.input_ids) {
+    out.delta_tokens.push_back(static_cast<std::int32_t>(id));
+  }
+  out.delta_history_byte_end = delta_history_byte_end;
+  out.delta_history_token_count =
+      encoded.boundaries[0].exact_frontier.value_or(
+          encoded.boundaries[0].stable_frontier);
+  out.prompt_opens_think = anchored_gen.prompt_opens_think;
+  return out;
+}
+
 std::vector<std::int32_t> to_int32_tokens(const std::vector<int> &src) {
   std::vector<std::int32_t> out;
   out.reserve(src.size());
@@ -751,7 +905,10 @@ PromptPreparationCache::try_render_and_encode_delta_turns(
   DeltaTurnEncodeResult out;
   out.delta_text = std::move(delta_text);
   out.delta_literal_spans = std::move(delta_spans);
-  out.delta_tokens = to_int32_tokens(encoded.input_ids);
+  out.delta_tokens.reserve(encoded.input_ids.size());
+  for (const int id : encoded.input_ids) {
+    out.delta_tokens.push_back(static_cast<std::int32_t>(id));
+  }
   out.delta_history_byte_end = delta_history_byte_end;
   out.delta_history_token_count =
       encoded.boundaries[0].exact_frontier.value_or(
@@ -1009,11 +1166,21 @@ PreparedPromptPlan PromptPreparationCache::prepare_chat_prompt(
         }
       }
 
-      if (auto delta_res = try_render_and_encode_delta_turns(
-              tmpl, tok, prev_role, delta_messages, template_kwargs,
-              /*add_generation_prompt=*/true, delta_explicit_indices,
-              is_cancelled);
-          delta_res.has_value()) {
+      const OrderedJson *prev_asst_ptr =
+          (l3_match.has_value() && matched_k < msg_count)
+              ? &normalized_messages[matched_k]
+              : nullptr;
+      auto delta_res =
+          tmpl.metadata().uses_deepseek_v41_dsml
+              ? try_render_and_encode_dsv41_delta_turns(
+                    tmpl, tok, prev_role, prev_asst_ptr, delta_messages,
+                    normalized_tools, template_kwargs,
+                    /*add_generation_prompt=*/true, is_cancelled)
+              : try_render_and_encode_delta_turns(
+                    tmpl, tok, prev_role, delta_messages, template_kwargs,
+                    /*add_generation_prompt=*/true, delta_explicit_indices,
+                    is_cancelled);
+      if (delta_res.has_value()) {
         std::vector<std::int32_t> combined_tokens;
         const std::size_t l3_tok_count =
             l3_match.has_value() ? l3_match->exact_turn_tokens.size() : 0U;
@@ -1362,13 +1529,19 @@ PreparedPromptPlan PromptPreparationCache::prepare_chat_prompt(
 
   checkpoints = normalize_checkpoints(std::move(checkpoints), total_tokens);
 
-  // Build L2 prefix cache record if we have a verified ChatML turn-closed history boundary.
+  // Build L2 prefix cache record if we have a verified ChatML turn-closed history boundary
+  // or a DeepSeek-V4.1 history boundary with drop_thinking disabled.
+  const bool dsv41_l2_eligible =
+      tmpl.metadata().uses_deepseek_v41_dsml &&
+      !dsv41_effective_drop_thinking(normalized_tools, template_kwargs) &&
+      history_tok_end > 0U && history_tok_end < total_tokens;
   std::optional<IncrementalMessagePrefix> new_prefix;
   if (l2_capacity_ > 0U && msg_count > 0U && history_byte_end.has_value() &&
       history_pending_idx.has_value() && history_tok_end > 0U &&
       history_tok_end < total_tokens &&
-      ends_with_chatml_turn_close(std::string_view(rendered.prompt_text)
-                                      .substr(0, *history_byte_end))) {
+      (ends_with_chatml_turn_close(std::string_view(rendered.prompt_text)
+                                       .substr(0, *history_byte_end)) ||
+       dsv41_l2_eligible)) {
     IncrementalMessagePrefix pref;
     pref.message_count = msg_count;
     pref.last_message_role = message_role(normalized_messages[msg_count - 1U]);

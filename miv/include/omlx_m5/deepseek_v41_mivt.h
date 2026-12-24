@@ -199,14 +199,15 @@ public:
       const MetalContext &context, const std::filesystem::path &libraries_dir,
       std::vector<std::shared_ptr<const DeepSeekEngramTable>> layer_tables,
       std::size_t max_rows_per_layer = 256,
-      bool disable_shared_event = false);
+      bool disable_shared_event = false,
+      bool enable_overlap_opt = true);
   ~DeepSeekEngramSharedEventBridge();
   DeepSeekEngramSharedEventBridge(const DeepSeekEngramSharedEventBridge &) = delete;
   DeepSeekEngramSharedEventBridge &
   operator=(const DeepSeekEngramSharedEventBridge &) = delete;
 
-  // Schedules L1-first -> L14 async SSD pread into double-buffered UMA staging
-  // slot `(step_id & 1)` and signals MTLSharedEvent per layer upon completion.
+  // Schedules L1-first -> L14 async SSD pread into ring-buffered UMA staging
+  // slot `(step_id & 3)` and signals MTLSharedEvent per layer upon completion.
   void begin_step_async(std::uint64_t step_id,
                         std::vector<std::vector<std::int64_t>> layer_row_ids);
 
@@ -217,11 +218,23 @@ public:
                                        std::size_t layer_slot,
                                        const MetalBuffer &dst_bf16_buffer);
 
+  // Blocks until background staging for `step_id` finishes (used to drain
+  // cancelled/mismatched lookahead prefetches before ring-slot reuse).
+  void wait_step_complete(std::uint64_t step_id) const;
+
+  // Drops bookkeeping for a step that was prefetched but never consumed.
+  void discard_step(std::uint64_t step_id);
+
+  [[nodiscard]] bool overlap_opt_enabled() const noexcept;
   [[nodiscard]] std::uint64_t metal_staging_uma_bytes() const noexcept;
   [[nodiscard]] double last_step_io_ms() const noexcept;
   [[nodiscard]] double last_step_l1_io_ms() const noexcept;
   [[nodiscard]] double last_step_l14_io_ms() const noexcept;
   [[nodiscard]] std::uint64_t last_step_rows_read() const noexcept;
+  [[nodiscard]] double step_io_ms(std::uint64_t step_id) const noexcept;
+  [[nodiscard]] double step_l1_io_ms(std::uint64_t step_id) const noexcept;
+  [[nodiscard]] double step_l14_io_ms(std::uint64_t step_id) const noexcept;
+  [[nodiscard]] std::uint64_t step_rows_read(std::uint64_t step_id) const noexcept;
 
 private:
   class Impl;

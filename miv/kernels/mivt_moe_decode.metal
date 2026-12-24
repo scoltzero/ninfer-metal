@@ -387,3 +387,305 @@ DEFINE_MIVT_DECODE_GATE_UP_V3(omlx_m5_mivt_moe_gate_up_swiglu_decode_v3_t3, 2u)
 DEFINE_MIVT_DECODE_DOWN_REDUCE_V3(omlx_m5_mivt_moe_down_reduce_decode_v3_t2, 0u)
 DEFINE_MIVT_DECODE_DOWN_REDUCE_V3(omlx_m5_mivt_moe_down_reduce_decode_v3_t2p5, 1u)
 DEFINE_MIVT_DECODE_DOWN_REDUCE_V3(omlx_m5_mivt_moe_down_reduce_decode_v3_t3, 2u)
+
+// ============================================================================
+// S6-C-2e: V5 Half-Buffered Register-Pressure-Reduced `t3` Decode Kernels
+// Exact 0-ULP equivalent of `mivt_direct_accum_sub_f32<6, 12, 24>` using
+// wb[3] per half (12 GPRs instead of 24 GPRs) + `word0`/`word12` wrap handling.
+// ============================================================================
+inline void mivt_direct_accum_halfbuf_t3_f32(
+    const device uint *tq_words,
+    ulong tile_g_u32,
+    uint sub,
+    const device float *x_sub,
+    thread float (&acc)[16]) {
+  float4 xv[4];
+  #pragma clang loop unroll(full)
+  for (uint ql = 0u; ql < 4u; ++ql) {
+    xv[ql] = *reinterpret_cast<const device float4 *>(x_sub + ql * 4u);
+  }
+  uint word0;
+  // Half 0: rl = 0..7 (wi = 0..11; only rl=7,ql=3 crosses wi=11 -> word12)
+  {
+    uint4 wb[3];
+    #pragma clang loop unroll(full)
+    for (uint q4 = 0u; q4 < 3u; ++q4) {
+      wb[q4] = *reinterpret_cast<const device uint4 *>(
+          tq_words + tile_g_u32 + ((ulong(q4) * 4ul + ulong(sub)) * 4ul));
+    }
+    word0 = wb[0].x;
+    #pragma clang loop unroll(full)
+    for (uint ql = 0u; ql < 4u; ++ql) {
+      #pragma clang loop unroll(full)
+      for (uint rl = 0u; rl < 8u; ++rl) {
+        const uint bp = (rl * 4u + ql) * 12u;
+        const uint wi = bp >> 5u;
+        const uint bo = bp & 31u;
+        const uint w0 = wb[wi >> 2u][wi & 3u];
+        uint st;
+        if (bo == 0u) {
+          st = w0 & 0xFFFFu;
+        } else if (bo <= 16u) {
+          st = (w0 >> bo) & 0xFFFFu;
+        } else {
+          const uint wi1 = wi + 1u;
+          const uint w1 =
+              (wi1 < 12u)
+                  ? wb[wi1 >> 2u][wi1 & 3u]
+                  : tq_words[tile_g_u32 + ((3ul * 4ul + ulong(sub)) * 4ul)];
+          st = ((w0 >> bo) | (w1 << (32u - bo))) & 0xFFFFu;
+        }
+        acc[rl] += dot(mivt_syav_decode_quad_s8_f4(st, ql), xv[ql]);
+      }
+    }
+  }
+  // Half 1: rl = 8..15 (wi = 12..23 -> local 0..11; only rl=15,ql=3 wraps to word0)
+  {
+    uint4 wb[3];
+    #pragma clang loop unroll(full)
+    for (uint q4 = 0u; q4 < 3u; ++q4) {
+      wb[q4] = *reinterpret_cast<const device uint4 *>(
+          tq_words + tile_g_u32 + ((ulong(3u + q4) * 4ul + ulong(sub)) * 4ul));
+    }
+    #pragma clang loop unroll(full)
+    for (uint ql = 0u; ql < 4u; ++ql) {
+      #pragma clang loop unroll(full)
+      for (uint rl = 8u; rl < 16u; ++rl) {
+        const uint bp = (rl * 4u + ql) * 12u;
+        const uint wi = (bp >> 5u) - 12u;
+        const uint bo = bp & 31u;
+        const uint w0 = wb[wi >> 2u][wi & 3u];
+        uint st;
+        if (bo == 0u) {
+          st = w0 & 0xFFFFu;
+        } else if (bo <= 16u) {
+          st = (w0 >> bo) & 0xFFFFu;
+        } else {
+          const uint wi1 = wi + 1u;
+          const uint w1 = (wi1 < 12u) ? wb[wi1 >> 2u][wi1 & 3u] : word0;
+          st = ((w0 >> bo) | (w1 << (32u - bo))) & 0xFFFFu;
+        }
+        acc[rl] += dot(mivt_syav_decode_quad_s8_f4(st, ql), xv[ql]);
+      }
+    }
+  }
+}
+
+[[max_total_threads_per_threadgroup(128)]]
+kernel void omlx_m5_mivt_moe_gate_up_swiglu_decode_v5_128t_t3(
+    const device uint *tq_words_w1 [[buffer(0)]],
+    const device half *tq_rscale_w1 [[buffer(1)]],
+    const device uchar *tq_osign_w1 [[buffer(2)]],
+    const device uint *tq_words_w3 [[buffer(3)]],
+    const device half *tq_rscale_w3 [[buffer(4)]],
+    const device uchar *tq_osign_w3 [[buffer(5)]],
+    const device uchar *tq_isign_w2 [[buffer(6)]],
+    const device float *x_rot [[buffer(7)]],
+    const device float *xsum_buf [[buffer(8)]],
+    const device uint *expert_ids [[buffer(9)]],
+    device float *mid_rot [[buffer(10)]],
+    device float *mid_block_xsum [[buffer(11)]],
+    constant MivtDecodeGateUpParams &p [[buffer(12)]],
+    uint tg_id [[threadgroup_position_in_grid]],
+    uint lane [[thread_index_in_simdgroup]],
+    uint sg [[simdgroup_index_in_threadgroup]]) {
+  constexpr uint kWG = 6u;
+  constexpr float kUnit = MivtFormatTraits<2u>::kUnit;
+  const uint blocks_per_slot = p.nt / 4u;
+  const uint slot = tg_id / blocks_per_slot;
+  const uint tn4 = tg_id % blocks_per_slot;
+  if (slot >= p.num_active) {
+    return;
+  }
+  const uint tn_local = sg;
+  const uint e_id = expert_ids[slot];
+  const uint tn = tn4 * 4u + tn_local;
+  const uint is_w3 = lane >> 4u;
+  const uint sub = lane & 3u;
+  const uint g_lane = (lane >> 2u) & 3u;
+  const device uint *src_w = (is_w3 == 0u) ? tq_words_w1 : tq_words_w3;
+  float acc[16];
+  #pragma clang loop unroll(full)
+  for (uint r = 0u; r < 16u; ++r) {
+    acc[r] = 0.0f;
+  }
+  if (tn < p.nt) {
+    const ulong tile_g_base =
+        ulong(e_id) * p.expert_stride_u32 +
+        ulong(tn) * ulong(p.kt_groups) * ulong(kWG) * 16ul;
+    for (uint g = g_lane; g < p.kt_groups; g += 4u) {
+      const ulong base_g = tile_g_base + ulong(g) * ulong(kWG) * 16ul;
+      mivt_direct_accum_halfbuf_t3_f32(
+          src_w, base_g, sub, x_rot + g * 64u + sub * 16u, acc);
+    }
+  }
+  #pragma clang loop unroll(full)
+  for (uint d = 0u; d < 4u; ++d) {
+    const ushort m = ushort(1u << d);
+    #pragma clang loop unroll(full)
+    for (uint r = 0u; r < 16u; ++r) {
+      acc[r] += simd_shuffle_xor(acc[r], m);
+    }
+  }
+  threadgroup float tg_g[4][16];
+  threadgroup float tg_u[4][16];
+  threadgroup float tg_mid[64];
+  if ((lane & 15u) == 0u) {
+    if (is_w3 == 0u) {
+      #pragma clang loop unroll(full)
+      for (uint r = 0u; r < 16u; ++r) tg_g[tn_local][r] = acc[r];
+    } else {
+      #pragma clang loop unroll(full)
+      for (uint r = 0u; r < 16u; ++r) tg_u[tn_local][r] = acc[r];
+    }
+  }
+  simdgroup_barrier(mem_flags::mem_threadgroup);
+  if (lane < 16u && tn < p.nt) {
+    const uint out_r = tn * 16u + lane;
+    const ulong rs_idx = ulong(e_id) * ulong(p.n_dim) + ulong(out_r);
+    const float xsum = xsum_buf[0];
+    float gv = float(tq_rscale_w1[rs_idx]) * kUnit *
+               fma(kMivtSyAvDeltaC, xsum, tg_g[tn_local][lane]);
+    float uv = float(tq_rscale_w3[rs_idx]) * kUnit *
+               fma(kMivtSyAvDeltaC, xsum, tg_u[tn_local][lane]);
+    gv = mivt_fwht16_lane16(gv, lane);
+    uv = mivt_fwht16_lane16(uv, lane);
+    const ulong os_off = ulong(e_id) * ulong(p.osign_stride_bytes);
+    gv *= mivt_read_bitmask_sign(tq_osign_w1, os_off, out_r);
+    uv *= mivt_read_bitmask_sign(tq_osign_w3, os_off, out_r);
+    const float swi = mivt_dsv41_clamped_swiglu(gv, uv, p.swiglu_limit);
+    const ulong w2_is_off = (p.w2_isign_stride_bytes == 0u)
+                                ? 0ul
+                                : ulong(e_id) * ulong(p.w2_isign_stride_bytes);
+    tg_mid[tn_local * 16u + lane] =
+        swi * mivt_read_bitmask_sign(tq_isign_w2, w2_is_off, out_r);
+  }
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  if (sg == 0u) {
+    float v0 = tg_mid[lane * 2u + 0u];
+    float v1 = tg_mid[lane * 2u + 1u];
+    omlx_m5_fwht64_sg32(v0, v1, lane);
+    const ulong mid_base =
+        ulong(slot) * ulong(p.n_dim) + ulong(tn4 * 64u) + ulong(lane * 2u);
+    mid_rot[mid_base + 0ul] = v0;
+    mid_rot[mid_base + 1ul] = v1;
+    const float blk_sum = simd_sum(v0 + v1);
+    if (lane == 0u) {
+      mid_block_xsum[ulong(slot) * ulong(p.inter_blocks) + ulong(tn4)] =
+          blk_sum;
+    }
+  }
+}
+
+[[max_total_threads_per_threadgroup(96)]]
+kernel void omlx_m5_mivt_moe_down_reduce_decode_v5_flat24_96t_t3(
+    const device uint *tq_words_w2 [[buffer(0)]],
+    const device half *tq_rscale_w2 [[buffer(1)]],
+    const device uchar *tq_osign_w2 [[buffer(2)]],
+    const device float *mid_rot [[buffer(3)]],
+    const device float *mid_xsum [[buffer(4)]],
+    const device uint *expert_ids [[buffer(5)]],
+    const device float *route_weights [[buffer(6)]],
+    const device float *shared_out [[buffer(7)]],
+    const device float *residual [[buffer(8)]],
+    device float *y_out [[buffer(9)]],
+    constant MivtDecodeDownParams &p [[buffer(10)]],
+    uint tn [[threadgroup_position_in_grid]],
+    uint lane [[thread_index_in_simdgroup]],
+    uint sg [[simdgroup_index_in_threadgroup]]) {
+  constexpr uint kWG = 6u;
+  constexpr float kUnit = MivtFormatTraits<2u>::kUnit;
+  if (tn >= p.nt) {
+    return;
+  }
+  const uint sub = lane & 3u;
+  const uint q_in_sg = lane >> 2u;  // 0..7 -> 2 experts per SG (q 0..3 => e0, q 4..7 => e1)
+  const uint e_in_sg = lane >> 4u;  // 0 or 1
+  const uint s = sg * 2u + e_in_sg; // 0..5
+  const uint g_chunk = p.kt_groups >> 2u;
+  const uint g_beg = (q_in_sg & 3u) * g_chunk;
+  const uint g_end = g_beg + g_chunk;
+
+  threadgroup float tg_slot[6][16];
+  threadgroup float tg_xsum[6];
+  threadgroup float tg_out[3][16];
+
+  if (sg == 0u && lane < p.top_k) {
+    if (p.mid_xsum_blocks > 0u) {
+      const ulong xb = ulong(lane) * ulong(p.mid_xsum_blocks);
+      float xs = 0.0f;
+      for (uint b = 0u; b < p.mid_xsum_blocks; ++b) {
+        xs += mid_xsum[xb + b];
+      }
+      tg_xsum[lane] = xs;
+    } else {
+      tg_xsum[lane] = mid_xsum[lane];
+    }
+  }
+
+  float acc[16];
+  #pragma clang loop unroll(full)
+  for (uint r = 0u; r < 16u; ++r) {
+    acc[r] = 0.0f;
+  }
+  if (s < p.top_k) {
+    const uint e_id = expert_ids[s];
+    const ulong base =
+        ulong(e_id) * p.expert_stride_u32 +
+        ulong(tn) * ulong(p.kt_groups) * ulong(kWG) * 16ul;
+    const device float *xr = mid_rot + ulong(s) * ulong(p.padded_k);
+    for (uint g = g_beg; g < g_end; ++g) {
+      mivt_direct_accum_halfbuf_t3_f32(
+          tq_words_w2, base + ulong(g) * ulong(kWG) * 16ul, sub,
+          xr + g * 64u + sub * 16u, acc);
+    }
+  }
+  #pragma clang loop unroll(full)
+  for (uint d = 0u; d < 4u; ++d) {
+    const ushort m = ushort(1u << d);
+    #pragma clang loop unroll(full)
+    for (uint r = 0u; r < 16u; ++r) {
+      acc[r] += simd_shuffle_xor(acc[r], m);
+    }
+  }
+  if ((lane & 15u) == 0u && s < p.top_k) {
+    #pragma clang loop unroll(full)
+    for (uint r = 0u; r < 16u; ++r) {
+      tg_slot[s][r] = acc[r];
+    }
+  }
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+
+  if (lane < 16u) {
+    const uint out_r = tn * 16u + lane;
+    float sg_tot = 0.0f;
+    #pragma clang loop unroll(full)
+    for (uint h = 0u; h < 2u; ++h) {
+      const uint sh = sg * 2u + h;
+      if (sh < p.top_k) {
+        const uint e_id = expert_ids[sh];
+        const ulong rs_idx = ulong(e_id) * ulong(p.n_dim) + ulong(out_r);
+        float z = float(tq_rscale_w2[rs_idx]) * kUnit *
+                  fma(kMivtSyAvDeltaC, tg_xsum[sh], tg_slot[sh][lane]);
+        z = mivt_fwht16_lane16(z, lane);
+        z *= mivt_read_bitmask_sign(
+            tq_osign_w2, ulong(e_id) * ulong(p.osign_stride_bytes), out_r);
+        sg_tot += route_weights[sh] * z;
+      }
+    }
+    tg_out[sg][lane] = sg_tot;
+  }
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+
+  if (sg == 0u && lane < 16u) {
+    const uint out_r = tn * 16u + lane;
+    float o = tg_out[0][lane] + tg_out[1][lane] + tg_out[2][lane];
+    if (p.has_shared != 0u) {
+      o += shared_out[out_r];
+    }
+    if (p.has_residual != 0u) {
+      o += residual[out_r];
+    }
+    y_out[out_r] = o;
+  }
+}

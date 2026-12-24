@@ -145,3 +145,113 @@ kernel void dsv41_clamped_swiglu_f32(
   }
   out[gid] = res;
 }
+
+// Stage S6-C-2a: Register-resident 256t (8-SG) MoE router (E<=512, k<=16, sigmoid/sqrtsoftplus).
+// M5U micro-probe: 13.45 -> 5.21 us (2.58x faster, -0.330 ms/step), id_diff=0, max=5.96e-8, 36 GPR, 0 B spill.
+[[max_total_threads_per_threadgroup(256)]]
+kernel void dsv41_moe_gate_route_v5_f32(
+    device const float *logits [[buffer(0)]],
+    device const float *bias [[buffer(1)]],
+    device const float *bias_vl [[buffer(2)]],
+    device const uchar *image_mask [[buffer(3)]],
+    device int *topk_indices [[buffer(4)]],
+    device float *topk_weights [[buffer(5)]],
+    constant Dsv41MoeGateParams &p [[buffer(6)]],
+    uint tid [[thread_index_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]],
+    uint sg [[simdgroup_index_in_threadgroup]],
+    uint3 tg_pos [[threadgroup_position_in_grid]]) {
+  const uint tok = tg_pos.x;
+  if (tok >= p.n || p.num_experts == 0u || p.num_experts > 512u ||
+      p.top_k == 0u || p.top_k > 16u || p.score_func_id == 0u) {
+    return;
+  }
+  const uint row_off = tok * p.num_experts;
+  const float inv_t = 1.0f / p.gate_temp;
+  const bool use_vl = (p.has_image_mask != 0u) && (image_mask[tok] != 0u);
+  float raw_r[2];
+  float sel_r[2];
+  uint idx_r[2];
+  threadgroup float tg_val[8];
+  threadgroup uint tg_idx[8];
+  threadgroup float tg_raw[8];
+  threadgroup uint tg_win_idx;
+  _Pragma("unroll")
+  for (uint s = 0u; s < 2u; ++s) {
+    const uint e = tid + s * 256u;
+    idx_r[s] = e;
+    if (e < p.num_experts) {
+      const float z = logits[row_off + e] * inv_t;
+      const float sc = (p.score_func_id == 1u)
+                           ? (1.0f / (1.0f + exp(-z)))
+                           : sqrt(dsv41_softplus(z));
+      raw_r[s] = sc;
+      sel_r[s] = sc + (use_vl ? bias_vl[e] : bias[e]);
+    } else {
+      raw_r[s] = 0.0f;
+      sel_r[s] = -INFINITY;
+    }
+  }
+  const uint out_off = tok * p.top_k;
+  float wsum = 0.0f;
+  for (uint k = 0u; k < p.top_k; ++k) {
+    float bv = -INFINITY;
+    uint bi = p.num_experts;
+    float br = 0.0f;
+    _Pragma("unroll")
+    for (uint s = 0u; s < 2u; ++s) {
+      const float v = sel_r[s];
+      const uint e = idx_r[s];
+      if (v > bv || (v == bv && e < bi)) {
+        bv = v;
+        bi = e;
+        br = raw_r[s];
+      }
+    }
+    const float sg_max = simd_max(bv);
+    const uint cand_i = (bv == sg_max) ? bi : p.num_experts;
+    const uint sg_win_i = simd_min(cand_i);
+    const float sg_win_r = simd_max((bi == sg_win_i) ? br : -INFINITY);
+    if (lane == 0u) {
+      tg_val[sg] = sg_max;
+      tg_idx[sg] = sg_win_i;
+      tg_raw[sg] = sg_win_r;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (tid == 0u) {
+      float gv = -INFINITY;
+      uint gi = p.num_experts;
+      float gr = 0.0f;
+      for (uint j = 0u; j < 8u; ++j) {
+        const float v = tg_val[j];
+        const uint e = tg_idx[j];
+        if (v > gv || (v == gv && e < gi)) {
+          gv = v;
+          gi = e;
+          gr = tg_raw[j];
+        }
+      }
+      topk_indices[out_off + k] = int(gi);
+      topk_weights[out_off + k] = gr;
+      tg_win_idx = gi;
+      wsum += gr;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    const uint wi = tg_win_idx;
+    _Pragma("unroll")
+    for (uint s = 0u; s < 2u; ++s) {
+      if (idx_r[s] == wi) {
+        sel_r[s] = -INFINITY;
+      }
+    }
+  }
+  if (tid == 0u) {
+    const float sc = ((p.norm_topk_prob != 0u && p.top_k > 1u)
+                          ? (1.0f / (wsum + 1e-20f))
+                          : 1.0f) *
+                     p.route_scale;
+    for (uint k = 0u; k < p.top_k; ++k) {
+      topk_weights[out_off + k] *= sc;
+    }
+  }
+}

@@ -1,9 +1,9 @@
 {
-  "git_commit": "67b8da6ea73fd68e87a579abb7033cd1889d90e1",
+  "git_commit": "81cb3ca2f3915020de69c56486cb9ed969a725e6",
   "core_id": "deepseek-v41-flash-1214-mivt25e",
   "core_version": "0.2.0",
   "core_abi_version": 1,
-  "kernel_bundle_id": "sha256:bb499d1c9d56e6b9deede82855f4da6bd1f58d678c60b662d0cbe80f895fc532",
+  "kernel_bundle_id": "sha256:0f10fe9d1a3f2b64e1d11c6d864ebe4aa7d09cb76cc6d7014d128da7ee99eeb7",
   "hardware_fingerprint": {
     "chip": "Apple M5 Ultra",
     "agx_io_class": "AGXAcceleratorG17X",
@@ -82,15 +82,29 @@
   "calibration_status": "measured_calibrated",
   "apple10_runtime_validation": {
     "prod24_libraries_audited": 24,
-    "prod24_total_kernels": 1983,
-    "prod24_psos_checked": 3966,
+    "prod24_total_kernels": 2031,
+    "prod24_psos_checked": 4062,
     "prod24_max_spill_bytes": 0,
     "prod24_max_tg_sram_bytes": 16384,
+    "prod24_prefill_zero_spill_psos": 1410,
+    "prod24_passed": true,
+    "prod24_deepseek_spills": 0,
     "layer4_shader_validation_passed": true,
     "layer3_binary_archive_archs": [
       "air64_v27",
       "air64_v29",
       "applegpu_g17d"
-    ]
-  }
+    ],
+    "dsv41_mivt_8libs_strict": {
+      "libraries_audited": 8,
+      "total_kernels": 144,
+      "total_psos_checked": 288,
+      "unfiltered_max_spill_bytes": 0,
+      "max_tg_sram_bytes": 10384,
+      "passed": true,
+      "layer4_shader_validation_passed": true
+    }
+  },
+  "git_working_tree_dirty": true,
+  "squeeze_stage": "S5"
 }

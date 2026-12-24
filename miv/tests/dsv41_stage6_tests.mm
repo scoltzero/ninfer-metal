@@ -146,13 +146,43 @@ void test_uma_engram_reserve_and_policy() {
   require(pol_192.engram_page_cache_reserve_bytes == 12ULL * kGiB,
           "Expected 12 GiB Engram reserve on <240 GiB");
 
-  // B=2/4 chunk caps, heavy prefill serialization & last-row lm_head <= 2.5 GiB
-  require(DeepSeekV41RuntimePolicy::effective_prefill_chunk_cap(2048U, 4U,
-                                                                131072U) == 512U,
-          "Expected B=4 prefill chunk cap <= 512");
+  // B=1/2/4 3-tier chunk caps, heavy prefill serialization & last-row lm_head <= 2.5 GiB
+  require(DeepSeekV41RuntimePolicy::effective_prefill_chunk_cap(2048U, 1U,
+                                                                8192ULL) == 2048U,
+          "Expected B=1 <=32K prefill chunk cap == 2048");
+  require(DeepSeekV41RuntimePolicy::effective_prefill_chunk_cap(2048U, 1U,
+                                                                32768ULL) == 2048U,
+          "Expected B=1 32K prefill chunk cap == 2048");
+  require(DeepSeekV41RuntimePolicy::effective_prefill_chunk_cap(2048U, 1U,
+                                                                32769ULL) == 2048U,
+          "Expected B=1 >32K strip-tiled prefill chunk cap == 2048");
   require(DeepSeekV41RuntimePolicy::effective_prefill_chunk_cap(2048U, 2U,
-                                                                16384U) == 1024U,
-          "Expected B=2 prefill chunk cap <= 1024");
+                                                                4096ULL) == 1024U,
+          "Expected B=2 <=32K prefill chunk cap == 1024");
+  require(DeepSeekV41RuntimePolicy::effective_prefill_chunk_cap(2048U, 2U,
+                                                                32768ULL) == 1024U,
+          "Expected B=2 32K prefill chunk cap == 1024");
+  require(DeepSeekV41RuntimePolicy::effective_prefill_chunk_cap(2048U, 2U,
+                                                                40000ULL) == 512U,
+          "Expected B=2 >32K prefill chunk cap == 512");
+  require(DeepSeekV41RuntimePolicy::effective_prefill_chunk_cap(2048U, 3U,
+                                                                2048ULL) == 512U,
+          "Expected B>=3 prefill chunk cap == 512");
+  require(DeepSeekV41RuntimePolicy::effective_prefill_chunk_cap(2048U, 4U,
+                                                                131072ULL) == 512U,
+          "Expected B=4 prefill chunk cap <= 512");
+  require(DeepSeekV41RuntimePolicy::effective_prefill_chunk_cap(512U, 1U,
+                                                                8192ULL) == 512U,
+          "Expected base_cap=512 override to cap B=1 prefill at 512");
+  require(DeepSeekV41RuntimePolicy::effective_prefill_chunk_cap(4096U, 1U,
+                                                                131072ULL) == 4096U,
+          "Expected B=1 prefill chunk cap to allow 4096");
+  require(DeepSeekV41RuntimePolicy::effective_prefill_chunk_cap(4096U, 2U,
+                                                                4096ULL) == 1024U,
+          "Expected B=2 prefill chunk cap to stay 1024 when base_cap=4096");
+  require(DeepSeekV41RuntimePolicy::effective_prefill_chunk_cap(4096U, 3U,
+                                                                2048ULL) == 512U,
+          "Expected B>=3 prefill chunk cap to stay 512 when base_cap=4096");
   require(DeepSeekV41RuntimePolicy::requires_heavy_prefill_serialization(4U,
                                                                        4096U),
           "Expected heavy prefill serialization for B>=2 & remaining>1024");

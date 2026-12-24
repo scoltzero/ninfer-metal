@@ -1044,6 +1044,12 @@ MultiModelHost::load_model(const ModelServeConfig &model_cfg,
               if (load_options.kvmem_disk_gb <= 0.0) {
                 load_options.kvmem_disk_gb = dsv41_policy.default_kvmem_disk_gb;
               }
+              if (dsv41_policy.enable_nvme_kv_tier &&
+                  load_options.kv_accel_mode == KvAccelMode::off &&
+                  (!load_options.kvmem_disk_path.empty() ||
+                   !load_options.kvmem_volumes.empty())) {
+                load_options.kv_accel_mode = KvAccelMode::kvmem;
+              }
               if (resolution.use_sidecar && uma_arbiter_ != nullptr &&
                   dsv41_policy.engram_page_cache_reserve_bytes > 0ULL) {
                 sidecar_engram_reserve =

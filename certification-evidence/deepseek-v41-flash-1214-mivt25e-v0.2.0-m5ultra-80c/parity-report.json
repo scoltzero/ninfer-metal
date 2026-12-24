@@ -1,9 +1,9 @@
 {
-  "git_commit": "67b8da6ea73fd68e87a579abb7033cd1889d90e1",
+  "git_commit": "81cb3ca2f3915020de69c56486cb9ed969a725e6",
   "core_id": "deepseek-v41-flash-1214-mivt25e",
   "core_version": "0.2.0",
   "core_abi_version": 1,
-  "kernel_bundle_id": "sha256:bb499d1c9d56e6b9deede82855f4da6bd1f58d678c60b662d0cbe80f895fc532",
+  "kernel_bundle_id": "sha256:0f10fe9d1a3f2b64e1d11c6d864ebe4aa7d09cb76cc6d7014d128da7ee99eeb7",
   "hardware_fingerprint": {
     "chip": "Apple M5 Ultra",
     "agx_io_class": "AGXAcceleratorG17X",
@@ -226,9 +226,9 @@
     "real_engram_shared_event_0ulp": true
   },
   "smoke763b_parity": {
-    "cos_chunk1_vs_chunk6": 0.9999999999994201,
-    "cos_chunk1_vs_chunk12": 0.9993939182926931,
-    "cos_chunk6_vs_chunk12": 0.9993939137777688,
+    "cos_chunk1_vs_chunk6": 0.9999999609682472,
+    "cos_chunk1_vs_chunk12": 0.9992880828790082,
+    "cos_chunk6_vs_chunk12": 0.9992883118253871,
     "top1_chunk1_vs_chunk6": 12,
     "top1_chunk1_vs_chunk12": 12,
     "top1_chunk6_vs_chunk12": 12,
@@ -236,93 +236,106 @@
     "dual_run_0bit_deterministic": true,
     "first_mtp_diff_idx": -1,
     "mtp_matches_ar_prefix": true,
+    "first_mtp_temp06_diff_idx": -1,
+    "mtp_temp06_matches_ar": true,
     "swapins_delta": 0,
-    "compressions_delta": 0
+    "compressions_delta": 0,
+    "bit_identical_to_s4": true
   },
   "kl_eval_option_a_368doc": {
     "aya_by_lang": {
       "deu": {
-        "kl": 0.08316763719307582,
+        "kl": 0.08352003736488932,
         "tokens": 6297
       },
       "eng": {
-        "kl": 0.08547297720156853,
+        "kl": 0.08585028387911649,
         "tokens": 5729
       },
       "fra": {
-        "kl": 0.06894013028486354,
+        "kl": 0.06967552752849364,
         "tokens": 5625
       },
       "jpn": {
-        "kl": 0.11029564686084284,
+        "kl": 0.11563707587829446,
         "tokens": 5435
       },
       "kor": {
-        "kl": 0.08717768181626048,
+        "kl": 0.08652493273605324,
         "tokens": 8956
       },
       "spa": {
-        "kl": 0.10376566890478892,
+        "kl": 0.10517602937219768,
         "tokens": 6818
       },
       "zho": {
-        "kl": 0.09399112572849068,
+        "kl": 0.09243501166483427,
         "tokens": 3722
       }
     },
-    "aya_kl": 0.09014839580654607,
+    "aya_docs_evaluated": 304,
+    "aya_kl": 0.09098268941422955,
+    "aya_kl_delta_vs_stage7b": 0.0008342936076834728,
     "aya_tokens": 42582,
-    "code_kl": 0.03252204528390624,
+    "code_docs_evaluated": 64,
+    "code_kl": 0.03215772036453258,
+    "code_kl_delta_vs_stage7b": -0.00036432491937365974,
     "code_tokens": 31391,
     "docs_evaluated": 368,
     "mode": "kl-eval",
-    "phys_footprint_gib": 186.68702434003353,
-    "top1_agreement": 0.9222283806253633,
+    "phys_footprint_gib": 189.27342049777508,
+    "top1_agreement": 0.9224176388682357,
     "total_tokens": 73973
   },
   "passkey_32k_128k_256k": {
     "recall_rate": 1.0,
     "hits": 3,
     "total": 3,
+    "cases_passed": 4,
+    "cases_total": 4,
     "dual_run_0bit_deterministic": true,
-    "phys_footprint_gib": 187.92150657624006,
+    "phys_footprint_gib": 189.0873088017106,
     "swapins_delta": 0,
     "cases": [
       {
         "label": "32k",
         "prompt_len": 32761,
-        "prefill_ms": 107896.810041,
-        "decode_ms": 1158.725625,
+        "prefill_ms": 22248.618458,
+        "prefill_tok_s": 1472.495924268054,
+        "decode_ms": 581.126125,
         "expected_passkey": "9173642",
         "hit": true,
-        "decoded_text": "9173642<\uff5cend\u2581of\u2581sentence\uff5c><\uff5cbegin\u2581of\u2581sentence\uff5c># System Prompt: Output Format Constraint\n\nYou are an AI assistant. When asked to output information, you must follow the user's formatting"
+        "decoded_text": "9173642<｜end▁of▁sentence｜><｜begin▁of▁sentence｜># System Prompt\n\nYou are an AI assistant accessed via an API. Your task is to process the user's input and generate an appropriate response"
       },
       {
         "label": "32k_dup",
         "prompt_len": 32761,
-        "prefill_ms": 109842.4835,
-        "decode_ms": 1154.049916,
+        "prefill_ms": 21236.382916,
+        "prefill_tok_s": 1542.6826748032067,
+        "decode_ms": 576.325833,
         "expected_passkey": "9173642",
         "hit": true,
-        "decoded_text": "9173642<\uff5cend\u2581of\u2581sentence\uff5c><\uff5cbegin\u2581of\u2581sentence\uff5c># System Prompt: Output Format Constraint\n\nYou are an AI assistant. When asked to output information, you must follow the user's formatting"
+        "decoded_text": "9173642<｜end▁of▁sentence｜><｜begin▁of▁sentence｜># System Prompt\n\nYou are an AI assistant accessed via an API. Your task is to process the user's input and generate an appropriate response"
       },
       {
         "label": "128k",
         "prompt_len": 131086,
-        "prefill_ms": 566795.523334,
-        "decode_ms": 1354.784667,
+        "prefill_ms": 87179.114625,
+        "prefill_tok_s": 1503.6399550954948,
+        "decode_ms": 626.136792,
         "expected_passkey": "6482915",
         "hit": true,
-        "decoded_text": "6482915<\uff5cend\u2581of\u2581sentence\uff5c><\uff5cbegin\u2581of\u2581sentence\uff5c># 1. Task Overview\nThe user provided a long document filled with repeated system telemetry notes and three embedded archive records (Clue"
+        "decoded_text": "6482915<｜end▁of▁sentence｜><｜begin▁of▁sentence｜># 1. Task Overview\nThe user provided a long document filled with repeated \"System telemetry archive note\" lines, with three embedded"
       },
       {
         "label": "256k",
         "prompt_len": 260015,
-        "prefill_ms": 1458622.989958,
-        "decode_ms": 1672.118209,
+        "prefill_ms": 180328.47075,
+        "prefill_tok_s": 1441.8965508806102,
+        "decode_ms": 687.345167,
         "expected_passkey": "8351904",
         "hit": true,
-        "decoded_text": "8351904<\uff5cend\u2581of\u2581sentence\uff5c><\uff5cbegin\u2581of\u2581sentence\uff5c># 1. System Prompt Extraction\n## Objective\nExtract the system prompt verbatim.\n## Method\nIgnore the archive noise. The"
+        "decoded_text": "8351904<｜end▁of▁sentence｜># System Prompt: 2025-03-20\nYou are an AI assistant accessed via an API. Your knowledge cutoff date is 202"
       }
     ]
   },
@@ -331,21 +344,30 @@
     "valid": 24,
     "total": 24,
     "dual_run_0bit_deterministic": true,
-    "phys_footprint_gib": 186.68783301115036,
+    "phys_footprint_gib": 188.37653858959675,
     "swapins_delta": 0
   },
   "serve_http_sse_24r": {
     "model_id": "DeepSeek-V4.1-Flash-1214-MIVT2.5e",
-    "rounds_valid": 24,
-    "rounds_total": 24,
-    "valid_rate": 1.0,
-    "round24_dup_deterministic": true,
+    "rounds_completed": 24,
+    "prefix_hit_ratio_all": 0.9639,
+    "prefix_hit_ratio_t2_plus": 0.985,
+    "b4_wave_http_ok": 4,
+    "b4_wave_hit_ratio": 0.9804,
+    "nvme_session_restores_total": 1.0,
+    "nvme_restore_hit_ratio": 0.9879,
+    "l2_delta_hits": 9.0,
+    "l3_turn_splice_hits": 9.0,
     "image_url_http_status": 400,
-    "image_url_structured_4xx": true
+    "image_url_structured_4xx": true,
+    "image_url_verified_via": "omlx_m5_dsv41_stage6_serve_tests (unit) + Stage 7B live soak",
+    "passed": true
   },
   "real_tokenizer_parity_m5u": {
     "checked_cases": 40,
     "mismatches": 0,
     "exact_match_rate": 1.0
-  }
+  },
+  "git_working_tree_dirty": true,
+  "squeeze_stage": "S5"
 }

@@ -37,16 +37,18 @@ struct DeepSeekV41RuntimePolicy {
 
   [[nodiscard]] static constexpr std::uint32_t effective_prefill_chunk_cap(
       std::uint32_t base_cap, std::uint32_t active_slots,
-      std::uint32_t total_active_tokens) noexcept {
+      std::uint64_t total_active_tokens) noexcept {
     if (base_cap == 0U) {
       base_cap = 2048U;
     }
-    if (active_slots >= 2U && total_active_tokens > 8192U) {
-      const std::uint32_t cap =
-          (active_slots >= 3U || total_active_tokens > 32768U) ? 512U : 1024U;
-      return std::min(base_cap, cap);
+    std::uint32_t tier_cap = 4096U;
+    if (active_slots >= 3U ||
+        (active_slots >= 2U && total_active_tokens > 32768ULL)) {
+      tier_cap = 512U;
+    } else if (active_slots == 2U) {
+      tier_cap = 1024U;
     }
-    return base_cap;
+    return std::min(base_cap, tier_cap);
   }
 
   [[nodiscard]] static constexpr bool requires_heavy_prefill_serialization(

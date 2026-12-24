@@ -226,6 +226,11 @@ def _median(vals: list[float]) -> float | None:
     return round(statistics.median(clean), 2) if clean else None
 
 
+def _mean(vals: list[float]) -> float | None:
+    clean = [v for v in vals if v is not None and math.isfinite(v)]
+    return round(statistics.mean(clean), 2) if clean else None
+
+
 def _percentile(vals: list[float], pct: float) -> float | None:
     clean = sorted(v for v in vals if v is not None and math.isfinite(v))
     if not clean:
@@ -275,6 +280,97 @@ def wait_if_miv_busy() -> None:
         time.sleep(5.0)
 
 
+def _parse_dsml_tool_calls(text: str) -> list[dict[str, Any]]:
+    """Parse DeepSeek-V4.1 DSML tool invocation blocks if OpenAI tool_calls was empty."""
+    if not text or "DSML" not in text:
+        return []
+    calls_pat = re.compile(
+        r"<[｜|]DSML[｜|]\s*(?:function_)?calls>([\s\S]*?)</[｜|]DSML[｜|]\s*(?:function_)?calls>"
+    )
+    invoke_pat = re.compile(
+        r'<[｜|]DSML[｜|]\s*invoke\s+name="([^"]+)">([\s\S]*?)</[｜|]DSML[｜|]\s*invoke>'
+    )
+    param_pat = re.compile(
+        r'<[｜|]DSML[｜|]\s*parameter\s+name="([^"]+)"(?:\s+string="(true|false)")?>([\s\S]*?)</[｜|]DSML[｜|]\s*parameter>'
+    )
+    results: list[dict[str, Any]] = []
+    idx = 0
+    for c_match in calls_pat.finditer(text):
+        block = c_match.group(1)
+        for inv in invoke_pat.finditer(block):
+            name = inv.group(1).strip()
+            body = inv.group(2)
+            args_dict: dict[str, Any] = {}
+            valid_json = True
+            for pm in param_pat.finditer(body):
+                pname = pm.group(1).strip()
+                is_str = pm.group(2)
+                raw_val = pm.group(3)
+                if is_str == "true":
+                    args_dict[pname] = raw_val
+                elif is_str == "false":
+                    try:
+                        args_dict[pname] = json.loads(raw_val.strip())
+                    except Exception:
+                        args_dict[pname] = raw_val
+                        valid_json = False
+                else:
+                    sval = raw_val.strip()
+                    try:
+                        args_dict[pname] = json.loads(sval)
+                    except Exception:
+                        args_dict[pname] = raw_val
+            results.append({
+                "id": f"dsml_call_{idx}",
+                "name": name,
+                "input_str": json.dumps(args_dict, ensure_ascii=False),
+                "parsed_input": args_dict,
+                "valid_json": valid_json,
+            })
+            idx += 1
+    return results
+
+
+def _read_miv_spec_counters(base_url: str) -> tuple[float, float] | None:
+    try:
+        with urllib.request.urlopen(f"{base_url.rstrip('/')}/metrics", timeout=3.0) as r:
+            body = r.read().decode("utf-8", errors="replace")
+        acc = None
+        prop = None
+        for line in body.splitlines():
+            if line.startswith("ninfer_metal_spec_accepted_tokens_total "):
+                acc = float(line.split()[1])
+            elif line.startswith("ninfer_metal_spec_proposal_tokens_total "):
+                prop = float(line.split()[1])
+        if acc is not None and prop is not None:
+            return (acc, prop)
+    except Exception:
+        pass
+    return None
+
+
+def _parse_omlx_log_accept_rate(log_path: Path | None, start_off: int) -> float | None:
+    if not log_path or not log_path.is_file():
+        return None
+    try:
+        with log_path.open("r", encoding="utf-8", errors="replace") as f:
+            f.seek(start_off)
+            chunk = f.read()
+        matches = list(re.finditer(r"accept(?:ed)?[:=\s]+(\d+)\s*/\s*(\d+)", chunk, flags=re.IGNORECASE))
+        if matches:
+            tot_a = sum(int(m.group(1)) for m in matches)
+            tot_p = sum(int(m.group(2)) for m in matches)
+            if tot_p > 0:
+                return round(tot_a / tot_p, 4)
+        rm = list(re.finditer(r"accept(?:ance)?[_\s-]*rate[:=\s]+([\d.]+)%?", chunk, flags=re.IGNORECASE))
+        if rm:
+            v = float(rm[-1].group(1))
+            return round(v / 100.0 if v > 1.0 else v, 4)
+    except Exception:
+        pass
+    return None
+
+
 def stream_request(
     base_url: str,
     protocol: str,
@@ -290,6 +386,7 @@ def stream_request(
     thinking: bool = False,
     thinking_budget: int = 1400,
     engine: str = "miv",
+    model_key: str = "",
     tok: TokenHelper | None = None,
     timeout_s: float = 1800.0,
 ) -> dict[str, Any]:
@@ -351,10 +448,20 @@ def stream_request(
             payload["top_p"] = top_p
         if top_k is not None:
             payload["top_k"] = top_k
-        # Explicit thinking toggle compatible with oMLX / Splash / SMG OpenAI endpoint.
-        payload["chat_template_kwargs"] = {"enable_thinking": bool(thinking)}
-        if engine == "miv":
-            payload["enable_thinking"] = bool(thinking)
+        # Explicit thinking toggle compatible with oMLX / Splash / SMG / DeepSeek-V4.1 OpenAI endpoint.
+        if model_key == "dsv41-flash-1214":
+            payload["chat_template_kwargs"] = {
+                "enable_thinking": bool(thinking),
+                "thinking": bool(thinking),
+                "thinking_mode": "thinking" if thinking else "chat",
+            }
+            payload["reasoning_effort"] = "high" if thinking else "none"
+            if engine == "miv":
+                payload["enable_thinking"] = bool(thinking)
+        else:
+            payload["chat_template_kwargs"] = {"enable_thinking": bool(thinking)}
+            if engine == "miv":
+                payload["enable_thinking"] = bool(thinking)
         headers = {
             "Content-Type": "application/json",
             "Accept": "text/event-stream",
@@ -559,6 +666,8 @@ def stream_request(
             "parsed_input": parsed_input,
             "valid_json": valid_json,
         })
+    if not parsed_tools and model_key == "dsv41-flash-1214":
+        parsed_tools = _parse_dsml_tool_calls(answer_text)
 
     return {
         "ok": error_text == "" and t_first is not None,
@@ -698,19 +807,32 @@ def run_benchmark(args: argparse.Namespace) -> dict[str, Any]:
 
     protocol = args.protocol
     if protocol == "auto":
-        probe = stream_request(
-            args.base_url, "anthropic", model_id,
-            [{"role": "user", "content": "Reply with OK."}],
-            temperature=0.0, max_tokens=8, thinking=False, engine=args.engine, tok=tok, timeout_s=180.0,
-        )
-        protocol = "anthropic" if probe.get("ok") else "openai"
+        if args.model_key == "dsv41-flash-1214":
+            protocol = "openai"
+            warm = stream_request(
+                args.base_url, protocol, model_id,
+                [{"role": "user", "content": "Reply with OK."}],
+                temperature=0.0, max_tokens=8, thinking=False,
+                engine=args.engine, model_key=args.model_key, tok=tok, timeout_s=240.0,
+            )
+            if not warm.get("ok"):
+                print(f"[bench] warmup request warning: {warm.get('error', '')[:200]}", flush=True)
+        else:
+            probe = stream_request(
+                args.base_url, "anthropic", model_id,
+                [{"role": "user", "content": "Reply with OK."}],
+                temperature=0.0, max_tokens=8, thinking=False,
+                engine=args.engine, model_key=args.model_key, tok=tok, timeout_s=180.0,
+            )
+            protocol = "anthropic" if probe.get("ok") else "openai"
     else:
         # Always run one tiny warmup request so lazy-loading engines (e.g. oMLX) finish
         # weight loading & Metal shader compilation before timed suites begin.
         warm = stream_request(
             args.base_url, protocol, model_id,
             [{"role": "user", "content": "Reply with OK."}],
-            temperature=0.0, max_tokens=8, thinking=False, engine=args.engine, tok=tok, timeout_s=240.0,
+            temperature=0.0, max_tokens=8, thinking=False,
+            engine=args.engine, model_key=args.model_key, tok=tok, timeout_s=240.0,
         )
         if not warm.get("ok"):
             print(f"[bench] warmup request warning: {warm.get('error', '')[:200]}", flush=True)
@@ -753,9 +875,9 @@ def run_benchmark(args: argparse.Namespace) -> dict[str, Any]:
         if "prefill" in suites:
             points = [int(x) for x in args.prefill_points.split(",") if x.strip()]
             label_map = {
-                512: "≤512", 4096: "4K", 16384: "16K", 32768: "32K",
-                65536: "64K", 71680: "70K", 131072: "128K", 262144: "256K",
-                524288: "512K", 1000000: "1M", 1048576: "1M",
+                512: "≤512", 2048: "2K", 4096: "4K", 8192: "8K", 16384: "16K",
+                32768: "32K", 65536: "64K", 71680: "70K", 131072: "128K",
+                262144: "256K", 524288: "512K", 1000000: "1M", 1048576: "1M",
             }
             prefill_by_pt: dict[int, dict[str, Any]] = {
                 int(e["target_tokens"]): e for e in (summary.get("prefill") or []) if "target_tokens" in e
@@ -768,11 +890,14 @@ def run_benchmark(args: argparse.Namespace) -> dict[str, Any]:
                     warmup, repeats = 0, 1
                 elif pt >= 131072:
                     warmup, repeats = 0, 2
+                elif args.model_key == "dsv41-flash-1214":
+                    warmup, repeats = 1, 3
                 else:
                     warmup, repeats = 1, 2
                 ttfts: list[float] = []
                 tpss: list[float] = []
                 umas: list[float] = []
+                cached_max = 0
                 status = "ok"
                 last_err = ""
                 for run_idx in range(warmup + repeats):
@@ -784,15 +909,17 @@ def run_benchmark(args: argparse.Namespace) -> dict[str, Any]:
                         args.base_url, protocol, model_id,
                         [{"role": "user", "content": prompt}],
                         temperature=0.0, max_tokens=16, thinking=False,
-                        engine=args.engine, tok=tok, timeout_s=1800.0,
+                        engine=args.engine, model_key=args.model_key, tok=tok, timeout_s=1800.0,
                     )
                     uma = monitor.window_peak_gib()
                     is_warmup = run_idx < warmup
                     actual_in = res.get("usage_in_tokens") or est_in
+                    cached_tok = int(res.get("cache_read_tokens") or 0)
                     ptps = round(actual_in / (res["ttft_ms"] / 1000.0), 1) if (res.get("ok") and res.get("ttft_ms")) else None
                     log_raw({
                         "suite": "prefill", "point": lbl, "target_tokens": pt, "run_idx": run_idx,
-                        "warmup": is_warmup, "actual_in": actual_in, "ttft_ms": res.get("ttft_ms"),
+                        "warmup": is_warmup, "actual_in": actual_in, "cached_tokens": cached_tok,
+                        "ttft_ms": res.get("ttft_ms"),
                         "prefill_tps": ptps, "peak_uma_gib": uma, "ok": res.get("ok"), "error": res.get("error", ""),
                     })
                     if not res.get("ok"):
@@ -801,6 +928,12 @@ def run_benchmark(args: argparse.Namespace) -> dict[str, Any]:
                         print(f"  [prefill {lbl}] FAILED: {last_err[:120]}", flush=True)
                         break
                     if not is_warmup:
+                        cached_max = max(cached_max, cached_tok)
+                        if args.model_key == "dsv41-flash-1214" and cached_tok > 0:
+                            status = "cache_polluted"
+                            last_err = f"Expected cached_tokens==0 on cold prefill, got {cached_tok}"
+                            print(f"  [prefill {lbl}] FAILED: {last_err}", flush=True)
+                            break
                         ttfts.append(res["ttft_ms"])
                         if ptps is not None:
                             tpss.append(ptps)
@@ -811,14 +944,17 @@ def run_benchmark(args: argparse.Namespace) -> dict[str, Any]:
                     "target_tokens": pt,
                     "status": status,
                     "ttft_ms": _median(ttfts),
+                    "ttft_min_ms": round(min(ttfts), 2) if ttfts else None,
+                    "ttft_max_ms": round(max(ttfts), 2) if ttfts else None,
                     "prefill_tps": _median(tpss),
                     "peak_uma_gib": max(umas) if umas else None,
+                    "cached_tokens_max": cached_max,
                     "error": last_err if status != "ok" else "",
                 }
                 prefill_by_pt[pt] = entry
                 summary["prefill"] = [prefill_by_pt[k] for k in sorted(prefill_by_pt)]
                 summary_path.write_text(json.dumps(summary, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
-                print(f"  [prefill {lbl:>4}] status={status} prefill_tps={entry['prefill_tps']} ttft_ms={entry['ttft_ms']} uma={entry['peak_uma_gib']}", flush=True)
+                print(f"  [prefill {lbl:>4}] status={status} prefill_tps={entry['prefill_tps']} ttft_ms={entry['ttft_ms']} (min={entry['ttft_min_ms']} max={entry['ttft_max_ms']}) uma={entry['peak_uma_gib']}", flush=True)
 
         # ------------------------------------------------------------------
         # Suite 2: W1 Coding & Math
@@ -826,6 +962,7 @@ def run_benchmark(args: argparse.Namespace) -> dict[str, Any]:
         if "w1" in suites:
             ctx_8k = tok.slice_tokens(corpus, 7600)
             decs, ttfts = [], []
+            per_prompt_decs: dict[str, list[float]] = {}
             for pid, q in W1_PROMPTS:
                 for rep in range(2):
                     nonce = f"w1-{pid}-{rep}-{uuid.uuid4().hex[:6]}"
@@ -835,7 +972,7 @@ def run_benchmark(args: argparse.Namespace) -> dict[str, Any]:
                         args.base_url, protocol, model_id,
                         [{"role": "user", "content": prompt}],
                         temperature=0.2, top_p=0.95, max_tokens=1024, thinking=False,
-                        engine=args.engine, tok=tok, timeout_s=600.0,
+                        engine=args.engine, model_key=args.model_key, tok=tok, timeout_s=600.0,
                     )
                     log_raw({
                         "suite": "w1", "prompt_id": pid, "rep": rep, "ok": res.get("ok"),
@@ -845,17 +982,27 @@ def run_benchmark(args: argparse.Namespace) -> dict[str, Any]:
                     })
                     if res.get("ok") and res.get("decode_tps"):
                         decs.append(res["decode_tps"])
+                        per_prompt_decs.setdefault(pid, []).append(res["decode_tps"])
                         if res.get("ttft_ms") is not None:
                             ttfts.append(res["ttft_ms"])
+            prompt_medians = {
+                pid: m for pid, vals in per_prompt_decs.items()
+                if (m := _median(vals)) is not None
+            }
+            macro_mean_tps = _mean(list(prompt_medians.values()))
+            raw_median_tps = _median(decs)
             summary["w1_coding_math"] = {
-                "decode_tps": _median(decs),
+                "decode_tps": macro_mean_tps,
+                "median_decode_tps": raw_median_tps,
+                "per_prompt_decode_tps": prompt_medians,
+                "aggregation": "macro_mean_of_prompt_medians",
                 "ttft_ms": _median(ttfts),
                 "al": None,
                 "format_tag": args.format_tag,
                 "samples": len(decs),
             }
             summary_path.write_text(json.dumps(summary, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
-            print(f"  [W1 coding/math] decode_tps={summary['w1_coding_math']['decode_tps']} ttft_ms={summary['w1_coding_math']['ttft_ms']} n={len(decs)}", flush=True)
+            print(f"  [W1 coding/math] decode_tps={macro_mean_tps} (median={raw_median_tps}) ttft_ms={summary['w1_coding_math']['ttft_ms']} n={len(decs)}", flush=True)
 
         # ------------------------------------------------------------------
         # Suite 3: W2 Deep Thinking Chain (Thinking ON, temp=0.6)
@@ -863,6 +1010,9 @@ def run_benchmark(args: argparse.Namespace) -> dict[str, Any]:
         if "w2" in suites:
             ctx_16k = tok.slice_tokens(corpus, 15500)
             think_rates, ans_rates, overall_rates, gaps = [], [], [], []
+            miv_spec_0 = _read_miv_spec_counters(args.base_url) if args.engine == "miv" else None
+            log_p = Path(args.server_log) if args.server_log else None
+            omlx_off_0 = log_p.stat().st_size if (log_p and log_p.is_file()) else 0
             for pid, q in W2_PROMPTS:
                 for rep in range(2):
                     nonce = f"w2-{pid}-{rep}-{uuid.uuid4().hex[:6]}"
@@ -872,7 +1022,7 @@ def run_benchmark(args: argparse.Namespace) -> dict[str, Any]:
                         args.base_url, protocol, model_id,
                         [{"role": "user", "content": prompt}],
                         temperature=0.6, top_p=0.95, top_k=20, max_tokens=2048, thinking=True,
-                        engine=args.engine, tok=tok, timeout_s=900.0,
+                        engine=args.engine, model_key=args.model_key, tok=tok, timeout_s=900.0,
                     )
                     log_raw({
                         "suite": "w2", "prompt_id": pid, "rep": rep, "ok": res.get("ok"),
@@ -890,17 +1040,25 @@ def run_benchmark(args: argparse.Namespace) -> dict[str, Any]:
                             overall_rates.append(res["decode_tps"])
                         if res.get("max_gap_ms") is not None:
                             gaps.append(res["max_gap_ms"])
+            w2_acc = None
+            if miv_spec_0 is not None:
+                miv_spec_1 = _read_miv_spec_counters(args.base_url)
+                if miv_spec_1 is not None and miv_spec_1[1] > miv_spec_0[1]:
+                    w2_acc = round((miv_spec_1[0] - miv_spec_0[0]) / (miv_spec_1[1] - miv_spec_0[1]), 4)
+            elif args.engine == "omlx":
+                w2_acc = _parse_omlx_log_accept_rate(log_p, omlx_off_0)
             summary["w2_thinking"] = {
                 "think_tps": _median(think_rates) or _median(overall_rates),
                 "answer_tps": _median(ans_rates) or _median(overall_rates),
                 "overall_tps": _median(overall_rates),
                 "max_gap_ms": max(gaps) if gaps else None,
                 "al": None,
+                "accept_rate": w2_acc,
                 "format_tag": args.format_tag,
                 "samples": len(overall_rates),
             }
             summary_path.write_text(json.dumps(summary, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
-            print(f"  [W2 thinking] think_tps={summary['w2_thinking']['think_tps']} answer_tps={summary['w2_thinking']['answer_tps']} max_gap={summary['w2_thinking']['max_gap_ms']}", flush=True)
+            print(f"  [W2 thinking] think_tps={summary['w2_thinking']['think_tps']} answer_tps={summary['w2_thinking']['answer_tps']} max_gap={summary['w2_thinking']['max_gap_ms']} acc={w2_acc}", flush=True)
 
         # ------------------------------------------------------------------
         # Suite 4: W3 Claude Code Multi-Turn Tool Calling + Thinking (12 turns)
@@ -941,7 +1099,7 @@ def run_benchmark(args: argparse.Namespace) -> dict[str, Any]:
                     args.base_url, protocol, model_id, history,
                     system=system, tools=tools if expected_tool != "summary" else None,
                     temperature=0.6, top_p=0.95, top_k=20, max_tokens=1536, thinking=True, thinking_budget=1024,
-                    engine=args.engine, tok=tok, timeout_s=600.0,
+                    engine=args.engine, model_key=args.model_key, tok=tok, timeout_s=600.0,
                 )
                 tcs = res.get("tool_calls") or []
                 valid_tool = False
@@ -1035,6 +1193,7 @@ def run_benchmark(args: argparse.Namespace) -> dict[str, Any]:
         # ------------------------------------------------------------------
         if "w4" in suites:
             rates = []
+            per_prompt_rates: dict[str, list[float]] = {}
             for pid, ctx_len in W4_PROMPTS:
                 ctx = tok.slice_tokens(corpus, ctx_len - 48)
                 for rep in range(2):
@@ -1045,7 +1204,7 @@ def run_benchmark(args: argparse.Namespace) -> dict[str, Any]:
                         args.base_url, protocol, model_id,
                         [{"role": "user", "content": prompt}],
                         temperature=0.0, max_tokens=512, thinking=False,
-                        engine=args.engine, tok=tok, timeout_s=600.0,
+                        engine=args.engine, model_key=args.model_key, tok=tok, timeout_s=600.0,
                     )
                     log_raw({
                         "suite": "w4", "kind": args.w4_kind, "prompt_id": pid, "rep": rep,
@@ -1055,24 +1214,33 @@ def run_benchmark(args: argparse.Namespace) -> dict[str, Any]:
                     })
                     if res.get("ok") and res.get("decode_tps"):
                         rates.append(res["decode_tps"])
+                        per_prompt_rates.setdefault(pid, []).append(res["decode_tps"])
             w4_obj = summary.setdefault("w4_temp0_nothink", {"ar_tps": None, "spec_tps": None, "format_tag": args.format_tag})
+            pp_med = {pid: _median(vs) for pid, vs in per_prompt_rates.items()}
             if args.w4_kind == "ar":
                 w4_obj["ar_tps"] = _median(rates)
+                w4_obj["per_prompt_ar_tps"] = pp_med
             else:
                 w4_obj["spec_tps"] = _median(rates)
+                w4_obj["per_prompt_spec_tps"] = pp_med
             w4_obj["format_tag"] = args.format_tag
-            print(f"  [W4 temp=0 {args.w4_kind}] tps={_median(rates)} (ar={w4_obj['ar_tps']}, spec={w4_obj['spec_tps']})", flush=True)
+            summary_path.write_text(json.dumps(summary, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+            print(f"  [W4 temp=0 {args.w4_kind}] tps={_median(rates)} per_prompt={pp_med} (ar={w4_obj['ar_tps']}, spec={w4_obj['spec_tps']})", flush=True)
 
         # ------------------------------------------------------------------
         # Suite 6: Recommended Concurrency (strictly decoupled pure decode)
         # ------------------------------------------------------------------
         if "conc" in suites:
             ctx_8k = tok.slice_tokens(corpus, 8000)
-            batches = [1, args.rec_b]
-            if args.extra_b and args.extra_b not in batches:
-                batches.append(args.extra_b)
+            if args.conc_kind == "ar" and args.rec_b == 1:
+                batches = [1]
+            else:
+                batches = [1, args.rec_b]
+                if args.extra_b and args.extra_b not in batches:
+                    batches.append(args.extra_b)
             cu = summary.setdefault("concurrency_uma", {})
-            cu["rec_b"] = args.rec_b
+            if args.conc_kind == "spec":
+                cu["rec_b"] = args.rec_b
             for b in batches:
                 monitor.reset_window()
                 t_batch_start = time.monotonic()
@@ -1084,7 +1252,7 @@ def run_benchmark(args: argparse.Namespace) -> dict[str, Any]:
                         args.base_url, protocol, model_id,
                         [{"role": "user", "content": prompt}],
                         temperature=0.6, top_p=0.95, max_tokens=256, thinking=False,
-                        engine=args.engine, tok=tok, timeout_s=600.0,
+                        engine=args.engine, model_key=args.model_key, tok=tok, timeout_s=600.0,
                     )
 
                 with ThreadPoolExecutor(max_workers=b) as ex:
@@ -1102,21 +1270,68 @@ def run_benchmark(args: argparse.Namespace) -> dict[str, Any]:
                     agg_pure_decode = None
                     e2e_tps = None
                 log_raw({
-                    "suite": "conc", "batch": b, "ok_lanes": len(ok_res),
+                    "suite": "conc", "mode": "distinct", "kind": args.conc_kind, "batch": b, "ok_lanes": len(ok_res),
                     "per_stream_tps": per_stream, "agg_pure_decode_tps": agg_pure_decode,
                     "e2e_tps": e2e_tps, "peak_uma_gib": uma,
                 })
                 if b == 1:
-                    cu["b1_decode_tps"] = per_stream
+                    if args.conc_kind == "ar":
+                        cu["b1_ar_decode_tps"] = per_stream
+                    else:
+                        cu["b1_decode_tps"] = per_stream
+                        cu["b1_peak_uma_gib"] = uma
                 elif b == args.rec_b:
                     cu["rec_b_per_stream_tps"] = per_stream
                     cu["rec_b_agg_decode_tps"] = agg_pure_decode
                     cu["rec_b_e2e_tps"] = e2e_tps
+                    cu["rec_b_peak_uma_gib"] = uma
                 else:
                     cu[f"b{b}_per_stream_tps"] = per_stream
                     cu[f"b{b}_agg_decode_tps"] = agg_pure_decode
                     cu[f"b{b}_e2e_tps"] = e2e_tps
-                print(f"  [conc B={b}] per_stream={per_stream} agg_pure_decode={agg_pure_decode} e2e={e2e_tps} uma={uma}", flush=True)
+                    cu[f"b{b}_peak_uma_gib"] = uma
+                print(f"  [conc distinct {args.conc_kind} B={b}] per_stream={per_stream} agg_pure_decode={agg_pure_decode} e2e={e2e_tps} uma={uma}", flush=True)
+
+            if args.conc_include_same:
+                same_obj = cu.setdefault("same_prompt", {})
+                for b in [x for x in batches if x >= 2]:
+                    shared_nonce = f"conc-same-b{b}-{uuid.uuid4().hex[:6]}"
+                    shared_prompt = f"# {shared_nonce}\n{ctx_8k}\n\nWrite a detailed technical analysis and C++20 implementation sketch."
+                    monitor.reset_window()
+                    t_batch_start = time.monotonic()
+
+                    def _lane_same(_idx: int) -> dict[str, Any]:
+                        return stream_request(
+                            args.base_url, protocol, model_id,
+                            [{"role": "user", "content": shared_prompt}],
+                            temperature=0.6, top_p=0.95, max_tokens=256, thinking=False,
+                            engine=args.engine, model_key=args.model_key, tok=tok, timeout_s=600.0,
+                        )
+
+                    with ThreadPoolExecutor(max_workers=b) as ex:
+                        results = list(ex.map(_lane_same, range(b)))
+                    t_batch_end = time.monotonic()
+                    uma = monitor.window_peak_gib()
+                    ok_res = [r for r in results if r.get("ok") and r.get("t_first") and r.get("t_last")]
+                    per_stream = _median([r["decode_tps"] for r in ok_res if r.get("decode_tps")])
+                    tot_out = sum(r["out_tokens"] for r in ok_res)
+                    if ok_res:
+                        dec_window = max(r["t_last"] for r in ok_res) - min(r["t_first"] for r in ok_res)
+                        agg_pure_decode = round(max(1, tot_out - len(ok_res)) / max(dec_window, 1e-6), 2)
+                        e2e_tps = round(tot_out / max(t_batch_end - t_batch_start, 1e-6), 2)
+                    else:
+                        agg_pure_decode = None
+                        e2e_tps = None
+                    log_raw({
+                        "suite": "conc", "mode": "same", "kind": args.conc_kind, "batch": b, "ok_lanes": len(ok_res),
+                        "per_stream_tps": per_stream, "agg_pure_decode_tps": agg_pure_decode,
+                        "e2e_tps": e2e_tps, "peak_uma_gib": uma,
+                    })
+                    same_obj[f"b{b}_per_stream_tps"] = per_stream
+                    same_obj[f"b{b}_agg_decode_tps"] = agg_pure_decode
+                    same_obj[f"b{b}_e2e_tps"] = e2e_tps
+                    same_obj[f"b{b}_peak_uma_gib"] = uma
+                    print(f"  [conc same {args.conc_kind} B={b}] per_stream={per_stream} agg_pure_decode={agg_pure_decode} e2e={e2e_tps} uma={uma}", flush=True)
 
         # ------------------------------------------------------------------
         # Suite 7: Passkey Recall Guardrail (32K / 70K / 128K x 10%/50%/90%)
@@ -1139,7 +1354,7 @@ def run_benchmark(args: argparse.Namespace) -> dict[str, Any]:
                         args.base_url, protocol, model_id,
                         [{"role": "user", "content": prompt}],
                         temperature=0.0, max_tokens=64, thinking=False,
-                        engine=args.engine, tok=tok, timeout_s=900.0,
+                        engine=args.engine, model_key=args.model_key, tok=tok, timeout_s=900.0,
                     )
                     ans = (res.get("answer_text") or "") + " " + (res.get("think_text") or "")
                     hit = res.get("ok") and (key in ans)
@@ -1169,23 +1384,53 @@ def run_benchmark(args: argparse.Namespace) -> dict[str, Any]:
 
 def main() -> int:
     ap = argparse.ArgumentParser(description=__doc__)
-    ap.add_argument("--base-url", default="http://127.0.0.1:18080")
+    ap.add_argument("--base-url", default=None)
     ap.add_argument("--engine", choices=("miv", "splash", "omlx"), required=True)
     ap.add_argument("--engine-version", default="")
-    ap.add_argument("--model-key", choices=("qwen38-27b", "qwen38-flash-next", "qwen4-35b-a3b"), required=True)
+    ap.add_argument("--model-key", choices=("qwen38-27b", "qwen38-flash-next", "qwen4-35b-a3b", "dsv41-flash-1214"), required=True)
     ap.add_argument("--model-id", default=None)
     ap.add_argument("--format-tag", default="")
     ap.add_argument("--tokenizer-dir", default=None)
     ap.add_argument("--server-pid", type=int, default=None)
+    ap.add_argument("--server-log", default=None)
     ap.add_argument("--protocol", choices=("auto", "anthropic", "openai"), default="auto")
     ap.add_argument("--suites", default="prefill,w1,w2,w3,w4,conc,passkey")
-    ap.add_argument("--prefill-points", default="512,4096,16384,32768,65536,71680,131072,262144")
+    ap.add_argument("--prefill-points", default=None)
     ap.add_argument("--w4-kind", choices=("spec", "ar"), default="spec")
+    ap.add_argument("--conc-kind", choices=("spec", "ar"), default="spec")
+    ap.add_argument("--conc-include-same", action="store_true", default=None)
+    ap.add_argument("--no-conc-same", action="store_true")
     ap.add_argument("--rec-b", type=int, default=4)
     ap.add_argument("--extra-b", type=int, default=None)
     ap.add_argument("--yield-for-miv", action="store_true", help="Pause before each request if any miv core build/test/serve process is running")
     ap.add_argument("--out-dir", required=True)
     args = ap.parse_args()
+    if args.base_url is None:
+        if args.model_key == "dsv41-flash-1214":
+            args.base_url = "http://127.0.0.1:18091" if args.engine == "omlx" else "http://127.0.0.1:18089"
+        else:
+            args.base_url = "http://127.0.0.1:18080"
+    if args.model_key == "dsv41-flash-1214":
+        u_chk = urlsplit(args.base_url)
+        if u_chk.port == 8080:
+            raise SystemExit("ERROR: Refusing to target production port :8080 for dsv41-flash-1214 benchmark")
+        if args.tokenizer_dir is None:
+            cand = Path("/Users/scoltc/repo/models/DeepSeek-V4.1-Flash-1214-MIVT2.5e")
+            if cand.is_dir():
+                args.tokenizer_dir = str(cand)
+        if args.prefill_points is None:
+            args.prefill_points = "512,2048,4096,8192,16384,32768,65536,131072,262144"
+        if args.extra_b is None:
+            args.extra_b = 2
+        if args.conc_include_same is None:
+            args.conc_include_same = not args.no_conc_same
+    else:
+        if args.prefill_points is None:
+            args.prefill_points = "512,4096,16384,32768,65536,71680,131072,262144"
+        if args.conc_include_same is None:
+            args.conc_include_same = False
+    if args.no_conc_same:
+        args.conc_include_same = False
     global _YIELD_FOR_MIV
     _YIELD_FOR_MIV = bool(args.yield_for_miv)
     run_benchmark(args)

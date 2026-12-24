@@ -2799,8 +2799,12 @@ struct MivStreamHandle {
   std::thread push_thread;
   // Per-API-key in-flight accounting for /health `models[].clients`.
   std::unique_ptr<MivClientLease> client_lease;
+  std::optional<std::uint64_t> last_prefix_restored_tokens;
 
   void note_event(const TokenEvent &ev) noexcept {
+    if (ev.request_stats.has_value()) {
+      last_prefix_restored_tokens = ev.request_stats->prefix_restored_tokens;
+    }
     if (client_lease == nullptr) {
       return;
     }
@@ -2810,10 +2814,13 @@ struct MivStreamHandle {
       const char *reason = ev.kind == EventKind::finished  ? "finished"
                            : ev.kind == EventKind::aborted ? "aborted"
                                                            : "failed";
-      client_lease->finish(reason, ev.request_stats.has_value(),
-                           ev.request_stats.has_value()
-                               ? ev.request_stats->prefix_restored_tokens
-                               : 0U);
+      const bool has_cached =
+          ev.request_stats.has_value() || last_prefix_restored_tokens.has_value();
+      const std::uint64_t cached =
+          ev.request_stats.has_value()
+              ? ev.request_stats->prefix_restored_tokens
+              : last_prefix_restored_tokens.value_or(0ULL);
+      client_lease->finish(reason, has_cached, cached);
     }
   }
 
@@ -4992,9 +4999,6 @@ int32_t miv_bridge_record_assistant_turn(
       return MIV_BRIDGE_ERR_INVALID_ARG;
     }
     const auto im_end_id = target->tokenizer->lookup_token_id("<|im_end|>");
-    if (!im_end_id.has_value()) {
-      return MIV_BRIDGE_OK;
-    }
     std::vector<std::int32_t> turn_tokens;
     turn_tokens.reserve(
         (prompt_tokens_len - pregen_checkpoint_offset) + emitted_tokens_len + 4U);
@@ -5003,14 +5007,28 @@ int32_t miv_bridge_record_assistant_turn(
                        prompt_tokens + prompt_tokens_len);
     turn_tokens.insert(turn_tokens.end(), emitted_tokens,
                        emitted_tokens + emitted_tokens_len);
-    if (!turn_tokens.empty() && turn_tokens.back() == *im_end_id) {
-      for (const int id : target->tokenizer->encode("\n")) {
-        turn_tokens.push_back(static_cast<std::int32_t>(id));
+    if (im_end_id.has_value()) {
+      if (!turn_tokens.empty() && turn_tokens.back() == *im_end_id) {
+        for (const int id : target->tokenizer->encode("\n")) {
+          turn_tokens.push_back(static_cast<std::int32_t>(id));
+        }
+      } else {
+        for (const int id : target->tokenizer->encode("<|im_end|>\n")) {
+          turn_tokens.push_back(static_cast<std::int32_t>(id));
+        }
+      }
+    } else if (target->chat_template != nullptr &&
+               target->chat_template->metadata().uses_deepseek_v41_dsml) {
+      const auto ds_eos_id =
+          target->tokenizer->lookup_token_id("<｜end▁of▁sentence｜>");
+      if (!ds_eos_id.has_value()) {
+        return MIV_BRIDGE_OK;
+      }
+      if (turn_tokens.empty() || turn_tokens.back() != *ds_eos_id) {
+        turn_tokens.push_back(*ds_eos_id);
       }
     } else {
-      for (const int id : target->tokenizer->encode("<|im_end|>\n")) {
-        turn_tokens.push_back(static_cast<std::int32_t>(id));
-      }
+      return MIV_BRIDGE_OK;
     }
 
     OrderedJson assistant_msg = OrderedJson{

@@ -1775,28 +1775,37 @@ public:
   std::vector<std::shared_ptr<const DeepSeekEngramTable>> tables;
   std::size_t max_rows_per_layer = 256;
   bool disable_shared_event = false;
+  bool enable_overlap_opt = true;
+  static constexpr std::size_t kRingSlots = 4U;
   id<MTLDevice> device = nil;
   id<MTLSharedEvent> shared_event = nil;
   id<MTLComputePipelineState> pso_fp8_bf16 = nil;
   id<MTLComputePipelineState> pso_q6_bf16 = nil;
-  // Double-buffered UMA staging: staging[slot][layer_idx]
-  std::array<std::vector<id<MTLBuffer>>, 2> staging;
+  // Ring-buffered UMA staging: staging[slot][layer_idx]
+  std::array<std::vector<id<MTLBuffer>>, kRingSlots> staging;
   std::uint64_t total_staging_bytes = 0;
 
   struct PendingStep {
     std::uint64_t step_id = 0;
     std::vector<std::vector<std::int64_t>> row_ids;
   };
-  std::mutex mu;
+  mutable std::mutex mu;
   std::condition_variable cv;
+  mutable std::condition_variable done_cv;
   std::deque<PendingStep> queue;
   std::unordered_map<std::uint64_t, std::vector<std::uint32_t>> step_counts;
+  bool has_completed_step = false;
+  std::uint64_t completed_step_id = 0;
   bool stop = false;
   std::thread worker;
   std::atomic<double> last_io_ms{0.0};
   std::atomic<double> last_l1_io_ms{0.0};
   std::atomic<double> last_l14_io_ms{0.0};
   std::atomic<std::uint64_t> last_rows_read{0ULL};
+  std::array<std::atomic<double>, kRingSlots> slot_io_ms{};
+  std::array<std::atomic<double>, kRingSlots> slot_l1_io_ms{};
+  std::array<std::atomic<double>, kRingSlots> slot_l14_io_ms{};
+  std::array<std::atomic<std::uint64_t>, kRingSlots> slot_rows_read{};
 
   bool disable_engram_mt = false;
   static constexpr std::size_t kIoPoolThreads = 24U;
@@ -1806,15 +1815,18 @@ public:
     std::uint8_t *dst = nullptr;
     std::size_t count = 0;
     std::size_t rb = 0;
+    std::size_t chunk_size = 1;
+    bool sorted_coalesce = false;
     std::atomic<std::size_t> next_idx{0};
     std::atomic<std::size_t> done_workers{0};
     std::size_t active_workers = 0;
-    std::uint64_t gen = 0;
   };
   std::mutex io_mu;
   std::condition_variable io_cv;
   std::condition_variable io_done_cv;
-  IoJob *active_io_job = nullptr;
+  IoJob current_io_job;
+  bool io_job_active = false;
+  std::exception_ptr io_job_error = nullptr;
   std::uint64_t io_job_gen = 0;
   bool io_stop = false;
   std::vector<std::thread> io_workers;
@@ -1825,9 +1837,9 @@ public:
 
   Impl(const MetalContext &ctx, const std::filesystem::path &lib_dir,
        std::vector<std::shared_ptr<const DeepSeekEngramTable>> tbls,
-       std::size_t max_rows, bool disable_se)
+       std::size_t max_rows, bool disable_se, bool overlap_opt)
       : context(ctx), tables(std::move(tbls)), max_rows_per_layer(max_rows),
-        disable_shared_event(disable_se) {
+        disable_shared_event(disable_se), enable_overlap_opt(overlap_opt) {
     device = (__bridge id<MTLDevice>)context.native_mtl_device();
     if (device == nil) {
       throw std::runtime_error("MTLDevice unavailable for Engram bridge");
@@ -1853,7 +1865,7 @@ public:
       throw std::runtime_error("Failed to compile engram BF16 dequant PSOs");
     }
 
-    for (std::size_t slot = 0; slot < 2; ++slot) {
+    for (std::size_t slot = 0; slot < kRingSlots; ++slot) {
       staging[slot].reserve(tables.size());
       for (const auto &t : tables) {
         const std::size_t bytes =
@@ -1867,13 +1879,17 @@ public:
         staging[slot].push_back(buf);
         total_staging_bytes += bytes;
       }
+      slot_io_ms[slot].store(0.0, std::memory_order_relaxed);
+      slot_l1_io_ms[slot].store(0.0, std::memory_order_relaxed);
+      slot_l14_io_ms[slot].store(0.0, std::memory_order_relaxed);
+      slot_rows_read[slot].store(0ULL, std::memory_order_relaxed);
     }
 
     disable_engram_mt = env_flag_enabled("OMLX_M5_DISABLE_DSV41_ENGRAM_MT");
     if (!disable_engram_mt) {
       io_workers.reserve(kIoPoolThreads);
       for (std::size_t i = 0; i < kIoPoolThreads; ++i) {
-        io_workers.emplace_back([this]() { io_worker_loop(); });
+        io_workers.emplace_back([this, i]() { io_worker_loop(i); });
       }
     }
     worker = std::thread([this]() { worker_loop(); });
@@ -1885,6 +1901,7 @@ public:
       stop = true;
     }
     cv.notify_all();
+    done_cv.notify_all();
     if (worker.joinable()) {
       worker.join();
     }
@@ -1900,37 +1917,75 @@ public:
     }
   }
 
-  void io_worker_loop() {
+  void io_worker_loop(std::size_t worker_idx) {
     std::uint64_t seen_gen = 0;
     while (true) {
-      IoJob *job = nullptr;
+      const DeepSeekEngramTable *tbl = nullptr;
+      const std::int64_t *row_ids = nullptr;
+      std::uint8_t *dst = nullptr;
+      std::size_t cnt = 0;
+      std::size_t rb = 0;
+      std::size_t ch = 1;
+      bool sorted_coalesce = false;
+      std::size_t active_w = 0;
       {
         std::unique_lock lock(io_mu);
-        io_cv.wait(lock, [this, &seen_gen]() {
-          return io_stop || (active_io_job != nullptr && io_job_gen != seen_gen);
+        io_cv.wait(lock, [this, worker_idx, &seen_gen]() {
+          return io_stop ||
+                 (io_job_active && io_job_gen != seen_gen &&
+                  worker_idx < current_io_job.active_workers);
         });
         if (io_stop) {
           return;
         }
-        job = active_io_job;
         seen_gen = io_job_gen;
+        tbl = current_io_job.tbl;
+        row_ids = current_io_job.row_ids;
+        dst = current_io_job.dst;
+        cnt = current_io_job.count;
+        rb = current_io_job.rb;
+        ch = current_io_job.chunk_size;
+        sorted_coalesce = current_io_job.sorted_coalesce;
+        active_w = current_io_job.active_workers;
       }
-      const std::size_t cnt = job->count;
-      const std::size_t rb = job->rb;
-      while (true) {
-        const std::size_t idx = job->next_idx.fetch_add(1U, std::memory_order_relaxed);
-        if (idx >= cnt) {
-          break;
+      try {
+        if (ch <= 1U) {
+          while (true) {
+            const std::size_t idx =
+                current_io_job.next_idx.fetch_add(1U, std::memory_order_relaxed);
+            if (idx >= cnt) {
+              break;
+            }
+            tbl->read_single_row_packed(
+                row_ids[idx],
+                std::span<std::uint8_t>(dst + idx * rb, rb),
+                true);
+          }
+        } else {
+          while (true) {
+            const std::size_t start =
+                current_io_job.next_idx.fetch_add(ch, std::memory_order_relaxed);
+            if (start >= cnt) {
+              break;
+            }
+            const std::size_t len = std::min(ch, cnt - start);
+            tbl->read_sorted_rows_packed_range(
+                std::span<const std::int64_t>(row_ids + start, len),
+                dst + start * rb,
+                sorted_coalesce);
+          }
         }
-        job->tbl->read_single_row_packed(
-            job->row_ids[idx],
-            std::span<std::uint8_t>(job->dst + idx * rb, rb),
-            true);
-      }
-      if (job->done_workers.fetch_add(1U, std::memory_order_acq_rel) + 1U ==
-          job->active_workers) {
+      } catch (...) {
         std::scoped_lock lock(io_mu);
-        active_io_job = nullptr;
+        if (!io_job_error) {
+          io_job_error = std::current_exception();
+        }
+      }
+      const std::size_t done =
+          current_io_job.done_workers.fetch_add(1U, std::memory_order_acq_rel) + 1U;
+      if (done == active_w) {
+        std::scoped_lock lock(io_mu);
+        io_job_active = false;
         io_done_cv.notify_one();
       }
     }
@@ -1941,35 +1996,57 @@ public:
                            std::uint8_t *dst,
                            std::size_t count,
                            std::size_t rb,
-                           std::size_t max_threads) {
+                           std::size_t max_threads,
+                           bool sorted_coalesce) {
     if (count == 0U) {
       return;
     }
-    if (disable_engram_mt || io_workers.empty() || count <= 4U || max_threads <= 1U) {
-      for (std::size_t r = 0; r < count; ++r) {
-        tbl->read_single_row_packed(
-            row_ids[r], std::span<std::uint8_t>(dst + r * rb, rb), true);
+    const std::size_t sync_thresh = enable_overlap_opt ? 8U : 4U;
+    if (disable_engram_mt || io_workers.empty() || count <= sync_thresh || max_threads <= 1U) {
+      if (enable_overlap_opt) {
+        tbl->read_sorted_rows_packed_range(
+            std::span<const std::int64_t>(row_ids, count), dst, sorted_coalesce);
+      } else {
+        for (std::size_t r = 0; r < count; ++r) {
+          tbl->read_single_row_packed(
+              row_ids[r], std::span<std::uint8_t>(dst + r * rb, rb), true);
+        }
       }
       return;
     }
-    (void)max_threads;
-    IoJob job;
-    job.tbl = tbl;
-    job.row_ids = row_ids;
-    job.dst = dst;
-    job.count = count;
-    job.rb = rb;
-    job.active_workers = io_workers.size();
+    std::exception_ptr err;
     {
-      std::scoped_lock lock(io_mu);
-      active_io_job = &job;
+      std::unique_lock lock(io_mu);
+      io_done_cv.wait(lock, [this]() { return !io_job_active; });
+      current_io_job.tbl = tbl;
+      current_io_job.row_ids = row_ids;
+      current_io_job.dst = dst;
+      current_io_job.count = count;
+      current_io_job.rb = rb;
+      if (enable_overlap_opt) {
+        current_io_job.active_workers = std::min(io_workers.size(), max_threads);
+        current_io_job.chunk_size = sorted_coalesce ? 64U : 4U;
+        current_io_job.sorted_coalesce = sorted_coalesce;
+      } else {
+        current_io_job.active_workers = io_workers.size();
+        current_io_job.chunk_size = 1U;
+        current_io_job.sorted_coalesce = false;
+      }
+      current_io_job.next_idx.store(0U, std::memory_order_relaxed);
+      current_io_job.done_workers.store(0U, std::memory_order_relaxed);
+      io_job_error = nullptr;
       ++io_job_gen;
-      job.gen = io_job_gen;
+      io_job_active = true;
     }
     io_cv.notify_all();
     {
       std::unique_lock lock(io_mu);
-      io_done_cv.wait(lock, [this]() { return active_io_job == nullptr; });
+      io_done_cv.wait(lock, [this]() { return !io_job_active; });
+      err = io_job_error;
+      io_job_error = nullptr;
+    }
+    if (err) {
+      std::rethrow_exception(err);
     }
   }
 
@@ -1979,15 +2056,26 @@ public:
   }
 
   void stage_step_sync(const PendingStep &job) {
-    const std::size_t slot = static_cast<std::size_t>(job.step_id & 1ULL);
+    const std::size_t slot = static_cast<std::size_t>(job.step_id & (kRingSlots - 1ULL));
     if (tables.empty()) {
+      slot_l1_io_ms[slot].store(0.0, std::memory_order_release);
+      slot_l14_io_ms[slot].store(0.0, std::memory_order_release);
+      slot_io_ms[slot].store(0.0, std::memory_order_release);
+      slot_rows_read[slot].store(0ULL, std::memory_order_release);
       last_l1_io_ms.store(0.0, std::memory_order_release);
       last_l14_io_ms.store(0.0, std::memory_order_release);
       last_io_ms.store(0.0, std::memory_order_release);
       last_rows_read.store(0ULL, std::memory_order_release);
+      {
+        std::scoped_lock lock(mu);
+        has_completed_step = true;
+        completed_step_id = std::max(completed_step_id, job.step_id);
+      }
+      done_cv.notify_all();
       return;
     }
     const auto t_step0 = std::chrono::steady_clock::now();
+    double l1_ms = 0.0;
     double l14_ms = 0.0;
     std::uint64_t total_rows = 0ULL;
     for (std::size_t li = 0; li < tables.size(); ++li) {
@@ -2000,13 +2088,20 @@ public:
       const std::size_t rb = tbl->row_bytes();
       auto *dst = static_cast<std::uint8_t *>(staging[slot][li].contents);
       if (disable_engram_mt || n_rows <= 4U) {
-        for (std::size_t r = 0; r < n_rows; ++r) {
-          tbl->read_single_row_packed(ids[r], std::span<std::uint8_t>(dst + r * rb, rb),
-                                      true);
+        if (enable_overlap_opt) {
+          tbl->read_sorted_rows_packed_range(
+              std::span<const std::int64_t>(ids.data(), n_rows), dst, false);
+        } else {
+          for (std::size_t r = 0; r < n_rows; ++r) {
+            tbl->read_single_row_packed(ids[r], std::span<std::uint8_t>(dst + r * rb, rb),
+                                        true);
+          }
         }
       } else if (n_rows <= 64U) {
-        run_parallel_preads(tbl.get(), ids.data(), dst, n_rows, rb,
-                            std::min<std::size_t>(8U, n_rows));
+        const std::size_t thr = enable_overlap_opt
+                                    ? std::min<std::size_t>(kIoPoolThreads, (n_rows + 3U) / 4U)
+                                    : std::min<std::size_t>(8U, n_rows);
+        run_parallel_preads(tbl.get(), ids.data(), dst, n_rows, rb, thr, false);
       } else {
         sort_pairs.resize(n_rows);
         for (std::size_t r = 0; r < n_rows; ++r) {
@@ -2027,7 +2122,7 @@ public:
         const std::size_t u_count = unique_ids.size();
         unique_scratch.resize(u_count * rb);
         run_parallel_preads(tbl.get(), unique_ids.data(), unique_scratch.data(),
-                            u_count, rb, kIoPoolThreads);
+                            u_count, rb, kIoPoolThreads, enable_overlap_opt);
         for (std::size_t r = 0; r < n_rows; ++r) {
           const std::size_t uid = orig_to_unique[r];
           std::memcpy(dst + r * rb, unique_scratch.data() + uid * rb, rb);
@@ -2037,6 +2132,8 @@ public:
       const double li_ms =
           std::chrono::duration<double, std::milli>(t_li1 - t_li0).count();
       if (li == 0U) {
+        l1_ms = li_ms;
+        slot_l1_io_ms[slot].store(li_ms, std::memory_order_release);
         last_l1_io_ms.store(li_ms, std::memory_order_release);
       } else if (li == 1U) {
         l14_ms = li_ms;
@@ -2044,6 +2141,10 @@ public:
       if (li + 1U == tables.size()) {
         const double total_ms =
             std::chrono::duration<double, std::milli>(t_li1 - t_step0).count();
+        slot_l1_io_ms[slot].store(l1_ms, std::memory_order_release);
+        slot_l14_io_ms[slot].store(l14_ms, std::memory_order_release);
+        slot_io_ms[slot].store(total_ms, std::memory_order_release);
+        slot_rows_read[slot].store(total_rows, std::memory_order_release);
         last_l14_io_ms.store(l14_ms, std::memory_order_release);
         last_io_ms.store(total_ms, std::memory_order_release);
         last_rows_read.store(total_rows, std::memory_order_release);
@@ -2052,6 +2153,12 @@ public:
         shared_event.signaledValue = signal_value(job.step_id, li);
       }
     }
+    {
+      std::scoped_lock lock(mu);
+      has_completed_step = true;
+      completed_step_id = std::max(completed_step_id, job.step_id);
+    }
+    done_cv.notify_all();
   }
 
   void worker_loop() {
@@ -2074,10 +2181,11 @@ public:
 DeepSeekEngramSharedEventBridge::DeepSeekEngramSharedEventBridge(
     const MetalContext &context, const std::filesystem::path &libraries_dir,
     std::vector<std::shared_ptr<const DeepSeekEngramTable>> layer_tables,
-    std::size_t max_rows_per_layer, bool disable_shared_event)
+    std::size_t max_rows_per_layer, bool disable_shared_event,
+    bool enable_overlap_opt)
     : impl_(std::make_unique<Impl>(context, libraries_dir,
                                    std::move(layer_tables), max_rows_per_layer,
-                                   disable_shared_event)) {}
+                                   disable_shared_event, enable_overlap_opt)) {}
 
 DeepSeekEngramSharedEventBridge::~DeepSeekEngramSharedEventBridge() = default;
 
@@ -2115,6 +2223,9 @@ void DeepSeekEngramSharedEventBridge::encode_wait_and_dequant_into_cb(
     if (it != impl_->step_counts.end() && layer_slot < it->second.size()) {
       num_rows = it->second[layer_slot];
     }
+    if (layer_slot + 1U == impl_->tables.size() && it != impl_->step_counts.end()) {
+      impl_->step_counts.erase(it);
+    }
   }
   if (num_rows == 0U) {
     return;
@@ -2126,7 +2237,7 @@ void DeepSeekEngramSharedEventBridge::encode_wait_and_dequant_into_cb(
                      value:impl_->signal_value(step_id, layer_slot)];
   }
   const auto &tbl = impl_->tables[layer_slot];
-  const std::size_t slot = static_cast<std::size_t>(step_id & 1ULL);
+  const std::size_t slot = static_cast<std::size_t>(step_id & (Impl::kRingSlots - 1ULL));
   id<MTLBuffer> src_buf = impl_->staging[slot][layer_slot];
   id<MTLBuffer> dst_buf =
       (__bridge id<MTLBuffer>)dst_bf16_buffer.native_mtl_buffer();
@@ -2152,6 +2263,26 @@ void DeepSeekEngramSharedEventBridge::encode_wait_and_dequant_into_cb(
   [enc endEncoding];
 }
 
+void DeepSeekEngramSharedEventBridge::wait_step_complete(std::uint64_t step_id) const {
+  if (impl_->disable_shared_event) {
+    return;
+  }
+  std::unique_lock lock(impl_->mu);
+  impl_->done_cv.wait(lock, [this, step_id]() {
+    return impl_->stop ||
+           (impl_->has_completed_step && impl_->completed_step_id >= step_id);
+  });
+}
+
+void DeepSeekEngramSharedEventBridge::discard_step(std::uint64_t step_id) {
+  std::scoped_lock lock(impl_->mu);
+  impl_->step_counts.erase(step_id);
+}
+
+bool DeepSeekEngramSharedEventBridge::overlap_opt_enabled() const noexcept {
+  return impl_->enable_overlap_opt;
+}
+
 std::uint64_t DeepSeekEngramSharedEventBridge::metal_staging_uma_bytes() const noexcept {
   return impl_->total_staging_bytes;
 }
@@ -2170,6 +2301,26 @@ double DeepSeekEngramSharedEventBridge::last_step_l14_io_ms() const noexcept {
 
 std::uint64_t DeepSeekEngramSharedEventBridge::last_step_rows_read() const noexcept {
   return impl_->last_rows_read.load(std::memory_order_acquire);
+}
+
+double DeepSeekEngramSharedEventBridge::step_io_ms(std::uint64_t step_id) const noexcept {
+  const std::size_t slot = static_cast<std::size_t>(step_id & (Impl::kRingSlots - 1ULL));
+  return impl_->slot_io_ms[slot].load(std::memory_order_acquire);
+}
+
+double DeepSeekEngramSharedEventBridge::step_l1_io_ms(std::uint64_t step_id) const noexcept {
+  const std::size_t slot = static_cast<std::size_t>(step_id & (Impl::kRingSlots - 1ULL));
+  return impl_->slot_l1_io_ms[slot].load(std::memory_order_acquire);
+}
+
+double DeepSeekEngramSharedEventBridge::step_l14_io_ms(std::uint64_t step_id) const noexcept {
+  const std::size_t slot = static_cast<std::size_t>(step_id & (Impl::kRingSlots - 1ULL));
+  return impl_->slot_l14_io_ms[slot].load(std::memory_order_acquire);
+}
+
+std::uint64_t DeepSeekEngramSharedEventBridge::step_rows_read(std::uint64_t step_id) const noexcept {
+  const std::size_t slot = static_cast<std::size_t>(step_id & (Impl::kRingSlots - 1ULL));
+  return impl_->slot_rows_read[slot].load(std::memory_order_acquire);
 }
 
 } // namespace omlx::m5::dsv41

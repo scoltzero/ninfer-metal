@@ -497,6 +497,108 @@ void DeepSeekEngramTable::read_single_row_packed(std::int64_t row_id,
   rows_read_.fetch_add(1, std::memory_order_relaxed);
 }
 
+void DeepSeekEngramTable::read_sorted_rows_packed_range(
+    std::span<const std::int64_t> row_ids, std::uint8_t *dst,
+    bool coalesce_pages) const {
+  const std::size_t n = row_ids.size();
+  if (n == 0U) {
+    return;
+  }
+  const std::size_t rb = static_cast<std::size_t>(row_bytes_);
+  if (!resident_bytes_.empty()) {
+    for (std::size_t i = 0; i < n; ++i) {
+      const std::int64_t raw_id = row_ids[i];
+      if (raw_id < 0 || static_cast<std::uint64_t>(raw_id) >= num_rows_) {
+        throw std::out_of_range("Engram sorted range row_id out of range");
+      }
+      const std::uint64_t id = static_cast<std::uint64_t>(raw_id);
+      std::memcpy(dst + i * rb,
+                  resident_bytes_.data() + static_cast<std::size_t>(id * row_bytes_),
+                  rb);
+    }
+    rows_read_.fetch_add(n, std::memory_order_relaxed);
+    return;
+  }
+
+  constexpr std::uint64_t kCoalesceWindow = 16384ULL;
+  alignas(64) std::byte page_buf[kCoalesceWindow];
+  std::uint64_t local_preads = 0ULL;
+
+  auto pread_exact = [&](std::uint64_t abs_off, std::byte *out,
+                         std::size_t len) {
+    std::size_t done = 0U;
+    while (done < len) {
+      const ssize_t r =
+          ::pread(fd_, out + done, len - done, static_cast<off_t>(abs_off + done));
+      ++local_preads;
+      if (r < 0 && errno == EINTR) {
+        continue;
+      }
+      if (r < 0) {
+        throw std::system_error(errno, std::generic_category(),
+                                "pread Engram sorted range");
+      }
+      if (r == 0) {
+        throw std::runtime_error("truncated Engram sorted range read");
+      }
+      done += static_cast<std::size_t>(r);
+    }
+  };
+
+  for (std::size_t i = 0; i < n;) {
+    const std::int64_t raw_i = row_ids[i];
+    if (raw_i < 0 || static_cast<std::uint64_t>(raw_i) >= num_rows_) {
+      throw std::out_of_range("Engram sorted range row_id out of range");
+    }
+    const std::uint64_t off_i =
+        file_offset_ + static_cast<std::uint64_t>(raw_i) * row_bytes_;
+
+    if (coalesce_pages && fd_ >= 0 && rb <= kCoalesceWindow) {
+      std::size_t j = i + 1U;
+      std::uint64_t last_off = off_i;
+      while (j < n) {
+        const std::int64_t raw_j = row_ids[j];
+        if (raw_j < 0 || static_cast<std::uint64_t>(raw_j) >= num_rows_) {
+          throw std::out_of_range("Engram sorted range row_id out of range");
+        }
+        const std::uint64_t off_j =
+            file_offset_ + static_cast<std::uint64_t>(raw_j) * row_bytes_;
+        if (off_j < last_off || (off_j + rb - off_i) > kCoalesceWindow) {
+          break;
+        }
+        last_off = off_j;
+        ++j;
+      }
+      if (j > i + 1U) {
+        const std::size_t span_bytes = static_cast<std::size_t>(last_off + rb - off_i);
+        pread_exact(off_i, page_buf, span_bytes);
+        for (std::size_t k = i; k < j; ++k) {
+          const std::uint64_t off_k =
+              file_offset_ + static_cast<std::uint64_t>(row_ids[k]) * row_bytes_;
+          std::memcpy(dst + k * rb, page_buf + (off_k - off_i), rb);
+        }
+        i = j;
+        continue;
+      }
+    }
+
+    if (fd_ >= 0) {
+      pread_exact(off_i, reinterpret_cast<std::byte *>(dst + i * rb), rb);
+    } else if (mmap_base_ != nullptr && off_i >= mmap_file_offset_ &&
+               off_i - mmap_file_offset_ + row_bytes_ <= mmap_size_) {
+      std::memcpy(dst + i * rb, mmap_base_ + (off_i - mmap_file_offset_), rb);
+    } else {
+      throw std::runtime_error("Engram backing storage unavailable");
+    }
+    ++i;
+  }
+
+  if (local_preads > 0ULL) {
+    pread_calls_.fetch_add(local_preads, std::memory_order_relaxed);
+  }
+  rows_read_.fetch_add(n, std::memory_order_relaxed);
+}
+
 std::vector<std::uint8_t> DeepSeekEngramTable::read_rows_packed_prefill(
     std::span<const std::int64_t> row_ids, std::size_t num_threads) const {
   if (row_ids.empty()) {
