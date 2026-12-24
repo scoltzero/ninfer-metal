@@ -12,6 +12,7 @@
 #include <algorithm>
 #include <cstdlib>
 #include <filesystem>
+#include <functional>
 #include <memory>
 #include <stdexcept>
 #include <string>
@@ -920,7 +921,9 @@ inline bool emit_moe_w4a8_nax_ffn(
     U32 t, U32 h, U32 f, U32 top_k = 8u, U32 num_experts = 256u,
     std::optional<U32> explicit_t = {}, Ref router_logits = {},
     bool emit_reduce = true, bool w4a8_down_proj = false,
-    bool qwen4_round = false) {
+    bool qwen4_round = false, bool qwen4_router = false,
+    bool norm_topk_prob = true,
+    const std::function<void()> &after_router_hist = {}) {
   if (!ws.active || t == 0u || t > ws.max_t || top_k == 0u || top_k > 16u ||
       num_experts == 0u || num_experts > 512u || a8_mp > 0x00FFFFFFu ||
       !moe_nax_weight_eligible(gw, uw, dw, h, f) ||
@@ -985,12 +988,51 @@ inline bool emit_moe_w4a8_nax_ffn(
 
   const U32 packed_a8_mp = (a8_mp & 0x00FFFFFFu) | (top_k << 24u);
   if (router_logits.buffer != nullptr && top_k == 8u && num_experts == 256u) {
-    auto &sched = e.emit(
-        "moe_nax", "omlx_m5_moe_nax_router_top8_bucket_schedule_bm64",
-        {.width = 256u}, {.width = 256u},
-        {router_logits, route_ids, route_scores, ws.tile_expert,
-         ws.tile_valid_rows, ws.tile_assign, ws.total_tiles});
-    e.dynamic(sched, 7, words({t, top_k, h, max_tiles}), tok_w0);
+    if (qwen4_router) {
+      const U32 h_word = h | (norm_topk_prob ? 0x80000000u : 0u);
+      if (wbm == 64u && ws.bucket_scratch.buffer != nullptr &&
+          ws.bucket_scratch.bytes >= (17ULL * 256ULL * 4ULL)) {
+        auto &hist = e.emit(
+            "moe_nax", "omlx_m5_moe_qwen4_router_top8_par16_hist",
+            {.width = 16ULL * 256ULL}, {.width = 256u},
+            {router_logits, route_ids, route_scores, ws.bucket_scratch});
+        e.dynamic(hist, 4, words({t, top_k, h_word, max_tiles}), tok_w0);
+        if (after_router_hist) {
+          after_router_hist();
+        }
+        auto &scan = e.emit(
+            "moe_nax", "omlx_m5_moe_bucket_256_par16_scan_bm64",
+            {.width = 256u}, {.width = 256u},
+            {ws.bucket_scratch, ws.tile_expert, ws.tile_valid_rows,
+             ws.tile_assign, ws.total_tiles});
+        e.dynamic(scan, 5, words({t, top_k, h, max_tiles}), tok_w0);
+        auto &scat = e.emit(
+            "moe_nax", "omlx_m5_moe_bucket_256_par16_scatter",
+            {.width = 16ULL * 256ULL}, {.width = 256u},
+            {route_ids, ws.bucket_scratch, ws.tile_assign});
+        e.dynamic(scat, 3, words({t, top_k, h, max_tiles}), tok_w0);
+      } else {
+        auto &sched = e.emit(
+            "moe_nax", "omlx_m5_moe_nax_qwen4_router_top8_bucket_schedule_bm64",
+            {.width = 256u}, {.width = 256u},
+            {router_logits, route_ids, route_scores, ws.tile_expert,
+             ws.tile_valid_rows, ws.tile_assign, ws.total_tiles});
+        e.dynamic(sched, 7, words({t, top_k, h_word, max_tiles}), tok_w0);
+        if (after_router_hist) {
+          after_router_hist();
+        }
+      }
+    } else {
+      auto &sched = e.emit(
+          "moe_nax", "omlx_m5_moe_nax_router_top8_bucket_schedule_bm64",
+          {.width = 256u}, {.width = 256u},
+          {router_logits, route_ids, route_scores, ws.tile_expert,
+           ws.tile_valid_rows, ws.tile_assign, ws.total_tiles});
+      e.dynamic(sched, 7, words({t, top_k, h, max_tiles}), tok_w0);
+      if (after_router_hist) {
+        after_router_hist();
+      }
+    }
   } else if (num_experts > 256u && wbm == 64u) {
     emit_moe_bucket_512_bm64(e, ws, route_ids, t, top_k, h, max_tiles, tok_w0);
   } else if (wbm == 64u &&

@@ -1208,6 +1208,104 @@ kernel void qwen4_ple_conv(device const bfloat *x, device const bfloat *w,
   }
 }
 
+kernel void qwen4_ple_conv_prefill(
+    device const bfloat *x [[buffer(0)]],
+    device const bfloat *w [[buffer(1)]],
+    device const bfloat *gated [[buffer(2)]],
+    device const bfloat *history [[buffer(3)]],
+    device bfloat *hidden [[buffer(4)]],
+    constant PleConvParams &p [[buffer(5)]],
+    uint2 gid [[thread_position_in_grid]]) {
+  const uint t = gid.y;
+  if (t >= p.rows)
+    return;
+  const uint pos = p.start + t;
+  if ((p.width & 3u) == 0u) {
+    const uint w4 = p.width >> 2u;
+    const uint c4 = gid.x;
+    if (c4 >= w4)
+      return;
+    const uint c_base = c4 << 2u;
+    const ulong i4 = ulong(t) * w4 + c4;
+    const device bfloat4 *x4 = reinterpret_cast<const device bfloat4 *>(x);
+    const device bfloat4 *hist4 =
+        reinterpret_cast<const device bfloat4 *>(history);
+    const device bfloat4 *g4 = reinterpret_cast<const device bfloat4 *>(gated);
+    device bfloat4 *h4 = reinterpret_cast<device bfloat4 *>(hidden);
+    float4 sum = float4(0.0f);
+    for (uint k = 0; k < p.taps; ++k) {
+      const uint lag = (p.taps - k - 1u) * p.dilation;
+      bfloat4 val_bf = bfloat4(bfloat(0.0f));
+      if (lag == 0u) {
+        val_bf = x4[i4];
+      } else if (t >= lag) {
+        val_bf = x4[ulong(t - lag) * w4 + c4];
+      } else if (pos >= lag) {
+        val_bf = hist4[ulong((pos - lag) % p.ring) * w4 + c4];
+      }
+      const float4 val = float4(val_bf);
+      const float4 wk = float4(
+          float(w[ulong(c_base + 0u) * p.taps + k]),
+          float(w[ulong(c_base + 1u) * p.taps + k]),
+          float(w[ulong(c_base + 2u) * p.taps + k]),
+          float(w[ulong(c_base + 3u) * p.taps + k]));
+      sum = fma(val, wk, sum);
+    }
+    const float4 conv = float4(bfloat4(sum));
+    const float4 act = float4(bfloat4(conv / (1.0f + exp(-conv))));
+    const float4 gv = float4(g4[i4]);
+    const float4 hv = float4(h4[i4]);
+    h4[i4] = bfloat4(hv + float4(bfloat4(gv + act)));
+    return;
+  }
+  const uint c = gid.x;
+  if (c >= p.width)
+    return;
+  const ulong i = ulong(t) * p.width + c;
+  float sum = 0.0f;
+  for (uint k = 0; k < p.taps; ++k) {
+    const uint lag = (p.taps - k - 1u) * p.dilation;
+    float val = 0.0f;
+    if (lag == 0u) {
+      val = float(x[i]);
+    } else if (t >= lag) {
+      val = float(x[ulong(t - lag) * p.width + c]);
+    } else if (pos >= lag) {
+      val = float(history[ulong((pos - lag) % p.ring) * p.width + c]);
+    }
+    sum = fma(val, float(w[ulong(c) * p.taps + k]), sum);
+  }
+  const float conv = float(bfloat(sum));
+  const float act = float(bfloat(conv / (1.0f + exp(-conv))));
+  hidden[i] = bfloat(float(hidden[i]) + float(bfloat(float(gated[i]) + act)));
+}
+
+kernel void qwen4_ple_conv_commit_history(
+    device const bfloat *x [[buffer(0)]],
+    device bfloat *history [[buffer(1)]],
+    constant PleConvParams &p [[buffer(2)]],
+    uint2 gid [[thread_position_in_grid]]) {
+  const uint keep = min(p.rows, p.ring);
+  const uint r = gid.y;
+  if (r >= keep)
+    return;
+  const uint t_src = p.rows - keep + r;
+  const uint pos = p.start + t_src;
+  const uint dst_slot = pos % p.ring;
+  if ((p.width & 3u) == 0u) {
+    const uint w4 = p.width >> 2u;
+    if (gid.x >= w4)
+      return;
+    const device bfloat4 *x4 = reinterpret_cast<const device bfloat4 *>(x);
+    device bfloat4 *hist4 = reinterpret_cast<device bfloat4 *>(history);
+    hist4[ulong(dst_slot) * w4 + gid.x] = x4[ulong(t_src) * w4 + gid.x];
+    return;
+  }
+  if (gid.x >= p.width)
+    return;
+  history[ulong(dst_slot) * p.width + gid.x] = x[ulong(t_src) * p.width + gid.x];
+}
+
 kernel void qwen4_ple_conv_tree(
     device const bfloat *x [[buffer(0)]],
     device const bfloat *w [[buffer(1)]],

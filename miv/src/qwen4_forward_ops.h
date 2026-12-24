@@ -1281,6 +1281,8 @@ void hc_read(Encoder &e, const MaterializedWeightView &nw,
   const bool fuse_gn_inj_a8 =
       config.is_qwen4_exp && fuse_gn_a8 && gn_inj_sfx != nullptr &&
       streams == 4U &&
+      (t > 1024U ||
+       detail::forward::env_flag_enabled("OMLX_M5_ENABLE_HC_GN_INJ_SHORT")) &&
       !detail::forward::env_flag_enabled("OMLX_M5_DISABLE_HC_GN_INJ_FUSE") &&
       has_optional_kernel("qwen_forward", gn_inj_fn) &&
       (!injection ||
@@ -1420,6 +1422,35 @@ void hc_read(Encoder &e, const MaterializedWeightView &nw,
   const bool use_down_mix =
       down_mix_fn != nullptr && has_optional_kernel("w4a8_nax", down_mix_fn) &&
       ensure_a8_quant(e, hc_normed, w, explicit_t, down.has_fwht64());
+
+  // Emit hc_inject BEFORE hc_down_sk for t<=1024 so forward_plan.h overlaps
+  // disjoint buffers (hc_normed->hc_inject vs a8_qa/a8_sa->norm partials).
+  if (injection && !inj_already_computed && use_down_mix && t <= 1024U) {
+    if (use_w4a8 && !has_bypass_lora(*injection) &&
+        down.has_fwht64() == injection->has_fwht64() &&
+        try_linear_w4a8_base(e, *injection, hc_normed, hc_inject, streams, w,
+                             explicit_t)) {
+      auto &g = e.emit("qwen_forward", "qwen4_injection_weights",
+                       {.width = U64(t) * streams}, {.width = 32}, {hc_inject});
+      e.dynamic(g, 1, words({t, streams}), tok_w0);
+    } else if (hc_geom_supported() && q8_eligible(*injection) &&
+               injection->in_features == w &&
+               injection->row_count == streams && eff_k(*injection) == w) {
+      const U32 inj_flags = U32(is_hc_nax_v2(*injection)) << 1u;
+      auto &inj_d = e.emit(
+          "qwen_forward", hc_fn("qwen4_hc_inject_prefill_q8"),
+          {.width = 32, .height = 4, .depth = t}, {.width = 32, .height = 4},
+          {hc_normed, hc_code(*injection), hc_scale(*injection),
+           hc_bias(*injection), hc_inject});
+      e.dynamic(inj_d, 5, words({t, inj_flags}), tok_w0);
+    } else {
+      linear(e, *injection, hc_normed, hc_inject, streams, w, explicit_t);
+      auto &g = e.emit("qwen_forward", "qwen4_injection_weights",
+                       {.width = U64(t) * streams}, {.width = 32}, {hc_inject});
+      e.dynamic(g, 1, words({t, streams}), tok_w0);
+    }
+    inj_already_computed = true;
+  }
 
   bool down_mix_done = false;
   if (use_down_mix) {
@@ -1804,6 +1835,24 @@ void ple_layer(Encoder &e, const Block &b, const Block &sb, const Impl &so,
         {hc_normed, direct(b.get("ple_conv1d"), U64(w) * taps), ple_key,
          sb.conv_state, hc_hidden, sb.ple_tree_replay, tree_rows_buf_});
     e.dynamic(conv_cmd, 7, words({t, 0, w, taps, dilation, ring}), 0, 1);
+    return;
+  }
+  if (t > 1U &&
+      has_optional_kernel("qwen_forward", "qwen4_ple_conv_prefill") &&
+      has_optional_kernel("qwen_forward", "qwen4_ple_conv_commit_history")) {
+    const U32 gw = ((w & 3U) == 0U) ? (w >> 2U) : w;
+    const U32 tg_gw = std::min<U32>(gw, 128U);
+    auto &conv_pf = e.emit(
+        "qwen_forward", "qwen4_ple_conv_prefill", {.width = gw, .height = t},
+        {.width = tg_gw, .height = 1U},
+        {hc_normed, direct(b.get("ple_conv1d"), U64(w) * taps), ple_key,
+         sb.conv_state, hc_hidden});
+    e.dynamic(conv_pf, 5, words({t, 0, w, taps, dilation, ring}), 0, 1);
+    auto &conv_ch = e.emit(
+        "qwen_forward", "qwen4_ple_conv_commit_history",
+        {.width = gw, .height = std::min(t, ring)},
+        {.width = tg_gw, .height = 1U}, {hc_normed, sb.conv_state});
+    e.dynamic(conv_ch, 2, words({t, 0, w, taps, dilation, ring}), 0, 1);
     return;
   }
   auto &conv_cmd =
@@ -2376,10 +2425,14 @@ void qwen4_layers(Encoder &e, bool verify, bool split, U32 envelope,
       }
     }
     if (b.type == LayerType::full_attention) {
+      const bool last_layer_kv_only =
+          last_layer_prune_cfg && bi + 1U == blocks.size() &&
+          !deferred_mean_tap.has_value() && trunk_only && !b.ple;
       e.mark_sublayer("linear_attn_qkv", U16(b.layer_index));
       qsa_index_proj(e, b, sb, so, q4_w4a8);
       attention(e, b, split, envelope, false, {}, nullptr, std::nullopt,
-                q4_w4a8, std::nullopt, q4_w4a4, {}, state_owner);
+                q4_w4a8, std::nullopt, q4_w4a4, {}, state_owner,
+                last_layer_kv_only);
     } else
       gdn(e, b, verify, false, nullptr, std::nullopt, q4_w4a8, q4_w4a4,
           state_owner);

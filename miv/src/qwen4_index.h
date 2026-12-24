@@ -84,7 +84,8 @@ inline U64 emit_qwen4_index(Encoder &e, const QwenModelConfig &config,
                             bool dense_k_tight = false,
                             const QsaShardSelectScratch *shard_scratch = nullptr,
                             Ref tree_rows_ref = {},
-                            Ref tree_k_ref = {}) {
+                            Ref tree_k_ref = {},
+                            bool force_skip_select = false) {
   const U32 nh = config.indexer_n_heads, d = config.indexer_head_dim,
             ratio = config.indexer_compress_ratio;
   const U32 budget = U32(config.indexer_budget);
@@ -135,7 +136,8 @@ inline U64 emit_qwen4_index(Encoder &e, const QwenModelConfig &config,
 
   const U32 env = e.profile.context_envelope;
   const bool skip_select =
-      (budget > 0U) && ((env > 0U && env <= budget) || (max_context <= budget));
+      force_skip_select ||
+      ((budget > 0U) && ((env > 0U && env <= budget) || (max_context <= budget)));
   const bool route_b_allowed =
       use_route_b_nax &&
       !qwen4_index_env_enabled("OMLX_M5_DISABLE_Q4_PREFILL_RTB") &&

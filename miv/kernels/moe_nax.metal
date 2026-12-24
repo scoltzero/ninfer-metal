@@ -462,6 +462,95 @@ kernel void omlx_m5_moe_nax_router_top8_bucket_schedule_bm64(
       chunk_hist, tile_starts_8, tile_starts_w, sg_sums_8, sg_sums_w, tid, lane, sg);
 }
 
+// Exact 0-ULP Qwen4 E=256/K=8 BF16-probability-ranked router matching qwen4_route_row.
+inline void moe_nax_qwen4_router_top8_in_tg(
+    device const bfloat *logits,
+    device uint *indices,
+    device bfloat *scores,
+    uint tokens,
+    bool norm_topk_prob,
+    uint lane,
+    uint sg) {
+  for (uint tok = sg; tok < tokens; tok += 8u) {
+    device const bfloat *row = logits + ulong(tok) * 256ul;
+    float values[8];
+    float hi = -INFINITY;
+#pragma clang loop unroll(full)
+    for (uint j = 0u; j < 8u; ++j) {
+      values[j] = float(row[j * 32u + lane]);
+      hi = max(hi, values[j]);
+    }
+    hi = simd_max(hi);
+    float total = 0.0f;
+#pragma clang loop unroll(full)
+    for (uint j = 0u; j < 8u; ++j) {
+      values[j] = exp(values[j] - hi);
+      total += values[j];
+    }
+    total = simd_sum(total);
+    uint packed[8];
+#pragma clang loop unroll(full)
+    for (uint j = 0u; j < 8u; ++j) {
+      const uint id = j * 32u + lane;
+      const uint bf = as_type<ushort>(bfloat(values[j] / total));
+      packed[j] = (bf << 16u) | (id + 1u);
+    }
+    float selected[8];
+    uint expert[8];
+    float den = 0.0f;
+#pragma clang loop unroll(full)
+    for (uint k = 0u; k < 8u; ++k) {
+      uint win = 0u;
+#pragma clang loop unroll(full)
+      for (uint j = 0u; j < 8u; ++j) {
+        win = max(win, packed[j]);
+      }
+      win = simd_max(win);
+      const uint id = (win & 65535u) - 1u;
+      if ((id & 31u) == lane) {
+        packed[id >> 5u] = 0u;
+      }
+      expert[k] = id;
+      selected[k] = float(as_type<bfloat>(ushort(win >> 16u)));
+      den += selected[k];
+    }
+    if (lane == 0u) {
+      const float bf_den = float(bfloat(den));
+      for (uint k = 0u; k < 8u; ++k) {
+        const uint dest = tok * 8u + 7u - k;
+        indices[dest] = expert[k];
+        scores[dest] = bfloat(norm_topk_prob ? (selected[k] / bf_den) : selected[k]);
+      }
+    }
+  }
+}
+
+kernel void omlx_m5_moe_nax_qwen4_router_top8_bucket_schedule_bm64(
+    device const bfloat *router_logits [[buffer(0)]],
+    device uint *route_ids [[buffer(1)]],
+    device bfloat *route_scores [[buffer(2)]],
+    device uint *tile_expert [[buffer(3)]],
+    device uint *tile_valid_rows [[buffer(4)]],
+    device uint *tile_assign [[buffer(5)]],
+    device uint *total_tiles_out [[buffer(6)]],
+    constant MoeNaxBucketParams &p [[buffer(7)]],
+    uint tid [[thread_index_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]],
+    uint sg [[simdgroup_index_in_threadgroup]]) {
+  threadgroup ushort chunk_hist[256][16];
+  threadgroup uint tile_starts_8[256];
+  threadgroup uint tile_starts_w[256];
+  threadgroup uint sg_sums_8[8];
+  threadgroup uint sg_sums_w[8];
+  const bool norm_topk_prob = (p.h >> 31u) != 0u;
+  moe_nax_qwen4_router_top8_in_tg(
+      router_logits, route_ids, route_scores, p.tokens, norm_topk_prob, lane, sg);
+  threadgroup_barrier(mem_flags::mem_device | mem_flags::mem_threadgroup);
+  moe_nax_bucket_schedule_wide_impl<64u>(
+      route_ids, tile_expert, tile_valid_rows, tile_assign, total_tiles_out, p,
+      chunk_hist, tile_starts_8, tile_starts_w, sg_sums_8, sg_sums_w, tid, lane, sg);
+}
+
 // Step 2 (MXFP4): Gather & cast BF16 norm rows into tiled FP16 [max_tiles * 8, h] with exact power-of-2 row scale.
 kernel void omlx_m5_moe_nax_gather_f16(
     device const bfloat *norm [[buffer(0)]],
@@ -11453,6 +11542,200 @@ kernel void omlx_m5_moe_bucket_512_par64_scatter(
   for (uint a = a0 + tid; a < a1; a += 256u) {
     const uint e = ids[a];
     if (e < 512u) {
+      const uint slot = atomic_fetch_add_explicit(&off[e], 1u, memory_order_relaxed);
+      const uint t8 = b8[e] + (slot >> 3u);
+      if (t8 < p.max_tiles) {
+        assign[t8 * 8u + (slot & 7u)] = a;
+      }
+    }
+  }
+}
+
+// ============================================================================
+// Wave 3.1: Fused Qwen4 E=256/K=8 16-chunk parallel router + bucket_bm64.
+// Replaces 4 dispatches (qwen4_router + par64_{hist,scan,scatter}) with 3.
+// 0-ULP bit-exact route_ids/route_scores vs qwen4_router.
+// ============================================================================
+constant constexpr uint kBucket256Par16Chunks = 16u;
+
+[[max_total_threads_per_threadgroup(256)]]
+kernel void omlx_m5_moe_qwen4_router_top8_par16_hist(
+    device const bfloat *router_logits [[buffer(0)]],
+    device uint *route_ids [[buffer(1)]],
+    device bfloat *route_scores [[buffer(2)]],
+    device uint *chunk_hist [[buffer(3)]],
+    constant MoeNaxBucketParams &p [[buffer(4)]],
+    uint tid [[thread_index_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]],
+    uint sg [[simdgroup_index_in_threadgroup]],
+    uint tg [[threadgroup_position_in_grid]]) {
+  threadgroup atomic_uint hist[256];
+  atomic_store_explicit(&hist[tid], 0u, memory_order_relaxed);
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+
+  const bool norm_topk_prob = (p.h >> 31u) != 0u;
+  const uint chunk_toks = (p.tokens + kBucket256Par16Chunks - 1u) / kBucket256Par16Chunks;
+  const uint t0 = min(tg * chunk_toks, p.tokens);
+  const uint t1 = min(t0 + chunk_toks, p.tokens);
+
+  for (uint tok = t0 + sg; tok < t1; tok += 8u) {
+    device const bfloat *row = router_logits + ulong(tok) * 256ul;
+    float values[8];
+    float hi = -INFINITY;
+#pragma clang loop unroll(full)
+    for (uint j = 0u; j < 8u; ++j) {
+      values[j] = float(row[j * 32u + lane]);
+      hi = max(hi, values[j]);
+    }
+    hi = simd_max(hi);
+    float total = 0.0f;
+#pragma clang loop unroll(full)
+    for (uint j = 0u; j < 8u; ++j) {
+      values[j] = exp(values[j] - hi);
+      total += values[j];
+    }
+    total = simd_sum(total);
+    uint packed[8];
+#pragma clang loop unroll(full)
+    for (uint j = 0u; j < 8u; ++j) {
+      const uint id = j * 32u + lane;
+      const uint bf = as_type<ushort>(bfloat(values[j] / total));
+      packed[j] = (bf << 16u) | (id + 1u);
+    }
+    float selected[8];
+    uint expert[8];
+    float den = 0.0f;
+#pragma clang loop unroll(full)
+    for (uint k = 0u; k < 8u; ++k) {
+      uint win = 0u;
+#pragma clang loop unroll(full)
+      for (uint j = 0u; j < 8u; ++j) {
+        win = max(win, packed[j]);
+      }
+      win = simd_max(win);
+      const uint id = (win & 65535u) - 1u;
+      if ((id & 31u) == lane) {
+        packed[id >> 5u] = 0u;
+      }
+      expert[k] = id;
+      selected[k] = float(as_type<bfloat>(ushort(win >> 16u)));
+      den += selected[k];
+    }
+    if (lane == 0u) {
+      const float bf_den = float(bfloat(den));
+      for (uint k = 0u; k < 8u; ++k) {
+        const uint dest = tok * 8u + 7u - k;
+        route_ids[dest] = expert[k];
+        route_scores[dest] = bfloat(norm_topk_prob ? (selected[k] / bf_den) : selected[k]);
+        atomic_fetch_add_explicit(&hist[expert[k]], 1u, memory_order_relaxed);
+      }
+    }
+  }
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+
+  chunk_hist[tg * 256u + tid] = atomic_load_explicit(&hist[tid], memory_order_relaxed);
+}
+
+[[max_total_threads_per_threadgroup(256)]]
+kernel void omlx_m5_moe_bucket_256_par16_scan_bm64(
+    device uint *chunk_hist [[buffer(0)]],
+    device uint *experts [[buffer(1)]],
+    device uint *valid [[buffer(2)]],
+    device uint *assign [[buffer(3)]],
+    device uint *totals [[buffer(4)]],
+    constant MoeNaxBucketParams &p [[buffer(5)]],
+    uint tid [[thread_index_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]],
+    uint sg [[simdgroup_index_in_threadgroup]]) {
+  constexpr uint BM = 64u;
+  threadgroup uint sg8[8], sgw[8];
+
+  uint sum = 0u;
+  for (uint s = 0u; s < kBucket256Par16Chunks; ++s) {
+    const uint idx = s * 256u + tid;
+    const uint v = chunk_hist[idx];
+    chunk_hist[idx] = sum;
+    sum += v;
+  }
+
+  const uint my8 = (sum + 7u) >> 3u;
+  const uint myw = (sum + BM - 1u) / BM;
+  const uint ex8 = simd_prefix_exclusive_sum(my8);
+  const uint exw = simd_prefix_exclusive_sum(myw);
+  if (lane == 31u) {
+    sg8[sg] = ex8 + my8;
+    sgw[sg] = exw + myw;
+  }
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+
+  if (sg == 0u) {
+    const uint v8 = (lane < 8u) ? sg8[lane] : 0u;
+    const uint vw = (lane < 8u) ? sgw[lane] : 0u;
+    const uint p8 = simd_prefix_exclusive_sum(v8);
+    const uint pw = simd_prefix_exclusive_sum(vw);
+    if (lane < 8u) {
+      sg8[lane] = p8;
+      sgw[lane] = pw;
+    }
+    if (lane == 7u) {
+      const uint tot8 = min(p8 + v8, p.max_tiles);
+      const uint totw = min(pw + vw, p.max_tiles);
+      totals[0] = tot8;
+      totals[1] = totw;
+      totals[2] = max(tot8, 1u);
+      totals[3] = max(totw, 1u);
+    }
+  }
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+
+  const uint base8 = ex8 + sg8[sg];
+  const uint basew = exw + sgw[sg];
+  chunk_hist[kBucket256Par16Chunks * 256u + tid] = base8;
+
+  for (uint k = sum; k < ((sum + 7u) & ~7u); ++k) {
+    const uint t8 = base8 + (k >> 3u);
+    if (t8 < p.max_tiles) {
+      assign[t8 * 8u + (k & 7u)] = 0xffffffffu;
+    }
+  }
+  for (uint k = 0u; k < sum; k += BM) {
+    const uint tile = basew + k / BM;
+    if (tile < p.max_tiles) {
+      const uint first_8 = base8 + (k >> 3u);
+      experts[tile] = (first_8 << 16u) | tid;
+      const uint rem = sum - k;
+      valid[tile] = (first_8 < p.max_tiles)
+          ? min(min(BM, rem), (p.max_tiles - first_8) * 8u)
+          : 0u;
+    }
+  }
+}
+
+[[max_total_threads_per_threadgroup(256)]]
+kernel void omlx_m5_moe_bucket_256_par16_scatter(
+    device const uint *ids [[buffer(0)]],
+    device const uint *chunk_hist [[buffer(1)]],
+    device uint *assign [[buffer(2)]],
+    constant MoeNaxBucketParams &p [[buffer(3)]],
+    uint tid [[thread_index_in_threadgroup]],
+    uint tg [[threadgroup_position_in_grid]]) {
+  threadgroup atomic_uint off[256];
+  threadgroup uint b8[256];
+
+  device const uint *src = chunk_hist + tg * 256u;
+  device const uint *base_src = chunk_hist + kBucket256Par16Chunks * 256u;
+  atomic_store_explicit(&off[tid], src[tid], memory_order_relaxed);
+  b8[tid] = base_src[tid];
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+
+  const uint chunk_toks = (p.tokens + kBucket256Par16Chunks - 1u) / kBucket256Par16Chunks;
+  const uint t0 = min(tg * chunk_toks, p.tokens);
+  const uint t1 = min(t0 + chunk_toks, p.tokens);
+  const uint a0 = t0 * 8u;
+  const uint a1 = t1 * 8u;
+  for (uint a = a0 + tid; a < a1; a += 256u) {
+    const uint e = ids[a];
+    if (e < 256u) {
       const uint slot = atomic_fetch_add_explicit(&off[e], 1u, memory_order_relaxed);
       const uint t8 = b8[e] + (slot >> 3u);
       if (t8 < p.max_tiles) {

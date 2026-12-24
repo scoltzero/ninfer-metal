@@ -4477,6 +4477,8 @@ void test_ple_fused_post_proj(MetalTest &m) {
   auto p_gn = m.pipeline(@"qwen4_group_norm");
   auto p_gate = m.pipeline(@"qwen4_ple_gate");
   auto p_conv = m.pipeline(@"qwen4_ple_conv");
+  auto p_conv_pf = m.pipeline(@"qwen4_ple_conv_prefill");
+  auto p_conv_ch = m.pipeline(@"qwen4_ple_conv_commit_history");
   auto p_ngn = m.pipeline(@"qwen4_ple_norm_gate_norm");
   auto p_ngc1 = m.pipeline(@"qwen4_ple_norm_gate_conv_t1");
 
@@ -4584,6 +4586,39 @@ void test_ple_fused_post_proj(MetalTest &m) {
             "qwen4_ple_norm_gate_norm ULP > 1 at T=" + std::to_string(T));
   }
   std::cout << "[PASS] PLE fused norm_gate_conv_t1 & norm_gate_norm (T=1,4,64,256, <=1 ULP)\n";
+
+  // 0-ULP bit-identity: qwen4_ple_conv_prefill + commit_history vs qwen4_ple_conv
+  for (uint32_t T : {17u, 64u, 533u}) {
+    for (uint32_t start : {0u, 5u, 100u}) {
+      auto x = m.buffer(size_t(T) * W * 2);
+      auto gated = m.buffer(size_t(T) * W * 2);
+      auto h_ref = m.buffer(size_t(T) * W * 2), h_opt = m.buffer(size_t(T) * W * 2);
+      auto hist_ref = m.buffer(size_t(RING) * W * 2),
+           hist_opt = m.buffer(size_t(RING) * W * 2);
+      fill_bf16(x, 0.0625f, 110u + T + start);
+      fill_bf16(gated, 0.0625f, 120u + T + start);
+      fill_bf16(h_ref, 0.0625f, 130u + T + start);
+      fill_bf16(hist_ref, 0.04f, 140u + T + start);
+      std::memcpy(h_opt.contents, h_ref.contents, h_ref.length);
+      std::memcpy(hist_opt.contents, hist_ref.contents, hist_ref.length);
+
+      const std::array<uint32_t, 6> cv_p{T, start, W, TAPS, DIL, RING};
+      m.dispatch(p_conv, @[ x, conv_w, gated, hist_ref, h_ref ], cv_p.data(),
+                 sizeof(cv_p), MTLSizeMake(W, 1, 1), MTLSizeMake(128, 1, 1));
+      m.dispatch(p_conv_pf, @[ x, conv_w, gated, hist_opt, h_opt ], cv_p.data(),
+                 sizeof(cv_p), MTLSizeMake(W / 4, T, 1), MTLSizeMake(128, 1, 1));
+      m.dispatch(p_conv_ch, @[ x, hist_opt ], cv_p.data(),
+                 sizeof(cv_p), MTLSizeMake(W / 4, RING, 1), MTLSizeMake(128, 1, 1));
+
+      require(std::memcmp(h_ref.contents, h_opt.contents, h_ref.length) == 0,
+              "qwen4_ple_conv_prefill hidden not 0-ULP bit-identical at T=" +
+                  std::to_string(T) + " start=" + std::to_string(start));
+      require(std::memcmp(hist_ref.contents, hist_opt.contents, hist_ref.length) == 0,
+              "qwen4_ple_conv_commit_history not 0-ULP bit-identical at T=" +
+                  std::to_string(T) + " start=" + std::to_string(start));
+    }
+  }
+  std::cout << "[PASS] PLE 2D qwen4_ple_conv_prefill + commit_history (T=17,64,533, start=0,5,100, 0-ULP)\n";
 }
 
 // Test 5: Affine NAX k=320 eligibility, odd groups sk=1, and W4A8 memory sizing!

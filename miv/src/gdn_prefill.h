@@ -183,7 +183,11 @@ select_gdn_stage2_schedule(U32 value_heads, U32 gpu_cores = 80U,
       const U32 slots_5x = cores * 5U;
       const U32 tasks8 = value_heads * 8U;
       const U32 tasks10 = value_heads * 10U;
-      if (tasks8 <= slots_5x) {
+      if (use_qwen4_hilo && value_heads == 32U && cores >= 64U) {
+        // [MODEL:Qwen4-35B-A3B] Exact dv=16 slicing (K_dv=8, 256 tasks) beats
+        // uneven K_dv=10 (13/12 split, +25% redundant Q/K/ctrl loads): -0.94 ms @ 4K.
+        sched.slices_per_head = 8U;
+      } else if (tasks8 <= slots_5x) {
         // Single-wave priority (preserves 100% identical behavior on 64c & 80c Ultra):
         if ((tasks8 % cores) == 0U) {
           sched.slices_per_head = 8U;

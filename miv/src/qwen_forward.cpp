@@ -2686,10 +2686,13 @@ public:
         }
       }
     }
-    if (!qwen4_needs_cpu_ple_staging() && !shared_primary_ &&
-        !inspect_routes_enabled && !inspect_tensors_workspace &&
-        workspace_rows_ >= 64U) {
-      for (U32 slot_i = 0; slot_i < 2U; ++slot_i) {
+    if (!shared_primary_ && !inspect_routes_enabled &&
+        !inspect_tensors_workspace && workspace_rows_ >= 64U &&
+        (!qwen4_needs_cpu_ple_staging() ||
+         !detail::forward::env_flag_enabled(
+             "OMLX_M5_DISABLE_Q4_OFFLOAD_TRUNK_PIPE"))) {
+      const U32 num_pf_slots = qwen4_needs_cpu_ple_staging() ? 1U : 2U;
+      for (U32 slot_i = 0; slot_i < num_pf_slots; ++slot_i) {
         auto &pp = prefill_pipe_[slot_i];
         const U64 tok_bytes = mul(workspace_rows_, 4U);
         auto tok_buf =
@@ -2925,6 +2928,8 @@ public:
         prefill_pipe_[0].token_ids.buffer != nullptr) {
       for (U32 slot_i = 0; slot_i < 2U; ++slot_i) {
         auto &pp = prefill_pipe_[slot_i];
+        if (pp.token_ids.buffer == nullptr)
+          continue;
         const std::string tag = ".pf_pipe" + std::to_string(slot_i);
         for (U32 capacity : {64U, 128U, 256U, 512U, 576U, 768U, 1024U, 2048U,
                              4096U, 8192U}) {
@@ -2998,7 +3003,8 @@ public:
       if (config.is_qwen4_exp && config.indexer_budget > 0 && max_cap >= 16U) {
         const U32 qsa_env = std::min(effective_kv_capacity_tokens(),
                                      U32(config.indexer_budget));
-        for (U32 cap : {16U, 24U, 32U, 64U, 128U, 256U, 512U, 1024U, 2048U}) {
+        for (U32 cap : {16U, 24U, 32U, 64U, 128U, 256U, 512U, 576U, 768U,
+                        1024U, 2048U}) {
           if (cap > max_cap || cap > qsa_env)
             break;
           precompile_lc(cap, qsa_env, ChunkAttentionRoute::ExactNax,
@@ -6691,7 +6697,8 @@ public:
       Ref custom_active_kv_pos = {},
       std::vector<std::pair<U64, U32>> *active_kv_patches = nullptr,
       Ref custom_rope_yarn_table = {}, const Impl *state_owner = nullptr,
-      bool interleave_qsa_index = false, bool dense_k_tight = false) {
+      bool interleave_qsa_index = false, bool dense_k_tight = false,
+      bool kv_only = false) {
     const auto &c = config;
     const bool exact_attention =
         attention_policy == omlx::m5::AttentionNumericPolicy::RowExactV1;
@@ -6790,7 +6797,58 @@ public:
       // across 12 QSA layers with zero math change).
       if (interleave_qsa_index) {
         qsa_index_body_p5(e, block, state_block,
-                          state_owner ? *state_owner : *this, dense_k_tight);
+                          state_owner ? *state_owner : *this, dense_k_tight,
+                          /*force_skip_select=*/kv_only);
+      }
+      if (kv_only && fuse_qwen4_qk_kv) {
+        const bool q4_delta = c.has_vision() && pos_word_post.has_value();
+        const std::optional<U32> dw_q4kv =
+            q4_delta ? std::optional<U32>{17U} : std::nullopt;
+        auto post_kv_words =
+            q4_delta
+                ? words({0U, U32(c.num_key_value_heads), U32(c.head_dim),
+                         U32(std::llround(c.head_dim * c.partial_rotary_factor)),
+                         t, q_out, q_head_stride, kv, U32(c.head_dim), pos_init,
+                         eps_word, word(float(c.rope_theta)),
+                         word(normalization_weight_offset), kv, 64U,
+                         qsa_kv_mode, 0U, 0U})
+                : words({0U, U32(c.num_key_value_heads), U32(c.head_dim),
+                         U32(std::llround(c.head_dim * c.partial_rotary_factor)),
+                         t, q_out, q_head_stride, kv, U32(c.head_dim), pos_init,
+                         eps_word, word(float(c.rope_theta)),
+                         word(normalization_weight_offset), kv, 64U,
+                         qsa_kv_mode, 0U});
+        U64 off_kv = 0;
+        if (use_yarn) {
+          auto &post = e.emit(
+              "qwen_forward",
+              q4_delta ? "qwen4_qk_rope_kv_append_delta_yarn"
+                       : "qwen4_qk_rope_kv_append_yarn",
+              {.width = 64, .height = U64(t) * c.num_key_value_heads},
+              {.width = 64},
+              {q_ref, k_ref, v_ref, q_norm_ref, k_norm_ref, state_block.state0,
+               state_block.state1, qsa_table_ref, yarn_ref});
+          off_kv = e.dynamic(post, 9, std::move(post_kv_words), tok_word_post,
+                             pos_word_post, 1U, {}, {}, {}, dw_q4kv);
+        } else {
+          auto &post = e.emit(
+              "qwen_forward",
+              q4_delta ? "qwen4_qk_rope_kv_append_delta"
+                       : "qwen4_qk_rope_kv_append",
+              {.width = 64, .height = U64(t) * c.num_key_value_heads},
+              {.width = 64},
+              {q_ref, k_ref, v_ref, q_norm_ref, k_norm_ref, state_block.state0,
+               state_block.state1, qsa_table_ref});
+          off_kv = e.dynamic(post, 8, std::move(post_kv_words), tok_word_post,
+                             pos_word_post, 1U, {}, {}, {}, dw_q4kv);
+        }
+        if (pos_patches)
+          pos_patches->emplace_back(off_kv, 9U);
+        if (interleave_qsa_index) {
+          qsa_index_taps(e, block, state_block,
+                         state_owner ? *state_owner : *this);
+        }
+        return;
       }
       U64 off_post = 0;
       if (compiling_multimodal_) {
@@ -7965,7 +8023,8 @@ public:
                      std::nullopt,
                  bool input_is_a4 = false,
                  Ref custom_active_kv_pos = {},
-                 const Impl *state_owner = nullptr) {
+                 const Impl *state_owner = nullptr,
+                 bool kv_only = false) {
     const U32 t = e.profile.capacity;
     e.mark_sublayer("linear_attn_qkv", U16(block.layer_index));
     std::optional<PendingQsaIdxProj> pending_idx;
@@ -8023,6 +8082,64 @@ public:
     Ref d0{}, s0{}, d1{}, s1{}, d2{}, s2{};
     Ref h0{}, h1{}, h2{};
     bool fused_qkv_norm = false;
+    if (kv_only) {
+      flush_pending_idx();
+      const std::array<MaterializedWeightView, 2> kv_parts{
+          block.get("attention_k"), block.get("attention_v")};
+      const std::array<U32, 2> kv_ns{kv, kv};
+      const std::array<Ref, 2> kv_outs{key, value};
+      if (input_is_a4) {
+        if (!try_linear_w4a4_base(e, kv_parts[0], norm, key, kv, h))
+          linear_base(e, kv_parts[0], norm, key, kv, h);
+        if (!try_linear_w4a4_base(e, kv_parts[1], norm, value, kv, h))
+          linear_base(e, kv_parts[1], norm, value, kv, h);
+      } else if (input_is_a8 &&
+                 try_hybrid_concat4_w4a8_nax(e, kv_parts, kv_ns, h, norm,
+                                             kv_outs)) {
+      } else if (input_is_a8) {
+        if (!try_linear_w4a8_base(e, kv_parts[0], norm, key, kv, h))
+          linear_base(e, kv_parts[0], norm, key, kv, h);
+        if (!try_linear_w4a8_base(e, kv_parts[1], norm, value, kv, h))
+          linear_base(e, kv_parts[1], norm, value, kv, h);
+      } else if (input_is_f16) {
+        linear_from_f16(e, kv_parts[0], f16_norm, f16_ones_scale, key, kv, h);
+        linear_from_f16(e, kv_parts[1], f16_norm, f16_ones_scale, value, kv, h);
+      } else {
+        linear_base(e, kv_parts[0], norm, key, kv, h);
+        linear_base(e, kv_parts[1], norm, value, kv, h);
+      }
+      if (qkv_bypass != nullptr) {
+        const std::array<detail::lora_rt::BypassPartDest, 2> dests{{
+            {k_ref, kv, 0U},
+            {v_ref, kv, 0U},
+        }};
+        detail::lora_rt::emit_bypass_sibling_group(
+            e, *qkv_bypass, norm, dests, lora_bypass_tmp_, bf16_nax_bypass_ok_,
+            silicon_tuning.gpu_cores);
+      }
+      e.mark_sublayer("sage2_minf_attn", U16(block.layer_index));
+      const Block &state_block =
+          state_owner ? state_owner->blocks.at(block.layer_index) : block;
+      KvPagePool &slot_pool = state_owner ? *state_owner->page_pool : *page_pool;
+      const U32 slot_max_ctx = state_owner ? state_owner->max_context : max_context;
+      const KvStorageFormat slot_kv_fmt =
+          state_owner ? state_owner->kv_format_ : kv_format_;
+      const Ref slot_yarn_ref =
+          state_owner ? state_owner->rope_yarn_table_ref_ : Ref{};
+      emit_attention_state_step(
+          e, block, state_block, slot_pool, slot_max_ctx, slot_kv_fmt, q_ref,
+          k_ref, v_ref, mixer,
+          custom_attn_pos.buffer ? custom_attn_pos : attention_positions, t,
+          split, context_envelope, true, std::nullopt, nullptr,
+          attn_route_override,
+          custom_active_kv_pos.buffer ? custom_active_kv_pos
+                                      : active_kv_positions,
+          nullptr, slot_yarn_ref, state_owner, config.is_qwen4_exp,
+          /*dense_k_tight=*/false, /*kv_only=*/true);
+      if (io_sq_slot != nullptr)
+        *io_sq_slot = std::nullopt;
+      return;
+    }
     if (io_sq_slot != nullptr && io_sq_slot->has_value()) {
       flush_pending_idx();
       const U32 sq_in = **io_sq_slot;
@@ -8583,7 +8700,8 @@ public:
   }
 
   void qsa_index_body_p5(Encoder &e, const Block &b, const Block &sb,
-                         const Impl &so, bool dense_k_tight = false) {
+                         const Impl &so, bool dense_k_tight = false,
+                         bool force_skip_select = false) {
     if (!sb.index_raw.buffer)
       return;
     const U32 t = e.profile.capacity, d = config.indexer_head_dim;
@@ -8679,7 +8797,8 @@ public:
         (is_qwen4_tree_verify_ && compiling_tree_verify_) ? tree_rows_buf_
                                                           : Ref{},
         (is_qwen4_tree_verify_ && compiling_tree_verify_) ? sb.index_tree_k
-                                                          : Ref{});
+                                                          : Ref{},
+        force_skip_select);
   }
 
   bool has_optional_kernel(const std::string &lib, const std::string &fn) {
@@ -10117,7 +10236,9 @@ public:
                          std::optional<U32> explicit_t = {},
                          bool verify = false, bool input_is_a8 = false,
                          bool input_is_a4 = false,
-                         bool *expert_output_weighted = nullptr) {
+                         bool *expert_output_weighted = nullptr,
+                         bool allow_q4_fused_router = false,
+                         const std::function<void()> &after_router_hist = {}) {
     wrote_expert_output = false;
     if (expert_output_weighted != nullptr)
       *expert_output_weighted = false;
@@ -10168,8 +10289,12 @@ public:
               (config.is_qwen4_exp && !w4a8_inline_q4_scores) ? q4_unit_scores
                                                               : route_scores,
               expert_output, reduced_out, t, h, f, top_k, num_exp, explicit_t,
-              eff_fused_router_logits,
-              /*emit_reduce=*/false, w4a8_down_proj_, w4a8_inline_q4_scores)) {
+              (config.is_qwen4_exp && !allow_q4_fused_router)
+                  ? Ref{}
+                  : fused_router_logits,
+              /*emit_reduce=*/false, w4a8_down_proj_, w4a8_inline_q4_scores,
+              /*qwen4_router=*/config.is_qwen4_exp && allow_q4_fused_router,
+              /*norm_topk_prob=*/config.norm_topk_prob, after_router_hist)) {
         wrote_expert_output = true;
         if (w4a8_inline_q4_scores)
           *expert_output_weighted = true;
@@ -11619,7 +11744,7 @@ public:
     if (!q4_nax_fused_router) {
       const auto &rw = block.get("moe_router");
       const TiledAffineWeight *rtw =
-          (config.is_qwen4_exp && t >= 64U && t <= 1024U &&
+          (config.is_qwen4_exp && t >= 64U && t <= 4096U &&
            !has_bypass_lora(rw) && !is_overridden(rw) &&
            (num_exp % 32U) == 0U && (h % 64U) == 0U && !rw.has_fwht64() &&
            affine_nax_active() &&
@@ -11641,11 +11766,113 @@ public:
         linear(e, rw, norm, router, num_exp, h, explicit_t);
       }
     }
+    // [MODEL:Qwen4-35B-A3B] Overlap shared_gate + shared_mlp_gate+up with moe_router,
+    // and shared_mlp_down with par16_hist / qwen4_router via forward_plan.h hazard tracking.
+    bool shared_mlp_already_done = false;
+    std::function<void()> emit_overlapped_shared_down;
+    const bool q4_overlap_shared =
+        config.is_qwen4_exp && has_shared && has_sgate && !q4_nax_fused_router &&
+        !use_deepseek_router && !verify && !trace_routes && input_is_a8 &&
+        !input_is_a4 && shared_f > 0U && !inspect_tensors_workspace &&
+        block.operands.contains("moe_shared_mlp_gate") &&
+        block.operands.contains("moe_shared_mlp_up") &&
+        block.operands.contains("moe_shared_mlp_down") &&
+        !has_bypass_lora(block.get("moe_shared_mlp_down")) &&
+        block.get("moe_shared_mlp_down").has_fwht64() &&
+        (block.get("moe_shared_mlp_gate").has_fwht64() ==
+         block.get("moe_expert_gate").has_fwht64()) &&
+        can_w4a8_weight(block.get("moe_shared_mlp_down"), h, shared_f) &&
+        e.has_a8_quant(make_a8_key(e, norm, h, explicit_t,
+                                   block.get("moe_expert_gate").has_fwht64())) &&
+        !detail::forward::env_flag_enabled(
+            "OMLX_M5_DISABLE_Q4_MOE_SHARED_OVERLAP");
+    if (q4_overlap_shared) {
+      const auto &sgw = block.get("moe_shared_gate");
+      const TiledAffineWeight *sgtw =
+          (t >= 64U && !has_bypass_lora(sgw) && !is_overridden(sgw) &&
+           (h % 64U) == 0U && !sgw.has_fwht64() && affine_nax_active() &&
+           has_optional_kernel(
+               "w4a8_nax",
+               "omlx_m5_w4a8_nax_qwen4_shared_gate_q8_g64_bns16") &&
+           !detail::forward::env_flag_enabled(
+               "OMLX_M5_DISABLE_Q4_SHARED_GATE_DOT"))
+              ? affine_nax_cache->find(sgw.object_id)
+              : nullptr;
+      if (sgtw != nullptr && sgtw->bits == 8U && sgtw->bn == 16U &&
+          sgtw->group_size == 64U && sgtw->n == 1U && sgtw->k == h) {
+        auto &sg_d = e.emit(
+            "w4a8_nax", "omlx_m5_w4a8_nax_qwen4_shared_gate_q8_g64_bns16",
+            {.width = 128U, .height = (t + 3U) / 4U}, {.width = 128U},
+            {norm, sgtw->codes, sgtw->sb, shared_gate});
+        e.dynamic(sg_d, 4, words({t, h, sgtw->padded_n, 0U}), tok_w0);
+        q4_nax_fused_sgate = true;
+      }
+      const auto saved_norm_a8_key =
+          make_a8_key(e, norm, h, explicit_t,
+                      block.get("moe_expert_gate").has_fwht64());
+      const auto &sdw_ov = block.get("moe_shared_mlp_down");
+      const bool ov_swiglu_ok = try_linear_w4a8_swiglu_fwht64_a8(
+          e, block.get("moe_shared_mlp_gate"), block.get("moe_shared_mlp_up"),
+          norm, product, shared_f, h, /*also_write_bf16=*/false, explicit_t,
+          0U, 0U, 0U, is_zero_ra_w4a8_weight(sdw_ov));
+      if (ov_swiglu_ok) {
+        const auto mid_a8_key = make_a8_key_for(
+            e, product, shared_f, a8_mid_qa, a8_mid_sa, a8_mid_ra, explicit_t,
+            /*fwht64=*/true);
+        e.set_a8_quant(saved_norm_a8_key);
+        emit_overlapped_shared_down = [&, saved_norm_a8_key, mid_a8_key]() {
+          e.set_a8_quant(mid_a8_key);
+          if (try_linear_w4a8_base(e, sdw_ov, product, shared, h, shared_f,
+                                   explicit_t)) {
+            emit_bypass_for_weight(e, sdw_ov, product, shared, h, explicit_t);
+            shared_mlp_already_done = true;
+          }
+          e.set_a8_quant(saved_norm_a8_key);
+        };
+      }
+    }
     // [MODEL:Qwen4-35B-A3B] Guard Qwen3.5/3.6 E=256/K=8 post-topK-norm fuse_router_nax with !config.is_qwen4_exp
     const bool fuse_router_nax = !config.is_qwen4_exp && !q4_nax_fused_router &&
                                  !use_deepseek_router && !trace_routes &&
                                  num_exp == 256U && top_k == 8U &&
                                  can_moe_nax_for(block, t, explicit_t);
+    const bool q4_par16_router_ok =
+        config.is_qwen4_exp && !q4_nax_fused_router && !use_deepseek_router &&
+        !trace_routes && !verify && input_is_a8 && !input_is_a4 &&
+        num_exp == 256U && top_k == 8U && t <= 1024U && t > 0U &&
+        t <= moe_nax_ws.max_t && moe_nax_ws.active && !moe_override &&
+        w4a8_nax_enabled_ && a8_qa.buffer != nullptr &&
+        a8_sa.buffer != nullptr && a8_ra.buffer != nullptr &&
+        (h % 64U) == 0U &&
+        moe_w4a8_nax_runtime_eligible(context, libraries) &&
+        moe_nax_weight_eligible(block.get("moe_expert_gate"),
+                                block.get("moe_expert_up"),
+                                block.get("moe_expert_down"), h, f) &&
+        (block.get("moe_expert_gate").format ==
+         block.get("moe_expert_up").format) &&
+        (block.get("moe_expert_gate").padded_k ==
+         block.get("moe_expert_up").padded_k) &&
+        (block.get("moe_expert_gate").has_fwht64() ==
+         block.get("moe_expert_up").has_fwht64()) &&
+        (block.get("moe_expert_gate").parent_shape ==
+         std::vector<U64>{num_exp, f, h}) &&
+        (block.get("moe_expert_up").parent_shape ==
+         std::vector<U64>{num_exp, f, h}) &&
+        (block.get("moe_expert_down").parent_shape ==
+         std::vector<U64>{num_exp, h, f}) &&
+        (moe_nax_ws.max_rows >= moe_nax_max_tiles(t, top_k, num_exp) * 8U);
+    const bool q4_fuse_router_bucket =
+        q4_par16_router_ok &&
+        (moe_nax_ws.bucket_scratch.buffer != nullptr &&
+         moe_nax_ws.bucket_scratch.bytes >= (17ULL * 256ULL * 4ULL) &&
+         has_optional_kernel("moe_nax",
+                             "omlx_m5_moe_qwen4_router_top8_par16_hist") &&
+         has_optional_kernel("moe_nax",
+                             "omlx_m5_moe_bucket_256_par16_scan_bm64") &&
+         has_optional_kernel("moe_nax",
+                             "omlx_m5_moe_bucket_256_par16_scatter") &&
+         !detail::forward::env_flag_enabled(
+             "OMLX_M5_DISABLE_Q4_ROUTER_PAR16_FUSE"));
     if (use_deepseek_router) {
       const bool has_rbias = block.operands.contains("moe_router_bias");
       const Ref rbias_ref =
@@ -11661,7 +11888,8 @@ public:
                        has_rbias ? 1U : 0U, config.norm_topk_prob ? 1U : 0U,
                        word(float(config.routed_scaling_factor))}),
                 tok_w0);
-    } else if (!q4_nax_fused_router && !fuse_router_nax) {
+    } else if (!q4_nax_fused_router && !fuse_router_nax &&
+               !q4_fuse_router_bucket) {
       auto &route =
           e.emit("qwen_forward",
                  config.is_qwen4_exp ? "qwen4_router"
@@ -11670,6 +11898,10 @@ public:
                  {router, route_ids, route_scores});
       e.dynamic(route, 3,
                 words({t, num_exp, top_k, U32(config.norm_topk_prob)}), tok_w0);
+      if (emit_overlapped_shared_down) {
+        emit_overlapped_shared_down();
+        emit_overlapped_shared_down = {};
+      }
     }
     if (trace_routes) {
       auto &trace = e.emit("qwen_forward", "omlx_m5_forward_capture_routes",
@@ -11695,9 +11927,12 @@ public:
     bool wrote_expert_output = false;
     bool expert_output_weighted = false;
     if (!try_fused_moe_ffn(e, block, wrote_expert_output, reduced_dst,
-                           fuse_router_nax ? router : Ref{}, explicit_t,
-                           verify, input_is_a8, input_is_a4,
-                           &expert_output_weighted)) {
+                           (fuse_router_nax || q4_fuse_router_bucket) ? router
+                                                                       : Ref{},
+                           explicit_t, verify, input_is_a8, input_is_a4,
+                           &expert_output_weighted, q4_fuse_router_bucket,
+                           q4_fuse_router_bucket ? emit_overlapped_shared_down
+                                                 : std::function<void()>{})) {
       const auto &gw = block.get("moe_expert_gate");
       const auto &uw = block.get("moe_expert_up");
       if (is_moe_mivfp4_colocated_pair(gw, uw)) {
@@ -11737,81 +11972,83 @@ public:
       }
       return;
     }
-    const auto &sdw_v = block.get("moe_shared_mlp_down");
-    const bool shared_down_w4a4 = sdw_v.has_fwht64() || w4a4_down_proj_;
-    const bool shared_down_w4a8 = sdw_v.has_fwht64() || w4a8_down_proj_;
-    const bool shared_mode_b_a4 =
-        input_is_a4 && shared_down_w4a4 && sdw_v.has_fwht64() &&
-        can_w4a4_weight(sdw_v, h, shared_f) &&
-        try_linear_w4a4_swiglu_fwht64_a4(
-            e, block.get("moe_shared_mlp_gate"), block.get("moe_shared_mlp_up"),
-            norm, product, shared_f, h,
-            has_bypass_lora(sdw_v) || inspect_tensors_workspace, explicit_t);
-    const bool shared_mode_b =
-        shared_mode_b_a4 ||
-        (input_is_a8 && shared_down_w4a8 && sdw_v.has_fwht64() &&
-         can_w4a8_weight(sdw_v, h, shared_f) &&
-         try_linear_w4a8_swiglu_fwht64_a8(
-             e, block.get("moe_shared_mlp_gate"), block.get("moe_shared_mlp_up"),
-             norm, product, shared_f, h,
-             has_bypass_lora(sdw_v) || inspect_tensors_workspace, explicit_t,
-             0U, 0U, 0U, is_zero_ra_w4a8_weight(sdw_v)));
-    const bool shared_swiglu_done =
-        shared_mode_b ||
-        (input_is_a4 &&
-         try_linear_w4a4_swiglu(e, block.get("moe_shared_mlp_gate"),
-                                block.get("moe_shared_mlp_up"), norm, product,
-                                shared_f, h, explicit_t)) ||
-        (input_is_a8 &&
-         try_linear_w4a8_swiglu(e, block.get("moe_shared_mlp_gate"),
-                                block.get("moe_shared_mlp_up"), norm, product,
-                                shared_f, h, explicit_t)) ||
-        (!input_is_a4 && !input_is_a8 &&
-         try_linear_swiglu(e, block.get("moe_shared_mlp_gate"),
-                           block.get("moe_shared_mlp_up"), norm, product,
-                           shared_f, h, explicit_t));
-    if (!shared_swiglu_done) {
-      if (!(input_is_a4 &&
-            try_linear_w4a4_base(e, block.get("moe_shared_mlp_gate"), norm,
-                                 gate, shared_f, h, explicit_t)) &&
-          !(input_is_a8 &&
-            try_linear_w4a8_base(e, block.get("moe_shared_mlp_gate"), norm,
-                                 gate, shared_f, h, explicit_t))) {
-        linear_base(e, block.get("moe_shared_mlp_gate"), norm, gate, shared_f,
-                    h, explicit_t);
+    if (!shared_mlp_already_done) {
+      const auto &sdw_v = block.get("moe_shared_mlp_down");
+      const bool shared_down_w4a4 = sdw_v.has_fwht64() || w4a4_down_proj_;
+      const bool shared_down_w4a8 = sdw_v.has_fwht64() || w4a8_down_proj_;
+      const bool shared_mode_b_a4 =
+          input_is_a4 && shared_down_w4a4 && sdw_v.has_fwht64() &&
+          can_w4a4_weight(sdw_v, h, shared_f) &&
+          try_linear_w4a4_swiglu_fwht64_a4(
+              e, block.get("moe_shared_mlp_gate"), block.get("moe_shared_mlp_up"),
+              norm, product, shared_f, h,
+              has_bypass_lora(sdw_v) || inspect_tensors_workspace, explicit_t);
+      const bool shared_mode_b =
+          shared_mode_b_a4 ||
+          (input_is_a8 && shared_down_w4a8 && sdw_v.has_fwht64() &&
+           can_w4a8_weight(sdw_v, h, shared_f) &&
+           try_linear_w4a8_swiglu_fwht64_a8(
+               e, block.get("moe_shared_mlp_gate"), block.get("moe_shared_mlp_up"),
+               norm, product, shared_f, h,
+               has_bypass_lora(sdw_v) || inspect_tensors_workspace, explicit_t,
+               0U, 0U, 0U, is_zero_ra_w4a8_weight(sdw_v)));
+      const bool shared_swiglu_done =
+          shared_mode_b ||
+          (input_is_a4 &&
+           try_linear_w4a4_swiglu(e, block.get("moe_shared_mlp_gate"),
+                                  block.get("moe_shared_mlp_up"), norm, product,
+                                  shared_f, h, explicit_t)) ||
+          (input_is_a8 &&
+           try_linear_w4a8_swiglu(e, block.get("moe_shared_mlp_gate"),
+                                  block.get("moe_shared_mlp_up"), norm, product,
+                                  shared_f, h, explicit_t)) ||
+          (!input_is_a4 && !input_is_a8 &&
+           try_linear_swiglu(e, block.get("moe_shared_mlp_gate"),
+                             block.get("moe_shared_mlp_up"), norm, product,
+                             shared_f, h, explicit_t));
+      if (!shared_swiglu_done) {
+        if (!(input_is_a4 &&
+              try_linear_w4a4_base(e, block.get("moe_shared_mlp_gate"), norm,
+                                   gate, shared_f, h, explicit_t)) &&
+            !(input_is_a8 &&
+              try_linear_w4a8_base(e, block.get("moe_shared_mlp_gate"), norm,
+                                   gate, shared_f, h, explicit_t))) {
+          linear_base(e, block.get("moe_shared_mlp_gate"), norm, gate, shared_f,
+                      h, explicit_t);
+        }
+        if (!(input_is_a4 &&
+              try_linear_w4a4_base(e, block.get("moe_shared_mlp_up"), norm, up,
+                                   shared_f, h, explicit_t)) &&
+            !(input_is_a8 &&
+              try_linear_w4a8_base(e, block.get("moe_shared_mlp_up"), norm, up,
+                                   shared_f, h, explicit_t))) {
+          linear_base(e, block.get("moe_shared_mlp_up"), norm, up, shared_f, h,
+                      explicit_t);
+        }
+        if (const auto *sgu_bypass = find_bypass_group(
+                layer_index, QwenBypassGroupKind::moe_shared_gate_up);
+            sgu_bypass != nullptr) {
+          const std::array<detail::lora_rt::BypassPartDest, 2> dests{{
+              {gate, shared_f, 0U},
+              {up, shared_f, 0U},
+          }};
+          detail::lora_rt::emit_bypass_sibling_group(
+              e, *sgu_bypass, norm, dests, lora_bypass_tmp_, bf16_nax_bypass_ok_,
+              silicon_tuning.gpu_cores, explicit_t);
+        }
+        swiglu(e, t, shared_f, explicit_t);
       }
-      if (!(input_is_a4 &&
-            try_linear_w4a4_base(e, block.get("moe_shared_mlp_up"), norm, up,
-                                 shared_f, h, explicit_t)) &&
-          !(input_is_a8 &&
-            try_linear_w4a8_base(e, block.get("moe_shared_mlp_up"), norm, up,
-                                 shared_f, h, explicit_t))) {
-        linear_base(e, block.get("moe_shared_mlp_up"), norm, up, shared_f, h,
-                    explicit_t);
+      if (input_is_a4 && shared_down_w4a4 &&
+          try_linear_w4a4_base(e, sdw_v, product, shared, h, shared_f,
+                               explicit_t)) {
+        emit_bypass_for_weight(e, sdw_v, product, shared, h, explicit_t);
+      } else if (input_is_a8 && shared_down_w4a8 &&
+                 try_linear_w4a8_base(e, sdw_v, product, shared, h, shared_f,
+                                      explicit_t)) {
+        emit_bypass_for_weight(e, sdw_v, product, shared, h, explicit_t);
+      } else {
+        linear(e, sdw_v, product, shared, h, shared_f, explicit_t);
       }
-      if (const auto *sgu_bypass = find_bypass_group(
-              layer_index, QwenBypassGroupKind::moe_shared_gate_up);
-          sgu_bypass != nullptr) {
-        const std::array<detail::lora_rt::BypassPartDest, 2> dests{{
-            {gate, shared_f, 0U},
-            {up, shared_f, 0U},
-        }};
-        detail::lora_rt::emit_bypass_sibling_group(
-            e, *sgu_bypass, norm, dests, lora_bypass_tmp_, bf16_nax_bypass_ok_,
-            silicon_tuning.gpu_cores, explicit_t);
-      }
-      swiglu(e, t, shared_f, explicit_t);
-    }
-    if (input_is_a4 && shared_down_w4a4 &&
-        try_linear_w4a4_base(e, sdw_v, product, shared, h, shared_f,
-                             explicit_t)) {
-      emit_bypass_for_weight(e, sdw_v, product, shared, h, explicit_t);
-    } else if (input_is_a8 && shared_down_w4a8 &&
-               try_linear_w4a8_base(e, sdw_v, product, shared, h, shared_f,
-                                    explicit_t)) {
-      emit_bypass_for_weight(e, sdw_v, product, shared, h, explicit_t);
-    } else {
-      linear(e, sdw_v, product, shared, h, shared_f, explicit_t);
     }
     if (has_sgate) {
       if (!q4_nax_fused_sgate) {
@@ -13334,6 +13571,7 @@ public:
                       kv_cow_profile.sampling_offset,
                   params.data(), sizeof(params));
       kv_cow_profile.parameters.write("step", kv_cow_profile.parameter_data);
+      ensure_profile_icb_ready(kv_cow_profile);
       if (kv_cow_profile.icb)
         static_cast<void>(context.replay_icb(*kv_cow_profile.icb));
       else {
@@ -17734,6 +17972,9 @@ public:
     sp.execute_cow_copies(page_copies);
 
     sp.last_trace_tokens = 0U;
+    if (use_icb) {
+      ensure_profile_icb_ready(profile);
+    }
     const bool replay = use_icb && profile.icb.has_value();
     const bool overlap_ple_l0 = can_overlap_ple_layer0(
         profile, count, replay, sp.has_sparse_cold_kv());
@@ -17797,6 +18038,9 @@ public:
                    active_start_pos, count, profile.capacity,
                    profile.context_envelope, profile.plan.key().c_str(), int(replay),
                    profile.attention_kernel.c_str(), profile.split_count);
+    }
+    if (replay) {
+      ensure_profile_icb_ready(profile);
     }
     const auto submit = [&] {
       if (sp.has_sparse_cold_kv()) {
@@ -18309,6 +18553,7 @@ public:
         inputs, {}, /*gpu_tokens_mode=*/true, /*sample_in_icb=*/false,
         /*scatter_slot_logits=*/true, allow_ple_staging);
     auto &prof = setup.entry->profile;
+    ensure_profile_icb_ready(prof);
     if (!prof.icb.has_value()) {
       throw std::out_of_range("Qwen packed verify ICB profile unavailable");
     }
@@ -18404,6 +18649,9 @@ public:
     }
 
     PackedBatchResult out;
+    if (use_icb) {
+      ensure_profile_icb_ready(prof);
+    }
     if (use_icb && prof.icb) {
       out.submission = context.replay_icb(*prof.icb);
     } else {
@@ -24537,6 +24785,7 @@ public:
         std::memcpy(profile.parameter_data.data() + dp_off, &dp, sizeof(dp));
       }
       profile.parameters.write("step", profile.parameter_data);
+      ensure_profile_icb_ready(profile);
       if (profile.icb) {
         static_cast<void>(context.replay_icb(*profile.icb));
       } else {
@@ -24835,6 +25084,9 @@ public:
         start_pos >=
             U32(config.indexer_budget) + U32(config.indexer_compress_ratio) &&
         !profile.qsa_attn_boundaries.empty() && selected_ref.buffer != nullptr;
+    if (use_icb) {
+      ensure_profile_icb_ready(profile);
+    }
     if (!can_slice) {
       if (so.has_sparse_cold_kv()) {
         so.materialize_all_sparse_cold_kv();
@@ -25564,6 +25816,62 @@ public:
     }
   }
 
+  [[nodiscard]] bool icb_ready_or_hibernated(const Profile &prof) const noexcept {
+    return prof.icb.has_value() ||
+           (!detail::forward::env_flag_enabled("OMLX_M5_DISABLE_LAZY_TIER_REBUILD") &&
+            hibernated_icb_profiles_.contains(const_cast<Profile *>(&prof)));
+  }
+
+  void ensure_profile_icb_ready(Profile &prof) {
+    if (!prof.icb.has_value()) {
+      ensure_profile_icb(context, prof);
+      hibernated_icb_profiles_.erase(&prof);
+    }
+  }
+
+  Profile *ensure_prefill_profile_gt32(U32 count, bool trunk_only,
+                                       U32 pipe_slot) {
+    const U32 cap = select_forward_bucket_capacity(count, max_context);
+    if (trunk_only) {
+      auto &pp = prefill_pipe_[pipe_slot & 1U];
+      if (pp.token_ids.buffer == nullptr)
+        return nullptr;
+      auto it = std::find_if(pp.profiles.begin(), pp.profiles.end(),
+                             [&](const Profile &pr) { return count <= pr.capacity; });
+      if (it != pp.profiles.end()) {
+        ensure_profile_icb_ready(*it);
+        return &(*it);
+      }
+      if (context.warmup_sealed())
+        return nullptr;
+      const std::string tag = ".pf_pipe" + std::to_string(pipe_slot & 1U);
+      Profile prof = compile(cap, false, false, 0U, false, {}, pp.attn_pos, {},
+                             tag, /*trunk_only=*/true, pp.token_ids,
+                             std::nullopt, pp.active_kv_pos);
+      ensure_profile_icb(context, prof);
+      auto pos = std::lower_bound(
+          pp.profiles.begin(), pp.profiles.end(), cap,
+          [](const Profile &pr, U32 c) { return pr.capacity < c; });
+      auto inserted = pp.profiles.insert(pos, std::move(prof));
+      return &(*inserted);
+    }
+    auto it = std::find_if(profiles.begin(), profiles.end(),
+                           [&](const Profile &pr) { return count <= pr.capacity; });
+    if (it != profiles.end()) {
+      ensure_profile_icb_ready(*it);
+      return &(*it);
+    }
+    if (context.warmup_sealed())
+      return nullptr;
+    Profile prof = compile(cap, false);
+    ensure_profile_icb(context, prof);
+    auto pos = std::lower_bound(
+        profiles.begin(), profiles.end(), cap,
+        [](const Profile &pr, U32 c) { return pr.capacity < c; });
+    auto inserted = profiles.insert(pos, std::move(prof));
+    return &(*inserted);
+  }
+
   void ensure_index_scores_capacity(U32 required_end_pos) {
     if (index_scores_cap_tokens_ == 0U ||
         required_end_pos <= index_scores_cap_tokens_ ||
@@ -25646,9 +25954,13 @@ public:
 
     const std::unordered_map<const MetalBuffer *, const MetalBuffer *> ptr_map{
         {old_ptr, new_ptr}};
-    rebind_all_profiles(ptr_map, /*rebuild_icbs=*/true);
-    rebuild_prefill_profiles_gt32();
-    rebuild_mm_profiles();
+    const bool lazy_rebuild =
+        !detail::forward::env_flag_enabled("OMLX_M5_DISABLE_LAZY_TIER_REBUILD");
+    rebind_all_profiles(ptr_map, /*rebuild_icbs=*/!lazy_rebuild);
+    if (!lazy_rebuild) {
+      rebuild_prefill_profiles_gt32();
+      rebuild_mm_profiles();
+    }
   }
 
   void ensure_kv_awake() {
@@ -25731,8 +26043,10 @@ public:
         }
       }
     }
-    rebind_all_profiles(ptr_map, /*rebuild_icbs=*/true);
-    if (need_rebuild_gt32) {
+    const bool lazy_rebuild =
+        !detail::forward::env_flag_enabled("OMLX_M5_DISABLE_LAZY_TIER_REBUILD");
+    rebind_all_profiles(ptr_map, /*rebuild_icbs=*/!lazy_rebuild);
+    if (need_rebuild_gt32 && !lazy_rebuild) {
       rebuild_prefill_profiles_gt32();
       rebuild_mm_profiles();
     }
@@ -25754,7 +26068,7 @@ public:
               sblk.state0 = pblk.state0;
             }
           }
-          sec->rebind_all_profiles(ptr_map, /*rebuild_icbs=*/true);
+          sec->rebind_all_profiles(ptr_map, /*rebuild_icbs=*/!lazy_rebuild);
         }
         if (inflight_secondary_builds_ > 0U) {
           for (auto &ob : old_bufs) {
@@ -25954,6 +26268,8 @@ public:
     }
 
     const auto rebind_start = std::chrono::steady_clock::now();
+    const bool lazy_rebuild =
+        !detail::forward::env_flag_enabled("OMLX_M5_DISABLE_LAZY_TIER_REBUILD");
     {
       std::scoped_lock lock(shared_secondaries_mu_);
       ++kv_slab_generation_;
@@ -25975,7 +26291,7 @@ public:
             sblk.state0 = pblk.state0;
           }
         }
-        sec->rebind_all_profiles(ptr_map, /*rebuild_icbs=*/true);
+        sec->rebind_all_profiles(ptr_map, /*rebuild_icbs=*/!lazy_rebuild);
       }
       if (inflight_secondary_builds_ > 0U) {
         for (auto &ob : old_bufs) {
@@ -25984,7 +26300,7 @@ public:
         old_bufs.clear();
       }
     }
-    rebind_all_profiles(ptr_map, /*rebuild_icbs=*/true);
+    rebind_all_profiles(ptr_map, /*rebuild_icbs=*/!lazy_rebuild);
     old_bufs.clear();
     const double rebind_ms =
         std::chrono::duration<double, std::milli>(
@@ -26289,13 +26605,17 @@ bool QwenForward::can_pipeline_ar(
     return false;
   if (detail::forward::env_flag_enabled("OMLX_M5_DISABLE_ASYNC_AR"))
     return false;
+  const bool ar_lazy_ok =
+      !detail::forward::env_flag_enabled("OMLX_M5_DISABLE_LAZY_TIER_REBUILD") &&
+      !p.ar_pipe_[0].profiles.empty() && !p.ar_pipe_[1].profiles.empty();
   if (p.speculative_enabled || p.inspect_routes_enabled ||
       p.inspect_tensors_workspace || !p.feature_layers.empty() ||
       p.pending_verify != 0U || p.prefill_in_flight_count_ != 0U ||
       p.ar_pipe_[0].profiles.empty() ||
       p.ar_pipe_[1].profiles.empty() ||
-      !p.ar_pipe_[0].profiles.front().icb.has_value() ||
-      !p.ar_pipe_[1].profiles.front().icb.has_value())
+      (!ar_lazy_ok &&
+       (!p.ar_pipe_[0].profiles.front().icb.has_value() ||
+        !p.ar_pipe_[1].profiles.front().icb.has_value())))
     return false;
   if (!p.valid_sampling_options(sampling, /*is_verify=*/false))
     return false;
@@ -26347,7 +26667,10 @@ QwenAsyncArStep QwenForward::enqueue_ar_step(const GpuSamplingOptions &sampling,
         return (prof.context_envelope == 0U) ||
                (v_active_pos + 1U <= prof.context_envelope);
       });
-  if (found == ap.profiles.end() || !found->icb.has_value())
+  if (found == ap.profiles.end())
+    throw std::out_of_range("Qwen async AR profile unavailable");
+  p.ensure_profile_icb_ready(*found);
+  if (!found->icb.has_value())
     throw std::out_of_range("Qwen async AR profile envelope unavailable");
   auto &profile = *found;
 
@@ -26411,6 +26734,7 @@ QwenAsyncArStep QwenForward::enqueue_ar_step(const GpuSamplingOptions &sampling,
   handle->step_position = vpos;
   handle->generation = p.async_generation_;
   handle->sampling = sampling;
+  p.ensure_profile_icb_ready(profile);
   handle->pending = p.context.replay_icb_async(*profile.icb);
   if (page_pool) {
     page_pool->commit(1U);
@@ -26545,7 +26869,7 @@ bool QwenForward::can_pipeline_prefill(std::size_t count) const noexcept {
       for (const auto &[k, prof] : p.long_ctx_profiles_) {
         if (k.attn_route == route && k.trunk_only && k.uses_pipe_slot0 &&
             k.pipe_slot == slot_id && k.capacity >= count &&
-            k.context_envelope >= end_pos && prof.icb.has_value()) {
+            k.context_envelope >= end_pos && p.icb_ready_or_hibernated(prof)) {
           found_icb = true;
           break;
         }
@@ -26554,10 +26878,15 @@ bool QwenForward::can_pipeline_prefill(std::size_t count) const noexcept {
         return false;
     }
   }
-  if (p.prefill_pipe_[0].profiles.empty() ||
-      p.prefill_pipe_[1].profiles.empty() ||
-      !p.prefill_pipe_[0].profiles.front().icb.has_value() ||
-      !p.prefill_pipe_[1].profiles.front().icb.has_value())
+  const bool lazy_pf_ready =
+      !detail::forward::env_flag_enabled("OMLX_M5_DISABLE_LAZY_TIER_REBUILD") &&
+      p.prefill_pipe_[0].token_ids.buffer != nullptr &&
+      p.prefill_pipe_[1].token_ids.buffer != nullptr;
+  if (!lazy_pf_ready &&
+      (p.prefill_pipe_[0].profiles.empty() ||
+       p.prefill_pipe_[1].profiles.empty() ||
+       !p.prefill_pipe_[0].profiles.front().icb.has_value() ||
+       !p.prefill_pipe_[1].profiles.front().icb.has_value()))
     return false;
   return true;
 }
@@ -26590,7 +26919,13 @@ QwenForward::enqueue_prefill_step(std::span<const U32> tokens) {
                               });
     if (found != pp.profiles.end()) {
       selected_ptr = &(*found);
+    } else if (tokens.size() > 32U) {
+      selected_ptr = p.ensure_prefill_profile_gt32(
+          U32(tokens.size()), /*trunk_only=*/true, slot_i);
     }
+  }
+  if (selected_ptr != nullptr) {
+    p.ensure_profile_icb_ready(*selected_ptr);
   }
   if (selected_ptr == nullptr || !selected_ptr->icb.has_value())
     throw std::out_of_range("Qwen async prefill profile capacity unavailable");
@@ -26637,6 +26972,7 @@ QwenForward::enqueue_prefill_step(std::span<const U32> tokens) {
   handle->profile = &profile;
   handle->count = count;
   handle->generation = p.async_generation_;
+  p.ensure_profile_icb_ready(profile);
   handle->pending = p.context.replay_icb_async(*profile.icb);
   if (page_pool) {
     page_pool->commit(count);
@@ -26713,7 +27049,7 @@ QwenForwardResult QwenForward::run_trunk(std::span<const U32> tokens,
   }
   if (p.shared_primary_ != nullptr || p.inspect_routes_enabled ||
       p.inspect_tensors_workspace || p.prefill_in_flight_count_ != 0U ||
-      tokens.size() <= 8U || p.prefill_pipe_[0].profiles.empty()) {
+      tokens.size() <= 8U || p.prefill_pipe_[0].token_ids.buffer == nullptr) {
     GpuSamplingOptions fallback_samp{.temperature = 0.0F,
                                      .top_k = 1U,
                                      .top_p = 1.0F,
@@ -26788,11 +27124,18 @@ QwenForwardResult QwenForward::run_trunk(std::span<const U32> tokens,
                               [&](const Profile &prof) {
                                 return tokens.size() <= prof.capacity;
                               });
-    if (found == pp.profiles.end())
+    if (found != pp.profiles.end()) {
+      selected = &(*found);
+    } else if (count > 32U) {
+      selected = p.ensure_prefill_profile_gt32(count, /*trunk_only=*/true, 0U);
+    }
+    if (selected == nullptr)
       throw std::out_of_range("Qwen trunk prefill capacity unavailable");
-    selected = &(*found);
   }
   auto &profile = *selected;
+  if (use_icb) {
+    p.ensure_profile_icb_ready(profile);
+  }
 
   const U32 start_pos = p.next_position;
   p.last_trace_tokens = 0U;
@@ -27342,7 +27685,9 @@ bool QwenForward::can_enqueue_verify(std::size_t count,
                (!profile.split_attention ||
                 active_pos + count <= profile.context_envelope);
       });
-  return found != profiles.end() && found->icb.has_value();
+  const bool lazy_verify_ok =
+      !detail::forward::env_flag_enabled("OMLX_M5_DISABLE_LAZY_TIER_REBUILD");
+  return found != profiles.end() && (lazy_verify_ok || found->icb.has_value());
 }
 
 MetalPendingSubmission
@@ -27375,7 +27720,10 @@ QwenForward::enqueue_verify(std::span<const U32> tokens,
                (!profile.split_attention ||
                 active_pos + tokens.size() <= profile.context_envelope);
       });
-  if (found == profiles.end() || !found->icb.has_value())
+  if (found == profiles.end())
+    throw std::out_of_range("Qwen async verify ICB profile unavailable");
+  p.ensure_profile_icb_ready(*found);
+  if (!found->icb.has_value())
     throw std::out_of_range("Qwen async verify ICB profile unavailable");
   auto &profile = *found;
 
@@ -27431,6 +27779,7 @@ QwenForward::enqueue_verify(std::span<const U32> tokens,
   } page_guard{page_pool, page_pool != nullptr};
   p.execute_cow_copies(page_copies);
 
+  p.ensure_profile_icb_ready(profile);
   MetalPendingSubmission pending = p.context.replay_icb_async(*profile.icb);
   p.pending_verify = U32(tokens.size());
   p.verify_async_profile_ = &profile;
@@ -27581,13 +27930,21 @@ QwenForwardResult QwenForward::execute(std::span<const U32> tokens,
                  (!profile.split_attention ||
                   active_start_pos + tokens.size() <= profile.context_envelope);
         });
-    if (found == profiles.end())
+    if (found != profiles.end()) {
+      selected_profile = &(*found);
+    } else if (!verify && !use_parity_t1 && tokens.size() > 32U) {
+      selected_profile = p.ensure_prefill_profile_gt32(
+          U32(tokens.size()), /*trunk_only=*/false, 0U);
+    }
+    if (selected_profile == nullptr)
       throw std::out_of_range("Qwen forward capacity");
-    selected_profile = &(*found);
   }
   const U32 start_pos = p.next_position;
   p.last_trace_tokens = 0;
   auto &profile = *selected_profile;
+  if (use_icb) {
+    p.ensure_profile_icb_ready(profile);
+  }
   const bool profile_sublayers =
       !profile_stages &&
       detail::forward::env_flag_enabled("OMLX_M5_PROFILE_SUBLAYERS");
@@ -27843,6 +28200,8 @@ QwenForwardResult QwenForward::execute(std::span<const U32> tokens,
                     &val, 4);
       }
       norm_prof.parameters.write("step", norm_prof.parameter_data);
+      if (use_icb)
+        p.ensure_profile_icb_ready(norm_prof);
       if (use_icb && norm_prof.icb)
         static_cast<void>(p.context.replay_icb(*norm_prof.icb));
       else {
@@ -27866,6 +28225,8 @@ QwenForwardResult QwenForward::execute(std::span<const U32> tokens,
                       &val, 4);
         }
         chunk_prof.parameters.write("step", chunk_prof.parameter_data);
+        if (use_icb)
+          p.ensure_profile_icb_ready(chunk_prof);
         if (use_icb && chunk_prof.icb)
           static_cast<void>(p.context.replay_icb(*chunk_prof.icb));
         else {
@@ -27962,6 +28323,7 @@ MetalIcbProfile *QwenForward::prepare_commit_prefix(U32 count) {
   if (!count || !p.has_commit_profile)
     return nullptr;
   auto &profile = p.commit_profile;
+  p.ensure_profile_icb_ready(profile);
   for (const auto &patch : profile.patches) {
     U32 value = patch.position ? p.next_position : count * patch.multiplier;
     std::memcpy(profile.parameter_data.data() + patch.offset + patch.word * 4,
@@ -27977,8 +28339,9 @@ MetalSubmission QwenForward::finish_commit_prefix(U32 count,
   if (!p.pending_verify || count > p.pending_verify)
     throw std::invalid_argument("Qwen commit outside pending prefix");
   MetalSubmission result;
+  Profile &profile = p.commit_profile;
   if (count && !already_executed && p.has_commit_profile) {
-    auto &profile = p.commit_profile;
+    p.ensure_profile_icb_ready(profile);
     if (profile.icb)
       result = p.context.replay_icb(*profile.icb);
     else {
@@ -28013,12 +28376,9 @@ bool QwenForward::supports_tree_verify() const noexcept {
     const auto &vprofs = p.split_attention_enabled ? p.split_tree_verify_profiles
                                                    : p.tree_verify_profiles;
     return p.has_q4_light_tree_commit_profile && p.has_q4_gdn_flush_profile &&
-           p.q4_light_tree_commit_profile.icb.has_value() &&
-           p.q4_gdn_flush_profile.icb.has_value() &&
            (p.defer_secondary_solo_icbs_ || !vprofs.empty());
   }
-  return p.has_tree_commit_profile && p.tree_commit_profile.icb.has_value() &&
-         !p.split_tree_verify_profiles.empty();
+  return p.has_tree_commit_profile && !p.split_tree_verify_profiles.empty();
 }
 
 bool QwenForward::tree_verify_eligible() const noexcept {
@@ -28077,6 +28437,7 @@ MetalIcbProfile *QwenForward::prepare_commit_tree_prefix(U32 count,
   const U32 active_pos = p.current_active_kv_tokens();
   auto &profile = p.is_qwen4_tree_verify_ ? p.q4_light_tree_commit_profile
                                           : p.tree_commit_profile;
+  p.ensure_profile_icb_ready(profile);
   for (const auto &patch : profile.patches) {
     const U32 value =
         resolve_patch_value(patch, count, p.next_position, active_pos,
@@ -28107,6 +28468,7 @@ MetalSubmission QwenForward::finish_commit_tree_prefix(U32 count,
   if (count && !already_executed && has_prof) {
     auto &profile = p.is_qwen4_tree_verify_ ? p.q4_light_tree_commit_profile
                                             : p.tree_commit_profile;
+    p.ensure_profile_icb_ready(profile);
     if (profile.icb)
       result = p.context.replay_icb(*profile.icb);
     else {
@@ -32348,7 +32710,10 @@ QwenForward::prepare_verify_gpu_tokens(U32 count,
                (!profile.split_attention ||
                 active_pos + count <= profile.context_envelope);
       });
-  if (found == profiles.end() || !found->icb.has_value())
+  if (found == profiles.end())
+    throw std::out_of_range("Qwen async verify ICB profile unavailable");
+  p.ensure_profile_icb_ready(*found);
+  if (!found->icb.has_value())
     throw std::out_of_range("Qwen async verify ICB profile unavailable");
   auto &profile = *found;
 
@@ -32574,7 +32939,10 @@ QwenForward::prepare_tree_verify_gpu_tokens(const GpuSamplingOptions &sampling,
         return cap_ok && (!profile.split_attention ||
                           active_pos + count <= profile.context_envelope);
       });
-  if (found == profiles.end() || !found->icb.has_value())
+  if (found == profiles.end())
+    throw std::out_of_range("Qwen async tree verify ICB profile unavailable");
+  p.ensure_profile_icb_ready(*found);
+  if (!found->icb.has_value())
     throw std::out_of_range("Qwen async tree verify ICB profile unavailable");
   auto &profile = *found;
   if (p.qwen4_needs_cpu_ple_staging() &&
@@ -32692,7 +33060,13 @@ QwenForwardResult QwenForward::run_multimodal_prefill_chunk(
   }
   if (!trunk_only && !p.valid_sampling_options(sampling, /*is_verify=*/false))
     throw std::invalid_argument("Qwen multimodal prefill sampling invalid");
-  if (p.mm_vision_idx_buf_.buffer == nullptr || p.mm_profiles_.empty())
+  if (p.mm_vision_idx_buf_.buffer == nullptr)
+    throw std::logic_error(
+        "Qwen multimodal prefill unavailable on this model instance");
+  if (p.mm_profiles_.empty() && !p.context.warmup_sealed()) {
+    p.rebuild_mm_profiles();
+  }
+  if (p.mm_profiles_.empty())
     throw std::logic_error(
         "Qwen multimodal prefill unavailable on this model instance");
   if (mm.chunk_vision_token_idx.size() != tokens.size() ||
