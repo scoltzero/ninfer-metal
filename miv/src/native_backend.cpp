@@ -2129,6 +2129,14 @@ public:
     }
 
     const auto silicon_tuning = resolve_silicon_tuning(context);
+    for (auto &vb : slot_q4_verify_budgets) {
+      vb.configure_silicon(silicon_tuning.gpu_cores,
+                           silicon_tuning.bandwidth_scale_vs_ultra,
+                           silicon_tuning.compute_scale_vs_ultra);
+    }
+    slot0_q4_verify_budget_v2.configure_silicon(
+        silicon_tuning.gpu_cores, silicon_tuning.bandwidth_scale_vs_ultra,
+        silicon_tuning.compute_scale_vs_ultra);
     DFlash2ModelConfig draft_config;
     DFlash2ModelConfig draft_config_v2;
     std::filesystem::path draft_path;
@@ -4392,7 +4400,9 @@ public:
         .experts_per_token = std::uint32_t(config.num_experts_per_token),
         // [MODEL:Qwen4-35B-A3B] Allow up to 64 packed verify tokens (B=8 or B=4 x K=7 DFlash2) on >=64-core Ultra.
         .max_batch_verify_tokens =
-            (silicon_tuning.gpu_cores >= 64U) ? 64U : 48U,
+            (silicon_tuning.gpu_cores >= 64U)
+                ? 64U
+                : ((silicon_tuning.gpu_cores >= 28U) ? 48U : 32U),
         .gpu_cores = silicon_tuning.gpu_cores,
         .bandwidth_scale_vs_ultra = silicon_tuning.bandwidth_scale_vs_ultra,
         .is_qwen4_exp = config.is_qwen4_exp,

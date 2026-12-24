@@ -27,6 +27,7 @@ struct SiliconTuningConfig {
   std::uint32_t apple_gpu_family = 10;
   double nominal_bandwidth_gbs = 1200.0;
   double bandwidth_scale_vs_ultra = 1.0;
+  double compute_scale_vs_ultra = 1.0;
   std::uint32_t split_kv_min_context = 2048;
   std::uint32_t split_kv_partitions = 12;
   std::uint32_t split_kv_chunk_tokens = 512;
@@ -86,24 +87,9 @@ inline std::uint32_t probe_host_agx_gpu_cores() noexcept {
 #endif
 }
 
-inline SiliconTuningConfig
-resolve_silicon_tuning(const MetalContext &context,
-                       const std::filesystem::path &json_override = {}) {
-  const auto &caps = context.capabilities();
-  const auto &dev_cap = caps.device;
-  const std::uint32_t family = dev_cap.apple_gpu_family;
-  std::uint32_t cores = dev_cap.gpu_cores;
-  const bool forced_cores =
-      (std::getenv("OMLX_M5_GPU_CORES") != nullptr);
-  if (forced_cores) {
-    if (const char *env = std::getenv("OMLX_M5_GPU_CORES"); env && *env) {
-      const auto parsed = std::strtoul(env, nullptr, 10);
-      if (parsed > 0 && parsed <= 512) {
-        cores = static_cast<std::uint32_t>(parsed);
-      }
-    }
-  }
-
+inline SiliconTuningConfig resolve_silicon_tuning_for_cores(
+    std::uint32_t cores, std::uint32_t family = 10U, bool forced_cores = false,
+    const std::filesystem::path &json_override = {}) {
   SiliconTuningConfig cfg;
   cfg.gpu_cores = cores;
   cfg.apple_gpu_family = family;
@@ -112,6 +98,7 @@ resolve_silicon_tuning(const MetalContext &context,
     cfg.profile_id = "apple-m5-ultra-80gpu";
     cfg.nominal_bandwidth_gbs = 1200.0;
     cfg.bandwidth_scale_vs_ultra = 1.0;
+    cfg.compute_scale_vs_ultra = 1.0;
     cfg.split_kv_min_context = 2048;
     cfg.split_kv_partitions = 16;
     cfg.gdn_tb8_min_tokens = 8;
@@ -127,6 +114,7 @@ resolve_silicon_tuning(const MetalContext &context,
     cfg.profile_id = "apple-m5-ultra-64gpu";
     cfg.nominal_bandwidth_gbs = 1200.0;
     cfg.bandwidth_scale_vs_ultra = 1.0;
+    cfg.compute_scale_vs_ultra = 0.80;
     cfg.split_kv_min_context = 2048;
     cfg.split_kv_partitions = 12;
     cfg.gdn_tb8_min_tokens = 8;
@@ -142,13 +130,14 @@ resolve_silicon_tuning(const MetalContext &context,
     cfg.profile_id = "apple-m5-max-40gpu";
     cfg.nominal_bandwidth_gbs = 614.0;
     cfg.bandwidth_scale_vs_ultra = 0.5117;
+    cfg.compute_scale_vs_ultra = 0.50;
     cfg.split_kv_min_context = 2048;
     cfg.split_kv_partitions = 10;
     cfg.gdn_tb8_min_tokens = 16;
     cfg.linear_nax_min_tokens = 1;
     cfg.linear_split_k_target_slices = 4;
     cfg.moe_nax_min_tokens = 1;
-    cfg.dflash_draft_tokens = 5;
+    cfg.dflash_draft_tokens = 7;
     cfg.ane_default_chunk_tokens = 1024;
     cfg.ane_default_alpha_bf16 = 0.10;
     cfg.ane_default_alpha_w4a8 = 0.08;
@@ -157,13 +146,14 @@ resolve_silicon_tuning(const MetalContext &context,
     cfg.profile_id = "apple-m5-max-32gpu";
     cfg.nominal_bandwidth_gbs = 460.0;
     cfg.bandwidth_scale_vs_ultra = 0.3833;
+    cfg.compute_scale_vs_ultra = 0.40;
     cfg.split_kv_min_context = 2048;
     cfg.split_kv_partitions = 8;
     cfg.gdn_tb8_min_tokens = 16;
     cfg.linear_nax_min_tokens = 1;
     cfg.linear_split_k_target_slices = 4;
     cfg.moe_nax_min_tokens = 1;
-    cfg.dflash_draft_tokens = 5;
+    cfg.dflash_draft_tokens = 7;
     cfg.ane_default_chunk_tokens = 1024;
     cfg.ane_default_alpha_bf16 = 0.14;
     cfg.ane_default_alpha_w4a8 = 0.11;
@@ -172,13 +162,14 @@ resolve_silicon_tuning(const MetalContext &context,
     cfg.profile_id = "apple-m5-pro-20gpu";
     cfg.nominal_bandwidth_gbs = 307.0;
     cfg.bandwidth_scale_vs_ultra = 0.2558;
+    cfg.compute_scale_vs_ultra = 0.25;
     cfg.split_kv_min_context = 2048;
     cfg.split_kv_partitions = 5;
     cfg.gdn_tb8_min_tokens = 32;
     cfg.linear_nax_min_tokens = 1;
     cfg.linear_split_k_target_slices = 2;
-    cfg.moe_nax_min_tokens = 4;
-    cfg.dflash_draft_tokens = 4;
+    cfg.moe_nax_min_tokens = 1;
+    cfg.dflash_draft_tokens = 7;
     cfg.ane_default_chunk_tokens = 1024;
     cfg.ane_default_alpha_bf16 = 0.22;
     cfg.ane_default_alpha_w4a8 = 0.16;
@@ -187,13 +178,14 @@ resolve_silicon_tuning(const MetalContext &context,
     cfg.profile_id = "apple-m5-pro-16gpu";
     cfg.nominal_bandwidth_gbs = 307.0;
     cfg.bandwidth_scale_vs_ultra = 0.2558;
+    cfg.compute_scale_vs_ultra = 0.20;
     cfg.split_kv_min_context = 2048;
     cfg.split_kv_partitions = 4;
     cfg.gdn_tb8_min_tokens = 32;
     cfg.linear_nax_min_tokens = 1;
     cfg.linear_split_k_target_slices = 2;
-    cfg.moe_nax_min_tokens = 4;
-    cfg.dflash_draft_tokens = 4;
+    cfg.moe_nax_min_tokens = 1;
+    cfg.dflash_draft_tokens = 7;
     cfg.ane_default_chunk_tokens = 1024;
     cfg.ane_default_alpha_bf16 = 0.26;
     cfg.ane_default_alpha_w4a8 = 0.20;
@@ -202,6 +194,7 @@ resolve_silicon_tuning(const MetalContext &context,
     cfg.profile_id = "apple-m5-10gpu";
     cfg.nominal_bandwidth_gbs = 153.0;
     cfg.bandwidth_scale_vs_ultra = 0.1275;
+    cfg.compute_scale_vs_ultra = 0.125;
     cfg.split_kv_min_context = 4096;
     cfg.split_kv_partitions = 3;
     cfg.gdn_tb8_min_tokens = 64;
@@ -217,6 +210,7 @@ resolve_silicon_tuning(const MetalContext &context,
     cfg.profile_id = "apple-m5-8gpu";
     cfg.nominal_bandwidth_gbs = 153.0;
     cfg.bandwidth_scale_vs_ultra = 0.1275;
+    cfg.compute_scale_vs_ultra = 0.10;
     cfg.split_kv_min_context = 4096;
     cfg.split_kv_partitions = 2;
     cfg.gdn_tb8_min_tokens = 64;
@@ -279,15 +273,25 @@ resolve_silicon_tuning(const MetalContext &context,
         const auto &hw = root["measured_hardware_constants"];
         cfg.max_weight_segment_bytes = read_u64(
             hw, "icb_safe_weight_segment_bytes", cfg.max_weight_segment_bytes);
-        if (hw.contains("compute_copy_256mb_gbs") &&
-            !hw.at("compute_copy_256mb_gbs").is_null() &&
-            hw.at("compute_copy_256mb_gbs").is_number()) {
-          const double measured =
-              hw.at("compute_copy_256mb_gbs").get<double>();
-          if (std::isfinite(measured) && measured > 0.0) {
-            cfg.bandwidth_scale_vs_ultra =
-                std::clamp(measured / 992.1, 0.08, 1.50);
+        const auto read_f64 = [](const nlohmann::json &obj, const char *key,
+                                 double fallback) -> double {
+          if (obj.contains(key) && !obj.at(key).is_null() &&
+              obj.at(key).is_number()) {
+            const double v = obj.at(key).get<double>();
+            if (std::isfinite(v))
+              return v;
           }
+          return fallback;
+        };
+        if (const double copy_bw = read_f64(hw, "compute_copy_256mb_gbs", 0.0);
+            copy_bw > 0.0) {
+          cfg.bandwidth_scale_vs_ultra =
+              std::clamp(copy_bw / 992.1, 0.08, 2.0);
+        } else if (const double lm_bw = read_f64(
+                       hw, "effective_lm_head_mxfp4_bandwidth_gbs", 0.0);
+                   lm_bw > 0.0) {
+          cfg.bandwidth_scale_vs_ultra =
+              std::clamp(lm_bw / 967.9, 0.08, 2.0);
         }
       }
       if (root.contains("measured_dispatch_overrides") &&
@@ -397,6 +401,24 @@ resolve_silicon_tuning(const MetalContext &context,
     }
   }
   return cfg;
+}
+
+inline SiliconTuningConfig
+resolve_silicon_tuning(const MetalContext &context,
+                       const std::filesystem::path &json_override = {}) {
+  const auto &dev_cap = context.capabilities().device;
+  std::uint32_t cores = dev_cap.gpu_cores;
+  const bool forced_cores = (std::getenv("OMLX_M5_GPU_CORES") != nullptr);
+  if (forced_cores) {
+    if (const char *env = std::getenv("OMLX_M5_GPU_CORES"); env && *env) {
+      const auto parsed = std::strtoul(env, nullptr, 10);
+      if (parsed > 0 && parsed <= 512) {
+        cores = static_cast<std::uint32_t>(parsed);
+      }
+    }
+  }
+  return resolve_silicon_tuning_for_cores(cores, dev_cap.apple_gpu_family,
+                                          forced_cores, json_override);
 }
 
 } // namespace omlx::m5::detail

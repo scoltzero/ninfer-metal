@@ -3231,6 +3231,15 @@ if(BUILD_TESTING AND TARGET omlx_m5_core_runtime)
   target_link_libraries(omlx_m5_spec_controller_tests PRIVATE omlx_m5_core_runtime)
   add_test(NAME omlx_m5_spec_controller COMMAND omlx_m5_spec_controller_tests)
   set_tests_properties(omlx_m5_spec_controller PROPERTIES LABELS core)
+
+  add_executable(omlx_m5_multi_sku_adaptation_tests tests/multi_sku_adaptation_tests.cpp)
+  target_include_directories(omlx_m5_multi_sku_adaptation_tests PRIVATE
+    ${CMAKE_CURRENT_SOURCE_DIR}/src
+    ${OMLX_M5_THIRD_PARTY_INCLUDE_DIR})
+  target_compile_options(omlx_m5_multi_sku_adaptation_tests PRIVATE -Wall -Wextra -Wpedantic -Werror)
+  target_link_libraries(omlx_m5_multi_sku_adaptation_tests PRIVATE omlx_m5_core_runtime)
+  add_test(NAME omlx_m5_multi_sku_adaptation COMMAND omlx_m5_multi_sku_adaptation_tests)
+  set_tests_properties(omlx_m5_multi_sku_adaptation PROPERTIES LABELS core)
 endif()
 
 if(BUILD_TESTING AND TARGET omlx_m5_qwen_forward_metallib)

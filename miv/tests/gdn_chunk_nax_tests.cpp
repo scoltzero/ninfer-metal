@@ -1402,6 +1402,16 @@ Json test_wp33_adaptive_scheduler_and_flex_parity(
       require(s35_80_q4.use_dv16 && s35_80_q4.slices_per_head == 8U &&
                   s35_80_q4.total_tasks == 256U && s35_80_q4.launch_tgs == 256U,
               "P4 Qwen4 35B/80c must select exact dv=16 K_dv=8 (256 tasks)");
+      const auto s35_40_q4 =
+          select_gdn_stage2_schedule(32U, 40U, 128U, /*use_qwen4_hilo=*/true);
+      require(s35_40_q4.use_dv16 && s35_40_q4.slices_per_head == 8U &&
+                  s35_40_q4.total_tasks == 256U && s35_40_q4.launch_tgs == 256U,
+              "Qwen4 35B/40c must select exact dv=16 K_dv=8 (256 tasks)");
+      const auto s35_20_q4 =
+          select_gdn_stage2_schedule(32U, 20U, 128U, /*use_qwen4_hilo=*/true);
+      require(s35_20_q4.use_dv16 && s35_20_q4.slices_per_head == 8U &&
+                  s35_20_q4.total_tasks == 256U && s35_20_q4.launch_tgs == 256U,
+              "Qwen4 35B/20c must select exact dv=16 K_dv=8 (256 tasks)");
     }
     {
       ScopedEnv fake80("OMLX_M5_FAKE_GPU_CORES", "80");

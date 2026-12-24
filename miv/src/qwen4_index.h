@@ -29,9 +29,30 @@ inline bool qwen4_qsa_gqa12_bt_enabled(U32 gpu_cores,
                               nax_layout_available || gpu_cores >= 64U);
 }
 
+inline U32 hc_all_select_grid_tgs_for_cores(U32 phys_cores,
+                                            U32 configured_cores,
+                                            U32 max_blks = 80u) noexcept {
+  if (phys_cores == 0u || max_blks == 0u) {
+    return 0u;
+  }
+  U32 cap = std::min<U32>(phys_cores, std::min<U32>(80u, max_blks));
+  if (configured_cores > 0u) {
+    cap = std::min<U32>(cap, configured_cores);
+  }
+  return cap;
+}
+
+inline bool hc_nax_r6_grid_eligible(U32 grid_tgs) noexcept {
+  // _r6 Phase 1b runs 80 blocks (64 down + 16 inject) and Phase 2 assumes
+  // u_blk = tg with tg < 64 (no loop). Launching <64 TGs silently leaves
+  // mixed[:, num_tgs*32..2047] unwritten; launching 64 TGs stalls 48/64
+  // cores (75% idle) during wave 2 (b=64..79). Only 80-TG grids match 1:1.
+  return grid_tgs >= 80u;
+}
+
 inline U32 qwen4_qsa_mma_target_tgs(U32 gpu_cores, U32 t, bool high_occ,
                                     bool flash_t1_16sg = false) noexcept {
-  if (gpu_cores >= 64U) {
+  if (gpu_cores >= 72U) {
     if (high_occ && !(flash_t1_16sg && t == 1U)) {
       return (t <= 4U) ? 240U : 320U;
     }
@@ -40,9 +61,45 @@ inline U32 qwen4_qsa_mma_target_tgs(U32 gpu_cores, U32 t, bool high_occ,
   const U32 cores = std::max<U32>(8U, gpu_cores);
   if (high_occ && !(flash_t1_16sg && t == 1U)) {
     const U32 waves = (t <= 4U) ? 3U : 4U;
-    return std::clamp<U32>(cores * waves, 24U, 160U);
+    return std::clamp<U32>(cores * waves, 24U, 256U);
   }
   return std::max<U32>(16U, cores);
+}
+
+inline U32 qwen4_qsa_split_fused_target_tgs(U32 gpu_cores,
+                                            bool short_ctx) noexcept {
+  if (gpu_cores >= 72U) {
+    return short_ctx ? 128U : 160U;
+  }
+  const U32 cores = std::max<U32>(8U, gpu_cores);
+  if (short_ctx) {
+    return (cores >= 56U) ? (cores * 2U) : std::max<U32>(24U, cores);
+  }
+  return std::max<U32>(32U, cores * 2U);
+}
+
+inline U32 qwen4_qsa_split_2pass_target_tgs(U32 gpu_cores) noexcept {
+  return (gpu_cores >= 72U) ? std::max<U32>(64U, gpu_cores)
+                            : std::max<U32>(20U, gpu_cores);
+}
+
+inline U32 qwen4_index_shared_target_tgs(U32 active_blocks,
+                                         U32 gpu_cores) noexcept {
+  if (gpu_cores >= 72U) {
+    return (active_blocks <= 2048U)
+               ? std::clamp<U32>(1U + (active_blocks + 7U) / 8U, 16U, 80U)
+               : 160U;
+  }
+  const U32 one_wave = std::max<U32>(16U, gpu_cores);
+  return (active_blocks <= 2048U)
+             ? std::clamp<U32>(1U + (active_blocks + 7U) / 8U, 16U, one_wave)
+             : (one_wave * 2U);
+}
+
+inline U32 qwen4_index_t1_multi_target_tgs(U32 max_useful_tgs,
+                                           U32 gpu_cores) noexcept {
+  const U32 cap = (gpu_cores >= 64U) ? 64U : std::max<U32>(16U, gpu_cores);
+  return std::clamp<U32>(max_useful_tgs, std::min<U32>(16U, cap), cap);
 }
 
 inline bool q4_index_bf16_scores_enabled(const QwenModelConfig &config,
@@ -85,7 +142,8 @@ inline U64 emit_qwen4_index(Encoder &e, const QwenModelConfig &config,
                             const QsaShardSelectScratch *shard_scratch = nullptr,
                             Ref tree_rows_ref = {},
                             Ref tree_k_ref = {},
-                            bool force_skip_select = false) {
+                            bool force_skip_select = false,
+                            U32 gpu_cores = 80U) {
   const U32 nh = config.indexer_n_heads, d = config.indexer_head_dim,
             ratio = config.indexer_compress_ratio;
   const U32 budget = U32(config.indexer_budget);
@@ -221,10 +279,7 @@ inline U64 emit_qwen4_index(Encoder &e, const QwenModelConfig &config,
         (env > 0U && env < max_context)
             ? std::max<U32>(1U, env / ratio)
             : max_blocks_clean;
-    const U32 shared_tgs =
-        (active_blocks <= 2048U)
-            ? std::clamp<U32>(1U + (active_blocks + 7U) / 8U, 16U, 80U)
-            : 160U;
+    const U32 shared_tgs = qwen4_index_shared_target_tgs(active_blocks, gpu_cores);
     const char *tree_prefix =
         (t <= 8U) ? "qwen4_index_bt8_shared_scores_tree"
                   : "qwen4_index_bt16_shared_scores_tree";
@@ -375,7 +430,7 @@ inline U64 emit_qwen4_index(Encoder &e, const QwenModelConfig &config,
     (void)index_done;
     if (!use_mrope && index_use_2pass && !disable_idx_fused) {
       if (t == 1U && nh == 4U && d == 128U) {
-        const U32 multi_tgs = std::clamp<U32>(max_useful_tgs, 16U, 64U);
+        const U32 multi_tgs = qwen4_index_t1_multi_target_tgs(max_useful_tgs, gpu_cores);
         const auto kv_cfg = words({eff_page_tokens, track_flag});
         U64 off = 0ULL;
         if (yarn_table.buffer != nullptr) {
@@ -431,10 +486,7 @@ inline U64 emit_qwen4_index(Encoder &e, const QwenModelConfig &config,
           const char *bt_pfx = (t > 8U)
                                    ? "qwen4_index_bt16_shared_scores_kv_accel"
                                    : "qwen4_index_bt8_shared_scores_kv_accel";
-          const U32 shared_tgs =
-              (active_blocks <= 2048U)
-                  ? std::clamp<U32>(1U + (active_blocks + 7U) / 8U, 16U, 80U)
-                  : 160U;
+          const U32 shared_tgs = qwen4_index_shared_target_tgs(active_blocks, gpu_cores);
           if (yarn_table.buffer != nullptr) {
             auto &sc = e.emit(
                 "qwen_forward",
@@ -752,7 +804,7 @@ inline U64 emit_qwen4_index(Encoder &e, const QwenModelConfig &config,
   const U32 max_useful_tgs = std::max<U32>(1U, (active_blocks + 31U) / 32U);
   if (!use_mrope && index_use_2pass && !disable_idx_fused) {
     if (t == 1U && nh == 4U && d == 128U) {
-      const U32 multi_tgs = std::clamp<U32>(max_useful_tgs, 16U, 64U);
+      const U32 multi_tgs = qwen4_index_t1_multi_target_tgs(max_useful_tgs, gpu_cores);
       if (yarn_table.buffer != nullptr) {
         auto &sc = e.emit(
             "qwen_forward",
@@ -794,10 +846,7 @@ inline U64 emit_qwen4_index(Encoder &e, const QwenModelConfig &config,
       if (use_shared_bt8) {
         const char *bt_pfx = (t > 8U) ? "qwen4_index_bt16_shared_scores"
                                       : "qwen4_index_bt8_shared_scores";
-        const U32 shared_tgs =
-            (active_blocks <= 2048U)
-                ? std::clamp<U32>(1U + (active_blocks + 7U) / 8U, 16U, 80U)
-                : 160U;
+        const U32 shared_tgs = qwen4_index_shared_target_tgs(active_blocks, gpu_cores);
         if (yarn_table.buffer != nullptr) {
           auto &sc = e.emit(
               "qwen_forward",
@@ -1331,9 +1380,7 @@ inline std::vector<U64> emit_qwen4_sparse_attention_hd256(
     const U64 max_out = split_output.bytes / out_unit;
     const U32 max_fit = U32(std::min<U64>({max_meta, max_out, 64ULL}));
     const U32 target_tgs =
-        (env > 0U && env <= 512U)
-            ? ((gpu_cores >= 64U) ? 128U : 64U)
-            : ((gpu_cores >= 64U) ? 160U : 128U);
+        qwen4_qsa_split_fused_target_tgs(gpu_cores, env > 0U && env <= 512U);
     const U32 target_splits = std::max<U32>(
         1U, (target_tgs + fused_base_tgs - 1U) / fused_base_tgs);
     const U32 max_ctx_blocks =
@@ -1407,7 +1454,7 @@ inline std::vector<U64> emit_qwen4_sparse_attention_hd256(
         std::min(split_max.bytes, split_sum.bytes) / meta_unit;
     const U64 max_out = split_output.bytes / out_unit;
     const U32 max_fit = U32(std::min<U64>({max_meta, max_out, 64ULL}));
-    const U32 target_tgs = std::max<U32>(64U, gpu_cores);
+    const U32 target_tgs = qwen4_qsa_split_2pass_target_tgs(gpu_cores);
     const U32 target_splits =
         U32((U64(target_tgs) + base_tgs - 1ULL) / base_tgs);
     const U32 max_ctx_blocks =
@@ -1512,7 +1559,7 @@ inline std::vector<U64> emit_qwen4_sparse_attention_hd256(
           65535U,
           read_u32_env("OMLX_M5_Q4_S10_QSA_CHUNK_SPLIT_MIN_ENTRIES", 128U));
       const U64 g4_base_tgs = U64(num_g4_groups) * U64(kvh);
-      const U64 target_tgs = std::max<U64>(64ULL, 2ULL * U64(gpu_cores));
+      const U64 target_tgs = std::max<U64>(32ULL, 2ULL * U64(gpu_cores));
       if (t <= max_t && g4_base_tgs < target_tgs) {
         const U64 elem_bytes = (kv_mode == 0U) ? 4ULL : 2ULL;
         const U64 meta_unit = U64(t) * U64(qh) * 4ULL;

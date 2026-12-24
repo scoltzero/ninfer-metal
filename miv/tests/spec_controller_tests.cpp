@@ -1413,6 +1413,67 @@ void test_qwen4_35b_b8_k3_cap_and_rollback() {
   }
 }
 
+void test_multi_sku_spec_controller_tiering() {
+  struct SkuSpec {
+    std::uint32_t cores;
+    double bw;
+    std::uint32_t max_verify;
+    std::uint32_t b2_cap;
+    std::uint32_t b4_cap_high_t;
+  };
+  const std::array<SkuSpec, 4> skus{{
+      {80U, 1.0, 64U, 7U, 3U},
+      {64U, 0.9195, 64U, 7U, 3U},
+      {40U, 0.5117, 48U, 5U, 3U},
+      {20U, 0.2558, 32U, 3U, 0U},
+  }};
+  for (const auto &sku : skus) {
+    SpecControllerConfig cfg;
+    cfg.mode = SpecSearchMode::Auto;
+    cfg.max_draft_tokens = 7U;
+    cfg.max_slots = 8U;
+    cfg.hidden_size = 2048U;
+    cfg.num_layers = 40U;
+    cfg.full_attn_layers = 10U;
+    cfg.num_experts = 256U;
+    cfg.experts_per_token = 8U;
+    cfg.warmup_rounds = 4U;
+    cfg.max_batch_verify_tokens = sku.max_verify;
+    cfg.gpu_cores = sku.cores;
+    cfg.bandwidth_scale_vs_ultra = sku.bw;
+    cfg.is_qwen4_exp = true;
+    cfg.qsa_kv_budget = 2048U;
+    cfg.draft_is_dflash2 = true;
+    AdaptiveSpecController ctrl(cfg);
+
+    const std::array<SpecSlotQuery, 1> q1{{SpecSlotQuery{0U, 7U, 1024U, 0.0F}}};
+    const auto d1 = ctrl.select_batch_depths(q1);
+    require(d1[0].k == 7U, "dynamic_b1 warmup must stay K=7 across all SKUs");
+
+    const std::array<SpecSlotQuery, 2> q2{{
+        SpecSlotQuery{0U, 7U, 1024U, 0.0F},
+        SpecSlotQuery{1U, 7U, 1024U, 0.0F},
+    }};
+    const auto d2 = ctrl.select_batch_depths(q2);
+    require(d2[0].k == sku.b2_cap && d2[1].k == sku.b2_cap,
+            "Qwen4 B=2 bounded cap mismatch for gpu_cores=" +
+                std::to_string(sku.cores));
+
+    if (sku.cores >= 28U) {
+      const std::array<SpecSlotQuery, 4> q4{{
+          SpecSlotQuery{0U, 7U, 4096U, 0.6F},
+          SpecSlotQuery{1U, 7U, 4096U, 0.6F},
+          SpecSlotQuery{2U, 7U, 4096U, 0.6F},
+          SpecSlotQuery{3U, 7U, 4096U, 0.6F},
+      }};
+      const auto d4 = ctrl.select_batch_depths(q4);
+      require(d4[0].k == sku.b4_cap_high_t && d4[3].k == sku.b4_cap_high_t,
+              "Qwen4 B=4 high-T bounded cap mismatch for gpu_cores=" +
+                  std::to_string(sku.cores));
+    }
+  }
+}
+
 } // namespace
 
 int main(int argc, char **argv) {
@@ -1426,6 +1487,7 @@ int main(int argc, char **argv) {
     test_qwen4_35b_stage5_b1_dynamic_k();
     test_qwen4_35b_stage2_narrow_vocab_prior();
     test_qwen4_35b_b8_k3_cap_and_rollback();
+    test_multi_sku_spec_controller_tiering();
     test_qwen38_flash_next_stage4_dflash2_controller();
     test_qwen38_27b_dense_dflash2_priors_and_curve();
     test_qwen38_27b_stage6_dynamic_k_7_11_15();

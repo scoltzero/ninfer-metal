@@ -6897,16 +6897,14 @@ void test_qsa_adaptive_m5_sku_gates() {
           "Explicit OMLX_M5_QSA_GQA12_ENABLE_BT=1 must enable BT");
   ::unsetenv("OMLX_M5_QSA_GQA12_ENABLE_BT");
 
-  for (const uint32_t ultra_cores : {64u, 80u}) {
-    require(qwen4_qsa_mma_target_tgs(ultra_cores, 4u, true, false) == 240u,
-            "Ultra t<=4 high_occ target_tgs must stay 240");
-    require(qwen4_qsa_mma_target_tgs(ultra_cores, 8u, true, false) == 320u,
-            "Ultra t>4 high_occ target_tgs must stay 320");
-    require(qwen4_qsa_mma_target_tgs(ultra_cores, 1u, true, true) == 80u,
-            "Ultra flash_t1_16sg target_tgs must stay 80");
-    require(qwen4_qsa_mma_target_tgs(ultra_cores, 4u, false, false) == 80u,
-            "Ultra baseline target_tgs must stay 80");
-  }
+  require(qwen4_qsa_mma_target_tgs(80u, 4u, true, false) == 240u,
+          "Ultra 80c t<=4 high_occ target_tgs must stay 240");
+  require(qwen4_qsa_mma_target_tgs(80u, 8u, true, false) == 320u,
+          "Ultra 80c t>4 high_occ target_tgs must stay 320");
+  require(qwen4_qsa_mma_target_tgs(80u, 1u, true, true) == 80u,
+          "Ultra 80c flash_t1_16sg target_tgs must stay 80");
+  require(qwen4_qsa_mma_target_tgs(80u, 4u, false, false) == 80u,
+          "Ultra 80c baseline target_tgs must stay 80");
 
   struct ExpectedSkuTgs {
     uint32_t cores;
@@ -6914,13 +6912,14 @@ void test_qsa_adaptive_m5_sku_gates() {
     uint32_t hi_t8;
     uint32_t base;
   };
-  constexpr std::array<ExpectedSkuTgs, 6> kScaledExpectations{{
+  constexpr std::array<ExpectedSkuTgs, 7> kScaledExpectations{{
       {8u, 24u, 32u, 16u},
       {10u, 30u, 40u, 16u},
       {16u, 48u, 64u, 16u},
       {20u, 60u, 80u, 20u},
       {32u, 96u, 128u, 32u},
       {40u, 120u, 160u, 40u},
+      {64u, 192u, 256u, 64u},
   }};
   for (const auto &exp : kScaledExpectations) {
     require(qwen4_qsa_mma_target_tgs(exp.cores, 4u, true, false) == exp.hi_t4,

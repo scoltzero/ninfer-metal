@@ -474,12 +474,8 @@ static U32 hc_all_select_grid_tgs(U32 configured_cores,
     return 0u;
   }
   const U32 phys = hc_all_physical_gpu_cores();
-  if (phys == 0u || max_blks == 0u)
-    return 0u;
-  U32 cap = std::min<U32>(phys, std::min<U32>(80u, max_blks));
-  if (configured_cores > 0u && configured_cores < 64u)
-    cap = std::min<U32>(cap, configured_cores);
-  return cap;
+  return detail::forward::hc_all_select_grid_tgs_for_cores(
+      phys, configured_cores, max_blks);
 }
 
 Ref ensure_hc_sync_buf() {
@@ -918,8 +914,11 @@ void hc_read(Encoder &e, const MaterializedWeightView &nw,
                      ? "omlx_m5_qwen4_hc_all_mivfp4_down_q8_up_tap_h2048_r256_nax_bm8_t256"
                      : "omlx_m5_qwen4_hc_all_mivfp4_down_q8_up_h2048_r256_nax_bm8_t256");
       const std::string q4_nax_hc_fn_r6 = std::string(q4_nax_hc_fn_base) + "_r6";
+      const U32 q4_r6_probe_tgs_bm8 =
+          hc_all_select_grid_tgs(silicon_tuning.gpu_cores, 80u);
       const bool use_q4_r6_hc_bm8 =
           detail::forward::q4_s10_r6_attn_opt_enabled() &&
+          detail::forward::hc_nax_r6_grid_eligible(q4_r6_probe_tgs_bm8) &&
           has_optional_kernel("affine_nax", q4_nax_hc_fn_r6);
       const std::string q4_nax_hc_fn =
           use_q4_r6_hc_bm8 ? q4_nax_hc_fn_r6 : std::string(q4_nax_hc_fn_base);
@@ -1109,8 +1108,11 @@ void hc_read(Encoder &e, const MaterializedWeightView &nw,
           down.has_fwht64() ? ensure_hc_normed_fwht_buf(w) : hc_normed;
       const char *bm16_fn = make_q4_wide_fn("bm16");
       const std::string bm16_r6_fn = std::string(bm16_fn) + "_r6";
+      const U32 q4_r6_probe_tgs_bm16 =
+          hc_all_select_grid_tgs(silicon_tuning.gpu_cores, 80u);
       const bool use_q4_r6_hc_bm16 =
           detail::forward::q4_s10_r6_attn_opt_enabled() &&
+          detail::forward::hc_nax_r6_grid_eligible(q4_r6_probe_tgs_bm16) &&
           has_optional_kernel("affine_nax", bm16_r6_fn);
       const std::string eff_bm16_fn =
           use_q4_r6_hc_bm16 ? bm16_r6_fn : std::string(bm16_fn);

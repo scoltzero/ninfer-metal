@@ -103,6 +103,38 @@ public:
     return (match_order < 16U) ? 0.55F : 0.75F;
   }
 
+  void configure_silicon(std::uint32_t gpu_cores,
+                         double bandwidth_scale_vs_ultra,
+                         double compute_scale_vs_ultra = 0.0) noexcept {
+    gpu_cores_ = std::max<std::uint32_t>(8U, gpu_cores);
+    bandwidth_scale_vs_ultra_ =
+        std::clamp(bandwidth_scale_vs_ultra, 0.10, 2.0);
+    compute_scale_vs_ultra_ =
+        (compute_scale_vs_ultra > 0.0)
+            ? std::clamp(compute_scale_vs_ultra, 0.08, 2.0)
+            : std::clamp(double(gpu_cores_) / 80.0, 0.08, 2.0);
+  }
+
+  [[nodiscard]] double scaled_step_cost_ms(
+      std::uint32_t w, std::uint32_t context_tokens) const noexcept {
+    const double base = step_cost_ms(w, context_tokens);
+    if (gpu_cores_ >= 72U &&
+        std::abs(bandwidth_scale_vs_ultra_ - 1.0) < 1e-6 &&
+        std::abs(compute_scale_vs_ultra_ - 1.0) < 1e-6) {
+      return base;
+    }
+    constexpr double kFixedMs = 1.20;
+    const double alpha_c = (w <= 4U) ? 0.18
+                           : (w <= 6U) ? 0.22
+                           : (w <= 8U) ? 0.26
+                           : (w <= 12U) ? 0.38
+                                        : 0.45;
+    return kFixedMs +
+           std::max(0.0, base - kFixedMs) *
+               ((1.0 - alpha_c) / bandwidth_scale_vs_ultra_ +
+                alpha_c / compute_scale_vs_ultra_);
+  }
+
   [[nodiscard]] static double step_cost_ms(std::uint32_t w,
                                            std::uint32_t context_tokens) noexcept {
     const bool sparse = (context_tokens > 2048U);
@@ -150,7 +182,8 @@ public:
     }
     for (std::size_t wi = 0; wi < 5U; ++wi) {
       if (kWidths[wi] <= eff_max) {
-        rates[wi] = st.ewma_al[wi] / step_cost_ms(kWidths[wi], context_tokens);
+        rates[wi] =
+            st.ewma_al[wi] / scaled_step_cost_ms(kWidths[wi], context_tokens);
       }
     }
     const double rate8 = (8U <= eff_max) ? rates[2] : 0.0;
@@ -490,6 +523,9 @@ private:
   CalibState greedy_{};
   CalibState sampled_{};
   std::uint32_t fixed_width_ = 0U;
+  std::uint32_t gpu_cores_ = 80U;
+  double bandwidth_scale_vs_ultra_ = 1.0;
+  double compute_scale_vs_ultra_ = 1.0;
 };
 
 } // namespace omlx::m5

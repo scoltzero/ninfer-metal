@@ -105,6 +105,7 @@ Json test_silicon_tuning(const MetalContext &ctx,
     const char *profile_id;
     double nominal_bw;
     double bw_scale;
+    double compute_scale;
     U32 split_kv_min_ctx;
     U32 split_kv_parts;
     U32 gdn_tb8;
@@ -117,14 +118,14 @@ Json test_silicon_tuning(const MetalContext &ctx,
     double ane_max_alpha;
   };
   const std::array<ExpectedSku, 8> expected_skus{{
-      {"80", 80U, "apple-m5-ultra-80gpu", 1200.0, 1.0, 2048U, 16U, 8U, 8U, 1U, 7U, 2048U, 0.10, 0.08, 0.30},
-      {"64", 64U, "apple-m5-ultra-64gpu", 1200.0, 1.0, 2048U, 12U, 8U, 8U, 1U, 7U, 2048U, 0.12, 0.10, 0.30},
-      {"40", 40U, "apple-m5-max-40gpu", 614.0, 0.5117, 2048U, 10U, 16U, 4U, 1U, 5U, 1024U, 0.10, 0.08, 0.30},
-      {"32", 32U, "apple-m5-max-32gpu", 460.0, 0.3833, 2048U, 8U, 16U, 4U, 1U, 5U, 1024U, 0.14, 0.11, 0.30},
-      {"20", 20U, "apple-m5-pro-20gpu", 307.0, 0.2558, 2048U, 5U, 32U, 2U, 4U, 4U, 1024U, 0.22, 0.16, 0.35},
-      {"16", 16U, "apple-m5-pro-16gpu", 307.0, 0.2558, 2048U, 4U, 32U, 2U, 4U, 4U, 1024U, 0.26, 0.20, 0.35},
-      {"10", 10U, "apple-m5-10gpu", 153.0, 0.1275, 4096U, 3U, 64U, 1U, 8U, 3U, 1024U, 0.28, 0.22, 0.35},
-      {"8", 8U, "apple-m5-8gpu", 153.0, 0.1275, 4096U, 2U, 64U, 1U, 8U, 3U, 1024U, 0.30, 0.24, 0.35},
+      {"80", 80U, "apple-m5-ultra-80gpu", 1200.0, 1.0, 1.0, 2048U, 16U, 8U, 8U, 1U, 7U, 2048U, 0.10, 0.08, 0.30},
+      {"64", 64U, "apple-m5-ultra-64gpu", 1200.0, 1.0, 0.80, 2048U, 12U, 8U, 8U, 1U, 7U, 2048U, 0.12, 0.10, 0.30},
+      {"40", 40U, "apple-m5-max-40gpu", 614.0, 0.5117, 0.50, 2048U, 10U, 16U, 4U, 1U, 7U, 1024U, 0.10, 0.08, 0.30},
+      {"32", 32U, "apple-m5-max-32gpu", 460.0, 0.3833, 0.40, 2048U, 8U, 16U, 4U, 1U, 7U, 1024U, 0.14, 0.11, 0.30},
+      {"20", 20U, "apple-m5-pro-20gpu", 307.0, 0.2558, 0.25, 2048U, 5U, 32U, 2U, 1U, 7U, 1024U, 0.22, 0.16, 0.35},
+      {"16", 16U, "apple-m5-pro-16gpu", 307.0, 0.2558, 0.20, 2048U, 4U, 32U, 2U, 1U, 7U, 1024U, 0.26, 0.20, 0.35},
+      {"10", 10U, "apple-m5-10gpu", 153.0, 0.1275, 0.125, 4096U, 3U, 64U, 1U, 8U, 3U, 1024U, 0.28, 0.22, 0.35},
+      {"8", 8U, "apple-m5-8gpu", 153.0, 0.1275, 0.10, 4096U, 2U, 64U, 1U, 8U, 3U, 1024U, 0.30, 0.24, 0.35},
   }};
   for (const auto &sku : expected_skus) {
     ScopedEnv env_cores("OMLX_M5_GPU_CORES", sku.cores_env);
@@ -133,6 +134,7 @@ Json test_silicon_tuning(const MetalContext &ctx,
                 cfg.profile_id == sku.profile_id &&
                 std::abs(cfg.nominal_bandwidth_gbs - sku.nominal_bw) < 1e-6 &&
                 std::abs(cfg.bandwidth_scale_vs_ultra - sku.bw_scale) < 1e-4 &&
+                std::abs(cfg.compute_scale_vs_ultra - sku.compute_scale) < 1e-4 &&
                 cfg.split_kv_min_context == sku.split_kv_min_ctx &&
                 cfg.split_kv_partitions == sku.split_kv_parts &&
                 cfg.gdn_tb8_min_tokens == sku.gdn_tb8 &&

@@ -265,9 +265,9 @@ bool concat4_bn16_t128_enabled(U32 gpu_cores) noexcept {
   if (detail::forward::env_flag_enabled("OMLX_M5_ENABLE_CONCAT4_T128")) {
     return true;
   }
-  // M5 Ultra (80c): barrier-free concat4_r4_t1 beats tg_x[128] t128_t1
-  // (+0.07..0.12 ms/tok); smaller GPUs (< 64c, e.g. M4 10c) win with BN=16.
-  return gpu_cores < 64U;
+  // M5 Ultra (80c/64c) & M5 Max (40c/32c): barrier-free concat4_r4_t1 beats
+  // tg_x[128] t128_t1; keep BN=16 for Pro/Base (< 32c) 2x x-reuse.
+  return gpu_cores < 32U;
 }
 
 // Dual-model Wave-80 T=1 QMV occupancy gates on >= 64-core Apple10:
@@ -8798,7 +8798,7 @@ public:
                                                           : Ref{},
         (is_qwen4_tree_verify_ && compiling_tree_verify_) ? sb.index_tree_k
                                                           : Ref{},
-        force_skip_select);
+        force_skip_select, silicon_tuning.gpu_cores);
   }
 
   bool has_optional_kernel(const std::string &lib, const std::string &fn) {
@@ -9042,7 +9042,7 @@ public:
                     has_optional_kernel("gdn_layer", s16_probe_fn))
                        ? 16U
                        : 8U)
-                : 4U;
+                : ((silicon_tuning.gpu_cores >= 32U) ? 8U : 4U);
         if (const char *env_s = std::getenv("OMLX_M5_GDN_T1_SLICES")) {
           const int v = std::atoi(env_s);
           if (v == 1 || v == 4 || v == 8 || (v == 16 && p4_or_f16)) {
@@ -9206,7 +9206,7 @@ public:
         gv == U32(c.linear_num_value_heads) * 128U &&
         conv == 2U * U32(c.linear_num_key_heads) * 128U + gv &&
         !detail::forward::env_flag_enabled("OMLX_M5_DISABLE_GDN_VERIFY_MEGA")) {
-      U32 slices = (t >= 9U || silicon_tuning.gpu_cores >= 64U) ? 8U : 4U;
+      U32 slices = (t >= 9U || silicon_tuning.gpu_cores >= 32U) ? 8U : 4U;
       if (q4_tree_mega) {
         slices = 8U;
       } else if (t <= 8U) {
@@ -12408,7 +12408,7 @@ public:
                        moe_nax_bm64_min_tokens(silicon_tuning.gpu_cores)) +
                    (moe9_t1_enabled() ? ".m9t3" : ".m9t0") +
                    (moe9_bt_enabled() ? ".m9b1" : ".m9b0") +
-                   (moe9_down_r2_enabled(1U, h, moe9_fused_physical_gpu_cores())
+                   (moe9_down_r2_enabled(1U, h, silicon_tuning.gpu_cores)
                         ? ".m9dr2"
                         : "") +
                    (config.is_qwen4_exp
@@ -14602,7 +14602,8 @@ public:
                 use_logical_qsa_pages ? qsa_setups[b_idx].qsa_table_ref : Ref{},
                 use_logical_qsa_pages ? sp.kv_page_scores_ : Ref{}, 64U, false,
                 allow_q4_shared_bt8, Ref{}, Ref{}, config.has_vision(),
-                &idx_delta_offs, true, packed_idx_k_tight, slot_shard_ptr);
+                &idx_delta_offs, true, packed_idx_k_tight, slot_shard_ptr,
+                Ref{}, Ref{}, false, silicon_tuning.gpu_cores);
             push_pos_patch(U32(b_idx), idx_off, 1U,
                            qsa_setups[b_idx].qsa_pos_kind);
             for (const U64 doff : idx_delta_offs) {
@@ -14920,9 +14921,9 @@ public:
                 const U32 max_fit =
                     U32(std::min<U64>({max_meta, max_out, 64ULL}));
                 const U32 total_target_tgs =
-                    (slot_env > 0U && slot_env <= 512U)
-                        ? ((silicon_tuning.gpu_cores >= 64U) ? 128U : 64U)
-                        : ((silicon_tuning.gpu_cores >= 64U) ? 160U : 128U);
+                    detail::forward::qwen4_qsa_split_fused_target_tgs(
+                        silicon_tuning.gpu_cores,
+                        slot_env > 0U && slot_env <= 512U);
                 const U32 slot_target_tgs = std::max<U32>(
                     16U, total_target_tgs / std::max<U32>(1U, U32(B)));
                 const U32 target_splits = std::max<U32>(
@@ -14979,7 +14980,8 @@ public:
               const U32 max_fit =
                   U32(std::min<U64>({max_meta, max_out, 64ULL}));
               const U32 total_target_tgs =
-                  std::max<U32>(64U, silicon_tuning.gpu_cores);
+                  detail::forward::qwen4_qsa_split_2pass_target_tgs(
+                      silicon_tuning.gpu_cores);
               const U32 slot_target_tgs = std::max<U32>(
                   16U, total_target_tgs / std::max<U32>(1U, U32(B)));
               const U32 target_splits =
@@ -15172,7 +15174,7 @@ public:
               !detail::forward::env_flag_enabled(
                   "OMLX_M5_DISABLE_GDN_VERIFY_MEGA");
           U32 t1_slices = (B >= 2U) ? 4U
-                                    : ((silicon_tuning.gpu_cores >= 64U) ? 8U
+                                    : ((silicon_tuning.gpu_cores >= 32U) ? 8U
                                                                          : 4U);
           if (const char *env_s = std::getenv("OMLX_M5_GDN_T1_SLICES")) {
             const int sv = std::atoi(env_s);
@@ -15180,7 +15182,7 @@ public:
               t1_slices = U32(sv);
           }
           U32 mega_slices = (B >= 2U) ? 4U
-                                      : ((silicon_tuning.gpu_cores >= 64U) ? 8U
+                                      : ((silicon_tuning.gpu_cores >= 32U) ? 8U
                                                                            : 4U);
           if (const char *env_s = std::getenv("OMLX_M5_GDN_VERIFY_SLICES")) {
             const int sv = std::atoi(env_s);

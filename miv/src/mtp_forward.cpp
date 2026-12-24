@@ -3384,7 +3384,9 @@ public:
           sp.get("idx_scores"), sp.get("idx_sel"),
           dynamic_rows ? std::optional<U32>{0} : std::nullopt, std::nullopt,
           sp.rope_yarn_enabled ? sp.rope_yarn_table_ref : Ref{}, Ref{},
-          q4_logical_table ? table_ref : Ref{});
+          q4_logical_table ? table_ref : Ref{}, Ref{}, 64U, false, false,
+          Ref{}, Ref{}, false, nullptr, true, false, nullptr, Ref{}, Ref{},
+          false, gpu_cores);
       if (!fuse_q4_qk_kv) {
         if (q4_planar_affine) {
           emit_paged_kv_append_affine4_g128(
@@ -5075,7 +5077,9 @@ public:
           direct(q4_weights.at("k_layernorm"), d), sp.get("idx_q"),
           sp.get("idx_scores"), sp.get("idx_sel"), std::nullopt, std::nullopt,
           m.use_yarn ? sp.rope_yarn_table_ref : Ref{}, Ref{},
-          m.q4_logical_table ? m.table_ref : Ref{});
+          m.q4_logical_table ? m.table_ref : Ref{}, Ref{}, 64U, false, false,
+          Ref{}, Ref{}, false, nullptr, true, false, nullptr, Ref{}, Ref{},
+          false, gpu_cores);
     }
 
     // Optional separate KV append if !fuse_q4_qk_kv (synthetic small head_dim).
@@ -5243,7 +5247,8 @@ public:
               meta_unit;
           const U64 max_out = sp.get("mtp_split_out").bytes / out_unit;
           const U32 max_fit = U32(std::min<U64>({max_meta, max_out, 64ULL}));
-          const U32 target_tgs = (gpu_cores >= 64U) ? 160U : 128U;
+          const U32 target_tgs =
+              qwen4_qsa_split_fused_target_tgs(gpu_cores, false);
           const U32 target_splits = std::max<U32>(
               1U, (target_tgs + fused_base_tgs - 1U) / fused_base_tgs);
           fused_splits =
@@ -5288,7 +5293,8 @@ public:
               meta_unit;
           const U64 max_out = sp.get("mtp_split_out").bytes / out_unit;
           const U32 max_fit = U32(std::min<U64>({max_meta, max_out, 64ULL}));
-          const U32 total_target_tgs = std::max<U32>(64U, gpu_cores);
+          const U32 total_target_tgs =
+              qwen4_qsa_split_2pass_target_tgs(gpu_cores);
           const U32 slot_target_tgs =
               std::max<U32>(16U, total_target_tgs / std::max<U32>(1U, B));
           const U32 target_splits =

@@ -3083,7 +3083,6 @@ inline bool emit_moe9_mivfp4_bt(
   // - rows == 1 on >= 64c: 160 TGs x 4 SGs = only 8 SGs/core; down_v2_r4
   //   (640 TGs x 2 SGs = 16 SGs/core at h=2560) wins by -0.316 ms, while at
   //   h <= 2048 down_v2_r2 launches 1,024 TGs x 2 SGs = 25.6 SGs/core on 80c!
-  const U32 phys_cores = moe9_fused_physical_gpu_cores();
   const U32 eff_cores = moe9_effective_gpu_cores();
   const bool use_down_r8 = []() {
     const char *env = std::getenv("OMLX_M5_MOE9_DOWN_R8");
@@ -3099,7 +3098,7 @@ inline bool emit_moe9_mivfp4_bt(
   const bool use_down_v3_bf16mid =
       !use_swiglu_v3 && !use_dedup && !use_down_r2 && !use_down_r8 &&
       moe9_v3_enabled() &&
-      (rows >= 2u || phys_cores < 64u || moe9_v3_t1_env_enabled()) &&
+      (rows >= 2u || eff_cores < 64u || moe9_v3_t1_env_enabled()) &&
       (f % 64u) == 0u && is_moe_mivfp4_pretiled_layout(dw.layout) &&
       dn_smode != 0u && mid_buf.buffer != nullptr &&
       (mid_buf.offset & 7ULL) == 0ULL;

@@ -796,7 +796,7 @@ public:
     // which pads M=7 -> M=8).
     // [MODEL:Qwen3.8-Flash-Next] Stage 4 WI4.2 B=1 DFlash2 dynamic K in {3, 4, 5, 7}.
     if (cfg_.mode == SpecSearchMode::Auto && !small_fixture && dynamic_b1 &&
-        cfg_.gpu_cores >= 64U && queries.size() == 1U) {
+        cfg_.gpu_cores >= 16U && queries.size() == 1U) {
       const auto &q = queries[0];
       const std::uint32_t limit =
           std::min<std::uint32_t>(q.max_k, std::uint32_t(kMaxDepth));
@@ -965,7 +965,7 @@ public:
     // [MODEL:Qwen3.8-27B] Stage 6 WI6.1b-dyn: B=1 dynamic draft depth
     // K in {7, 11, 15} (verify buckets M in {8, 12, 16}) when limit > 7.
     if (cfg_.mode == SpecSearchMode::Auto && !small_fixture &&
-        is_qwen38_27b_dense_dflash2_dyn() && cfg_.gpu_cores >= 64U &&
+        is_qwen38_27b_dense_dflash2_dyn() && cfg_.gpu_cores >= 16U &&
         queries.size() == 1U && queries[0].max_k > 7U) {
       const auto &q = queries[0];
       const std::uint32_t limit = std::min<std::uint32_t>(
@@ -1106,10 +1106,14 @@ public:
       }
     }
     const std::size_t qwen4_ultra_max_bounded_slots =
-        qwen4_35b_a3b ? 8U : 4U;
+        (cfg_.gpu_cores >= 64U)
+            ? (qwen4_35b_a3b ? 8U : 4U)
+            : ((cfg_.gpu_cores >= 28U)
+                   ? (qwen4_35b_a3b ? 4U : 2U)
+                   : 2U);
     const bool auto_qwen4_ultra_bounded =
         (cfg_.mode == SpecSearchMode::Auto && !small_fixture &&
-         (is_qwen4_35b || qwen38_flash_dflash2) && cfg_.gpu_cores >= 64u &&
+         (is_qwen4_35b || qwen38_flash_dflash2) && cfg_.gpu_cores >= 16U &&
          queries.size() <= qwen4_ultra_max_bounded_slots &&
          !qwen4_all_adversarial);
     if (cfg_.mode == SpecSearchMode::Off ||
@@ -1160,6 +1164,25 @@ public:
           const std::uint32_t b4_cap =
               (queries[i].temperature >= 0.50F) ? 3U : 4U;
           limit = std::min<std::uint32_t>({limit, share_cap, b4_cap});
+        } else if (auto_qwen4_ultra_bounded && qwen4_35b_a3b &&
+                   cfg_.gpu_cores < 64U && queries.size() >= 2U) {
+          // Tier BM=8 / BM=16 verify caps on M5 Max (32c/40c) and M5 Pro (16c/20c).
+          const std::uint32_t share_cap =
+              (cfg_.max_batch_verify_tokens > queries.size())
+                  ? std::uint32_t(
+                        (cfg_.max_batch_verify_tokens / queries.size()) - 1U)
+                  : 0U;
+          std::uint32_t tier_cap = 3U;
+          if (cfg_.gpu_cores >= 28U) {
+            if (queries.size() == 2U) {
+              tier_cap = 5U;
+            } else if (queries.size() == 3U) {
+              tier_cap = 4U;
+            } else {
+              tier_cap = (queries[i].temperature >= 0.50F) ? 3U : 4U;
+            }
+          }
+          limit = std::min<std::uint32_t>({limit, share_cap, tier_cap});
         } else if (auto_qwen4_ultra_bounded && qwen38_flash_dflash2 &&
                    queries.size() >= 2U) {
           // [MODEL:Qwen3.8-Flash-Next] Stage 4 empirical BM8/BM16 caps:

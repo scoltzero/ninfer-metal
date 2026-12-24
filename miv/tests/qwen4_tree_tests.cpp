@@ -219,6 +219,33 @@ void test_qwen4_verify_budget() {
   require(Qwen4VerifyBudget::suffix_prior_weight(false, 0.6F, 12U) > 0.0F &&
               Qwen4VerifyBudget::suffix_prior_weight(true, 0.0F, 12U) >= 0.6F,
           "High-order suffix prior weight must activate cleanly");
+
+  // Multi-SKU scaled_step_cost_ms: 80c bit-exact; 64c steeper W=16/W=8 ratio; reset preserves silicon config.
+  Qwen4VerifyBudget b80, b64, b40, b20;
+  b80.configure_silicon(80U, 1.0, 1.0);
+  b64.configure_silicon(64U, 890.0 / 967.9, 0.80);
+  b40.configure_silicon(40U, 0.5117, 0.50);
+  b20.configure_silicon(20U, 0.2558, 0.25);
+  for (const std::uint32_t w : Qwen4VerifyBudget::kWidths) {
+    const double c80 = b80.scaled_step_cost_ms(w, 8192U);
+    const double c64 = b64.scaled_step_cost_ms(w, 8192U);
+    const double c40 = b40.scaled_step_cost_ms(w, 8192U);
+    const double c20 = b20.scaled_step_cost_ms(w, 8192U);
+    require(c80 == Qwen4VerifyBudget::step_cost_ms(w, 8192U),
+            "80c scaled_step_cost_ms must be bit-identical to static table");
+    require(c20 > c40 && c40 > c64 && c64 > c80,
+            "scaled_step_cost_ms must increase monotonically down the SKU ladder");
+  }
+  const double r80 = b80.scaled_step_cost_ms(16U, 8192U) /
+                     b80.scaled_step_cost_ms(8U, 8192U);
+  const double r64 = b64.scaled_step_cost_ms(16U, 8192U) /
+                     b64.scaled_step_cost_ms(8U, 8192U);
+  require(r64 > r80,
+          "64c W=16/W=8 cost slope must be steeper than 80c");
+  const double c64_before_reset = b64.scaled_step_cost_ms(12U, 8192U);
+  b64.reset();
+  require(b64.scaled_step_cost_ms(12U, 8192U) == c64_before_reset,
+          "Qwen4VerifyBudget::reset() must preserve silicon configuration");
   std::cout << "[PASS] test_qwen4_verify_budget\n";
 }
 
