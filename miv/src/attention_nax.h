@@ -540,22 +540,25 @@ struct Affine4SplitScratchLayout {
 };
 
 inline Affine4SplitScratchLayout affine4_split_scratch_layout(
-    U32 t, U32 qh, U32 kvh, U32 splits, U64 split_output_bytes) {
+    U32 t, U32 qh, U32 kvh, U32 splits, U64 split_output_bytes,
+    U32 hd = 256u) {
   Affine4SplitScratchLayout lo{};
-  if (t == 0u || kvh == 0u || (qh % kvh) != 0u || splits == 0u) {
+  if (t == 0u || kvh == 0u || (qh % kvh) != 0u || splits == 0u ||
+      (hd != 256u && hd != 128u)) {
     return lo;
   }
   const U32 repeat = qh / kvh;
   const U32 n_rblks = (t * repeat + 15u) / 16u;
   const U32 r_stride = n_rblks * 16u;
+  const U64 groups = U64(hd) / 128ull;
   const auto align256 = [](U64 x) { return (x + 255ull) & ~255ull; };
   lo.n_rblks = n_rblks;
   lo.r_stride = r_stride;
-  lo.partial_half_bytes = U64(t) * qh * splits * 256ull * 2ull;
+  lo.partial_half_bytes = U64(t) * qh * splits * U64(hd) * 2ull;
   lo.q_half_offset = align256(lo.partial_half_bytes);
-  lo.q_half_bytes = U64(kvh) * 2ull * r_stride * 128ull * 2ull;
+  lo.q_half_bytes = U64(kvh) * groups * r_stride * 128ull * 2ull;
   lo.q_sum_offset = align256(lo.q_half_offset + lo.q_half_bytes);
-  lo.q_sum_bytes = U64(kvh) * 2ull * r_stride * 4ull;
+  lo.q_sum_bytes = U64(kvh) * groups * r_stride * 4ull;
   lo.fits = (lo.q_sum_offset + lo.q_sum_bytes <= split_output_bytes);
   return lo;
 }

@@ -8251,7 +8251,19 @@ inline bfloat4 affine_zram_q4_unpack4(uint w16) {
                         float((w16 >> 12u) & 0xFu)));
 }
 
-template <uint SK>
+// [MODEL:Muse-Glimmer-1.5-30B] Fused lm_head output multiplier + tanh softcap params.
+struct AffineNaxSoftcapParams {
+  uint n;
+  uint k;
+  uint mp;
+  uint rows;
+  uint padded_n;
+  uint split_k;
+  float output_multiplier;
+  float softcap;
+};
+
+template <uint SK, bool Softcap = false>
 inline void affine_nax_q4_zram_bm8_n32_core_ex(
     device const bfloat *x,
     device const uchar *codes,
@@ -8267,7 +8279,9 @@ inline void affine_nax_q4_zram_bm8_n32_core_ex(
     threadgroup float *parts,
     uint lane,
     uint sg,
-    uint3 tg) {
+    uint3 tg,
+    float output_multiplier = 1.0f,
+    float softcap = 0.0f) {
   constexpr uint kBK = 64u;
   const uint rb = tg.y * 8u;
   const uint src_n0 = src_tile * 32u;
@@ -8387,7 +8401,15 @@ inline void affine_nax_q4_zram_bm8_n32_core_ex(
   if (sg == 0u && has_r0) {
     auto store4 = [&](uint col_off, float4 vals) {
       const uint col = out_n0 + col_off + fn;
-      const bfloat4 out_b = bfloat4(vals);
+      float4 fv = vals;
+      if constexpr (Softcap) {
+        // 0-ULP bit-exact with unfused linear -> bfloat -> omlx_m5_logit_scale_softcap_inplace
+        fv = float4(bfloat4(fv)) * output_multiplier;
+        if (softcap > 0.0f) {
+          fv = softcap * precise::tanh(fv / softcap);
+        }
+      }
+      const bfloat4 out_b = bfloat4(fv);
       if (((out_n & 3u) == 0u) && col + 3u < out_n) {
         *reinterpret_cast<device bfloat4 *>(y + ulong(row0) * out_n + col) = out_b;
       } else {
@@ -8462,7 +8484,67 @@ OMLX_M5_AFFINE_Q4_ZRAM_BM8_N32_TWOSPAN(omlx_m5_affine_nax_q4_zram_bm8_n32_sk2_tw
 OMLX_M5_AFFINE_Q4_ZRAM_BM8_N32_TWOSPAN(omlx_m5_affine_nax_q4_zram_bm8_n32_sk4_twospan, 4u, 768u)
 #undef OMLX_M5_AFFINE_Q4_ZRAM_BM8_N32_TWOSPAN
 
-template <uint SK>
+struct AffineNaxTwoSpanSoftcapParams {
+  uint active_n;
+  uint k;
+  uint rows_padded;
+  uint rows;
+  uint sb_stride_n;
+  uint sk;
+  uint prefix_tiles;
+  uint tail_start_tile;
+  uint full_n;
+  float output_multiplier;
+  float softcap;
+};
+
+#define OMLX_M5_AFFINE_Q4_ZRAM_BM8_N32_SOFTCAP(NAME, SK, BUF_FLOATS)           \
+  [[max_total_threads_per_threadgroup((SK) * 32u)]]                             \
+  kernel void NAME(                                                             \
+      device const bfloat *x [[buffer(0)]],                                     \
+      device const uchar *codes [[buffer(1)]],                                  \
+      device const uint *sb_buf [[buffer(2)]],                                  \
+      device bfloat *y [[buffer(3)]],                                           \
+      constant AffineNaxSoftcapParams &p [[buffer(4)]],                         \
+      uint lane [[thread_index_in_simdgroup]],                                  \
+      uint sg [[simdgroup_index_in_threadgroup]],                               \
+      uint3 tg [[threadgroup_position_in_grid]]) {                              \
+    threadgroup float parts[BUF_FLOATS];                                        \
+    affine_nax_q4_zram_bm8_n32_core_ex<SK, true>(                               \
+        x, codes, sb_buf, y, p.k, p.rows, p.padded_n, p.n, p.n,                 \
+        tg.x, tg.x * 32u, parts, lane, sg, tg,                                  \
+        p.output_multiplier, p.softcap);                                        \
+  }
+
+#define OMLX_M5_AFFINE_Q4_ZRAM_BM8_N32_TWOSPAN_SOFTCAP(NAME, SK, BUF_FLOATS)   \
+  [[max_total_threads_per_threadgroup((SK) * 32u)]]                             \
+  kernel void NAME(                                                             \
+      device const bfloat *x [[buffer(0)]],                                     \
+      device const uchar *codes [[buffer(1)]],                                  \
+      device const uint *sb_buf [[buffer(2)]],                                  \
+      device bfloat *y [[buffer(3)]],                                           \
+      constant AffineNaxTwoSpanSoftcapParams &p [[buffer(4)]],                  \
+      uint lane [[thread_index_in_simdgroup]],                                  \
+      uint sg [[simdgroup_index_in_threadgroup]],                               \
+      uint3 tg [[threadgroup_position_in_grid]]) {                              \
+    threadgroup float parts[BUF_FLOATS];                                        \
+    const uint src_tile = (tg.x < p.prefix_tiles)                               \
+                              ? tg.x                                            \
+                              : (p.tail_start_tile + (tg.x - p.prefix_tiles));  \
+    affine_nax_q4_zram_bm8_n32_core_ex<SK, true>(                               \
+        x, codes, sb_buf, y, p.k, p.rows, p.sb_stride_n, p.active_n, p.full_n,  \
+        src_tile, tg.x * 32u, parts, lane, sg, tg,                              \
+        p.output_multiplier, p.softcap);                                        \
+  }
+
+OMLX_M5_AFFINE_Q4_ZRAM_BM8_N32_SOFTCAP(omlx_m5_affine_nax_q4_zram_bm8_n32_sk2_softcap, 2u, 256u)
+OMLX_M5_AFFINE_Q4_ZRAM_BM8_N32_SOFTCAP(omlx_m5_affine_nax_q4_zram_bm8_n32_sk4_softcap, 4u, 768u)
+OMLX_M5_AFFINE_Q4_ZRAM_BM8_N32_TWOSPAN_SOFTCAP(omlx_m5_affine_nax_q4_zram_bm8_n32_sk2_twospan_softcap, 2u, 256u)
+OMLX_M5_AFFINE_Q4_ZRAM_BM8_N32_TWOSPAN_SOFTCAP(omlx_m5_affine_nax_q4_zram_bm8_n32_sk4_twospan_softcap, 4u, 768u)
+#undef OMLX_M5_AFFINE_Q4_ZRAM_BM8_N32_TWOSPAN_SOFTCAP
+#undef OMLX_M5_AFFINE_Q4_ZRAM_BM8_N32_SOFTCAP
+
+template <uint SK, bool Softcap = false>
 inline void affine_nax_q4_zram_bm16_n32_core_ex(
     device const bfloat *x,
     device const uchar *codes,
@@ -8478,7 +8560,9 @@ inline void affine_nax_q4_zram_bm16_n32_core_ex(
     threadgroup float *parts,
     uint lane,
     uint sg,
-    uint3 tg) {
+    uint3 tg,
+    float output_multiplier = 1.0f,
+    float softcap = 0.0f) {
   constexpr uint kBK = 64u;
   const uint rb = tg.y * 16u;
   const uint src_n0 = src_tile * 32u;
@@ -8612,7 +8696,15 @@ inline void affine_nax_q4_zram_bm16_n32_core_ex(
   if (sg == 0u) {
     auto store4 = [&](uint row, uint col_off, float v0, float v1, float v2, float v3) {
       const uint col = out_n0 + col_off + fn;
-      const bfloat4 out_b = bfloat4(float4(v0, v1, v2, v3));
+      float4 fv = float4(v0, v1, v2, v3);
+      if constexpr (Softcap) {
+        // 0-ULP bit-exact with unfused linear -> bfloat -> omlx_m5_logit_scale_softcap_inplace
+        fv = float4(bfloat4(fv)) * output_multiplier;
+        if (softcap > 0.0f) {
+          fv = softcap * precise::tanh(fv / softcap);
+        }
+      }
+      const bfloat4 out_b = bfloat4(fv);
       if (((out_n & 3u) == 0u) && col + 3u < out_n) {
         *reinterpret_cast<device bfloat4 *>(y + ulong(row) * out_n + col) = out_b;
       } else {
@@ -8693,6 +8785,52 @@ OMLX_M5_AFFINE_Q4_ZRAM_BM16_N32_TWOSPAN(omlx_m5_affine_nax_q4_zram_bm16_n32_sk2_
 OMLX_M5_AFFINE_Q4_ZRAM_BM16_N32_TWOSPAN(omlx_m5_affine_nax_q4_zram_bm16_n32_sk4_twospan, 4u, 1536u)
 #undef OMLX_M5_AFFINE_Q4_ZRAM_BM16_N32_TWOSPAN
 #undef OMLX_M5_AFFINE_Q4_ZRAM_BM16_N32
+
+#define OMLX_M5_AFFINE_Q4_ZRAM_BM16_N32_SOFTCAP(NAME, SK, BUF_FLOATS)          \
+  [[max_total_threads_per_threadgroup((SK) * 32u)]]                             \
+  kernel void NAME(                                                             \
+      device const bfloat *x [[buffer(0)]],                                     \
+      device const uchar *codes [[buffer(1)]],                                  \
+      device const uint *sb_buf [[buffer(2)]],                                  \
+      device bfloat *y [[buffer(3)]],                                           \
+      constant AffineNaxSoftcapParams &p [[buffer(4)]],                         \
+      uint lane [[thread_index_in_simdgroup]],                                  \
+      uint sg [[simdgroup_index_in_threadgroup]],                               \
+      uint3 tg [[threadgroup_position_in_grid]]) {                              \
+    threadgroup float parts[BUF_FLOATS];                                        \
+    affine_nax_q4_zram_bm16_n32_core_ex<SK, true>(                              \
+        x, codes, sb_buf, y, p.k, p.rows, p.padded_n, p.n, p.n,                 \
+        tg.x, tg.x * 32u, parts, lane, sg, tg,                                  \
+        p.output_multiplier, p.softcap);                                        \
+  }
+
+#define OMLX_M5_AFFINE_Q4_ZRAM_BM16_N32_TWOSPAN_SOFTCAP(NAME, SK, BUF_FLOATS)  \
+  [[max_total_threads_per_threadgroup((SK) * 32u)]]                             \
+  kernel void NAME(                                                             \
+      device const bfloat *x [[buffer(0)]],                                     \
+      device const uchar *codes [[buffer(1)]],                                  \
+      device const uint *sb_buf [[buffer(2)]],                                  \
+      device bfloat *y [[buffer(3)]],                                           \
+      constant AffineNaxTwoSpanSoftcapParams &p [[buffer(4)]],                  \
+      uint lane [[thread_index_in_simdgroup]],                                  \
+      uint sg [[simdgroup_index_in_threadgroup]],                               \
+      uint3 tg [[threadgroup_position_in_grid]]) {                              \
+    threadgroup float parts[BUF_FLOATS];                                        \
+    const uint src_tile = (tg.x < p.prefix_tiles)                               \
+                              ? tg.x                                            \
+                              : (p.tail_start_tile + (tg.x - p.prefix_tiles));  \
+    affine_nax_q4_zram_bm16_n32_core_ex<SK, true>(                              \
+        x, codes, sb_buf, y, p.k, p.rows, p.sb_stride_n, p.active_n, p.full_n,  \
+        src_tile, tg.x * 32u, parts, lane, sg, tg,                              \
+        p.output_multiplier, p.softcap);                                        \
+  }
+
+OMLX_M5_AFFINE_Q4_ZRAM_BM16_N32_SOFTCAP(omlx_m5_affine_nax_q4_zram_bm16_n32_sk2_softcap, 2u, 512u)
+OMLX_M5_AFFINE_Q4_ZRAM_BM16_N32_SOFTCAP(omlx_m5_affine_nax_q4_zram_bm16_n32_sk4_softcap, 4u, 1536u)
+OMLX_M5_AFFINE_Q4_ZRAM_BM16_N32_TWOSPAN_SOFTCAP(omlx_m5_affine_nax_q4_zram_bm16_n32_sk2_twospan_softcap, 2u, 512u)
+OMLX_M5_AFFINE_Q4_ZRAM_BM16_N32_TWOSPAN_SOFTCAP(omlx_m5_affine_nax_q4_zram_bm16_n32_sk4_twospan_softcap, 4u, 1536u)
+#undef OMLX_M5_AFFINE_Q4_ZRAM_BM16_N32_TWOSPAN_SOFTCAP
+#undef OMLX_M5_AFFINE_Q4_ZRAM_BM16_N32_SOFTCAP
 
 #define OMLX_M5_AFFINE_Q8_ZRAM_SWIGLU_BM8(NAME, SK, BUF_FLOATS)                 \
   [[max_total_threads_per_threadgroup((SK) * 32u)]]                             \

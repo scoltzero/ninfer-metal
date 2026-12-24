@@ -1,5 +1,6 @@
 #include <metal_simdgroup>
 #include <metal_stdlib>
+#include "fwht64.h"
 
 using namespace metal;
 
@@ -639,6 +640,346 @@ omlx_m5_rmsnorm_a16_init_zero_m16(device const bfloat *input [[buffer(0)]],
          column += threads) {
       out_row[column] = bfloat(float(in_row[column]) * inv *
                                  (float(weight[column]) + params.weight_offset));
+    }
+  }
+}
+
+// [MODEL:Muse-Glimmer-1.5-30B] Weightless FP32 RMSNorm applied in-place after
+// embedding lookup (raw embed_tokens.weight stays un-normed for DFlash2).
+[[max_total_threads_per_threadgroup(256)]]
+kernel void
+omlx_m5_embed_rmsnorm_inplace(device bfloat *io [[buffer(0)]],
+                              constant RmsNormProjectionParams &params
+                              [[buffer(1)]],
+                              uint thread_index [[thread_index_in_threadgroup]],
+                              uint lane [[thread_index_in_simdgroup]],
+                              uint simdgroup [[simdgroup_index_in_threadgroup]],
+                              uint3 tg_position [[threadgroup_position_in_grid]]) {
+  constexpr uint threads = 256;
+  constexpr uint simdgroups = 8;
+  threadgroup float simd_sums[simdgroups];
+  const uint token = tg_position.y;
+  if (token >= params.tokens)
+    return;
+  device bfloat *row = io + ulong(token) * params.input_features;
+  float square_sum = 0.0f;
+  if ((params.input_features & 3u) == 0u) {
+    const uint vecs = params.input_features >> 2u;
+    device bfloat4 *rv = reinterpret_cast<device bfloat4 *>(row);
+    for (uint v = thread_index; v < vecs; v += threads) {
+      const float4 fv = float4(rv[v]);
+      square_sum = fma(fv.x, fv.x,
+                       fma(fv.y, fv.y, fma(fv.z, fv.z, fma(fv.w, fv.w, square_sum))));
+    }
+  } else {
+    for (uint column = thread_index; column < params.input_features;
+         column += threads) {
+      const float value = float(row[column]);
+      square_sum = fma(value, value, square_sum);
+    }
+  }
+  square_sum = simd_sum(square_sum);
+  if (lane == 0u) {
+    simd_sums[simdgroup] = square_sum;
+  }
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  float total = 0.0f;
+#pragma clang loop unroll(full)
+  for (uint s = 0u; s < simdgroups; ++s) {
+    total += simd_sums[s];
+  }
+  const float inv =
+      rsqrt(total / float(params.input_features) + params.epsilon);
+  if ((params.input_features & 3u) == 0u) {
+    const uint vecs = params.input_features >> 2u;
+    device bfloat4 *rv = reinterpret_cast<device bfloat4 *>(row);
+    for (uint v = thread_index; v < vecs; v += threads) {
+      rv[v] = bfloat4(float4(rv[v]) * inv);
+    }
+  } else {
+    for (uint column = thread_index; column < params.input_features;
+         column += threads) {
+      row[column] = bfloat(float(row[column]) * inv);
+    }
+  }
+}
+
+// [MODEL:Muse-Glimmer-1.5-30B] Sandwich post-norm + residual add:
+// residual_io = residual_io + RMSNorm(input, weight + weight_offset, epsilon).
+[[max_total_threads_per_threadgroup(256)]]
+kernel void
+omlx_m5_rmsnorm_add_a16(device const bfloat *input [[buffer(0)]],
+                        device const bfloat *weight [[buffer(1)]],
+                        device bfloat *residual_io [[buffer(2)]],
+                        constant RmsNormProjectionParams &params [[buffer(3)]],
+                        uint thread_index [[thread_index_in_threadgroup]],
+                        uint lane [[thread_index_in_simdgroup]],
+                        uint simdgroup [[simdgroup_index_in_threadgroup]],
+                        uint3 tg_position [[threadgroup_position_in_grid]]) {
+  constexpr uint threads = 256;
+  constexpr uint simdgroups = 8;
+  threadgroup float simd_sums[simdgroups];
+  const uint token = tg_position.y;
+  if (token >= params.tokens)
+    return;
+  const ulong row_base = ulong(token) * params.input_features;
+  device const bfloat *in_row = input + row_base;
+  device bfloat *res_row = residual_io + row_base;
+  float square_sum = 0.0f;
+  if ((params.input_features & 3u) == 0u) {
+    const uint vecs = params.input_features >> 2u;
+    device const bfloat4 *in_v = reinterpret_cast<device const bfloat4 *>(in_row);
+    for (uint v = thread_index; v < vecs; v += threads) {
+      const float4 fv = float4(in_v[v]);
+      square_sum = fma(fv.x, fv.x,
+                       fma(fv.y, fv.y, fma(fv.z, fv.z, fma(fv.w, fv.w, square_sum))));
+    }
+  } else {
+    for (uint column = thread_index; column < params.input_features;
+         column += threads) {
+      const float value = float(in_row[column]);
+      square_sum = fma(value, value, square_sum);
+    }
+  }
+  square_sum = simd_sum(square_sum);
+  if (lane == 0u) {
+    simd_sums[simdgroup] = square_sum;
+  }
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  float total = 0.0f;
+#pragma clang loop unroll(full)
+  for (uint s = 0u; s < simdgroups; ++s) {
+    total += simd_sums[s];
+  }
+  const float inv =
+      rsqrt(total / float(params.input_features) + params.epsilon);
+  if ((params.input_features & 3u) == 0u) {
+    const uint vecs = params.input_features >> 2u;
+    const float4 off4 = float4(params.weight_offset);
+    device const bfloat4 *in_v = reinterpret_cast<device const bfloat4 *>(in_row);
+    device const bfloat4 *w_v = reinterpret_cast<device const bfloat4 *>(weight);
+    device bfloat4 *res_v = reinterpret_cast<device bfloat4 *>(res_row);
+    for (uint v = thread_index; v < vecs; v += threads) {
+      const float4 normed = float4(in_v[v]) * inv * (float4(w_v[v]) + off4);
+      res_v[v] = bfloat4(float4(res_v[v]) + normed);
+    }
+  } else {
+    for (uint column = thread_index; column < params.input_features;
+         column += threads) {
+      const float normed = float(in_row[column]) * inv *
+                           (float(weight[column]) + params.weight_offset);
+      res_row[column] = bfloat(float(res_row[column]) + normed);
+    }
+  }
+}
+
+// [MODEL:Muse-Glimmer-1.5-30B] Fused RMSNorm + FWHT-64 (0-ULP bit-exact with
+// omlx_m5_rmsnorm_a16 -> bfloat -> omlx_m5_fwht64_bf16), 256 threads, 32 B SRAM.
+[[max_total_threads_per_threadgroup(256)]]
+kernel void
+omlx_m5_rmsnorm_fwht64_a16(device const bfloat *input [[buffer(0)]],
+                           device const bfloat *weight [[buffer(1)]],
+                           device bfloat *output [[buffer(2)]],
+                           constant RmsNormProjectionParams &params [[buffer(3)]],
+                           uint thread_index [[thread_index_in_threadgroup]],
+                           uint lane [[thread_index_in_simdgroup]],
+                           uint simdgroup [[simdgroup_index_in_threadgroup]],
+                           uint3 tg_position [[threadgroup_position_in_grid]]) {
+  constexpr uint threads = 256;
+  constexpr uint simdgroups = 8;
+  threadgroup float simd_sums[simdgroups];
+  const uint token = tg_position.y;
+  if (token >= params.tokens)
+    return;
+  const uint h = params.input_features;
+  const ulong row_base = ulong(token) * h;
+  device const bfloat *in_row = input + row_base;
+  device bfloat *out_row = output + row_base;
+  float square_sum = 0.0f;
+  if ((h & 3u) == 0u) {
+    const uint vecs = h >> 2u;
+    device const bfloat4 *in_v = reinterpret_cast<device const bfloat4 *>(in_row);
+    for (uint v = thread_index; v < vecs; v += threads) {
+      const float4 fv = float4(in_v[v]);
+      square_sum = fma(fv.x, fv.x,
+                       fma(fv.y, fv.y, fma(fv.z, fv.z, fma(fv.w, fv.w, square_sum))));
+    }
+  } else {
+    for (uint column = thread_index; column < h; column += threads) {
+      const float value = float(in_row[column]);
+      square_sum = fma(value, value, square_sum);
+    }
+  }
+  square_sum = simd_sum(square_sum);
+  if (lane == 0u) {
+    simd_sums[simdgroup] = square_sum;
+  }
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  float total = 0.0f;
+#pragma clang loop unroll(full)
+  for (uint s = 0u; s < simdgroups; ++s) {
+    total += simd_sums[s];
+  }
+  const float inv = rsqrt(total / float(h) + params.epsilon);
+  if ((h & 63u) == 0u) {
+    const uint groups = h >> 6u;
+    const float off = params.weight_offset;
+    for (uint g = simdgroup; g < groups; g += simdgroups) {
+      const uint col = g * 64u + lane * 2u;
+      const bfloat2 x2 = *reinterpret_cast<device const bfloat2 *>(in_row + col);
+      const bfloat2 w2 = *reinterpret_cast<device const bfloat2 *>(weight + col);
+      float v0 = float(bfloat(float(x2.x) * inv * (float(w2.x) + off)));
+      float v1 = float(bfloat(float(x2.y) * inv * (float(w2.y) + off)));
+      omlx_m5_fwht64_sg32(v0, v1, lane);
+      *reinterpret_cast<device bfloat2 *>(out_row + col) =
+          bfloat2(bfloat(v0), bfloat(v1));
+    }
+  } else {
+    for (uint column = thread_index; column < h; column += threads) {
+      out_row[column] = bfloat(float(in_row[column]) * inv *
+                               (float(weight[column]) + params.weight_offset));
+    }
+  }
+}
+
+// [MODEL:Muse-Glimmer-1.5-30B] Single-dispatch Sandwich norm fusion:
+// residual_io += PostRMSNorm(delta); norm_out = OptionalFWHT64(PreRMSNorm(residual_io)).
+// Word 1 is `tokens` to match RmsNormProjectionParams dynamic patch convention.
+struct SandwichNormParams {
+  uint input_features; // word 0
+  uint tokens;         // word 1
+  float post_eps;      // word 2
+  float post_offset;   // word 3
+  float pre_eps;       // word 4
+  float pre_offset;    // word 5
+  uint apply_fwht64;   // word 6 (0 or 1)
+  uint reserved;       // word 7
+};
+
+[[max_total_threads_per_threadgroup(256)]]
+kernel void
+omlx_m5_sandwich_postnorm_add_prenorm_fwht64_a16(
+    device const bfloat *delta [[buffer(0)]],
+    device const bfloat *post_weight [[buffer(1)]],
+    device bfloat *residual_io [[buffer(2)]],
+    device const bfloat *pre_weight [[buffer(3)]],
+    device bfloat *norm_out [[buffer(4)]],
+    constant SandwichNormParams &params [[buffer(5)]],
+    uint thread_index [[thread_index_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]],
+    uint simdgroup [[simdgroup_index_in_threadgroup]],
+    uint3 tg_position [[threadgroup_position_in_grid]]) {
+  constexpr uint threads = 256;
+  constexpr uint simdgroups = 8;
+  threadgroup float simd_sums[simdgroups];
+  const uint token = tg_position.y;
+  if (token >= params.tokens)
+    return;
+  const uint h = params.input_features;
+  const ulong row_base = ulong(token) * h;
+  device const bfloat *d_row = delta + row_base;
+  device bfloat *res_row = residual_io + row_base;
+  device bfloat *out_row = norm_out + row_base;
+
+  // Pass 1: delta sum-of-squares for post-norm
+  float post_sq = 0.0f;
+  if ((h & 3u) == 0u) {
+    const uint vecs = h >> 2u;
+    device const bfloat4 *d_v = reinterpret_cast<device const bfloat4 *>(d_row);
+    for (uint v = thread_index; v < vecs; v += threads) {
+      const float4 fv = float4(d_v[v]);
+      post_sq = fma(fv.x, fv.x,
+                    fma(fv.y, fv.y, fma(fv.z, fv.z, fma(fv.w, fv.w, post_sq))));
+    }
+  } else {
+    for (uint column = thread_index; column < h; column += threads) {
+      const float value = float(d_row[column]);
+      post_sq = fma(value, value, post_sq);
+    }
+  }
+  post_sq = simd_sum(post_sq);
+  if (lane == 0u) {
+    simd_sums[simdgroup] = post_sq;
+  }
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  float post_total = 0.0f;
+#pragma clang loop unroll(full)
+  for (uint s = 0u; s < simdgroups; ++s) {
+    post_total += simd_sums[s];
+  }
+  const float post_inv = rsqrt(post_total / float(h) + params.post_eps);
+
+  // Pass 2: residual_io += post_norm(delta) and accumulate pre-norm sum-of-squares
+  float pre_sq = 0.0f;
+  if ((h & 3u) == 0u) {
+    const uint vecs = h >> 2u;
+    const float4 post_off4 = float4(params.post_offset);
+    device const bfloat4 *d_v = reinterpret_cast<device const bfloat4 *>(d_row);
+    device const bfloat4 *pw_v =
+        reinterpret_cast<device const bfloat4 *>(post_weight);
+    device bfloat4 *res_v = reinterpret_cast<device bfloat4 *>(res_row);
+    for (uint v = thread_index; v < vecs; v += threads) {
+      const float4 normed = float4(d_v[v]) * post_inv * (float4(pw_v[v]) + post_off4);
+      const bfloat4 updated = bfloat4(float4(res_v[v]) + normed);
+      res_v[v] = updated;
+      const float4 uf = float4(updated);
+      pre_sq = fma(uf.x, uf.x,
+                   fma(uf.y, uf.y, fma(uf.z, uf.z, fma(uf.w, uf.w, pre_sq))));
+    }
+  } else {
+    for (uint column = thread_index; column < h; column += threads) {
+      const float normed = float(d_row[column]) * post_inv *
+                           (float(post_weight[column]) + params.post_offset);
+      const bfloat updated = bfloat(float(res_row[column]) + normed);
+      res_row[column] = updated;
+      const float uf = float(updated);
+      pre_sq = fma(uf, uf, pre_sq);
+    }
+  }
+  pre_sq = simd_sum(pre_sq);
+  if (lane == 0u) {
+    simd_sums[simdgroup] = pre_sq;
+  }
+  // mem_device is required for L1 coherency because Pass 3 (apply_fwht64 != 0)
+  // reads residual_io with a different thread-to-element mapping than Pass 2.
+  threadgroup_barrier(mem_flags::mem_device | mem_flags::mem_threadgroup);
+  float pre_total = 0.0f;
+#pragma clang loop unroll(full)
+  for (uint s = 0u; s < simdgroups; ++s) {
+    pre_total += simd_sums[s];
+  }
+  const float pre_inv = rsqrt(pre_total / float(h) + params.pre_eps);
+
+  // Pass 3: L1-hot pre_norm(residual_io) + optional FWHT-64
+  if (params.apply_fwht64 != 0u && (h & 63u) == 0u) {
+    const uint groups = h >> 6u;
+    const float pre_off = params.pre_offset;
+    for (uint g = simdgroup; g < groups; g += simdgroups) {
+      const uint col = g * 64u + lane * 2u;
+      const bfloat2 x2 = *reinterpret_cast<device const bfloat2 *>(res_row + col);
+      const bfloat2 w2 =
+          *reinterpret_cast<device const bfloat2 *>(pre_weight + col);
+      float v0 = float(bfloat(float(x2.x) * pre_inv * (float(w2.x) + pre_off)));
+      float v1 = float(bfloat(float(x2.y) * pre_inv * (float(w2.y) + pre_off)));
+      omlx_m5_fwht64_sg32(v0, v1, lane);
+      *reinterpret_cast<device bfloat2 *>(out_row + col) =
+          bfloat2(bfloat(v0), bfloat(v1));
+    }
+  } else if ((h & 3u) == 0u) {
+    const uint vecs = h >> 2u;
+    const float4 pre_off4 = float4(params.pre_offset);
+    device const bfloat4 *res_v =
+        reinterpret_cast<device const bfloat4 *>(res_row);
+    device const bfloat4 *prew_v =
+        reinterpret_cast<device const bfloat4 *>(pre_weight);
+    device bfloat4 *out_v = reinterpret_cast<device bfloat4 *>(out_row);
+    for (uint v = thread_index; v < vecs; v += threads) {
+      out_v[v] = bfloat4(float4(res_v[v]) * pre_inv * (float4(prew_v[v]) + pre_off4));
+    }
+  } else {
+    for (uint column = thread_index; column < h; column += threads) {
+      out_row[column] = bfloat(float(res_row[column]) * pre_inv *
+                               (float(pre_weight[column]) + params.pre_offset));
     }
   }
 }

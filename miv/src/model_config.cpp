@@ -275,6 +275,34 @@ std::vector<std::int64_t> optional_i64_array_fallback(const Json &primary,
   return out;
 }
 
+std::vector<double> optional_double_array_fallback(const Json &primary,
+                                                   const Json &secondary,
+                                                   std::string_view key) {
+  const Json *found = find_nonnull_field(primary, secondary, key);
+  if (found == nullptr) {
+    return {};
+  }
+  if (!found->is_array()) {
+    throw std::runtime_error("invalid numeric array model config field: " +
+                             std::string(key));
+  }
+  std::vector<double> out;
+  out.reserve(found->size());
+  for (const auto &elem : *found) {
+    if (!elem.is_number()) {
+      throw std::runtime_error("invalid numeric element in model config array: " +
+                               std::string(key));
+    }
+    const double v = elem.get<double>();
+    if (!std::isfinite(v) || v < 0.0) {
+      throw std::runtime_error("numeric array element invalid: " +
+                               std::string(key));
+    }
+    out.push_back(v);
+  }
+  return out;
+}
+
 std::int32_t parse_eos_token_id_value(const Json &elem_or_val) {
   if (elem_or_val.is_null()) {
     return -1;
@@ -342,6 +370,29 @@ std::int32_t QwenModelConfig::mla_attention_layers() const {
       std::ranges::count(layer_types, LayerType::mla_attention));
 }
 
+std::size_t QwenModelConfig::sliding_attention_layers() const noexcept {
+  return static_cast<std::size_t>(std::ranges::count_if(
+      layer_sliding_windows, [](std::uint32_t w) { return w > 0U; }));
+}
+
+std::uint32_t
+QwenModelConfig::sliding_window_for_layer(std::size_t layer) const noexcept {
+  return layer < layer_sliding_windows.size() ? layer_sliding_windows[layer]
+                                              : 0U;
+}
+
+double
+QwenModelConfig::rope_theta_for_layer(std::size_t layer) const noexcept {
+  return layer < layer_rope_theta.size() ? layer_rope_theta[layer] : rope_theta;
+}
+
+// [MODEL:Muse-Glimmer-1.5-30B] Semantic + geometry gate (never bare shape).
+bool QwenModelConfig::is_muse_glimmer_15_30b() const noexcept {
+  return is_muse_glimmer && hidden_size == 6656 && num_hidden_layers == 52 &&
+         num_attention_heads == 32 && num_key_value_heads == 2 &&
+         head_dim == 128;
+}
+
 QwenModelConfig
 load_qwen_model_config(const std::filesystem::path &config_path) {
   std::ifstream input(config_path);
@@ -388,11 +439,18 @@ load_qwen_model_config(const std::filesystem::path &config_path) {
     };
     config.is_deepseek_v41 = is_dsv41_type(config.model_type) ||
                              is_dsv41_type(config.text_model_type);
+    // [MODEL:Muse-Glimmer-1.5-30B] Explicit model_type detection (never bare shape).
+    const auto is_muse_type = [](std::string_view mt) noexcept {
+      return mt == "muse_glimmer" || mt == "muse_glimmer_text";
+    };
+    config.is_muse_glimmer = !config.is_deepseek_v41 &&
+                             (is_muse_type(config.model_type) ||
+                              is_muse_type(config.text_model_type));
     const auto is_qwen4_type = [](std::string_view mt) noexcept {
       return mt == "qwen4_exp" || mt == "qwen4_exp_text" || mt == "qwen4" ||
              mt == "qwen4_text" || mt == "qwen4_moe" || mt == "qwen4_moe_text";
     };
-    config.is_qwen4_exp = !config.is_deepseek_v41 &&
+    config.is_qwen4_exp = !config.is_deepseek_v41 && !config.is_muse_glimmer &&
                           (is_qwen4_type(config.model_type) ||
                            is_qwen4_type(config.text_model_type) ||
                            config.hc_count > 1);
@@ -626,6 +684,10 @@ load_qwen_model_config(const std::filesystem::path &config_path) {
       config.head_dim = config.hidden_size / config.num_attention_heads;
     }
 
+    if (config.sliding_window == 0) {
+      config.sliding_window =
+          optional_i32_fallback(text, root, "sliding_window", 0);
+    }
     if (const Json *lt_field = find_nonnull_field(text, root, "layer_types");
         lt_field != nullptr) {
       if (!lt_field->is_array()) {
@@ -638,13 +700,23 @@ load_qwen_model_config(const std::filesystem::path &config_path) {
             "layer_types length does not match num_hidden_layers");
       }
       config.layer_types.reserve(layer_types.size());
-      for (const auto &layer_type : layer_types) {
+      config.layer_sliding_windows.assign(layer_types.size(), 0U);
+      for (std::size_t i = 0; i < layer_types.size(); ++i) {
+        const auto &layer_type = layer_types[i];
         if (layer_type == "linear_attention") {
           config.layer_types.push_back(LayerType::linear_attention);
         } else if (layer_type == "full_attention" ||
                    (config.is_qwen4_exp &&
                     layer_type == "qwen_sparse_attention")) {
           config.layer_types.push_back(LayerType::full_attention);
+        } else if (layer_type == "sliding_attention") {
+          // Map sliding_attention to full_attention so existing GQA paths
+          // stay unified; per-layer window length is tracked in layer_sliding_windows.
+          config.layer_types.push_back(LayerType::full_attention);
+          if (config.sliding_window > 0) {
+            config.layer_sliding_windows[i] =
+                static_cast<std::uint32_t>(config.sliding_window);
+          }
         } else if (layer_type == "mla_attention") {
           config.layer_types.push_back(LayerType::mla_attention);
           config.is_mla = true;
@@ -657,6 +729,8 @@ load_qwen_model_config(const std::filesystem::path &config_path) {
       config.layer_types.assign(
           static_cast<std::size_t>(config.num_hidden_layers),
           config.is_mla ? LayerType::mla_attention : LayerType::full_attention);
+      config.layer_sliding_windows.assign(
+          static_cast<std::size_t>(config.num_hidden_layers), 0U);
     }
 
     config.linear_num_key_heads =
@@ -768,6 +842,46 @@ load_qwen_model_config(const std::filesystem::path &config_path) {
     config.rope_interleaved =
         optional_bool_fallback(text, root, "rope_interleaved",
                                config.rope_interleaved);
+    config.layer_rope_theta =
+        optional_double_array_fallback(text, root, "layer_rope_theta");
+    if (!config.layer_rope_theta.empty() &&
+        config.layer_rope_theta.size() !=
+            static_cast<std::size_t>(config.num_hidden_layers)) {
+      throw std::runtime_error(
+          "layer_rope_theta length does not match num_hidden_layers");
+    }
+    config.post_norm_eps =
+        optional_double_fallback(text, root, "post_norm_eps",
+                                 config.rms_norm_eps);
+    config.qk_scale_factor =
+        optional_double_fallback(text, root, "qk_scale_factor", 1.0);
+    config.output_multiplier =
+        optional_double_fallback(text, root, "output_multiplier", 1.0);
+    config.final_logit_softcapping =
+        optional_double_fallback(text, root, "final_logit_softcapping", 0.0);
+    if (!std::isfinite(config.post_norm_eps) || !(config.post_norm_eps > 0.0) ||
+        !std::isfinite(config.qk_scale_factor) ||
+        !(config.qk_scale_factor > 0.0) ||
+        !std::isfinite(config.output_multiplier) ||
+        !std::isfinite(config.final_logit_softcapping) ||
+        config.final_logit_softcapping < 0.0) {
+      throw std::runtime_error("invalid Muse-Glimmer norm/scaling parameters");
+    }
+    // [MODEL:Muse-Glimmer-1.5-30B] Apply verified upstream semantic contract.
+    if (config.is_muse_glimmer) {
+      config.has_attn_output_gate = true;
+      config.has_separate_attn_gate = true;
+      config.has_qk_norm = false;
+      config.has_weightless_qk_norm = true;
+      config.has_embed_norm = true;
+      config.has_sandwich_norm = true;
+      config.layer_norm_offset = 1.0;
+      config.final_norm_offset = 0.0;
+      config.rope_interleaved = false;
+      config.partial_rotary_factor = 1.0;
+    } else {
+      config.post_norm_eps = config.rms_norm_eps;
+    }
     config.tie_word_embeddings =
         optional_bool_fallback(text, root, "tie_word_embeddings", false);
     if (const Json *gate_f =
@@ -792,7 +906,8 @@ load_qwen_model_config(const std::filesystem::path &config_path) {
       config.has_attn_output_gate = false;
     }
     config.has_qk_norm = optional_bool_fallback(
-        text, root, "has_qk_norm", !config.is_mla && !config.is_deepseek_v41);
+        text, root, "has_qk_norm",
+        !config.is_mla && !config.is_deepseek_v41 && !config.is_muse_glimmer);
     config.has_shared_expert_gate = optional_bool_fallback(
         text, root, "has_shared_expert_gate",
         !config.is_mla && !config.is_deepseek_v41);
@@ -1029,10 +1144,20 @@ void reconcile_qwen_config_with_artifact(QwenModelConfig &config,
       const std::uint64_t q_base =
           static_cast<std::uint64_t>(config.num_attention_heads) *
           static_cast<std::uint64_t>(config.head_dim);
+      const bool has_sep_gate =
+          find_text_suffix(attn_prefix + "gate_proj") != nullptr;
       if (q_obj->shape[0] == q_base) {
-        config.has_attn_output_gate = false;
+        // [MODEL:Muse-Glimmer-1.5-30B] Separate self_attn.gate_proj [q, h]
+        // keeps q_proj at q_base while enabling gated attention output.
+        if (has_sep_gate) {
+          config.has_attn_output_gate = true;
+          config.has_separate_attn_gate = true;
+        } else {
+          config.has_attn_output_gate = false;
+        }
       } else if (q_obj->shape[0] == 2ULL * q_base) {
         config.has_attn_output_gate = true;
+        config.has_separate_attn_gate = false;
       } else {
         throw std::invalid_argument(
             "unexpected self_attn.q_proj out_features=" +

@@ -9,6 +9,8 @@
 //      parallel merge (3.02 ms @ 32K s1024, 5.81 ms @ 64K s2048 — 4.04x!).
 //   3. Preserved FP32-output Apple10 NAX BF16 GEMM helpers for DFlash2.
 #include "common_math.h"
+#include "fwht64.h"
+#include "spec_tree_shared.h"
 #include <metal_simdgroup>
 #include <metal_stdlib>
 #include <MetalPerformancePrimitives/MetalPerformancePrimitives.h>
@@ -830,6 +832,27 @@ static inline void load_kv_tile_bf16_bk16(
         dst[0] = ushort4(0u);
         dst[1] = ushort4(0u);
       }
+    }
+  } else if constexpr (BD == 128u && N_THR == 256u) {
+    // [MODEL:Muse-Glimmer-1.5-30B] 256 threads x 8 bfloats (1 uint4) = 16 x 128 exact!
+    const uint r = flat_tid >> 4u;
+    const uint c8 = flat_tid & 15u;
+    const uint col4_base = c8 * 2u;
+    const uint phys4_base = col4_base ^ ((r & kXorMask) << 2u);
+    threadgroup ushort4 *dst = kv_tile + r * kRowV4 + phys4_base;
+    if (fast_kv) {
+      const uint4 w = *reinterpret_cast<device const uint4 *>(
+          tile_base + ulong(r) * kv_stride + c8 * 8u);
+      dst[0] = as_type<ushort4>(w.xy);
+      dst[1] = as_type<ushort4>(w.zw);
+    } else if (short(r) < valid_k) {
+      const uint4 w = *reinterpret_cast<device const uint4 *>(
+          tile_base + ulong(r) * kv_stride + c8 * 8u);
+      dst[0] = gqa_clean_bf4_u16(as_type<ushort4>(w.xy));
+      dst[1] = gqa_clean_bf4_u16(as_type<ushort4>(w.zw));
+    } else {
+      dst[0] = ushort4(0u);
+      dst[1] = ushort4(0u);
     }
   } else {
     // BD == 128u, N_THR == 128u: 128 threads x 16 bfloats (2 x uint4) = 16 x 128!
@@ -3474,4 +3497,1784 @@ kernel void omlx_m5_draft_attention_gqa4_t8_nax_split(
   threadgroup float xchg[2u * 2u * 8u * 32u]; // 4,096 B (2 pairs x 2 D-parts x 8 floats x 32 lanes)
   draft_attention_gqa_t8_nax_split_core<4u>(
       q, nk, nv, ck, cv, partial_out, partial_lse, p, xchg, lane, sg, tg);
+}
+
+// ============================================================================
+// [MODEL:Muse-Glimmer-1.5-30B] Stage 3 (WI3.1 & WI3.2):
+//   hd=128, GQA=16 Hybrid SWA-2048 + Global NoPE NAX Attention Suite
+//   1. BF16 2-SG R_BLK=16 BK=16 GridOrder=2 Split-KV Partial (1.0 KiB SRAM!)
+//   2. BF16/Affine4 4-SG Log2 Half Split-KV Merge (+ optional 2x FWHT-64!)
+//   3. BF16 GQA-Packed BK=16 WN=2 Flash-NAX Prefill (WM=2: 6 KiB, WM=4: 8 KiB)
+//      with LPT reverse m_blk, SWA block skip, and optional 2x FWHT-64 epilogue!
+// ============================================================================
+struct MusePagedAttentionParams {
+  uint query_heads;
+  uint key_value_heads;
+  uint head_dim;
+  uint tokens;
+  uint cache_start;
+  uint cache_capacity;
+  uint page_tokens;
+  uint page_count;
+  uint query_token_stride;
+  uint query_head_stride;
+  uint key_token_stride;
+  uint value_token_stride;
+  uint gate_token_stride;
+  uint gate_head_stride;
+  uint sliding_window;
+  uint flags; // bit0: use_positions_buf, bit1: apply_fwht64
+};
+
+struct MusePagedSplitAttentionParams {
+  uint query_heads;
+  uint key_value_heads;
+  uint head_dim;
+  uint tokens;
+  uint cache_start;
+  uint cache_capacity;
+  uint page_tokens;
+  uint page_count;
+  uint query_token_stride;
+  uint query_head_stride;
+  uint key_token_stride;
+  uint value_token_stride;
+  uint gate_token_stride;
+  uint gate_head_stride;
+  uint split_count;
+  uint split_tokens;
+  uint sliding_window;
+  uint flags; // bit0: use_positions_buf, bit1: apply_fwht64
+};
+
+// Launch (GridOrder=2): grid = {KVH * n_rblks * 64, splits, 1}, tptg = {64}
+template <bool TreeMode, bool DirectOut = false>
+FLASH_NAX_ALWAYS_INLINE void paged_attention_bf16_nax_split_partial_r16_hd128_impl(
+    device const bfloat *query,
+    device const bfloat *cache_key,
+    device const bfloat *cache_value,
+    device float *partial_max,
+    device float *partial_sum,
+    device half *partial_output_half,
+    device const uint *page_table,
+    device const uint *positions,
+    device const SpecTreeRow *tree_rows,
+    constant MusePagedSplitAttentionParams &p,
+    threadgroup flash_nax::FlashGqaXchgLaneBf16 *xchg,
+    ushort lane,
+    ushort sg,
+    uint3 tg,
+    uint3 tgs_per_grid,
+    device const bfloat *gate = nullptr,
+    device bfloat *direct_output = nullptr,
+    threadgroup float *tg_o = nullptr) {
+  constexpr uint BD = 128u;
+  constexpr uint BK = 16u;
+
+  if (p.key_value_heads == 0u || p.query_heads == 0u || p.tokens == 0u ||
+      p.page_tokens < BK) {
+    return;
+  }
+  const uint launch_rblks = tgs_per_grid.x / p.key_value_heads;
+  if (launch_rblks == 0u) {
+    return;
+  }
+  const uint kvh = tg.x / launch_rblks;
+  const uint rblk = tg.x - kvh * launch_rblks;
+  const uint split = DirectOut ? 0u : tg.y;
+  if ((!DirectOut && split >= p.split_count) || kvh >= p.key_value_heads) {
+    return;
+  }
+
+  const uint repeat = p.query_heads / p.key_value_heads;
+  if (repeat == 0u || repeat > 16u) {
+    return;
+  }
+  const uint total_active_rows = p.tokens * repeat;
+  const uint row_base = rblk * 16u;
+  if (row_base >= total_active_rows) {
+    return;
+  }
+  const uint active_rows = min(16u, total_active_rows - row_base);
+  const bool use_pos = (p.flags & 1u) != 0u;
+  const uint win = p.sliding_window;
+  const uint flat_tid = uint(sg) * 32u + uint(lane);
+
+  const uint first_tok = row_base / repeat;
+  const uint last_tok = (row_base + active_rows - 1u) / repeat;
+  uint min_q_pos = 0xffffffffu;
+  uint max_q_pos = 0u;
+  if (TreeMode) {
+    min_q_pos = p.cache_start;
+    max_q_pos = p.cache_start + p.tokens - 1u;
+  } else {
+    for (uint tk = first_tok; tk <= last_tok; ++tk) {
+      const uint pos = use_pos ? positions[tk] : (p.cache_start + tk);
+      min_q_pos = min(min_q_pos, pos);
+      max_q_pos = max(max_q_pos, pos);
+    }
+  }
+  const uint max_valid_kv = max_q_pos + 1u;
+  const uint kb_win_base =
+      (win > 0u && min_q_pos + 1u > win) ? ((min_q_pos + 1u - win) / BK) : 0u;
+  const uint kb_win_end = (max_valid_kv + BK - 1u) / BK;
+  const uint blocks_per_split =
+      DirectOut ? max(1u, kb_win_end - kb_win_base)
+                : max(1u, p.split_tokens / BK);
+  const uint kb_s =
+      DirectOut ? kb_win_base : (kb_win_base + split * blocks_per_split);
+  const uint kb_e =
+      DirectOut ? kb_win_end : min(kb_win_end, kb_s + blocks_per_split);
+
+  if (kb_s >= kb_e || max_valid_kv == 0u) {
+    if (!DirectOut && flat_tid < active_rows) {
+      const uint r_global = row_base + flat_tid;
+      const uint tok = r_global / repeat;
+      const uint qh = kvh * repeat + (r_global - tok * repeat);
+      const ulong rec =
+          (ulong(tok) * p.query_heads + qh) * p.split_count + split;
+      partial_max[rec] = flash_nax::kNegInf;
+      partial_sum[rec] = 0.0f;
+    } else if (DirectOut && flat_tid < active_rows) {
+      const uint r_global = row_base + flat_tid;
+      const uint tok = r_global / repeat;
+      const uint qh = kvh * repeat + (r_global - tok * repeat);
+      device bfloat *out_row =
+          direct_output + (ulong(tok) * p.query_heads + qh) * BD;
+      for (uint c = 0u; c < BD; ++c) {
+        out_row[c] = bfloat(0.0f);
+      }
+    }
+    return;
+  }
+
+  const uint kb_min_causal = min_q_pos / BK;
+  const uint kb_max_win_edge =
+      (win > 0u && (TreeMode ? (max_q_pos + 1u > win) : (max_q_pos + 1u > win)))
+          ? ((max_q_pos + 1u - win + BK - 1u) / BK)
+          : 0u;
+  const uint kv_stride_u32 = p.key_value_heads * BD;
+  const uint blocks_per_page = p.page_tokens / BK;
+  const uint d_offset = uint(sg) * 64u;
+  const bool warp_full_rows = (active_rows == 16u);
+
+  const short2 sc = flash_nax::Frag16x16::get_coord(lane);
+  const short sn = sc.x;
+  const uint r_local0 = uint(sc.y);
+  const uint r_local1 = uint(sc.y) + 8u;
+  const bool qv0 = (r_local0 < active_rows);
+  const bool qv1 = (r_local1 < active_rows);
+  const uint rg0 = row_base + r_local0;
+  const uint rg1 = row_base + r_local1;
+  const uint tok0 = qv0 ? (rg0 / repeat) : 0u;
+  const uint qh0 = kvh * repeat + (qv0 ? (rg0 - tok0 * repeat) : 0u);
+  const uint tok1 = qv1 ? (rg1 / repeat) : 0u;
+  const uint qh1 = kvh * repeat + (qv1 ? (rg1 - tok1 * repeat) : 0u);
+  const uint qpos0 =
+      TreeMode
+          ? (qv0 ? (p.cache_start + uint(tree_rows[tok0].depth)) : 0u)
+          : (qv0 ? (use_pos ? positions[tok0] : (p.cache_start + tok0)) : 0u);
+  const uint qpos1 =
+      TreeMode
+          ? (qv1 ? (p.cache_start + uint(tree_rows[tok1].depth)) : 0u)
+          : (qv1 ? (use_pos ? positions[tok1] : (p.cache_start + tok1)) : 0u);
+  const uint anc0 = (TreeMode && qv0) ? tree_rows[tok0].anc_mask : 0u;
+  const uint anc1 = (TreeMode && qv1) ? tree_rows[tok1].anc_mask : 0u;
+  const uint qfirst0 =
+      (win > 0u && qpos0 + 1u > win) ? (qpos0 + 1u - win) : 0u;
+  const uint qfirst1 =
+      (win > 0u && qpos1 + 1u > win) ? (qpos1 + 1u - win) : 0u;
+
+  using BF8 = flash_nax::Frag16x16::frag_t<bfloat>;
+  using F8 = flash_nax::Frag16x16::frag_t<float>;
+
+  device const bfloat *q_row0 =
+      query + ulong(tok0) * p.query_token_stride +
+      ulong(qh0) * p.query_head_stride + d_offset + uint(sn);
+  device const bfloat *q_row1 =
+      query + ulong(tok1) * p.query_token_stride +
+      ulong(qh1) * p.query_head_stride + d_offset + uint(sn);
+  auto load_q = [&](uint off_c) -> BF8 {
+    ushort4 u0 =
+        qv0 ? *reinterpret_cast<device const ushort4 *>(q_row0 + off_c)
+            : ushort4(0u);
+    ushort4 u1 =
+        qv1 ? *reinterpret_cast<device const ushort4 *>(q_row1 + off_c)
+            : ushort4(0u);
+    if (!warp_full_rows) {
+      u0 = flash_nax::gqa_clean_bf4_u16(u0);
+      u1 = flash_nax::gqa_clean_bf4_u16(u1);
+    }
+    const bfloat4 v0 = as_type<bfloat4>(u0);
+    const bfloat4 v1 = as_type<bfloat4>(u1);
+    return BF8(v0.x, v0.y, v0.z, v0.w, v1.x, v1.y, v1.z, v1.w);
+  };
+  const BF8 Q0 = load_q(0u);
+  const BF8 Q1 = load_q(16u);
+  const BF8 Q2 = load_q(32u);
+  const BF8 Q3 = load_q(48u);
+
+  F8 O0(0.0f), O1(0.0f), O2(0.0f), O3(0.0f);
+  float max_s0 = flash_nax::kNegInf;
+  float max_s1 = flash_nax::kNegInf;
+  float sum_s0 = 0.0f;
+  float sum_s1 = 0.0f;
+  constexpr float kScale2 = 0.08838834764831845f * flash_nax::kLog2e;
+
+  for (uint kb = kb_s; kb < kb_e; ++kb) {
+    const uint lpage = kb / blocks_per_page;
+    if (lpage >= p.page_count) {
+      break;
+    }
+    const uint sub_off = (kb % blocks_per_page) * BK;
+    const ulong phys_row =
+        ulong(page_table[lpage]) * p.page_tokens + sub_off;
+    const uint kb_col_base = kb * BK;
+    const short valid_k = short(min(BK, max_valid_kv - kb_col_base));
+    const bool fast_kv =
+        (valid_k == 16) && (kb < kb_min_causal) && (kb >= kb_max_win_edge);
+    const bool full_cf = fast_kv && warp_full_rows;
+
+    device const bfloat *K_kb =
+        cache_key + phys_row * ulong(kv_stride_u32) + ulong(kvh) * BD +
+        d_offset;
+    F8 S(0.0f);
+    if (fast_kv) {
+      BF8 K0, K1;
+      flash_nax::Frag16x16::load_bf4(K0, K_kb, ulong(kv_stride_u32), 0, sc);
+      flash_nax::Frag16x16::load_bf4(K1, K_kb, ulong(kv_stride_u32), 16, sc);
+      nax_mma_16x16x32<bfloat, true>(S, Q0, Q1, K0, K1);
+      flash_nax::Frag16x16::load_bf4(K0, K_kb, ulong(kv_stride_u32), 32, sc);
+      flash_nax::Frag16x16::load_bf4(K1, K_kb, ulong(kv_stride_u32), 48, sc);
+      nax_mma_16x16x32<bfloat, true>(S, Q2, Q3, K0, K1);
+    } else if (valid_k < 16) {
+      BF8 K0, K1;
+      flash_nax::Frag16x16::load_rows_clean_bf4(
+          K0, K_kb, ulong(kv_stride_u32), valid_k, 0, sc);
+      flash_nax::Frag16x16::load_rows_clean_bf4(
+          K1, K_kb, ulong(kv_stride_u32), valid_k, 16, sc);
+      nax_mma_16x16x32<bfloat, true>(S, Q0, Q1, K0, K1);
+      flash_nax::Frag16x16::load_rows_clean_bf4(
+          K0, K_kb, ulong(kv_stride_u32), valid_k, 32, sc);
+      flash_nax::Frag16x16::load_rows_clean_bf4(
+          K1, K_kb, ulong(kv_stride_u32), valid_k, 48, sc);
+      nax_mma_16x16x32<bfloat, true>(S, Q2, Q3, K0, K1);
+    } else {
+      BF8 K0, K1;
+      flash_nax::Frag16x16::load_clean_bf4(K0, K_kb, ulong(kv_stride_u32), 0,
+                                           sc);
+      flash_nax::Frag16x16::load_clean_bf4(K1, K_kb, ulong(kv_stride_u32), 16,
+                                           sc);
+      nax_mma_16x16x32<bfloat, true>(S, Q0, Q1, K0, K1);
+      flash_nax::Frag16x16::load_clean_bf4(K0, K_kb, ulong(kv_stride_u32), 32,
+                                           sc);
+      flash_nax::Frag16x16::load_clean_bf4(K1, K_kb, ulong(kv_stride_u32), 48,
+                                           sc);
+      nax_mma_16x16x32<bfloat, true>(S, Q2, Q3, K0, K1);
+    }
+
+    if (sg == 1u) {
+      xchg[lane].f4[0] = float4(S[0], S[1], S[2], S[3]);
+      xchg[lane].f4[1] = float4(S[4], S[5], S[6], S[7]);
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    BF8 P(bfloat(0.0f));
+    float fac0 = 1.0f;
+    float fac1 = 1.0f;
+    if (sg == 0u) {
+      const float4 p_s1_0 = xchg[lane].f4[0];
+      const float4 p_s1_1 = xchg[lane].f4[1];
+      float4 s0 = float4(S[0], S[1], S[2], S[3]) + p_s1_0;
+      float4 s1 = float4(S[4], S[5], S[6], S[7]) + p_s1_1;
+      if (full_cf) {
+        s0 *= kScale2;
+        s1 *= kScale2;
+      } else {
+        const uint4 c_abs =
+            uint4(kb_col_base + uint(sn)) + uint4(0u, 1u, 2u, 3u);
+        bool4 ok0, ok1;
+        if (TreeMode) {
+          const bool4 is_tree =
+              (c_abs >= p.cache_start) && (c_abs < max_valid_kv);
+          const uint4 t_bit = uint4(1u) << min(c_abs - p.cache_start, uint4(15u));
+          ok0 = qv0 && select((c_abs < p.cache_start) && (c_abs >= qfirst0),
+                              (anc0 & t_bit) != 0u, is_tree);
+          ok1 = qv1 && select((c_abs < p.cache_start) && (c_abs >= qfirst1),
+                              (anc1 & t_bit) != 0u, is_tree);
+        } else {
+          ok0 = qv0 && (c_abs < max_valid_kv) && (c_abs >= qfirst0) &&
+                (c_abs <= qpos0);
+          ok1 = qv1 && (c_abs < max_valid_kv) && (c_abs >= qfirst1) &&
+                (c_abs <= qpos1);
+        }
+        s0 = select(float4(flash_nax::kNegInf), s0 * kScale2, ok0);
+        s1 = select(float4(flash_nax::kNegInf), s1 * kScale2, ok1);
+      }
+      float m0 = max(max(s0.x, s0.y), max(s0.z, s0.w));
+      m0 = max(m0, simd_shuffle_xor(m0, ushort(1)));
+      m0 = max(m0, simd_shuffle_xor(m0, ushort(8)));
+      const float new_m0 = max(max_s0, m0);
+
+      float m1 = max(max(s1.x, s1.y), max(s1.z, s1.w));
+      m1 = max(m1, simd_shuffle_xor(m1, ushort(1)));
+      m1 = max(m1, simd_shuffle_xor(m1, ushort(8)));
+      const float new_m1 = max(max_s1, m1);
+
+      fac0 = (max_s0 <= flash_nax::kNegInfHalf) ? 0.0f
+                                                : fast::exp2(max_s0 - new_m0);
+      fac1 = (max_s1 <= flash_nax::kNegInfHalf) ? 0.0f
+                                                : fast::exp2(max_s1 - new_m1);
+      max_s0 = new_m0;
+      max_s1 = new_m1;
+      sum_s0 *= fac0;
+      sum_s1 *= fac1;
+
+      float4 p0, p1;
+      if (full_cf) {
+        p0 = fast::exp2(s0 - new_m0);
+        p1 = fast::exp2(s1 - new_m1);
+      } else {
+        const bool emp0 = (new_m0 <= flash_nax::kNegInfHalf);
+        const bool emp1 = (new_m1 <= flash_nax::kNegInfHalf);
+        p0 = select(fast::exp2(s0 - new_m0), float4(0.0f),
+                    emp0 || (s0 <= flash_nax::kNegInfHalf));
+        p1 = select(fast::exp2(s1 - new_m1), float4(0.0f),
+                    emp1 || (s1 <= flash_nax::kNegInfHalf));
+      }
+      float tsum0 = (p0.x + p0.y) + (p0.z + p0.w);
+      tsum0 += simd_shuffle_xor(tsum0, ushort(1));
+      tsum0 += simd_shuffle_xor(tsum0, ushort(8));
+      sum_s0 += tsum0;
+
+      float tsum1 = (p1.x + p1.y) + (p1.z + p1.w);
+      tsum1 += simd_shuffle_xor(tsum1, ushort(1));
+      tsum1 += simd_shuffle_xor(tsum1, ushort(8));
+      sum_s1 += tsum1;
+
+      const bfloat4 bp0 = bfloat4(p0);
+      const bfloat4 bp1 = bfloat4(p1);
+      P = BF8(bp0.x, bp0.y, bp0.z, bp0.w, bp1.x, bp1.y, bp1.z, bp1.w);
+      xchg[lane].bcast.p0 = as_type<ushort4>(bp0);
+      xchg[lane].bcast.p1 = as_type<ushort4>(bp1);
+      xchg[lane].bcast.fac = float2(fac0, fac1);
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    if (sg == 1u) {
+      const bfloat4 bp0 = as_type<bfloat4>(xchg[lane].bcast.p0);
+      const bfloat4 bp1 = as_type<bfloat4>(xchg[lane].bcast.p1);
+      const float2 fc = xchg[lane].bcast.fac;
+      P = BF8(bp0.x, bp0.y, bp0.z, bp0.w, bp1.x, bp1.y, bp1.z, bp1.w);
+      fac0 = fc.x;
+      fac1 = fc.y;
+    }
+
+    const F8 fac_vec(fac0, fac0, fac0, fac0, fac1, fac1, fac1, fac1);
+    O0 *= fac_vec;
+    O1 *= fac_vec;
+    O2 *= fac_vec;
+    O3 *= fac_vec;
+
+    device const bfloat *V_kb =
+        cache_value + phys_row * ulong(kv_stride_u32) + ulong(kvh) * BD +
+        d_offset;
+    auto load_v = [&](short off_c) -> BF8 {
+      BF8 V;
+      if (fast_kv) {
+        flash_nax::Frag16x16::load_bf4(V, V_kb, ulong(kv_stride_u32), off_c,
+                                       sc);
+      } else if (valid_k < 16) {
+        flash_nax::Frag16x16::load_rows_clean_bf4(
+            V, V_kb, ulong(kv_stride_u32), valid_k, off_c, sc);
+      } else {
+        flash_nax::Frag16x16::load_clean_bf4(V, V_kb, ulong(kv_stride_u32),
+                                             off_c, sc);
+      }
+      return V;
+    };
+    nax_mma_16x32x16_nn<bfloat>(O0, O1, P, load_v(0), load_v(16));
+    nax_mma_16x32x16_nn<bfloat>(O2, O3, P, load_v(32), load_v(48));
+
+    if (kb + 1u < kb_e) {
+      threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+  }
+
+  // Broadcast final (rcp0, rcp1) from sg == 0 to sg == 1.
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  float rcp0 = 0.0f;
+  float rcp1 = 0.0f;
+  if (sg == 0u) {
+    rcp0 = (sum_s0 > 0.0f) ? (1.0f / sum_s0) : 0.0f;
+    rcp1 = (sum_s1 > 0.0f) ? (1.0f / sum_s1) : 0.0f;
+    xchg[lane].bcast.fac = float2(rcp0, rcp1);
+  }
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  if (sg == 1u) {
+    const float2 r = xchg[lane].bcast.fac;
+    rcp0 = r.x;
+    rcp1 = r.y;
+  }
+
+  if constexpr (!DirectOut) {
+    const ulong rec0 =
+        (ulong(tok0) * p.query_heads + qh0) * p.split_count + split;
+    const ulong rec1 =
+        (ulong(tok1) * p.query_heads + qh1) * p.split_count + split;
+    if (sg == 0u && sn == 0) {
+      if (qv0) {
+        partial_max[rec0] = max_s0;
+        partial_sum[rec0] = sum_s0;
+      }
+      if (qv1) {
+        partial_max[rec1] = max_s1;
+        partial_sum[rec1] = sum_s1;
+      }
+    }
+    device half *po0 = partial_output_half + rec0 * BD + d_offset + uint(sn);
+    device half *po1 = partial_output_half + rec1 * BD + d_offset + uint(sn);
+    auto store_part = [&](F8 oreg, uint off_c) {
+      if (qv0) {
+        *reinterpret_cast<device half4 *>(po0 + off_c) =
+            half4(float4(oreg[0], oreg[1], oreg[2], oreg[3]) * rcp0);
+      }
+      if (qv1) {
+        *reinterpret_cast<device half4 *>(po1 + off_c) =
+            half4(float4(oreg[4], oreg[5], oreg[6], oreg[7]) * rcp1);
+      }
+    };
+    store_part(O0, 0u);
+    store_part(O1, 16u);
+    store_part(O2, 32u);
+    store_part(O3, 48u);
+  } else {
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    const bool apply_fwht64 = (p.flags & 2u) != 0u;
+    const uint base = d_offset + uint(lane) * 2u;
+    threadgroup float *my_o = tg_o + uint(sg) * 512u;
+    auto flush_half = [&](bool is_hi, float rcp) {
+      const uint r_base = is_hi ? 8u : 0u;
+      const uint dst_row = uint(sc.y) * 64u + uint(sn);
+      if (is_hi) {
+        *reinterpret_cast<threadgroup float4 *>(my_o + dst_row + 0u) =
+            float4(O0[4], O0[5], O0[6], O0[7]) * rcp;
+        *reinterpret_cast<threadgroup float4 *>(my_o + dst_row + 16u) =
+            float4(O1[4], O1[5], O1[6], O1[7]) * rcp;
+        *reinterpret_cast<threadgroup float4 *>(my_o + dst_row + 32u) =
+            float4(O2[4], O2[5], O2[6], O2[7]) * rcp;
+        *reinterpret_cast<threadgroup float4 *>(my_o + dst_row + 48u) =
+            float4(O3[4], O3[5], O3[6], O3[7]) * rcp;
+      } else {
+        *reinterpret_cast<threadgroup float4 *>(my_o + dst_row + 0u) =
+            float4(O0[0], O0[1], O0[2], O0[3]) * rcp;
+        *reinterpret_cast<threadgroup float4 *>(my_o + dst_row + 16u) =
+            float4(O1[0], O1[1], O1[2], O1[3]) * rcp;
+        *reinterpret_cast<threadgroup float4 *>(my_o + dst_row + 32u) =
+            float4(O2[0], O2[1], O2[2], O2[3]) * rcp;
+        *reinterpret_cast<threadgroup float4 *>(my_o + dst_row + 48u) =
+            float4(O3[0], O3[1], O3[2], O3[3]) * rcp;
+      }
+      simdgroup_barrier(mem_flags::mem_threadgroup);
+      const uint r_lim =
+          (active_rows > r_base) ? min(8u, active_rows - r_base) : 0u;
+      for (uint r = 0u; r < r_lim; ++r) {
+        const uint r_global = row_base + r_base + r;
+        const uint tok = r_global / repeat;
+        const uint qh = kvh * repeat + (r_global - tok * repeat);
+        float v0 = my_o[r * 64u + uint(lane) * 2u];
+        float v1 = my_o[r * 64u + uint(lane) * 2u + 1u];
+        if (p.gate_head_stride != 0u) {
+          device const bfloat *g_row =
+              gate + ulong(tok) * p.gate_token_stride +
+              ulong(qh) * p.gate_head_stride + base;
+          v0 /= (1.0f + exp(-float(g_row[0])));
+          v1 /= (1.0f + exp(-float(g_row[1])));
+        }
+        v0 = float(bfloat(v0));
+        v1 = float(bfloat(v1));
+        if (apply_fwht64) {
+          omlx_m5_fwht64_sg32(v0, v1, lane);
+        }
+        device bfloat *out_row =
+            direct_output + (ulong(tok) * p.query_heads + qh) * BD + base;
+        *reinterpret_cast<device bfloat2 *>(out_row) =
+            bfloat2(bfloat(v0), bfloat(v1));
+      }
+      simdgroup_barrier(mem_flags::mem_threadgroup);
+    };
+    flush_half(false, rcp0);
+    flush_half(true, rcp1);
+  }
+}
+
+// [MODEL:Muse-Glimmer-1.5-30B] Stage 5.5 (Step 1): Multi-slot batched BF16
+// hd=128 GQA=16 NAX attention (Split-KV partial + single-pass DirectOut).
+struct MusePagedSplitAttentionBatchedParams {
+  uint query_heads;
+  uint key_value_heads;
+  uint head_dim;
+  uint total_tokens;
+  uint batch_size;
+  uint max_context;
+  uint page_tokens;
+  uint page_count;
+  uint query_token_stride;
+  uint query_head_stride;
+  uint gate_token_stride;
+  uint gate_head_stride;
+  uint split_count;
+  uint split_tokens;
+  uint sliding_window;
+  uint flags; // bit1: apply_fwht64
+  uint row_offs[8];
+  uint widths[8];
+};
+
+inline device const uint *muse_nax_select_pt8(
+    uint slot,
+    device const uint *pt0, device const uint *pt1,
+    device const uint *pt2, device const uint *pt3,
+    device const uint *pt4, device const uint *pt5,
+    device const uint *pt6, device const uint *pt7) {
+  switch (slot) {
+  case 0u: return pt0;
+  case 1u: return pt1;
+  case 2u: return pt2;
+  case 3u: return pt3;
+  case 4u: return pt4;
+  case 5u: return pt5;
+  case 6u: return pt6;
+  default: return pt7;
+  }
+}
+
+template <bool DirectOut, bool TreeMode = false>
+FLASH_NAX_ALWAYS_INLINE void paged_attention_bf16_nax_r16_batched_hd128_impl(
+    device const bfloat *query,
+    device const bfloat *gate,
+    device const bfloat *cache_key,
+    device const bfloat *cache_value,
+    device float *partial_max,
+    device float *partial_sum,
+    device half *partial_output_half,
+    device bfloat *direct_output,
+    device const uint *kv_positions,
+    device const uint *pt0, device const uint *pt1,
+    device const uint *pt2, device const uint *pt3,
+    device const uint *pt4, device const uint *pt5,
+    device const uint *pt6, device const uint *pt7,
+    constant MusePagedSplitAttentionBatchedParams &p,
+    threadgroup flash_nax::FlashGqaXchgLaneBf16 *xchg,
+    threadgroup float *tg_o,
+    ushort lane,
+    ushort sg,
+    uint3 tg,
+    uint3 tgs_per_grid,
+    device const uint *rope_positions = nullptr,
+    device const uint *slot_tree_masks = nullptr) {
+  constexpr uint BD = 128u;
+  constexpr uint BK = 16u;
+
+  const uint b_idx = tg.z;
+  if (b_idx >= p.batch_size || p.key_value_heads == 0u ||
+      p.query_heads == 0u || p.page_tokens < BK) {
+    return;
+  }
+  const uint w_b = p.widths[b_idx];
+  const uint r_off = p.row_offs[b_idx];
+  if (w_b == 0u) {
+    return;
+  }
+  const uint launch_rblks = tgs_per_grid.x / p.key_value_heads;
+  if (launch_rblks == 0u) {
+    return;
+  }
+  const uint kvh = tg.x / launch_rblks;
+  const uint rblk = tg.x - kvh * launch_rblks;
+  const uint split = DirectOut ? 0u : tg.y;
+  if ((!DirectOut && split >= p.split_count) || kvh >= p.key_value_heads) {
+    return;
+  }
+
+  const uint repeat = p.query_heads / p.key_value_heads;
+  if (repeat == 0u || repeat > 16u) {
+    return;
+  }
+  const uint total_active_rows = w_b * repeat;
+  const uint row_base = rblk * 16u;
+  if (row_base >= total_active_rows) {
+    return;
+  }
+  const uint active_rows = min(16u, total_active_rows - row_base);
+  const uint win = p.sliding_window;
+  const uint flat_tid = uint(sg) * 32u + uint(lane);
+
+  const uint first_tok = row_base / repeat;
+  const uint last_tok = (row_base + active_rows - 1u) / repeat;
+  const uint slot_kv_base = TreeMode ? kv_positions[r_off] : 0u;
+  const uint mt_packed = TreeMode ? slot_tree_masks[b_idx] : 0u;
+  uint min_q_pos = 0xffffffffu;
+  uint max_q_pos = 0u;
+  for (uint tk = first_tok; tk <= last_tok; ++tk) {
+    const uint pos =
+        TreeMode ? rope_positions[r_off + tk] : kv_positions[r_off + tk];
+    min_q_pos = min(min_q_pos, pos);
+    max_q_pos = max(max_q_pos, pos);
+  }
+  const uint max_valid_kv =
+      TreeMode ? (slot_kv_base + w_b) : (max_q_pos + 1u);
+  const uint kb_win_base =
+      (win > 0u && min_q_pos + 1u > win) ? ((min_q_pos + 1u - win) / BK) : 0u;
+  const uint kb_win_end = (max_valid_kv + BK - 1u) / BK;
+  const uint blocks_per_split =
+      DirectOut ? max(1u, kb_win_end - kb_win_base)
+                : max(1u, p.split_tokens / BK);
+  const uint kb_s = DirectOut ? kb_win_base : (kb_win_base + split * blocks_per_split);
+  const uint kb_e = DirectOut ? kb_win_end : min(kb_win_end, kb_s + blocks_per_split);
+
+  if (kb_s >= kb_e || max_valid_kv == 0u) {
+    if (!DirectOut && flat_tid < active_rows) {
+      const uint r_global = row_base + flat_tid;
+      const uint tok = r_off + (r_global / repeat);
+      const uint qh = kvh * repeat + (r_global % repeat);
+      const ulong rec =
+          (ulong(tok) * p.query_heads + qh) * p.split_count + split;
+      partial_max[rec] = flash_nax::kNegInf;
+      partial_sum[rec] = 0.0f;
+    } else if (DirectOut && flat_tid < active_rows) {
+      const uint r_global = row_base + flat_tid;
+      const uint tok = r_off + (r_global / repeat);
+      const uint qh = kvh * repeat + (r_global % repeat);
+      device bfloat *out_row =
+          direct_output + (ulong(tok) * p.query_heads + qh) * BD;
+      for (uint c = 0u; c < BD; ++c) {
+        out_row[c] = bfloat(0.0f);
+      }
+    }
+    return;
+  }
+
+  device const uint *page_table =
+      muse_nax_select_pt8(b_idx, pt0, pt1, pt2, pt3, pt4, pt5, pt6, pt7);
+  const uint kb_min_causal = TreeMode ? (slot_kv_base / BK) : (min_q_pos / BK);
+  const uint kb_max_win_edge =
+      (win > 0u && max_q_pos + 1u > win)
+          ? ((max_q_pos + 1u - win + BK - 1u) / BK)
+          : 0u;
+  const uint kv_stride_u32 = p.key_value_heads * BD;
+  const uint blocks_per_page = p.page_tokens / BK;
+  const uint d_offset = uint(sg) * 64u;
+  const bool warp_full_rows = (active_rows == 16u);
+
+  const short2 sc = flash_nax::Frag16x16::get_coord(lane);
+  const short sn = sc.x;
+  const uint r_local0 = uint(sc.y);
+  const uint r_local1 = uint(sc.y) + 8u;
+  const bool qv0 = (r_local0 < active_rows);
+  const bool qv1 = (r_local1 < active_rows);
+  const uint rg0 = row_base + r_local0;
+  const uint rg1 = row_base + r_local1;
+  const uint g_tok0 = r_off + (qv0 ? (rg0 / repeat) : 0u);
+  const uint qh0 = kvh * repeat + (qv0 ? (rg0 % repeat) : 0u);
+  const uint g_tok1 = r_off + (qv1 ? (rg1 / repeat) : 0u);
+  const uint qh1 = kvh * repeat + (qv1 ? (rg1 % repeat) : 0u);
+  const uint qpos0 =
+      qv0 ? (TreeMode ? rope_positions[g_tok0] : kv_positions[g_tok0]) : 0u;
+  const uint qpos1 =
+      qv1 ? (TreeMode ? rope_positions[g_tok1] : kv_positions[g_tok1]) : 0u;
+  const uint anc0 =
+      (TreeMode && qv0) ? ((mt_packed >> ((rg0 / repeat) * 4u)) & 0xFu) : 0u;
+  const uint anc1 =
+      (TreeMode && qv1) ? ((mt_packed >> ((rg1 / repeat) * 4u)) & 0xFu) : 0u;
+  const uint qfirst0 =
+      (win > 0u && qpos0 + 1u > win) ? (qpos0 + 1u - win) : 0u;
+  const uint qfirst1 =
+      (win > 0u && qpos1 + 1u > win) ? (qpos1 + 1u - win) : 0u;
+
+  using BF8 = flash_nax::Frag16x16::frag_t<bfloat>;
+  using F8 = flash_nax::Frag16x16::frag_t<float>;
+
+  device const bfloat *q_row0 =
+      query + ulong(g_tok0) * p.query_token_stride +
+      ulong(qh0) * p.query_head_stride + d_offset + uint(sn);
+  device const bfloat *q_row1 =
+      query + ulong(g_tok1) * p.query_token_stride +
+      ulong(qh1) * p.query_head_stride + d_offset + uint(sn);
+  auto load_q = [&](uint off_c) -> BF8 {
+    ushort4 u0 =
+        qv0 ? *reinterpret_cast<device const ushort4 *>(q_row0 + off_c)
+            : ushort4(0u);
+    ushort4 u1 =
+        qv1 ? *reinterpret_cast<device const ushort4 *>(q_row1 + off_c)
+            : ushort4(0u);
+    if (!warp_full_rows) {
+      u0 = flash_nax::gqa_clean_bf4_u16(u0);
+      u1 = flash_nax::gqa_clean_bf4_u16(u1);
+    }
+    const bfloat4 v0 = as_type<bfloat4>(u0);
+    const bfloat4 v1 = as_type<bfloat4>(u1);
+    return BF8(v0.x, v0.y, v0.z, v0.w, v1.x, v1.y, v1.z, v1.w);
+  };
+  const BF8 Q0 = load_q(0u);
+  const BF8 Q1 = load_q(16u);
+  const BF8 Q2 = load_q(32u);
+  const BF8 Q3 = load_q(48u);
+
+  F8 O0(0.0f), O1(0.0f), O2(0.0f), O3(0.0f);
+  float max_s0 = flash_nax::kNegInf;
+  float max_s1 = flash_nax::kNegInf;
+  float sum_s0 = 0.0f;
+  float sum_s1 = 0.0f;
+  constexpr float kScale2 = 0.08838834764831845f * flash_nax::kLog2e;
+
+  for (uint kb = kb_s; kb < kb_e; ++kb) {
+    const uint lpage = kb / blocks_per_page;
+    if (lpage >= p.page_count) {
+      break;
+    }
+    const uint sub_off = (kb % blocks_per_page) * BK;
+    const ulong phys_row =
+        ulong(page_table[lpage]) * p.page_tokens + sub_off;
+    const uint kb_col_base = kb * BK;
+    const short valid_k = short(min(BK, max_valid_kv - kb_col_base));
+    const bool fast_kv =
+        (valid_k == 16) && (kb < kb_min_causal) && (kb >= kb_max_win_edge);
+    const bool full_cf = fast_kv && warp_full_rows;
+
+    device const bfloat *K_kb =
+        cache_key + phys_row * ulong(kv_stride_u32) + ulong(kvh) * BD +
+        d_offset;
+    F8 S(0.0f);
+    if (fast_kv) {
+      BF8 K0, K1;
+      flash_nax::Frag16x16::load_bf4(K0, K_kb, ulong(kv_stride_u32), 0, sc);
+      flash_nax::Frag16x16::load_bf4(K1, K_kb, ulong(kv_stride_u32), 16, sc);
+      nax_mma_16x16x32<bfloat, true>(S, Q0, Q1, K0, K1);
+      flash_nax::Frag16x16::load_bf4(K0, K_kb, ulong(kv_stride_u32), 32, sc);
+      flash_nax::Frag16x16::load_bf4(K1, K_kb, ulong(kv_stride_u32), 48, sc);
+      nax_mma_16x16x32<bfloat, true>(S, Q2, Q3, K0, K1);
+    } else if (valid_k < 16) {
+      BF8 K0, K1;
+      flash_nax::Frag16x16::load_rows_clean_bf4(
+          K0, K_kb, ulong(kv_stride_u32), valid_k, 0, sc);
+      flash_nax::Frag16x16::load_rows_clean_bf4(
+          K1, K_kb, ulong(kv_stride_u32), valid_k, 16, sc);
+      nax_mma_16x16x32<bfloat, true>(S, Q0, Q1, K0, K1);
+      flash_nax::Frag16x16::load_rows_clean_bf4(
+          K0, K_kb, ulong(kv_stride_u32), valid_k, 32, sc);
+      flash_nax::Frag16x16::load_rows_clean_bf4(
+          K1, K_kb, ulong(kv_stride_u32), valid_k, 48, sc);
+      nax_mma_16x16x32<bfloat, true>(S, Q2, Q3, K0, K1);
+    } else {
+      BF8 K0, K1;
+      flash_nax::Frag16x16::load_clean_bf4(K0, K_kb, ulong(kv_stride_u32), 0,
+                                           sc);
+      flash_nax::Frag16x16::load_clean_bf4(K1, K_kb, ulong(kv_stride_u32), 16,
+                                           sc);
+      nax_mma_16x16x32<bfloat, true>(S, Q0, Q1, K0, K1);
+      flash_nax::Frag16x16::load_clean_bf4(K0, K_kb, ulong(kv_stride_u32), 32,
+                                           sc);
+      flash_nax::Frag16x16::load_clean_bf4(K1, K_kb, ulong(kv_stride_u32), 48,
+                                           sc);
+      nax_mma_16x16x32<bfloat, true>(S, Q2, Q3, K0, K1);
+    }
+
+    if (sg == 1u) {
+      xchg[lane].f4[0] = float4(S[0], S[1], S[2], S[3]);
+      xchg[lane].f4[1] = float4(S[4], S[5], S[6], S[7]);
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    BF8 P(bfloat(0.0f));
+    float fac0 = 1.0f;
+    float fac1 = 1.0f;
+    if (sg == 0u) {
+      const float4 p_s1_0 = xchg[lane].f4[0];
+      const float4 p_s1_1 = xchg[lane].f4[1];
+      float4 s0 = float4(S[0], S[1], S[2], S[3]) + p_s1_0;
+      float4 s1 = float4(S[4], S[5], S[6], S[7]) + p_s1_1;
+      if (full_cf) {
+        s0 *= kScale2;
+        s1 *= kScale2;
+      } else {
+        const uint4 c_abs =
+            uint4(kb_col_base + uint(sn)) + uint4(0u, 1u, 2u, 3u);
+        bool4 ok0, ok1;
+        if (TreeMode) {
+          const bool4 in_t = (c_abs >= slot_kv_base) & (c_abs < max_valid_kv);
+          const uint4 tb =
+              uint4(1u) << min(c_abs - slot_kv_base, uint4(3u));
+          ok0 = qv0 && select((c_abs >= qfirst0) & (c_abs < slot_kv_base),
+                              (anc0 & tb) != 0u, in_t);
+          ok1 = qv1 && select((c_abs >= qfirst1) & (c_abs < slot_kv_base),
+                              (anc1 & tb) != 0u, in_t);
+        } else {
+          ok0 = qv0 && (c_abs < max_valid_kv) && (c_abs >= qfirst0) &&
+                (c_abs <= qpos0);
+          ok1 = qv1 && (c_abs < max_valid_kv) && (c_abs >= qfirst1) &&
+                (c_abs <= qpos1);
+        }
+        s0 = select(float4(flash_nax::kNegInf), s0 * kScale2, ok0);
+        s1 = select(float4(flash_nax::kNegInf), s1 * kScale2, ok1);
+      }
+      float m0 = max(max(s0.x, s0.y), max(s0.z, s0.w));
+      m0 = max(m0, simd_shuffle_xor(m0, ushort(1)));
+      m0 = max(m0, simd_shuffle_xor(m0, ushort(8)));
+      const float new_m0 = max(max_s0, m0);
+
+      float m1 = max(max(s1.x, s1.y), max(s1.z, s1.w));
+      m1 = max(m1, simd_shuffle_xor(m1, ushort(1)));
+      m1 = max(m1, simd_shuffle_xor(m1, ushort(8)));
+      const float new_m1 = max(max_s1, m1);
+
+      fac0 = (max_s0 <= flash_nax::kNegInfHalf) ? 0.0f
+                                                : fast::exp2(max_s0 - new_m0);
+      fac1 = (max_s1 <= flash_nax::kNegInfHalf) ? 0.0f
+                                                : fast::exp2(max_s1 - new_m1);
+      max_s0 = new_m0;
+      max_s1 = new_m1;
+      sum_s0 *= fac0;
+      sum_s1 *= fac1;
+
+      float4 p0, p1;
+      if (full_cf) {
+        p0 = fast::exp2(s0 - new_m0);
+        p1 = fast::exp2(s1 - new_m1);
+      } else {
+        const bool emp0 = (new_m0 <= flash_nax::kNegInfHalf);
+        const bool emp1 = (new_m1 <= flash_nax::kNegInfHalf);
+        p0 = select(fast::exp2(s0 - new_m0), float4(0.0f),
+                    emp0 || (s0 <= flash_nax::kNegInfHalf));
+        p1 = select(fast::exp2(s1 - new_m1), float4(0.0f),
+                    emp1 || (s1 <= flash_nax::kNegInfHalf));
+      }
+      float tsum0 = (p0.x + p0.y) + (p0.z + p0.w);
+      tsum0 += simd_shuffle_xor(tsum0, ushort(1));
+      tsum0 += simd_shuffle_xor(tsum0, ushort(8));
+      sum_s0 += tsum0;
+
+      float tsum1 = (p1.x + p1.y) + (p1.z + p1.w);
+      tsum1 += simd_shuffle_xor(tsum1, ushort(1));
+      tsum1 += simd_shuffle_xor(tsum1, ushort(8));
+      sum_s1 += tsum1;
+
+      const bfloat4 bp0 = bfloat4(p0);
+      const bfloat4 bp1 = bfloat4(p1);
+      P = BF8(bp0.x, bp0.y, bp0.z, bp0.w, bp1.x, bp1.y, bp1.z, bp1.w);
+      xchg[lane].bcast.p0 = as_type<ushort4>(bp0);
+      xchg[lane].bcast.p1 = as_type<ushort4>(bp1);
+      xchg[lane].bcast.fac = float2(fac0, fac1);
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    if (sg == 1u) {
+      const bfloat4 bp0 = as_type<bfloat4>(xchg[lane].bcast.p0);
+      const bfloat4 bp1 = as_type<bfloat4>(xchg[lane].bcast.p1);
+      const float2 fc = xchg[lane].bcast.fac;
+      P = BF8(bp0.x, bp0.y, bp0.z, bp0.w, bp1.x, bp1.y, bp1.z, bp1.w);
+      fac0 = fc.x;
+      fac1 = fc.y;
+    }
+
+    const F8 fac_vec(fac0, fac0, fac0, fac0, fac1, fac1, fac1, fac1);
+    O0 *= fac_vec;
+    O1 *= fac_vec;
+    O2 *= fac_vec;
+    O3 *= fac_vec;
+
+    device const bfloat *V_kb =
+        cache_value + phys_row * ulong(kv_stride_u32) + ulong(kvh) * BD +
+        d_offset;
+    auto load_v = [&](short off_c) -> BF8 {
+      BF8 V;
+      if (fast_kv) {
+        flash_nax::Frag16x16::load_bf4(V, V_kb, ulong(kv_stride_u32), off_c,
+                                       sc);
+      } else if (valid_k < 16) {
+        flash_nax::Frag16x16::load_rows_clean_bf4(
+            V, V_kb, ulong(kv_stride_u32), valid_k, off_c, sc);
+      } else {
+        flash_nax::Frag16x16::load_clean_bf4(V, V_kb, ulong(kv_stride_u32),
+                                             off_c, sc);
+      }
+      return V;
+    };
+    nax_mma_16x32x16_nn<bfloat>(O0, O1, P, load_v(0), load_v(16));
+    nax_mma_16x32x16_nn<bfloat>(O2, O3, P, load_v(32), load_v(48));
+
+    if (kb + 1u < kb_e) {
+      threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+  }
+
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  float rcp0 = 0.0f;
+  float rcp1 = 0.0f;
+  if (sg == 0u) {
+    rcp0 = (sum_s0 > 0.0f) ? (1.0f / sum_s0) : 0.0f;
+    rcp1 = (sum_s1 > 0.0f) ? (1.0f / sum_s1) : 0.0f;
+    xchg[lane].bcast.fac = float2(rcp0, rcp1);
+  }
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  if (sg == 1u) {
+    const float2 r = xchg[lane].bcast.fac;
+    rcp0 = r.x;
+    rcp1 = r.y;
+  }
+
+  if constexpr (!DirectOut) {
+    const ulong rec0 =
+        (ulong(g_tok0) * p.query_heads + qh0) * p.split_count + split;
+    const ulong rec1 =
+        (ulong(g_tok1) * p.query_heads + qh1) * p.split_count + split;
+    if (sg == 0u && sn == 0) {
+      if (qv0) {
+        partial_max[rec0] = max_s0;
+        partial_sum[rec0] = sum_s0;
+      }
+      if (qv1) {
+        partial_max[rec1] = max_s1;
+        partial_sum[rec1] = sum_s1;
+      }
+    }
+    device half *po0 = partial_output_half + rec0 * BD + d_offset + uint(sn);
+    device half *po1 = partial_output_half + rec1 * BD + d_offset + uint(sn);
+    auto store_part = [&](F8 oreg, uint off_c) {
+      if (qv0) {
+        *reinterpret_cast<device half4 *>(po0 + off_c) =
+            half4(float4(oreg[0], oreg[1], oreg[2], oreg[3]) * rcp0);
+      }
+      if (qv1) {
+        *reinterpret_cast<device half4 *>(po1 + off_c) =
+            half4(float4(oreg[4], oreg[5], oreg[6], oreg[7]) * rcp1);
+      }
+    };
+    store_part(O0, 0u);
+    store_part(O1, 16u);
+    store_part(O2, 32u);
+    store_part(O3, 48u);
+  } else {
+    // Ensure sg=1 finished reading xchg before sg=0/sg=1 alias it as tg_o.
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    const bool apply_fwht64 = (p.flags & 2u) != 0u;
+    const uint base = d_offset + uint(lane) * 2u;
+    threadgroup float *my_o = tg_o + uint(sg) * 512u;
+    auto flush_half = [&](bool is_hi, float rcp) {
+      const uint r_base = is_hi ? 8u : 0u;
+      const uint row_idx = uint(sc.y);
+      const uint dst_row = row_idx * 64u + uint(sn);
+      if (is_hi) {
+        *reinterpret_cast<threadgroup float4 *>(my_o + dst_row + 0u) =
+            float4(O0[4], O0[5], O0[6], O0[7]) * rcp;
+        *reinterpret_cast<threadgroup float4 *>(my_o + dst_row + 16u) =
+            float4(O1[4], O1[5], O1[6], O1[7]) * rcp;
+        *reinterpret_cast<threadgroup float4 *>(my_o + dst_row + 32u) =
+            float4(O2[4], O2[5], O2[6], O2[7]) * rcp;
+        *reinterpret_cast<threadgroup float4 *>(my_o + dst_row + 48u) =
+            float4(O3[4], O3[5], O3[6], O3[7]) * rcp;
+      } else {
+        *reinterpret_cast<threadgroup float4 *>(my_o + dst_row + 0u) =
+            float4(O0[0], O0[1], O0[2], O0[3]) * rcp;
+        *reinterpret_cast<threadgroup float4 *>(my_o + dst_row + 16u) =
+            float4(O1[0], O1[1], O1[2], O1[3]) * rcp;
+        *reinterpret_cast<threadgroup float4 *>(my_o + dst_row + 32u) =
+            float4(O2[0], O2[1], O2[2], O2[3]) * rcp;
+        *reinterpret_cast<threadgroup float4 *>(my_o + dst_row + 48u) =
+            float4(O3[0], O3[1], O3[2], O3[3]) * rcp;
+      }
+      simdgroup_barrier(mem_flags::mem_threadgroup);
+      const uint r_lim =
+          (active_rows > r_base) ? min(8u, active_rows - r_base) : 0u;
+      for (uint r = 0u; r < r_lim; ++r) {
+        const uint r_global = row_base + r_base + r;
+        const uint g_tok = r_off + (r_global / repeat);
+        const uint qh = kvh * repeat + (r_global % repeat);
+        float v0 = my_o[r * 64u + uint(lane) * 2u];
+        float v1 = my_o[r * 64u + uint(lane) * 2u + 1u];
+        if (p.gate_head_stride != 0u) {
+          device const bfloat *g_row =
+              gate + ulong(g_tok) * p.gate_token_stride +
+              ulong(qh) * p.gate_head_stride + base;
+          v0 /= (1.0f + exp(-float(g_row[0])));
+          v1 /= (1.0f + exp(-float(g_row[1])));
+        }
+        v0 = float(bfloat(v0));
+        v1 = float(bfloat(v1));
+        if (apply_fwht64) {
+          omlx_m5_fwht64_sg32(v0, v1, lane);
+        }
+        device bfloat *out_row =
+            direct_output + (ulong(g_tok) * p.query_heads + qh) * BD + base;
+        *reinterpret_cast<device bfloat2 *>(out_row) =
+            bfloat2(bfloat(v0), bfloat(v1));
+      }
+      simdgroup_barrier(mem_flags::mem_threadgroup);
+    };
+    flush_half(false, rcp0);
+    flush_half(true, rcp1);
+  }
+}
+
+[[max_total_threads_per_threadgroup(64)]]
+kernel void omlx_m5_paged_attention_bf16_nax_split_partial_r16_batched_hd128(
+    device const bfloat *query [[buffer(0)]],
+    device const bfloat *cache_key [[buffer(1)]],
+    device const bfloat *cache_value [[buffer(2)]],
+    device float *partial_max [[buffer(3)]],
+    device float *partial_sum [[buffer(4)]],
+    device half *partial_output_half [[buffer(5)]],
+    device const uint *kv_positions [[buffer(6)]],
+    device const uint *pt0 [[buffer(7)]],
+    device const uint *pt1 [[buffer(8)]],
+    device const uint *pt2 [[buffer(9)]],
+    device const uint *pt3 [[buffer(10)]],
+    device const uint *pt4 [[buffer(11)]],
+    device const uint *pt5 [[buffer(12)]],
+    device const uint *pt6 [[buffer(13)]],
+    device const uint *pt7 [[buffer(14)]],
+    constant MusePagedSplitAttentionBatchedParams &p [[buffer(15)]],
+    ushort lane [[thread_index_in_simdgroup]],
+    ushort sg [[simdgroup_index_in_threadgroup]],
+    uint3 tg [[threadgroup_position_in_grid]],
+    uint3 tgs_per_grid [[threadgroups_per_grid]]) {
+  alignas(16) threadgroup flash_nax::FlashGqaXchgLaneBf16 xchg[32u]; // 1,024 B
+  paged_attention_bf16_nax_r16_batched_hd128_impl<false>(
+      query, nullptr, cache_key, cache_value, partial_max, partial_sum,
+      partial_output_half, nullptr, kv_positions, pt0, pt1, pt2, pt3, pt4, pt5,
+      pt6, pt7, p, xchg, nullptr, lane, sg, tg, tgs_per_grid);
+}
+
+[[max_total_threads_per_threadgroup(64)]]
+kernel void omlx_m5_paged_attention_bf16_nax_direct_r16_batched_hd128(
+    device const bfloat *query [[buffer(0)]],
+    device const bfloat *gate [[buffer(1)]],
+    device const bfloat *cache_key [[buffer(2)]],
+    device const bfloat *cache_value [[buffer(3)]],
+    device bfloat *direct_output [[buffer(4)]],
+    device const uint *kv_positions [[buffer(5)]],
+    device const uint *pt0 [[buffer(6)]],
+    device const uint *pt1 [[buffer(7)]],
+    device const uint *pt2 [[buffer(8)]],
+    device const uint *pt3 [[buffer(9)]],
+    device const uint *pt4 [[buffer(10)]],
+    device const uint *pt5 [[buffer(11)]],
+    device const uint *pt6 [[buffer(12)]],
+    device const uint *pt7 [[buffer(13)]],
+    constant MusePagedSplitAttentionBatchedParams &p [[buffer(14)]],
+    ushort lane [[thread_index_in_simdgroup]],
+    ushort sg [[simdgroup_index_in_threadgroup]],
+    uint3 tg [[threadgroup_position_in_grid]],
+    uint3 tgs_per_grid [[threadgroups_per_grid]]) {
+  alignas(16) threadgroup union {
+    flash_nax::FlashGqaXchgLaneBf16 xchg[32u];
+    float tg_o[2u * 8u * 64u];
+  } smem; // 4,096 B
+  paged_attention_bf16_nax_r16_batched_hd128_impl<true>(
+      query, gate, cache_key, cache_value, nullptr, nullptr, nullptr,
+      direct_output, kv_positions, pt0, pt1, pt2, pt3, pt4, pt5, pt6, pt7, p,
+      smem.xchg, smem.tg_o, lane, sg, tg, tgs_per_grid);
+}
+
+// [MODEL:Muse-Glimmer-1.5-30B] Stage 5.6 (Step 3): B=4 x 4-node micro-tree
+// BF16 NAX Split-KV partial & DirectOut with 4-bit per-slot anc_mask.
+[[max_total_threads_per_threadgroup(64)]]
+kernel void omlx_m5_paged_attention_bf16_nax_split_partial_r16_batched_mt4_hd128(
+    device const bfloat *query [[buffer(0)]],
+    device const bfloat *cache_key [[buffer(1)]],
+    device const bfloat *cache_value [[buffer(2)]],
+    device float *partial_max [[buffer(3)]],
+    device float *partial_sum [[buffer(4)]],
+    device half *partial_output_half [[buffer(5)]],
+    device const uint *kv_positions [[buffer(6)]],
+    device const uint *pt0 [[buffer(7)]],
+    device const uint *pt1 [[buffer(8)]],
+    device const uint *pt2 [[buffer(9)]],
+    device const uint *pt3 [[buffer(10)]],
+    device const uint *pt4 [[buffer(11)]],
+    device const uint *pt5 [[buffer(12)]],
+    device const uint *pt6 [[buffer(13)]],
+    device const uint *pt7 [[buffer(14)]],
+    device const uint *rope_positions [[buffer(15)]],
+    device const uint *slot_tree_masks [[buffer(16)]],
+    constant MusePagedSplitAttentionBatchedParams &p [[buffer(17)]],
+    ushort lane [[thread_index_in_simdgroup]],
+    ushort sg [[simdgroup_index_in_threadgroup]],
+    uint3 tg [[threadgroup_position_in_grid]],
+    uint3 tgs_per_grid [[threadgroups_per_grid]]) {
+  alignas(16) threadgroup flash_nax::FlashGqaXchgLaneBf16 xchg[32u]; // 1,024 B
+  paged_attention_bf16_nax_r16_batched_hd128_impl<false, true>(
+      query, nullptr, cache_key, cache_value, partial_max, partial_sum,
+      partial_output_half, nullptr, kv_positions, pt0, pt1, pt2, pt3, pt4, pt5,
+      pt6, pt7, p, xchg, nullptr, lane, sg, tg, tgs_per_grid, rope_positions,
+      slot_tree_masks);
+}
+
+[[max_total_threads_per_threadgroup(64)]]
+kernel void omlx_m5_paged_attention_bf16_nax_direct_r16_batched_mt4_hd128(
+    device const bfloat *query [[buffer(0)]],
+    device const bfloat *gate [[buffer(1)]],
+    device const bfloat *cache_key [[buffer(2)]],
+    device const bfloat *cache_value [[buffer(3)]],
+    device bfloat *direct_output [[buffer(4)]],
+    device const uint *kv_positions [[buffer(5)]],
+    device const uint *pt0 [[buffer(6)]],
+    device const uint *pt1 [[buffer(7)]],
+    device const uint *pt2 [[buffer(8)]],
+    device const uint *pt3 [[buffer(9)]],
+    device const uint *pt4 [[buffer(10)]],
+    device const uint *pt5 [[buffer(11)]],
+    device const uint *pt6 [[buffer(12)]],
+    device const uint *pt7 [[buffer(13)]],
+    device const uint *rope_positions [[buffer(14)]],
+    device const uint *slot_tree_masks [[buffer(15)]],
+    constant MusePagedSplitAttentionBatchedParams &p [[buffer(16)]],
+    ushort lane [[thread_index_in_simdgroup]],
+    ushort sg [[simdgroup_index_in_threadgroup]],
+    uint3 tg [[threadgroup_position_in_grid]],
+    uint3 tgs_per_grid [[threadgroups_per_grid]]) {
+  alignas(16) threadgroup union {
+    flash_nax::FlashGqaXchgLaneBf16 xchg[32u];
+    float tg_o[2u * 8u * 64u];
+  } smem; // 4,096 B
+  paged_attention_bf16_nax_r16_batched_hd128_impl<true, true>(
+      query, gate, cache_key, cache_value, nullptr, nullptr, nullptr,
+      direct_output, kv_positions, pt0, pt1, pt2, pt3, pt4, pt5, pt6, pt7, p,
+      smem.xchg, smem.tg_o, lane, sg, tg, tgs_per_grid, rope_positions,
+      slot_tree_masks);
+}
+
+[[max_total_threads_per_threadgroup(64)]]
+kernel void omlx_m5_paged_attention_bf16_nax_split_partial_r16_hd128(
+    device const bfloat *query [[buffer(0)]],
+    device const bfloat *cache_key [[buffer(1)]],
+    device const bfloat *cache_value [[buffer(2)]],
+    device float *partial_max [[buffer(3)]],
+    device float *partial_sum [[buffer(4)]],
+    device half *partial_output_half [[buffer(5)]],
+    device const uint *page_table [[buffer(6)]],
+    device const uint *positions [[buffer(7)]],
+    constant MusePagedSplitAttentionParams &p [[buffer(8)]],
+    ushort lane [[thread_index_in_simdgroup]],
+    ushort sg [[simdgroup_index_in_threadgroup]],
+    uint3 tg [[threadgroup_position_in_grid]],
+    uint3 tgs_per_grid [[threadgroups_per_grid]]) {
+  alignas(16) threadgroup flash_nax::FlashGqaXchgLaneBf16 xchg[32u]; // 1,024 B
+  paged_attention_bf16_nax_split_partial_r16_hd128_impl<false>(
+      query, cache_key, cache_value, partial_max, partial_sum,
+      partial_output_half, page_table, positions, nullptr, p, xchg, lane, sg,
+      tg, tgs_per_grid);
+}
+
+// [MODEL:Muse-Glimmer-1.5-30B] Stage 4: 16-row hybrid speculative tree verify
+// BF16 NAX Split-KV (GQA=16, hd=128, 39L SWA + 13L Global NoPE).
+[[max_total_threads_per_threadgroup(64)]]
+kernel void omlx_m5_paged_attention_bf16_nax_split_partial_r16_tree_hd128(
+    device const bfloat *query [[buffer(0)]],
+    device const bfloat *cache_key [[buffer(1)]],
+    device const bfloat *cache_value [[buffer(2)]],
+    device float *partial_max [[buffer(3)]],
+    device float *partial_sum [[buffer(4)]],
+    device half *partial_output_half [[buffer(5)]],
+    device const uint *page_table [[buffer(6)]],
+    device const uint *positions [[buffer(7)]],
+    constant MusePagedSplitAttentionParams &p [[buffer(9)]],
+    device const SpecTreeRow *tree_rows [[buffer(8)]],
+    ushort lane [[thread_index_in_simdgroup]],
+    ushort sg [[simdgroup_index_in_threadgroup]],
+    uint3 tg [[threadgroup_position_in_grid]],
+    uint3 tgs_per_grid [[threadgroups_per_grid]]) {
+  alignas(16) threadgroup flash_nax::FlashGqaXchgLaneBf16 xchg[32u]; // 1,024 B
+  paged_attention_bf16_nax_split_partial_r16_hd128_impl<true, false>(
+      query, cache_key, cache_value, partial_max, partial_sum,
+      partial_output_half, page_table, positions, tree_rows, p, xchg, lane, sg,
+      tg, tgs_per_grid);
+}
+
+// 4-SG (128-thread) Parallel Log2 Half Split-KV Merge for hd=128
+// (+ optional fused sigmoid(gate) + 2x FWHT-64). Shared by BF16 & Affine4_g128!
+// Launch: grid = {128, tokens * query_heads}, tptg = {128}
+[[max_total_threads_per_threadgroup(128)]]
+kernel void omlx_m5_paged_attention_bf16_split_merge_half_4sg_hd128(
+    device const bfloat *gate [[buffer(0)]],
+    device const float *partial_max [[buffer(1)]],
+    device const float *partial_sum [[buffer(2)]],
+    device const half *partial_output_half [[buffer(3)]],
+    device bfloat *output [[buffer(4)]],
+    constant MusePagedSplitAttentionParams &params [[buffer(5)]],
+    uint lane [[thread_index_in_simdgroup]],
+    uint sg [[simdgroup_index_in_threadgroup]],
+    uint3 tg [[threadgroup_position_in_grid]]) {
+  const uint logical_head = tg.y;
+  const uint token = logical_head / params.query_heads;
+  if (token >= params.tokens) {
+    return;
+  }
+  const uint query_head = logical_head - token * params.query_heads;
+  const uint tid = sg * 32u + lane;
+  const uint splits = params.split_count;
+  const ulong base_record = ulong(logical_head) * ulong(splits);
+
+  threadgroup float sg_m[4];
+  threadgroup float sg_l[4];
+  threadgroup float tg_w[256];
+  threadgroup float tg_o[4 * 128]; // 2,048 B
+
+  float local_m = flash_nax::kNegInf;
+  for (uint s = tid; s < splits; s += 128u) {
+    const float m_s = partial_max[base_record + s];
+    if (m_s > flash_nax::kNegInfHalf) {
+      local_m = max(local_m, m_s);
+    }
+  }
+  const float warp_m = simd_max(local_m);
+  if (lane == 0u) {
+    sg_m[sg] = warp_m;
+  }
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+
+  const float global_m = max(max(sg_m[0], sg_m[1]), max(sg_m[2], sg_m[3]));
+
+  float local_l = 0.0f;
+  for (uint s = tid; s < splits; s += 128u) {
+    const float m_s = partial_max[base_record + s];
+    float w_s = 0.0f;
+    if (m_s > flash_nax::kNegInfHalf) {
+      w_s = partial_sum[base_record + s] * fast::exp2(m_s - global_m);
+      local_l += w_s;
+    }
+    if (s < 256u) {
+      tg_w[s] = w_s;
+    }
+  }
+  const float warp_l = simd_sum(local_l);
+  if (lane == 0u) {
+    sg_l[sg] = warp_l;
+  }
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+
+  const float global_l = (sg_l[0] + sg_l[1]) + (sg_l[2] + sg_l[3]);
+  const float inv_l = (global_l > 0.0f) ? (1.0f / global_l) : 0.0f;
+
+  float4 acc(0.0f);
+  const uint d0 = lane * 4u;
+  for (uint s = sg; s < splits; s += 4u) {
+    float w_s;
+    if (s < 256u) {
+      w_s = tg_w[s];
+    } else {
+      const float m_s = partial_max[base_record + s];
+      w_s = (m_s > flash_nax::kNegInfHalf)
+                ? (partial_sum[base_record + s] * fast::exp2(m_s - global_m))
+                : 0.0f;
+    }
+    if (w_s > 0.0f) {
+      const float nw = w_s * inv_l;
+      device const half4 *part4 = reinterpret_cast<device const half4 *>(
+          partial_output_half + (base_record + s) * 128ul + d0);
+      acc = fma(float4(*part4), float4(nw), acc);
+    }
+  }
+
+  *reinterpret_cast<threadgroup float4 *>(tg_o + sg * 128u + d0) = acc;
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+
+  device const bfloat *gate_row =
+      gate + ulong(token) * params.gate_token_stride +
+      ulong(query_head) * params.gate_head_stride;
+  device bfloat *out_row = output + ulong(logical_head) * 128ul;
+  const bool apply_fwht64 = (params.flags & 2u) != 0u;
+
+  if (apply_fwht64) {
+    if (sg < 2u) {
+      const uint base = sg * 64u + lane * 2u;
+      float v0 = (tg_o[0u * 128u + base] + tg_o[1u * 128u + base]) +
+                 (tg_o[2u * 128u + base] + tg_o[3u * 128u + base]);
+      float v1 = (tg_o[0u * 128u + base + 1u] + tg_o[1u * 128u + base + 1u]) +
+                 (tg_o[2u * 128u + base + 1u] + tg_o[3u * 128u + base + 1u]);
+      if (params.gate_head_stride != 0u) {
+        v0 /= (1.0f + exp(-float(gate_row[base])));
+        v1 /= (1.0f + exp(-float(gate_row[base + 1u])));
+      }
+      v0 = float(bfloat(v0));
+      v1 = float(bfloat(v1));
+      omlx_m5_fwht64_sg32(v0, v1, lane);
+      *reinterpret_cast<device bfloat2 *>(out_row + base) =
+          bfloat2(bfloat(v0), bfloat(v1));
+    }
+  } else {
+    float val = (tg_o[0u * 128u + tid] + tg_o[1u * 128u + tid]) +
+                (tg_o[2u * 128u + tid] + tg_o[3u * 128u + tid]);
+    if (params.gate_head_stride != 0u) {
+      val /= (1.0f + exp(-float(gate_row[tid])));
+    }
+    out_row[tid] = bfloat(val);
+  }
+}
+
+namespace flash_nax {
+
+template <uint WM>
+FLASH_NAX_ALWAYS_INLINE
+static inline void flash_bk16_wn2_bf16_hd128_muse_impl(
+    device const bfloat *query, device const bfloat *gate,
+    device const bfloat *cache_key, device const bfloat *cache_value,
+    device bfloat *output, device const uint *page_table,
+    device const uint *positions, constant MusePagedAttentionParams &p,
+    threadgroup FlashGqaBk16TgStorageBf16<WM, 128u> &tg_mem, ushort lane,
+    ushort sg, uint3 tg) {
+  constexpr uint BD = 128u;
+  constexpr uint BK = 16u;
+  constexpr uint WN = 2u;
+  constexpr uint N_THR = WM * WN * 32u;
+  constexpr uint M_TILE = WM * 16u;
+
+  if (p.tokens == 0u || p.query_heads == 0u || p.key_value_heads == 0u ||
+      p.page_tokens < BK) {
+    return;
+  }
+  const uint repeat = p.query_heads / p.key_value_heads;
+  if (repeat == 0u || repeat > 16u) {
+    return;
+  }
+  const uint m_total = p.tokens * repeat;
+  const uint n_m_blocks = (m_total + M_TILE - 1u) / M_TILE;
+
+  // LPT Reverse m_blk + kvh-minor mapping.
+  const uint m_blk_rev = tg.y / p.key_value_heads;
+  const uint kvh = tg.y - m_blk_rev * p.key_value_heads;
+  if (m_blk_rev >= n_m_blocks) {
+    return;
+  }
+  const uint m_blk = (n_m_blocks - 1u) - m_blk_rev;
+  const uint m_base = m_blk * M_TILE;
+  const uint active_m_rows = min(M_TILE, m_total - m_base);
+  const bool use_pos = (p.flags & 1u) != 0u;
+  const uint win_init = p.sliding_window;
+
+  const uint first_tok = m_base / repeat;
+  const uint last_tok = (m_base + active_m_rows - 1u) / repeat;
+  const uint num_toks = last_tok - first_tok + 1u;
+
+  const uint flat_tid = uint(sg) * 32u + uint(lane);
+  threadgroup uint *tg_q_pos =
+      reinterpret_cast<threadgroup uint *>(tg_mem.kv_tile);
+  if (flat_tid < num_toks) {
+    const uint tok = first_tok + flat_tid;
+    tg_q_pos[flat_tid] = use_pos ? positions[tok] : (p.cache_start + tok);
+  }
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+
+  uint max_q_pos = 0u;
+  uint min_q_pos = 0xffffffffu;
+  for (uint r = 0u; r < num_toks; ++r) {
+    const uint pos = tg_q_pos[r];
+    max_q_pos = max(max_q_pos, pos);
+    min_q_pos = min(min_q_pos, pos);
+  }
+  const uint max_valid_kv = max_q_pos + 1u;
+  const uint kb_start =
+      (win_init > 0u && min_q_pos + 1u > win_init)
+          ? ((min_q_pos + 1u - win_init) / BK)
+          : 0u;
+  const uint kb_end = (max_valid_kv + BK - 1u) / BK;
+  const uint kb_min_causal = min_q_pos / BK;
+  const uint kb_max_win_edge =
+      (win_init > 0u && max_q_pos + 1u > win_init)
+          ? ((max_q_pos + 1u - win_init + BK - 1u) / BK)
+          : 0u;
+
+  const uint row_group = uint(sg) / WN;
+  const uint d_part = uint(sg) % WN;
+  const uint d_offset = d_part * 64u;
+  const uint tm = row_group * 16u;
+  const bool warp_full_rows = (int(active_m_rows) - int(tm) >= 16);
+  const short2 sc = Frag16x16::get_coord(lane);
+  const short sn = sc.x;
+
+  const uint m_off_base = m_base - first_tok * repeat;
+  const uint local_r0 = tm + uint(sc.y);
+  const uint local_r1 = tm + 8u + uint(sc.y);
+  const bool qv0_init = (local_r0 < active_m_rows);
+  const bool qv1_init = (local_r1 < active_m_rows);
+  uint tok_rel0 = 0u, g0 = 0u, tok_rel1 = 0u, g1 = 0u;
+  if (qv0_init) fast_divmod_g(m_off_base + local_r0, repeat, tok_rel0, g0);
+  if (qv1_init) fast_divmod_g(m_off_base + local_r1, repeat, tok_rel1, g1);
+  const uint qpos0 = qv0_init ? tg_q_pos[tok_rel0] : 0u;
+  const uint qpos1 = qv1_init ? tg_q_pos[tok_rel1] : 0u;
+  const uint row0_packed = ((first_tok + tok_rel0) << 8u) |
+                           (((kvh * repeat + g0) & 0x7Fu) << 1u) |
+                           (qv0_init ? 1u : 0u);
+  const uint row1_packed = ((first_tok + tok_rel1) << 8u) |
+                           (((kvh * repeat + g1) & 0x7Fu) << 1u) |
+                           (qv1_init ? 1u : 0u);
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+
+  using BF8 = Frag16x16::frag_t<bfloat>;
+  using F8 = Frag16x16::frag_t<float>;
+
+  auto load_q = [&](uint off_c) -> BF8 {
+    ushort4 u0 = ushort4(0u), u1 = ushort4(0u);
+    if (row0_packed & 1u) {
+      const uint lt0 = row0_packed >> 8u;
+      const uint lq0 = (row0_packed >> 1u) & 0x7Fu;
+      u0 = *reinterpret_cast<device const ushort4 *>(
+          query + ulong(lt0) * p.query_token_stride +
+          ulong(lq0) * p.query_head_stride + d_offset + uint(sn) + off_c);
+      if (!warp_full_rows) u0 = gqa_clean_bf4_u16(u0);
+    }
+    if (row1_packed & 1u) {
+      const uint lt1 = row1_packed >> 8u;
+      const uint lq1 = (row1_packed >> 1u) & 0x7Fu;
+      u1 = *reinterpret_cast<device const ushort4 *>(
+          query + ulong(lt1) * p.query_token_stride +
+          ulong(lq1) * p.query_head_stride + d_offset + uint(sn) + off_c);
+      if (!warp_full_rows) u1 = gqa_clean_bf4_u16(u1);
+    }
+    const bfloat4 v0 = as_type<bfloat4>(u0);
+    const bfloat4 v1 = as_type<bfloat4>(u1);
+    return BF8(v0.x, v0.y, v0.z, v0.w, v1.x, v1.y, v1.z, v1.w);
+  };
+
+  F8 O0(0.0f), O1(0.0f), O2(0.0f), O3(0.0f);
+  float max_s0 = kNegInf, max_s1 = kNegInf, sum_s0 = 0.0f, sum_s1 = 0.0f;
+  constexpr float kScale2 = 0.08838834764831845f * kLog2e;
+  const uint kv_stride_u32 = p.key_value_heads * BD;
+  const uint blocks_per_page = p.page_tokens / BK;
+
+  for (uint kb = kb_start; kb < kb_end; ++kb) {
+    const uint lpage = kb / blocks_per_page;
+    if (lpage >= p.page_count) {
+      break;
+    }
+    const uint sub_off = (kb % blocks_per_page) * BK;
+    const ulong phys_row =
+        ulong(page_table[lpage]) * p.page_tokens + sub_off;
+    const uint kb_col_base = kb * BK;
+    const short valid_k = short(min(BK, max_valid_kv - kb_col_base));
+    const bool fast_kv =
+        (valid_k == 16) && (kb < kb_min_causal) && (kb >= kb_max_win_edge);
+    const bool full_cf = fast_kv && warp_full_rows;
+
+    load_kv_tile_bf16_bk16<N_THR, BD>(cache_key, phys_row, ulong(kv_stride_u32),
+                                      kvh, valid_k, fast_kv, flat_tid,
+                                      tg_mem.kv_tile);
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    F8 S(0.0f);
+    {
+      const BF8 q0_l = load_q(0u);
+      const BF8 q1_l = load_q(16u);
+      const BF8 K0 =
+          load_tg_swizzled_bf16_bk16<BD>(tg_mem.kv_tile, d_offset + 0u, sc);
+      const BF8 K1 =
+          load_tg_swizzled_bf16_bk16<BD>(tg_mem.kv_tile, d_offset + 16u, sc);
+      nax_mma_16x16x32<bfloat, true>(S, q0_l, q1_l, K0, K1);
+    }
+    simdgroup_barrier(mem_flags::mem_none);
+    {
+      const BF8 q2_l = load_q(32u);
+      const BF8 q3_l = load_q(48u);
+      const BF8 K2 =
+          load_tg_swizzled_bf16_bk16<BD>(tg_mem.kv_tile, d_offset + 32u, sc);
+      const BF8 K3 =
+          load_tg_swizzled_bf16_bk16<BD>(tg_mem.kv_tile, d_offset + 48u, sc);
+      nax_mma_16x16x32<bfloat, true>(S, q2_l, q3_l, K2, K3);
+    }
+
+    if (d_part == 1u) {
+      tg_mem.xchg[row_group][0][lane].f4[0] = float4(S[0], S[1], S[2], S[3]);
+      tg_mem.xchg[row_group][0][lane].f4[1] = float4(S[4], S[5], S[6], S[7]);
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    load_kv_tile_bf16_bk16<N_THR, BD>(cache_value, phys_row,
+                                      ulong(kv_stride_u32), kvh, valid_k,
+                                      fast_kv, flat_tid, tg_mem.kv_tile);
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    BF8 P(bfloat(0.0f));
+    float fac0 = 1.0f, fac1 = 1.0f;
+    if (d_part == 0u) {
+      const float4 p_s1_0 = tg_mem.xchg[row_group][0][lane].f4[0];
+      const float4 p_s1_1 = tg_mem.xchg[row_group][0][lane].f4[1];
+      float4 s0 = float4(S[0], S[1], S[2], S[3]) + p_s1_0;
+      float4 s1 = float4(S[4], S[5], S[6], S[7]) + p_s1_1;
+      if (full_cf) {
+        s0 *= kScale2;
+        s1 *= kScale2;
+      } else {
+        const uint win = p.sliding_window;
+        const bool v0 = (row0_packed & 1u) != 0u;
+        const bool v1 = (row1_packed & 1u) != 0u;
+        const uint qfirst0 =
+            (win > 0u && qpos0 + 1u > win) ? (qpos0 + 1u - win) : 0u;
+        const uint qfirst1 =
+            (win > 0u && qpos1 + 1u > win) ? (qpos1 + 1u - win) : 0u;
+        const uint4 c_abs =
+            uint4(kb_col_base + uint(sn)) + uint4(0u, 1u, 2u, 3u);
+        const bool4 ok0 = v0 && (c_abs < max_valid_kv) && (c_abs >= qfirst0) &&
+                          (c_abs <= qpos0);
+        const bool4 ok1 = v1 && (c_abs < max_valid_kv) && (c_abs >= qfirst1) &&
+                          (c_abs <= qpos1);
+        s0 = select(float4(kNegInf), s0 * kScale2, ok0);
+        s1 = select(float4(kNegInf), s1 * kScale2, ok1);
+      }
+      float m0 = max(max(s0.x, s0.y), max(s0.z, s0.w));
+      m0 = max(m0, simd_shuffle_xor(m0, ushort(1)));
+      m0 = max(m0, simd_shuffle_xor(m0, ushort(8)));
+      const float nm0 = max(max_s0, m0);
+
+      float m1 = max(max(s1.x, s1.y), max(s1.z, s1.w));
+      m1 = max(m1, simd_shuffle_xor(m1, ushort(1)));
+      m1 = max(m1, simd_shuffle_xor(m1, ushort(8)));
+      const float nm1 = max(max_s1, m1);
+
+      fac0 = (max_s0 <= kNegInfHalf) ? 0.0f : fast::exp2(max_s0 - nm0);
+      fac1 = (max_s1 <= kNegInfHalf) ? 0.0f : fast::exp2(max_s1 - nm1);
+      max_s0 = nm0;
+      max_s1 = nm1;
+      sum_s0 *= fac0;
+      sum_s1 *= fac1;
+
+      float4 p0, p1;
+      if (full_cf) {
+        p0 = fast::exp2(s0 - nm0);
+        p1 = fast::exp2(s1 - nm1);
+      } else {
+        p0 = select(fast::exp2(s0 - nm0), float4(0.0f),
+                    (nm0 <= kNegInfHalf) || (s0 <= kNegInfHalf));
+        p1 = select(fast::exp2(s1 - nm1), float4(0.0f),
+                    (nm1 <= kNegInfHalf) || (s1 <= kNegInfHalf));
+      }
+      float ts0 = (p0.x + p0.y) + (p0.z + p0.w);
+      ts0 += simd_shuffle_xor(ts0, ushort(1));
+      ts0 += simd_shuffle_xor(ts0, ushort(8));
+      sum_s0 += ts0;
+
+      float ts1 = (p1.x + p1.y) + (p1.z + p1.w);
+      ts1 += simd_shuffle_xor(ts1, ushort(1));
+      ts1 += simd_shuffle_xor(ts1, ushort(8));
+      sum_s1 += ts1;
+
+      const bfloat4 bp0 = bfloat4(p0);
+      const bfloat4 bp1 = bfloat4(p1);
+      P = BF8(bp0.x, bp0.y, bp0.z, bp0.w, bp1.x, bp1.y, bp1.z, bp1.w);
+      tg_mem.xchg[row_group][0][lane].bcast.p0 = as_type<ushort4>(bp0);
+      tg_mem.xchg[row_group][0][lane].bcast.p1 = as_type<ushort4>(bp1);
+      tg_mem.xchg[row_group][0][lane].bcast.fac = float2(fac0, fac1);
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    if (d_part != 0u) {
+      const bfloat4 bp0 =
+          as_type<bfloat4>(tg_mem.xchg[row_group][0][lane].bcast.p0);
+      const bfloat4 bp1 =
+          as_type<bfloat4>(tg_mem.xchg[row_group][0][lane].bcast.p1);
+      const float2 fc = tg_mem.xchg[row_group][0][lane].bcast.fac;
+      P = BF8(bp0.x, bp0.y, bp0.z, bp0.w, bp1.x, bp1.y, bp1.z, bp1.w);
+      fac0 = fc.x;
+      fac1 = fc.y;
+    }
+
+    const F8 fac_vec(fac0, fac0, fac0, fac0, fac1, fac1, fac1, fac1);
+    O0 *= fac_vec;
+    O1 *= fac_vec;
+    O2 *= fac_vec;
+    O3 *= fac_vec;
+
+    {
+      const BF8 V0 =
+          load_tg_swizzled_bf16_bk16<BD>(tg_mem.kv_tile, d_offset + 0u, sc);
+      const BF8 V1 =
+          load_tg_swizzled_bf16_bk16<BD>(tg_mem.kv_tile, d_offset + 16u, sc);
+      nax_mma_16x32x16_nn<bfloat>(O0, O1, P, V0, V1);
+    }
+    simdgroup_barrier(mem_flags::mem_none);
+    {
+      const BF8 V2 =
+          load_tg_swizzled_bf16_bk16<BD>(tg_mem.kv_tile, d_offset + 32u, sc);
+      const BF8 V3 =
+          load_tg_swizzled_bf16_bk16<BD>(tg_mem.kv_tile, d_offset + 48u, sc);
+      nax_mma_16x32x16_nn<bfloat>(O2, O3, P, V2, V3);
+    }
+
+    if (kb + 1u < kb_end) {
+      threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+  }
+
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  float rcp0 = 0.0f, rcp1 = 0.0f;
+  if (d_part == 0u) {
+    rcp0 = (sum_s0 > 0.0f) ? (1.0f / sum_s0) : 0.0f;
+    rcp1 = (sum_s1 > 0.0f) ? (1.0f / sum_s1) : 0.0f;
+    tg_mem.xchg[row_group][0][lane].bcast.fac = float2(rcp0, rcp1);
+  }
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  if (d_part != 0u) {
+    const float2 r = tg_mem.xchg[row_group][0][lane].bcast.fac;
+    rcp0 = r.x;
+    rcp1 = r.y;
+  }
+
+  const bool ep_qv0 = (row0_packed & 1u) != 0u;
+  const bool ep_qv1 = (row1_packed & 1u) != 0u;
+  const uint ep_tok0 = row0_packed >> 8u;
+  const uint ep_qh0 = (row0_packed >> 1u) & 0x7Fu;
+  const uint ep_tok1 = row1_packed >> 8u;
+  const uint ep_qh1 = (row1_packed >> 1u) & 0x7Fu;
+
+  device const bfloat *g_row0 =
+      gate + ulong(ep_tok0) * p.gate_token_stride +
+      ulong(ep_qh0) * p.gate_head_stride + d_offset;
+  device const bfloat *g_row1 =
+      gate + ulong(ep_tok1) * p.gate_token_stride +
+      ulong(ep_qh1) * p.gate_head_stride + d_offset;
+
+  if ((p.flags & 2u) != 0u) {
+    // Disjoint 64-float (256 B) slice per SG inside kv_tile (max 8*256=2048 B <= 4096 B).
+    threadgroup float *sg_buf =
+        reinterpret_cast<threadgroup float *>(tg_mem.kv_tile) + uint(sg) * 64u;
+    const uint row_idx = uint(sc.y);
+    const uint col_base = uint(sn);
+    #pragma clang loop unroll(disable)
+    for (uint r = 0u; r < 8u; ++r) {
+      if (ep_qv0 && row_idx == r) {
+        auto write_f4 = [&](F8 oreg, uint off_c) {
+          float4 v = float4(oreg[0], oreg[1], oreg[2], oreg[3]) * rcp0;
+          if (p.gate_head_stride != 0u) {
+            ushort4 gu = *reinterpret_cast<device const ushort4 *>(
+                g_row0 + off_c + col_base);
+            if (!warp_full_rows) gu = gqa_clean_bf4_u16(gu);
+            v /= (float4(1.0f) + exp(-float4(as_type<bfloat4>(gu))));
+          }
+          *reinterpret_cast<threadgroup float4 *>(sg_buf + off_c + col_base) =
+              float4(bfloat4(v));
+        };
+        write_f4(O0, 0u); write_f4(O1, 16u); write_f4(O2, 32u); write_f4(O3, 48u);
+      }
+      simdgroup_barrier(mem_flags::mem_threadgroup);
+      const ushort r_lane = ushort(((r & 4u) << 2u) | ((r & 3u) << 1u));
+      const uint rp = simd_broadcast(row0_packed, r_lane);
+      if ((rp & 1u) != 0u) {
+        const uint tr_tok = rp >> 8u;
+        const uint tr_qh = (rp >> 1u) & 0x7Fu;
+        float v0 = sg_buf[lane * 2u];
+        float v1 = sg_buf[lane * 2u + 1u];
+        omlx_m5_fwht64_sg32(v0, v1, lane);
+        device bfloat *dst =
+            output + (ulong(tr_tok) * p.query_heads + tr_qh) * BD + d_offset;
+        *reinterpret_cast<device bfloat2 *>(dst + lane * 2u) =
+            bfloat2(bfloat(v0), bfloat(v1));
+      }
+      simdgroup_barrier(mem_flags::mem_threadgroup);
+    }
+    #pragma clang loop unroll(disable)
+    for (uint r = 0u; r < 8u; ++r) {
+      if (ep_qv1 && row_idx == r) {
+        auto write_f4 = [&](F8 oreg, uint off_c) {
+          float4 v = float4(oreg[4], oreg[5], oreg[6], oreg[7]) * rcp1;
+          if (p.gate_head_stride != 0u) {
+            ushort4 gu = *reinterpret_cast<device const ushort4 *>(
+                g_row1 + off_c + col_base);
+            if (!warp_full_rows) gu = gqa_clean_bf4_u16(gu);
+            v /= (float4(1.0f) + exp(-float4(as_type<bfloat4>(gu))));
+          }
+          *reinterpret_cast<threadgroup float4 *>(sg_buf + off_c + col_base) =
+              float4(bfloat4(v));
+        };
+        write_f4(O0, 0u); write_f4(O1, 16u); write_f4(O2, 32u); write_f4(O3, 48u);
+      }
+      simdgroup_barrier(mem_flags::mem_threadgroup);
+      const ushort r_lane = ushort(((r & 4u) << 2u) | ((r & 3u) << 1u));
+      const uint rp = simd_broadcast(row1_packed, r_lane);
+      if ((rp & 1u) != 0u) {
+        const uint tr_tok = rp >> 8u;
+        const uint tr_qh = (rp >> 1u) & 0x7Fu;
+        float v0 = sg_buf[lane * 2u];
+        float v1 = sg_buf[lane * 2u + 1u];
+        omlx_m5_fwht64_sg32(v0, v1, lane);
+        device bfloat *dst =
+            output + (ulong(tr_tok) * p.query_heads + tr_qh) * BD + d_offset;
+        *reinterpret_cast<device bfloat2 *>(dst + lane * 2u) =
+            bfloat2(bfloat(v0), bfloat(v1));
+      }
+      simdgroup_barrier(mem_flags::mem_threadgroup);
+    }
+    return;
+  }
+
+  device bfloat *o_row0 =
+      output + (ulong(ep_tok0) * p.query_heads + ep_qh0) * BD + d_offset;
+  device bfloat *o_row1 =
+      output + (ulong(ep_tok1) * p.query_heads + ep_qh1) * BD + d_offset;
+  auto store_o = [&](F8 oreg, uint off_c) {
+    if (ep_qv0) {
+      float4 o0_f = float4(oreg[0], oreg[1], oreg[2], oreg[3]) * rcp0;
+      if (p.gate_head_stride != 0u) {
+        ushort4 gu0 = *reinterpret_cast<device const ushort4 *>(
+            g_row0 + uint(sn) + off_c);
+        if (!warp_full_rows) gu0 = gqa_clean_bf4_u16(gu0);
+        o0_f /= (float4(1.0f) + exp(-float4(as_type<bfloat4>(gu0))));
+      }
+      *reinterpret_cast<device bfloat4 *>(o_row0 + uint(sn) + off_c) =
+          bfloat4(o0_f);
+    }
+    if (ep_qv1) {
+      float4 o1_f = float4(oreg[4], oreg[5], oreg[6], oreg[7]) * rcp1;
+      if (p.gate_head_stride != 0u) {
+        ushort4 gu1 = *reinterpret_cast<device const ushort4 *>(
+            g_row1 + uint(sn) + off_c);
+        if (!warp_full_rows) gu1 = gqa_clean_bf4_u16(gu1);
+        o1_f /= (float4(1.0f) + exp(-float4(as_type<bfloat4>(gu1))));
+      }
+      *reinterpret_cast<device bfloat4 *>(o_row1 + uint(sn) + off_c) =
+          bfloat4(o1_f);
+    }
+  };
+  store_o(O0, 0u);
+  store_o(O1, 16u);
+  store_o(O2, 32u);
+  store_o(O3, 48u);
+}
+
+} // namespace flash_nax
+
+[[max_total_threads_per_threadgroup(128)]]
+kernel void omlx_m5_paged_flash_prefill_gqa_bk16_wn2_nax_hd128_wm2(
+    device const bfloat *query [[buffer(0)]],
+    device const bfloat *gate [[buffer(1)]],
+    device const bfloat *cache_key [[buffer(2)]],
+    device const bfloat *cache_value [[buffer(3)]],
+    device bfloat *output [[buffer(4)]],
+    device const uint *page_table [[buffer(5)]],
+    device const uint *positions [[buffer(6)]],
+    constant MusePagedAttentionParams &params [[buffer(7)]],
+    ushort lane [[thread_index_in_simdgroup]],
+    ushort sg [[simdgroup_index_in_threadgroup]],
+    uint3 tg [[threadgroup_position_in_grid]]) {
+  alignas(16) threadgroup flash_nax::FlashGqaBk16TgStorageBf16<2u, 128u> tg_mem;
+  flash_nax::flash_bk16_wn2_bf16_hd128_muse_impl<2u>(
+      query, gate, cache_key, cache_value, output, page_table, positions,
+      params, tg_mem, lane, sg, tg);
+}
+
+[[max_total_threads_per_threadgroup(256)]]
+kernel void omlx_m5_paged_flash_prefill_gqa_bk16_wn2_nax_hd128_wm4(
+    device const bfloat *query [[buffer(0)]],
+    device const bfloat *gate [[buffer(1)]],
+    device const bfloat *cache_key [[buffer(2)]],
+    device const bfloat *cache_value [[buffer(3)]],
+    device bfloat *output [[buffer(4)]],
+    device const uint *page_table [[buffer(5)]],
+    device const uint *positions [[buffer(6)]],
+    constant MusePagedAttentionParams &params [[buffer(7)]],
+    ushort lane [[thread_index_in_simdgroup]],
+    ushort sg [[simdgroup_index_in_threadgroup]],
+    uint3 tg [[threadgroup_position_in_grid]]) {
+  alignas(16) threadgroup flash_nax::FlashGqaBk16TgStorageBf16<4u, 128u> tg_mem;
+  flash_nax::flash_bk16_wn2_bf16_hd128_muse_impl<4u>(
+      query, gate, cache_key, cache_value, output, page_table, positions,
+      params, tg_mem, lane, sg, tg);
 }

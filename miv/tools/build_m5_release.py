@@ -108,6 +108,7 @@ PROVIDER_SUPPORTED_TOPOLOGIES = [
     "deepseek_mla_moe",
     "deepseek_mla_dense",
     "deepseek_v41_ced_moe384_engram_v1",
+    "muse_glimmer_swa_nope_dense",
 ]
 
 PROVIDER_SUPPORTED_MODEL_TYPES = [
@@ -125,6 +126,8 @@ PROVIDER_SUPPORTED_MODEL_TYPES = [
     "qwen3_8_moe",
     "deepseek_v41",
     "deepseek_v4",
+    "muse_glimmer",
+    "muse_glimmer_text",
 ]
 
 PROVIDER_SUPPORTED_DRAFT_ARCHITECTURES = ["DFlash2DraftModel"]
@@ -174,6 +177,7 @@ PROVIDER_SUPPORTED_DFLASH2_MODELS = [
     "incoai/Qwen3.6-0.8B-DFlash2",
     "z-lab/Qwen3.8-0.8B-DFlash2",
     "incoai/Qwen3.8-0.8B-DFlash2",
+    "meta-models/Muse-Glimmer-1.5-30B-assistant",
 ]
 
 PROVIDER_ARTIFACT_EXTENSIONS = [".miv", ".omlxm5"]

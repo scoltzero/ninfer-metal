@@ -140,6 +140,35 @@ inline void emit_add_rmsnorm_a8_g64(Encoder &e, Ref hidden, Ref delta,
             tokens_patch);
 }
 
+// [MODEL:Muse-Glimmer-1.5-30B] Stage 3 (WI3.3): Fused Sandwich Norm
+// (hidden += post_norm(delta) -> pre_norm(hidden) -> optional FWHT-64 -> INT8 g64).
+inline void emit_sandwich_postnorm_add_prenorm_a8_g64(
+    Encoder &e, Ref hidden, Ref delta, Ref post_weight, Ref pre_weight,
+    Ref opt_out_bf16, Ref qa_out, Ref sa_out, Ref ra_out, U32 k,
+    float post_eps, float post_off, float pre_eps, float pre_off,
+    bool write_bf16 = false, std::optional<U32> explicit_t = {},
+    std::optional<U32> mp_override = {}, bool fwht64 = false,
+    bool skip_ra = false) {
+  if ((k % 64u) != 0u || k == 0u) {
+    throw std::invalid_argument(
+        "emit_sandwich_postnorm_add_prenorm_a8_g64 requires k % 64 == 0");
+  }
+  const U32 t = explicit_t.value_or(e.profile.capacity);
+  const U32 mp = mp_override.value_or(w4a8_nax_mp(t));
+  const std::optional<U32> tokens_patch =
+      explicit_t.has_value() || t == 1u ? std::nullopt : std::optional<U32>(1u);
+  const U32 flags =
+      (write_bf16 ? 1u : 0u) | (fwht64 ? 2u : 0u) | (skip_ra ? 4u : 0u);
+  auto &d = e.emit("w4a8_nax", "omlx_m5_sandwich_postnorm_add_prenorm_a8_g64",
+                   {.width = 128u, .height = mp}, {.width = 128u},
+                   {hidden, delta, post_weight, pre_weight, opt_out_bf16,
+                    qa_out, sa_out, ra_out});
+  e.dynamic(d, 8,
+            words({k, t, mp, word(post_eps), word(post_off), word(pre_eps),
+                   word(pre_off), flags}),
+            tokens_patch);
+}
+
 // Standalone BF16 -> GS64 (Qa, Sa, Ra) quantization (e.g. Full-Attn mix -> o_proj).
 inline void emit_quantize_a8_g64(Encoder &e, Ref input, Ref qa_out, Ref sa_out,
                                  Ref ra_out, U32 k,

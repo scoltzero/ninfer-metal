@@ -572,6 +572,8 @@ KNOWN_MODEL_TYPE_HINTS = frozenset(
         "deepseek_v41",
         "deepseek_v41_text",
         "deepseek_mla",
+        "muse_glimmer",
+        "muse_glimmer_text",
     }
 )
 
@@ -584,6 +586,10 @@ _NON_TEXT_TENSOR_PREFIXES = (
     "model.vision_tower.",
     "vision_model.",
     "model.vision_model.",
+    "vision_adapter.",
+    "model.vision_adapter.",
+    "vision_projection.",
+    "model.vision_projection.",
     "multi_modal_projector.",
     "model.multi_modal_projector.",
     "mm_projector.",
@@ -601,6 +607,8 @@ _NON_TEXT_TENSOR_INFIXES = (
     ".vision.",
     ".vision_tower.",
     ".vision_model.",
+    ".vision_adapter.",
+    ".vision_projection.",
     ".multi_modal_projector.",
     ".mm_projector.",
     ".aligner.",
@@ -822,6 +830,9 @@ def infer_weight_use(name: str) -> str:
     for projection in ("q_proj", "k_proj", "v_proj", "o_proj"):
         if f".self_attn.{projection}" in probe:
             return f"attention_{projection.removesuffix('_proj')}"
+    # [MODEL:Muse-Glimmer-1.5-30B] Separate sigmoid attention output gate projection.
+    if ".self_attn.gate_proj" in probe:
+        return "attention_gate"
     return "linear"
 
 
@@ -877,6 +888,7 @@ def is_fwht64_eligible(
         return bool(fwht64_qwen4_hc) and in_features >= 64 and (in_features % 64) == 0
     if use.startswith("qwen4_") or use in (
         "embedding",
+        "lm_head",
         "mla_kv_b",
         "deepseek_indexer",
         "deepseek_engram",
@@ -2497,6 +2509,21 @@ def _compute_v2_flags_and_features(
                 for obj in objects
             ):
                 targets.append(hc_use)
+        # [MODEL:Muse-Glimmer-1.5-30B] Record extra FWHT-64 projection roles when rotated.
+        for extra_use in (
+            "attention_q",
+            "attention_k",
+            "attention_v",
+            "attention_gate",
+            "mlp_gate",
+            "mlp_up",
+        ):
+            if any(
+                obj.get("input_transform") == "fwht64"
+                and infer_weight_use(str(obj.get("name", ""))) == extra_use
+                for obj in objects
+            ):
+                targets.append(extra_use)
     features: dict[str, Any] = {
         "fwht64_prerotated": has_fwht,
         "fwht64_targets": targets,
@@ -2644,6 +2671,14 @@ def _is_deepseek_v41_raw_config(raw_config: dict[str, Any]) -> bool:
     mt = str(raw_config.get("model_type") or "").strip().lower()
     tmt = str(text_cfg.get("model_type") or "").strip().lower()
     return mt in ("deepseek_v41", "deepseek_v41_text") or tmt in ("deepseek_v41", "deepseek_v41_text")
+
+
+# [MODEL:Muse-Glimmer-1.5-30B] Detect Muse-Glimmer multimodal/text checkpoints.
+def _is_muse_glimmer_raw_config(raw_config: dict[str, Any]) -> bool:
+    text_cfg = raw_config.get("text_config") if isinstance(raw_config.get("text_config"), dict) else raw_config
+    mt = str(raw_config.get("model_type") or "").strip().lower()
+    tmt = str(text_cfg.get("model_type") or "").strip().lower()
+    return mt in ("muse_glimmer", "muse_glimmer_text") or tmt in ("muse_glimmer", "muse_glimmer_text")
 
 
 _BARE_HF_EXPERT_WEIGHT_RE = re.compile(
@@ -3179,6 +3214,7 @@ def resolve_source_plan(
 
     # Structural backbone prefix discovery (zero hardcoded prefix list)
     is_dsv41 = _is_deepseek_v41_raw_config(raw_config)
+    is_muse_glimmer = (not is_dflash2) and (not is_dsv41) and _is_muse_glimmer_raw_config(raw_config)
     text_only_names = [
         n
         for n in sorted(canonical_tensors)
@@ -3813,6 +3849,10 @@ def resolve_source_plan(
             else:
                 _req_dir("input_norm", lp + "input_layernorm.weight")
                 _req_dir("post_norm", lp + "post_attention_layernorm.weight")
+                # [MODEL:Muse-Glimmer-1.5-30B] Require Sandwich pre/post FFN CenteredRMSNorm weights.
+                if is_muse_glimmer:
+                    _req_dir("pre_ffn_norm", lp + "pre_feedforward_layernorm.weight")
+                    _req_dir("post_ffn_norm", lp + "post_feedforward_layernorm.weight")
 
             if (l_idx + 1) in ple_layer_ids:
                 pp = lp + "ple."
@@ -3863,12 +3903,17 @@ def resolve_source_plan(
                 _req_dir("gdn.A_log", gp + "A_log")
                 _req_dir("gdn.norm", gp + "norm.weight")
             else:
-                attn_kind = "qsa_sparse_attention" if has_qsa else "full_attention"
+                if is_muse_glimmer:
+                    attn_kind = "sliding_attention" if cfg_lt == "sliding_attention" else "full_attention"
+                else:
+                    attn_kind = "qsa_sparse_attention" if has_qsa else "full_attention"
                 ap = lp + "self_attn."
                 _req_lin("attn.q", ap + "q_proj")
                 _req_lin("attn.k", ap + "k_proj")
                 _req_lin("attn.v", ap + "v_proj")
                 _req_lin("attn.o", ap + "o_proj")
+                if is_muse_glimmer:
+                    _req_lin("attn.gate", ap + "gate_proj")
                 if (ap + "q_norm.weight") in direct_tensors:
                     l_slots["attn.q_norm"] = ap + "q_norm.weight"
                 if (ap + "k_norm.weight") in direct_tensors:
@@ -3911,7 +3956,11 @@ def resolve_source_plan(
                     "layer_index": l_idx,
                     "prefix": lp,
                     "attn_kind": attn_kind,
-                    "norm_kind": "hyper_connection" if has_hc else "rmsnorm",
+                    "norm_kind": (
+                        "sandwich_centered_rmsnorm"
+                        if is_muse_glimmer
+                        else ("hyper_connection" if has_hc else "rmsnorm")
+                    ),
                     "mlp_kind": mlp_kind,
                     "has_ple": (l_idx + 1) in ple_layer_ids,
                     "slots": l_slots,
@@ -5106,6 +5155,7 @@ def _evaluate_graph_capability_gate(
     text_mt = str((raw_config.get("text_config") or {}).get("model_type") or "").strip()
     is_dflash2 = config_layout == "dflash2"
     is_dsv41 = _is_deepseek_v41_raw_config(raw_config)
+    is_muse_glimmer = (not is_dflash2) and (not is_dsv41) and _is_muse_glimmer_raw_config(raw_config)
     hint_matched = (
         True
         if (is_dflash2 and root_mt.lower() == "qwen3") or is_dsv41
@@ -5369,11 +5419,16 @@ def _evaluate_graph_capability_gate(
     if is_qwen4 and isinstance(raw_ltypes, list):
         raw_ltypes = ["full_attention" if lt == "qwen_sparse_attention" else lt for lt in raw_ltypes]
     if isinstance(raw_ltypes, list):
+        allowed_ltypes = (
+            ("full_attention", "sliding_attention")
+            if is_muse_glimmer
+            else ("full_attention", "linear_attention", "mla_attention")
+        )
         for idx, lt in enumerate(raw_ltypes):
-            if str(lt) not in ("full_attention", "linear_attention", "mla_attention"):
+            if str(lt) not in allowed_ltypes:
                 return _fail(
                     "unsupported_layer_type",
-                    f"Unsupported layer_type '{lt}' at layer {idx}; supported text layer_types are ['full_attention', 'linear_attention', 'mla_attention']",
+                    f"Unsupported layer_type '{lt}' at layer {idx}; supported text layer_types are {list(allowed_ltypes)}",
                 )
     act = text_cfg.get("hidden_act", text_cfg.get("hidden_activation"))
     if act is not None and str(act).strip().lower() not in ("silu", "swiglu"):
@@ -5807,10 +5862,28 @@ def _evaluate_graph_capability_gate(
         ]
 
     full_attn_indices = [i for i, lt in enumerate(layer_types) if lt in ("full_attention", "mla_attention")]
+    sliding_attn_indices = [i for i, lt in enumerate(layer_types) if lt == "sliding_attention"]
     lin_attn_indices = [i for i, lt in enumerate(layer_types) if lt == "linear_attention"]
     base_gate["full_attention_layers"] = len(full_attn_indices)
+    base_gate["sliding_attention_layers"] = len(sliding_attn_indices)
     base_gate["linear_attention_layers"] = len(lin_attn_indices)
-    if is_qwen4:
+    if is_muse_glimmer:
+        # [MODEL:Muse-Glimmer-1.5-30B] Validate sliding_window and per-layer layer_rope_theta.
+        sw = _opt_int(text_cfg, "sliding_window")
+        if sw <= 0:
+            return _fail(
+                "invalid_sliding_window",
+                f"Muse-Glimmer requires positive sliding_window, got {text_cfg.get('sliding_window')!r}",
+            )
+        lrt = text_cfg.get("layer_rope_theta")
+        if lrt is not None and (not isinstance(lrt, list) or len(lrt) != n_layers):
+            return _fail(
+                "invalid_layer_rope_theta",
+                f"Muse-Glimmer layer_rope_theta must be a list of length {n_layers}",
+            )
+        base_gate["topology"] = "muse_glimmer_swa_nope_dense"
+        base_gate["sliding_window"] = sw
+    elif is_qwen4:
         hc = _opt_int(text_cfg, "hc_count")
         ple_ids = text_cfg.get("ple_layer_ids", [])
         if hc < 2 or _opt_int(text_cfg, "hc_lowrank") <= 0:
@@ -6072,7 +6145,12 @@ def _evaluate_graph_capability_gate(
         q_dim = q_heads * head_dim
         gate_flags: set[bool] = set()
         qk_norm_flags: set[bool] = set()
-        for l_idx in full_attn_indices:
+        attn_indices = (
+            sorted(full_attn_indices + sliding_attn_indices)
+            if is_muse_glimmer
+            else full_attn_indices
+        )
+        for l_idx in attn_indices:
             q_found = _find_module_by_suffix(f"layers.{l_idx}.self_attn.q_proj")
             if q_found is None:
                 return _fail(
@@ -6088,7 +6166,30 @@ def _evaluate_graph_capability_gate(
                     blocker_shape=q_tinfo.shape,
                 )
             n_q = int(q_tinfo.shape[0])
-            if n_q == 2 * q_dim:
+            if is_muse_glimmer:
+                if n_q != q_dim:
+                    return _fail(
+                        "invalid_q_proj_shape",
+                        f"Muse-Glimmer layer {l_idx} '{q_tinfo.name}' output rows N_q={n_q} != {q_dim}",
+                        blocker_tensor=q_tinfo.name,
+                        blocker_shape=q_tinfo.shape,
+                    )
+                g_found = _find_module_by_suffix(f"layers.{l_idx}.self_attn.gate_proj")
+                if g_found is None:
+                    return _fail(
+                        "missing_required_tensor",
+                        f"Missing required Muse-Glimmer attention gate 'layers.{l_idx}.self_attn.gate_proj'",
+                    )
+                _, g_tinfo = g_found
+                if len(g_tinfo.shape) != 2 or tuple(int(d) for d in g_tinfo.shape) != (q_dim, h):
+                    return _fail(
+                        "invalid_gate_proj_shape",
+                        f"Muse-Glimmer layer {l_idx} '{g_tinfo.name}' expected shape ({q_dim}, {h}), got {list(g_tinfo.shape)}",
+                        blocker_tensor=g_tinfo.name,
+                        blocker_shape=g_tinfo.shape,
+                    )
+                gate_flags.add(True)
+            elif n_q == 2 * q_dim:
                 gate_flags.add(True)
             elif n_q == q_dim:
                 gate_flags.add(False)
@@ -6135,12 +6236,32 @@ def _evaluate_graph_capability_gate(
                 "attn_output_gate_config_mismatch",
                 f"Config declares has_attn_output_gate={explicit_gate}, but self_attn.q_proj shape indicates {detected_gate}",
             )
-        base_gate["has_attn_output_gate"] = detected_gate
-        base_gate["has_qk_norm"] = next(iter(qk_norm_flags)) if qk_norm_flags else False
+        base_gate["has_attn_output_gate"] = True if is_muse_glimmer else detected_gate
+        base_gate["has_qk_norm"] = (
+            False
+            if is_muse_glimmer
+            else (next(iter(qk_norm_flags)) if qk_norm_flags else False)
+        )
+        if is_muse_glimmer:
+            base_gate["has_weightless_qk_norm"] = True
 
     # Per-layer norms, GDN & MLP/MoE completeness check (honors DeepSeek `first_k_dense_replace`!)
+    req_layer_norms = (
+        ()
+        if is_qwen4
+        else (
+            (
+                "input_layernorm.weight",
+                "post_attention_layernorm.weight",
+                "pre_feedforward_layernorm.weight",
+                "post_feedforward_layernorm.weight",
+            )
+            if is_muse_glimmer
+            else ("input_layernorm.weight", "post_attention_layernorm.weight")
+        )
+    )
     for l_idx, ltype in enumerate(layer_types):
-        for norm_suf in () if is_qwen4 else ("input_layernorm.weight", "post_attention_layernorm.weight"):
+        for norm_suf in req_layer_norms:
             if not _has_tensor_suffix(f"layers.{l_idx}.{norm_suf}"):
                 return _fail(
                     "missing_required_tensor",

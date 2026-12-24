@@ -663,6 +663,166 @@ std::optional<DeltaTurnEncodeResult> try_render_and_encode_dsv41_delta_turns(
   return out;
 }
 
+std::optional<DeltaTurnEncodeResult> try_render_and_encode_muse_delta_turns(
+    const ChatTemplate &tmpl, const Tokenizer &tok,
+    std::string_view prev_last_role,
+    const OrderedJson &all_normalized_messages, std::size_t matched_k,
+    const OrderedJson *prev_assistant_msg, const OrderedJson &delta_messages,
+    const OrderedJson &normalized_tools, const OrderedJson &template_kwargs,
+    bool add_generation_prompt, const std::function<bool()> &is_cancelled) {
+  constexpr std::string_view kMuseStart = "<|start|>";
+  constexpr std::string_view kMuseEot = "<|eot|>";
+  if (!delta_messages.is_array() || delta_messages.empty()) {
+    return std::nullopt;
+  }
+  const std::string delta_first_role = message_role(delta_messages[0]);
+  // Muse chat_template.jinja uses <|eom|> when consecutive messages share a role;
+  // only splice across alternating roles where the prior turn closes with <|eot|>.
+  if (delta_first_role.empty() || delta_first_role == prev_last_role) {
+    return std::nullopt;
+  }
+  check_cancelled(is_cancelled);
+
+  OrderedJson anchor_only = OrderedJson::array();
+  anchor_only.push_back(OrderedJson{
+      {"role", "system"},
+      {"content", ""},
+  });
+  anchor_only.push_back(OrderedJson{
+      {"role", "user"},
+      {"content", std::string(kDeltaAnchorContent)},
+  });
+
+  // Ensure any tool message lacking an explicit name resolves its tool_call_id
+  // via the matching preceding assistant message (chat_template.jinja:237-246).
+  std::vector<std::string> needed_tcids;
+  for (const auto &msg : delta_messages) {
+    if (message_role(msg) != "tool") {
+      continue;
+    }
+    const bool has_name =
+        msg.contains("name") && msg["name"].is_string() &&
+        !msg["name"].get_ref<const std::string &>().empty();
+    if (!has_name && msg.contains("tool_call_id") &&
+        msg["tool_call_id"].is_string()) {
+      needed_tcids.push_back(msg["tool_call_id"].get<std::string>());
+    }
+  }
+  bool pushed_prev_asst = false;
+  if (!needed_tcids.empty() && all_normalized_messages.is_array()) {
+    const std::size_t scan_end =
+        std::min<std::size_t>(all_normalized_messages.size(), matched_k + 1U);
+    for (std::size_t i = 0; i < scan_end; ++i) {
+      const auto &m = all_normalized_messages[i];
+      if (message_role(m) != "assistant" || !m.contains("tool_calls") ||
+          !m["tool_calls"].is_array()) {
+        continue;
+      }
+      bool matches = false;
+      for (const auto &tc : m["tool_calls"]) {
+        if (tc.is_object() && tc.contains("id") && tc["id"].is_string()) {
+          const auto &id = tc["id"].get_ref<const std::string &>();
+          if (std::find(needed_tcids.begin(), needed_tcids.end(), id) !=
+              needed_tcids.end()) {
+            matches = true;
+            break;
+          }
+        }
+      }
+      if (matches) {
+        if (prev_assistant_msg != nullptr && i == matched_k) {
+          pushed_prev_asst = true;
+        }
+        anchor_only.push_back(m);
+      }
+    }
+  }
+  if (!pushed_prev_asst && prev_assistant_msg != nullptr &&
+      prev_assistant_msg->is_object() && prev_last_role == "assistant") {
+    anchor_only.push_back(*prev_assistant_msg);
+  }
+  if (prev_last_role == "assistant" &&
+      message_role(anchor_only.back()) != "assistant") {
+    anchor_only.push_back(OrderedJson{
+        {"role", "assistant"},
+        {"content", "ok"},
+    });
+  }
+
+  OrderedJson anchored_delta = anchor_only;
+  for (const auto &msg : delta_messages) {
+    anchored_delta.push_back(msg);
+  }
+
+  ChatRenderResult anchor_rendered = tmpl.render_ordered(
+      anchor_only, normalized_tools, template_kwargs,
+      /*add_generation_prompt=*/false);
+  if (anchor_rendered.prompt_text.empty() ||
+      !anchor_rendered.prompt_text.ends_with(kMuseEot)) {
+    return std::nullopt;
+  }
+
+  check_cancelled(is_cancelled);
+
+  ChatRenderResult anchored_nogen = tmpl.render_ordered(
+      anchored_delta, normalized_tools, template_kwargs,
+      /*add_generation_prompt=*/false);
+  ChatRenderResult anchored_gen = add_generation_prompt
+                                      ? tmpl.render_ordered(
+                                            anchored_delta, normalized_tools,
+                                            template_kwargs,
+                                            /*add_generation_prompt=*/true)
+                                      : anchored_nogen;
+  const std::size_t strip_len = anchor_rendered.prompt_text.size();
+  if (anchored_gen.prompt_text.size() <= strip_len ||
+      anchored_nogen.prompt_text.size() <= strip_len ||
+      !anchored_gen.prompt_text.starts_with(anchor_rendered.prompt_text) ||
+      !anchored_nogen.prompt_text.starts_with(anchor_rendered.prompt_text) ||
+      !anchored_gen.prompt_text.starts_with(anchored_nogen.prompt_text)) {
+    return std::nullopt;
+  }
+
+  std::string delta_text = anchored_gen.prompt_text.substr(strip_len);
+  const std::size_t delta_history_byte_end =
+      anchored_nogen.prompt_text.size() - strip_len;
+  std::vector<ByteSpan> delta_spans;
+  delta_spans.reserve(anchored_gen.literal_spans.size());
+  for (const ByteSpan span : anchored_gen.literal_spans) {
+    if (span.end <= strip_len) {
+      continue;
+    }
+    if (span.begin < strip_len) {
+      return std::nullopt;
+    }
+    delta_spans.push_back(
+        ByteSpan{.begin = span.begin - strip_len, .end = span.end - strip_len});
+  }
+  if (!delta_text.starts_with(kMuseStart) ||
+      overlaps(delta_spans, 0, kMuseStart.size())) {
+    return std::nullopt;
+  }
+
+  std::vector<std::size_t> byte_boundaries = {delta_history_byte_end};
+  EncodeOptions encode_opts;
+  encode_opts.is_cancelled = is_cancelled;
+  const BoundaryEncodedText encoded = tok.encode_with_boundaries(
+      delta_text, byte_boundaries, encode_opts, delta_spans);
+
+  DeltaTurnEncodeResult out;
+  out.delta_text = std::move(delta_text);
+  out.delta_literal_spans = std::move(delta_spans);
+  out.delta_tokens.reserve(encoded.input_ids.size());
+  for (const int id : encoded.input_ids) {
+    out.delta_tokens.push_back(static_cast<std::int32_t>(id));
+  }
+  out.delta_history_byte_end = delta_history_byte_end;
+  out.delta_history_token_count =
+      encoded.boundaries[0].exact_frontier.value_or(
+          encoded.boundaries[0].stable_frontier);
+  out.prompt_opens_think = anchored_gen.prompt_opens_think;
+  return out;
+}
+
 std::vector<std::int32_t> to_int32_tokens(const std::vector<int> &src) {
   std::vector<std::int32_t> out;
   out.reserve(src.size());
@@ -1171,15 +1331,21 @@ PreparedPromptPlan PromptPreparationCache::prepare_chat_prompt(
               ? &normalized_messages[matched_k]
               : nullptr;
       auto delta_res =
-          tmpl.metadata().uses_deepseek_v41_dsml
-              ? try_render_and_encode_dsv41_delta_turns(
-                    tmpl, tok, prev_role, prev_asst_ptr, delta_messages,
-                    normalized_tools, template_kwargs,
-                    /*add_generation_prompt=*/true, is_cancelled)
-              : try_render_and_encode_delta_turns(
-                    tmpl, tok, prev_role, delta_messages, template_kwargs,
-                    /*add_generation_prompt=*/true, delta_explicit_indices,
-                    is_cancelled);
+          tmpl.metadata().uses_muse_channel_atem
+              ? try_render_and_encode_muse_delta_turns(
+                    tmpl, tok, prev_role, normalized_messages, matched_k,
+                    prev_asst_ptr, delta_messages, normalized_tools,
+                    template_kwargs, /*add_generation_prompt=*/true,
+                    is_cancelled)
+              : (tmpl.metadata().uses_deepseek_v41_dsml
+                     ? try_render_and_encode_dsv41_delta_turns(
+                           tmpl, tok, prev_role, prev_asst_ptr, delta_messages,
+                           normalized_tools, template_kwargs,
+                           /*add_generation_prompt=*/true, is_cancelled)
+                     : try_render_and_encode_delta_turns(
+                           tmpl, tok, prev_role, delta_messages,
+                           template_kwargs, /*add_generation_prompt=*/true,
+                           delta_explicit_indices, is_cancelled));
       if (delta_res.has_value()) {
         std::vector<std::int32_t> combined_tokens;
         const std::size_t l3_tok_count =
@@ -1535,13 +1701,18 @@ PreparedPromptPlan PromptPreparationCache::prepare_chat_prompt(
       tmpl.metadata().uses_deepseek_v41_dsml &&
       !dsv41_effective_drop_thinking(normalized_tools, template_kwargs) &&
       history_tok_end > 0U && history_tok_end < total_tokens;
+  const bool muse_l2_eligible =
+      tmpl.metadata().uses_muse_channel_atem && history_byte_end.has_value() &&
+      std::string_view(rendered.prompt_text)
+          .substr(0, *history_byte_end)
+          .ends_with("<|eot|>");
   std::optional<IncrementalMessagePrefix> new_prefix;
   if (l2_capacity_ > 0U && msg_count > 0U && history_byte_end.has_value() &&
       history_pending_idx.has_value() && history_tok_end > 0U &&
       history_tok_end < total_tokens &&
       (ends_with_chatml_turn_close(std::string_view(rendered.prompt_text)
                                        .substr(0, *history_byte_end)) ||
-       dsv41_l2_eligible)) {
+       dsv41_l2_eligible || muse_l2_eligible)) {
     IncrementalMessagePrefix pref;
     pref.message_count = msg_count;
     pref.last_message_role = message_role(normalized_messages[msg_count - 1U]);

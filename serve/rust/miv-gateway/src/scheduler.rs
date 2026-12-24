@@ -62,7 +62,9 @@ use crate::{
 
 #[path = "output_decorator.rs"]
 mod output_decorator;
-use output_decorator::{MivQwen3ReasoningParser, MivQwenToolParser};
+use output_decorator::{
+    MivMuseReasoningParser, MivMuseToolParser, MivQwen3ReasoningParser, MivQwenToolParser,
+};
 
 type BoxStream<T> = Pin<Box<dyn Stream<Item = Result<T, Status>> + Send>>;
 
@@ -162,6 +164,7 @@ fn trailing_incomplete_utf8_tokens(
 pub struct MivScheduler {
     model_id: String,
     tool_parser: Option<String>,
+    reasoning_parser: Option<String>,
     think_open_tag: String,
     think_close_tag: String,
     state: Weak<GatewayAppState>,
@@ -278,6 +281,7 @@ impl MivScheduler {
 
     fn execute_submit(
         sched_model: &str,
+        reasoning_parser: Option<&str>,
         think_open_tag: &str,
         think_close_tag: &str,
         state: &GatewayAppState,
@@ -304,7 +308,10 @@ impl MivScheduler {
             ),
         };
         res.map(|(prep, h)| {
-            let prefix_ids: Vec<u32> = if has_chat && prep.prompt_opens_think != req.require_reasoning {
+            // [MODEL:Muse-Glimmer-1.5-30B] Muse emits `to=self<|message|>` / `to=user<|message|>`
+            // channel headers directly rather than prefilled `<think>` tags.
+            let is_muse_channel = matches!(reasoning_parser, Some("muse") | Some("muse_glimmer"));
+            let prefix_ids: Vec<u32> = if has_chat && !is_muse_channel && prep.prompt_opens_think != req.require_reasoning {
                 let tag = if prep.prompt_opens_think {
                     if think_open_tag.is_empty() { "<think>" } else { think_open_tag }
                 } else if think_close_tag.is_empty() {
@@ -892,6 +899,7 @@ impl SglangScheduler for MivScheduler {
         // can fire throughout long 100K+ prefills, without any relay task/channel hop.
         if req.stream {
             let sched_model = self.model_id.clone();
+            let reasoning_parser = self.reasoning_parser.clone();
             let think_open_tag = self.think_open_tag.clone();
             let think_close_tag = self.think_close_tag.clone();
             let st_submit = state.clone();
@@ -908,6 +916,7 @@ impl SglangScheduler for MivScheduler {
             let submit_handle = tokio::task::spawn_blocking(move || {
                 let res = MivScheduler::execute_submit(
                     &sched_model,
+                    reasoning_parser.as_deref(),
                     &think_open_tag,
                     &think_close_tag,
                     &st_submit,
@@ -957,6 +966,7 @@ impl SglangScheduler for MivScheduler {
         }
         let st = state.clone();
         let sched_model = self.model_id.clone();
+        let reasoning_parser = self.reasoning_parser.clone();
         let think_open_tag = self.think_open_tag.clone();
         let think_close_tag = self.think_close_tag.clone();
         let ctx2 = ctx.clone();
@@ -964,6 +974,7 @@ impl SglangScheduler for MivScheduler {
         let submitted = tokio::task::spawn_blocking(move || {
             MivScheduler::execute_submit(
                 &sched_model,
+                reasoning_parser.as_deref(),
                 &think_open_tag,
                 &think_close_tag,
                 &st,
@@ -1152,6 +1163,7 @@ fn map_reasoning_parser_name(raw: Option<&str>, has_parser: impl Fn(&str) -> boo
         return "miv_qwen3".to_string();
     };
     let candidate = match s {
+        "muse" | "muse_glimmer" => "muse",
         "qwen3" | "qwen3_thinking" | "qwen" | "hermes" | "gemma4" | "gemma"
         | "minimax_m3" | "miv_qwen3" => "miv_qwen3",
         "deepseek-r1" | "deepseek_r1" => "deepseek_r1",
@@ -1178,6 +1190,7 @@ fn map_tool_parser_name(raw: Option<&str>, has_parser: impl Fn(&str) -> bool) ->
         return "miv_qwen".to_string();
     };
     let candidate = match s {
+        "muse" | "muse_glimmer" => "muse",
         "qwen3_coder" | "qwen25" | "qwen" | "qwen_xml" | "qwen_coder" | "hermes"
         | "json_tools" | "miv_qwen" => "miv_qwen",
         "deepseek_v3" | "deepseek" => "deepseek",
@@ -1248,10 +1261,14 @@ impl SmgPlane {
         if let Some(f) = &ctx.reasoning_parser_factory {
             f.registry()
                 .register_parser("miv_qwen3", || Box::new(MivQwen3ReasoningParser::new()));
+            f.registry()
+                .register_parser("muse", || Box::new(MivMuseReasoningParser::new()));
         }
         if let Some(f) = &ctx.tool_parser_factory {
             f.registry()
                 .register_parser("miv_qwen", || Box::new(MivQwenToolParser::new()));
+            f.registry()
+                .register_parser("muse", || Box::new(MivMuseToolParser::new()));
         }
         let gw = Arc::new(Gateway::new(ctx.worker_registry.clone()));
         let router = RouterFactory::create_router(&ctx)
@@ -1357,6 +1374,7 @@ impl SmgPlane {
         let (channel, server) = inproc_channel(MivScheduler {
             model_id: meta.id.clone(),
             tool_parser: meta.tool_parser.clone(),
+            reasoning_parser: meta.reasoning_parser.clone(),
             think_open_tag: meta.think_open_tag.clone(),
             think_close_tag: meta.think_close_tag.clone(),
             state: Arc::downgrade(state),
@@ -1836,5 +1854,183 @@ mod tests {
             assert_eq!(distinct_indices.len(), 2, "turn {turn} expected 2 parallel DSML invokes");
             assert_eq!(tool_names, vec!["read_file", "run_cmd"], "turn {turn} tool names mismatch");
         }
+    }
+
+    #[tokio::test]
+    async fn muse_channel_reasoning_and_atem_tool_streaming() {
+        let rf = smg::reasoning_parser::ParserFactory::new();
+        let tf = smg::tool_parser::ParserFactory::new();
+        rf.registry().register_parser("muse", || Box::new(MivMuseReasoningParser::new()));
+        tf.registry().register_parser("muse", || Box::new(MivMuseToolParser::new()));
+        assert_eq!(
+            map_reasoning_parser_name(Some("muse_glimmer"), |n| rf.registry().has_parser(n)),
+            "muse"
+        );
+        assert_eq!(
+            map_tool_parser_name(Some("muse"), |n| tf.registry().has_parser(n)),
+            "muse"
+        );
+
+        let tools = vec![
+            Tool {
+                tool_type: "function".to_string(),
+                function: Function {
+                    name: "get_weather".to_string(),
+                    description: None,
+                    parameters: serde_json::json!({
+                        "type": "object",
+                        "properties": {
+                            "city": {"type": "string"},
+                            "days": {"type": "integer"},
+                            "metric": {"type": "boolean"}
+                        }
+                    }),
+                    strict: None,
+                },
+            },
+            Tool {
+                tool_type: "function".to_string(),
+                function: Function {
+                    name: "calc".to_string(),
+                    description: None,
+                    parameters: serde_json::json!({
+                        "type": "object",
+                        "properties": {"expr": {"type": "string"}}
+                    }),
+                    strict: None,
+                },
+            },
+        ];
+
+        // 1. Standard leading `to=self` + `to=user` with 1-char streaming.
+        let sample1 = " to=self<|message|>17*23=391<|eom|><|start|>assistant to=user<|message|>391<|eot|>";
+        let mut rp = MivMuseReasoningParser::new();
+        let mut r_acc = String::new();
+        let mut n_acc = String::new();
+        for ch in sample1.chars() {
+            let mut b = [0u8; 4];
+            let s = ch.encode_utf8(&mut b);
+            let res = rp.parse_reasoning_streaming_incremental(s).unwrap();
+            r_acc.push_str(&res.reasoning_text);
+            n_acc.push_str(&res.normal_text);
+        }
+        let fl = rp.flush().unwrap();
+        r_acc.push_str(&fl.reasoning_text);
+        n_acc.push_str(&fl.normal_text);
+        assert_eq!(r_acc, "17*23=391");
+        assert_eq!(n_acc, "391");
+
+        // 2. `to=self` + `to=commentary` + `to=user`.
+        let mut rp2 = MivMuseReasoningParser::new();
+        let r2 = rp2.detect_and_parse_reasoning(
+            "<|start|>assistant to=self<|message|>plan<|eom|>\
+             <|start|>assistant to=commentary<|message|>Checking...<|eom|>\
+             <|start|>assistant to=user<|message|>Done!<|eot|>",
+        ).unwrap();
+        assert_eq!(r2.reasoning_text, "plan");
+        assert_eq!(r2.normal_text, "Checking...Done!");
+
+        // 3. Unclosed `to=self` followed by tool channel header + multi-invoke ATEM XML.
+        let unclosed_with_hdr = " to=self<|message|>Need weather and math\
+            <|start|>assistant to=get_weather<|message|>\
+            <atem:function_calls>\n\
+            <atem:invoke name=\"get_weather\">\n\
+            <atem:parameter name=\"city\">Paris &amp; Lyon</atem:parameter>\n\
+            <atem:parameter name=\"days\">3</atem:parameter>\n\
+            <atem:parameter name=\"metric\">true</atem:parameter>\n\
+            </atem:invoke>\n\
+            <atem:invoke name=\"calc\">\n\
+            <atem:parameter name=\"expr\">17*23</atem:parameter>\n\
+            </atem:invoke>\n\
+            </atem:function_calls><|eot|>";
+        let mut rp3 = MivMuseReasoningParser::new();
+        let r3 = rp3.detect_and_parse_reasoning(unclosed_with_hdr).unwrap();
+        assert_eq!(r3.reasoning_text, "Need weather and math");
+        assert!(r3.normal_text.contains("<atem:function_calls>"));
+
+        let mut tp = MivMuseToolParser::new();
+        let mut calls = Vec::new();
+        let mut t_norm = String::new();
+        for chunk in r3.normal_text.as_bytes().chunks(5) {
+            let s = std::str::from_utf8(chunk).unwrap();
+            let res = tp.parse_incremental(s, &tools).await.unwrap();
+            t_norm.push_str(&res.normal_text);
+            calls.extend(res.calls);
+        }
+        t_norm.push_str(&tp.take_unstreamed_normal_text());
+        assert!(t_norm.trim().is_empty());
+        let names: Vec<&str> = calls.iter().filter_map(|c| c.name.as_deref()).collect();
+        assert_eq!(names, vec!["get_weather", "calc"]);
+        let args0: serde_json::Value = serde_json::from_str(&calls[1].parameters).unwrap();
+        assert_eq!(args0["city"], "Paris & Lyon");
+        assert_eq!(args0["days"], 3);
+        assert_eq!(args0["metric"], true);
+        let args1: serde_json::Value = serde_json::from_str(&calls[3].parameters).unwrap();
+        assert_eq!(args1["expr"], "17*23");
+
+        // 4. Unclosed `to=self` followed directly by bare `<atem:function_calls>`.
+        let mut rp4 = MivMuseReasoningParser::new();
+        let r4 = rp4.detect_and_parse_reasoning(
+            " to=self<|message|>think<atem:function_calls><atem:invoke name=\"calc\"><atem:parameter name=\"expr\">2+2</atem:parameter></atem:invoke></atem:function_calls>"
+        ).unwrap();
+        assert_eq!(r4.reasoning_text, "think");
+        let (_, bare_calls) = MivMuseToolParser::new().parse_complete_with_tools(&r4.normal_text, &tools).await.unwrap();
+        assert_eq!(bare_calls.len(), 1);
+        assert_eq!(bare_calls[0].function.name, "calc");
+
+        // 5. Streaming after mark_reasoning_started() strips leading ` to=self<|message|>`.
+        let mut rp5 = MivMuseReasoningParser::new();
+        rp5.mark_reasoning_started();
+        let mut r5 = String::new();
+        let mut n5 = String::new();
+        for ch in [" to=", "self", "<|message|>", "plan", "<|eom|><|start|>assistant to=user<|message|>391"] {
+            let step = rp5.parse_reasoning_streaming_incremental(ch).unwrap();
+            r5.push_str(&step.reasoning_text);
+            n5.push_str(&step.normal_text);
+        }
+        let f5 = rp5.flush().unwrap();
+        r5.push_str(&f5.reasoning_text);
+        n5.push_str(&f5.normal_text);
+        assert_eq!(r5, "plan");
+        assert_eq!(n5, "391");
+
+        // 6. Direct ` to=user<|message|>391` after mark_reasoning_started() stays in normal.
+        let mut rp6 = MivMuseReasoningParser::new();
+        rp6.mark_reasoning_started();
+        let s6 = rp6.parse_reasoning_streaming_incremental(" to=user<|message|>391").unwrap();
+        let f6 = rp6.flush().unwrap();
+        assert_eq!(format!("{}{}", s6.reasoning_text, f6.reasoning_text), "");
+        assert_eq!(format!("{}{}", s6.normal_text, f6.normal_text), "391");
+
+        // 7. Prefilled reasoning body without leading header still routes to reasoning.
+        let mut rp7 = MivMuseReasoningParser::new();
+        rp7.mark_reasoning_started();
+        let s7 = rp7.parse_reasoning_streaming_incremental("We need to compute.<|eom|><|start|>assistant to=user<|message|>391").unwrap();
+        let f7 = rp7.flush().unwrap();
+        assert_eq!(format!("{}{}", s7.reasoning_text, f7.reasoning_text), "We need to compute.");
+        assert_eq!(format!("{}{}", s7.normal_text, f7.normal_text), "391");
+
+        // 8. Streaming tool call after mark_reasoning_started() strips header & preserves ATEM XML.
+        let mut rp8 = MivMuseReasoningParser::new();
+        rp8.mark_reasoning_started();
+        let mut r8 = String::new();
+        let mut n8 = String::new();
+        for ch in [
+            " to=self<|message|>",
+            "Call weather.",
+            "<|eom|><|start|>assistant to=get_weather<|message|>",
+            "<atem:function_calls><atem:invoke name=\"get_weather\"><atem:parameter name=\"city\">Paris</atem:parameter></atem:invoke></atem:function_calls><|eot|>",
+        ] {
+            let step = rp8.parse_reasoning_streaming_incremental(ch).unwrap();
+            r8.push_str(&step.reasoning_text);
+            n8.push_str(&step.normal_text);
+        }
+        let f8 = rp8.flush().unwrap();
+        r8.push_str(&f8.reasoning_text);
+        n8.push_str(&f8.normal_text);
+        assert_eq!(r8, "Call weather.");
+        let (_, calls8) = MivMuseToolParser::new().parse_complete_with_tools(&n8, &tools).await.unwrap();
+        assert_eq!(calls8.len(), 1);
+        assert_eq!(calls8[0].function.name, "get_weather");
     }
 }

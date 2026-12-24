@@ -458,6 +458,8 @@ def stream_request(
             payload["reasoning_effort"] = "high" if thinking else "none"
             if engine == "miv":
                 payload["enable_thinking"] = bool(thinking)
+        elif model_key == "muse-glimmer-1.5-30b":
+            payload["reasoning_effort"] = "high" if thinking else "low"
         else:
             payload["chat_template_kwargs"] = {"enable_thinking": bool(thinking)}
             if engine == "miv":
@@ -633,8 +635,14 @@ def stream_request(
     usage_out = usage.get("output_tokens") or usage.get("completion_tokens") or 0
     # Prefer local official tokenizer count when output text is non-empty for strict cross-engine fairness;
     # fall back to API usage_out if text is empty.
+    has_exact_tok = (tok is not None and tok._tok is not None)
     local_out = think_toks + ans_toks
-    out_toks = local_out if local_out > 0 else int(usage_out)
+    if has_exact_tok and local_out > 0:
+        out_toks = local_out
+    elif int(usage_out) > 0:
+        out_toks = int(usage_out)
+    else:
+        out_toks = local_out
 
     ttft_ms = round((t_first - t_start) * 1000.0, 2) if t_first is not None else None
     gen_s = (t_last - t_first) if (t_first is not None and t_last is not None and t_last > t_first) else None
@@ -1350,10 +1358,11 @@ def run_benchmark(args: argparse.Namespace) -> dict[str, Any]:
                     p2 = tok.slice_tokens(corpus[len(p1):], suffix_toks)
                     nonce = f"pk-{depth}-{int(frac*100)}-{uuid.uuid4().hex[:6]}"
                     prompt = f"# {nonce}\n{p1}{needle}{p2}\n\nWhat is the exact CRITICAL VERIFICATION PASSKEY mentioned above? Reply with ONLY the passkey string."
+                    pk_max_tokens = 256 if args.model_key == "muse-glimmer-1.5-30b" else 64
                     res = stream_request(
                         args.base_url, protocol, model_id,
                         [{"role": "user", "content": prompt}],
-                        temperature=0.0, max_tokens=64, thinking=False,
+                        temperature=0.0, max_tokens=pk_max_tokens, thinking=False,
                         engine=args.engine, model_key=args.model_key, tok=tok, timeout_s=900.0,
                     )
                     ans = (res.get("answer_text") or "") + " " + (res.get("think_text") or "")
@@ -1387,7 +1396,7 @@ def main() -> int:
     ap.add_argument("--base-url", default=None)
     ap.add_argument("--engine", choices=("miv", "splash", "omlx"), required=True)
     ap.add_argument("--engine-version", default="")
-    ap.add_argument("--model-key", choices=("qwen38-27b", "qwen38-flash-next", "qwen4-35b-a3b", "dsv41-flash-1214"), required=True)
+    ap.add_argument("--model-key", choices=("qwen38-27b", "qwen38-flash-next", "qwen4-35b-a3b", "dsv41-flash-1214", "muse-glimmer-1.5-30b"), required=True)
     ap.add_argument("--model-id", default=None)
     ap.add_argument("--format-tag", default="")
     ap.add_argument("--tokenizer-dir", default=None)
@@ -1410,7 +1419,19 @@ def main() -> int:
             args.base_url = "http://127.0.0.1:18091" if args.engine == "omlx" else "http://127.0.0.1:18089"
         else:
             args.base_url = "http://127.0.0.1:18080"
-    if args.model_key == "dsv41-flash-1214":
+    if args.model_key == "muse-glimmer-1.5-30b":
+        u_chk = urlsplit(args.base_url)
+        if u_chk.port == 8080:
+            raise SystemExit("ERROR: Refusing to target production port :8080 for muse-glimmer-1.5-30b benchmark")
+        if args.tokenizer_dir is None:
+            cand = Path("/Volumes/p44pro/models/Muse-Glimmer-1.5-30B-MIVFP4e")
+            if cand.is_dir():
+                args.tokenizer_dir = str(cand)
+        if args.prefill_points is None:
+            args.prefill_points = "512,2048,4096,8192,16384,32768,65536,131072"
+        if args.conc_include_same is None:
+            args.conc_include_same = False
+    elif args.model_key == "dsv41-flash-1214":
         u_chk = urlsplit(args.base_url)
         if u_chk.port == 8080:
             raise SystemExit("ERROR: Refusing to target production port :8080 for dsv41-flash-1214 benchmark")

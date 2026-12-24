@@ -95,6 +95,7 @@ pub fn is_preserved_protocol_token(s: &str) -> bool {
             | "<|start|>"
             | "<|channel|>"
             | "<|message|>"
+            | "<|eom|>"
             | "<|call|>"
     ) || s.starts_with("<｜DSML｜")
         || s.starts_with("</｜DSML｜")

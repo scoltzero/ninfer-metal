@@ -197,6 +197,8 @@ ModelComponent classify_model_component(std::string_view name) {
     return ModelComponent::ple_ngram;
   }
   if (contains("vision_model") || contains("vision_tower") ||
+      // [MODEL:Muse-Glimmer-1.5-30B] Keep vision adapter/projection out of text component.
+      contains("vision_adapter") || contains("vision_projection") ||
       name.starts_with("vision.") || contains(".vision.") ||
       name.starts_with("visual.") || contains(".visual.") ||
       contains("multi_modal_projector") || contains("mm_projector") ||

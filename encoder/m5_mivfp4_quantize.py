@@ -1461,6 +1461,9 @@ def _detect_backbone_norm_offset(source: ma.SafeTensorSource, text_cfg: dict[str
     """Match `qwen_forward.cpp` lines 705-788 exact RMSNorm weight_offset (+1.0 vs +0.0) detection."""
     if _qwen4_source(source):
         return 1.0
+    # [MODEL:Muse-Glimmer-1.5-30B] Per-layer norms use CenteredRMSNorm (+1.0); final_norm uses +0.0.
+    if ma._is_muse_glimmer_raw_config(source.config):
+        return 1.0
     for name, info in source.tensors.items():
         if name.endswith("linear_attn.conv1d.weight") and len(info.shape) == 3:
             if info.shape[1] == 1:
@@ -1978,6 +1981,11 @@ def _collect_streaming_calibration_activations(
     routed_scaling_factor = float(text_cfg.get("routed_scaling_factor") or text_cfg.get("route_scale") or 1.0)
     norm_topk_prob = bool(text_cfg.get("norm_topk_prob", True))
     has_hc = plan.has_hyper_connections
+    is_muse_glimmer = ma._is_muse_glimmer_raw_config(cal_src.config)
+    post_norm_eps = float(text_cfg.get("post_norm_eps") if text_cfg.get("post_norm_eps") is not None else 1e-8)
+    qk_scale_factor = float(text_cfg.get("qk_scale_factor") if text_cfg.get("qk_scale_factor") is not None else 3.87)
+    sliding_window = int(text_cfg.get("sliding_window") or 0) if is_muse_glimmer else int(text_cfg.get("sliding_window") or 2048)
+    layer_rope_theta = text_cfg.get("layer_rope_theta")
     cal_moe_groups = plan.moe_expert_groups
 
     emb_mod = str(plan.global_slots["embed_tokens"])
@@ -1985,6 +1993,9 @@ def _collect_streaming_calibration_activations(
     bsz, seq = token_batches.shape
     x = np.ascontiguousarray(emb_w[np.clip(token_batches, 0, emb_w.shape[0] - 1)], dtype=np.float32)  # [B, S, h]
     del emb_w
+    # [MODEL:Muse-Glimmer-1.5-30B] Main model applies weightless RMSNorm to embeddings.
+    if is_muse_glimmer:
+        x = _rms_norm_f32(x, np.ones(h, dtype=np.float32), eps)
     total_tok = bsz * seq
     max_keep = min(total_tok, 512)
     keep_idx = np.linspace(0, total_tok - 1, max_keep, dtype=np.int64)
@@ -2022,11 +2033,17 @@ def _collect_streaming_calibration_activations(
             act_map[f"layer.{l_idx}.in_unit"] = x_in.reshape(total_tok, h)[keep_idx].copy()
         else:
             in_norm_w = _load_tensor_f32(cal_src, l_slots["input_norm"]) + np.float32(norm_off)
-            # Store unit-normalized pre-gamma input (since SpinQuant absorbs gamma into W_in!)
-            x_in_unit = _rms_norm_f32(x, np.ones(h, dtype=np.float32), eps)
-            act_map[f"layer.{l_idx}.in_unit"] = x_in_unit.reshape(total_tok, h)[keep_idx].copy()
-            x_in = (x_in_unit * in_norm_w[None, None, :]).astype(np.float32)
-            del x_in_unit, in_norm_w
+            if is_muse_glimmer:
+                # [MODEL:Muse-Glimmer-1.5-30B] SpinQuant R_1 is disabled; capture post-norm activations.
+                x_in = _rms_norm_f32(x, in_norm_w, eps)
+                act_map[f"layer.{l_idx}.in_unit"] = x_in.reshape(total_tok, h)[keep_idx].copy()
+                del in_norm_w
+            else:
+                # Store unit-normalized pre-gamma input (since SpinQuant absorbs gamma into W_in!)
+                x_in_unit = _rms_norm_f32(x, np.ones(h, dtype=np.float32), eps)
+                act_map[f"layer.{l_idx}.in_unit"] = x_in_unit.reshape(total_tok, h)[keep_idx].copy()
+                x_in = (x_in_unit * in_norm_w[None, None, :]).astype(np.float32)
+                del x_in_unit, in_norm_w
 
         if attn_kind == "mla_attention":
             if "attn.q_a" in l_slots:
@@ -2073,7 +2090,7 @@ def _collect_streaming_calibration_activations(
             act_map[l_slots["attn.o"]] = attn_flat[keep_idx].copy()
             delta = (attn_flat @ wo.T).reshape(bsz, seq, h)
             del w_kva, g_kva, w_kvb, wo, kv_a, c_kv, k_pe, kv_b, k_nope, v_t, q_full, q_nope, q_pe, q_cat, k_cat, vh, scores, probs, attn_flat
-        elif attn_kind in ("full_attention", "qsa_sparse_attention"):
+        elif attn_kind in ("full_attention", "qsa_sparse_attention", "sliding_attention"):
             ap = lp + "self_attn."
             wq = _read_any_module_f32(cal_src, text_cfg, l_slots["attn.q"])
             wk = _read_any_module_f32(cal_src, text_cfg, l_slots["attn.k"])
@@ -2081,24 +2098,45 @@ def _collect_streaming_calibration_activations(
             wo = _read_any_module_f32(cal_src, text_cfg, l_slots["attn.o"])
 
             q_raw = x_in @ wq.T
-            gated_q = q_raw.shape[-1] == 2 * q_heads * head_dim
-            if gated_q:
-                qg = q_raw.reshape(bsz, seq, q_heads, 2, head_dim)
-                q_t, q_gate = qg[:, :, :, 0, :], qg[:, :, :, 1, :]
-            else:
+            if is_muse_glimmer:
+                # [MODEL:Muse-Glimmer-1.5-30B] Separate gate_proj + weightless FP32 QK-norm * qk_scale_factor + per-layer RoPE/NoPE.
+                w_gate = _read_any_module_f32(cal_src, text_cfg, l_slots["attn.gate"])
                 q_t = q_raw.reshape(bsz, seq, q_heads, head_dim)
-                q_gate = None
+                q_gate = (x_in @ w_gate.T).reshape(bsz, seq, q_heads, head_dim)
+                del w_gate
+                gated_q = True
+            else:
+                gated_q = q_raw.shape[-1] == 2 * q_heads * head_dim
+                if gated_q:
+                    qg = q_raw.reshape(bsz, seq, q_heads, 2, head_dim)
+                    q_t, q_gate = qg[:, :, :, 0, :], qg[:, :, :, 1, :]
+                else:
+                    q_t = q_raw.reshape(bsz, seq, q_heads, head_dim)
+                    q_gate = None
             k_t = (x_in @ wk.T).reshape(bsz, seq, kv_heads, head_dim)
             v_t = (x_in @ wv.T).reshape(bsz, seq, kv_heads, head_dim)
             del wq, wk, wv, q_raw
 
-            if "attn.q_norm" in l_slots and "attn.k_norm" in l_slots:
-                qn = _load_tensor_f32(cal_src, l_slots["attn.q_norm"]) + np.float32(norm_off)
-                kn = _load_tensor_f32(cal_src, l_slots["attn.k_norm"]) + np.float32(norm_off)
-                q_t = _rms_norm_f32(q_t, qn, eps)
-                k_t = _rms_norm_f32(k_t, kn, eps)
-            q_t = _apply_rope_partial(q_t, rotary_dim, theta)
-            k_t = _apply_rope_partial(k_t, rotary_dim, theta)
+            if is_muse_glimmer:
+                unit_hd = np.ones(head_dim, dtype=np.float32)
+                q_t = _rms_norm_f32(q_t, unit_hd, eps) * np.float32(qk_scale_factor)
+                k_t = _rms_norm_f32(k_t, unit_hd, eps)
+                theta_l = (
+                    float(layer_rope_theta[l_idx])
+                    if (isinstance(layer_rope_theta, list) and l_idx < len(layer_rope_theta))
+                    else theta
+                )
+                if theta_l > 0.0:
+                    q_t = _apply_rope_partial(q_t, rotary_dim, theta_l)
+                    k_t = _apply_rope_partial(k_t, rotary_dim, theta_l)
+            else:
+                if "attn.q_norm" in l_slots and "attn.k_norm" in l_slots:
+                    qn = _load_tensor_f32(cal_src, l_slots["attn.q_norm"]) + np.float32(norm_off)
+                    kn = _load_tensor_f32(cal_src, l_slots["attn.k_norm"]) + np.float32(norm_off)
+                    q_t = _rms_norm_f32(q_t, qn, eps)
+                    k_t = _rms_norm_f32(k_t, kn, eps)
+                q_t = _apply_rope_partial(q_t, rotary_dim, theta)
+                k_t = _apply_rope_partial(k_t, rotary_dim, theta)
 
             if not gated_q:
                 act_map[f"layer.{l_idx}.v_heads"] = v_t.reshape(-1, head_dim)[: min(512, max_keep * 2)].copy()
@@ -2114,6 +2152,11 @@ def _collect_streaming_calibration_activations(
                 causal = _qsa_calibration_mask(
                     cal_src, text_cfg, ap, x_in, rotary_dim, theta, act_map, keep_idx
                 )[:, None]
+            elif attn_kind == "sliding_attention" and sliding_window > 0:
+                causal_2d = np.triu(np.ones((seq, seq), dtype=bool), k=1) | np.tril(
+                    np.ones((seq, seq), dtype=bool), k=-sliding_window
+                )
+                causal = causal_2d[None, None]
             else:
                 causal = np.triu(np.ones((seq, seq), dtype=bool), k=1)[None, None]
             scores = np.where(causal, np.float32(-1e9), scores)
@@ -2197,6 +2240,19 @@ def _collect_streaming_calibration_activations(
                 cal_src, text_cfg, lp + "mlp_hyper_connection.", hyper, act_map, keep_idx
             )
             act_map[f"layer.{l_idx}.post_unit"] = x_post.reshape(total_tok, h)[keep_idx].copy()
+        elif is_muse_glimmer:
+            # [MODEL:Muse-Glimmer-1.5-30B] Post-attention Sandwich norm (eps=post_norm_eps) + pre-FFN norm.
+            post_attn_w = _load_tensor_f32(cal_src, l_slots["post_norm"]) + np.float32(1.0)
+            delta = _rms_norm_f32(delta, post_attn_w, post_norm_eps)
+            x = x + delta
+            del delta, x_in, post_attn_w
+            res_samples.append(x.reshape(total_tok, h)[res_idx].copy())
+
+            pre_ffn_w = _load_tensor_f32(cal_src, l_slots["pre_ffn_norm"]) + np.float32(1.0)
+            x_post = _rms_norm_f32(x, pre_ffn_w, eps)
+            x_post_unit_flat = x_post.reshape(total_tok, h)
+            act_map[f"layer.{l_idx}.post_unit"] = x_post_unit_flat[keep_idx].copy()
+            del pre_ffn_w
         else:
             x = x + delta
             del delta, x_in
@@ -2341,6 +2397,11 @@ def _collect_streaming_calibration_activations(
         if has_hc:
             hyper += mlp_out[..., None, :] * inject[..., None]
             x = hyper.mean(axis=-2)
+        elif is_muse_glimmer:
+            post_ffn_w = _load_tensor_f32(cal_src, l_slots["post_ffn_norm"]) + np.float32(1.0)
+            mlp_out = _rms_norm_f32(mlp_out, post_ffn_w, post_norm_eps)
+            x = x + mlp_out
+            del post_ffn_w
         else:
             x = x + mlp_out
         del mlp_out, x_post
@@ -2348,11 +2409,17 @@ def _collect_streaming_calibration_activations(
         if (l_idx + 1) % 4 == 0:
             gc.collect()
 
-    x_final_unit = (
-        _calibrate_qwen4_hc(cal_src, text_cfg, prefix + "hyper_connection_mixer.", hyper, act_map, keep_idx)[0]
-        if has_hc
-        else _rms_norm_f32(x, np.ones(h, dtype=np.float32), eps)
-    )
+    if has_hc:
+        x_final_unit = _calibrate_qwen4_hc(
+            cal_src, text_cfg, prefix + "hyper_connection_mixer.", hyper, act_map, keep_idx
+        )[0]
+    elif is_muse_glimmer:
+        # [MODEL:Muse-Glimmer-1.5-30B] final_norm is standard RMSNorm (offset 0.0) and unabsorbed.
+        final_w = _load_tensor_f32(cal_src, plan.global_slots["final_norm"])
+        x_final_unit = _rms_norm_f32(x, final_w, eps)
+        del final_w
+    else:
+        x_final_unit = _rms_norm_f32(x, np.ones(h, dtype=np.float32), eps)
     act_map["final_unit"] = x_final_unit.reshape(total_tok, h)[keep_idx].copy()
     del x, x_final_unit
     return np.concatenate(res_samples, axis=0), act_map, expert_gram_map
@@ -2521,9 +2588,10 @@ def estimate_mivfp4_job(
     est_text_cfg, _ = ma._normalize_model_config(cfg)
     est_is_qwen4 = (
         cfg.get("model_type") in ("qwen4_exp", "qwen4_exp_text", "qwen4", "qwen4_text", "qwen4_moe", "qwen4_moe_text")
-        or est_text_cfg.get("model_type") in ("qwen4_exp", "qwen4_exp_text", "qwen4", "qwen4_text", "qwen4_moe", "qwen4_moe_text")
+        or est_text_cfg.get("model_type") in ("qwen4_exp_text", "qwen4_text", "qwen4_moe_text", "qwen4_exp", "qwen4", "qwen4_moe")
         or int(est_text_cfg.get("hc_count") or 1) > 1
     )
+    est_is_muse_glimmer = ma._is_muse_glimmer_raw_config(cfg)
     hc_quant_mode = _resolve_quantize_qwen4_hc(
         hc_mode_raw, is_qwen4=est_is_qwen4, route=eff_tier
     )
@@ -2566,7 +2634,10 @@ def estimate_mivfp4_job(
                 ple_weights += raw_n
                 fixed_bytes += raw_n * 5 // 8
             elif use == "embedding":
-                if k >= 64:
+                if est_is_muse_glimmer and k >= 64:
+                    q8_prot_weights += n_w
+                    quant_weights += n_w
+                elif k >= 64:
                     quant_weights += n_w
                 else:
                     fixed_bytes += n_w * 2
@@ -2581,6 +2652,10 @@ def estimate_mivfp4_job(
                     "qwen4_ple_proj",
                     "qwen4_qsa_indexer",
                 )
+            ) or (
+                est_is_muse_glimmer
+                and eff_tier == "mivfp4e"
+                and use in ("attention_k", "attention_v")
             ) or _is_qwen4_hc_forced_q8(
                 mod,
                 info.shape,
@@ -2679,16 +2754,24 @@ def _plan_direct_object_spec(
     prefix: str,
     *,
     quantize_embed_mivfp4: bool = True,
+    embed_format: str = "mivfp4",
 ) -> tuple[str, str, int | None, list[tuple[str, int]], bool, Any]:
     """Resolve format, layout, padding, and plane sizes for a direct tensor object."""
     eff_shape = dspec["raw_shape"]
     src_dt = str(dspec["src_dtype"])
-    if quantize_embed_mivfp4 and dspec.get("is_embed") and len(eff_shape) == 2 and int(eff_shape[-1]) >= 64:
-        fmt_id = "mivfp4_gauss_g64_s16_v1"
-        target_layout = "mivfp4_rowsplit_g64_v1"
-        padded_k = ma.align_up(int(eff_shape[-1]), 64)
-        plane_sizes = ma._plan_plane_specs(fmt_id, target_layout, eff_shape, padded_k)
-        return fmt_id, target_layout, padded_k, plane_sizes, False, None
+    if dspec.get("is_embed") and len(eff_shape) == 2 and int(eff_shape[-1]) >= 64:
+        if embed_format == "oq_q8":
+            fmt_id = "oq_affine_q8_g64_bf16_v1"
+            target_layout = "oq_rowsplit_k128_v1"
+            padded_k = ma.align_up(int(eff_shape[-1]), 128)
+            plane_sizes = ma._plan_plane_specs(fmt_id, target_layout, eff_shape, padded_k)
+            return fmt_id, target_layout, padded_k, plane_sizes, False, None
+        if quantize_embed_mivfp4 and embed_format == "mivfp4":
+            fmt_id = "mivfp4_gauss_g64_s16_v1"
+            target_layout = "mivfp4_rowsplit_g64_v1"
+            padded_k = ma.align_up(int(eff_shape[-1]), 64)
+            plane_sizes = ma._plan_plane_specs(fmt_id, target_layout, eff_shape, padded_k)
+            return fmt_id, target_layout, padded_k, plane_sizes, False, None
 
     if src_dt in ("BF16", "F16") or (
         src_dt == "F32" and name.endswith("norm.weight") and len(eff_shape) == 1
@@ -2860,6 +2943,29 @@ def _build_base_model_meta(
             "v_head_dim": int(text_cfg.get("v_head_dim") or 0),
             "first_k_dense_replace": int(text_cfg.get("first_k_dense_replace") or 0),
         }
+    if ma._is_muse_glimmer_raw_config(source.config):
+        # [MODEL:Muse-Glimmer-1.5-30B] Emit exact norm, scaling, SWA, and softcap metadata.
+        meta.update(
+            {
+                "has_attn_output_gate": True,
+                "has_qk_norm": False,
+                "has_weightless_qk_norm": True,
+                "has_embed_norm": True,
+                "has_sandwich_norm": True,
+                "layer_norm_offset": 1.0,
+                "final_norm_offset": 0.0,
+                "post_norm_eps": float(text_cfg.get("post_norm_eps", 1e-8)),
+                "qk_scale_factor": float(text_cfg.get("qk_scale_factor", 3.87)),
+                "output_multiplier": float(
+                    text_cfg.get("output_multiplier", 0.19611613513818404)
+                ),
+                "final_logit_softcapping": float(
+                    text_cfg.get("final_logit_softcapping", 20.0)
+                ),
+                "sliding_window": int(text_cfg.get("sliding_window", 2048)),
+                "rope_interleaved": False,
+            }
+        )
     return meta
 
 
@@ -3430,6 +3536,9 @@ def plan_mivfp4_encode(
     num_layers = len(src_plan.layers)
     has_hc = src_plan.has_hyper_connections
     is_qwen4 = has_hc
+    is_muse_glimmer = (not is_qwen4) and ma._is_muse_glimmer_raw_config(raw_cfg)
+    fwht64_all_projs = bool(is_muse_glimmer)
+    embed_format = "oq_q8" if is_muse_glimmer else "mivfp4"
     hc_quant_mode = _resolve_quantize_qwen4_hc(
         hc_mode_raw, is_qwen4=is_qwen4, route=route
     )
@@ -3441,9 +3550,18 @@ def plan_mivfp4_encode(
         nax_pretile=nax_pretile,
     )
     r1_will_apply = bool(
-        route != "transcode" and closed_loop and not has_hc and h >= 16 and num_layers > 0 and vocab > 0
+        route != "transcode"
+        and closed_loop
+        and not has_hc
+        and not is_muse_glimmer
+        and h >= 16
+        and num_layers > 0
+        and vocab > 0
     )
-    cal_will_run = bool(route != "transcode" and (r1_will_apply or (has_hc and closed_loop)))
+    cal_will_run = bool(
+        route != "transcode"
+        and (r1_will_apply or ((has_hc or is_muse_glimmer) and closed_loop))
+    )
 
     # Validate prequantized PLE shards if present
     for mod, mspec in src_plan.linear_modules.items():
@@ -3535,6 +3653,8 @@ def plan_mivfp4_encode(
         "qwen4_ple_proj",
         "qwen4_qsa_indexer",
     }
+    if is_muse_glimmer:
+        prot_q8_uses.update({"attention_k", "attention_v"})
     comp_obj_counts: Counter[str] = Counter()
     fmt_hist: Counter[str] = Counter()
     lay_hist: Counter[str] = Counter()
@@ -3563,9 +3683,14 @@ def plan_mivfp4_encode(
                 and len(eff_shape) == 2
                 and int(eff_shape[-1]) >= 64
             ):
-                fmt_id = "mivfp4_gauss_g64_s16_v1"
-                target_lay = "mivfp4_rowsplit_g64_v1"
-                padded_k: int | None = ma.align_up(int(eff_shape[-1]), 64)
+                if embed_format == "oq_q8":
+                    fmt_id = "oq_affine_q8_g64_bf16_v1"
+                    target_lay = "oq_rowsplit_k128_v1"
+                    padded_k: int | None = ma.align_up(int(eff_shape[-1]), 128)
+                else:
+                    fmt_id = "mivfp4_gauss_g64_s16_v1"
+                    target_lay = "mivfp4_rowsplit_g64_v1"
+                    padded_k = ma.align_up(int(eff_shape[-1]), 64)
                 plane_sizes = ma._plan_plane_specs(fmt_id, target_lay, eff_shape, padded_k)
                 binding_count += 1
             elif route == "transcode" and dspec.get("is_embed") and len(eff_shape) == 2 and int(eff_shape[-1]) >= 64:
@@ -3674,6 +3799,7 @@ def plan_mivfp4_encode(
                     fwht64=eff_fwht64,
                     fwht64_o_proj=fwht64_o_proj,
                     fwht64_gdn_out=fwht64_gdn_out,
+                    fwht64_all_projections=fwht64_all_projs,
                     allow_pad64=(target_lay == "oq_nax_lane_g64_v2"),
                 )
             else:
@@ -3714,6 +3840,7 @@ def plan_mivfp4_encode(
                     fwht64_o_proj=fwht64_o_proj,
                     fwht64_gdn_out=fwht64_gdn_out,
                     fwht64_qwen4_hc=hc_mivfp4_fwht64,
+                    fwht64_all_projections=fwht64_all_projs,
                     allow_pad64=True,
                 )
             if do_rot:
@@ -4064,6 +4191,10 @@ def _write_rotation_basis_safetensors(
             tensors[f"awq.layer.{l_idx}.moe_shared_mlp_down"] = np.ascontiguousarray(sc, dtype="<f4")
         elif dk.endswith(".mlp.switch_mlp.down_proj"):
             tensors[f"awq.layer.{l_idx}.moe_switch_mlp_down"] = np.ascontiguousarray(sc, dtype="<f4")
+        elif dk.endswith(".input_layernorm.weight"):
+            tensors[f"awq.layer.{l_idx}.input_layernorm"] = np.ascontiguousarray(sc, dtype="<f4")
+        elif dk.endswith(".pre_feedforward_layernorm.weight"):
+            tensors[f"awq.layer.{l_idx}.pre_feedforward_layernorm"] = np.ascontiguousarray(sc, dtype="<f4")
 
     for go_k, s_gdn in sorted(layer_gdn_scales.items()):
         m = _LAYER_IDX_RE.search(go_k)
@@ -4209,6 +4340,9 @@ def _quantize_to_mivfp4_body(
         norm_off = _detect_backbone_norm_offset(source, text_cfg)
         unit_norm_stored = np.float32(1.0 - norm_off)
         is_qwen4 = source_plan.has_hyper_connections
+        is_muse_glimmer = (not is_qwen4) and ma._is_muse_glimmer_raw_config(source.config)
+        fwht64_all_projs = bool(is_muse_glimmer)
+        embed_format = "oq_q8" if is_muse_glimmer else "mivfp4"
         hc_quant_mode = _resolve_quantize_qwen4_hc(
             hc_mode_raw, is_qwen4=is_qwen4, route=tier
         )
@@ -4219,7 +4353,9 @@ def _quantize_to_mivfp4_body(
             route=tier,
             nax_pretile=nax_pretile,
         )
-        r1_will_apply = bool(closed_loop and not is_qwen4 and h >= 16 and num_layers > 0 and vocab > 0)
+        r1_will_apply = bool(
+            closed_loop and not is_qwen4 and not is_muse_glimmer and h >= 16 and num_layers > 0 and vocab > 0
+        )
 
         use_resume_staging = bool(resume or stop_after_layer is not None)
         resume_dir = _resume_dir_for_target(out_target, art_out, emit_model_dir)
@@ -4361,6 +4497,9 @@ def _quantize_to_mivfp4_body(
                     "fwht64": bool(fwht64),
                     "fwht64_o_proj": bool(fwht64_o_proj),
                     "fwht64_gdn_out": bool(fwht64_gdn_out),
+                    "is_muse_glimmer": bool(is_muse_glimmer),
+                    "fwht64_all_projs": bool(fwht64_all_projs),
+                    "embed_format": str(embed_format),
                     "hc_mivfp4_fwht64": bool(hc_mivfp4_fwht64),
                     "keep_mtp_hc_q8": bool(keep_mtp_hc_q8),
                     "hc_snr_fallback_db": float(hc_snr_fallback_db),
@@ -4412,7 +4551,7 @@ def _quantize_to_mivfp4_body(
             calib_loaded_from_cache = True
             peak_rss_bytes = max(peak_rss_bytes, _check_rss_guardrail(rss_limit_gib, "resume_calib_loaded"))
 
-        if not calib_loaded_from_cache and (r1_will_apply or (is_qwen4 and closed_loop)):
+        if not calib_loaded_from_cache and (r1_will_apply or ((is_qwen4 or is_muse_glimmer) and closed_loop)):
             if progress_cb is not None:
                 progress_cb("imatrix", 5.0, "Collecting calibration activations (streaming)...", None)
             cal_plan: ma.SourcePlan = source_plan
@@ -4443,6 +4582,8 @@ def _quantize_to_mivfp4_body(
 
         if not calib_loaded_from_cache and is_qwen4:
             spinquant_stats.update(enabled=False, spinquant_r1_skipped_reason="qwen4_exp_hyper_connections")
+        if not calib_loaded_from_cache and is_muse_glimmer:
+            spinquant_stats.update(enabled=False, spinquant_r1_skipped_reason="muse_glimmer_sandwich_norm")
         if not calib_loaded_from_cache and r1_will_apply:
             if progress_cb is not None:
                 progress_cb("imatrix", 28.0, f"Learning SpinQuant R_1 in SO({h}) via low-rank Woodbury Cayley-SGD...", None)
@@ -4644,6 +4785,92 @@ def _quantize_to_mivfp4_body(
 
             if closed_loop:
                 already_awq = l_idx in awq_applied_layers
+                if is_muse_glimmer:
+                    # [MODEL:Muse-Glimmer-1.5-30B] Pre-Norm AWQ across CenteredRMSNorm (+1.0) boundaries.
+                    def _compute_prenorm_awq_scales(
+                        x_act_f32: np.ndarray | None,
+                        target_weights: list[np.ndarray],
+                        gamma_f32: np.ndarray,
+                        *,
+                        alpha: float = 0.5,
+                        max_ratio: float = 4.0,
+                    ) -> np.ndarray:
+                        eps_awq = np.float32(1e-6)
+                        col_sq_sum = np.zeros(gamma_f32.shape, dtype=np.float64)
+                        total_rows = 0
+                        for tw in target_weights:
+                            tw64 = tw.astype(np.float64, copy=False)
+                            col_sq_sum += np.sum(tw64 * tw64, axis=0)
+                            total_rows += int(tw.shape[0])
+                        w_rms = np.sqrt((col_sq_sum / float(max(total_rows, 1))) + float(eps_awq)).astype(np.float32)
+                        if x_act_f32 is not None and x_act_f32.ndim == 2 and x_act_f32.shape[0] > 0:
+                            a_rms = np.sqrt(np.mean(x_act_f32 * x_act_f32, axis=0, dtype=np.float32) + eps_awq)
+                        else:
+                            a_rms = np.ones(gamma_f32.shape, dtype=np.float32)
+                        raw_s = np.power(np.maximum(a_rms, eps_awq) / np.maximum(w_rms, eps_awq), np.float32(alpha))
+                        med = float(np.median(raw_s))
+                        if med > 0.0 and math.isfinite(med):
+                            raw_s = raw_s / np.float32(med)
+                        s = ma._snap_bf16_f32(np.clip(raw_s, np.float32(1.0 / max_ratio), np.float32(max_ratio)))
+                        bad = (~np.isfinite(s)) | (s <= np.float32(0.0)) | (~np.isfinite(gamma_f32)) | (np.abs(gamma_f32) < np.float32(1e-3))
+                        return np.where(bad, np.float32(1.0), s).astype(np.float32)
+
+                    in_norm_k = lp + "input_layernorm.weight"
+                    if in_norm_k in direct_specs and (lp + "self_attn.q_proj") in layer_lin:
+                        gamma_in = _load_tensor_f32(source, in_norm_k) + np.float32(1.0)
+                        if already_awq and in_norm_k in layer_awq_scales:
+                            s_in = layer_awq_scales[in_norm_k]
+                        else:
+                            with act_map_lock:
+                                x_in_awq = act_map.get(f"layer.{l_idx}.in_unit")
+                            tw_attn = [
+                                layer_lin[lp + sfx]
+                                for sfx in ("self_attn.q_proj", "self_attn.gate_proj")
+                                if (lp + sfx) in layer_lin
+                            ]
+                            s_in = _compute_prenorm_awq_scales(x_in_awq, tw_attn, gamma_in)
+                            layer_awq_scales[in_norm_k] = s_in
+                            if x_in_awq is not None:
+                                with act_map_lock:
+                                    act_map[f"layer.{l_idx}.in_unit"] = np.ascontiguousarray(
+                                        x_in_awq / s_in[None, :], dtype=np.float32
+                                    )
+                        layer_dir[in_norm_k] = np.ascontiguousarray(
+                            (gamma_in / s_in) - np.float32(1.0), dtype=np.float32
+                        )
+                        for sfx in ("self_attn.q_proj", "self_attn.k_proj", "self_attn.v_proj", "self_attn.gate_proj"):
+                            mk = lp + sfx
+                            if mk in layer_lin:
+                                layer_lin[mk] = np.ascontiguousarray(layer_lin[mk] * s_in[None, :], dtype=np.float32)
+
+                    ffn_norm_k = lp + "pre_feedforward_layernorm.weight"
+                    if ffn_norm_k in direct_specs and (lp + "mlp.gate_proj") in layer_lin:
+                        gamma_ffn = _load_tensor_f32(source, ffn_norm_k) + np.float32(1.0)
+                        if already_awq and ffn_norm_k in layer_awq_scales:
+                            s_ffn = layer_awq_scales[ffn_norm_k]
+                        else:
+                            with act_map_lock:
+                                x_ffn_awq = act_map.get(f"layer.{l_idx}.post_unit")
+                            tw_ffn = [
+                                layer_lin[lp + sfx]
+                                for sfx in ("mlp.gate_proj", "mlp.up_proj")
+                                if (lp + sfx) in layer_lin
+                            ]
+                            s_ffn = _compute_prenorm_awq_scales(x_ffn_awq, tw_ffn, gamma_ffn)
+                            layer_awq_scales[ffn_norm_k] = s_ffn
+                            if x_ffn_awq is not None:
+                                with act_map_lock:
+                                    act_map[f"layer.{l_idx}.post_unit"] = np.ascontiguousarray(
+                                        x_ffn_awq / s_ffn[None, :], dtype=np.float32
+                                    )
+                        layer_dir[ffn_norm_k] = np.ascontiguousarray(
+                            (gamma_ffn / s_ffn) - np.float32(1.0), dtype=np.float32
+                        )
+                        for sfx in ("mlp.gate_proj", "mlp.up_proj"):
+                            mk = lp + sfx
+                            if mk in layer_lin:
+                                layer_lin[mk] = np.ascontiguousarray(layer_lin[mk] * s_ffn[None, :], dtype=np.float32)
+
                 for up_s, dn_s in (
                     ("mlp.up_proj", "mlp.down_proj"),
                     ("mlp.shared_expert.up_proj", "mlp.shared_expert.down_proj"),
@@ -4780,7 +5007,11 @@ def _quantize_to_mivfp4_body(
         q8_excluded_uses = (
             _Q8_EXCLUDED_USES | frozenset({"qwen4_hc_down", "qwen4_hc_up"})
             if hc_mivfp4_fwht64
-            else _Q8_EXCLUDED_USES
+            else (
+                _Q8_EXCLUDED_USES | frozenset({"attention_gate"})
+                if is_muse_glimmer
+                else _Q8_EXCLUDED_USES
+            )
         )
         if not calib_loaded_from_cache:
             q8_modules = set()
@@ -4812,14 +5043,17 @@ def _quantize_to_mivfp4_body(
                 for mod, spec in linear_specs.items():
                     use = ma.infer_weight_use(mod)
                     if (
-                        use
-                        in (
-                            "moe_router",
-                            "moe_shared_gate",
-                            "mla_q_a",
-                            "mla_kv_a",
-                            "qwen4_ple_proj",
-                            "qwen4_qsa_indexer",
+                        (
+                            use
+                            in (
+                                "moe_router",
+                                "moe_shared_gate",
+                                "mla_q_a",
+                                "mla_kv_a",
+                                "qwen4_ple_proj",
+                                "qwen4_qsa_indexer",
+                            )
+                            or (is_muse_glimmer and use in ("attention_k", "attention_v"))
                         )
                         and len(spec["raw_shape"]) == 2
                     ):
@@ -4980,7 +5214,7 @@ def _quantize_to_mivfp4_body(
                 dspec = direct_specs[name]
                 eff_shape = dspec["raw_shape"]
                 fmt_id, target_layout, padded_k, plane_sizes, do_rot, pad_rule = (
-                    _plan_direct_object_spec(name, dspec, prefix)
+                    _plan_direct_object_spec(name, dspec, prefix, embed_format=embed_format)
                 )
             else:
                 raw_shape = linear_specs[name]["raw_shape"]
@@ -5043,6 +5277,7 @@ def _quantize_to_mivfp4_body(
                         fwht64=fwht64,
                         fwht64_o_proj=fwht64_o_proj,
                         fwht64_gdn_out=fwht64_gdn_out,
+                        fwht64_all_projections=fwht64_all_projs,
                         allow_pad64=(target_layout == "oq_nax_lane_g64_v2"),
                     )
                 else:
@@ -5081,6 +5316,7 @@ def _quantize_to_mivfp4_body(
                         fwht64_o_proj=fwht64_o_proj,
                         fwht64_gdn_out=fwht64_gdn_out,
                         fwht64_qwen4_hc=hc_mivfp4_fwht64,
+                        fwht64_all_projections=fwht64_all_projs,
                         allow_pad64=True,
                     )
                 plane_sizes = ma._plan_plane_specs(fmt_id, target_layout, eff_shape, padded_k)
@@ -5682,6 +5918,34 @@ def _quantize_to_mivfp4_body(
                             ):
                                 writers[p_kind].write(arr_p)
                             del codes_u8, ms_u32
+                        elif fmt_id == "oq_affine_q8_g64_bf16_v1":
+                            # [MODEL:Muse-Glimmer-1.5-30B] Chunked rowsplit Q8 embedding emitter.
+                            assert padded_k is not None
+                            raw_rows, raw_k = int(arr.shape[0]), int(arr.shape[1])
+                            codes_u8 = np.empty((raw_rows, padded_k), dtype=np.uint8)
+                            sc_u16 = np.empty((raw_rows, padded_k // 64), dtype=np.uint16)
+                            bi_u16 = np.empty((raw_rows, padded_k // 64), dtype=np.uint16)
+                            chunk_r = 16384
+                            for r0 in range(0, raw_rows, chunk_r):
+                                r1 = min(raw_rows, r0 + chunk_r)
+                                if raw_k == padded_k:
+                                    w_c = np.ascontiguousarray(arr[r0:r1], dtype=np.float32)
+                                else:
+                                    w_c = np.zeros((r1 - r0, padded_k), dtype=np.float32)
+                                    w_c[:, :raw_k] = arr[r0:r1]
+                                c_c, s_c, b_c, e_c, sq_c = ma.quantize_oq_affine_f32(w_c, 8, 64)
+                                codes_u8[r0:r1] = c_c
+                                sc_u16[r0:r1] = s_c
+                                bi_u16[r0:r1] = b_c
+                                sse_val += float(e_c)
+                                sig_sq_val += float(sq_c)
+                            for p_kind, arr_p in ma._pack_rowsplit_affine_planes_from_codes(
+                                codes_u8, 8, padded_k
+                            ):
+                                writers[p_kind].write(arr_p)
+                            writers["scale"].write(sc_u16)
+                            writers["bias"].write(bi_u16)
+                            del codes_u8, sc_u16, bi_u16
                         elif fmt_id == "direct_i64_v1":
                             writers["data"].write(arr.astype("<i8", copy=False))
                         elif fmt_id == "direct_f32_v1":

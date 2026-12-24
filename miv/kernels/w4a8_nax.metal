@@ -3522,6 +3522,125 @@ kernel void omlx_m5_add_rmsnorm_a8_g64(
   }
 }
 
+// [MODEL:Muse-Glimmer-1.5-30B] Stage 3 (WI3.3): Fused Sandwich Norm
+// (hidden += post_norm(delta) -> pre_norm(hidden) -> optional FWHT-64 -> INT8 g64).
+struct W4A8SandwichNormParams {
+  uint k;
+  uint rows;
+  uint mp;
+  float post_eps;
+  float post_off;
+  float pre_eps;
+  float pre_off;
+  uint flags; // bit0: write_bf16, bit1: do_fwht64, bit2: skip_ra
+};
+
+[[max_total_threads_per_threadgroup(128)]]
+kernel void omlx_m5_sandwich_postnorm_add_prenorm_a8_g64(
+    device bfloat *hidden [[buffer(0)]],
+    device const bfloat *delta [[buffer(1)]],
+    device const bfloat *post_weight [[buffer(2)]],
+    device const bfloat *pre_weight [[buffer(3)]],
+    device bfloat *opt_out_bf16 [[buffer(4)]],
+    device int8_t *qa_out [[buffer(5)]],
+    device float *sa_out [[buffer(6)]],
+    device float *ra_out [[buffer(7)]],
+    constant W4A8SandwichNormParams &p [[buffer(8)]],
+    uint thread_index [[thread_index_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]],
+    uint simdgroup [[simdgroup_index_in_threadgroup]],
+    uint3 tg_position [[threadgroup_position_in_grid]]) {
+  constexpr uint threads = 128u;
+  constexpr uint simdgroups = 4u;
+  const uint row = tg_position.y;
+  if (row >= p.mp) {
+    return;
+  }
+  const uint groups = p.k / 64u;
+  const ulong row_base = ulong(row) * p.k;
+  const bool skip_ra = (p.flags & 4u) != 0u;
+  if (row >= p.rows) {
+    for (uint g = simdgroup; g < groups; g += simdgroups) {
+      reinterpret_cast<device char2 *>(qa_out + row_base + ulong(g) * 64ul)[lane] = char2(0);
+      if (lane == 0u) {
+        sa_out[ulong(g) * p.mp + row] = 0.0f;
+        if (!skip_ra) {
+          ra_out[ulong(g) * p.mp + row] = 0.0f;
+        }
+      }
+    }
+    return;
+  }
+
+  device bfloat *h_row = hidden + row_base;
+  device const bfloat *d_row = delta + row_base;
+  threadgroup float simd_sums[4];
+  const uint vecs = p.k >> 2u;
+  device bfloat4 *hv = reinterpret_cast<device bfloat4 *>(h_row);
+  device const bfloat4 *dv = reinterpret_cast<device const bfloat4 *>(d_row);
+  device const bfloat4 *postv = reinterpret_cast<device const bfloat4 *>(post_weight);
+
+  // Pass 1: post_norm(delta) RMS inverse
+  float d_sq = 0.0f;
+  for (uint v = thread_index; v < vecs; v += threads) {
+    const float4 df = float4(dv[v]);
+    d_sq = fma(df.x, df.x, d_sq);
+    d_sq = fma(df.y, df.y, d_sq);
+    d_sq = fma(df.z, df.z, d_sq);
+    d_sq = fma(df.w, df.w, d_sq);
+  }
+  d_sq = simd_sum(d_sq);
+  if (lane == 0u) simd_sums[simdgroup] = d_sq;
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  const float post_total =
+      ((simd_sums[0] + simd_sums[1]) + simd_sums[2]) + simd_sums[3];
+  const float post_inv = rsqrt(post_total / float(p.k) + p.post_eps);
+
+  // Pass 2: hidden += bfloat4(delta * post_inv * (post_w + post_off)), compute pre_norm RMS
+  const float4 post_off4 = float4(p.post_off);
+  float h_sq = 0.0f;
+  for (uint v = thread_index; v < vecs; v += threads) {
+    const bfloat4 pn = bfloat4(float4(dv[v]) * post_inv * (float4(postv[v]) + post_off4));
+    const bfloat4 hn = bfloat4(float4(hv[v]) + float4(pn));
+    hv[v] = hn;
+    const float4 hf = float4(hn);
+    h_sq = fma(hf.x, hf.x, h_sq);
+    h_sq = fma(hf.y, hf.y, h_sq);
+    h_sq = fma(hf.z, hf.z, h_sq);
+    h_sq = fma(hf.w, hf.w, h_sq);
+  }
+  h_sq = simd_sum(h_sq);
+  if (lane == 0u) simd_sums[simdgroup] = h_sq;
+  // Mandatory barrier: prevent L1 read-after-write hazard between bfloat4 write and bfloat2 read!
+  threadgroup_barrier(mem_flags::mem_device | mem_flags::mem_threadgroup);
+  const float pre_total =
+      ((simd_sums[0] + simd_sums[1]) + simd_sums[2]) + simd_sums[3];
+  const float pre_inv = rsqrt(pre_total / float(p.k) + p.pre_eps);
+
+  // Pass 3: pre_norm(hidden) -> optional BF16 -> optional FWHT-64 -> INT8 g64
+  const float2 pre_off2 = float2(p.pre_off);
+  const bool write_bf = (p.flags & 1u) != 0u;
+  const bool do_fwht = (p.flags & 2u) != 0u;
+  device bfloat *out_row = opt_out_bf16 + row_base;
+  for (uint g = simdgroup; g < groups; g += simdgroups) {
+    const ulong col_off = ulong(g) * 64ul;
+    const bfloat2 h2 = reinterpret_cast<device const bfloat2 *>(h_row + col_off)[lane];
+    const bfloat2 w2 = reinterpret_cast<device const bfloat2 *>(pre_weight + col_off)[lane];
+    const bfloat2 o2 = bfloat2(float2(h2) * pre_inv * (float2(w2) + pre_off2));
+    if (write_bf) {
+      reinterpret_cast<device bfloat2 *>(out_row + col_off)[lane] = o2;
+    }
+    float v0 = float(o2.x);
+    float v1 = float(o2.y);
+    if (do_fwht) {
+      omlx_m5_fwht64_sg32(v0, v1, lane);
+    }
+    w4a8_quantize_pair_g64_opt_ra(
+        v0, v1, lane, qa_out + row_base + col_off,
+        sa_out + ulong(g) * p.mp + row, ra_out + ulong(g) * p.mp + row, skip_ra);
+  }
+}
+
 [[max_total_threads_per_threadgroup(32)]]
 kernel void omlx_m5_quantize_a8_g64(
     device const bfloat *input [[buffer(0)]],

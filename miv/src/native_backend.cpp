@@ -498,6 +498,12 @@ void log_uma_top_buffers(const char *label, const QwenForwardMemoryPlan &plan,
          c.num_hidden_layers == 64 && c.intermediate_size == 17408;
 }
 
+// [MODEL:Muse-Glimmer-1.5-30B] Semantic + geometry predicate.
+[[nodiscard]] bool
+is_muse_glimmer_15_30b_config(const QwenModelConfig &c) noexcept {
+  return c.is_muse_glimmer_15_30b();
+}
+
 // [MODEL:Qwen4-35B-A3B] Exact architecture+geometry predicate & dual-draft helpers.
 [[nodiscard]] bool is_qwen4_35b_a3b_config(const QwenModelConfig &c) noexcept {
   return c.is_qwen4_exp && c.hidden_size == 2048 && c.num_experts == 256;
@@ -576,6 +582,78 @@ void log_uma_top_buffers(const char *label, const QwenForwardMemoryPlan &plan,
 [[nodiscard]] bool q4_s10_r7_draft_ahead_disabled() noexcept {
   const char *env = std::getenv("OMLX_M5_DISABLE_Q4_S10_R7_DRAFT_AHEAD");
   return env != nullptr && std::string_view(env) == "1";
+}
+
+// [MODEL:Muse-Glimmer-1.5-30B] Stage 4 rollback & A/B toggles.
+[[nodiscard]] bool muse15_s4_spec_unlock_disabled() noexcept {
+  const char *env = std::getenv("OMLX_M5_DISABLE_MUSE15_S4_SPEC_UNLOCK");
+  return env != nullptr && std::string_view(env) == "1";
+}
+
+[[nodiscard]] bool muse15_s4_tree16_disabled() noexcept {
+  const char *env = std::getenv("OMLX_M5_DISABLE_MUSE15_S4_TREE16");
+  return env != nullptr && std::string_view(env) == "1";
+}
+
+[[nodiscard]] bool muse15_s4_draft_ahead_disabled() noexcept {
+  const char *env = std::getenv("OMLX_M5_DISABLE_MUSE15_S4_DRAFT_AHEAD");
+  return env != nullptr && std::string_view(env) == "1";
+}
+
+// [MODEL:Muse-Glimmer-1.5-30B] Stage 5 rollback toggles.
+[[nodiscard]] bool muse15_s5_pld_fastpath_disabled() noexcept {
+  const char *env = std::getenv("OMLX_M5_DISABLE_MUSE15_S5_PLD_FASTPATH");
+  return env != nullptr && std::string_view(env) == "1";
+}
+
+[[nodiscard]] bool muse15_s5_conc_opt_disabled() noexcept {
+  const char *env = std::getenv("OMLX_M5_DISABLE_MUSE15_S5_CONC_OPT");
+  return env != nullptr && std::string_view(env) == "1";
+}
+
+// [MODEL:Muse-Glimmer-1.5-30B] Stage 5.5 rollback & A/B toggles.
+[[nodiscard]] bool muse15_s55_pld_cap15_disabled() noexcept {
+  const char *env = std::getenv("OMLX_M5_DISABLE_MUSE15_S55_PLD_CAP15");
+  return env != nullptr && std::string_view(env) == "1";
+}
+
+[[nodiscard]] bool muse15_s55_symcold_b4_disabled() noexcept {
+  const char *env = std::getenv("OMLX_M5_DISABLE_MUSE15_S55_SYMCOLD_B4");
+  return env != nullptr && std::string_view(env) == "1";
+}
+
+[[nodiscard]] std::uint32_t muse15_s55_tree_calib_flags() noexcept {
+  const char *all_off = std::getenv("OMLX_M5_DISABLE_MUSE15_S55_TREE_CALIB");
+  if (all_off != nullptr && std::string_view(all_off) == "1") {
+    return 0U;
+  }
+  std::uint32_t flags = 0x5U; // bit0=calib16, bit2=pld_alt (lookup_agree rejected in S5.5 A/B)
+  if (const char *v = std::getenv("OMLX_M5_DISABLE_MUSE15_S55_CALIB16");
+      v != nullptr && std::string_view(v) == "1") {
+    flags &= ~1U;
+  }
+  if (const char *v = std::getenv("OMLX_M5_DISABLE_MUSE15_S55_PLD_ALT");
+      v != nullptr && std::string_view(v) == "1") {
+    flags &= ~4U;
+  }
+  return flags;
+}
+
+enum class Muse15TreeMode { OptionA, Coupled, Linear };
+[[nodiscard]] Muse15TreeMode muse15_s4_tree_mode() noexcept {
+  if (muse15_s4_tree16_disabled()) {
+    return Muse15TreeMode::Linear;
+  }
+  if (const char *env = std::getenv("OMLX_M5_MUSE15_TREE_MODE")) {
+    const std::string_view sv(env);
+    if (sv == "linear" || sv == "off" || sv == "0") {
+      return Muse15TreeMode::Linear;
+    }
+    if (sv == "coupled" || sv == "option_b") {
+      return Muse15TreeMode::Coupled;
+    }
+  }
+  return Muse15TreeMode::OptionA;
 }
 
 // [MODEL:Qwen4-35B-A3B] Stage 9-1(a) rollback toggle: disable Metal 4 GPU timestamps for CB1 batch.
@@ -2155,10 +2233,17 @@ public:
     }
 
     const auto silicon_tuning = resolve_silicon_tuning(context);
+    const bool muse_b16 = is_muse_glimmer_15_30b_config(config);
     for (auto &vb : slot_q4_verify_budgets) {
+      if (muse_b16) {
+        vb.configure_muse_dense_b16(true);
+      }
       vb.configure_silicon(silicon_tuning.gpu_cores,
                            silicon_tuning.bandwidth_scale_vs_ultra,
                            silicon_tuning.compute_scale_vs_ultra);
+    }
+    if (muse_b16) {
+      slot0_q4_verify_budget_v2.configure_muse_dense_b16(true);
     }
     slot0_q4_verify_budget_v2.configure_silicon(
         silicon_tuning.gpu_cores, silicon_tuning.bandwidth_scale_vs_ultra,
@@ -2191,6 +2276,7 @@ public:
           config.is_qwen4_exp && h == 2560 && config.num_experts == 512;
       const bool auto_comp_27b =
           is_qwen38_27b_dense_config(config) && !q27b_auto_dflash_disabled();
+      const bool auto_comp_muse15 = is_muse_glimmer_15_30b_config(config);
       if (auto_comp_35b) {
         // [MODEL:Qwen4-35B-A3B] Workload-selective dual-draft discovery & policy routing.
         std::error_code df_ec;
@@ -2360,7 +2446,7 @@ public:
           }
         }
       } else if (effective_draft_dir.empty() &&
-                 (auto_comp_fn || auto_comp_27b)) {
+                 (auto_comp_fn || auto_comp_27b || auto_comp_muse15)) {
         std::error_code df_ec;
         std::filesystem::path norm_dir = model_dir.lexically_normal();
         if (norm_dir.filename().empty() && norm_dir.has_parent_path()) {
@@ -2418,6 +2504,50 @@ public:
               }
             }
           }
+        } else if (auto_comp_muse15) {
+          // [MODEL:Muse-Glimmer-1.5-30B] Companion assistant uses is_causal=false.
+          // Prefer MIVFP4 -> Q8 -> BF16.
+          const std::array<std::filesystem::path, 3> muse_mivfp4_cands = {
+              parent / (base_name + "-DFlash2-MIVFP4"),
+              parent / "Muse-Glimmer-1.5-30B-MIVFP4e-DFlash2-MIVFP4",
+              parent / "Muse-Glimmer-1.5-30B-DFlash2-MIVFP4",
+          };
+          for (const auto &cand : muse_mivfp4_cands) {
+            if (has_draft_files(cand) &&
+                has_expected_causal(cand / "config.json", false)) {
+              effective_draft_dir = cand;
+              break;
+            }
+          }
+          if (effective_draft_dir.empty()) {
+            const std::array<std::filesystem::path, 3> muse_q8_cands = {
+                parent / (base_name + "-DFlash2-Q8"),
+                parent / "Muse-Glimmer-1.5-30B-MIVFP4e-DFlash2-Q8",
+                parent / "Muse-Glimmer-1.5-30B-DFlash2-Q8",
+            };
+            for (const auto &cand : muse_q8_cands) {
+              if (has_draft_files(cand) &&
+                  has_expected_causal(cand / "config.json", false)) {
+                effective_draft_dir = cand;
+                break;
+              }
+            }
+          }
+          if (effective_draft_dir.empty()) {
+            const std::array<std::filesystem::path, 4> muse_bf16_cands = {
+                parent / (base_name + "-DFlash2-BF16"),
+                parent / "Muse-Glimmer-1.5-30B-MIVFP4e-DFlash2-BF16",
+                parent / (base_name + "-DFlash2"),
+                parent / "Muse-Glimmer-1.5-30B-MIVFP4e-DFlash2",
+            };
+            for (const auto &cand : muse_bf16_cands) {
+              if (has_draft_files(cand) &&
+                  !has_expected_causal(cand / "config.json", true)) {
+                effective_draft_dir = cand;
+                break;
+              }
+            }
+          }
         } else {
           // [MODEL:Qwen3.8-27B] Upstream z-lab/Qwen3.8-27B-DFlash2 uses `"is_causal": false`.
           // Prefer Dense 4-bit MIVFP4 -> Q8 -> BF16 based on Stage 0 Pareto measurements.
@@ -2465,6 +2595,42 @@ public:
       }
       draft_config =
           load_dflash2_model_config(effective_draft_dir / "config.json");
+      // [MODEL:Muse-Glimmer-1.5-30B] Propagate target logit scaling/softcap to
+      // shared lm_head draft evaluation so unary scores match target exactly.
+      if (config.is_muse_glimmer) {
+        draft_config.output_multiplier = float(config.output_multiplier);
+        draft_config.final_logit_softcapping =
+            float(config.final_logit_softcapping);
+        if (const char *env_tap = std::getenv("OMLX_M5_MUSE15_TAP_OFFSET");
+            env_tap != nullptr && *env_tap != '\0') {
+          const int off = std::clamp<int>(int(std::strtol(env_tap, nullptr, 10)),
+                                          -2, 2);
+          if (off != 0) {
+            const int max_l = std::max(0, int(config.num_hidden_layers) - 1);
+            std::clog << "[miv] Muse15 tap_offset=" << off << " taps=[";
+            for (std::size_t i = 0; i < draft_config.target_layer_ids.size();
+                 ++i) {
+              const int shifted = std::clamp<int>(
+                  int(draft_config.target_layer_ids[i]) + off, 0, max_l);
+              draft_config.target_layer_ids[i] = std::uint32_t(shifted);
+              if (i)
+                std::clog << ",";
+              std::clog << shifted;
+            }
+            std::clog << "]\n";
+          }
+        }
+      }
+      const bool muse15_k15 =
+          is_muse_glimmer_15_30b_config(config) && draft_config.block_size >= 16u;
+      const std::uint32_t muse15_k_target = []() noexcept {
+        if (const char *env = std::getenv("OMLX_M5_MUSE15_DFLASH_K");
+            env != nullptr && *env != '\0') {
+          const auto v = std::uint32_t(std::strtoul(env, nullptr, 10));
+          return std::clamp<std::uint32_t>(v, 1U, 15U);
+        }
+        return 15U;
+      }();
       const bool q27b_k15_enabled = []() noexcept {
         const char *env = std::getenv("OMLX_M5_ENABLE_Q27B_DFLASH_K15");
         return env != nullptr && std::string_view(env) == "1";
@@ -2481,13 +2647,17 @@ public:
         const std::uint32_t block_cap =
             draft_config.block_size > 1u ? (draft_config.block_size - 1u) : 1u;
         const std::uint32_t upper =
-            q27b_k15_enabled ? 15u : std::min<std::uint32_t>(7u, block_cap);
+            (q27b_k15_enabled || muse15_k15)
+                ? 15u
+                : std::min<std::uint32_t>(7u, block_cap);
         effective_dflash_draft_tokens =
-            q27b_k15_enabled
-                ? q27b_k15_target
-                : std::clamp<std::uint32_t>(
-                      silicon_tuning.dflash_draft_tokens, 1u, upper);
-      } else if (q27b_k15_enabled) {
+            muse15_k15
+                ? std::min(muse15_k_target, block_cap)
+                : (q27b_k15_enabled
+                       ? q27b_k15_target
+                       : std::clamp<std::uint32_t>(
+                             silicon_tuning.dflash_draft_tokens, 1u, upper));
+      } else if (q27b_k15_enabled || muse15_k15) {
         effective_dflash_draft_tokens =
             std::clamp<std::uint32_t>(effective_dflash_draft_tokens, 1u, 15u);
       }
@@ -2581,6 +2751,16 @@ public:
         (options.kv_dtype.empty() || kv_format == KvStorageFormat::Fp4E2M1E4M3 ||
          kv_format == KvStorageFormat::Affine4Group128)) {
       kv_format = KvStorageFormat::Fp4E2M1E4M3;
+    } else if (config.is_muse_glimmer && !explicit_bf16 &&
+               kv_format == KvStorageFormat::Affine4Group128) {
+      // [MODEL:Muse-Glimmer-1.5-30B] Stage 3: Default stays BF16 until
+      // WI3.4 Pareto confirms Affine4_g128; opt-in via OMLX_M5_MUSE15_AFFINE4_KV=1.
+      const char *env_a4 = std::getenv("OMLX_M5_MUSE15_AFFINE4_KV");
+      const bool allow_muse_a4 =
+          (env_a4 != nullptr && std::string_view(env_a4) == "1");
+      if (!allow_muse_a4) {
+        kv_format = KvStorageFormat::BFloat16;
+      }
     } else if (kv_format == KvStorageFormat::Affine4Group128 &&
                config.head_dim != 64 && config.head_dim != 128 &&
                config.head_dim != 256) {
@@ -2627,7 +2807,8 @@ public:
     const bool real_model_prefill_eligible =
         config.hidden_size >= 1024 && config.full_attention_layers() > 0 &&
         (affine4_kv
-             ? (config.head_dim == 256 &&
+             ? ((config.head_dim == 256 ||
+                 (config.head_dim == 128 && config.is_muse_glimmer)) &&
                 std::filesystem::is_regular_file(
                     libraries / "omlx_m5_attention_affine4.metallib"))
              : ((config.head_dim == 256 || config.head_dim == 128 ||
@@ -3956,6 +4137,7 @@ public:
         .max_kv_pool_pages =
             dynamic_kv_slab_active ? max_shared_kv_pages : 0U,
         .allow_qwen4_last_layer_prune = config.is_qwen4_exp && !mtp_enabled,
+        .allow_muse_last_layer_prune = config.is_muse_glimmer,
         .cached_states_int8 = (options.cached_states == "int8"),
     };
     QwenPrefillOptions secondary_prefill_opts = primary_prefill_opts;
@@ -4279,6 +4461,12 @@ public:
         {"draft_tokens", std::to_string(slot_dflash_draft_tokens)}};
     if (kv_format != KvStorageFormat::BFloat16) {
       execution_fields.emplace("kv_dtype", slot_kv_dtype);
+    } else if (is_muse_glimmer_15_30b_config(config) &&
+               config.head_dim == 128) {
+      const char *hkv_dis = std::getenv("OMLX_M5_DISABLE_MUSE15_S56_HYBRID_KV");
+      if (!(hkv_dis != nullptr && std::string_view(hkv_dis) == "1")) {
+        execution_fields.emplace("kv_dtype", "bf16_swa_affine4_global");
+      }
     }
     const bool gdn_state_fp16 = [&]() noexcept {
       if (config.linear_attention_layers() <= 0)
@@ -4489,6 +4677,7 @@ public:
             config.is_qwen4_exp ? std::uint32_t(config.indexer_budget) : 0U,
         .draft_is_q8 = draft_is_q8,
         .draft_is_mivfp4 = draft_is_mivfp4,
+        .is_muse_glimmer = config.is_muse_glimmer,
         // [MODEL:Qwen3.8-Flash-Next] Distinguish DFlash2 vs legacy 1L MTP in SpecController.
         .draft_is_dflash2 = speculative,
         .draft_narrow_vocab = (draft != nullptr && draft->supports_narrow_vocab()),
@@ -4904,9 +5093,18 @@ public:
         !q_hb.kv_positions || !q_hb.accepted_path ||
         df_hb.selector_rank == 0 || df_hb.selector_top_k == 0)
       return false;
+    if (config.is_muse_glimmer_15_30b() &&
+        muse15_s4_tree_mode() == Muse15TreeMode::Linear) {
+      return false;
+    }
     const bool is_q4 = qw.supports_q4_deferred_tree();
+    const bool is_muse_opt_a =
+        !is_q4 && qw.supports_muse_tree_option_a() &&
+        muse15_s4_tree_mode() == Muse15TreeMode::OptionA;
+    const bool use_opt_a_tree = is_q4 || is_muse_opt_a;
     SlotTreeBridge tb;
     tb.is_q4_tree = is_q4;
+    tb.is_muse_opt_a = is_muse_opt_a;
     tb.selector_rank = df_hb.selector_rank;
     tb.selector_top_k = df_hb.selector_top_k;
     const std::uint32_t max_draft_rows = std::clamp<std::uint32_t>(
@@ -4920,7 +5118,7 @@ public:
     tb.edge_energies->zero();
     tb.edge_energies_ptr = tb.edge_energies.get();
 
-    if (is_q4) {
+    if (use_opt_a_tree) {
       tb.tree_obs = std::make_unique<MetalBuffer>(
           context.make_buffer(16ULL * sizeof(Qwen4TreeNodeObs)));
       tb.tree_obs->zero();
@@ -4954,7 +5152,8 @@ public:
     const auto vf_hb = vf->tree_handoff_buffers();
     if (!vf_hb.sample_rows || !vf_hb.tree_meta)
       return false;
-    if (is_q4 && !q4_s10_r7_draft_ahead_disabled() &&
+    if (((is_q4 && !q4_s10_r7_draft_ahead_disabled()) ||
+         (is_muse_opt_a && !muse15_s4_draft_ahead_disabled())) &&
         vf_hb.meta != nullptr && vf_hb.licensed != nullptr &&
         q_hb.verify_features != nullptr && q_hb.accepted_path != nullptr) {
       df->bind_q4_tree_draft_ahead(DFlashTreeAheadInputs{
@@ -4971,7 +5170,8 @@ public:
     detail::forward::Encoder e(
         context, slot_draft_libraries, 16U,
         std::string(is_q4 ? "dflash.q4.hybrid.tree16.s"
-                          : "dflash.hybrid.tree16.s") +
+                          : (is_muse_opt_a ? "dflash.muse.opt_a.hybrid.tree16.s"
+                                           : "dflash.hybrid.tree16.s")) +
             std::to_string(s) + ".w" +
             std::to_string(max_draft_rows) + ".k" +
             std::to_string(tb.selector_top_k) + ".v" +
@@ -5003,7 +5203,37 @@ public:
     tb.edges_params_offset = e.dynamic(
         ed, 6U, std::vector<std::byte>(ep_raw.begin(), ep_raw.end()));
 
-    if (is_q4) {
+    if (is_muse_opt_a) {
+      e.begin_stage("muse_build_hybrid_tree16_option_a");
+      const Qwen4HybridTreeBuildParams init_bp{};
+      const auto bp_raw = std::as_bytes(std::span(&init_bp, 1));
+      auto &bt = e.emit(
+          "dflash_forward", "omlx_m5_muse_build_hybrid_tree16_option_a",
+          {.width = 32ULL, .height = 1ULL}, {.width = 32ULL},
+          {detail::forward::Ref{df_hb.sel_ids, 0ULL, df_hb.sel_ids->size()},
+           detail::forward::Ref{df_hb.sel_scores, 0ULL,
+                                df_hb.sel_scores->size()},
+           detail::forward::Ref{tb.edge_energies.get(), 0ULL,
+                                tb.edge_energies->size()},
+           detail::forward::Ref{tb.suffix_tokens.get(), 0ULL,
+                                tb.suffix_tokens->size()},
+           detail::forward::Ref{tb.suffix_scores.get(), 0ULL,
+                                tb.suffix_scores->size()},
+           detail::forward::Ref{q_hb.tokens, 0ULL, q_hb.tokens->size()},
+           detail::forward::Ref{q_hb.tree_rows, 0ULL, q_hb.tree_rows->size()},
+           detail::forward::Ref{vf_hb.tree_meta, 0ULL, vf_hb.tree_meta->size()},
+           detail::forward::Ref{tb.tree_obs.get(), 0ULL, tb.tree_obs->size()},
+           detail::forward::Ref{vf_hb.sample_rows, 0ULL,
+                                vf_hb.sample_rows->size()},
+           detail::forward::Ref{tb.tree_cand_ids.get(), 0ULL,
+                                tb.tree_cand_ids->size()},
+           detail::forward::Ref{tb.tree_cand_q.get(), 0ULL,
+                                tb.tree_cand_q->size()},
+           detail::forward::Ref{q_hb.rope_positions, 0ULL,
+                                q_hb.rope_positions->size()}});
+      tb.build_params_offset = e.dynamic(
+          bt, 13U, std::vector<std::byte>(bp_raw.begin(), bp_raw.end()));
+    } else if (is_q4) {
       e.begin_stage("q4_build_hybrid_tree16");
       const Qwen4HybridTreeBuildParams init_bp{};
       const auto bp_raw = std::as_bytes(std::span(&init_bp, 1));
@@ -5910,17 +6140,27 @@ public:
     std::uint32_t selector_top_k = 0;
     std::uint32_t max_proposal_k = 0;
   };
+  struct PackedMicroTree4SlotParamsHost {
+    std::uint32_t base_pos = 0;
+    std::uint32_t allow_121 = 0;
+    std::uint32_t seed_lo = 0;
+    std::uint32_t seed_hi = 0;
+  };
+  static_assert(sizeof(PackedMicroTree4SlotParamsHost) == 16);
   struct PackedSpecBridgeKey {
     std::vector<std::size_t> slots;
     std::uint64_t draft_workspace_gen = 0;
+    bool conc_mt4 = false;
     bool operator==(const PackedSpecBridgeKey &) const = default;
   };
   struct PackedSpecBridgeProfile {
     PackedSpecBridgeKey key;
     detail::forward::Profile profile;
     std::vector<std::uint64_t> slot_param_offsets;
+    std::vector<std::uint64_t> slot_mt4_param_offsets;
     std::uint32_t selector_top_k = 0;
     std::vector<std::uint32_t> max_proposal_k;
+    bool conc_mt4 = false;
   };
   SpecBridgeProfile *spec_bridge_at(std::size_t index) noexcept {
     if (index >= slot_spec_bridges.size() ||
@@ -5933,7 +6173,8 @@ public:
     return slot0_spec_bridge_v2.has_value() ? &(*slot0_spec_bridge_v2) : nullptr;
   }
   PackedSpecBridgeProfile *
-  acquire_packed_spec_bridge(std::span<const std::size_t> slot_indices) {
+  acquire_packed_spec_bridge(std::span<const std::size_t> slot_indices,
+                             bool conc_mt4 = false) {
     if (slot_indices.size() < 2U || slot_indices.size() > 8U ||
         draft == nullptr || program == nullptr ||
         !context.capabilities().profile.compute_icb_eligible ||
@@ -5946,6 +6187,13 @@ public:
         !df_hb.sel_fallback || df_hb.max_batch < slot_indices.size()) {
       return nullptr;
     }
+    const auto mt_bufs =
+        conc_mt4 ? program->conc_microtree4_buffers()
+                 : QwenConcMicroTree4Buffers{};
+    if (conc_mt4 && (!mt_bufs.rope_positions || !mt_bufs.slot_tree_masks ||
+                     !mt_bufs.slot_tree_meta || !mt_bufs.accepted_path_slots)) {
+      conc_mt4 = false;
+    }
     // Evict any cached bridges referencing prior pb_* MetalBuffer allocations.
     packed_spec_bridges.remove_if([&](const PackedSpecBridgeProfile &entry) {
       return entry.key.draft_workspace_gen != df_hb.workspace_generation;
@@ -5954,6 +6202,7 @@ public:
     PackedSpecBridgeKey key;
     key.slots.assign(slot_indices.begin(), slot_indices.end());
     key.draft_workspace_gen = df_hb.workspace_generation;
+    key.conc_mt4 = conc_mt4;
     for (auto it = packed_spec_bridges.begin();
          it != packed_spec_bridges.end(); ++it) {
       if (it->key == key) {
@@ -5966,8 +6215,10 @@ public:
     }
 
     const auto &q_toks = program->token_ids_buffer();
-    std::string key_name = "dflash.packed.handoff.g" +
-                           std::to_string(df_hb.workspace_generation);
+    std::string key_name =
+        std::string(conc_mt4 ? "dflash.packed.handoff_mt4.g"
+                             : "dflash.packed.handoff.g") +
+        std::to_string(df_hb.workspace_generation);
     for (const std::size_t s : slot_indices) {
       key_name += ".s" + std::to_string(s);
     }
@@ -5977,8 +6228,10 @@ public:
 
     PackedSpecBridgeProfile psb;
     psb.key = std::move(key);
+    psb.conc_mt4 = conc_mt4;
     psb.selector_top_k = df_hb.selector_top_k;
     psb.slot_param_offsets.reserve(slot_indices.size());
+    psb.slot_mt4_param_offsets.reserve(slot_indices.size());
     psb.max_proposal_k.reserve(slot_indices.size());
 
     for (std::size_t b = 0; b < slot_indices.size(); ++b) {
@@ -6005,25 +6258,67 @@ public:
           .pad0 = 0U,
           .pad1 = 0U};
       const auto init_raw = std::as_bytes(std::span(&init_p, 1));
-      auto &d = e.emit(
-          "dflash_forward", "omlx_m5_packed_draft_to_verify_handoff_slot",
-          {.width = 32U}, {.width = 32U},
-          {detail::forward::Ref{df_hb.sel_tokens, 0ULL,
-                                df_hb.sel_tokens->size()},
-           detail::forward::Ref{df_hb.sel_ids, 0ULL, df_hb.sel_ids->size()},
-           detail::forward::Ref{df_hb.sel_probs, 0ULL, df_hb.sel_probs->size()},
-           detail::forward::Ref{df_hb.sel_fallback, 0ULL,
-                                df_hb.sel_fallback->size()},
-           detail::forward::Ref{&q_toks, 0ULL, q_toks.size()},
-           detail::forward::Ref{vf_hb.proposal_tokens, 0ULL,
-                                vf_hb.proposal_tokens->size()},
-           detail::forward::Ref{vf_hb.proposal_ids, 0ULL,
-                                vf_hb.proposal_ids->size()},
-           detail::forward::Ref{vf_hb.proposal_q, 0ULL,
-                                vf_hb.proposal_q->size()}},
-          (b > 0U ? std::optional<bool>{false} : std::nullopt));
-      psb.slot_param_offsets.push_back(e.dynamic(
-          d, 8U, std::vector<std::byte>(init_raw.begin(), init_raw.end())));
+      if (conc_mt4) {
+        vf->bind_conc_microtree4_inputs(mt_bufs.slot_tree_meta,
+                                        std::uint32_t(b),
+                                        mt_bufs.accepted_path_slots);
+        // Distinct per-slot initializer so Encoder::dynamic never deduplicates
+        // slot_mt4_param_offsets across batch slots!
+        const PackedMicroTree4SlotParamsHost init_mt{
+            .base_pos = std::uint32_t(b)};
+        const auto init_mt_raw = std::as_bytes(std::span(&init_mt, 1));
+        auto &d = e.emit(
+            "dflash_forward",
+            "omlx_m5_packed_draft_to_verify_handoff_microtree4_slot",
+            {.width = 32U}, {.width = 32U},
+            {detail::forward::Ref{df_hb.sel_tokens, 0ULL,
+                                  df_hb.sel_tokens->size()},
+             detail::forward::Ref{df_hb.sel_ids, 0ULL, df_hb.sel_ids->size()},
+             detail::forward::Ref{df_hb.sel_probs, 0ULL,
+                                  df_hb.sel_probs->size()},
+             detail::forward::Ref{df_hb.sel_fallback, 0ULL,
+                                  df_hb.sel_fallback->size()},
+             detail::forward::Ref{&q_toks, 0ULL, q_toks.size()},
+             detail::forward::Ref{vf_hb.proposal_tokens, 0ULL,
+                                  vf_hb.proposal_tokens->size()},
+             detail::forward::Ref{vf_hb.proposal_ids, 0ULL,
+                                  vf_hb.proposal_ids->size()},
+             detail::forward::Ref{vf_hb.proposal_q, 0ULL,
+                                  vf_hb.proposal_q->size()},
+             detail::forward::Ref{mt_bufs.rope_positions, 0ULL,
+                                  mt_bufs.rope_positions->size()},
+             detail::forward::Ref{mt_bufs.slot_tree_masks, 0ULL,
+                                  mt_bufs.slot_tree_masks->size()},
+             detail::forward::Ref{mt_bufs.slot_tree_meta, 0ULL,
+                                  mt_bufs.slot_tree_meta->size()}},
+            (b > 0U ? std::optional<bool>{false} : std::nullopt));
+        psb.slot_param_offsets.push_back(e.dynamic(
+            d, 11U, std::vector<std::byte>(init_raw.begin(), init_raw.end())));
+        psb.slot_mt4_param_offsets.push_back(e.dynamic(
+            d, 12U,
+            std::vector<std::byte>(init_mt_raw.begin(), init_mt_raw.end())));
+      } else {
+        auto &d = e.emit(
+            "dflash_forward", "omlx_m5_packed_draft_to_verify_handoff_slot",
+            {.width = 32U}, {.width = 32U},
+            {detail::forward::Ref{df_hb.sel_tokens, 0ULL,
+                                  df_hb.sel_tokens->size()},
+             detail::forward::Ref{df_hb.sel_ids, 0ULL, df_hb.sel_ids->size()},
+             detail::forward::Ref{df_hb.sel_probs, 0ULL,
+                                  df_hb.sel_probs->size()},
+             detail::forward::Ref{df_hb.sel_fallback, 0ULL,
+                                  df_hb.sel_fallback->size()},
+             detail::forward::Ref{&q_toks, 0ULL, q_toks.size()},
+             detail::forward::Ref{vf_hb.proposal_tokens, 0ULL,
+                                  vf_hb.proposal_tokens->size()},
+             detail::forward::Ref{vf_hb.proposal_ids, 0ULL,
+                                  vf_hb.proposal_ids->size()},
+             detail::forward::Ref{vf_hb.proposal_q, 0ULL,
+                                  vf_hb.proposal_q->size()}},
+            (b > 0U ? std::optional<bool>{false} : std::nullopt));
+        psb.slot_param_offsets.push_back(e.dynamic(
+            d, 8U, std::vector<std::byte>(init_raw.begin(), init_raw.end())));
+      }
     }
     psb.profile = e.finish(true);
     if (!psb.profile.icb.has_value()) {
@@ -6049,6 +6344,7 @@ public:
   struct SlotTreeBridge {
     detail::forward::Profile profile;
     bool is_q4_tree = false;
+    bool is_muse_opt_a = false;
     std::unique_ptr<MetalBuffer> edge_energies;
     std::unique_ptr<MetalBuffer> tree_obs;
     std::unique_ptr<MetalBuffer> tree_cand_ids;
@@ -7860,6 +8156,28 @@ public:
           saw_thinking_phase_ = true;
         }
       }
+    } else if (is_muse_glimmer_15_30b_config(owner_.config) && !prompt_.empty()) {
+      // [MODEL:Muse-Glimmer-1.5-30B] =self(19669)+<|message|>(200023) opens thinking; <|eom|>(200007) closes.
+      constexpr std::uint32_t kMuseSelfTok = 19669U;
+      constexpr std::uint32_t kMuseMsgTok = 200023U;
+      constexpr std::uint32_t kMuseEomTok = 200007U;
+      const std::size_t tail = std::min<std::size_t>(16U, prompt_.size());
+      bool saw_open = false;
+      std::uint32_t prev = 0U;
+      for (std::size_t i = prompt_.size() - tail; i < prompt_.size(); ++i) {
+        const std::uint32_t tok = prompt_[i];
+        if (prev == kMuseSelfTok && tok == kMuseMsgTok) {
+          saw_open = true;
+        } else if (tok == kMuseEomTok) {
+          saw_open = false;
+        }
+        prev = tok;
+      }
+      muse_prev_tok_ = prompt_.back();
+      in_thinking_phase_ = saw_open;
+      if (saw_open) {
+        saw_thinking_phase_ = true;
+      }
     }
     // [MODEL:Qwen4-35B-A3B] Select v2 for solo thinking on slot 0 when dual-draft auto is active.
     use_v2_draft_ = (slot_ == 0U) && owner_.qwen4_dual_draft_active() &&
@@ -8606,7 +8924,9 @@ public:
       const char *env = std::getenv("OMLX_M5_DISABLE_Q27B_T_POS_AUTO_PLD");
       return env != nullptr && std::string_view(env) == "1";
     }();
-    if (is_qwen38_27b_dense() &&
+    if ((is_qwen38_27b_dense() ||
+         (is_muse_glimmer_15_30b_config(owner_.config) &&
+          !muse15_s4_spec_unlock_disabled())) &&
         owner_.sampling_contract == SamplingContract::PositionCoupledV1 &&
         sampling_.temperature <= 1.0F && !disable_q27b_t_pos_pld) {
       return true;
@@ -8852,6 +9172,12 @@ public:
             "KV physical page pool exhausted") {
           throw;
         }
+        // [MODEL:Muse-Glimmer-1.5-30B] Stage 5.5 (P0-A): Flush deferred/in-flight
+        // commit before KV pool growth or prefix eviction can reset its ICB profile
+        // or migrate KV slabs out from under it.
+        if (has_pending_commit()) {
+          flush_in_flight_commit();
+        }
         if (auto *pool = program().kv_page_pool();
             pool != nullptr && owner_.try_grow_kv_pool_for_free_pages(
                                    pool->free_pages() + 64U)) {
@@ -8951,7 +9277,9 @@ public:
     // +2.7% on W1 (T=0.2) and +8.6% on W2 (T=0.6) unseeded; enable by default.
     // [MODEL:Qwen3.8-27B] Stage 1 WI1.1a: Unlock Option A GPU lossless rejection verify.
     return is_qwen4_35b_a3b() || is_qwen38_flash_next() ||
-           (is_qwen38_27b_dense() && !q27b_option_a_disabled());
+           (is_qwen38_27b_dense() && !q27b_option_a_disabled()) ||
+           (is_muse_glimmer_15_30b_config(owner_.config) &&
+            !muse15_s4_spec_unlock_disabled());
   }
 
   [[nodiscard]] bool dflash_tokens_only() const noexcept {
@@ -8962,9 +9290,10 @@ public:
   [[nodiscard]] DFlashVocabTier dflash_vocab_tier() const noexcept {
     if (!draft() || !draft()->supports_narrow_vocab())
       return DFlashVocabTier::Full;
-    constexpr std::uint32_t kTier1Upper = 95744U;
-    constexpr std::uint32_t kTier2Upper = 148288U;
-    constexpr std::uint32_t kSpecialStart = 248000U;
+    const bool is_muse = (owner_.config.vocab_size == 202048U);
+    const std::uint32_t kTier1Upper = is_muse ? 98304U : 95744U;
+    const std::uint32_t kTier2Upper = is_muse ? 147456U : 148288U;
+    const std::uint32_t kSpecialStart = is_muse ? 200000U : 248000U;
     constexpr std::size_t kWindow = 32U;
     std::uint32_t max_tok = (anchor_ < kSpecialStart) ? anchor_ : 0U;
     const std::span<const std::uint32_t> src =
@@ -9151,14 +9480,26 @@ public:
     if (continued) {
       const bool exited_controls_thinking =
           was_in_thinking && !controls_->in_thinking();
+      const bool emitted_muse_think_open =
+          is_muse_glimmer_15_30b_config(owner_.config) && token >= 0 &&
+          muse_prev_tok_ == 19669U && std::uint32_t(token) == 200023U;
+      const bool emitted_muse_think_close =
+          is_muse_glimmer_15_30b_config(owner_.config) && token >= 0 &&
+          std::uint32_t(token) == 200007U;
+      if (is_muse_glimmer_15_30b_config(owner_.config) && token >= 0) {
+        muse_prev_tok_ = std::uint32_t(token);
+      }
       const bool emitted_think_open_token =
-          owner_.think_token_ids.has_value() && token >= 0 &&
-          std::uint32_t(token) == owner_.think_token_ids->first;
+          (owner_.think_token_ids.has_value() && token >= 0 &&
+           std::uint32_t(token) == owner_.think_token_ids->first) ||
+          emitted_muse_think_open;
       const bool emitted_think_close_token =
-          owner_.think_token_ids.has_value() && token >= 0 &&
-          std::uint32_t(token) == owner_.think_token_ids->second;
+          (owner_.think_token_ids.has_value() && token >= 0 &&
+           std::uint32_t(token) == owner_.think_token_ids->second) ||
+          emitted_muse_think_close;
       // [MODEL:Qwen3.8-27B] Stage 8 (WI8.1): Update unconditional thinking phase state.
-      if (owner_.think_token_ids.has_value()) {
+      if (owner_.think_token_ids.has_value() ||
+          is_muse_glimmer_15_30b_config(owner_.config)) {
         if (emitted_think_open_token) {
           in_thinking_phase_ = true;
           saw_thinking_phase_ = true;
@@ -11443,6 +11784,7 @@ public:
     double selector_gpu_ms = 0.0;
     bool selector_timed = false;
     bool can_async = false;
+    bool is_mt4_compact = false;
   };
 
   std::optional<ExecutionResult>
@@ -11514,12 +11856,28 @@ public:
       if (verifier()) {
         TargetGpuVerifyDecision selected =
             sel_prep.has_value()
-                ? verifier()->finish_prepared_select(
-                      std::move(*sel_prep), sel_batched,
-                      std::move(sel_batched_sub),
-                      pending_proposal_.selection.steps, &sampling_)
+                ? (sel_prep->conc_mt4
+                       ? verifier()->finish_prepared_select_conc_microtree4(
+                             std::move(*sel_prep), sel_batched,
+                             std::move(sel_batched_sub))
+                       : verifier()->finish_prepared_select(
+                             std::move(*sel_prep), sel_batched,
+                             std::move(sel_batched_sub),
+                             pending_proposal_.selection.steps, &sampling_))
                 : verifier()->select(pending_proposal_.selection.steps,
                                      sampling_, program().position());
+        const bool non_contig_path =
+            std::any_of(selected.accepted_path.begin(),
+                        selected.accepted_path.end(),
+                        [idx = std::uint32_t(0)](std::uint32_t r) mutable {
+                          return r != idx++;
+                        });
+        if (non_contig_path && !selected.accepted_path.empty()) {
+          out_commit.is_mt4_compact = true;
+          out_commit.verify_gpu_ms = verify_gpu_share_ms;
+          // Store batch slot index inside sel_prep->q4_write_slot; read from
+          // selected via verifier() or stash before move.
+        }
         verified = std::move(selected.verification);
         selector_gpu_ms = selected.submission.timing.gpu_ms;
         selector_timed = selector_gpu_ms > 0.0;
@@ -11547,8 +11905,14 @@ public:
       program().abort_verify();
       return handle_soft_stop();
     }
+    const std::uint32_t mt4_slot_idx =
+        (sel_prep.has_value() && sel_prep->conc_mt4) ? sel_prep->q4_write_slot
+                                                     : 0U;
     out_commit.icb = pending_cost_->measure(RoundCostRecorder::replay, [&] {
-      return program().prepare_commit_prefix(std::uint32_t(count));
+      return out_commit.is_mt4_compact
+                 ? program().prepare_commit_microtree4_slot(
+                       std::uint32_t(count), mt4_slot_idx)
+                 : program().prepare_commit_prefix(std::uint32_t(count));
     });
     const bool terminal_round =
         (count < verified.licensed_outputs.size()) ||
@@ -11581,8 +11945,11 @@ public:
     const bool async_committed = async_pending.has_value();
     const double slot_scale = double(std::max<std::uint32_t>(1U, batch_slots));
     auto commit = pending_cost_->measure(RoundCostRecorder::replay, [&] {
-      return program().finish_commit_prefix(std::uint32_t(count),
-                                            batched_executed || async_committed);
+      return pc.is_mt4_compact
+                 ? program().finish_commit_microtree4_slot(
+                       std::uint32_t(count), batched_executed || async_committed)
+                 : program().finish_commit_prefix(
+                       std::uint32_t(count), batched_executed || async_committed);
     });
     if (pending_mtp_verify_) {
       if (count > 0) {
@@ -11887,7 +12254,9 @@ public:
       // [MODEL:Qwen3.8-27B] Stage 1 WI1.1b: Unlock SymCold coalescing for Dense 27B.
       const bool is_q4_sym_cold_model =
           is_qwen4_35b_a3b() || is_qwen38_flash_next() ||
-          (is_qwen38_27b_dense() && !q27b_sym_cold_disabled());
+          (is_qwen38_27b_dense() && !q27b_sym_cold_disabled()) ||
+          (is_muse_glimmer_15_30b_config(owner_.config) &&
+           !muse15_s4_spec_unlock_disabled());
       const bool sym_cold_prefill =
           is_q4_sym_cold_model && !qwen4_symmetric_cold_prefill_disabled();
       // [MODEL:Qwen4-35B-A3B] Preserve full 2048/4096 prefill chunks
@@ -12787,7 +13156,10 @@ private:
   // 26.15ms == 26.15ms matched sp_interval, W1 211.86 vs 222.49 with async overlap):
   // opt in with OMLX_M5_ENABLE_Q27B_DEFER_COMMIT_CHAIN=1.
   [[nodiscard]] bool q27b_defer_commit_chain_enabled() const noexcept {
-    return is_qwen38_27b_dense() && owner_.active_occupied_count() == 1U &&
+    return (is_qwen38_27b_dense() ||
+            (is_muse_glimmer_15_30b_config(owner_.config) &&
+             !muse15_s4_spec_unlock_disabled())) &&
+           owner_.active_occupied_count() == 1U &&
            program().feature_epoch() != 0U &&
            q27b_defer_commit_chain_enabled_flag();
   }
@@ -13052,8 +13424,11 @@ private:
         auto_companion_gate && owner_.config.is_qwen4_exp &&
         sampling_.temperature > 0.0F;
     const bool q27b_auto_pos_pld =
-        auto_companion_gate && is_qwen38_27b_dense() && !for_mtp &&
-        draft() != nullptr &&
+        auto_companion_gate &&
+        (is_qwen38_27b_dense() ||
+         (is_muse_glimmer_15_30b_config(owner_.config) &&
+          !muse15_s4_spec_unlock_disabled())) &&
+        !for_mtp && draft() != nullptr &&
         owner_.sampling_contract == SamplingContract::PositionCoupledV1 &&
         ![]() noexcept {
           const char *env = std::getenv("OMLX_M5_DISABLE_Q27B_T_POS_AUTO_PLD");
@@ -13068,11 +13443,15 @@ private:
       }
       return 15U;
     }();
+    const bool muse_pld_cap15 =
+        is_muse_glimmer_15_30b_config(owner_.config) &&
+        !muse15_s55_pld_cap15_disabled();
     const std::uint32_t verify_cap_k =
         (!qwen4_auto_bm8_cap &&
          owner_.sampling_contract == SamplingContract::PositionCoupledV1 &&
          pld_controls_clean)
-            ? ((q27b_auto_pos_pld && sampling_.temperature > 0.0F)
+            ? ((muse_pld_cap15 ||
+                (q27b_auto_pos_pld && sampling_.temperature > 0.0F))
                    ? q27b_pos_temp_cap
                    : PromptLookupDrafter::kMaxDraft)
             : 7U;
@@ -13102,29 +13481,33 @@ private:
                  proposal.matched_order >= PromptLookupDrafter::kLongN &&
                  (proposal.from_generated || proposal.raw_count >= 16U))
               : (q27b_auto_pos_pld
-                     ? (!q27b_pld_gen6_disabled()
-                            ? ((sampling_.temperature <= 0.0F)
-                                   ? ((proposal.matched_order >= 6U &&
-                                       proposal.count >= 6U &&
-                                       proposal.raw_count >= 10U) ||
-                                      (proposal.from_generated &&
-                                       proposal.matched_order >= 5U &&
-                                       proposal.count >= 8U))
-                                   : (sampling_.temperature >= 0.40F &&
-                                      proposal.count >= 8U &&
-                                      (proposal.matched_order >=
-                                           PromptLookupDrafter::kLongN ||
-                                       (proposal.from_generated &&
-                                        proposal.matched_order >=
-                                            PromptLookupDrafter::kPrimaryN))))
-                            : ((sampling_.temperature <= 0.0F)
-                                   ? (proposal.count >= 8U &&
-                                      proposal.matched_order >= 6U &&
-                                      proposal.raw_count >= 12U)
-                                   : (sampling_.temperature >= 0.40F &&
-                                      proposal.matched_order >=
-                                          PromptLookupDrafter::kLongN &&
-                                      proposal.count >= 8U)))
+                     ? ((muse_pld_cap15 && sampling_.temperature > 0.0F &&
+                         sampling_.temperature <= 0.2F)
+                            ? (proposal.matched_order >= 6U &&
+                               proposal.count >= 12U)
+                            : (!q27b_pld_gen6_disabled()
+                                   ? ((sampling_.temperature <= 0.0F)
+                                          ? ((proposal.matched_order >= 6U &&
+                                              proposal.count >= 6U &&
+                                              proposal.raw_count >= 10U) ||
+                                             (proposal.from_generated &&
+                                              proposal.matched_order >= 5U &&
+                                              proposal.count >= 8U))
+                                          : (sampling_.temperature >= 0.40F &&
+                                             proposal.count >= 8U &&
+                                             (proposal.matched_order >=
+                                                  PromptLookupDrafter::kLongN ||
+                                              (proposal.from_generated &&
+                                               proposal.matched_order >=
+                                                   PromptLookupDrafter::kPrimaryN))))
+                                   : ((sampling_.temperature <= 0.0F)
+                                          ? (proposal.count >= 8U &&
+                                             proposal.matched_order >= 6U &&
+                                             proposal.raw_count >= 12U)
+                                          : (sampling_.temperature >= 0.40F &&
+                                             proposal.matched_order >=
+                                                 PromptLookupDrafter::kLongN &&
+                                             proposal.count >= 8U))))
                      : ((!for_mtp && draft() != nullptr)
                             ? (proposal.count >= 8U &&
                                proposal.matched_order >= 6U &&
@@ -13709,6 +14092,9 @@ private:
     }
     auto *tree_bridge = this->tree_bridge();
     const bool is_q4_tree = (tree_bridge != nullptr && tree_bridge->is_q4_tree);
+    const bool is_muse_opt_a =
+        (tree_bridge != nullptr && tree_bridge->is_muse_opt_a);
+    const bool use_opt_a_tree = is_q4_tree || is_muse_opt_a;
     const std::uint32_t max_pos_headroom =
         (program().position() <= max_context_u32)
             ? (max_context_u32 - program().position())
@@ -13723,10 +14109,17 @@ private:
         is_q4_tree && verifier() != nullptr &&
         verifier()->can_enqueue_q4_tree_select(true) &&
         program().mrope_position_delta() == 0 && max_q4_headroom >= 4U;
+    const bool muse_opt_a_eligible =
+        is_muse_opt_a && verifier() != nullptr &&
+        verifier()->can_enqueue_q4_tree_select(true) &&
+        (program().position() + 16U <= max_context_u32) &&
+        (program().active_kv_tokens() + 16U <= kv_capacity_u32);
+    const std::uint32_t q27b_eff_top_k_cap =
+        is_muse_glimmer_15_30b_config(owner_.config) ? 256U : 64U;
     const bool q27b_tree_eligible =
-        (tree_bridge != nullptr && !is_q4_tree) && verifier() != nullptr &&
+        (tree_bridge != nullptr && !use_opt_a_tree) && verifier() != nullptr &&
         verifier()->can_enqueue_tree_select(true) &&
-        (sampling_.temperature <= 0.0F || eff_top_k <= 64U) &&
+        (sampling_.temperature <= 0.0F || eff_top_k <= q27b_eff_top_k_cap) &&
         (program().position() + 16U <= max_context_u32) &&
         (program().active_kv_tokens() + 16U <= kv_capacity_u32);
     // [MODEL:Qwen3.8-27B / Qwen4-35B-A3B] B=1 16-row hybrid DFlash2+PLD tree.
@@ -13747,7 +14140,7 @@ private:
         tree_bridge->profile.icb.has_value() &&
         program().supports_tree_verify() && draft() != nullptr &&
         draft()->supports_tree_draft() && remaining_new_tokens >= 2U &&
-        (q4_tree_eligible || q27b_tree_eligible);
+        (q4_tree_eligible || muse_opt_a_eligible || q27b_tree_eligible);
 
     if (!can_tree_spec && pt_on && produced_ <= 1U &&
         []() noexcept {
@@ -13796,7 +14189,7 @@ private:
           const char *v = std::getenv("OMLX_M5_DISABLE_Q27B_TREE_PLD_FORK");
           return v != nullptr && std::string_view(v) == "1";
         }();
-        if (is_q4_tree || !disable_tree_pld_fork) {
+        if (use_opt_a_tree || !disable_tree_pld_fork) {
           const auto tree_prop = pld.propose_for_tree(
               committed_tokens_, anchor_, max_pld_k, pld_draft_,
               !disable_sam_pld);
@@ -13832,23 +14225,49 @@ private:
         if (pld_count > 0U) {
           pld_first_tok = pld_snap_tokens[0];
         }
+        // [MODEL:Muse-Glimmer-1.5-30B] Stage 5 (WI5.3): High-confidence long-PLD
+        // copy fast path bypasses Tree16 build overhead on verbatim repeats (W4 copy).
+        // [MODEL:Muse-Glimmer-1.5-30B] Stage 5.5 (Step 3.1): Cap high-confidence
+        // long-PLD fast path to k<=15 (M<=16) and align T<=0.2 check with strong_proposal.
+        const bool muse_pld_allow_temp =
+            muse15_s55_pld_cap15_disabled()
+                ? (is_greedy_tree || sampling_.temperature <= 0.2F)
+                : is_greedy_tree;
+        if (is_muse_opt_a && !muse15_s5_pld_fastpath_disabled() &&
+            dflash_auto_pld_allowed() && pld_cooldown_remaining_ == 0U &&
+            pld_match_order >= 6U && pld_count >= 12U && muse_pld_allow_temp) {
+          if (in_flight_draft_ahead_.has_value()) {
+            drain_in_flight_draft_ahead(false);
+          }
+          bool pld_handled = false;
+          auto pld_out =
+              try_advance_prompt_lookup(/*for_mtp=*/false, pld_handled);
+          if (pld_handled) {
+            return pld_out;
+          }
+        }
       }
       const std::uint32_t max_w_budget = std::min(
           max_q4_headroom, std::max<std::uint32_t>(4U, remaining_new_tokens));
       const std::uint32_t eff_tree_rows =
-          is_q4_tree
-              ? q4_verify_budget().choose_width(
-                    is_greedy_tree, program().position(), max_w_budget,
-                    pld_match_order, pld_count, sampling_.temperature)
-              : 16U;
+          is_muse_opt_a
+              ? 16U
+              : (is_q4_tree
+                     ? q4_verify_budget().choose_width(
+                           is_greedy_tree, program().position(), max_w_budget,
+                           pld_match_order, pld_count, sampling_.temperature)
+                     : 16U);
       const std::uint32_t eff_tree_proposals = eff_tree_rows - 1U;
       if (pt_on) {
         ++pt_.k_hist[eff_tree_proposals];
       }
       RoundCostRecorder cost(backend_.backend_stats_, backend_.stats_mutex_,
                              eff_tree_proposals);
+      const bool tree_draft_ahead_allowed =
+          (is_q4_tree && !q4_s10_r7_draft_ahead_disabled()) ||
+          (is_muse_opt_a && !muse15_s4_draft_ahead_disabled());
       const bool use_draft_ahead_hit =
-          is_q4_tree && !q4_s10_r7_draft_ahead_disabled() &&
+          tree_draft_ahead_allowed &&
           in_flight_draft_ahead_.has_value() &&
           in_flight_draft_ahead_->validated &&
           pending_draft_common_end_ == 0U &&
@@ -13889,21 +14308,22 @@ private:
         return v != nullptr && std::string_view(v) == "1";
       }();
       const bool use_high_temp_w8 =
-          !is_q4_tree &&
+          !use_opt_a_tree && !is_muse_glimmer_15_30b_config(owner_.config) &&
           (in_thinking_phase_ || (!disable_nonthink_w8 && !saw_thinking_phase_));
       DFlashPreparedProposal draft_prep{};
       if (use_draft_ahead_hit) {
         draft_prep.icb = draft()->tree_draft_head_icb(dflash_vocab_tier());
         draft_prep.anchor = anchor_;
         draft_prep.context_tokens = base_rope_pos;
-        draft_prep.draft_tokens = 7U;
-        draft_prep.width = 8U;
+        draft_prep.width = tree_bridge->draft_width;
+        draft_prep.draft_tokens = draft_prep.width - 1U;
         draft_prep.sampling = draft_coupling_key();
         draft_prep.tokens_only = true;
         draft_prep.tree_mode = true;
       } else {
         draft_prep = cost.measure(RoundCostRecorder::draft, [&] {
-          return is_q4_tree
+          return (use_opt_a_tree ||
+                  is_muse_glimmer_15_30b_config(owner_.config))
                      ? draft()->prepare_propose_tree_draft(
                            anchor_, base_rope_pos, draft_coupling_key(), true,
                            false, dflash_vocab_tier())
@@ -13966,7 +14386,7 @@ private:
       for (std::uint32_t i = 0U; i < pld_alt_count; ++i) {
         bp.pld_alt_tokens[i] = pld_alt_snap_tokens[i];
       }
-      if (is_q4_tree) {
+      if (use_opt_a_tree) {
         std::array<std::uint32_t, 16> suf_toks{};
         suf_toks.fill(0xFFFFFFFFU);
         for (std::uint32_t i = 0U; i < pld_count && i < 16U; ++i) {
@@ -13974,6 +14394,33 @@ private:
         }
         std::array<float, 64> suf_rates{};
         suf_rates.fill(0.0F);
+        if (is_muse_opt_a) {
+          // [MODEL:Muse-Glimmer-1.5-30B] Stage 5.5 (Step 3.2): Pack 16-depth
+          // calibrated intercepts [0..15], pld_alt tokens [16..31], and meta [32..39].
+          const std::uint32_t s55_flags = muse15_s55_tree_calib_flags();
+          float m_ic[16]{};
+          q4_verify_budget().fill_muse_intercepts(is_greedy_tree, m_ic);
+          for (std::size_t i = 0; i < 16; ++i) {
+            suf_rates[i] = m_ic[i];
+          }
+          const auto put_u32 = [&](std::size_t idx, std::uint32_t val) {
+            float f = 0.0F;
+            std::memcpy(&f, &val, sizeof(float));
+            suf_rates[idx] = f;
+          };
+          for (std::size_t i = 0; i < 16; ++i) {
+            put_u32(16 + i,
+                    (i < pld_alt_count) ? pld_alt_snap_tokens[i] : 0xFFFFFFFFU);
+          }
+          put_u32(32, pld_alt_count);
+          put_u32(33, pld_alt_fork_depth);
+          put_u32(34, pld_alt_match_order);
+          put_u32(35, pld_alt_from_generated);
+          put_u32(36, pld_from_generated);
+          put_u32(37, base_kv_pos);
+          put_u32(38, in_thinking_phase_ ? 1U : 0U);
+          put_u32(39, s55_flags);
+        }
         tree_bridge->suffix_tokens_ptr->write(
             std::as_bytes(std::span(suf_toks)));
         tree_bridge->suffix_scores_ptr->write(
@@ -13992,7 +14439,7 @@ private:
         q4_bp.tree_width = eff_tree_rows;
         q4_bp.max_depth = std::clamp<std::uint32_t>(
             std::min<std::uint32_t>(draft_prep.width, remaining_new_tokens),
-            2U, 8U);
+            2U, is_muse_opt_a ? 16U : 8U);
         q4_bp.max_rows =
             detail::q4_s10_r6_tree_opt_enabled() ? 16U : (16U | 0x80000000U);
         q4_bp.draft_vocab_size = std::uint32_t(owner_.config.vocab_size);
@@ -14068,10 +14515,12 @@ private:
       const std::uint32_t max_emit =
           std::min<std::uint32_t>(eff_tree_rows, remaining_new_tokens);
       auto select_prep = cost.measure(RoundCostRecorder::sampling, [&] {
-        return is_q4_tree ? verifier()->prepare_select_tree_q4(
-                                eff_tree_rows, max_emit,
-                                program().current_tree_write_slot(), true)
-                          : verifier()->prepare_select_tree16(max_emit, true);
+        return use_opt_a_tree
+                   ? verifier()->prepare_select_tree_q4(
+                         eff_tree_rows, max_emit,
+                         is_q4_tree ? program().current_tree_write_slot() : 0U,
+                         true)
+                   : verifier()->prepare_select_tree16(max_emit, true);
       });
 
       MetalIcbProfile *commit_icb = std::exchange(deferred_commit_icb_, nullptr);
@@ -14083,11 +14532,11 @@ private:
           owner_.gpu_arbiter->registered_model_count() <= 1U;
       const bool run_ahead_pipeline =
           !tree_ple_async_chain && !program().has_sparse_cold_kv() &&
-          is_q4_tree && !q4_s10_r7_draft_ahead_disabled() &&
-          draft()->supports_tree_draft_ahead();
+          tree_draft_ahead_allowed && draft()->supports_tree_draft_ahead();
       // [MODEL:Qwen4-35B-A3B] Stage 9-1(a): hardware GPU timestamps for CB1 ICB batch.
       const bool want_cb1_ts =
-          !tree_ple_async_chain && is_q4_tree && !q4_s10_cb1_gpu_ts_disabled();
+          !tree_ple_async_chain && use_opt_a_tree &&
+          !q4_s10_cb1_gpu_ts_disabled();
       MetalSubmission batch_sub{};
       double ahead_prev_gpu_ms = 0.0;
       std::uint64_t ahead_prev_dispatches = 0;
@@ -14161,7 +14610,7 @@ private:
         if (can_launch_next_ahead) {
           auto ahead_prep = draft()->prepare_tree_draft_ahead(
               max_emit, base_rope_pos,
-              program().current_tree_write_slot() * 16U);
+              is_q4_tree ? (program().current_tree_write_slot() * 16U) : 0U);
           auto pend_ahead = owner_.context.replay_icb_batch_async(
               std::array<MetalIcbProfile *, 2>{ahead_prep.patch_icb,
                                                ahead_prep.trunk_icb});
@@ -14220,8 +14669,11 @@ private:
       const double est_draft_ms =
           is_q4_tree
               ? (1.15 + 0.030 * double(draft_prep.draft_tokens))
-              : (std::max(1.8, owner_.spec_controller.ema_draft_base_ms()) +
-                 0.030 * double(draft_prep.draft_tokens));
+              : (is_muse_opt_a
+                     ? (std::max(2.4, owner_.spec_controller.ema_draft_base_ms()) +
+                        0.030 * double(draft_prep.draft_tokens))
+                     : (std::max(1.8, owner_.spec_controller.ema_draft_base_ms()) +
+                        0.030 * double(draft_prep.draft_tokens)));
       const double est_cb1_draft_gpu_ms =
           use_draft_ahead_hit ? 0.60 : std::max(0.10, est_draft_ms - 0.30);
       const double commit_gpu_share =
@@ -14320,7 +14772,7 @@ private:
         sel_sub.timing.gpu_ms = select_gpu_share;
         try {
           preselected = cost.measure(RoundCostRecorder::sampling, [&] {
-            return is_q4_tree
+            return use_opt_a_tree
                        ? verifier()->finish_prepared_select_tree_q4(
                              std::move(select_prep), true, std::move(sel_sub))
                        : verifier()->finish_prepared_select_tree16(
@@ -14413,7 +14865,7 @@ private:
         return handle_soft_stop();
       }
 
-      if (is_q4_tree) {
+      if (use_opt_a_tree) {
         std::array<SpecTreeRow, 16> rows_arr{};
         std::array<Qwen4TreeNodeObs, 16> obs_arr{};
         const auto q_hb = program().tree_handoff_buffers();
@@ -14531,7 +14983,7 @@ private:
       const bool single_model_arb =
           owner_.gpu_arbiter == nullptr ||
           owner_.gpu_arbiter->registered_model_count() <= 1U;
-      const bool defer_gdn_fold = is_q4_tree && !terminal_round;
+      const bool defer_gdn_fold = (is_q4_tree && !is_muse_opt_a) && !terminal_round;
       MetalIcbProfile *async_commit_icb = nullptr;
       if (!terminal_round && !need_kv_evict_sync && !kv_compact_needs_sync &&
           count > 0 && single_model_arb) {
@@ -14658,7 +15110,7 @@ private:
       const double obs_draft_ms = est_draft_ms;
       const double obs_verify_ms =
           std::max(0.1, chained_total_batch_ms - obs_draft_ms);
-      if (!is_q4_tree) {
+      if (!use_opt_a_tree) {
         owner_.spec_controller.observe_round(
             slot_, eff_tree_proposals, verified.accepted_proposals, unclipped,
             obs_draft_ms, obs_verify_ms,
@@ -15850,6 +16302,7 @@ private:
   // (works even when controls_ is nullopt) for w=8 -> w=16 tree draft switching.
   bool in_thinking_phase_ = false;
   bool saw_thinking_phase_ = false;
+  std::uint32_t muse_prev_tok_ = 0U;
   QwenForwardResult step_;
   std::shared_ptr<const std::vector<std::uint32_t>> prompt_owner_;
   std::span<const std::uint32_t> prompt_;
@@ -15911,6 +16364,7 @@ private:
       PrefixCheckpointKind::SessionAnchor;
   std::uint32_t produced_ = 0, anchor_ = 0, in_flight_ar_token_ = 0;
   bool cold_wave_held_ = false;
+  std::uint8_t cold_wave_hold_count_ = 0U;
   double last_commit_gpu_ms_ = 0.25;
   std::optional<QwenAsyncPrefillStep> in_flight_prefill_;
   std::optional<MtpAsyncPrimeStep> in_flight_mtp_prime_;
@@ -16732,7 +17186,9 @@ NativeBackend::advance_batch(std::span<BackendTask *const> tasks,
   if (!qwen4_symmetric_cold_prefill_disabled() &&
       (owner.config.is_qwen4_exp ||
        (is_qwen38_27b_dense_config(owner.config) &&
-        !q27b_sym_cold_disabled())) &&
+        !q27b_sym_cold_disabled()) ||
+       (is_muse_glimmer_15_30b_config(owner.config) &&
+        !muse15_s4_spec_unlock_disabled())) &&
       !decode_slots.empty() && tasks.size() >= 2U) {
     const std::size_t primary_ws_rows =
         owner.program_at(0).memory_plan().workspace_rows;
@@ -16743,6 +17199,20 @@ NativeBackend::advance_batch(std::span<BackendTask *const> tasks,
     bool all_pending_comparable_cold = true;
     std::size_t max_done_prompt = 0U;
     std::size_t pending_cold_siblings = 0U;
+    const bool muse_multi_hold =
+        is_muse_glimmer_15_30b_config(owner.config) &&
+        !muse15_s55_symcold_b4_disabled();
+    const auto cold_uncached_len = [](const NativeTask *t) -> std::size_t {
+      return (t->prompt_.size() > t->matched_tokens_)
+                 ? (t->prompt_.size() - t->matched_tokens_)
+                 : 0U;
+    };
+    const auto is_cold_prompt = [&](const NativeTask *t) -> bool {
+      if (muse_multi_hold) {
+        return t->matched_tokens_ * 4U <= t->prompt_.size();
+      }
+      return t->matched_tokens_ == 0U;
+    };
     for (std::size_t idx = 0; idx < tasks.size(); ++idx) {
       if (outcomes[idx].has_value())
         continue;
@@ -16754,15 +17224,26 @@ NativeBackend::advance_batch(std::span<BackendTask *const> tasks,
         break;
       }
       if (t->offset_ >= t->prompt_.size()) {
-        if (t->cold_wave_held_ || t->matched_tokens_ != 0U ||
-            t->prompt_.size() < min_cold_prompt ||
-            t->prompt_.size() > primary_ws_rows) {
+        // [MODEL:Muse-Glimmer-1.5-30B] Stage 5.5 (P0-C): Hold finished cold slots
+        // across multiple ticks until sibling slots finish prefill (bounded <= 7
+        // holds) and allow >=75%-cold waves (e.g. 128-tok system prompt hits)
+        // so Conc B=4 (8K) doesn't stagger after tick 1.
+        const std::size_t max_hold_ticks =
+            std::min<std::size_t>(7U, std::max<std::size_t>(1U, tasks.size() - 1U));
+        const bool hold_exhausted =
+            muse_multi_hold ? (std::size_t(t->cold_wave_hold_count_) >= max_hold_ticks)
+                            : t->cold_wave_held_;
+        const std::size_t eff_len =
+            muse_multi_hold ? cold_uncached_len(t) : t->prompt_.size();
+        if (hold_exhausted || !is_cold_prompt(t) ||
+            eff_len < min_cold_prompt ||
+            eff_len > primary_ws_rows) {
           all_done_are_cold_coalesced = false;
           break;
         }
-        max_done_prompt = std::max(max_done_prompt, t->prompt_.size());
+        max_done_prompt = std::max(max_done_prompt, eff_len);
       } else {
-        if (t->matched_tokens_ != 0U ||
+        if (!is_cold_prompt(t) ||
             (t->prompt_.size() - t->offset_) > primary_ws_rows) {
           all_pending_comparable_cold = false;
           break;
@@ -16783,7 +17264,9 @@ NativeBackend::advance_batch(std::span<BackendTask *const> tasks,
             t->offset_ >= t->prompt_.size()) {
           continue;
         }
-        if (t->prompt_.size() > max_done_prompt * 2U) {
+        const std::size_t pend_len =
+            muse_multi_hold ? cold_uncached_len(t) : t->prompt_.size();
+        if (pend_len > max_done_prompt * 2U) {
           pending_sizes_bounded = false;
           break;
         }
@@ -16797,6 +17280,9 @@ NativeBackend::advance_batch(std::span<BackendTask *const> tasks,
         if (!t->is_hard_aborted() && !t->is_soft_stopped() &&
             t->offset_ >= t->prompt_.size()) {
           t->cold_wave_held_ = true;
+          if (t->cold_wave_hold_count_ < 255U) {
+            ++t->cold_wave_hold_count_;
+          }
         }
       }
       decode_slots.clear();
@@ -17010,7 +17496,9 @@ NativeBackend::advance_batch(std::span<BackendTask *const> tasks,
     }
     if (prefill_group.size() >= 2U &&
         (any_rem_gt_8 || owner.config.is_qwen4_exp ||
-         is_qwen38_27b_dense_config(owner.config))) {
+         is_qwen38_27b_dense_config(owner.config) ||
+         (is_muse_glimmer_15_30b_config(owner.config) &&
+          !muse15_s5_conc_opt_disabled()))) {
       prefill_step_done = true;
       std::vector<bool> consumed(tasks.size(), false);
       for (const auto &g : prefill_group)
@@ -17819,7 +18307,9 @@ NativeBackend::advance_batch(std::span<BackendTask *const> tasks,
     const std::uint32_t qwen4_packed_max_tokens =
         (owner.config.hidden_size <= 2048 ||
          (owner.config.is_qwen4_exp && owner.config.hidden_size == 2560 &&
-          owner.config.num_experts == 512))
+          owner.config.num_experts == 512) ||
+         (is_muse_glimmer_15_30b_config(owner.config) &&
+          !muse15_s5_conc_opt_disabled()))
             ? 64U
             : 24U;
     std::uint32_t packed_chain_total_m = 0U;
@@ -17944,7 +18434,18 @@ NativeBackend::advance_batch(std::span<BackendTask *const> tasks,
         });
         pv_guard.active = true;
 
-        auto *pbridge = owner.acquire_packed_spec_bridge(slot_ids);
+        static const bool disable_s56_mt4 = [] {
+          const char *v =
+              std::getenv("OMLX_M5_DISABLE_MUSE15_S56_CONC_MICROTREE");
+          return v != nullptr && std::string_view(v) == "1";
+        }();
+        const bool all_w_eq_4 =
+            (B >= 2U) && (pv_prep->total_m <= 16U) &&
+            std::all_of(pv_prep->widths.begin(), pv_prep->widths.end(),
+                        [](std::uint32_t w) { return w == 4U; });
+        const bool use_conc_mt4 =
+            owner.config.is_muse_glimmer && !disable_s56_mt4 && all_w_eq_4;
+        auto *pbridge = owner.acquire_packed_spec_bridge(slot_ids, use_conc_mt4);
         bool all_icb_ready = (df_prep.icb != nullptr) &&
                              (pv_prep->icb != nullptr) && (pbridge != nullptr) &&
                              pbridge->profile.icb.has_value() &&
@@ -17968,15 +18469,35 @@ NativeBackend::advance_batch(std::span<BackendTask *const> tasks,
                 .selector_top_k = pbridge->selector_top_k,
                 .max_proposal_k = pbridge->max_proposal_k[k],
                 .rejection = rejection ? 1U : 0U,
-                .pad0 = 0U,
+                .pad0 = df_prep.slot_stride,
                 .pad1 = 0U,
             };
             std::memcpy(pbridge->profile.parameter_data.data() +
                             pbridge->slot_param_offsets[k],
                         &hp, sizeof(hp));
-            sel_preps[k] = task->verifier()->prepare_select_gpu_proposals(
-                pv_prep->widths[k], task->sampling_, task->program().position(),
-                rejection, true);
+            if (pbridge->conc_mt4) {
+              const auto base_pos = std::uint32_t(task->program().position());
+              const bool allow_121 =
+                  rejection && (task->sampling_.temperature >= 0.4F) &&
+                  (pv_prep->widths[k] == 4U);
+              const std::uint64_t seed = task->sampling_.seed;
+              const NativeQwenState::PackedMicroTree4SlotParamsHost mp{
+                  .base_pos = base_pos,
+                  .allow_121 = allow_121 ? 1U : 0U,
+                  .seed_lo = std::uint32_t(seed & 0xFFFFFFFFULL),
+                  .seed_hi = std::uint32_t(seed >> 32U),
+              };
+              std::memcpy(pbridge->profile.parameter_data.data() +
+                              pbridge->slot_mt4_param_offsets[k],
+                          &mp, sizeof(mp));
+              sel_preps[k] = task->verifier()->prepare_select_conc_microtree4(
+                  pv_prep->widths[k], task->sampling_,
+                  task->program().position(), rejection, true);
+            } else {
+              sel_preps[k] = task->verifier()->prepare_select_gpu_proposals(
+                  pv_prep->widths[k], task->sampling_,
+                  task->program().position(), rejection, true);
+            }
             if (!sel_preps[k]->icb) {
               all_icb_ready = false;
               break;
@@ -18527,7 +19048,9 @@ NativeBackend::advance_batch(std::span<BackendTask *const> tasks,
       const std::uint32_t qwen4_packed_max_tokens =
           (owner.config.hidden_size <= 2048 ||
            (owner.config.is_qwen4_exp && owner.config.hidden_size == 2560 &&
-            owner.config.num_experts == 512))
+            owner.config.num_experts == 512) ||
+           (is_muse_glimmer_15_30b_config(owner.config) &&
+            !muse15_s5_conc_opt_disabled()))
               ? 64U
               : 24U;
       const bool qwen4_slices_eligible =

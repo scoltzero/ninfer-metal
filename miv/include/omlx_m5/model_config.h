@@ -122,6 +122,21 @@ struct QwenModelConfig {
   bool has_qk_norm = true;
   bool has_shared_expert_gate = true;
   bool tie_word_embeddings = false;
+  // [MODEL:Muse-Glimmer-1.5-30B] Semantic fields for Muse-Glimmer sandwich-norm
+  // hybrid SWA-2048 + Global NoPE dense architecture.
+  bool is_muse_glimmer = false;
+  bool has_separate_attn_gate = false;
+  bool has_embed_norm = false;
+  bool has_weightless_qk_norm = false;
+  bool has_sandwich_norm = false;
+  double layer_norm_offset = 0.0;
+  double final_norm_offset = 0.0;
+  double post_norm_eps = 1.0e-5;
+  double qk_scale_factor = 1.0;
+  double output_multiplier = 1.0;
+  double final_logit_softcapping = 0.0;
+  std::vector<std::uint32_t> layer_sliding_windows;
+  std::vector<double> layer_rope_theta;
   std::vector<LayerType> layer_types;
   QuantizationSpec default_quantization;
   std::unordered_map<std::string, QuantizationSpec> quantization_overrides;
@@ -141,6 +156,11 @@ struct QwenModelConfig {
   [[nodiscard]] std::int32_t full_attention_layers() const;
   [[nodiscard]] std::int32_t linear_attention_layers() const;
   [[nodiscard]] std::int32_t mla_attention_layers() const;
+  [[nodiscard]] std::size_t sliding_attention_layers() const noexcept;
+  [[nodiscard]] std::uint32_t
+  sliding_window_for_layer(std::size_t layer) const noexcept;
+  [[nodiscard]] double rope_theta_for_layer(std::size_t layer) const noexcept;
+  [[nodiscard]] bool is_muse_glimmer_15_30b() const noexcept;
 };
 
 [[nodiscard]] QwenModelConfig

@@ -46,6 +46,7 @@ struct TargetGpuPreparedSelect {
   bool coupled = false;
   MetalIcbProfile *icb = nullptr;
   std::uint32_t q4_write_slot = 0;
+  bool conc_mt4 = false;
 };
 
 struct TargetGpuVerifyHandoffBuffers {
@@ -107,6 +108,21 @@ public:
   finish_prepared_select_tree_q4(TargetGpuPreparedSelect &&prepared,
                                   bool already_executed,
                                   MetalSubmission batched_submission = {});
+  // [MODEL:Muse-Glimmer-1.5-30B] Stage 5.6 (Step 3): B=4 x 4-node concurrent
+  // micro-tree (dynamic 1-2-1 vs 1-1-1-1, lossless Option A).
+  void bind_conc_microtree4_inputs(const MetalBuffer *slot_tree_meta,
+                                   std::uint32_t slot_idx,
+                                   MetalBuffer *accepted_path_slots);
+  [[nodiscard]] bool can_enqueue_conc_microtree4(bool use_icb = true) const noexcept;
+  [[nodiscard]] TargetGpuPreparedSelect
+  prepare_select_conc_microtree4(std::uint32_t width,
+                                 const GpuSamplingOptions &sampling,
+                                 std::uint64_t absolute_position,
+                                 bool rejection, bool use_icb = true);
+  [[nodiscard]] TargetGpuVerifyDecision
+  finish_prepared_select_conc_microtree4(TargetGpuPreparedSelect &&prepared,
+                                         bool already_executed,
+                                         MetalSubmission batched_submission = {});
 
   [[nodiscard]] TargetGpuPendingSelect
   enqueue_select(std::span<const SelectorStep> proposals,

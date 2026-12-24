@@ -114,6 +114,26 @@ bool is_letter(std::int32_t codepoint) noexcept {
   }
 }
 
+bool is_upper_or_title_letter(std::int32_t codepoint) noexcept {
+  if (static_cast<std::uint32_t>(codepoint) < 0x80U) {
+    return codepoint >= 'A' && codepoint <= 'Z';
+  }
+  switch (utf8proc_category(codepoint)) {
+  case UTF8PROC_CATEGORY_LU:
+  case UTF8PROC_CATEGORY_LT:
+    return true;
+  default:
+    return false;
+  }
+}
+
+bool is_lower_letter(std::int32_t codepoint) noexcept {
+  if (static_cast<std::uint32_t>(codepoint) < 0x80U) {
+    return codepoint >= 'a' && codepoint <= 'z';
+  }
+  return utf8proc_category(codepoint) == UTF8PROC_CATEGORY_LL;
+}
+
 bool is_mark(std::int32_t codepoint) noexcept {
   if (static_cast<std::uint32_t>(codepoint) < 0x80U) {
     return false;

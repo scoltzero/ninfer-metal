@@ -1843,6 +1843,7 @@ find_qwen4_35b_a3b_dual_dflash2_dirs(
 // - [MODEL:Qwen4-35B-A3B] (h==2048, E==256) requires `"is_causal": true` (Q8 -> BF16).
 // - [MODEL:Qwen3.8-Flash-Next] (h==2560, E==512, incoai upstream) requires `"is_causal": false` (Q8 -> BF16).
 // - [MODEL:Qwen3.8-27B] (!is_qwen4_exp, E==0, H==5120, L==64, F==17408, z-lab upstream) requires `"is_causal": false` (MIVFP4 -> Q8 -> BF16).
+// - [MODEL:Muse-Glimmer-1.5-30B] (is_muse_glimmer, H==6656, L==52, F==19968, hd==128) requires `"is_causal": false` (MIVFP4 -> Q8 -> BF16).
 std::optional<std::filesystem::path>
 find_default_qwen4_35b_a3b_dflash2_dir(
     const std::filesystem::path &raw_model_dir) {
@@ -1861,6 +1862,7 @@ find_default_qwen4_35b_a3b_dflash2_dir(
   bool is_35b = false;
   bool is_flash_next = false;
   bool is_27b_dense = false;
+  bool is_muse_15_30b = false;
   try {
     const auto config = load_qwen_model_config(cfg_path);
     const auto h = config.hidden_size;
@@ -1873,7 +1875,8 @@ find_default_qwen4_35b_a3b_dflash2_dir(
                    config.num_experts == 0 && h == 5120 &&
                    config.num_hidden_layers == 64 &&
                    config.intermediate_size == 17408;
-    if (!is_35b && !is_flash_next && !is_27b_dense) {
+    is_muse_15_30b = config.is_muse_glimmer_15_30b();
+    if (!is_35b && !is_flash_next && !is_27b_dense && !is_muse_15_30b) {
       return std::nullopt;
     }
   } catch (...) {
@@ -1888,6 +1891,59 @@ find_default_qwen4_35b_a3b_dflash2_dir(
     const auto [found_v1, found_v2] =
         find_qwen4_35b_a3b_dual_dflash2_dirs(raw_model_dir);
     return found_v1.has_value() ? found_v1 : found_v2;
+  }
+
+  if (is_muse_15_30b) {
+    // [MODEL:Muse-Glimmer-1.5-30B] Companion DFlash2DraftModel (b=16) uses `"is_causal": false`.
+    // Prefer MIVFP4 -> Q8 -> BF16.
+    const std::array<std::filesystem::path, 3> muse_mivfp4_candidates = {
+        parent / (base_name + "-DFlash2-MIVFP4"),
+        parent / "Muse-Glimmer-1.5-30B-MIVFP4e-DFlash2-MIVFP4",
+        parent / "Muse-Glimmer-1.5-30B-DFlash2-MIVFP4",
+    };
+    for (const auto &cand : muse_mivfp4_candidates) {
+      if (!std::filesystem::is_directory(cand, ec) ||
+          !find_omlxm5_in_dir(cand).has_value()) {
+        continue;
+      }
+      const auto cfg_dir = resolve_draft_config_dir(cand);
+      if (draft_config_json_has_is_causal(cfg_dir / "config.json", false)) {
+        return cand;
+      }
+    }
+    const std::array<std::filesystem::path, 3> muse_q8_candidates = {
+        parent / (base_name + "-DFlash2-Q8"),
+        parent / "Muse-Glimmer-1.5-30B-MIVFP4e-DFlash2-Q8",
+        parent / "Muse-Glimmer-1.5-30B-DFlash2-Q8",
+    };
+    for (const auto &cand : muse_q8_candidates) {
+      if (!std::filesystem::is_directory(cand, ec) ||
+          !find_omlxm5_in_dir(cand).has_value()) {
+        continue;
+      }
+      const auto cfg_dir = resolve_draft_config_dir(cand);
+      if (draft_config_json_has_is_causal(cfg_dir / "config.json", false)) {
+        return cand;
+      }
+    }
+    const std::array<std::filesystem::path, 4> muse_bf16_candidates = {
+        parent / (base_name + "-DFlash2-BF16"),
+        parent / (base_name + "-DFlash2"),
+        parent / "Muse-Glimmer-1.5-30B-MIVFP4e-DFlash2-BF16",
+        parent / "Muse-Glimmer-1.5-30B-DFlash2-BF16",
+    };
+    for (const auto &cand : muse_bf16_candidates) {
+      if (!std::filesystem::is_directory(cand, ec) ||
+          !find_omlxm5_in_dir(cand).has_value()) {
+        continue;
+      }
+      const auto cfg_dir = resolve_draft_config_dir(cand);
+      if (std::filesystem::is_regular_file(cfg_dir / "config.json", ec) &&
+          !draft_config_json_has_is_causal(cfg_dir / "config.json", true)) {
+        return cand;
+      }
+    }
+    return std::nullopt;
   }
 
   if (is_27b_dense) {

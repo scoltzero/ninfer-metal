@@ -77,8 +77,12 @@ plan_qwen_forward_memory(const QwenModelConfig &c, U32 max_context,
   const bool is_q27b_dense =
       !c.is_qwen4_exp && c.num_experts == 0 && c.hidden_size == 5120 &&
       c.num_hidden_layers == 64 && c.intermediate_size == 17408;
+  // [MODEL:Muse-Glimmer-1.5-30B] Allow 8192-row primary prefill workspace (H=6656, 52L, F=19968).
+  const bool is_muse15_30b = c.is_muse_glimmer_15_30b();
   const U32 max_ws_rows =
-      (is_flash_next || is_q27b_dense) ? 8192U : (c.num_experts > 1 ? 4096U : 2048U);
+      (is_flash_next || is_q27b_dense || is_muse15_30b)
+          ? 8192U
+          : (c.num_experts > 1 ? 4096U : 2048U);
   if (max_context == 0 || workspace_rows == 0 || workspace_rows > max_ws_rows ||
       c.num_hidden_layers <= 0 ||
       c.layer_types.size() != std::size_t(c.num_hidden_layers) ||
@@ -281,6 +285,11 @@ plan_qwen_forward_memory(const QwenModelConfig &c, U32 max_context,
     if (c.is_qwen4_exp && !affine4_kv && effective_kv_tokens > 4ULL) {
       max_splits = std::max<U64>(max_splits, 8ULL);
     }
+    // [MODEL:Muse-Glimmer-1.5-30B] Stage 3: Ensure >= 64 splits so 2-KV-head
+    // NAX Split-KV saturates all 80 M5 Ultra GPU cores even at short context.
+    if (c.is_muse_glimmer) {
+      max_splits = std::max<U64>(max_splits, 64ULL);
+    }
     // [MODEL:Qwen4-35B-A3B] Stage 6 zero-throughput-cost UMA trim: every Qwen4
     // QSA/split kernel hard-caps max_fit <= 64 splits, and secondary slots have
     // workspace_rows=16, making 512-split x 32-row sizing (~2.02 GiB across 8
@@ -307,16 +316,20 @@ plan_qwen_forward_memory(const QwenModelConfig &c, U32 max_context,
       append("attention_split_sum", multiply(records, 4));
       U64 split_out_bytes =
           multiply(multiply(records, positive(c.head_dim)), 4);
-      if (affine4_kv && c.head_dim == 256 && c.num_key_value_heads > 0) {
+      if ((affine4_kv || is_muse15_30b) && (c.head_dim == 256 || c.head_dim == 128) &&
+          c.num_key_value_heads > 0) {
         const auto align256 = [](U64 x) { return (x + 255ULL) & ~255ULL; };
         const U64 qh = positive(c.num_attention_heads);
         const U64 kvh = positive(c.num_key_value_heads);
+        const U64 hd = positive(c.head_dim);
+        const U64 groups = hd / 128ULL;
         const U64 repeat = std::max<U64>(1ULL, qh / kvh);
         const U64 n_rblks = (split_rows * repeat + 15ULL) / 16ULL;
         const U64 r_stride = n_rblks * 16ULL;
-        const U64 partial_half = multiply(multiply(records, 256ULL), 2ULL);
-        const U64 q_half = multiply(kvh, multiply(2ULL * r_stride, 256ULL));
-        const U64 q_sum = multiply(kvh, multiply(2ULL * r_stride, 4ULL));
+        const U64 partial_half = multiply(multiply(records, hd), 2ULL);
+        const U64 q_half =
+            multiply(kvh, multiply(groups * r_stride, 128ULL * 2ULL));
+        const U64 q_sum = multiply(kvh, multiply(groups * r_stride, 4ULL));
         const U64 a4_need =
             add(align256(add(align256(partial_half), q_half)), q_sum);
         split_out_bytes = std::max(split_out_bytes, a4_need);

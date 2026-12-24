@@ -1,5 +1,6 @@
 #include <metal_simdgroup>
 #include <metal_stdlib>
+#include "fwht64.h"
 
 using namespace metal;
 
@@ -488,4 +489,224 @@ kernel void omlx_m5_paged_attention_split_partial_decoupled(
   if (lane + 160u < params.head_dim) po[lane + 160u] = a1.y;
   if (lane + 192u < params.head_dim) po[lane + 192u] = a1.z;
   if (lane + 224u < params.head_dim) po[lane + 224u] = a1.w;
+}
+
+// [MODEL:Muse-Glimmer-1.5-30B] Split-KV partial supporting sliding window and
+// optional positions buffer; pairs directly with omlx_m5_paged_attention_split_merge.
+struct MuseSplitAttentionParams {
+  uint query_heads;
+  uint key_value_heads;
+  uint head_dim;
+  uint tokens;
+  uint cache_start;
+  uint cache_capacity;
+  uint page_tokens;
+  uint page_count;
+  uint query_token_stride;
+  uint query_head_stride;
+  uint key_token_stride;
+  uint value_token_stride;
+  uint gate_token_stride;
+  uint gate_head_stride;
+  uint split_count;
+  uint split_tokens;
+  uint sliding_window;
+  uint use_positions_buf;
+};
+
+[[max_total_threads_per_threadgroup(32)]]
+kernel void omlx_m5_muse_paged_attention_split_partial(
+    device const bfloat *query [[buffer(0)]],
+    device const bfloat *cache_key [[buffer(1)]],
+    device const bfloat *cache_value [[buffer(2)]],
+    device float *partial_max [[buffer(3)]],
+    device float *partial_sum [[buffer(4)]],
+    device float *partial_output [[buffer(5)]],
+    device const uint *page_table [[buffer(6)]],
+    device const uint *positions [[buffer(7)]],
+    constant MuseSplitAttentionParams &params [[buffer(8)]],
+    uint lane [[thread_index_in_simdgroup]],
+    uint3 tg_position [[threadgroup_position_in_grid]]) {
+  const uint split = tg_position.x;
+  const uint logical_head = tg_position.y;
+  const uint token = logical_head / params.query_heads;
+  if (split >= params.split_count || token >= params.tokens)
+    return;
+  const uint query_head = logical_head - token * params.query_heads;
+  const uint kv_head =
+      query_head / (params.query_heads / params.key_value_heads);
+  const ulong kv_width = ulong(params.key_value_heads) * params.head_dim;
+  const uint tok_last = (params.use_positions_buf != 0u
+                             ? positions[token]
+                             : (params.cache_start + token)) +
+                        1u;
+  const uint win_first =
+      (params.sliding_window > 0u && tok_last > params.sliding_window)
+          ? (tok_last - params.sliding_window)
+          : 0u;
+  const uint first = max(split * params.split_tokens, win_first);
+  const uint last = min((split + 1u) * params.split_tokens, tok_last);
+  const ulong record = ulong(logical_head) * params.split_count + split;
+  if (first >= last) {
+    if (lane == 0u) {
+      partial_max[record] = -INFINITY;
+      partial_sum[record] = 0.0f;
+    }
+    for (uint feature = lane; feature < params.head_dim; feature += 32u)
+      partial_output[record * params.head_dim + feature] = 0.0f;
+    return;
+  }
+  device const bfloat *q = query + ulong(token) * params.query_token_stride +
+                           ulong(query_head) * params.query_head_stride;
+  const float scale = rsqrt(float(params.head_dim));
+  float q_reg[8];
+#pragma clang loop unroll(full)
+  for (uint index = 0; index < 8; ++index) {
+    const uint feature = lane + index * 32u;
+    q_reg[index] = feature < params.head_dim ? float(q[feature]) : 0.0f;
+  }
+  float running_max = -INFINITY;
+  float denominator = 0.0f;
+  float accumulators[8];
+#pragma clang loop unroll(full)
+  for (uint index = 0; index < 8; ++index)
+    accumulators[index] = 0.0f;
+
+  const uint final_page = (last + params.page_tokens - 1u) / params.page_tokens;
+  const ulong head_offset = ulong(kv_head) * params.head_dim;
+  for (uint page = first / params.page_tokens; page < final_page; ++page) {
+    const ulong base = ulong(page_table[page]) * params.page_tokens;
+    const uint p_start = page * params.page_tokens;
+    const uint begin = max(first, p_start) - p_start;
+    const uint end = min(last, p_start + params.page_tokens) - p_start;
+    for (uint within = begin; within < end; ++within) {
+      const ulong kv_offset = (base + within) * kv_width + head_offset;
+      device const bfloat *k = cache_key + kv_offset;
+      device const bfloat *v = cache_value + kv_offset;
+      float partial = 0.0f;
+#pragma clang loop unroll(full)
+      for (uint index = 0; index < 8; ++index) {
+        const uint feature = lane + index * 32u;
+        if (feature < params.head_dim)
+          partial = fma(q_reg[index], float(k[feature]), partial);
+      }
+      const float score = simd_sum(partial) * scale;
+      if (score > running_max) {
+        const float rescale =
+            (running_max == -INFINITY || score == INFINITY)
+                ? 0.0f
+                : exp(running_max - score);
+        denominator = fma(denominator, rescale, 1.0f);
+        running_max = score;
+#pragma clang loop unroll(full)
+        for (uint index = 0; index < 8; ++index) {
+          const uint feature = lane + index * 32u;
+          if (feature < params.head_dim)
+            accumulators[index] =
+                fma(accumulators[index], rescale, float(v[feature]));
+        }
+      } else if (score > -INFINITY) {
+        const float probability =
+            (score == running_max) ? 1.0f : exp(score - running_max);
+        denominator += probability;
+#pragma clang loop unroll(full)
+        for (uint index = 0; index < 8; ++index) {
+          const uint feature = lane + index * 32u;
+          if (feature < params.head_dim)
+            accumulators[index] =
+                fma(probability, float(v[feature]), accumulators[index]);
+        }
+      }
+    }
+  }
+  if (lane == 0u) {
+    partial_max[record] = running_max;
+    partial_sum[record] = denominator;
+  }
+#pragma clang loop unroll(full)
+  for (uint index = 0; index < 8; ++index) {
+    const uint feature = lane + index * 32u;
+    if (feature < params.head_dim)
+      partial_output[record * params.head_dim + feature] = accumulators[index];
+  }
+}
+
+// [MODEL:Muse-Glimmer-1.5-30B] Split-KV merge with zero-dispatch fused
+// sigmoid(gate) + 2x FWHT-64 epilogue for head_dim == 128 (256 B SRAM).
+[[max_total_threads_per_threadgroup(32)]]
+kernel void omlx_m5_muse_paged_attention_split_merge_fwht64(
+    device const bfloat *gate [[buffer(0)]],
+    device const float *partial_max [[buffer(1)]],
+    device const float *partial_sum [[buffer(2)]],
+    device const float *partial_output [[buffer(3)]],
+    device bfloat *output [[buffer(4)]],
+    constant PagedSplitAttentionParams &params [[buffer(5)]],
+    uint lane [[thread_index_in_simdgroup]],
+    uint3 tg_position [[threadgroup_position_in_grid]]) {
+  const uint logical_head = tg_position.y;
+  const uint token = logical_head / params.query_heads;
+  if (token >= params.tokens)
+    return;
+  const uint query_head = logical_head - token * params.query_heads;
+  const ulong begin = ulong(logical_head) * params.split_count;
+  float maximum = -INFINITY;
+  for (uint split = 0; split < params.split_count; ++split)
+    maximum = max(maximum, partial_max[begin + split]);
+  float denominator = 0.0f;
+  for (uint split = 0; split < params.split_count; ++split) {
+    const float chunk_sum = partial_sum[begin + split];
+    if (chunk_sum > 0.0f)
+      denominator += chunk_sum * exp(partial_max[begin + split] - maximum);
+  }
+  device const bfloat *g = gate + ulong(token) * params.gate_token_stride +
+                           ulong(query_head) * params.gate_head_stride;
+  threadgroup bfloat tg_out[128];
+  if (params.head_dim == 128u) {
+#pragma clang loop unroll(full)
+    for (uint index = 0; index < 4; ++index) {
+      const uint feature = lane + index * 32u;
+      float total = 0.0f;
+      for (uint split = 0; split < params.split_count; ++split) {
+        const float chunk_sum = partial_sum[begin + split];
+        if (chunk_sum > 0.0f)
+          total =
+              fma(exp(partial_max[begin + split] - maximum),
+                  partial_output[(begin + split) * 128ul + feature], total);
+      }
+      const float norm_o = (denominator > 0.0f) ? (total / denominator) : 0.0f;
+      const float out_val =
+          (params.gate_head_stride != 0u)
+              ? (norm_o / (1.0f + exp(-float(g[feature]))))
+              : norm_o;
+      tg_out[feature] = bfloat(out_val);
+    }
+    simdgroup_barrier(mem_flags::mem_threadgroup);
+    device bfloat *out_row = output + ulong(logical_head) * 128ul;
+    float v0 = float(tg_out[lane * 2u]);
+    float v1 = float(tg_out[lane * 2u + 1u]);
+    omlx_m5_fwht64_sg32(v0, v1, lane);
+    *reinterpret_cast<device bfloat2 *>(out_row + lane * 2u) =
+        bfloat2(bfloat(v0), bfloat(v1));
+    float v2 = float(tg_out[64u + lane * 2u]);
+    float v3 = float(tg_out[64u + lane * 2u + 1u]);
+    omlx_m5_fwht64_sg32(v2, v3, lane);
+    *reinterpret_cast<device bfloat2 *>(out_row + 64u + lane * 2u) =
+        bfloat2(bfloat(v2), bfloat(v3));
+  } else {
+    for (uint feature = lane; feature < params.head_dim; feature += 32) {
+      float total = 0.0f;
+      for (uint split = 0; split < params.split_count; ++split) {
+        const float chunk_sum = partial_sum[begin + split];
+        if (chunk_sum > 0.0f)
+          total = fma(exp(partial_max[begin + split] - maximum),
+                      partial_output[(begin + split) * params.head_dim + feature],
+                      total);
+      }
+      const float norm_o = (denominator > 0.0f) ? (total / denominator) : 0.0f;
+      const float out_val = (params.gate_head_stride != 0u)
+                                ? (norm_o / (1.0f + exp(-float(g[feature]))))
+                                : norm_o;
+      output[ulong(logical_head) * params.head_dim + feature] = bfloat(out_val);
+    }
+  }
 }

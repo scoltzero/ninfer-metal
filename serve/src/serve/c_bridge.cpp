@@ -3994,7 +3994,11 @@ int32_t miv_bridge_list_loaded_models_metadata_json(
       const std::string &tmpl = meta.template_source;
 
       std::string tool_parser;
-      if (mt.starts_with("deepseek_v41") || meta.uses_deepseek_v41_dsml) {
+      if (mt.starts_with("muse_glimmer") ||
+          tmpl.find("<atem:function_calls>") != std::string::npos ||
+          tmpl.find("to=self<|message|>") != std::string::npos) {
+        tool_parser = "muse";
+      } else if (mt.starts_with("deepseek_v41") || meta.uses_deepseek_v41_dsml) {
         tool_parser = "deepseek_v41";
       } else if (tmpl.find("｜DSML｜") != std::string::npos ||
                  tmpl.find("|DSML|") != std::string::npos) {
@@ -4053,7 +4057,11 @@ int32_t miv_bridge_list_loaded_models_metadata_json(
       }
 
       Json reasoning_parser = nullptr;
-      if (mt.starts_with("deepseek_v41") || meta.uses_deepseek_v41_dsml) {
+      if (mt.starts_with("muse_glimmer") ||
+          tmpl.find("<atem:function_calls>") != std::string::npos ||
+          tmpl.find("to=self<|message|>") != std::string::npos) {
+        reasoning_parser = "muse";
+      } else if (mt.starts_with("deepseek_v41") || meta.uses_deepseek_v41_dsml) {
         reasoning_parser = "deepseek_v41";
       } else if (mt.starts_with("deepseek_v4")) {
         reasoning_parser = "deepseek_v4";
@@ -5070,6 +5078,20 @@ int32_t miv_bridge_record_assistant_turn(
       }
       if (turn_tokens.empty() || turn_tokens.back() != *ds_eos_id) {
         turn_tokens.push_back(*ds_eos_id);
+      }
+    } else if (target->chat_template != nullptr &&
+               target->chat_template->metadata().uses_muse_channel_atem) {
+      const auto muse_eot_id = target->tokenizer->lookup_token_id("<|eot|>");
+      const auto muse_end_text_id =
+          target->tokenizer->lookup_token_id("<|end_of_text|>");
+      if (!muse_eot_id.has_value()) {
+        return MIV_BRIDGE_OK;
+      }
+      if (!turn_tokens.empty() && muse_end_text_id.has_value() &&
+          turn_tokens.back() == *muse_end_text_id) {
+        turn_tokens.back() = *muse_eot_id;
+      } else if (turn_tokens.empty() || turn_tokens.back() != *muse_eot_id) {
+        turn_tokens.push_back(*muse_eot_id);
       }
     } else {
       return MIV_BRIDGE_OK;

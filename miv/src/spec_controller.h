@@ -138,6 +138,8 @@ struct SpecControllerConfig {
   bool draft_is_q8 = false;
   // [MODEL:Qwen3.8-27B] Stage 1 dual-track DFlash2 MIVFP4 vs Q8 prior selection.
   bool draft_is_mivfp4 = false;
+  // [MODEL:Muse-Glimmer-1.5-30B] Stage 4 Dense 52L (H=6656, b=16) priors & K=15.
+  bool is_muse_glimmer = false;
   // [MODEL:Qwen3.8-Flash-Next] Distinguishes DFlash2 from embedded 1L MTP.
   bool draft_is_dflash2 = false;
   bool draft_narrow_vocab = false;
@@ -443,6 +445,12 @@ public:
   static constexpr std::array<double, 17> kQwen38_27bB1VerifyMult{
       1.0,   1.0,   1.202, 1.208, 1.213, 1.222, 1.225, 1.235, 1.244,
       1.298, 1.312, 1.326, 1.339, 1.353, 1.366, 1.379, 1.392};
+  // [MODEL:Muse-Glimmer-1.5-30B] Stage 4 empirical B=1 verify curve (vs AR=18.145 ms)
+  // on M5 Ultra 80c: M=8=21.194 (1.168), M=12=19.584 (1.079), M=16=19.796 (1.091).
+  // BM=16 + BN=32 + SwiGLU64_v2 makes M=12..16 strictly faster than M=8!
+  static constexpr std::array<double, 17> kMuse15_30bB1VerifyMult{
+      1.0,   1.0,   1.120, 1.125, 1.130, 1.145, 1.161, 1.164, 1.168,
+      1.079, 1.079, 1.079, 1.079, 1.082, 1.085, 1.088, 1.091};
   static constexpr double kQwen38_27bDflashSlotSlope = 0.38;
   static constexpr double kQwen38_27bDynUpgradeHysteresis = 0.02;
   static constexpr double kQwen38_27bDynDowngradeHysteresis = 0.04;
@@ -497,6 +505,16 @@ public:
       ema_draft_base_ms_ = 5.4;
       ema_draft_tok_ms_ = 0.03;
       ema_commit_ms_ = 0.75;
+    } else if (is_muse_glimmer_15_30b_dense() && cfg_.draft_is_dflash2 &&
+               !muse15_s4_spec_unlock_disabled()) {
+      // [MODEL:Muse-Glimmer-1.5-30B] Stage 4 M5 Ultra (80c) calibrated priors:
+      // Pure AR = 18.15 ms; standalone K=15 MIVFP4 = 3.26 ms (2.80 + 0.030*15),
+      // Q8 ~4.20 ms base, BF16 ~7.85 ms base (+0.030*K); commit ~0.05 ms.
+      ema_ar_base_ms_ = 18.15;
+      ema_draft_base_ms_ =
+          cfg_.draft_is_mivfp4 ? 2.80 : (cfg_.draft_is_q8 ? 4.20 : 7.85);
+      ema_draft_tok_ms_ = 0.030;
+      ema_commit_ms_ = 0.05;
     } else if (is_qwen38_27b_dense() && cfg_.draft_is_dflash2 &&
                !q27b_spec_priors_disabled()) {
       // [MODEL:Qwen3.8-27B] Stage 4/5 M5 Ultra (80-core) calibrated priors:
@@ -623,7 +641,8 @@ public:
     if (slot_idx < slots_.size()) {
       const bool dflash_dyn =
           is_qwen4_35b_a3b() || is_qwen38_flash_next_dflash2();
-      const bool q27b_dyn = is_qwen38_27b_dense_dflash2_dyn();
+      const bool q27b_dyn = is_qwen38_27b_dense_dflash2_dyn() ||
+                            is_muse_glimmer_15_30b_dense_dflash2_dyn();
       const bool seed_temp =
           (cfg_.is_qwen4_exp && cfg_.hidden_size > 2048U) || dflash_dyn ||
           q27b_dyn;
@@ -678,7 +697,9 @@ public:
       st.post_think_rebound = true;
       st.last_b1_k = std::uint32_t(kMaxDepth);
       st.rounds_below_max_k = 0U;
-    } else if (is_qwen38_27b_dense_dflash2_dyn() && slot_idx < slots_.size()) {
+    } else if ((is_qwen38_27b_dense_dflash2_dyn() ||
+                is_muse_glimmer_15_30b_dense_dflash2_dyn()) &&
+               slot_idx < slots_.size()) {
       auto &st = slots_[slot_idx];
       seed_survival_prior(st, 0.84);
       st.temp_seeded = true;
@@ -718,6 +739,12 @@ public:
       return 1.0;
     const bool is_moe = cfg_.num_experts > 0U && cfg_.experts_per_token > 0U;
     if (!is_moe) {
+      // [MODEL:Muse-Glimmer-1.5-30B] Stage 4 empirical B=1 verify curve (M=1..16).
+      if (is_muse_glimmer_15_30b_dense() && cfg_.draft_is_dflash2 &&
+          !muse15_s4_spec_unlock_disabled() && active_slots <= 1U &&
+          total_m <= 16U) {
+        return kMuse15_30bB1VerifyMult[total_m];
+      }
       // [MODEL:Qwen3.8-27B] Use Stage 5/6 calibrated B=1 verify curve (M=1..16).
       if (is_qwen38_27b_dense() && cfg_.draft_is_dflash2 &&
           !q27b_spec_priors_disabled() && active_slots <= 1U && total_m <= 16U) {
@@ -1047,6 +1074,21 @@ public:
       return out;
     }
 
+    // [MODEL:Muse-Glimmer-1.5-30B] Native block_size=16: M=16 (19.80 ms) beats
+    // M=8 (21.19 ms) by 1.40 ms on M5 Ultra, so always lock B=1 to full max_k<=15.
+    if (cfg_.mode == SpecSearchMode::Auto && !small_fixture &&
+        is_muse_glimmer_15_30b_dense_dflash2_dyn() && cfg_.gpu_cores >= 16U &&
+        queries.size() == 1U && queries[0].max_k > 7U) {
+      const auto &q = queries[0];
+      const std::uint32_t limit = std::min<std::uint32_t>(
+          q.max_k, std::uint32_t(kMaxExtendedDepth));
+      auto &st = slots_[std::min(q.slot, slots_.size() - 1U)];
+      st.last_b1_k = limit;
+      st.post_think_rebound = false;
+      out[0].k = limit;
+      return out;
+    }
+
     // [MODEL:Qwen3.8-27B] Stage 6 WI6.1b-dyn: B=1 dynamic draft depth
     // K in {7, 11, 15} (verify buckets M in {8, 12, 16}) when limit > 7.
     if (cfg_.mode == SpecSearchMode::Auto && !small_fixture &&
@@ -1211,7 +1253,9 @@ public:
       for (std::size_t i = 0; i < queries.size(); ++i) {
         const std::uint32_t dense_k_cap =
             (!cfg_.is_qwen4_exp && !is_moe && queries.size() == 1U &&
-             cfg_.hidden_size == 5120U && cfg_.num_layers == 64U)
+             ((cfg_.hidden_size == 5120U && cfg_.num_layers == 64U) ||
+              (is_muse_glimmer_15_30b_dense() &&
+               !muse15_s4_spec_unlock_disabled())))
                 ? 15U
                 : std::uint32_t(kMaxDepth);
         std::uint32_t limit =
@@ -1279,6 +1323,36 @@ public:
                   : 0U;
           const std::uint32_t fn_b_cap = (queries.size() == 3U) ? 4U : 3U;
           limit = std::min<std::uint32_t>({limit, share_cap, fn_b_cap});
+        } else if (is_muse_glimmer_15_30b_dense() &&
+                   !muse15_s4_spec_unlock_disabled() &&
+                   queries.size() >= 2U &&
+                   ![]() noexcept {
+                     const char *v =
+                         std::getenv("OMLX_M5_DISABLE_MUSE15_S5_CONC_CAP");
+                     return v != nullptr && std::string_view(v) == "1";
+                   }()) {
+          // [MODEL:Muse-Glimmer-1.5-30B] Stage 5 concurrent cap targeting M<=16
+          // single-tile verify sweet spot (override via OMLX_M5_MUSE15_CONC_CAP_K).
+          const std::uint32_t share_cap =
+              (cfg_.max_batch_verify_tokens > queries.size())
+                  ? std::uint32_t(
+                        (cfg_.max_batch_verify_tokens / queries.size()) - 1U)
+                  : 0U;
+          std::uint32_t muse_cap =
+              (queries.size() == 2U)
+                  ? 7U
+                  : ((queries.size() == 3U)
+                         ? 4U
+                         : ((queries.size() == 4U)
+                                ? 3U
+                                : ((queries.size() <= 6U) ? 2U : 1U)));
+          if (const char *ov = std::getenv("OMLX_M5_MUSE15_CONC_CAP_K")) {
+            const unsigned long parsed = std::strtoul(ov, nullptr, 10);
+            if (parsed >= 1UL && parsed <= 7UL) {
+              muse_cap = std::uint32_t(parsed);
+            }
+          }
+          limit = std::min<std::uint32_t>({limit, share_cap, muse_cap});
         }
         std::uint32_t chosen_k = limit;
         if (allow_concur_tile_trim && limit > 3U &&
@@ -1547,7 +1621,8 @@ public:
     auto &st = slots_[std::min(slot_idx, slots_.size() - 1)];
     if (depth_k > 0) {
       ++st.observed_rounds;
-      const bool q27b_dyn = is_qwen38_27b_dense_dflash2_dyn();
+      const bool q27b_dyn = is_qwen38_27b_dense_dflash2_dyn() ||
+                            is_muse_glimmer_15_30b_dense_dflash2_dyn();
       const std::size_t max_track =
           q27b_dyn ? kMaxExtendedDepth : kMaxDepth;
       const std::size_t observed_positions =
@@ -1708,8 +1783,10 @@ public:
             ? 0.12
             : (is_qwen38_flash_next_dflash2()
                    ? kFlashNextDflashSlotSlope
-                   : ((is_qwen38_27b_dense() && cfg_.draft_is_dflash2 &&
-                       !q27b_spec_priors_disabled())
+                   : (((is_qwen38_27b_dense() && !q27b_spec_priors_disabled()) ||
+                       (is_muse_glimmer_15_30b_dense() &&
+                        !muse15_s4_spec_unlock_disabled())) &&
+                      cfg_.draft_is_dflash2
                           ? kQwen38_27bDflashSlotSlope
                           : 0.35));
     const double draft_ms =
@@ -1970,6 +2047,23 @@ private:
   [[nodiscard]] bool is_qwen38_27b_dense_dflash2_dyn() const noexcept {
     return is_qwen38_27b_dense() && cfg_.draft_is_dflash2 &&
            !q27b_dyn_k_disabled();
+  }
+
+  // [MODEL:Muse-Glimmer-1.5-30B] Stage 4 Dense 52L (H=6656, native b=16).
+  [[nodiscard]] bool is_muse_glimmer_15_30b_dense() const noexcept {
+    return !cfg_.is_qwen4_exp && cfg_.num_experts == 0U &&
+           cfg_.is_muse_glimmer && cfg_.hidden_size == 6656U &&
+           cfg_.num_layers == 52U;
+  }
+
+  [[nodiscard]] static bool muse15_s4_spec_unlock_disabled() noexcept {
+    const char *env = std::getenv("OMLX_M5_DISABLE_MUSE15_S4_SPEC_UNLOCK");
+    return env != nullptr && std::string_view(env) == "1";
+  }
+
+  [[nodiscard]] bool is_muse_glimmer_15_30b_dense_dflash2_dyn() const noexcept {
+    return is_muse_glimmer_15_30b_dense() && cfg_.draft_is_dflash2 &&
+           !muse15_s4_spec_unlock_disabled();
   }
 
   struct SlotState {

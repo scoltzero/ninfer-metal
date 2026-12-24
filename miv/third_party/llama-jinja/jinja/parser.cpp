@@ -616,8 +616,25 @@ private:
                 negate = true;
             }
             auto test_id = parse_primary_expression();
-            // FIXME: tests can also be expressed like this: if x is eq 3
-            if (is(token::open_paren)) test_id = parse_call_expression(std::move(test_id));
+            if (is(token::open_paren)) {
+                test_id = parse_call_expression(std::move(test_id));
+            } else if (is_stmt<identifier>(test_id)) {
+                const auto& tname = cast_stmt<identifier>(test_id)->val;
+                if (tname == "sameas" || tname == "eq" || tname == "equalto" ||
+                    tname == "ne" || tname == "lt" || tname == "lessthan" ||
+                    tname == "gt" || tname == "greaterthan" || tname == "le" ||
+                    tname == "ge" || tname == "divisibleby" || tname == "in") {
+                    if (!is(token::close_expression) && !is(token::close_statement) &&
+                        !is(token::close_paren) && !is(token::comma) &&
+                        !is(token::pipe) && !is_identifier("and") &&
+                        !is_identifier("or") && !is_identifier("else") &&
+                        !is_identifier("if")) {
+                        statements args;
+                        args.push_back(parse_call_member_expression());
+                        test_id = mk_stmt<call_expression>(start_pos, std::move(test_id), std::move(args));
+                    }
+                }
+            }
             operand =
                 mk_stmt<test_expression>(start_pos, std::move(operand), negate, std::move(test_id));
         }

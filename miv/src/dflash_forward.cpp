@@ -166,10 +166,23 @@ constexpr U32 kDFlashConcatLayerQkvBaseId = 0xF0000200u;
 }
 [[nodiscard]] DFlashVocabSpan
 resolve_dflash_vocab_span(DFlashVocabTier tier, U32 full_vocab) noexcept {
-  constexpr U32 kTier1Prefix = 95744U;
-  constexpr U32 kTier2Prefix = 148288U;
-  constexpr U32 kTailStart = 248000U;
   if (full_vocab == 248320U) {
+    constexpr U32 kTier1Prefix = 95744U;
+    constexpr U32 kTier2Prefix = 148288U;
+    constexpr U32 kTailStart = 248000U;
+    const U32 tail_n = full_vocab - kTailStart;
+    if (tier == DFlashVocabTier::Tier1) {
+      return {kTier1Prefix, kTailStart, tail_n, kTier1Prefix + tail_n};
+    }
+    if (tier == DFlashVocabTier::Tier2) {
+      return {kTier2Prefix, kTailStart, tail_n, kTier2Prefix + tail_n};
+    }
+  } else if (full_vocab == 202048U) {
+    // [MODEL:Muse-Glimmer-1.5-30B] Stage 4 o200k 32-aligned quantiles
+    // (win32<96K=40.31%, <144K=67.62%; special tokens start at 200000).
+    constexpr U32 kTier1Prefix = 98304U;
+    constexpr U32 kTier2Prefix = 147456U;
+    constexpr U32 kTailStart = 200000U;
     const U32 tail_n = full_vocab - kTailStart;
     if (tier == DFlashVocabTier::Tier1) {
       return {kTier1Prefix, kTailStart, tail_n, kTier1Prefix + tail_n};
@@ -475,6 +488,30 @@ inline bool q4_spec_tree_disabled() noexcept {
   return env != nullptr && std::string_view(env) == "1";
 }
 
+// [MODEL:Muse-Glimmer-1.5-30B] Stage 4 native block_size=16 draft + tree16.
+inline bool is_muse15_dflash_cfg(const DFlash2ModelConfig &c) noexcept {
+  return c.hidden_size == 6656u && c.intermediate_size == 19968u &&
+         c.layer_count == 5u && c.block_size == 16u &&
+         c.vocabulary_size == 202048u && c.selector_rank > 0u;
+}
+
+inline bool muse15_s4_draft_opt_disabled() noexcept {
+  const char *env = std::getenv("OMLX_M5_DISABLE_MUSE15_S4_DRAFT_OPT");
+  return env != nullptr && std::string_view(env) == "1";
+}
+// [MODEL:Muse-Glimmer-1.5-30B] Stage 5.6 (Step 1): Compact slot_stride=4
+// packed DFlash2 batch when all slots draft <= 3 tokens (B=4 -> 16 rows instead of 32).
+// Rollback: OMLX_M5_DISABLE_MUSE15_S56_PACKED_FAST=1.
+inline bool muse15_s56_packed_fast_disabled() noexcept {
+  const char *env = std::getenv("OMLX_M5_DISABLE_MUSE15_S56_PACKED_FAST");
+  return env != nullptr && std::string_view(env) == "1";
+}
+
+inline bool muse15_s4_tree16_disabled() noexcept {
+  const char *env = std::getenv("OMLX_M5_DISABLE_MUSE15_S4_TREE16");
+  return env != nullptr && std::string_view(env) == "1";
+}
+
 inline bool dflash_spec_tree_disabled() noexcept {
   const char *env = std::getenv("OMLX_M5_DISABLE_Q27B_SPEC_TREE");
   return env != nullptr && std::string_view(env) == "1";
@@ -484,6 +521,9 @@ inline bool dflash_spec_tree_disabled() noexcept {
 // Qwen3.8-27B (eliminates w=8 thinking & Conc B=1 truncation: +0.33 ms GPU
 // buys +5.1% AL and +6.0% W2 tok/s). Rollback: OMLX_M5_DISABLE_Q27B_S9_FULL_W16=1.
 inline bool dflash_dual_width_disabled(const DFlash2ModelConfig &c) noexcept {
+  if (c.block_size > 8U) {
+    return true;
+  }
   const char *legacy_dis = std::getenv("OMLX_M5_DISABLE_Q27B_DRAFT_DUAL_WIDTH");
   if (legacy_dis != nullptr && std::string_view(legacy_dis) == "1") {
     return true;
@@ -523,7 +563,7 @@ inline U32 q27b_tree_draft_depth() noexcept {
 }
 
 inline bool dflash_wide_tree_enabled(const DFlash2ModelConfig &c) noexcept {
-  return dflash_k15_enabled(c) ||
+  return dflash_k15_enabled(c) || c.block_size > 8U ||
          (is_q27b_dflash_cfg(c) && !dflash_spec_tree_disabled() &&
           q27b_tree_draft_depth() > 7U);
 }
@@ -759,7 +799,9 @@ public:
       affine_nax_head_cache = AffineNaxCache::acquire(
           head_key, context, directory, get("zero"), {head}, target_sk);
     }
-    if (!dflash_narrow_vocab_disabled() && cfg.vocabulary_size == 248320u &&
+    if (!dflash_narrow_vocab_disabled() &&
+        (cfg.vocabulary_size == 248320u ||
+         (cfg.vocabulary_size == 202048u && !muse15_s4_draft_opt_disabled())) &&
         !head.has_fwht64() && affine_nax_head_cache &&
         affine_nax_head_cache->active() &&
         affine_nax_runtime_eligible(context, directory) &&
@@ -772,7 +814,8 @@ public:
       const bool has_nax_layout = device_has_nax_layout(context);
       if (n32_allowed && has_nax_layout) {
         if (const auto *tw = affine_nax_head_cache->find(head.object_id);
-            tw && tw->n == 248320u && tw->padded_n == 248320u && tw->k == h &&
+            tw && tw->n == cfg.vocabulary_size &&
+            tw->padded_n == cfg.vocabulary_size && tw->k == h &&
             tw->k >= 64u && (tw->k % 64u) == 0u && tw->bits == 4u &&
             tw->bn == 32u && tw->group_size == 64u && tw->split_k == 2u &&
             (tw->sb_tiled.buffer != nullptr || tw->sb.buffer != nullptr)) {
@@ -1119,7 +1162,8 @@ public:
     }();
     tree_draft_enabled =
         (is_q27b_dflash_cfg(cfg) && !dflash_spec_tree_disabled()) ||
-        (is_q4_35b_dflash_cfg(cfg) && !q4_spec_tree_disabled());
+        (is_q4_35b_dflash_cfg(cfg) && !q4_spec_tree_disabled()) ||
+        (is_muse15_dflash_cfg(cfg) && !muse15_s4_tree16_disabled());
     const bool allow_ctx16 =
         ((max_w > 8U) || tree_draft_enabled) &&
         (max_context >= 16U) && !disable_ctx16;
@@ -1292,6 +1336,13 @@ public:
            (dflash_packed_5l_kv_disabled() ? ".dfpk0" : "") +
            (affine_nax_mivfp4_zram_bm16_bn32_k4096_enabled() ? ".pbn32_1" : ".pbn32_0") +
            (affine_nax_mivfp4_zram_bm16_bn32_inline_fwht_enabled() ? ".ibf1" : ".ibf0") +
+           ((config.output_multiplier != 1.0F ||
+             config.final_logit_softcapping > 0.0F)
+                ? (".om" + std::to_string(word(config.output_multiplier)) +
+                   ".lsc" + std::to_string(word(config.final_logit_softcapping)))
+                : std::string{}) +
+           (muse15_s4_draft_opt_disabled() ? ".ms4d0" : "") +
+           (muse15_s4_tree16_disabled() ? ".ms4t0" : "") +
            (exact_rope_enabled ? ".er1" : ".er0") +
            ".tl-" + taps + ".ws" +
            hex64(wsig) + ".v5";
@@ -2275,9 +2326,15 @@ public:
     }
     bool did_nax_head = false;
     bool did_narrow_head = false;
+    bool did_fused_softcap = false;
+    const bool want_fused_sc =
+        (config.output_multiplier != 1.0F ||
+         config.final_logit_softcapping > 0.0F) &&
+        !muse15_s4_draft_opt_disabled();
     const bool want_narrow =
         gpu_selector &&
-        (!skip_selector_finish || is_q4_35b_dflash_cfg(config)) &&
+        (!skip_selector_finish || is_q4_35b_dflash_cfg(config) ||
+         is_muse15_dflash_cfg(config)) &&
         narrow_vocab_eligible && vocab_tier != DFlashVocabTier::Full;
     const auto vspan =
         want_narrow ? resolve_dflash_vocab_span(vocab_tier, config.vocabulary_size)
@@ -2286,17 +2343,30 @@ public:
                                       config.vocabulary_size};
     if (want_narrow && vspan.tail_n > 0U) {
       if (const auto *tw = affine_nax_head_cache->find(head.object_id);
-          tw && tw->n == config.vocabulary_size && tw->k == h &&
-          linear_affine_nax_twospan(e, *tw, head_in, affine_nax_xs,
-                                    get("logits"), vspan.prefix_n,
-                                    vspan.tail_start, vspan.tail_n,
-                                    std::nullopt, gpu_cores)) {
-        e.record_weight(head, vspan.active_vocab, h, "affine_nax_m5_v1",
-                        "affine_nax_m5_v1", {}, "linear_row_exact_portable_v1",
-                        affine_nax_group(e, *tw, std::nullopt, gpu_cores),
-                        true);
-        did_nax_head = true;
-        did_narrow_head = true;
+          tw && tw->n == config.vocabulary_size && tw->k == h) {
+        bool ok_narrow = false;
+        if (want_fused_sc) {
+          ok_narrow = linear_affine_nax_twospan_softcap(
+              e, *tw, head_in, get("logits"), vspan.prefix_n, vspan.tail_start,
+              vspan.tail_n, config.output_multiplier,
+              config.final_logit_softcapping);
+          if (ok_narrow) {
+            did_fused_softcap = true;
+          }
+        }
+        if (!ok_narrow) {
+          ok_narrow = linear_affine_nax_twospan(
+              e, *tw, head_in, affine_nax_xs, get("logits"), vspan.prefix_n,
+              vspan.tail_start, vspan.tail_n, std::nullopt, gpu_cores);
+        }
+        if (ok_narrow) {
+          e.record_weight(head, vspan.active_vocab, h, "affine_nax_m5_v1",
+                          "affine_nax_m5_v1", {}, "linear_row_exact_portable_v1",
+                          affine_nax_group(e, *tw, std::nullopt, gpu_cores),
+                          true);
+          did_nax_head = true;
+          did_narrow_head = true;
+        }
       }
     }
     if (!did_nax_head &&
@@ -2321,8 +2391,15 @@ public:
         affine_nax_head_cache && affine_nax_head_cache->active()) {
       if (const auto *tw = affine_nax_head_cache->find(head.object_id);
           tw && tw->n == config.vocabulary_size && tw->k == h) {
-        linear_affine_nax(e, *tw, head_in, affine_nax_xs, get("logits"),
-                          std::nullopt, gpu_cores);
+        if (want_fused_sc && linear_affine_nax_q4_zram_n32_softcap(
+                                 e, *tw, head_in, get("logits"),
+                                 config.output_multiplier,
+                                 config.final_logit_softcapping)) {
+          did_fused_softcap = true;
+        } else {
+          linear_affine_nax(e, *tw, head_in, affine_nax_xs, get("logits"),
+                            std::nullopt, gpu_cores);
+        }
         e.record_weight(
             head, config.vocabulary_size, h, "affine_nax_m5_v1",
             "affine_nax_m5_v1", {}, "linear_row_exact_portable_v1",
@@ -2349,6 +2426,17 @@ public:
                       head_route.route.numeric_contract_id,
                       head_route.route.row_exact_group,
                       head_route.route.row_exact);
+    }
+    if (!did_fused_softcap && (config.output_multiplier != 1.0F ||
+                               config.final_logit_softcapping > 0.0F)) {
+      auto &sc = e.emit("dflash_forward",
+                        "omlx_m5_dflash_logit_scale_softcap_inplace",
+                        {.width = vspan.active_vocab, .height = body_w},
+                        {.width = 256, .height = 1}, {get("logits")});
+      e.dynamic(sc, 1,
+                words({vspan.active_vocab, body_w,
+                       word(config.output_multiplier),
+                       word(config.final_logit_softcapping)}));
     }
     if (!gpu_selector)
       return 0;
@@ -2609,6 +2697,7 @@ public:
     std::uint8_t ext1_count = 0;
     std::uint8_t ext2_count = 0;
     bool ext1_is_full_remainder = false;
+    std::uint8_t slot_stride = 8;
     bool operator==(const PackedBatchKey &) const = default;
   };
   struct PackedDraftProfile {
@@ -2695,7 +2784,9 @@ public:
 
   PackedDraftProfile compile_packed_batch(const PackedBatchKey &skey) {
     const U32 B = U32(skey.slots.size());
-    const U32 total_rows = 8U * B;
+    const U32 slot_stride = (skey.slot_stride == 4U) ? 4U : 8U;
+    const U32 slot_rows_m1 = slot_stride - 1U;
+    const U32 total_rows = slot_stride * B;
     Fnv1a64 kh;
     kh.u64(B);
     kh.u64(skey.has_ctx ? 1ULL : 0ULL);
@@ -2704,6 +2795,7 @@ public:
     kh.u64(U64(skey.ext1_count));
     kh.u64(U64(skey.ext2_count));
     kh.u64(skey.ext1_is_full_remainder ? 1ULL : 0ULL);
+    kh.u64(U64(slot_stride));
     for (const auto *sp : skey.slots)
       kh.u64(sp->owner_id);
 
@@ -2731,6 +2823,7 @@ public:
                        ? std::string{}
                        : std::string(vocab_tier_plan_suffix(skey.vocab_tier))) +
                   piv_sfx +
+                  (slot_stride == 4U ? ".sw4" : "") +
                   (q4_s9_dflash_gqa8_pb_disabled ? ".noq4s9gqa8pb" : "") +
                   plan_key_suffix());
 
@@ -2993,14 +3086,17 @@ public:
         .batch_size = B,
         .hidden = h,
         .group_size = config.conv_group_size,
-        .output_half = 0U,
-        .slot_widths = {8, 8, 8, 8, 8, 8, 8, 8}};
+        .output_half = (slot_stride == 4U) ? 0x100U : 0U,
+        .slot_widths = {slot_stride, slot_stride, slot_stride, slot_stride,
+                        slot_stride, slot_stride, slot_stride, slot_stride}};
     const BatchedConvAddNormParamsHost conv_an_init{
         .batch_size = B,
         .hidden = h,
-        .group_size = config.conv_group_size,
+        .group_size =
+            config.conv_group_size | ((slot_stride == 4U) ? 0x10000U : 0U),
         .epsilon = config.epsilon,
-        .slot_widths = {8, 8, 8, 8, 8, 8, 8, 8}};
+        .slot_widths = {slot_stride, slot_stride, slot_stride, slot_stride,
+                        slot_stride, slot_stride, slot_stride, slot_stride}};
 
     auto emit_conv_batched = [&](const std::string &name, Ref x, Ref dst) {
       if ((h & 3u) == 0u && (config.conv_group_size & 3u) == 0u) {
@@ -3093,7 +3189,7 @@ public:
             const U32 g_tiles_word =
                 use_pb_gqa4_t4 ? 1U : (g_tiles | (4U << 16U));
             const U64 merge_tgs =
-                (U64(8) * U64(config.query_heads) + 1ULL) / 2ULL;
+                (U64(slot_stride) * U64(config.query_heads) + 1ULL) / 2ULL;
             for (U32 b = 0; b < B; ++b) {
               const auto &sp = *skey.slots[b];
               const U32 pb_splits =
@@ -3113,7 +3209,7 @@ public:
                   b == 0U);
               out.attn_offsets[layer][b] = e.dynamic(
                   sp_d, 7,
-                  words({8U, 0xFF000000U | (layer << 8U) | b,
+                  words({slot_stride, 0xFF000000U | (layer << 8U) | b,
                          config.query_heads, config.key_value_heads,
                          config.head_dim, config.sliding_window,
                          std::min(max_context, config.sliding_window),
@@ -3128,8 +3224,8 @@ public:
                       ? (sp.draft_attn_splits_w8 ? sp.draft_attn_splits_w8
                                                  : sp.draft_attn_splits)
                       : compute_pb_gqa_splits(sp, U32(q_groups));
-              const Ref slot_out =
-                  df_row_slice_ref(pb_get("pb_attention"), 8U * b, 8U, q);
+              const Ref slot_out = df_row_slice_ref(
+                  pb_get("pb_attention"), slot_stride * b, slot_stride, q);
               auto &mg_d = e.emit(
                   "dflash_forward", "omlx_m5_draft_attention_gqa_merge",
                   {.width = 64, .height = merge_tgs}, {.width = 64},
@@ -3138,26 +3234,26 @@ public:
                   b == 0U);
               out.attn_merge_offsets[layer][b] = e.dynamic(
                   mg_d, 3,
-                  words({8U, config.query_heads, pb_splits,
+                  words({slot_stride, config.query_heads, pb_splits,
                          0xFE000000U | (layer << 8U) | b}));
             }
           } else {
             for (U32 b = 0; b < B; ++b) {
               const auto &sp = *skey.slots[b];
               const auto [slot_q, slot_nk, slot_nv] = get_slot_qkv(b);
-              const Ref slot_out =
-                  df_row_slice_ref(pb_get("pb_attention"), 8U * b, 8U, q);
+              const Ref slot_out = df_row_slice_ref(
+                  pb_get("pb_attention"), slot_stride * b, slot_stride, q);
               auto &a = e.emit(
                   "dflash_forward", "omlx_m5_draft_attention",
                   {.width = attn_tg_w,
-                   .height = U64(8U) * config.query_heads},
+                   .height = U64(slot_stride) * config.query_heads},
                   {.width = attn_tg_w},
                   {slot_q, slot_nk, slot_nv,
                    sp.get("cache_key." + std::to_string(layer)),
                    sp.get("cache_value." + std::to_string(layer)), slot_out});
               out.attn_offsets[layer][b] = e.dynamic(
                   a, 6,
-                  words({8U, 0xFF000000U | (layer << 8U) | b,
+                  words({slot_stride, 0xFF000000U | (layer << 8U) | b,
                          config.query_heads, config.key_value_heads,
                          config.head_dim, config.sliding_window,
                          std::min(max_context, config.sliding_window),
@@ -3218,8 +3314,9 @@ public:
             .qkv_stride = qkv_stride,
             .epsilon = config.epsilon,
             .theta = config.rope_theta,
-            .pad = 0U,
-            .slot_widths = {8, 8, 8, 8, 8, 8, 8, 8},
+            .pad = (slot_stride == 4U) ? 0x100U : 0U,
+            .slot_widths = {slot_stride, slot_stride, slot_stride, slot_stride,
+                            slot_stride, slot_stride, slot_stride, slot_stride},
             .slot_positions = {0, 0, 0, 0, 0, 0, 0, 0}};
         auto &qk_rope = e.emit(
             "dflash_forward", "omlx_m5_draft_qk_rope_strided_batched",
@@ -3229,7 +3326,8 @@ public:
         push_unique_offset(out.qk_rope_offsets,
                            e.dynamic(qk_rope, 4, pod_bytes(qkr_init)));
         emit_pb_layer_attention(layer, qkv_stride, qkv_stride, [&](U32 b) {
-          const Ref slot_q = df_row_slice_ref(qkv_buf, 8U * b, 8U, qkv_stride);
+          const Ref slot_q =
+              df_row_slice_ref(qkv_buf, slot_stride * b, slot_stride, qkv_stride);
           return std::array<Ref, 3>{slot_q, sub(slot_q, mul(q, 2ULL)),
                                     sub(slot_q, mul(q + kv, 2ULL))};
         });
@@ -3244,10 +3342,11 @@ public:
             .batch_size = B,
             .heads = config.query_heads,
             .dim = config.head_dim,
-            .pad = 0U,
+            .pad = (slot_stride == 4U) ? 0x100U : 0U,
             .epsilon = config.epsilon,
             .theta = config.rope_theta,
-            .slot_widths = {8, 8, 8, 8, 8, 8, 8, 8},
+            .slot_widths = {slot_stride, slot_stride, slot_stride, slot_stride,
+                            slot_stride, slot_stride, slot_stride, slot_stride},
             .slot_positions = {0, 0, 0, 0, 0, 0, 0, 0}};
         auto &rq = e.emit(
             "dflash_forward", "omlx_m5_draft_rope_batched",
@@ -3269,9 +3368,9 @@ public:
                            e.dynamic(rk, 3, pod_bytes(rk_init)));
         emit_pb_layer_attention(layer, q, kv, [&](U32 b) {
           return std::array<Ref, 3>{
-              df_row_slice_ref(q_fallback, 8U * b, 8U, q),
-              df_row_slice_ref(nk_fallback, 8U * b, 8U, kv),
-              df_row_slice_ref(nv_fallback, 8U * b, 8U, kv)};
+              df_row_slice_ref(q_fallback, slot_stride * b, slot_stride, q),
+              df_row_slice_ref(nk_fallback, slot_stride * b, slot_stride, kv),
+              df_row_slice_ref(nv_fallback, slot_stride * b, slot_stride, kv)};
         });
       }
       linear_with_sums(e, p + "self_attn.o_proj.weight", pb_get("pb_attention"),
@@ -3375,10 +3474,18 @@ public:
     }
     bool did_nax_head = false;
     bool did_narrow_head = false;
+    bool did_fused_softcap = false;
+    const bool want_fused_sc =
+        (config.output_multiplier != 1.0F ||
+         config.final_logit_softcapping > 0.0F) &&
+        !muse15_s4_draft_opt_disabled();
+    const bool is_q4_vocab = (config.vocabulary_size == 248320U);
+    const bool is_muse_vocab = (config.vocabulary_size == 202048U);
     const bool want_multispan =
         !skey.cpu_selector && narrow_vocab_eligible && skey.ext1_count > 0 &&
-        config.vocabulary_size == 248320U && affine_nax_head_cache &&
-        affine_nax_head_cache->active();
+        (is_q4_vocab || is_muse_vocab) && affine_nax_head_cache &&
+        affine_nax_head_cache->active() &&
+        (!want_fused_sc || total_rows <= 16U);
     const bool want_narrow = !skey.cpu_selector && narrow_vocab_eligible &&
                              skey.vocab_tier != DFlashVocabTier::Full;
     const auto vspan =
@@ -3390,19 +3497,24 @@ public:
     if (want_multispan && vspan.tail_n > 0U &&
         e.metal_context().capabilities().device.nax_i8_fp8_layout_available) {
       if (const auto *tw = affine_nax_head_cache->find(head.object_id);
-          tw && tw->n == 248320U && tw->k == h && tw->bits == 4u &&
+          tw && tw->n == config.vocabulary_size && tw->k == h && tw->bits == 4u &&
           tw->bn == 32u && tw->group_size == 64u && tw->split_k == 2u &&
           (tw->sb_tiled.buffer != nullptr || tw->sb.buffer != nullptr)) {
+        const U32 t1_start = is_muse_vocab ? 98304U : 95744U;
+        const U32 t2_start = is_muse_vocab ? 147456U : 148288U;
+        const U32 t2_n = is_muse_vocab ? 52544U : 99712U;
+        const U32 t1_to_t2_n = is_muse_vocab ? 49152U : 52544U;
+        const U32 t1_full_rem_n = is_muse_vocab ? 101696U : 152256U;
         const U32 span1_start =
-            (skey.vocab_tier == DFlashVocabTier::Tier2) ? 148288U : 95744U;
+            (skey.vocab_tier == DFlashVocabTier::Tier2) ? t2_start : t1_start;
         const U32 span1_n = (skey.vocab_tier == DFlashVocabTier::Tier2)
-                                ? 99712U
-                                : (skey.ext1_is_full_remainder ? 152256U
-                                                               : 52544U);
-        const U32 span2_start = 148288U;
-        const U32 span2_n = (skey.ext2_count > 0) ? 99712U : 0U;
-        const U32 rows1 = 7U * U32(skey.ext1_count);
-        const U32 rows2 = 7U * U32(skey.ext2_count);
+                                ? t2_n
+                                : (skey.ext1_is_full_remainder ? t1_full_rem_n
+                                                               : t1_to_t2_n);
+        const U32 span2_start = t2_start;
+        const U32 span2_n = (skey.ext2_count > 0) ? t2_n : 0U;
+        const U32 rows1 = slot_rows_m1 * U32(skey.ext1_count);
+        const U32 rows2 = slot_rows_m1 * U32(skey.ext2_count);
         const Ref pb_logits = pb_get("pb_logits");
         const U64 span0_bytes =
             mul(mul(U64(total_rows), U64(vspan.active_vocab)), 2ULL);
@@ -3410,10 +3522,15 @@ public:
         const U64 span1_bytes = mul(mul(U64(rows1), U64(span1_n)), 2ULL);
         const U64 off2_bytes = (off1_bytes + span1_bytes + 255ULL) & ~255ULL;
         const U64 span2_bytes = mul(mul(U64(rows2), U64(span2_n)), 2ULL);
-        if (off2_bytes + span2_bytes <= pb_logits.bytes) {
+        const bool can_emit_ms =
+            !want_fused_sc ||
+            (total_rows >= 2U && total_rows <= 16U && rows1 >= 2U &&
+             (rows2 == 0U || rows2 >= 2U));
+        if (can_emit_ms && off2_bytes + span2_bytes <= pb_logits.bytes) {
           const Ref pb_head_compact = pb_get("pb_head_compact");
           DFlashCompactHeadRowsParamsHost ghp{.count = U32(skey.ext1_count),
-                                              .h = h};
+                                              .h = h,
+                                              .pad0 = slot_stride};
           for (U32 ci = 0; ci < 8U; ++ci) {
             ghp.src_slots[ci] = ci;
           }
@@ -3429,20 +3546,32 @@ public:
           const Ref y0{pb_logits.buffer, pb_logits.offset, span0_bytes};
           const Ref y1{pb_logits.buffer, pb_logits.offset + off1_bytes,
                        span1_bytes};
-          bool ok_ms = linear_affine_nax_twospan(
-              e, *tw, pb_head_in, affine_nax_xs, y0, vspan.prefix_n,
-              vspan.tail_start, vspan.tail_n, total_rows, gpu_cores);
-          ok_ms = ok_ms && linear_affine_nax_twospan(
-                               e, *tw, pb_head_compact, affine_nax_xs, y1, 0U,
-                               span1_start, span1_n, rows1, gpu_cores);
+          auto emit_span = [&](Ref x_ref, Ref y_ref, U32 pfx_n, U32 t_start,
+                               U32 t_n, U32 rows_n) {
+            if (want_fused_sc) {
+              return linear_affine_nax_twospan_softcap(
+                  e, *tw, x_ref, y_ref, pfx_n, t_start, t_n,
+                  config.output_multiplier, config.final_logit_softcapping,
+                  rows_n);
+            }
+            return linear_affine_nax_twospan(e, *tw, x_ref, affine_nax_xs,
+                                             y_ref, pfx_n, t_start, t_n, rows_n,
+                                             gpu_cores);
+          };
+          bool ok_ms = emit_span(pb_head_in, y0, vspan.prefix_n,
+                                 vspan.tail_start, vspan.tail_n, total_rows);
+          ok_ms = ok_ms && emit_span(pb_head_compact, y1, 0U, span1_start,
+                                     span1_n, rows1);
           if (rows2 > 0U) {
             const Ref y2{pb_logits.buffer, pb_logits.offset + off2_bytes,
                          span2_bytes};
-            ok_ms = ok_ms && linear_affine_nax_twospan(
-                                 e, *tw, pb_head_compact, affine_nax_xs, y2, 0U,
-                                 span2_start, span2_n, rows2, gpu_cores);
+            ok_ms = ok_ms && emit_span(pb_head_compact, y2, 0U, span2_start,
+                                       span2_n, rows2);
           }
           if (ok_ms) {
+            if (want_fused_sc) {
+              did_fused_softcap = true;
+            }
             const U32 active_max = vspan.active_vocab + span1_n + span2_n;
             e.record_weight(
                 head, active_max, h, "affine_nax_m5_v1", "affine_nax_m5_v1", {},
@@ -3462,6 +3591,7 @@ public:
                 .span2_elem_off = (rows2 > 0U) ? U32(off2_bytes / 2ULL) : 0U,
                 .span2_vocab_start = (rows2 > 0U) ? span2_start : 0U,
                 .span2_n = span2_n,
+                .pad0 = slot_stride,
             };
             did_nax_head = true;
           }
@@ -3470,20 +3600,34 @@ public:
     }
     if (!did_nax_head && want_narrow && vspan.tail_n > 0U) {
       if (const auto *tw = affine_nax_head_cache->find(head.object_id);
-          tw && tw->n == config.vocabulary_size && tw->k == h &&
-          linear_affine_nax_twospan(e, *tw, pb_head_in, affine_nax_xs,
-                                    pb_get("pb_logits"), vspan.prefix_n,
-                                    vspan.tail_start, vspan.tail_n, total_rows,
-                                    gpu_cores)) {
-        e.record_weight(
-            head, vspan.active_vocab, h, "affine_nax_m5_v1", "affine_nax_m5_v1",
-            {}, "linear_row_exact_portable_v1",
-            "oq.nax.q" + std::to_string(tw->bits) + "_g64.n" +
-                std::to_string(tw->bn) + ".sk" + std::to_string(tw->split_k) +
-                ".v1",
-            true, total_rows);
-        did_nax_head = true;
-        did_narrow_head = true;
+          tw && tw->n == config.vocabulary_size && tw->k == h) {
+        bool ok_narrow = false;
+        if (want_fused_sc) {
+          ok_narrow = linear_affine_nax_twospan_softcap(
+              e, *tw, pb_head_in, pb_get("pb_logits"), vspan.prefix_n,
+              vspan.tail_start, vspan.tail_n, config.output_multiplier,
+              config.final_logit_softcapping, total_rows);
+          if (ok_narrow) {
+            did_fused_softcap = true;
+          }
+        }
+        if (!ok_narrow) {
+          ok_narrow = linear_affine_nax_twospan(
+              e, *tw, pb_head_in, affine_nax_xs, pb_get("pb_logits"),
+              vspan.prefix_n, vspan.tail_start, vspan.tail_n, total_rows,
+              gpu_cores);
+        }
+        if (ok_narrow) {
+          e.record_weight(
+              head, vspan.active_vocab, h, "affine_nax_m5_v1", "affine_nax_m5_v1",
+              {}, "linear_row_exact_portable_v1",
+              "oq.nax.q" + std::to_string(tw->bits) + "_g64.n" +
+                  std::to_string(tw->bn) + ".sk" + std::to_string(tw->split_k) +
+                  ".v1",
+              true, total_rows);
+          did_nax_head = true;
+          did_narrow_head = true;
+        }
       }
     }
     if (!did_nax_head &&
@@ -3508,8 +3652,15 @@ public:
         affine_nax_head_cache && affine_nax_head_cache->active()) {
       if (const auto *tw = affine_nax_head_cache->find(head.object_id);
           tw && tw->n == config.vocabulary_size && tw->k == h) {
-        linear_affine_nax(e, *tw, pb_head_in, affine_nax_xs,
-                          pb_get("pb_logits"), total_rows, gpu_cores);
+        if (want_fused_sc && linear_affine_nax_q4_zram_n32_softcap(
+                                 e, *tw, pb_head_in, pb_get("pb_logits"),
+                                 config.output_multiplier,
+                                 config.final_logit_softcapping, total_rows)) {
+          did_fused_softcap = true;
+        } else {
+          linear_affine_nax(e, *tw, pb_head_in, affine_nax_xs,
+                            pb_get("pb_logits"), total_rows, gpu_cores);
+        }
         e.record_weight(
             head, config.vocabulary_size, h, "affine_nax_m5_v1",
             "affine_nax_m5_v1", {}, "linear_row_exact_portable_v1",
@@ -3539,19 +3690,33 @@ public:
                       head_route.route.row_exact_group,
                       head_route.route.row_exact, total_rows);
     }
+    if (!did_fused_softcap && !out.uses_multispan &&
+        (config.output_multiplier != 1.0F ||
+         config.final_logit_softcapping > 0.0F)) {
+      const U32 sc_vocab =
+          did_narrow_head ? vspan.active_vocab : config.vocabulary_size;
+      auto &sc = e.emit("dflash_forward",
+                        "omlx_m5_dflash_logit_scale_softcap_inplace",
+                        {.width = sc_vocab, .height = total_rows},
+                        {.width = 256, .height = 1}, {pb_get("pb_logits")});
+      e.dynamic(sc, 1,
+                words({sc_vocab, total_rows, word(config.output_multiplier),
+                       word(config.final_logit_softcapping)}));
+    }
 
     if (!skey.cpu_selector) {
       const U32 blocks =
           (U64(config.vocabulary_size) + selector_chunk - 1) / selector_chunk;
       const U32 groups = (U64(blocks) + 31) / 32;
       std::vector<SelectorParams> sp_init(
-          B, SelectorParams{.vocab = config.vocabulary_size,
-                            .hidden = h,
-                            .rank = config.selector_rank,
-                            .top_k = config.selector_top_k,
-                            .blocks = blocks,
-                            .groups = groups,
-                            .width = 8});
+          B, SelectorParams{
+                 .vocab = config.vocabulary_size,
+                 .hidden = h,
+                 .rank = config.selector_rank,
+                 .top_k = config.selector_top_k,
+                 .blocks = blocks,
+                 .groups = groups | ((slot_stride == 4U) ? 0x80000000U : 0U),
+                 .width = slot_stride});
       const auto sp_bytes = pod_span_bytes(std::span<const SelectorParams>(sp_init));
 
       e.begin_stage("packed_selector_projection");
@@ -3588,7 +3753,7 @@ public:
         auto &stage1 = e.emit(
             "dflash_forward",
             "omlx_m5_selector_topk16_stage1_batched_multispan",
-            {.width = selector_stage1_chunks * 256u, .height = 7u * B},
+            {.width = selector_stage1_chunks * 256u, .height = slot_rows_m1 * B},
             {.width = 256u},
             {pb_get("pb_logits"), pb_get("pb_selector_partial_ids"),
              pb_get("pb_selector_partial_scores")});
@@ -3600,7 +3765,7 @@ public:
         e.begin_stage("packed_selector_topk_merge");
         auto &stage2 = e.emit(
             "dflash_forward", "omlx_m5_selector_topk16_stage2_batched",
-            {.width = selector_stage1_chunks, .height = 7u * B},
+            {.width = selector_stage1_chunks, .height = slot_rows_m1 * B},
             {.width = selector_stage1_chunks},
             {pb_get("pb_selector_partial_ids"),
              pb_get("pb_selector_partial_scores"), pb_get("pb_selector_ids"),
@@ -3616,7 +3781,7 @@ public:
         const auto two_span_bytes = pod_bytes(two_span_params);
         auto &stage1 = e.emit(
             "dflash_forward", "omlx_m5_selector_topk16_stage1_batched_twospan",
-            {.width = selector_stage1_chunks * 256u, .height = 7u * B},
+            {.width = selector_stage1_chunks * 256u, .height = slot_rows_m1 * B},
             {.width = 256u},
             {pb_get("pb_logits"), pb_get("pb_selector_partial_ids"),
              pb_get("pb_selector_partial_scores")});
@@ -3627,7 +3792,7 @@ public:
         e.begin_stage("packed_selector_topk_merge");
         auto &stage2 = e.emit(
             "dflash_forward", "omlx_m5_selector_topk16_stage2_batched_twospan",
-            {.width = selector_stage1_chunks, .height = 7u * B},
+            {.width = selector_stage1_chunks, .height = slot_rows_m1 * B},
             {.width = selector_stage1_chunks},
             {pb_get("pb_selector_partial_ids"),
              pb_get("pb_selector_partial_scores"), pb_get("pb_selector_ids"),
@@ -3638,7 +3803,7 @@ public:
       } else {
         auto &stage1 = e.emit(
             "dflash_forward", "omlx_m5_selector_topk16_stage1_batched",
-            {.width = selector_stage1_chunks * 256u, .height = 7u * B},
+            {.width = selector_stage1_chunks * 256u, .height = slot_rows_m1 * B},
             {.width = 256u},
             {pb_get("pb_logits"), pb_get("pb_selector_partial_ids"),
              pb_get("pb_selector_partial_scores")});
@@ -3648,7 +3813,7 @@ public:
         e.begin_stage("packed_selector_topk_merge");
         auto &stage2 = e.emit(
             "dflash_forward", "omlx_m5_selector_topk16_stage2_batched",
-            {.width = selector_stage1_chunks, .height = 7u * B},
+            {.width = selector_stage1_chunks, .height = slot_rows_m1 * B},
             {.width = selector_stage1_chunks},
             {pb_get("pb_selector_partial_ids"),
              pb_get("pb_selector_partial_scores"), pb_get("pb_selector_ids"),
@@ -4015,8 +4180,9 @@ public:
     };
 
     const bool use_narrow_tier =
-        (!tree_mode || is_q4_35b_dflash_cfg(p.config)) && !cpu_selector &&
-        !inspect_tensors && p.narrow_vocab_eligible &&
+        (!tree_mode || is_q4_35b_dflash_cfg(p.config) ||
+         is_muse15_dflash_cfg(p.config)) &&
+        !cpu_selector && !inspect_tensors && p.narrow_vocab_eligible &&
         vocab_tier != DFlashVocabTier::Full;
     TierProfileSet *narrow_set =
         use_narrow_tier ? &p.ensure_narrow_tier_set(vocab_tier) : nullptr;
@@ -4243,8 +4409,11 @@ void DFlashForward::bind_q4_tree_draft_ahead(
   if (p.tree_ahead_bound_) {
     return;
   }
-  if (!is_q4_35b_dflash_cfg(p.config) || !p.tree_draft_enabled ||
-      !p.context.capabilities().profile.compute_icb_eligible || p.max_w != 8U ||
+  const bool cfg_ok =
+      (is_q4_35b_dflash_cfg(p.config) && p.max_w == 8U) ||
+      (is_muse15_dflash_cfg(p.config) && p.max_w == 16U);
+  if (!cfg_ok || !p.tree_draft_enabled ||
+      !p.context.capabilities().profile.compute_icb_eligible ||
       inputs.verifier_meta == nullptr || inputs.verifier_licensed == nullptr ||
       inputs.accepted_path_slots == nullptr || inputs.verify_features == nullptr ||
       inputs.verify_features_bytes == 0ULL || inputs.verify_max_rows == 0U) {
@@ -4715,7 +4884,16 @@ DFlashPackedPreparedBatch DFlashForward::prepare_propose_packed_batch(
   if (B < 2U || B > 8U)
     throw std::invalid_argument(
         "DFlashForward::propose_packed_batch requires 2..8 slices");
-  const U32 total_rows = 8U * B;
+  U32 max_draft_tokens = 0U;
+  for (U32 b = 0; b < B; ++b) {
+    max_draft_tokens = std::max(max_draft_tokens, slices[b].draft_tokens);
+  }
+  const U32 slot_stride =
+      (!muse15_s56_packed_fast_disabled() && c.vocabulary_size == 202048U &&
+       max_draft_tokens <= 3U)
+          ? 4U
+          : 8U;
+  const U32 total_rows = slot_stride * B;
   if (total_rows > std::min(p.max_context, 1024U))
     throw std::out_of_range(
         "DFlashForward::propose_packed_batch exceeds context buffer capacity");
@@ -4724,12 +4902,14 @@ DFlashPackedPreparedBatch DFlashForward::prepare_propose_packed_batch(
   prep.slices.assign(slices.begin(), slices.end());
   prep.use_icb = use_icb;
   prep.cpu_selector = cpu_selector;
+  prep.slot_stride = slot_stride;
   DFlashPackedBatchResult &batch_out = prep.partial;
   batch_out.slot_results.resize(B);
 
   Impl::PackedBatchKey skey;
   skey.slots.reserve(B);
   skey.cpu_selector = cpu_selector;
+  skey.slot_stride = std::uint8_t(slot_stride);
   DFlashVocabTier batch_tier =
       (!cpu_selector && p.narrow_vocab_eligible) ? DFlashVocabTier::Tier1
                                                  : DFlashVocabTier::Full;
@@ -4857,7 +5037,7 @@ DFlashPackedPreparedBatch DFlashForward::prepare_propose_packed_batch(
   // (B=4 3xT1+1xT2: +3.48% mean / +4.80% med; B=8 7xT1+1xF: +5.56% mean / +10.73% med).
   // Default ON; rollback via OMLX_M5_DISABLE_Q4_S10_PACKED_INCREMENTAL_VOCAB=1.
   if (!cpu_selector && p.narrow_vocab_eligible &&
-      c.vocabulary_size == 248320U &&
+      (c.vocabulary_size == 248320U || c.vocabulary_size == 202048U) &&
       dflash_packed_incremental_vocab_enabled()) {
     U32 n_tier1 = 0U, n_tier2 = 0U, n_full = 0U;
     for (U32 b = 0; b < B; ++b) {
@@ -4911,11 +5091,11 @@ DFlashPackedPreparedBatch DFlashForward::prepare_propose_packed_batch(
   auto &entry = p.acquire_packed_batch(skey);
   auto &prof = entry.profile;
 
-  // Stage [8*B] tokens (anchor + mask tokens per slot).
+  // Stage [slot_stride*B] tokens (anchor + mask tokens per slot).
   std::array<U32, 64> packed_tokens;
   packed_tokens.fill(c.mask_token_id);
   for (U32 b = 0; b < B; ++b) {
-    packed_tokens[8U * b] = slices[b].anchor;
+    packed_tokens[slot_stride * b] = slices[b].anchor;
   }
   p.pb_tokens_buf->write(
       std::as_bytes(std::span(packed_tokens).first(total_rows)));
@@ -4980,19 +5160,21 @@ DFlashPackedPreparedBatch DFlashForward::prepare_propose_packed_batch(
                 &value, 4);
   }
   {
-    const BatchedConvParamsHost cp{.batch_size = B,
-                                   .hidden = p.h,
-                                   .group_size = c.conv_group_size,
-                                   .output_half = 0U,
-                                   .slot_widths = widths};
+    const BatchedConvParamsHost cp{
+        .batch_size = B,
+        .hidden = p.h,
+        .group_size = c.conv_group_size,
+        .output_half = (slot_stride == 4U) ? 0x100U : 0U,
+        .slot_widths = widths};
     for (U64 off : entry.conv_offsets) {
       std::memcpy(prof.parameter_data.data() + off, &cp, sizeof(cp));
     }
-    const BatchedConvAddNormParamsHost canp{.batch_size = B,
-                                            .hidden = p.h,
-                                            .group_size = c.conv_group_size,
-                                            .epsilon = c.epsilon,
-                                            .slot_widths = widths};
+    const BatchedConvAddNormParamsHost canp{
+        .batch_size = B,
+        .hidden = p.h,
+        .group_size = c.conv_group_size | ((slot_stride == 4U) ? 0x10000U : 0U),
+        .epsilon = c.epsilon,
+        .slot_widths = widths};
     for (U64 off : entry.conv_add_norm_offsets) {
       std::memcpy(prof.parameter_data.data() + off, &canp, sizeof(canp));
     }
@@ -5003,7 +5185,7 @@ DFlashPackedPreparedBatch DFlashForward::prepare_propose_packed_batch(
                                               .qkv_stride = p.q + 2U * p.kv,
                                               .epsilon = c.epsilon,
                                               .theta = c.rope_theta,
-                                              .pad = 0U,
+                                              .pad = (slot_stride == 4U) ? 0x100U : 0U,
                                               .slot_widths = widths,
                                               .slot_positions = positions};
     for (U64 off : entry.qk_rope_offsets) {
@@ -5013,7 +5195,7 @@ DFlashPackedPreparedBatch DFlashForward::prepare_propose_packed_batch(
       const BatchedRopeParamsHost rqp{.batch_size = B,
                                       .heads = c.query_heads,
                                       .dim = c.head_dim,
-                                      .pad = 0U,
+                                      .pad = (slot_stride == 4U) ? 0x100U : 0U,
                                       .epsilon = c.epsilon,
                                       .theta = c.rope_theta,
                                       .slot_widths = widths,
@@ -5026,7 +5208,7 @@ DFlashPackedPreparedBatch DFlashForward::prepare_propose_packed_batch(
       const BatchedRopeParamsHost rkp{.batch_size = B,
                                       .heads = c.key_value_heads,
                                       .dim = c.head_dim,
-                                      .pad = 0U,
+                                      .pad = (slot_stride == 4U) ? 0x100U : 0U,
                                       .epsilon = c.epsilon,
                                       .theta = c.rope_theta,
                                       .slot_widths = widths,
@@ -5060,16 +5242,17 @@ DFlashPackedPreparedBatch DFlashForward::prepare_propose_packed_batch(
         if (p.sampling_contract == SamplingContract::PositionCoupledV1) {
           sl_key.purpose = target_sampling_purpose;
         }
-        SelectorParams sp_b{.vocab = c.vocabulary_size,
-                            .hidden = c.hidden_size,
-                            .rank = c.selector_rank,
-                            .top_k = c.selector_top_k,
-                            .blocks = blocks,
-                            .groups = groups,
-                            .width = widths[b],
-                            .anchor = sl.anchor,
-                            .position = sl.context_tokens,
-                            .temperature = sl_key.temperature};
+        SelectorParams sp_b{
+            .vocab = c.vocabulary_size,
+            .hidden = c.hidden_size,
+            .rank = c.selector_rank,
+            .top_k = c.selector_top_k,
+            .blocks = blocks,
+            .groups = groups | ((slot_stride == 4U) ? 0x80000000U : 0U),
+            .width = widths[b],
+            .anchor = sl.anchor,
+            .position = sl.context_tokens,
+            .temperature = sl_key.temperature};
         for (U32 t = 0; t < sl.draft_tokens; ++t) {
           sp_b.uniforms[t] = float(candidate_selector_uniform(
               sl_key.seed, U64(sl.context_tokens) + t));
@@ -5089,7 +5272,8 @@ DFlashPackedPreparedBatch DFlashForward::prepare_propose_packed_batch(
       }
       if (entry.uses_multispan) {
         DFlashCompactHeadRowsParamsHost ghp{.count = U32(skey.ext1_count),
-                                            .h = p.h};
+                                            .h = p.h,
+                                            .pad0 = slot_stride};
         SelectorMultiSpanParamsHost msp = entry.multispan_template;
         U32 ci = 0U;
         if (skey.ext2_count > 0) {
@@ -5176,7 +5360,8 @@ DFlashPackedBatchResult DFlashForward::finish_propose_packed_batch(
   const auto &c = p.config;
   const auto &slices = prep.slices;
   const U32 B = U32(slices.size());
-  const U32 total_rows = 8U * B;
+  const U32 slot_stride = (prep.slot_stride == 4U) ? 4U : 8U;
+  const U32 total_rows = slot_stride * B;
   const auto &widths = prep.widths;
   const auto &begins = prep.begins;
   const auto &rems = prep.rems;
@@ -5221,7 +5406,7 @@ DFlashPackedBatchResult DFlashForward::finish_propose_packed_batch(
           U64(widths[b]) * (c.hidden_size + c.vocabulary_size) * 2 +
           (b == 0U ? sel_w_bytes : 0ULL);
       for (U32 t = 1; t < widths[b]; ++t) {
-        const U64 grow = U64(8U * b + t);
+        const U64 grow = U64(slot_stride * b + t);
         CandidateRow row;
         row.token_ids.resize(c.vocabulary_size);
         std::iota(row.token_ids.begin(), row.token_ids.end(), 0);
@@ -5286,7 +5471,7 @@ DFlashPackedBatchResult DFlashForward::finish_propose_packed_batch(
       if (fallbacks[b]) {
         res.compact_cpu_fallback = true;
         res.host_read_bytes += p.ensure_cpu_selector();
-        const U64 row_start = U64(8U * b + 1U);
+        const U64 row_start = U64(slot_stride * b + 1U);
         const auto ids = p.pb_sel_ids_buf->view(
             row_start * c.selector_top_k * 4,
             U64(sl.draft_tokens) * c.selector_top_k * 4);
@@ -5327,7 +5512,7 @@ DFlashPackedBatchResult DFlashForward::finish_propose_packed_batch(
         res.selection.tokens.reserve(sl.draft_tokens);
         res.selection.steps.reserve(sl.draft_tokens);
         for (U32 t = 0; t < sl.draft_tokens; ++t) {
-          const U32 token = all_tokens[8U * b + 1U + t];
+          const U32 token = all_tokens[slot_stride * b + 1U + t];
           if (token >= c.vocabulary_size)
             throw std::runtime_error("GPU selector produced invalid token");
           const auto token_i32 = std::int32_t(token);
@@ -5340,7 +5525,7 @@ DFlashPackedBatchResult DFlashForward::finish_propose_packed_batch(
         res.selection.tokens.reserve(sl.draft_tokens);
         res.selection.steps.reserve(sl.draft_tokens);
         for (U32 t = 0; t < sl.draft_tokens; ++t) {
-          const U32 token = all_tokens[8U * b + 1U + t];
+          const U32 token = all_tokens[slot_stride * b + 1U + t];
           if (token >= c.vocabulary_size)
             throw std::runtime_error("GPU selector produced invalid token");
           SelectorStep step;
@@ -5348,7 +5533,7 @@ DFlashPackedBatchResult DFlashForward::finish_propose_packed_batch(
           step.candidate_ids.resize(c.selector_top_k);
           step.probabilities.resize(c.selector_top_k);
           const U64 byte_off =
-              U64(8U * b + 1U + t) * U64(c.selector_top_k) * 4ULL;
+              U64(slot_stride * b + 1U + t) * U64(c.selector_top_k) * 4ULL;
           std::memcpy(step.candidate_ids.data(), all_ids_raw.data() + byte_off,
                       U64(c.selector_top_k) * 4);
           std::memcpy(step.probabilities.data(),

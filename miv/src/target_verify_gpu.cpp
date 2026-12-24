@@ -572,6 +572,12 @@ public:
   const MetalBuffer *bound_q4_cand_q = nullptr;
   std::array<Profile, 5> q4_tree_profiles{};
   std::array<U64, 5> q4_tree_select_offsets{};
+  const MetalBuffer *bound_mt4_meta = nullptr;
+  MetalBuffer *bound_mt4_accepted_paths = nullptr;
+  U32 mt4_slot_idx = 0;
+  Profile mt4_profile;
+  U64 mt4_options_offset = 0;
+  U64 mt4_select_offset = 0;
   Profile tree16_profile;
   U64 tree16_select_offset = 0;
   Profile profile;
@@ -795,6 +801,456 @@ TargetGpuVerifyDecision TargetGpuVerifier::finish_prepared_select_tree16(
     throw std::runtime_error("tree16 verification metadata invalid");
   auto licensed = p.licensed_buf->view(0, U64(meta[0]) * 4);
   auto apath_view = p.tree_accepted_path_buf->view(0, U64(meta[0]) * 4);
+  result.host_read_bytes += licensed.size() + apath_view.size();
+  result.verification.licensed_outputs.resize(meta[0]);
+  result.accepted_path.resize(meta[0]);
+  std::memcpy(result.verification.licensed_outputs.data(), licensed.data(),
+              licensed.size());
+  std::memcpy(result.accepted_path.data(), apath_view.data(),
+              apath_view.size());
+  result.verification.accepted_proposals = meta[1];
+  result.verification.used_correction = meta[2] != 0;
+  return result;
+}
+
+void TargetGpuVerifier::bind_conc_microtree4_inputs(
+    const MetalBuffer *slot_tree_meta, U32 slot_idx,
+    MetalBuffer *accepted_path_slots) {
+  auto &p = *impl_;
+  if (p.contract != SamplingContract::PositionCoupledV1 ||
+      !p.fast_64tg_topk || p.max_coupled_width < 4U ||
+      slot_tree_meta == nullptr || accepted_path_slots == nullptr ||
+      slot_idx >= 8U || slot_tree_meta->size() < 128ULL ||
+      accepted_path_slots->size() < 128ULL) {
+    throw std::invalid_argument("TargetGpuVerifier conc mt4 binding invalid");
+  }
+  if (p.bound_mt4_meta == slot_tree_meta &&
+      p.bound_mt4_accepted_paths == accepted_path_slots &&
+      p.mt4_slot_idx == slot_idx && p.mt4_profile.icb.has_value()) {
+    return;
+  }
+  p.bound_mt4_meta = slot_tree_meta;
+  p.bound_mt4_accepted_paths = accepted_path_slots;
+  p.mt4_slot_idx = slot_idx;
+
+  const U32 w = 4U;
+  Encoder e(p.context, p.libraries, w,
+            "target.verify.conc_mt4.v1.s" + std::to_string(slot_idx) + ".ls" +
+                std::to_string(p.logits.size()) + ".v" +
+                std::to_string(p.vocab));
+  const Ref logits_ref{&p.logits, 0, p.logits.size()};
+  const std::vector<std::byte> init_opts(U64(w) * sizeof(PositionSamplingRow));
+  const auto geom = words({p.vocab, w, w, 0U});
+  e.begin_stage("sample_logits");
+  auto &s1 = e.emit("dflash_forward", "omlx_m5_coupled_verify_stage1",
+                    {.width = 64U * 256U, .height = w}, {.width = 256U},
+                    {logits_ref, p.get("parts"), p.get("partial_ids"),
+                     p.get("partial_scores")});
+  p.mt4_options_offset = e.dynamic(s1, 4, init_opts);
+  e.constant(s1, 5, geom);
+  auto &s2 = e.emit(
+      "dflash_forward", "omlx_m5_coupled_verify_stage2",
+      {.width = 256U, .height = w}, {.width = 256U},
+      {logits_ref, p.get("parts"), p.get("partial_ids"),
+       p.get("partial_scores"), p.get("sampled"), p.get("compact_ids"),
+       p.get("compact_scores")});
+  (void)e.dynamic(s2, 7, init_opts);
+  e.constant(s2, 8, geom);
+  e.begin_stage("verify_microtree4");
+  const Ref apath_slice{p.bound_mt4_accepted_paths, U64(slot_idx) * 16ULL,
+                        16ULL};
+  auto &eq = e.emit(
+      "dflash_forward", "omlx_m5_coupled_verify_select_microtree4",
+      {.width = 32U}, {.width = 32U},
+      {p.get("sampled"), p.get("proposal_tokens"), p.get("compact_ids"),
+       p.get("compact_scores"), p.get("proposal_ids"), p.get("proposal_q"),
+       p.get("licensed"), p.get("meta"),
+       Ref{p.bound_mt4_meta, 0, p.bound_mt4_meta->size()}, apath_slice});
+  (void)e.dynamic(eq, 10, init_opts);
+  p.mt4_select_offset =
+      e.dynamic(eq, 11, words({w, p.vocab, max_proposal_k, slot_idx}));
+  p.mt4_profile = e.finish(true);
+}
+
+bool TargetGpuVerifier::can_enqueue_conc_microtree4(
+    bool use_icb) const noexcept {
+  const auto &p = *impl_;
+  return use_icb && p.contract == SamplingContract::PositionCoupledV1 &&
+         p.bound_mt4_meta != nullptr && p.mt4_profile.icb.has_value();
+}
+
+TargetGpuPreparedSelect TargetGpuVerifier::prepare_select_conc_microtree4(
+    U32 width, const GpuSamplingOptions &sampling, U64 absolute_position,
+    bool rejection, bool use_icb) {
+  auto &p = *impl_;
+  if (width != 4U || !p.mt4_profile.icb.has_value() ||
+      p.contract != SamplingContract::PositionCoupledV1 ||
+      sampling.contract != p.contract) {
+    throw std::invalid_argument("conc microtree4 prepare invalid");
+  }
+  const bool use_rejection =
+      rejection && p.fast_64tg_topk && sampling.temperature > 0.0F;
+  TargetGpuPreparedSelect prep;
+  prep.absolute_position = absolute_position;
+  prep.width = 4U;
+  prep.proposal_count = 3U;
+  prep.use_icb = use_icb;
+  prep.coupled = true;
+  prep.conc_mt4 = true;
+  prep.q4_write_slot = p.mt4_slot_idx;
+  const SamplingCouplingKey ckey =
+      make_target_coupling_key(sampling, p.contract);
+  for (U32 r = 0; r < 4U; ++r) {
+    prep.rows[r] = make_position_sampling_row(ckey, absolute_position + r + 1);
+    p.validate_coupled_row(prep.rows[r]);
+    prep.rows[r].reserved = use_rejection ? 1U : 0U;
+  }
+  std::memcpy(p.mt4_profile.parameter_data.data() + p.mt4_options_offset,
+              prep.rows.data(), 4ULL * sizeof(PositionSamplingRow));
+  const std::array<U32, 4> sp{4U, p.vocab, max_proposal_k, p.mt4_slot_idx};
+  std::memcpy(p.mt4_profile.parameter_data.data() + p.mt4_select_offset,
+              sp.data(), sizeof(sp));
+  p.mt4_profile.parameters.write("step", p.mt4_profile.parameter_data);
+  prep.icb = use_icb ? &(*p.mt4_profile.icb) : nullptr;
+  return prep;
+}
+
+TargetGpuVerifyDecision TargetGpuVerifier::finish_prepared_select_conc_microtree4(
+    TargetGpuPreparedSelect &&prep, bool already_executed,
+    MetalSubmission batched_submission) {
+  auto &p = *impl_;
+  TargetGpuVerifyDecision result;
+  if (already_executed) {
+    result.submission = std::move(batched_submission);
+  } else if (prep.icb) {
+    result.submission = p.context.replay_icb(*prep.icb);
+  } else {
+    const std::array calls{
+        MetalCommandInvocation{.plan = &p.mt4_profile.plan,
+                               .bindings = p.mt4_profile.bindings,
+                               .parameters = &p.mt4_profile.parameters}};
+    result.submission = p.context.execute_batch(calls);
+  }
+  auto read_meta = [&] {
+    auto raw = p.meta_buf->view(0, 16);
+    result.host_read_bytes += 16;
+    std::array<U32, 4> m{};
+    std::memcpy(m.data(), raw.data(), 16);
+    return m;
+  };
+  const auto meta = read_meta();
+  if (meta[3] & 2U)
+    throw std::runtime_error("nonfinite coupled target logits");
+  if ((meta[3] & 5U) != 0U) {
+    // Full-vocab compact fallback on rare high-entropy tail rows.
+    result.compact_cpu_fallback = true;
+    constexpr std::uint64_t kRejectPurpose = 0x52454a31554e4946ULL;
+    const U32 slot_idx = prep.q4_write_slot & 7U;
+    std::array<U32, 4> mt_meta{};
+    {
+      auto mv = p.bound_mt4_meta->view(U64(slot_idx) * 16ULL, 16ULL);
+      result.host_read_bytes += mv.size();
+      std::memcpy(mt_meta.data(), mv.data(), 16ULL);
+    }
+    const bool is_121 =
+        (mt_meta[0] == 1U) && ((prep.rows[0].reserved & 1U) != 0U);
+    std::array<U32, 3> ptoks{};
+    std::array<U32, 3 * max_proposal_k> pids{};
+    std::array<float, 3 * max_proposal_k> pqs{};
+    {
+      auto tv = p.proposal_tokens_buf->view(0, 12ULL);
+      auto iv = p.proposal_ids_buf->view(0, 3ULL * max_proposal_k * 4ULL);
+      auto qv = p.proposal_q_buf->view(0, 3ULL * max_proposal_k * 4ULL);
+      result.host_read_bytes += tv.size() + iv.size() + qv.size();
+      std::memcpy(ptoks.data(), tv.data(), tv.size());
+      std::memcpy(pids.data(), iv.data(), iv.size());
+      std::memcpy(pqs.data(), qv.data(), qv.size());
+    }
+    std::vector<U32> all_ids(p.vocab);
+    std::vector<float> all_scores(p.vocab);
+    auto compute_row = [&](U32 row, std::vector<float> &probs, U32 &ret_out) {
+      auto rb = p.logits.view(U64(row) * p.vocab * 2ULL, U64(p.vocab) * 2ULL);
+      result.host_read_bytes += rb.size();
+      for (U32 t = 0; t < p.vocab; ++t) {
+        std::uint16_t code = 0;
+        std::memcpy(&code, rb.data() + U64(t) * 2ULL, 2);
+        all_scores[t] = std::bit_cast<float>(U32(code) << 16U);
+        if (!std::isfinite(all_scores[t]))
+          throw std::runtime_error("nonfinite coupled target logits");
+      }
+      std::iota(all_ids.begin(), all_ids.end(), 0U);
+      const auto &sr = prep.rows[row];
+      if (sr.temperature <= 0.0F || sr.top_k == 1U) {
+        auto best_it = std::max_element(all_ids.begin(), all_ids.end(),
+                                        [&](U32 a, U32 b) {
+                                          return all_scores[a] < all_scores[b] ||
+                                                 (all_scores[a] == all_scores[b] && a > b);
+                                        });
+        probs.assign(1U, 1.0F);
+        all_ids[0] = *best_it;
+        ret_out = 1U;
+        return;
+      }
+      const U32 count =
+          sr.top_k == 0U ? p.vocab : std::min<U32>(sr.top_k, p.vocab);
+      std::partial_sort(all_ids.begin(), all_ids.begin() + count, all_ids.end(),
+                        [&](U32 a, U32 b) {
+                          return all_scores[a] > all_scores[b] ||
+                                 (all_scores[a] == all_scores[b] && a < b);
+                        });
+      const double max_s = double(all_scores[all_ids[0]]);
+      std::vector<double> w(count, 0.0);
+      double z0 = 0.0;
+      for (U32 i = 0; i < count; ++i) {
+        w[i] = std::exp((double(all_scores[all_ids[i]]) - max_s) /
+                        double(sr.temperature));
+        z0 += w[i];
+      }
+      U32 retained = count;
+      if (sr.top_p < 1.0F && z0 > 0.0) {
+        double cum = 0.0;
+        for (U32 i = 0; i < count; ++i) {
+          cum += w[i] / z0;
+          if (cum >= double(sr.top_p)) {
+            retained = i + 1U;
+            break;
+          }
+        }
+      }
+      if (sr.min_p > 0.0F) {
+        U32 keep = 1U;
+        for (U32 i = 1U; i < retained; ++i) {
+          if (w[i] >= double(sr.min_p))
+            keep = i + 1U;
+          else
+            break;
+        }
+        retained = std::min(retained, keep);
+      }
+      double kept_z = 0.0;
+      for (U32 i = 0; i < retained; ++i)
+        kept_z += w[i];
+      probs.resize(retained);
+      for (U32 i = 0; i < retained; ++i)
+        probs[i] = float(w[i] / kept_z);
+      ret_out = retained;
+    };
+    auto sample_from = [&](const std::vector<float> &probs, U32 ret,
+                           const PositionSamplingRow &sr, U32 salt) {
+      const float u = position_sampling_uniform(sr.seed, sr.position, salt,
+                                                kRejectPurpose);
+      float cum = 0.0F;
+      U32 tok = all_ids[ret - 1U];
+      for (U32 i = 0; i < ret; ++i) {
+        cum += probs[i];
+        if (u < cum) {
+          tok = all_ids[i];
+          break;
+        }
+      }
+      return tok;
+    };
+    auto write_apath = [&](const std::vector<U32> &ap) {
+      std::array<U32, 4> buf{0U, 1U, 2U, 3U};
+      for (std::size_t i = 0; i < ap.size() && i < 4U; ++i)
+        buf[i] = ap[i];
+      p.bound_mt4_accepted_paths->write(
+          std::as_bytes(std::span(buf)), U64(slot_idx) * 16ULL);
+      result.accepted_path = ap;
+    };
+    std::vector<float> probs;
+    U32 ret = 0U;
+    if (!is_121) {
+      for (U32 r = 0; r < 3U; ++r) {
+        compute_row(r, probs, ret);
+        if ((prep.rows[0].reserved & 1U) == 0U) {
+          const U32 tok = sample_from(probs, ret, prep.rows[r], 0xB0A05EEDU);
+          result.verification.licensed_outputs.push_back(std::int32_t(tok));
+          result.accepted_path.push_back(r);
+          if (tok != ptoks[r]) {
+            result.verification.used_correction = true;
+            write_apath(result.accepted_path);
+            return result;
+          }
+          ++result.verification.accepted_proposals;
+          continue;
+        }
+        float q_x = 0.0F;
+        for (U32 j = 0; j < max_proposal_k; ++j)
+          if (pids[r * max_proposal_k + j] == ptoks[r])
+            q_x += pqs[r * max_proposal_k + j];
+        float p_x = 0.0F;
+        for (U32 i = 0; i < ret; ++i)
+          if (all_ids[i] == ptoks[r]) {
+            p_x = probs[i];
+            break;
+          }
+        const float u_acc = position_sampling_uniform(
+            prep.rows[r].seed, prep.rows[r].position, 0xACCE9701U, kRejectPurpose);
+        result.accepted_path.push_back(r);
+        if (q_x > 0.0F ? (p_x >= q_x || u_acc * q_x < p_x) : (p_x >= 1.0F)) {
+          result.verification.licensed_outputs.push_back(std::int32_t(ptoks[r]));
+          ++result.verification.accepted_proposals;
+          continue;
+        }
+        float sum_res = 0.0F;
+        for (U32 i = 0; i < ret; ++i) {
+          float q_i = 0.0F;
+          for (U32 j = 0; j < max_proposal_k; ++j)
+            if (pids[r * max_proposal_k + j] == all_ids[i])
+              q_i += pqs[r * max_proposal_k + j];
+          probs[i] = std::max(0.0F, probs[i] - q_i);
+          sum_res += probs[i];
+        }
+        if (sum_res > 1e-12F)
+          for (U32 i = 0; i < ret; ++i)
+            probs[i] /= sum_res;
+        const U32 corr = sample_from(probs, ret, prep.rows[r], 0xC022EC71U);
+        result.verification.licensed_outputs.push_back(std::int32_t(corr));
+        result.verification.used_correction = true;
+        write_apath(result.accepted_path);
+        return result;
+      }
+      compute_row(3U, probs, ret);
+      result.accepted_path.push_back(3U);
+      result.verification.licensed_outputs.push_back(
+          std::int32_t(sample_from(probs, ret, prep.rows[3], 0xB0A05EEDU)));
+      write_apath(result.accepted_path);
+      return result;
+    }
+
+    // 1-2-1 lossless full-vocab fallback
+    compute_row(0U, probs, ret);
+    const U32 c0 = ptoks[0], c1 = ptoks[1], c00 = ptoks[2];
+    float q0_tot = 0.0F, q0_c0_raw = 0.0F, left_1 = 0.0F, q0_c1_raw = 0.0F;
+    for (U32 j = 0; j < max_proposal_k; ++j) {
+      if (pids[j] < p.vocab) {
+        q0_tot += pqs[j];
+        if (pids[j] == c0)
+          q0_c0_raw += pqs[j];
+        else {
+          left_1 += pqs[j];
+          if (pids[j] == c1)
+            q0_c1_raw += pqs[j];
+        }
+      }
+    }
+    const float inv_qt = q0_tot > 1e-12F ? 1.0F / q0_tot : 0.0F;
+    const float q0_c0 = q0_c0_raw * inv_qt;
+    float p0_c0 = 0.0F;
+    for (U32 i = 0; i < ret; ++i)
+      if (all_ids[i] == c0)
+        p0_c0 += probs[i];
+    const float u0 = position_sampling_uniform(
+        prep.rows[0].seed, prep.rows[0].position, 0xACCE9701U, kRejectPurpose);
+    if (q0_c0 > 0.0F ? (p0_c0 >= q0_c0 || u0 * q0_c0 < p0_c0)
+                     : (p0_c0 >= 1.0F)) {
+      result.verification.licensed_outputs.push_back(std::int32_t(c0));
+      result.accepted_path = {0U, 1U};
+      ++result.verification.accepted_proposals;
+      compute_row(1U, probs, ret);
+      float q_c00 = 0.0F;
+      for (U32 j = 0; j < max_proposal_k; ++j)
+        if (pids[max_proposal_k + j] == c00)
+          q_c00 += pqs[max_proposal_k + j];
+      float p_c00 = 0.0F;
+      for (U32 i = 0; i < ret; ++i)
+        if (all_ids[i] == c00)
+          p_c00 += probs[i];
+      const float u_c00 = position_sampling_uniform(
+          prep.rows[1].seed, prep.rows[1].position, 0xACCE9701U, kRejectPurpose);
+      if (q_c00 > 0.0F ? (p_c00 >= q_c00 || u_c00 * q_c00 < p_c00)
+                       : (p_c00 >= 1.0F)) {
+        result.verification.licensed_outputs.push_back(std::int32_t(c00));
+        result.accepted_path.push_back(3U);
+        ++result.verification.accepted_proposals;
+        compute_row(3U, probs, ret);
+        result.verification.licensed_outputs.push_back(
+            std::int32_t(sample_from(probs, ret, prep.rows[3], 0xB0A05EEDU)));
+      } else {
+        float sum_r = 0.0F;
+        for (U32 i = 0; i < ret; ++i) {
+          float q_i = 0.0F;
+          for (U32 j = 0; j < max_proposal_k; ++j)
+            if (pids[max_proposal_k + j] == all_ids[i])
+              q_i += pqs[max_proposal_k + j];
+          probs[i] = std::max(0.0F, probs[i] - q_i);
+          sum_r += probs[i];
+        }
+        if (sum_r > 1e-12F)
+          for (U32 i = 0; i < ret; ++i)
+            probs[i] /= sum_r;
+        result.verification.licensed_outputs.push_back(
+            std::int32_t(sample_from(probs, ret, prep.rows[1], 0xC022EC71U)));
+        result.verification.used_correction = true;
+      }
+      write_apath(result.accepted_path);
+      return result;
+    }
+    // Rejected c0 -> residual #1
+    float sum_p1 = 0.0F;
+    for (U32 i = 0; i < ret; ++i) {
+      float q_i = 0.0F;
+      for (U32 j = 0; j < max_proposal_k; ++j)
+        if (pids[j] == all_ids[i])
+          q_i += pqs[j] * inv_qt;
+      probs[i] = std::max(0.0F, probs[i] - q_i);
+      sum_p1 += probs[i];
+    }
+    if (sum_p1 > 1e-12F)
+      for (U32 i = 0; i < ret; ++i)
+        probs[i] /= sum_p1;
+    else
+      for (U32 i = 0; i < ret; ++i)
+        probs[i] = (i == 0U) ? 1.0F : 0.0F;
+    const float inv_l1 = left_1 > 1e-12F ? 1.0F / left_1 : 0.0F;
+    const float q1_c1 = (c1 != c0) ? (q0_c1_raw * inv_l1) : 0.0F;
+    float p1_c1 = 0.0F;
+    for (U32 i = 0; i < ret; ++i)
+      if (all_ids[i] == c1)
+        p1_c1 += probs[i];
+    const float u1 = position_sampling_uniform(
+        prep.rows[0].seed, prep.rows[0].position, 0xACCE9702U, kRejectPurpose);
+    if (left_1 > 1e-12F && q1_c1 > 0.0F &&
+        (p1_c1 >= q1_c1 || u1 * q1_c1 < p1_c1)) {
+      result.verification.licensed_outputs.push_back(std::int32_t(c1));
+      ++result.verification.accepted_proposals;
+      result.verification.used_correction = true;
+      compute_row(2U, probs, ret);
+      auto bopt = prep.rows[2];
+      bopt.position = prep.rows[1].position;
+      result.verification.licensed_outputs.push_back(
+          std::int32_t(sample_from(probs, ret, bopt, 0xB0A05EEDU)));
+      write_apath({0U, 2U});
+      return result;
+    }
+    float sum_p2 = 0.0F;
+    for (U32 i = 0; i < ret; ++i) {
+      float q_i = 0.0F;
+      if (left_1 > 1e-12F && all_ids[i] != c0) {
+        for (U32 j = 0; j < max_proposal_k; ++j)
+          if (pids[j] == all_ids[i])
+            q_i += pqs[j] * inv_l1;
+      }
+      probs[i] = std::max(0.0F, probs[i] - q_i);
+      sum_p2 += probs[i];
+    }
+    if (sum_p2 > 1e-12F)
+      for (U32 i = 0; i < ret; ++i)
+        probs[i] /= sum_p2;
+    result.verification.licensed_outputs.push_back(
+        std::int32_t(sample_from(probs, ret, prep.rows[0], 0xC022EC71U)));
+    result.verification.used_correction = true;
+    write_apath({0U});
+    return result;
+  }
+
+  if (!meta[0] || meta[0] > 4U || meta[1] > 3U || meta[3])
+    throw std::runtime_error("conc microtree4 verification metadata invalid");
+  const U32 slot_idx = prep.q4_write_slot & 7U;
+  auto licensed = p.licensed_buf->view(0, U64(meta[0]) * 4ULL);
+  auto apath_view =
+      p.bound_mt4_accepted_paths->view(U64(slot_idx) * 16ULL, U64(meta[0]) * 4ULL);
   result.host_read_bytes += licensed.size() + apath_view.size();
   result.verification.licensed_outputs.resize(meta[0]);
   result.accepted_path.resize(meta[0]);

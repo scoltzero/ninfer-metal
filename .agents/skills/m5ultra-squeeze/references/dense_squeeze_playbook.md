@@ -108,3 +108,87 @@ Dense 27B 与稀疏 MoE 在物理瓶颈、验证斜率与草稿尺度上截然�
 - **GDN 16-bit 状态压缩为可证伪项（铁律 7）**：严禁裸 `BF16` GDN 状态；48L Dense GDN 上实测否决的是**无缩放纯 `IEEE FP16`**（`chunk=512 PPL` 偏移 `-4.10%`），故当前默认锁 `FP32`。**带 per-head/tile 动态缩放的 16-bit 状态**只要能过 `chunk=512 PPL (<0.05%)` + 32K+ Passkey 门禁即可启用。
 - **充裕 UMA 下的 `int8/fp8` KV 与草稿双轨 Pareto（铁律 12）**：大隐层 Dense（`H >= 4096`，草稿 BF16 `3.59 GiB` / Q8 `2.07 GiB` / MIVFP4 `1.27 GiB`）必做 `DFlash2-MIVFP4` vs `Q8` 双轨评测（省 `~806 MiB/轮` 全面压过微弱 `AL` 差；小隐层 MoE 草稿仅 `~400–740 MiB` 时则优先 `Q8`）；同时在 256 GiB 充裕 UMA 上若 `affine4_g128` KV 在 `16K+` 略微压低草稿对齐度，`int8/fp8` KV 中间档为可证伪提速选项。若进入 `Packed B=4..8 (total_m >= 32)` 或大隐层多行草稿算力区，`W8A8` 亦可经冷 DRAM 探针重测。
 - **平缓 Verify 斜率**：Dense 模型 Verify 权重每 `BM=8` 瓦片只读 1 遍（`M=2..8` 仅 `+3.5%`），`B>=2` Packed 守 `K=7`，`B=1` 走 16-Row 混合树 + `Tree Option A` + `tree_selector_top_k >= sample_top_k`。
+
+---
+
+## 五、`[仅 Dense]` Sandwich-Norm + 独立 Attention Gate 架构 `MIVFP4e` 量化实战法则（Muse-Glimmer-1.5-30B Stage 0 沉淀）
+
+- **禁 SpinQuant $R_1/R_2$，改用 5 处零派发 `FWHT-64` + CenteredRMSNorm Pre-Norm AWQ**：Sandwich post-norm 破坏 $R_1$ 正交吸收、独立 `sigmoid(gate_proj)` 破坏 $R_2$；关闭 `R_1/R_2` 后保持 Pass 1 闭环校准（采集**归一化后** `x_in / x_post / final_unit`），对 `(input_layernorm <-> q,k,v,gate_proj)` 与 `(pre_feedforward_layernorm <-> mlp.gate,up_proj)` 执行有界 Pre-Norm AWQ（CenteredRMSNorm 回写 **`(gamma / s) - 1.0`**，并持久化进 `miv_rotation_basis.safetensors` 与断点 `.scales.npz`），全 8 类层内投影统一 `input_transform="fwht64"`（以复用于 `hybrid_concat4`）。
+- **窄 KV 强制 Q8 与共享 `lm_head` / 未归一化 `embed_tokens` 护栏**：
+  - GQA=16 窄 `k_proj/v_proj`（52L 仅 `177.2M`）在 `mivfp4e` 下强制升 `oq_affine_q8_g64_bf16_v1`（`oq_nax_lane_g64_v2`, `fwht64`, 实测 **`45.50–46.68 dB`**），仅 `+88 MB` 保护稀疏 KV 精度；同时将 `attention_gate` 排除出 Stage 5a Q8 提纯以保持 `(q_proj, gate_proj)` 同构 4-bit。
+  - `is_fwht64_eligible(..., fwht64_all_projections=True)` **必须显式排除 `"lm_head"`**（禁止旋转及吸收 `final_norm` 非正交 AWQ，避免破坏与伴生草稿的物理共享）。
+  - `MuseGlimmerTextNormedEmbedding` 实证 `embed_tokens.weight` **严禁烘焙 `embed_norm`**（DFlash2 误喂 normed embedding 命中率 `15/15 -> 2/15` 崩溃）；`embed_tokens` 保分块 `oq_affine_q8_g64_bf16_v1`（`oq_rowsplit_k128_v1`, `45.50 dB`）或 `direct_bf16_v1`，运行时在主模型入口施加无权重 `embed_norm`。
+- **Metadata 与组件分类双端 1:1 契约**：
+  - Python `_NON_TEXT_TENSOR_PREFIXES` 与 C++ `classify_model_component` 须同步包含 `vision_adapter.` 与 `vision_projection.`，避免多模态适配器误判为 text 线性层。
+  - 无权重张量的 `qk_norm` 须拆分为 `has_qk_norm=false` + `has_weightless_qk_norm=true`，防击穿现有按 `has_qk_norm` 加载 `q_norm.weight` 的逻辑。
+  - `DFlash2` `bf16` 快速直装路径写 `source_profile="dflash2_bf16"` 而无 `manifest.model.dflash2_quant` 键；校验脚本以 `source_profile` 为准。
+- **闭环编码吞吐与衍生包经验**：
+  - `--closed-loop` 下 `gptq_mivfp4_quantize_2d` + `macaq_simulated_a8_refine_2d` 纯 CPU 执行，**会旁路 Metal Gaussian 拟合器**（`metal_gaussian_fit.fitted_weights == 0`，30B Dense 约 `37m / 85.8 GiB RSS / 28.3 GiB phys`；`Muse-Glimmer-1.5-30B-MIVFP4e` 实测聚合 `30.467 dB`，活跃线性 `4.5597 bpw` = `15.112 GB`，4-bit 层 `19.35–20.81 dB`）。需同时产出完整多模态版与纯文本版时，后续优先从已完成 MM `.miv` 直接剥离 `ModelComponent::vision`（`<10 s`）而非重跑 37 分钟闭环编码。
+  - `DFlash2` `target_layer_ids` 在单步少样本消融上因邻层强相关差异微弱，且 `embed_norm` 等 BF16 向量校验容差应放宽至 `>= 0.1`（`norm=81.58` 舍入 `maxdiff=0.0563`）；务必在 Stage 4 C++ 运行时上线后用多块真实接受长度 `τ` 锁定最终 tap 偏移。
+
+---
+
+## 六、`[仅 Dense]` `Class N` 新架构最小正确 Bring-Up、Tokenizer/Jinja 兼容与分层摸底法则（Muse-Glimmer-1.5-30B Stage 1 沉淀）
+
+- **`serve::Tokenizer` + `llama-jinja` 新模型族常见缺口（`miv-gateway` 底层直调 C++ `serve::Tokenizer`）**：
+  - **`o200k` 风格正则与 `TemplateProcessing`**：`pre_tokenizer.Split` 若含 `Lu/Lt/Ll` 大小写区分及 `[\r\n/]*`，须在 `unicode.{h,cpp}` 补大小写谓词并在 `is_safe_bpe_segment_cut()` Rule 2 排除 `next == '/'` 防跨 32 KiB 切分；`post_processor` 为 `TemplateProcessing` 时放行解析但**勿**在 `Tokenizer::encode()` 自动前置 BOS（许多模板已输出 `{{- bos_token -}}`，否则会叠出双 BOS `[bos, bos, ...]`——注意与 HF `add_special_tokens=True` 夹具对拍时跳过首 BOS）。
+  - **`llama-jinja` 裸参数 test 与 `unique`**：若上游 `chat_template.jinja` 使用 `is [not] sameas false` 或 `| unique(case_sensitive=true)`，需在 `parser.cpp` 支持二元 test 裸参数并在 `value.cpp` 补 `test_is_sameas`（布尔/None/Undefined 按类型+值判等，其余按指针）与保序 `array_unique`。
+- **通道化推理协议（`to=self<|message|>` / `<atem:function_calls>`）接入铁律**：
+  - **`scheduler.rs` 禁插合成 `</think>` 前缀**：非 `<think>` 模型（如 `reasoning_parser ∈ {"muse", "muse_glimmer"}`）在 `execute_submit()` 必须跳过 `<think>` / `</think>` 合成前缀注入，否则会在 `reasoning_content` 与非流式 `content` 开头泄露 `</think>` 并破坏 `NeedHeader` 通道识别。
+  - **自动发现双端同步**：`ninfer-metal-serve` 的 `--spec-backend auto` 不仅查 `native_backend.cpp`，也走 `serve/src/serve/config.cpp` 的 `find_default_qwen4_35b_a3b_dflash2_dir()`；新增模型家族伴生草稿（如 `MIVFP4 -> Q8 -> BF16`, 校验 `is_causal=false`）须双端同步添加。
+- **Stage 1 先通后优的闭环校验与 `OMLX_M5_PROFILE_SUBLAYERS=1` 100% 闭合账本**：
+  - 当全局 `ninfer-metal.toml` 默认 `kv_dtype="affine4_g128"` 而新 `head_dim`（如 `hd=128`）尚未实现量化 KV 核时，Stage 1 显式回退 `BFloat16` KV；同时禁用不兼容的旧模型融合快路径并写入独立 `plan_key_suffix()`。
+  - 独立 parity 校验程序须显式对齐 `GpuSamplingOptions::contract = SamplingContract::PositionCoupledV1`（默认 `LegacyRejectionV1`），链接补齐 `-framework IOKit -framework IOSurface`。
+  - Stage 1 必跑一次 `OMLX_M5_PROFILE_SUBLAYERS=1` 输出 `sum(stage_timings) == submission.timing.gpu_ms` 的 100.0% 闭合账本（实测 `Muse-Glimmer-1.5-30B` Stage 1 在 `ctx~162 -> ctx~2215` 暴露标量 `muse_paged_attention` `23.9 -> 69.9 ms [45%->71%]`、未融合 Sandwich norm `9.5 ms [18%]` 与线性 `K≈7`），可直接精确排序 Stage 2–4 的优化 ROI；另注意 `CHAIN=1` 时 `phase_receipt` 的 `sp_draft_gpu` 为 EMA 拆估值，草稿双轨对比以 `sp_interval` 绝对耗时为准（`MIVFP4` 在 Stage 1 即比 `Q8` 快 `-1.29 ms/轮`、比 `BF16` 快 `-4.97 ms/轮`）。
+
+---
+
+## 七、`[仅 Dense]` Sandwich-Norm 单核融合、`FWHT-64` 尾声零派发与 `_v2` 几何裁决法则（Muse-Glimmer-1.5-30B Stage 2 沉淀）
+
+- **单 Dispatch Sandwich-Norm 融合与 `mem_device` 屏障铁律**：
+  - 将 `post_norm(delta) + residual_io` → `pre_norm(residual_io)` → 可选 `FWHT-64` 融进 1 个 `256`-thread `bfloat4` 内核（`32 B` SRAM，`0 B` spill），Pass 2 写回精确 `residual_io` 供 `DFlash2` `omlx_m5_forward_capture` 读取，`L=51`（非 `extract_last_row_head`）设 `apply_fwht64=0` 直产 `final_norm`。
+  - **关键防坑**：当 Pass 2（`bfloat4` 跨步写 `residual_io`）与 Pass 3（`apply_fwht64 != 0`, `bfloat2` 按 64-elem 组读）的线程-元素映射不同时，**必须在 Pass 2 → Pass 3 之间使用 `threadgroup_barrier(mem_flags::mem_device | mem_flags::mem_threadgroup)`**，仅用 `mem_threadgroup` 会引发 L1 脏读；在 `Muse-Glimmer-1.5-30B` 上 `rmsnorm_a8` 实测 `214 → 110 disp`、`T=1` **`9.462 → 2.033 ms`（4.65×）**、`M=16` **`7.087 → 1.828 ms`（3.88×）**。
+- **零派发 `sigmoid(gate) + 2× FWHT-64` 与 `lm_head + softcap` 融合**：
+  - `head_dim=128` 注意力尾声（含非 Split 与 Split-KV Merge）仅需 `256 B` SRAM `tg_out[128]` + `simdgroup_barrier` + 2× `omlx_m5_fwht64_sg32` 即可消除 52 次 `emit_fwht64_bf16` dispatch（`linear_attn_o`: `T=1 1.719 → 1.378 ms`, `M=16 1.896 → 1.523 ms`）。
+  - `affine_nax_q4_zram_bm{8,16}_n32_core_ex` 模板化 `Softcap=true`（先转 `bfloat4` 再乘 `output_multiplier` 与 `tanh` 保 **0-ULP 位级一致**）消除全词表 DRAM 往返（`M=16 head_sample`: `2 → 1 disp`, `0.774 → 0.734 ms`）。
+- **必须按真实形状逐核消融，禁盲目泛化 `_v2` 变体**：
+  - `swiglu64_bm16_sk2_fwht64_v2` 在 `6656×19968` 上净胜（`M=16` `8.808 → 7.698 ms`, `-1.30 ms` 含省去 `emit_fwht64`），可按对齐不变量泛化；
+  - 但 **`bm16_bn32_bns16_sk8_v2`** 在 `6656×19968` 上因跨 `K=64` 循环同时保活 4 组 `uint2 + ms + ss` 且缺少中段 `simdgroup_barrier(mem_none)`，较 v1 `bm16_bn32_bns16_sk8` **反慢 `+0.952 ms`**（`5.503 vs 4.551 ms`），`o_proj` 反慢 `+0.069 ms`——必须回退线性/down 路径至 v1 并保留 `BN=32`（`NO_BN32` 暴慢至 `5.919 ms`）。
+  - 同理，80 核 Ultra 上 `T=1` `mlp_down` 保持内联 `FWHT-64`（hoist 反慢 `+0.078 ms`、多 `52 disp`），`concat4` 保持无屏障 `r4_t1`（`t128_t1` 反慢 `+0.076 ms`）。
+- **打包批处理 `final_norm_offset` 隐蔽 Bug**：
+  - `compile_packed_batch_profile` 的 `ar_head_affine_xs` 与 `ar_head_m2` 必须使用 `final_norm_offset`（而非 `normalization_weight_offset`），且对不使用 `affine_nax_xs` 的 `q4_zram_n32` 模型（如 `Muse`）跳过 `ar_head_affine_xs`。
+- **实测里程碑（Stage 2, 默认 `DFlash2-MIVFP4`）**：`T=1` 非注意力 `28.774 → 18.310 ms`（`-36.4%`）、`M=16 verify` 非注意力 `27.649 → 19.230 ms`（`-30.4%`），`Pure AR` `16.58 → 18.84 tok/s`、`W1 40.48 → 54.74 (+35.2%)`、`T=0.6 25.95 → 32.24 (+24.2%)`、`Conc B=4 47.42 → 50.88 agg tok/s`。
+
+---
+
+## 八、`[仅 Dense]` `hd=128, GQA=16` 单遍 NAX 注意力、`W4A8` Sandwich-Norm 与 39L SWA KV 裁决法则（Muse-Glimmer-1.5-30B Stage 3 沉淀）
+
+- **低 KV 头数（`KV_h=2`）80 核饱和与窗锚定 Split-KV**：
+  - `GQA=16, hd=128` 单遍 NAX `r16_hd128`（`BK=16, WN=2, 1,024 B SRAM, 113 GPR, 0 B spill`）采用 `GridOrder=2` 并把 `max_splits` 抬升至 **`>= 64`**，确保 `2 × splits` 吃满 M5 Ultra 80 核；同时在 39L SWA 上用**窗锚定 split range**跳过窗外块，`T=1` 注意力从 `24.15 → 2.01 ms (12.0×)`、`ctx~2215` SWA 满窗从 `70.04 → 2.26 ms (31.0×)`。
+  - `Affine4_g128` `hd=128` 采用 `4-SG 1-group` `r16_g2_hd128`（`82 GPR, 6,592 B SRAM, 0 B spill`），复用同一个 `split_merge_half_4sg_hd128`（`23 GPR, 3,104 B SRAM`，可选融合 `sigmoid(gate) + 2× FWHT-64`）。
+- **Flash-NAX `hd=128` 零溢出尾声与比特精确 `half4` 广播**：
+  - **16B 溢出消除**：`BF16 bk16_wn2_wm{2,4}` 去 `KeepQInRegs` 后仍留 `16 B` spill（`126 GPR`）；将 `tok/qh/qv` 打包进 `row0_packed` / `row1_packed`、延迟读取 `p.sliding_window` 与 `p.flags & 2u`、在 `apply_fwht64` 使用 `simd_broadcast(row*_packed, r_lane)` 后双变体全清零（**`0 B spill, 124 GPR`**）；`WM=4`（`8,192 B SRAM`）在 `32K` 胜 `WM=2` **`+8.9%`**（`2,453.5 vs 2,252.4`）、`512` 胜 **`+56.5%`**。
+  - **比特精确打包坑**：`attention_affine4.metal` 中严禁写 `float4(as_type<uint2>(half4)...)`（会做整数→浮点转换损坏位模式！），必须使用 **`as_type<float4>(uint4(...))`**；`Affine4 bk32_wn2` 去掉 `KeepQInRegs` 并将 `qfirst` 移入 `!full_cf` 后降至 `0 B spill (116 GPR, 6,272 B SRAM)`。
+- **`8K` `W4A8` Sandwich-Norm + 统一 `all_fwht` `hybrid_concat4 (N=8704)` + `S1A` `L51` 裁剪**：
+  - `omlx_m5_sandwich_postnorm_add_prenorm_a8_g64`（`30 GPR, 16 B SRAM, 0 B spill`）同样须在 Pass 2 → Pass 3 `bfloat2` 重读间加 **`threadgroup_barrier(mem_flags::mem_device | mem_flags::mem_threadgroup)`**；`try_hybrid_concat4_w4a8_nax` 支持统一 `all_fwht` 四路融合；`extract_last_row_head` 路径跳过 `L51` 死行 MLP；`B>1` 对 `Muse hd=128` 强制启用 `slot_split`/`slot_env`。
+- **39L SWA-2048 混合模型慎用均匀 4-bit KV（默认锁 `BF16`）**：
+  - 当 39L SWA 锁定 `2K` 常数（仅 `78 MiB`）且仅 13L Global（`13 KiB/tok`）线性膨胀时，`BF16` 与 `Affine4_g128` 在 `B=4 128K` 的 RSS 几乎一致（`17.69 vs 17.78 GiB`），而均匀 `Affine4_g128` 导致 `tool_nonstream` 退化为 `finish=length` 且流式多出赘述，同时在 `Conc B=4`（`179.86 vs 160.29`）、`Short T=0`（`134.84 vs 104.09`）与 `API effort` 上输给 `BF16`——**保持 `kv_dtype = bf16` 默认**（`Affine4_g128` 仅留 `OMLX_M5_MUSE15_AFFINE4_KV=1` opt-in）。
+- **Stage 3 实测里程碑（`BF16 + DFlash2-MIVFP4`）**：`Pure AR 18.84 → 55.01 tok/s`、`W1 54.74 → 117.19`、`W2 T=0.6 33.00 → 92.45`、`W4 4K copy 73.93 → 230.32`、`Conc B=4 50.88 → 179.86 agg`、`Prefill 32K 235.7 → 2,453.5 tok/s`、`114.6K` 长文 `1,683.9 / 126.41 tok/s`（`RSS 17.67 GiB`）。
+- **Stage 4 实测里程碑（原生 `block_size=16` `Tree16 Option A + DraftAhead + twospan_softcap + o200k` 窄词表, 全核 `0 B` spill）**：
+  - `Pure AR` 无回归 `55.08 tok/s`（`gap=18.4 ms`）；`W1 117.19 → 170.13 (+45.2%)`、`W2 T=0.6 92.45 → 148.09 (+60.2%, Pareto 167.98)`、`W2 T=1.0 k=64 68.76 → 135.45 (+97.0%)`、`Short T=1.0 k=64 58.76 → 108.12 (+84.0%, A/B 119.75)`、`W3 110.22 → 119.12`、`W4 novel 69.08 → 82.47`、`Conc B=4 177.62 agg (5.77s)`、`65.6K` 长文 decode `75.47 → 116.41 tok/s (+54.2%, RSS 17.78 GiB)`、`sp_interval mean=24.89 ms`。
+  - **关键跨模型经验**：① `M=16 (19.80 ms)` 比 `M=8 (21.19 ms)` 快 `1.40 ms`（`M>=9` 激活 `bm16_bn32` + `swiglu64_bm16`），Dense `B=1` 严禁缩窄树/草稿宽度至 `<16`；② `Tree Option A` 与 `DraftAhead` 必须检查 `draft_width` 与 `max_depth` 硬编码（原 `8U/7U` 会腰斩 `b=16` 草稿）；③ 树校验 KV append 须拆分 `rope_pos` 与 `kv_pos`（`use_positions_buf & 2u`）；④ OpenAI 显式 `"seed"` 会强制 `use_verify_parity_t1()` 并悄悄关闭 `Option A` 与 `Tree16`；⑤ `DFlash2-MIVFP4`（`17.73 GiB`, `W1 161.39 / W2 T=0.6 167.98 / B=4 174.81`）全面优于 `Q8`（`18.94 GiB`, `140.09 / 133.68 / 163.56`）与 `BF16`（`21.18 GiB`, `136.29 / 127.39 / 167.01`）；⑥ 共享 `<|message|>` 通道的多模态/ATEM 模型须用双 token 状态机开思考，禁止将其放入 `think_token_ids`。
+- **Stage 5 实测里程碑（流式零泄露 + ATEM L2/L3 + `B=1..8` `M<=16` 单瓦锁）**：
+  - 流式 `" to=self<|message|>"` 彻底清除（`pending_initial_header` 状态机，`cargo test --lib 46/46`）；12 轮 ATEM 多轮工具流（含打乱 JSON key + 省略 `tool.name`）**`l2_delta=11/11, l3_turn_splice=11/11, prefix_cache_hits=11/11`（恢复 `37,730` tok），第 3–12 轮总耗时中位数 `487.8 ms`（`3.3×` 提速）**；`json_schema` `valid=True (958.2 ms)`。
+  - **并发 `M<=16` 悬崖定律**：`B=4` 锁定 **`K=3 (M=16)`** 达 **`241.19 agg tok/s`**（`host_gap 33.9 us, -59%`）vs `K=7 (M=32)` `190.41 agg`（`+26.7%`，因 `M=16->20` 触发 `bm16` 双瓦重读全模型权重 `+7.7 ms/轮`）；`B=1/2/4/8` 扩展 **`106.42 / 176.27 / 237.45 / 225.27 agg tok/s`**（`B=8` + `4 GiB` rolling cache 峰值 RSS **`18.46 GiB`**）；`W1` 复测 **`195.40 tok/s`**, `W2 T=0.6 164.75`, `W3 126.82`, `W4 copy 219.51`。
+- **Stage 5.5 专项对标与收口法则（`Muse-Glimmer-1.5-30B-MIVFP4e`，`0 B` spill、`SV=1 CLEAN`、`C++ 2/2`、`Rust 46/46`）**：
+  - **`with_page_pressure` 扩容/驱逐前必调 `flush_in_flight_commit()`**：否则可能触发 `"Metal async ICB batch contains empty or foreign profile"` 崩溃（根治 `W2 rep=0` 崩溃，终验 `6/6 OK`）。
+  - **低 KV 头（`kvh=2/4`）`hd=128` 禁止盲用 `DirectOut`，且 `split_target_tgs = gpu_cores * 12`（`960`）**：`DirectOut` 在 `T=1`（4 TG）、`M=16`（64 TG）和 `B=4`（16 TG）上饿死 80 核 Ultra（`T=1 -4.76 tok/s`, `M=16 +1.23 ms`, `B=4 short 24.49 vs 22.08 ms`）；改用细粒度 envelope `{512, 5120, 10240, 16384, 20480}` + `split_partial`（含 `eff_env >= 128U`）+ 多槽合并 `BF16 hd=128 GQA=16` packed 注意力核（`kv_append_batched_bf16` + `{split_partial,direct}_r16_batched_hd128`）后，`B=4` 3-Way 达 **`235.43 agg (2.78×)`**、`scale B=4/B=8` 达 **`259.21 / 292.41 agg (+9.2% / +29.8%)`**。
+  - **多拍 `>=75%`-cold `SymCold` 对齐**：128-tok 系统提示前缀命中会使 `matched_tokens_ == 0U` 失效；放宽至 `matched_tokens_ * 4 <= prompt_.size()` 并配有限 `cold_wave_hold_count_`（`<= min(7, tasks.size()-1)`）才真正对齐 `Conc B=4 (8K)`。
+  - **往 `DFlashForward` 加 `embed_norm` 前必查草稿 `layers.0.input_layernorm.weight` 尺度**：Muse 官方 `DFlash2` 的 `L0 input_layernorm` 为 `mean=+0.0292, rms=0.0446`（仅为 `L1..4` 的 `1/10`），说明其直接基于 raw 未归一化 `embed_tokens`（RMS `0.0625`）训练；强行补 `embed_norm` 导致 **11/12 负载暴跌 `-6.2%` 至 `-14.2%`**，已物理回滚。
+  - **单流与 `Tree16` 精准取舍（严守单变量 A/B）**：保留 `T=1` L2 常驻 `emit_fwht64_bf16`（4 项 AR 全升 `+0.21..+0.51 tok/s`，`Pure AR short 55.97`）、`h=6656` 寄存器缓存 `bfloat4` 草稿 `rmsnorm/conv_add_rmsnorm`（`dg 3.30–3.49 -> 3.12–3.16 ms`）、`PLD_CAP15`（避免 `M=24` 双瓦悬崖）、以及 `CALIB16 + PLD_ALT`（`s55_flags=0x5U`）；坚决淘汰并删除 `SANDWICH_REG`、`sk8_muse`、`LOOKUP_AGREE`（6/7 负载回退）与 `sk=4`。
+  - **终验核心里程碑（`bench_3way_showcase.py` vs Stage 5）**：`Pure AR 55.97 (+1.6%)`, `W1 155.36 (+15.1%, vg 20.27ms, dg 3.15ms)`, `W2 101.75 / think 140.84 (+18.5%, max_gap 28.04ms, 6/6 OK)`, **`W3 p50 459.87ms / tpot_p95 26.77ms (反超 Qwen3.8-27B Stage 9 462.82ms / 29.01ms!)`**, `W4 181.12 (+16.6%)`, `Conc B=4 235.43 (2.78×)`, **`Peak UMA 45.26 GiB (省 21.05 GiB vs 27B)`**；`stage1_bench` `W2 T=0.6/1.0 177.26/144.14`, `W3 136.98`, `W4 copy/novel 238.55/90.08`。剩余吞吐差距主要源于官方草稿 `AL` 天花板（`W1 3.597`, `W2 2.569`, `B=4 8K 1.793`）。
+- **Stage 5.6 并发极限压榨法则（`Muse-Glimmer-1.5-30B-MIVFP4e`，`0 B` spill、`SV=1 CLEAN`、`C++ 2/2`、`Rust 46/46`）**：
+  - **排查 `B>1` 链式 `pvg` 必先跑 `OMLX_M5_DISABLE_SPEC_CHAIN=1`**：`native_backend.cpp:18499` 用 `ema_draft_base_ms` 倒推拆分 `total_gpu_ms`，会把草稿 padding 膨胀伪装成 `pvg` 变慢。拆解后定位到 `DFlashForward::compile_packed_batch` 硬编码 `slot_stride=8U`（`B=4, K=3` 扩成 32 行并静默关闭 `multispan` 窄词表 + fused softcap）；缩为 `slot_stride=4U`（复用参数高 bit，0 新 PSO）直接砍掉 **`pdg -38%..-39%`（`-2.0..-2.4 ms/round`）**。
+  - **按层混合 KV（`39L SWA BF16 + 13L Global Affine4_g128`）三处必对齐**：① `execution_fields["kv_dtype"]` 区分 `"bf16_swa_affine4_global"` 防 NVMe 前缀跨模式串台；② `qwen_forward.cpp` 所有 `kv_page_bytes(...)`（含扩缩容、快照、恢复、`gather_kv_pages_layer_major_into`）必须改用 `layer_kv_format(layer_index)`（Global `10 vs 32 KiB/page`），否则异步落盘越界抛 `Metal buffer range is out of bounds`；③ 混合 KV 在 `8K_T06` 净降 `v_slot 6.91 → 6.58 ms (-1.32 ms/round)`、`agg 320.0 → 347.3`、`B=4` UMA `-0.72 GiB`，但在低熵 `T=0` `W4 4K` 存在 `-35.95 tok/s`（`160.87 → 124.92`）权衡（`W4 16K` 持平 `150.47 vs 149.29`）。
+  - **`M=16` 单瓦内 `B=4 × 4-node` 无损 `1-2-1` 并发微树**：保持 `total_m=16` 零额外草稿/权重读取，高熵（`T>=0.4 && q0<0.72 && rem>=0.05`）动态切 `1-2-1` 无放回抽取 `c1 ~ q(·|≠c0)`，精确两步残差拒绝 + 4-bit `anc_mask` + 强制分离 `attention_positions`（RoPE）与 `active_kv_positions`（KV）+ 非连续路径 `[0,2]/[0,1,3]` 压缩 KV 与 `feature_history`；**踩坑**：`Encoder::dynamic` 会对全零相同的 per-slot 结构体去重，必须传唯一初值（如 `.base_pos = uint32_t(b)`），否则 `slot 0..2` RoPE 被 `slot 3` 覆盖。真实散文 `short_T06` `AL 1.520 → 1.640/1.698`、`agg 243.4 → 269.6/271.3 (+11.5%)`、`short_T0` 零回退。
+  - **并发终验里程碑（vs Stage 5.5）**：**`Conc B=4 (8K, T=0.6)` `235.43 → 267.52 agg (+13.6%, per 69.10)`**、**`Conc B=1` `100.96 → 123.93 (+22.8%)`**、**`scale B=8` `292.41 → 330.69 agg (+13.1%, RSS 18.32 GiB)`**、`W1 157.06 (med 157.05)`、`W2 102.63`、`W3 11/11 (hit 90.9%)`、`tool_nonstream 3/3`。另注意并发客户端给每槽传不同 `seed` 会导致 `B=4` 串行退化为 `B=1`。

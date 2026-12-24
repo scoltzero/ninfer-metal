@@ -58,6 +58,7 @@ struct ChatTemplateMetadata {
   bool think_in_prefill = false;
   bool uses_qwen_xml_tools = false;
   bool uses_deepseek_v41_dsml = false;
+  bool uses_muse_channel_atem = false;
   bool preserves_mid_conversation_system = false;
   bool supports_tools = false;
   bool uses_native_reasoning_content = false;

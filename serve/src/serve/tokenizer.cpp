@@ -51,6 +51,10 @@ constexpr std::string_view kLetterDigit3Pattern =
 constexpr std::string_view kLetterDigit1Pattern =
     R"ld1((?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\r\n\p{L}\p{N}]?\p{L}+|\p{N}| ?[^\s\p{L}\p{N}]+[\r\n]*|\s*[\r\n]+|\s+(?!\S)|\s+)ld1";
 
+// [MODEL:Muse-Glimmer-1.5-30B] o200k-style split regex used by Muse-Glimmer-1.5-30B.
+constexpr std::string_view kMuseGlimmerSplitPattern =
+    R"muse([^\r\n\p{L}\p{N}]?[\p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{M}]*[\p{Ll}\p{Lm}\p{Lo}\p{M}]+(?i:'s|'t|'re|'ve|'m|'ll|'d)?|[^\r\n\p{L}\p{N}]?[\p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{M}]+[\p{Ll}\p{Lm}\p{Lo}\p{M}]*(?i:'s|'t|'re|'ve|'m|'ll|'d)?|\p{N}{1,3}| ?[^\s\p{L}\p{N}]+[\r\n/]*|\s*[\r\n]+|\s+(?!\S)|\s+)muse";
+
 constexpr std::string_view kDeepSeekDigit3Pattern = R"(\p{N}{1,3})";
 
 constexpr std::string_view kDeepSeekCjkPattern =
@@ -119,6 +123,8 @@ BpePipeline parse_pipeline(const Json &root, const Json &model) {
         pipeline.split = BpeSplit::LetterDigit3;
       } else if (pattern == kLetterDigit1Pattern) {
         pipeline.split = BpeSplit::LetterDigit1;
+      } else if (pattern == kMuseGlimmerSplitPattern) {
+        pipeline.split = BpeSplit::MuseGlimmer;
       } else {
         require(false, "pre_tokenizer.Split.pattern");
       }
@@ -138,7 +144,11 @@ BpePipeline parse_pipeline(const Json &root, const Json &model) {
   require(root.contains("decoder") && type(root["decoder"], "ByteLevel"),
           "decoder");
   if (root.contains("post_processor") && !root["post_processor"].is_null()) {
-    require(type(root["post_processor"], "ByteLevel"), "post_processor");
+    // [MODEL:Muse-Glimmer-1.5-30B] Accept TemplateProcessing without auto-prepending BOS
+    // in encode(); chat_template.jinja emits bos_token and c_bridge encodes raw tags/stops.
+    require(type(root["post_processor"], "ByteLevel") ||
+                type(root["post_processor"], "TemplateProcessing"),
+            "post_processor");
   }
   if (model.contains("dropout") && !model["dropout"].is_null()) {
     require(model["dropout"].is_number() && model["dropout"] == 0,
@@ -887,6 +897,188 @@ std::size_t deepseek_v3_word_end(std::string_view text, std::size_t begin) {
   return begin + pos;
 }
 
+bool is_muse_u(std::int32_t codepoint) noexcept {
+  return (uni::is_letter(codepoint) && !uni::is_lower_letter(codepoint)) ||
+         uni::is_mark(codepoint);
+}
+
+bool is_muse_l(std::int32_t codepoint) noexcept {
+  return (uni::is_letter(codepoint) &&
+          !uni::is_upper_or_title_letter(codepoint)) ||
+         uni::is_mark(codepoint);
+}
+
+bool is_muse_sym(std::int32_t codepoint) noexcept {
+  return !uni::is_whitespace(codepoint) && !uni::is_letter(codepoint) &&
+         !uni::is_number(codepoint);
+}
+
+std::size_t consume_optional_contraction(std::string_view text,
+                                         std::size_t pos) {
+  if (pos >= text.size()) {
+    return pos;
+  }
+  const uni::CodepointSpan first = input_codepoint_at(text, pos);
+  if (first.value != '\'') {
+    return pos;
+  }
+  const std::size_t after_first = pos + first.length;
+  // Unicode case-insensitive 's also matches LONG S (U+017F).
+  if (text.substr(after_first).starts_with("\xC5\xBF")) {
+    return after_first + 2;
+  }
+  constexpr std::string_view suffixes[] = {"s", "t", "re", "ve", "m", "ll", "d"};
+  for (std::string_view suffix : suffixes) {
+    if (ascii_ci_matches(text, after_first, suffix)) {
+      return after_first + suffix.size();
+    }
+  }
+  return pos;
+}
+
+std::size_t muse_match_u_star_l_plus(std::string_view text, std::size_t start) {
+  std::size_t end = start;
+  std::size_t last_l_end = std::string_view::npos;
+  while (end < text.size()) {
+    const uni::CodepointSpan value = input_codepoint_at(text, end);
+    if (!is_muse_u(value.value)) {
+      break;
+    }
+    end += value.length;
+    if (is_muse_l(value.value)) {
+      last_l_end = end;
+    }
+  }
+  if (end < text.size() && is_muse_l(input_codepoint_at(text, end).value)) {
+    while (end < text.size()) {
+      const uni::CodepointSpan value = input_codepoint_at(text, end);
+      if (!is_muse_l(value.value)) {
+        break;
+      }
+      end += value.length;
+    }
+    return end;
+  }
+  return last_l_end;
+}
+
+std::size_t muse_match_u_plus_l_star(std::string_view text, std::size_t start) {
+  if (start >= text.size()) {
+    return std::string_view::npos;
+  }
+  const uni::CodepointSpan first = input_codepoint_at(text, start);
+  if (!is_muse_u(first.value)) {
+    return std::string_view::npos;
+  }
+  std::size_t end = start + first.length;
+  while (end < text.size()) {
+    const uni::CodepointSpan value = input_codepoint_at(text, end);
+    if (!is_muse_u(value.value)) {
+      break;
+    }
+    end += value.length;
+  }
+  while (end < text.size()) {
+    const uni::CodepointSpan value = input_codepoint_at(text, end);
+    if (!is_muse_l(value.value)) {
+      break;
+    }
+    end += value.length;
+  }
+  return end;
+}
+
+// [MODEL:Muse-Glimmer-1.5-30B] Implements kMuseGlimmerSplitPattern exactly.
+std::size_t muse_glimmer_word_end(std::string_view text, std::size_t begin) {
+  const uni::CodepointSpan first = input_codepoint_at(text, begin);
+  const std::size_t after_first = begin + first.length;
+  const std::int32_t cp = first.value;
+  const bool has_next = after_first < text.size();
+  const std::int32_t next =
+      has_next ? input_codepoint_at(text, after_first).value : 0;
+
+  if (is_non_newline_non_letter_non_number(cp)) {
+    if (const std::size_t m = muse_match_u_star_l_plus(text, after_first);
+        m != std::string_view::npos) {
+      return consume_optional_contraction(text, m);
+    }
+  }
+  if (const std::size_t m = muse_match_u_star_l_plus(text, begin);
+      m != std::string_view::npos) {
+    return consume_optional_contraction(text, m);
+  }
+
+  if (is_non_newline_non_letter_non_number(cp)) {
+    if (const std::size_t m = muse_match_u_plus_l_star(text, after_first);
+        m != std::string_view::npos) {
+      return consume_optional_contraction(text, m);
+    }
+  }
+  if (const std::size_t m = muse_match_u_plus_l_star(text, begin);
+      m != std::string_view::npos) {
+    return consume_optional_contraction(text, m);
+  }
+
+  if (uni::is_number(cp)) {
+    std::size_t end = after_first;
+    for (int count = 1; count < 3 && end < text.size(); ++count) {
+      const auto value = input_codepoint_at(text, end);
+      if (!uni::is_number(value.value)) {
+        break;
+      }
+      end += value.length;
+    }
+    return end;
+  }
+
+  if ((cp == ' ' && has_next && is_muse_sym(next)) || is_muse_sym(cp)) {
+    std::size_t end = (cp == ' ') ? after_first : begin;
+    while (end < text.size()) {
+      const uni::CodepointSpan value = input_codepoint_at(text, end);
+      if (!is_muse_sym(value.value)) {
+        break;
+      }
+      end += value.length;
+    }
+    while (end < text.size()) {
+      const uni::CodepointSpan value = input_codepoint_at(text, end);
+      if (!is_newline(value.value) && value.value != '/') {
+        break;
+      }
+      end += value.length;
+    }
+    return end;
+  }
+
+  if (uni::is_whitespace(cp)) {
+    std::size_t end = begin;
+    std::size_t last_begin = begin;
+    std::size_t last_newline_end = std::string_view::npos;
+    std::size_t count = 0;
+    while (end < text.size()) {
+      const uni::CodepointSpan value = input_codepoint_at(text, end);
+      if (!uni::is_whitespace(value.value)) {
+        break;
+      }
+      last_begin = end;
+      end += value.length;
+      ++count;
+      if (is_newline(value.value)) {
+        last_newline_end = end;
+      }
+    }
+    if (last_newline_end != std::string_view::npos) {
+      return last_newline_end;
+    }
+    if (end == text.size()) {
+      return end;
+    }
+    return count >= 2 ? last_begin : end;
+  }
+
+  return after_first;
+}
+
 std::size_t dispatch_word_end(BpeSplit split, std::string_view text,
                               std::size_t begin) {
   switch (split) {
@@ -898,6 +1090,8 @@ std::size_t dispatch_word_end(BpeSplit split, std::string_view text,
     return word_end<BpeSplit::LetterDigit1>(text, begin);
   case BpeSplit::DeepSeekV3:
     return deepseek_v3_word_end(text, begin);
+  case BpeSplit::MuseGlimmer:
+    return muse_glimmer_word_end(text, begin);
   }
   return word_end<BpeSplit::LetterMarkDigit1>(text, begin);
 }
@@ -998,8 +1192,9 @@ constexpr std::size_t kBpeSegmentCacheMaxBytes = 32U * 1024U * 1024U;
   if (is_ascii_alnum(prev) && next == ' ') {
     return true;
   }
-  // Rule 2: Newline before non-whitespace ASCII printable.
-  if (prev == '\n' && next >= 0x21U && next <= 0x7EU) {
+  // Rule 2: Newline before non-whitespace ASCII printable (excluding '/' so
+  // Muse-Glimmer Branch 4's [\r\n/]* cannot split across a segment cut).
+  if (prev == '\n' && next >= 0x21U && next <= 0x7EU && next != '/') {
     return true;
   }
   // Rule 3: Newline before valid non-ASCII UTF-8 letter starter (non-mark).

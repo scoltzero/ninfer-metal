@@ -996,3 +996,497 @@ impl ToolParser for MivQwenToolParser {
         self.pending.clear();
     }
 }
+
+// [MODEL:Muse-Glimmer-1.5-30B] Channelized reasoning parser:
+// `<|start|>assistant to=self<|message|>...<|eom|>` -> reasoning_text
+// `to=user` / `to=commentary` / `to=<tool>` -> normal_text (preserving ATEM XML)
+// Safeguard: unclosed `to=self` immediately closes on `<|start|>assistant` or
+// `<atem:function_calls>` so tool calls are never swallowed.
+const MUSE_START_ASST: &str = "<|start|>assistant";
+const MUSE_MESSAGE: &str = "<|message|>";
+const MUSE_EOM: &str = "<|eom|>";
+const MUSE_EOT: &str = "<|eot|>";
+const MUSE_ATEM_OPEN: &str = "<atem:function_calls>";
+const MUSE_ATEM_CLOSE: &str = "</atem:function_calls>";
+const MUSE_INVOKE_OPEN: &str = "<atem:invoke ";
+const MUSE_INVOKE_CLOSE: &str = "</atem:invoke>";
+const MUSE_PARAM_OPEN: &str = "<atem:parameter ";
+const MUSE_PARAM_CLOSE: &str = "</atem:parameter>";
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum MuseReasonState {
+    NeedHeader,
+    InSelf,
+    InNormal,
+}
+
+pub(crate) struct MivMuseReasoningParser {
+    state: MuseReasonState,
+    buf: String,
+    saw_any_header: bool,
+    pending_initial_header: bool,
+}
+
+impl MivMuseReasoningParser {
+    pub(crate) fn new() -> Self {
+        Self {
+            state: MuseReasonState::NeedHeader,
+            buf: String::new(),
+            saw_any_header: false,
+            pending_initial_header: false,
+        }
+    }
+
+    fn earliest_marker<'a>(s: &str, markers: &[&'a str]) -> Option<(usize, &'a str)> {
+        let mut best: Option<(usize, &'a str)> = None;
+        for &m in markers {
+            if let Some(pos) = s.find(m) {
+                if best.is_none_or(|(bp, _)| pos < bp) {
+                    best = Some((pos, m));
+                }
+            }
+        }
+        best
+    }
+}
+
+impl ReasoningParser for MivMuseReasoningParser {
+    fn detect_and_parse_reasoning(&mut self, text: &str) -> Result<ReasonResult, ParseError> {
+        self.reset();
+        let mut r = self.parse_reasoning_streaming_incremental(text)?;
+        let f = self.flush()?;
+        r.normal_text.push_str(&f.normal_text);
+        r.reasoning_text.push_str(&f.reasoning_text);
+        Ok(r)
+    }
+
+    fn parse_reasoning_streaming_incremental(&mut self, text: &str) -> Result<ReasonResult, ParseError> {
+        self.buf.push_str(text);
+        let mut normal_out = String::new();
+        let mut reasoning_out = String::new();
+
+        loop {
+            match self.state {
+                MuseReasonState::NeedHeader => {
+                    let trimmed_len = self.buf.trim_start_matches([' ', '\t', '\r', '\n']).len();
+                    let drop_ws = self.buf.len() - trimmed_len;
+                    if drop_ws > 0 {
+                        self.buf.drain(..drop_ws);
+                    }
+                    if self.buf.is_empty() {
+                        break;
+                    }
+                    if let Some(rest) = self.buf.strip_prefix(MUSE_EOM) {
+                        let n = self.buf.len() - rest.len();
+                        self.buf.drain(..n);
+                        continue;
+                    }
+                    if let Some(rest) = self.buf.strip_prefix(MUSE_EOT) {
+                        let n = self.buf.len() - rest.len();
+                        self.buf.drain(..n);
+                        continue;
+                    }
+                    if let Some(after_start) = self.buf.strip_prefix(MUSE_START_ASST) {
+                        if after_start.is_empty() {
+                            break;
+                        }
+                        if let Some(msg_pos) = after_start.find(MUSE_MESSAGE) {
+                            let header = after_start[..msg_pos].trim();
+                            let is_self = header.strip_prefix("to=").unwrap_or(header).trim() == "self";
+                            let consume = MUSE_START_ASST.len() + msg_pos + MUSE_MESSAGE.len();
+                            self.buf.drain(..consume);
+                            self.saw_any_header = true;
+                            self.pending_initial_header = false;
+                            self.state = if is_self {
+                                MuseReasonState::InSelf
+                            } else {
+                                MuseReasonState::InNormal
+                            };
+                            continue;
+                        }
+                        if after_start.len() > 256 {
+                            let piece = std::mem::take(&mut self.buf);
+                            let to_reasoning = self.pending_initial_header;
+                            self.pending_initial_header = false;
+                            if to_reasoning {
+                                reasoning_out.push_str(&piece);
+                                self.state = MuseReasonState::InSelf;
+                            } else {
+                                normal_out.push_str(&piece);
+                                self.state = MuseReasonState::InNormal;
+                            }
+                        }
+                        break;
+                    }
+                    if let Some(after_to) = self.buf.strip_prefix("to=") {
+                        if let Some(msg_pos) = after_to.find(MUSE_MESSAGE) {
+                            let is_self = after_to[..msg_pos].trim() == "self";
+                            let consume = 3 + msg_pos + MUSE_MESSAGE.len();
+                            self.buf.drain(..consume);
+                            self.saw_any_header = true;
+                            self.pending_initial_header = false;
+                            self.state = if is_self {
+                                MuseReasonState::InSelf
+                            } else {
+                                MuseReasonState::InNormal
+                            };
+                            continue;
+                        }
+                        if after_to.len() > 128 {
+                            let piece = std::mem::take(&mut self.buf);
+                            let to_reasoning = self.pending_initial_header;
+                            self.pending_initial_header = false;
+                            if to_reasoning {
+                                reasoning_out.push_str(&piece);
+                                self.state = MuseReasonState::InSelf;
+                            } else {
+                                normal_out.push_str(&piece);
+                                self.state = MuseReasonState::InNormal;
+                            }
+                        }
+                        break;
+                    }
+                    let candidates = [MUSE_START_ASST, "to=", MUSE_EOM, MUSE_EOT];
+                    let is_prefix = candidates.iter().any(|c| c.starts_with(&self.buf));
+                    if is_prefix {
+                        break;
+                    }
+                    // Leading text before any header: if mark_reasoning_started()
+                    // armed the initial header check without seeing `to=...<|message|>`,
+                    // route body text to reasoning; otherwise pass through as normal text.
+                    if self.pending_initial_header {
+                        self.pending_initial_header = false;
+                        self.state = MuseReasonState::InSelf;
+                    } else {
+                        self.state = MuseReasonState::InNormal;
+                    }
+                }
+                MuseReasonState::InSelf => {
+                    let markers = [MUSE_EOM, MUSE_EOT, MUSE_START_ASST, MUSE_ATEM_OPEN];
+                    if let Some((pos, m)) = Self::earliest_marker(&self.buf, &markers) {
+                        if pos > 0 {
+                            reasoning_out.push_str(&self.buf[..pos]);
+                        }
+                        if m == MUSE_EOM || m == MUSE_EOT {
+                            self.buf.drain(..pos + m.len());
+                            self.state = MuseReasonState::NeedHeader;
+                        } else if m == MUSE_START_ASST {
+                            // Unclosed to=self safeguard: new assistant channel starts immediately.
+                            self.buf.drain(..pos);
+                            self.state = MuseReasonState::NeedHeader;
+                        } else {
+                            // Unclosed to=self safeguard: bare ATEM tool XML starts immediately.
+                            self.buf.drain(..pos);
+                            self.state = MuseReasonState::InNormal;
+                        }
+                        continue;
+                    }
+                    let hold = trailing_any_prefix_len(&self.buf, &markers);
+                    let emit = self.buf.len() - hold;
+                    if emit > 0 {
+                        reasoning_out.push_str(&self.buf[..emit]);
+                        self.buf.drain(..emit);
+                    }
+                    break;
+                }
+                MuseReasonState::InNormal => {
+                    let markers = [MUSE_EOM, MUSE_EOT, MUSE_START_ASST];
+                    if let Some((pos, m)) = Self::earliest_marker(&self.buf, &markers) {
+                        if pos > 0 {
+                            normal_out.push_str(&self.buf[..pos]);
+                        }
+                        if m == MUSE_EOM || m == MUSE_EOT {
+                            self.buf.drain(..pos + m.len());
+                            self.state = MuseReasonState::NeedHeader;
+                        } else {
+                            self.buf.drain(..pos);
+                            self.state = MuseReasonState::NeedHeader;
+                        }
+                        continue;
+                    }
+                    let hold = trailing_any_prefix_len(&self.buf, &markers);
+                    let emit = self.buf.len() - hold;
+                    if emit > 0 {
+                        normal_out.push_str(&self.buf[..emit]);
+                        self.buf.drain(..emit);
+                    }
+                    break;
+                }
+            }
+        }
+
+        Ok(ReasonResult::new(normal_out, reasoning_out))
+    }
+
+    fn flush(&mut self) -> Result<ReasonResult, ParseError> {
+        let rest = std::mem::take(&mut self.buf);
+        let st = self.state;
+        let pending_init = std::mem::take(&mut self.pending_initial_header);
+        self.state = MuseReasonState::NeedHeader;
+        if rest.is_empty() {
+            return Ok(ReasonResult::normal(String::new()));
+        }
+        match st {
+            MuseReasonState::InSelf => Ok(ReasonResult::reasoning(rest)),
+            MuseReasonState::NeedHeader if pending_init => Ok(ReasonResult::reasoning(rest)),
+            MuseReasonState::InNormal | MuseReasonState::NeedHeader => {
+                if !self.saw_any_header {
+                    Ok(ReasonResult::normal(rest))
+                } else {
+                    Ok(ReasonResult::normal(rest))
+                }
+            }
+        }
+    }
+
+    fn reset(&mut self) {
+        *self = Self::new();
+    }
+
+    fn model_type(&self) -> &str {
+        "muse"
+    }
+
+    fn is_in_reasoning(&self) -> bool {
+        self.state == MuseReasonState::InSelf
+    }
+
+    fn mark_reasoning_started(&mut self) {
+        // Muse prompts end with `<|start|>assistant` (without `to=self<|message|>`),
+        // so stay in NeedHeader to strip the model's emitted channel header before
+        // routing content to reasoning/normal.
+        self.state = MuseReasonState::NeedHeader;
+        self.pending_initial_header = true;
+        self.saw_any_header = true;
+    }
+
+    fn mark_think_start_stripped(&mut self) {}
+}
+
+fn xml_unescape_muse(s: &str) -> String {
+    s.replace("&lt;", "<")
+        .replace("&gt;", ">")
+        .replace("&quot;", "\"")
+        .replace("&#39;", "'")
+        .replace("&amp;", "&")
+}
+
+fn extract_xml_attr(tag_head: &str, attr: &str) -> Option<String> {
+    let needle = format!("{attr}=\"");
+    let start = tag_head.find(&needle)? + needle.len();
+    let end = tag_head[start..].find('"')?;
+    Some(xml_unescape_muse(&tag_head[start..start + end]))
+}
+
+fn muse_param_schema_type(tools: &[Tool], tool_name: &str, param_name: &str) -> Option<String> {
+    let tool = tools.iter().find(|t| t.function.name == tool_name)?;
+    let prop = tool.function.parameters.get("properties")?.get(param_name)?;
+    if let Some(t) = prop.get("type").and_then(Value::as_str) {
+        return Some(t.to_string());
+    }
+    if let Some(arr) = prop.get("type").and_then(Value::as_array) {
+        for item in arr {
+            if let Some(s) = item.as_str() {
+                if s != "null" {
+                    return Some(s.to_string());
+                }
+            }
+        }
+    }
+    None
+}
+
+fn coerce_muse_param_value(raw: &str, schema_type: Option<&str>) -> Value {
+    let unesc = xml_unescape_muse(raw);
+    match schema_type {
+        Some("string") => Value::String(unesc),
+        Some("integer") | Some("number") | Some("boolean") | Some("object") | Some("array")
+        | Some("null") => serde_json::from_str::<Value>(unesc.trim()).unwrap_or(Value::String(unesc)),
+        _ => {
+            let t = unesc.trim();
+            if t == "true" || t == "false" || t == "null" || t.starts_with('{') || t.starts_with('[')
+            {
+                serde_json::from_str::<Value>(t).unwrap_or(Value::String(unesc))
+            } else {
+                Value::String(unesc)
+            }
+        }
+    }
+}
+
+fn parse_atem_block(block: &str, tools: &[Tool]) -> Vec<ToolCall> {
+    let mut calls = Vec::new();
+    let mut cursor = 0usize;
+    while let Some(rel_inv) = block[cursor..].find(MUSE_INVOKE_OPEN) {
+        let inv_start = cursor + rel_inv + MUSE_INVOKE_OPEN.len();
+        let Some(tag_end_rel) = block[inv_start..].find('>') else {
+            break;
+        };
+        let tag_head = &block[inv_start..inv_start + tag_end_rel];
+        let body_start = inv_start + tag_end_rel + 1;
+        let Some(inv_close_rel) = block[body_start..].find(MUSE_INVOKE_CLOSE) else {
+            break;
+        };
+        let body = &block[body_start..body_start + inv_close_rel];
+        cursor = body_start + inv_close_rel + MUSE_INVOKE_CLOSE.len();
+
+        let Some(raw_name) = extract_xml_attr(tag_head, "name") else {
+            continue;
+        };
+        let name = helpers::resolve_declared_tool_name(tools, &raw_name).unwrap_or(raw_name);
+        let mut args = serde_json::Map::new();
+        let mut pcur = 0usize;
+        while let Some(rel_p) = body[pcur..].find(MUSE_PARAM_OPEN) {
+            let p_start = pcur + rel_p + MUSE_PARAM_OPEN.len();
+            let Some(p_tag_end) = body[p_start..].find('>') else {
+                break;
+            };
+            let p_head = &body[p_start..p_start + p_tag_end];
+            let p_body_start = p_start + p_tag_end + 1;
+            let Some(p_close_rel) = body[p_body_start..].find(MUSE_PARAM_CLOSE) else {
+                break;
+            };
+            let p_val = &body[p_body_start..p_body_start + p_close_rel];
+            pcur = p_body_start + p_close_rel + MUSE_PARAM_CLOSE.len();
+            if let Some(p_name) = extract_xml_attr(p_head, "name") {
+                let stype = muse_param_schema_type(tools, &name, &p_name);
+                args.insert(p_name, coerce_muse_param_value(p_val, stype.as_deref()));
+            }
+        }
+        if let Ok(arguments) = serde_json::to_string(&Value::Object(args)) {
+            calls.push(ToolCall {
+                function: FunctionCall { name, arguments },
+            });
+        }
+    }
+    calls
+}
+
+#[derive(Default)]
+pub(crate) struct MivMuseToolParser {
+    buffer: String,
+    in_call: bool,
+    next_tool_index: usize,
+}
+
+impl MivMuseToolParser {
+    pub(crate) fn new() -> Self {
+        Self::default()
+    }
+}
+
+#[tonic::async_trait]
+impl ToolParser for MivMuseToolParser {
+    async fn parse_complete(&self, output: &str) -> ParserResult<(String, Vec<ToolCall>)> {
+        self.parse_complete_with_tools(output, &[]).await
+    }
+
+    async fn parse_complete_with_tools(
+        &self,
+        output: &str,
+        tools: &[Tool],
+    ) -> ParserResult<(String, Vec<ToolCall>)> {
+        let Some(first_idx) = output.find(MUSE_ATEM_OPEN) else {
+            return Ok((output.to_string(), vec![]));
+        };
+        let mut normal_text = output[..first_idx].to_string();
+        let mut calls = Vec::new();
+        let mut cursor = first_idx;
+        while let Some(rel_start) = output[cursor..].find(MUSE_ATEM_OPEN) {
+            if cursor > first_idx && rel_start > 0 {
+                let between = &output[cursor..cursor + rel_start];
+                if !between.trim().is_empty() {
+                    normal_text.push_str(between);
+                }
+            }
+            let body_start = cursor + rel_start + MUSE_ATEM_OPEN.len();
+            let Some(rel_end) = output[body_start..].find(MUSE_ATEM_CLOSE) else {
+                break;
+            };
+            calls.extend(parse_atem_block(&output[body_start..body_start + rel_end], tools));
+            cursor = body_start + rel_end + MUSE_ATEM_CLOSE.len();
+        }
+        if calls.is_empty() {
+            return Ok((output.to_string(), vec![]));
+        }
+        Ok((normal_text, calls))
+    }
+
+    async fn parse_incremental(
+        &mut self,
+        chunk: &str,
+        tools: &[Tool],
+    ) -> ParserResult<StreamingParseResult> {
+        self.buffer.push_str(chunk);
+        let mut normal_text = String::new();
+        let mut items = Vec::new();
+        loop {
+            if !self.in_call {
+                if let Some(pos) = self.buffer.find(MUSE_ATEM_OPEN) {
+                    if pos > 0 {
+                        normal_text.push_str(&self.buffer[..pos]);
+                    }
+                    self.buffer.drain(..pos + MUSE_ATEM_OPEN.len());
+                    self.in_call = true;
+                } else {
+                    let hold = trailing_any_prefix_len(&self.buffer, &[MUSE_ATEM_OPEN]);
+                    let emit = self.buffer.len() - hold;
+                    if emit > 0 {
+                        normal_text.push_str(&self.buffer[..emit]);
+                        self.buffer.drain(..emit);
+                    }
+                    break;
+                }
+            }
+            if self.in_call {
+                let Some(end_pos) = self.buffer.find(MUSE_ATEM_CLOSE) else {
+                    break;
+                };
+                let block = self.buffer[..end_pos].to_string();
+                self.buffer.drain(..end_pos + MUSE_ATEM_CLOSE.len());
+                self.in_call = false;
+                for tc in parse_atem_block(&block, tools) {
+                    let idx = self.next_tool_index;
+                    self.next_tool_index += 1;
+                    items.push(ToolCallItem {
+                        tool_index: idx,
+                        name: Some(tc.function.name),
+                        parameters: String::new(),
+                    });
+                    items.push(ToolCallItem {
+                        tool_index: idx,
+                        name: None,
+                        parameters: tc.function.arguments,
+                    });
+                }
+            }
+        }
+        Ok(StreamingParseResult {
+            normal_text,
+            calls: items,
+        })
+    }
+
+    fn has_tool_markers(&self, text: &str) -> bool {
+        text.contains(MUSE_ATEM_OPEN)
+    }
+
+    fn get_unstreamed_tool_args(&self) -> Option<Vec<ToolCallItem>> {
+        None
+    }
+
+    fn take_unstreamed_normal_text(&mut self) -> String {
+        let rem = std::mem::take(&mut self.buffer);
+        if !self.in_call {
+            rem
+        } else {
+            String::new()
+        }
+    }
+
+    fn reset(&mut self) {
+        self.buffer.clear();
+        self.in_call = false;
+        self.next_tool_index = 0;
+    }
+}

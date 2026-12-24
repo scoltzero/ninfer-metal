@@ -1498,6 +1498,48 @@ kernel void omlx_m5_forward_bf16_expert_linear(
   }
 }
 
+// [MODEL:Muse-Glimmer-1.5-30B] Final logit multiplier + tanh softcapping:
+// logits = softcap * tanh((logits * output_multiplier) / softcap).
+struct LogitSoftcapParams {
+  uint vocab_size;
+  uint rows;
+  float output_multiplier;
+  float softcap;
+};
+
+[[max_total_threads_per_threadgroup(256)]]
+kernel void omlx_m5_logit_scale_softcap_inplace(
+    device bfloat *logits [[buffer(0)]],
+    constant LogitSoftcapParams &params [[buffer(1)]],
+    uint2 gid [[thread_position_in_grid]]) {
+  if (gid.y >= params.rows) {
+    return;
+  }
+  if ((params.vocab_size & 3u) == 0u) {
+    const uint v4 = params.vocab_size >> 2u;
+    if (gid.x >= v4) {
+      return;
+    }
+    device bfloat4 *row = reinterpret_cast<device bfloat4 *>(
+        logits + ulong(gid.y) * params.vocab_size);
+    float4 x = float4(row[gid.x]) * params.output_multiplier;
+    if (params.softcap > 0.0f) {
+      x = params.softcap * precise::tanh(x / params.softcap);
+    }
+    row[gid.x] = bfloat4(x);
+    return;
+  }
+  if (gid.x >= params.vocab_size) {
+    return;
+  }
+  const ulong idx = ulong(gid.y) * params.vocab_size + gid.x;
+  float x = float(logits[idx]) * params.output_multiplier;
+  if (params.softcap > 0.0f) {
+    x = params.softcap * precise::tanh(x / params.softcap);
+  }
+  logits[idx] = bfloat(x);
+}
+
 #include "qwen4_hc_ple.metal"
 #include "qwen4_hc_projection.metal"
 #include "qwen4_hc_projection_h2048.metal"

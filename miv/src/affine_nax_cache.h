@@ -1298,6 +1298,12 @@ inline bool affine_nax_q27b_s9_draft16_enabled() noexcept {
   return !(dis != nullptr && std::string_view(dis) == "1");
 }
 
+// [MODEL:Muse-Glimmer-1.5-30B] Stage 2 rollback toggle for generalized MIVFP4 _v2 NAX kernels.
+[[nodiscard]] inline bool affine_nax_muse15_s2_mlp_v2_disabled() noexcept {
+  const char *dis = std::getenv("OMLX_M5_DISABLE_MUSE15_S2_MLP_V2");
+  return dis != nullptr && std::string_view(dis) == "1";
+}
+
 inline U32 affine_nax_q4_zram_n32_sk(const TiledAffineWeight &tw, U32 bm = 8u) {
   if (bm == 16u && tw.n >= 65536u && affine_nax_q27b_s9_draft16_enabled()) {
     return 2u;
@@ -1760,6 +1766,91 @@ inline bool linear_affine_nax_twospan(Encoder &e, const TiledAffineWeight &tw,
   return false;
 }
 
+// [MODEL:Muse-Glimmer-1.5-30B] Fused Q4 ZRAM N32 twospan lm_head + softcap.
+inline bool linear_affine_nax_twospan_softcap(
+    Encoder &e, const TiledAffineWeight &tw, Ref x, Ref y, U32 prefix_n,
+    U32 tail_start, U32 tail_n, float output_multiplier, float softcap,
+    std::optional<U32> explicit_t = {}) {
+  const U32 t = explicit_t.value_or(e.profile.capacity);
+  const U32 sel_t = nax_effective_select_t(e, explicit_t);
+  if (tw.bits != 4u || tw.bn != 32u || tw.group_size != 64u ||
+      (tw.sb_tiled.buffer == nullptr && tw.sb.buffer == nullptr) ||
+      tw.k < 64u || (tw.k % 64u) != 0u || (prefix_n % 32u) != 0u ||
+      (tail_start % 32u) != 0u || (tail_n % 32u) != 0u ||
+      prefix_n > tail_start || U64(tail_start) + U64(tail_n) > tw.n ||
+      sel_t < 2u || t < 2u ||
+      !affine_nax_q4_zram_n32_eligible(e, tw, sel_t, t)) {
+    return false;
+  }
+  const U32 active_n = prefix_n + tail_n;
+  if (active_n == 0u) {
+    return false;
+  }
+  const U32 mp = affine_nax_mp(t);
+  const U32 bm = (sel_t <= 8u) ? 8u : 16u;
+  const U32 sk = affine_nax_q4_zram_n32_sk(tw, bm);
+  const std::string fn = "omlx_m5_affine_nax_q4_zram_bm" +
+                         std::to_string(bm) + "_n32_sk" +
+                         std::to_string(sk) + "_twospan_softcap";
+  const bool use_sb_tiled = (tw.sb_tiled.buffer != nullptr);
+  const Ref sb_ref = use_sb_tiled ? tw.sb_tiled : tw.sb;
+  const U32 sb_stride_n = use_sb_tiled ? 0u : tw.padded_n;
+  const std::optional<U32> tokens_patch =
+      explicit_t.has_value() ? std::nullopt : std::optional<U32>(3u);
+  const U32 x_tiles = active_n / 32u;
+  const MetalDispatchSize grid{.width = U64(x_tiles) * 32u * sk,
+                               .height = (t + bm - 1u) / bm};
+  const MetalDispatchSize threads{.width = 32u * sk};
+  e.profile.numeric_contract_id = "linear_row_exact_portable_v1";
+  auto &d = e.emit("affine_nax", fn, grid, threads,
+                   {x, tw.codes, sb_ref, y});
+  e.dynamic(d, 4,
+            words({active_n, tw.k, mp, t, sb_stride_n, sk, prefix_n / 32u,
+                   tail_start / 32u, tw.n,
+                   std::bit_cast<U32>(output_multiplier),
+                   std::bit_cast<U32>(softcap)}),
+            tokens_patch);
+  return true;
+}
+
+// [MODEL:Muse-Glimmer-1.5-30B] Fused Q4 ZRAM N32 lm_head + output multiplier + tanh softcap.
+inline bool linear_affine_nax_q4_zram_n32_softcap(
+    Encoder &e, const TiledAffineWeight &tw, Ref x, Ref y,
+    float output_multiplier, float softcap,
+    std::optional<U32> explicit_t = {}) {
+  const U32 t = explicit_t.value_or(e.profile.capacity);
+  const U32 sel_t = nax_effective_select_t(e, explicit_t);
+  if (sel_t < 2u || t < 2u ||
+      !affine_nax_q4_zram_n32_eligible(e, tw, sel_t, t)) {
+    return false;
+  }
+  const U32 mp = affine_nax_mp(t);
+  const U32 bm = (sel_t <= 8u) ? 8u : 16u;
+  const U32 sk = affine_nax_q4_zram_n32_sk(tw, bm);
+  const std::string fn = "omlx_m5_affine_nax_q4_zram_bm" +
+                         std::to_string(bm) + "_n32_sk" +
+                         std::to_string(sk) + "_softcap";
+  const U32 y_tiles = (t + bm - 1u) / bm;
+  const U32 x_tiles = tw.padded_n / 32u;
+  const MetalDispatchSize grid{.width = U64(x_tiles) * 32u * sk,
+                               .height = y_tiles};
+  const MetalDispatchSize threads{.width = 32u * sk};
+  const bool use_sb_tiled = (tw.sb_tiled.buffer != nullptr);
+  const Ref sb_ref = use_sb_tiled ? tw.sb_tiled : tw.sb;
+  const U32 sb_stride_n = use_sb_tiled ? 0u : tw.padded_n;
+  const std::optional<U32> tokens_patch =
+      explicit_t.has_value() ? std::nullopt : std::optional<U32>(3u);
+  e.profile.numeric_contract_id = "linear_row_exact_portable_v1";
+  auto &d = e.emit("affine_nax", fn, grid, threads,
+                   {x, tw.codes, sb_ref, y});
+  e.dynamic(d, 4,
+            words({tw.n, tw.k, mp, t, sb_stride_n, sk,
+                   std::bit_cast<U32>(output_multiplier),
+                   std::bit_cast<U32>(softcap)}),
+            tokens_patch);
+  return true;
+}
+
 inline void linear_affine_nax_swiglu(Encoder &e, const TiledAffineWeight &gw,
                                      const TiledAffineWeight &uw, Ref x,
                                      Ref xs, Ref y, U32 gpu_cores = 64u,
@@ -1885,8 +1976,12 @@ inline void linear_affine_nax_swiglu(Encoder &e, const TiledAffineWeight &gw,
       std::string fn = "omlx_m5_affine_nax_" + tag +
                        "_zram_swiglu64_bm" + std::to_string(bm_fwht) +
                        "_sk" + std::to_string(sk) + "_fwht64";
-      if (gw.bits == 41u && gw.n == 17408u && gw.k == 5120u &&
-          bm_fwht == 16u && sk == 2u && affine_nax_q27b_s9_draft16_enabled()) {
+      const bool is_q27b_swi = (gw.n == 17408u && gw.k == 5120u);
+      if (gw.bits == 41u && bm_fwht == 16u && sk == 2u &&
+          (gw.n % 64u) == 0u && (gw.k % 64u) == 0u && (gw.k / 64u) >= 2u &&
+          (is_q27b_swi
+               ? affine_nax_q27b_s9_draft16_enabled()
+               : (gpu_cores >= 64u && !affine_nax_muse15_s2_mlp_v2_disabled()))) {
         fn += "_v2";
       }
       const MetalDispatchSize grid{.width = U64(gw.n / 64u) * th,
@@ -2366,8 +2461,11 @@ inline bool linear_affine_nax_swiglu64_fwht_norm_m16(
   }
   const U32 mp = affine_nax_mp(t);
   const bool use_s9_mlp_swi_v2 =
-      gw.bits == 41u && gw.n == 17408u && gw.k == 5120u &&
-      affine_nax_q27b_s9_mlp16_enabled();
+      gw.bits == 41u &&
+      ((gw.n == 17408u && gw.k == 5120u)
+           ? affine_nax_q27b_s9_mlp16_enabled()
+           : ((gw.n % 64u) == 0u && (gw.k % 64u) == 0u && (gw.k / 64u) >= 2u &&
+              !affine_nax_muse15_s2_mlp_v2_disabled()));
   // [MODEL:Qwen3.8-27B] Stage 7 (WI7.4): Default ON SK=1 SwiGLU64+norm (-0.717 ms MLP in hw_counter_probe).
   const bool use_sk1 = !use_s9_mlp_swi_v2 && []() noexcept {
     const char *dis = std::getenv("OMLX_M5_DISABLE_Q27B_SWIGLU64_SK1_NORM");

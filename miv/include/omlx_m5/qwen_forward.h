@@ -121,6 +121,10 @@ struct QwenPrefillOptions {
   // Default false keeps standalone QwenForward tests inspecting all rows of
   // hc_hidden / trunk_hidden_buffer() 100% unchanged.
   bool allow_qwen4_last_layer_prune = false;
+  // [MODEL:Muse-Glimmer-1.5-30B] Opt-in Layer L-1 dead-row MLP prune for
+  // production serving (default false keeps standalone inspect_tensors/PPL
+  // callers scoring full-row hidden[0..t-1] intact).
+  bool allow_muse_last_layer_prune = false;
   // [MODEL:Qwen4-35B-A3B] Stage 7C (opt-in): store cached GDN fp32 recurrent
   // states as block-32 symmetric int8 + bf16 scale. Default false = exact.
   bool cached_states_int8 = false;
@@ -370,6 +374,13 @@ struct PackedVerifyGpuSlice {
   std::uint32_t slot_index = 0;
   std::uint32_t width = 0;
   GpuSamplingOptions sampling{};
+};
+
+struct QwenConcMicroTree4Buffers {
+  MetalBuffer *rope_positions = nullptr;
+  MetalBuffer *slot_tree_masks = nullptr;
+  MetalBuffer *slot_tree_meta = nullptr;
+  MetalBuffer *accepted_path_slots = nullptr;
 };
 
 struct QwenPreparedPackedVerify {
@@ -623,6 +634,7 @@ public:
   [[nodiscard]] bool tree_verify_eligible() const noexcept;
   void ensure_tree_verify_ready();
   [[nodiscard]] bool supports_q4_deferred_tree() const noexcept;
+  [[nodiscard]] bool supports_muse_tree_option_a() const noexcept;
   [[nodiscard]] std::uint32_t current_tree_write_slot() const noexcept;
   void flush_deferred_gdn_tree_state();
   [[nodiscard]] QwenTreeHandoffBuffers tree_handoff_buffers() const noexcept;
@@ -820,6 +832,11 @@ public:
   [[nodiscard]] std::uint32_t position() const;
   [[nodiscard]] const QwenForwardMemoryPlan &memory_plan() const;
   [[nodiscard]] const MetalBuffer &token_ids_buffer() const;
+  [[nodiscard]] QwenConcMicroTree4Buffers conc_microtree4_buffers() const noexcept;
+  [[nodiscard]] MetalIcbProfile *
+  prepare_commit_microtree4_slot(std::uint32_t count, std::uint32_t slot_idx);
+  [[nodiscard]] MetalSubmission
+  finish_commit_microtree4_slot(std::uint32_t count, bool already_executed);
   [[nodiscard]] MetalIcbProfile *
   prepare_verify_gpu_tokens(std::uint32_t count,
                             const GpuSamplingOptions &sampling = {},

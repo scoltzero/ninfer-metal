@@ -362,6 +362,10 @@ QwenLayerCatalog build_qwen_layer_catalog(const ArtifactModel &artifact,
       add_linear(layer, resolver, "attention_q", attention + ".q_proj");
       add_linear(layer, resolver, "attention_k", attention + ".k_proj");
       add_linear(layer, resolver, "attention_v", attention + ".v_proj");
+      if (config.has_separate_attn_gate ||
+          resolver.has(attention + ".gate_proj")) {
+        add_linear(layer, resolver, "attention_gate", attention + ".gate_proj");
+      }
       if (config.has_qk_norm && resolver.has(attention + ".q_norm")) {
         add_object_stage(layer, resolver, LayerStageKind::attention_postprocess,
                          "q_norm", attention + ".q_norm", 0);
@@ -414,10 +418,20 @@ QwenLayerCatalog build_qwen_layer_catalog(const ArtifactModel &artifact,
       add_linear(layer, resolver, "gdn_out", gdn + ".out_proj");
       ++catalog.stats_.gdn_layers;
     }
-    if (!config.is_qwen4_exp)
+    if (!config.is_qwen4_exp) {
       add_object_stage(layer, resolver, LayerStageKind::normalization,
                        "post_attention_norm",
                        layer.prefix + ".post_attention_layernorm.weight", 1);
+      if (config.has_sandwich_norm) {
+        add_object_stage(layer, resolver, LayerStageKind::normalization,
+                         "pre_feedforward_norm",
+                         layer.prefix + ".pre_feedforward_layernorm.weight", 1);
+        add_object_stage(layer, resolver, LayerStageKind::normalization,
+                         "post_feedforward_norm",
+                         layer.prefix + ".post_feedforward_layernorm.weight",
+                         1);
+      }
+    }
     if (!layer.moe) {
       const auto mlp = layer.prefix + ".mlp";
       add_linear(layer, resolver, "mlp_gate", mlp + ".gate_proj");

@@ -81,6 +81,8 @@ struct DFlash2ModelConfig {
   std::uint32_t mask_token_id = 0;
   float epsilon = 0.0F;
   float rope_theta = 0.0F;
+  float output_multiplier = 1.0F;
+  float final_logit_softcapping = 0.0F;
   bool is_causal = false;
   std::vector<std::uint32_t> target_layer_ids;
   Qwen4DFlash2TapMode qwen4_tap_mode = Qwen4DFlash2TapMode::Auto;

@@ -685,9 +685,9 @@ public:
       : target(std::move(selected_target)), draft(std::move(selected_draft)),
         options(selected_options),
         sequence(64, GdnState({.key_dim = 8, .value_dim = 4})) {
-    if (options.draft_tokens == 0 || options.draft_tokens > 7) {
+    if (options.draft_tokens == 0 || options.draft_tokens > 15) {
       throw std::invalid_argument(
-          "R1 DFlash2 Program requires draft_tokens in [1, 7]");
+          "R1 DFlash2 Program requires draft_tokens in [1, 15]");
     }
     stats.verify_width_histogram.resize(options.draft_tokens + 2);
     stats.accepted_length_histogram.resize(options.draft_tokens + 1);

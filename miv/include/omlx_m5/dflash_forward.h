@@ -68,6 +68,7 @@ struct DFlashPackedPreparedBatch {
   std::array<std::uint32_t, 8> rems{};
   std::uint32_t short_matrix_calls = 0;
   std::uint32_t short_lane_calls = 0;
+  std::uint32_t slot_stride = 8U;
   MetalIcbProfile *icb = nullptr;
   const void *execution_profile = nullptr;
   bool use_icb = true;

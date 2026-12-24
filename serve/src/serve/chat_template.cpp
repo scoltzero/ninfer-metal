@@ -383,8 +383,8 @@ void strip_trailing_turn_close_for_continuation(
     return;
   }
   for (const std::string_view cand :
-       {"<|eot_id|>", "<end_of_turn>", "<|end|>", "<｜end▁of▁sentence｜>",
-        "<|return|>", "</s>", "<|endoftext|>"}) {
+       {"<|eot_id|>", "<|eot|>", "<end_of_turn>", "<|end|>",
+        "<｜end▁of▁sentence｜>", "<|return|>", "</s>", "<|endoftext|>"}) {
     if (try_strip(cand)) {
       return;
     }
@@ -493,7 +493,7 @@ parse_reasoning_effort_capabilities(const std::string &source) {
   }
 
   static const std::regex kEffortMapRe(
-      R"(\bset\s+effort_map\s*=\s*\{([^\}]+)\})");
+      R"(\bset\s+(?:[A-Za-z0-9_]*_)?effort_map\s*=\s*\{([^\}]+)\})");
   static const std::regex kMapKeyRe(R"(['"]([A-Za-z0-9_-]+)['"]\s*:)");
   std::smatch map_match;
   if (std::regex_search(source, map_match, kEffortMapRe)) {
@@ -605,8 +605,13 @@ void detect_template_capabilities(ChatTemplateMetadata &metadata,
                         metadata.think_close_tag);
 
   const auto default_probe = probe("hi");
-  metadata.think_in_prefill = default_probe && default_probe->prompt_opens_think;
-  caps.default_enabled = metadata.think_in_prefill;
+  const bool is_muse_channel_tmpl =
+      source.find("to=self<|message|>") != std::string_view::npos ||
+      source.find("<atem:function_calls>") != std::string_view::npos;
+  metadata.uses_muse_channel_atem = is_muse_channel_tmpl;
+  metadata.think_in_prefill =
+      default_probe && default_probe->prompt_opens_think;
+  caps.default_enabled = metadata.think_in_prefill || is_muse_channel_tmpl;
   caps.supported = caps.default_enabled || caps.reasoning_effort.supported;
   if (!caps.default_enabled && !key.empty()) {
     const auto enabled_probe = probe("hi", {{key, enabled}});
