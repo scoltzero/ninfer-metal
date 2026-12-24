@@ -229,3 +229,44 @@
    - **解码 / 思考 / 并发 / 召回（`Q6 auto` 默认，均优于或持平基线）**：`W2 321.05 (+9.2%, AL 2.948)`（`Q4 off 341.10 +16.0%`, `Q6 res 349.94 +19.0%`）、`W3 wall 7.7 s (-40.3%, 11/11)`、`W4 480.39 (+19.3%)`、`Conc B=1 389.76 (+18.9%)`、`Conc B=4 agg 659.48 (+155.9%) / e2e 284.20 (+27.6%)`、**`Passkey 9/9`**（vs Splash `8/9`）；`PleRowCache` `mmap/q6` `240.5 MiB`（`hit 98.3%`, `disk 69.3 MiB`）。
 
 3. **P4 已证伪并删除清单**：`up_mix_bm64`（`+0.53 / +1.66 ms`）、`down_scatter_bm64_bn128_sk1`（`+2.70 / +7.80 ms`）、`hc_down_mix_bm64`（`+1.72 ms @ 3887`）。
+
+---
+
+## 九、`DeepSeek-V4.1-Flash-1214`（763B `MIVT2.5e` · `384×6+1` 超大稀疏 MoE + MLA/CSA2 + Engram SSD Offload + DSpark 3L MTP）端到端量化、压榨与终验实证收口（`Stage 0–7B → S0–S6-D`，合入 `169634b8`）
+
+1. **物理预算、三文件解耦与四级分层精度**：
+   - **制品体积**：`model.miv` `198.94 GB` + `mtp.miv` `5.57 GB` = **`204.51 GB` 常驻**（较 `oQ2.5e` `219.83 GB` 少 `15.3 GB`）+ `engram.miv` `202.76 GB` SSD Offload（`0 B` Metal 常驻）；配套 `engram_hash_table.json` 缺表必须 Fail-Closed。
+   - **`MIVT2.5e` 布局**：路由专家采用 SyAv Trellis（`t3/t2p5` + `ROT=64` RHT，同层 `(w1, w3)` 绑定同精度并共享 `tq_isign`，`w2` 优先升 `t3`）。
+   - **非专家 4 级精度（不可再压）**：`wq_a/wkv/wo_a/lm_head/embed` 锁定 `oq_affine_q8_g64_bf16_v1`（离线 4L KL 实证 `wq_a/wkv/lm_head` 压 4-bit 致 `ΔKL = +0.005982 / +0.018676 / +0.034055`，三项合计 `+0.056999` 仅省 `0.5145 GB / 0.553 ms`；`wo_a` 亦证实 KL 不过，永久禁止压 4-bit）；`wq_b/wo_b/shared_experts` 压 `mivfp4_gauss_g64_s16_v1 (fwht64)`；router/HC/norms/sinks/biases/`engram.{q,k}_weight` 保留原生 BF16/F32。
+
+2. **Scheme 1B 校准铁律与 Gate A 2 层试编硬门禁**：
+   - **`w2 (t3)` 严禁跨 384 正交专家混池校准**：混池拟合单专家 `rscale` 实测净亏 `-2.46..-2.65 dB`（`L00 exp2: 14.69 vs 17.15 dB`, `L14 exp107: 13.95 vs 16.60 dB`）；必须走全批量纯 Viterbi + L2 `rscale`。
+   - **`w1/w3 (t2p5)` 满秩 Hessian LDLQ**：须通过含真实 Engram + CSA2 的多语言+代码前向 `--dump-calib-gram` 收集满秩 Gram（根治 64 条英文无 Engram/CSA2 校准 `eff_rank 668/5120` 导致末列 tile MSE 暴涨 `4.7×`）并设 `damp_ratio=0.05`。在全量重编前先试编 `L00/L14` 过 Gate A，最终 368-doc Option A KL 从 `0.154179 / 0.041312` 压至 `0.090148 / 0.032522`（终版 **`0.088524 / 0.031912`**）。
+
+3. **`S0 → S6-D` 全维度净胜配方链**：
+   - **`S1–S3-A`（MoE 解码/校验带宽）**：AR (`M=1`) 用 `decode_v3`（`256t GU / 192t DN` `uint4` 直读寄存器、零 TG 权重中转，冷 DRAM `E=6/23/35` 达 `759.5 / 956.9 / 1,005.6 GB/s`）；`M=2..8` 用统一 `r_pair2 v4_bm8`；`S3-E-3` 以 `dsv41_mivt_verify_bucketize_split_u32` 拆分 `cnt==1` 走无分支 `v4_r1`。
+   - **`S3-B`（SmallM 非专家 NAX）**：Q8 直读 `device uint8_t` NAX（`48–69 GPR`，`lm_head 978–1,059 GB/s`）+ MIVFP4 Biased-SWAR `int8_t` NAX（`49–60 GPR`）+ 双切片 `ws_splitk_part`（`0 / 8 MiB` 消除并发竞态），`M=6 mla_proj 14.43 → 6.69 ms (-53.6%)`。
+   - **`S3-C`（DSpark 3L Fast Draft + 动态 K）**：跳过预种 `mtp_kv_seeded_pos` 层、并发 `wq_a||wkv` + 零拷贝 `dsv41_mtp_mqa_splitkv_f32` + 融合 `dsv41_markov_head_add_argmax`（`1,102.7–1,177.3 GB/s`, `6.5×`），`draft_wall 7.61 → 2.95 ms`。
+   - **`S3-D / S3-E`（长上下文 Prefill 底座）**：chunk `512 → 2048 → 4096` + `WxA8 v2` + `hot_threshold=16` + FP16 NAX Indexer + Radix-256（`32K indexer 1,307.0 → 67.6 ms`, `19.3×`）+ CSA2 K16 Grid Swizzle（`-41%`）+ `allocate_workspace` 按封顶增量分配（`-6.05 GiB, comp=0`）。
+   - **`S4 / S5`（Engram 重叠、多轮缓存与稳定性）**：`16 KiB` 排序页合并 `pread` + 4 槽环缓异步重叠（`32K` stall bubble `-43%`）+ RAM `PrefixSnapshotCache` / `NvmeKvTier` + DeepSeek `<｜end▁of▁sentence｜>` L2/L3 拼接（24 轮 DSML 命中 `96.39% / t2+ 98.50%`，TTFT `1,687 → 150 ms` `11.2×`）+ 持久 `current_io_job` 根治线程池栈 `IoJob` UAF。
+   - **`S6-A`（Exact CED Prefill + `c4096`）**：第 20–39 层仅算最后 `ced_tail = 20×127+1 = 2,541` 行（快照 `DS42` / `dsv41_ced_v2`），根治 Radix-256 `tg_meta[2]` WAR→RAW 竞态与 `BM=16 v2` `sg_k` 累加序差异后达成 **100% 0-ULP（`cos=1.0, max_abs=0.0`）**；长上下文预填 `~2×`。
+   - **`S6-B`（`ConfidenceCut` + `ContextCopy`）**：校准 `verify_ms(M)` + `hard_reach_floor=0.70` + `step_floor=0.93` + `kWideMatch=24` 取代时钟驱动 `SpecController`，消除冷/热 FNV 分叉，`T=0` 与 `PositionCoupledV1 T>0` 数学严格无损（PR `#6574 80.17 → 90.06`）。
+   - **`S6-C`（AR 底座压榨）**：`GEMV V5` + `4-Wave A/B Shift` + `Mega-HC` + `MLA/CSA2 V5` + `Early CB Commit` + `MoE Decode V5`（`t3` 层 `halfbuf 128t` GU + `flat24 96t` DN），`ctx512_cold_ar 58.05 → 65.57`、`ctx12_ar 68.68`、`wall-gpu gap 0.658 → 0.264 ms`。
+   - **`S6-E`（Prefill 路由核与注意力侧）**：`WXA8_V3`（`bm64_pf 128t + bm32_64t`，`routed_moe 43.7–51.9 → 74.3–83.6 TFLOPS`）+ `INDEXER_V2` + `CSA2_PREFILL_V2`（**必须用 `half` NAX**，禁用引发短 Aya KL 尖峰的 `bfloat` NAX），注意力侧 `-27.1%..-35.7%`。
+   - **`S6-D`（批处理与批量 MTP）**：Batched Small-Ops + `BATCH_GEMV_V5` + `BATCH_MOE_V5`（`v5_bm8` GU/DN + `moe_gate_v5`）+ `BATCH_MTP`（单 CB 多槽 GPU 备份/回滚 + 共享 `0.70 GB head_w` 批量 DSpark，锁定 **`K_B2=3, K_B4=1, max_b=4`**），修复 `ws_comp_verify` 备份漏拷与 `cand_stride` 越界 bug。
+
+4. **终验总表（M5 Ultra 80c，`Stage 7B / S0 → S5 → S6-D Final` vs `oMLX v0.8.7 oQ2.5e`）**：
+
+| 指标 | Stage 7B / S0 | S5 认证 | S6-D Final | `oMLX v0.8.7 (oQ2.5e)` |
+|---|---:|---:|---:|---:|
+| **`B=1 AR`**（`perf-gate` / `ctx512` / `:18089`） | `25.01 / 28.21` | `58.16 / 58.18` | **`65.37`（`ctx12 68.36`） / `:18089 61.27`** | `53.36`（`:18091`） |
+| **PR `#6574` 十类冷均值**（MTP） | — | `84.72`（S6-0） | **`98.14`**（`+8.5%` vs oMLX） | `90.49` |
+| **`code_mixed` 4K / 32K / 128K**（冷 MTP） | — | `126.1 / 121.9 / 116.5` | **`143.38 / 154.82 / 124.65`** | `76.5 / 51.7 / 88.5` |
+| **Tier-2 `:18089` `W1` / `W2` / `W4 spec/ar`** | — | — | **`100.59 / 76.26 (49.8 ms gap) / 138.53 / 62.20`** | `W4 136.91` |
+| **并发 `B=2`（`ctx512` AR/MTP · `:18089` diff/same）** | `30.31` | `82.91` | **`107.39 / 194.95` · `103.00 / 94.15`** | `58.2 / 59.4`（`:18091`） |
+| **并发 `B=4`（`ctx512` AR/MTP · `:18089` diff/same）** | `40.42` | `144.46` | **`168.55 / 182.79` · `113.26 / 111.38`** | `35.5 / 54.7`（`:18091`） |
+| **冷 Prefill `32K / 128K / 256K`**（serve / passkey） | `294.5 / 229.1 / 178.3` | `1,445.8 / 1,391.6 / 1,441.9` | **`3,556.0 / 3,669.2 (4,038.3) / 3,524.1 (3,861.4, 21.7×)`** | `128K 2,674.7`（S6-0） |
+| **368-doc Option A KL（`aya / code`）** | `0.090148 / 0.032522` | `0.090983 / 0.032158` | **`0.088524 (Δ=-0.001625) / 0.031912 (Δ=-0.000610)`** | — |
+| **正确性 / 溢出 / 回归** | `Passkey 3/3` | `Passkey 4/4` | **`Passkey 4/4 · NIAH 9/9 · W3 11/11 (90.9%) · smoke763b 0-bit · 24 库 4,180 PSO 0 B spill · 56/56 core CTest · swap=0`** | — |
+
+5. **证伪与淘汰清单（已回退或禁止重试）**：`v3_list_split`、`s2_4lane`、`old_scalar_bm8`、`S6-C-2a v1`、`MIVFP4 V6`、`t2p5 halfbuf`、`csa2 s32@eff128`、`hc_pcr 32tg`、`use_bn64 @ rows==2`、`bfloat` CSA2 NAX（KL 尖峰），以及 `wq_a / wkv / wo_a / lm_head` 压 4-bit。

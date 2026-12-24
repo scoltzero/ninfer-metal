@@ -200,3 +200,44 @@ Grounded by `9-1` `MTL4CounterHeapTypeTimestamp` (`24 MHz`) `CB1` instrumentatio
    - **Workloads / Concurrency / Recall (`Q6 auto` default)**: `W2 321.05 (+9.2%, AL 2.948)` (`Q4 off 341.10 +16.0%`, `Q6 res 349.94 +19.0%`), `W3 wall 7.7 s (-40.3%, 11/11)`, `W4 480.39 (+19.3%)`, `Conc B=1 389.76 (+18.9%)`, `Conc B=4 agg 659.48 (+155.9%) / e2e 284.20 (+27.6%)`, **`Passkey 9/9`** (vs Splash `8/9`); `PleRowCache` `mmap/q6` `240.5 MiB` (`hit 98.3%`, `disk 69.3 MiB`).
 
 3. **Falsified & Deleted in P4**: `up_mix_bm64` (`+0.53 / +1.66 ms`), `down_scatter_bm64_bn128_sk1` (`+2.70 / +7.80 ms`), and `hc_down_mix_bm64` (`+1.72 ms @ 3887`).
+
+---
+
+## 8. `DeepSeek-V4.1-Flash-1214` (763B `MIVT2.5e` · `384×6+1` Ultra-Sparse MoE + MLA/CSA2 + Engram SSD Offload + DSpark 3L MTP) End-to-End Closure (`Stage 0–7B → S0–S6-D`, merged `169634b8`)
+
+1. **Physical Budget, Three-File Decoupling & Four-Tier Precision**:
+   - **Artifact footprint**: `model.miv` `198.94 GB` + `mtp.miv` `5.57 GB` = **`204.51 GB` resident** (`15.3 GB` smaller than `oQ2.5e` `219.83 GB`) + `engram.miv` `202.76 GB` SSD offload (`0 B` Metal resident); missing `engram_hash_table.json` MUST fail closed.
+   - **`MIVT2.5e` layout**: Routed experts use SyAv Trellis (`t3/t2p5`, `ROT=64` RHT, paired `(w1, w3)` same precision sharing `tq_isign`, `w2` promoted to `t3` first).
+   - **Non-expert 4-tier precision (do not re-quantize)**: `wq_a/wkv/wo_a/lm_head/embed` locked at `oq_affine_q8_g64_bf16_v1` (offline 4L KL proved 4-bit `wq_a/wkv/lm_head` adds `ΔKL = +0.005982 / +0.018676 / +0.034055`, combined `+0.056999` for only `0.5145 GB / 0.553 ms`; `wo_a` also fails KL — permanently banned from 4-bit); `wq_b/wo_b/shared_experts` use `mivfp4_gauss_g64_s16_v1 (fwht64)`; router/HC/norms/sinks/biases/`engram.{q,k}_weight` remain BF16/F32.
+
+2. **Scheme 1B Calibration Law & Gate A 2-Layer Trial Gate**:
+   - **Never cross-pool `w2 (t3)` across 384 orthogonal experts**: Pooled `rscale` fitting lost `-2.46..-2.65 dB` (`L00 exp2: 14.69 vs 17.15 dB`, `L14 exp107: 13.95 vs 16.60 dB`); use full-batch pure Viterbi + L2 `rscale`.
+   - **Full-rank Hessian LDLQ for `w1/w3 (t2p5)`**: Collect multilingual + code `--dump-calib-gram` with real Engram + CSA2 active (fixing `eff_rank 668/5120` causing `4.7×` last-tile MSE blowup) with `damp_ratio=0.05`. Gate full 40L encode on a 2-layer `L00/L14` trial first; Option A 368-doc KL fell from `0.154179 / 0.041312` to `0.090148 / 0.032522` (final **`0.088524 / 0.031912`**).
+
+3. **`S0 → S6-D` Winning Recipe Chain**:
+   - **`S1–S3-A` (MoE decode/verify BW)**: AR (`M=1`) `decode_v3` (`256t GU / 192t DN` `uint4` direct-to-register, zero TG weight staging, cold DRAM `759.5 / 956.9 / 1,005.6 GB/s` at `E=6/23/35`); `M=2..8` unified `r_pair2 v4_bm8`; `S3-E-3` `bucketize_split` routing `cnt==1` to branchless `v4_r1`.
+   - **`S3-B` (SmallM non-expert NAX)**: Q8 direct `device uint8_t` NAX (`48–69 GPR`, `lm_head 978–1,059 GB/s`) + MIVFP4 Biased-SWAR `int8_t` NAX (`49–60 GPR`) + dual-slice `ws_splitk_part` (`0 / 8 MiB` race fix); `M=6 mla_proj 14.43 → 6.69 ms (-53.6%)`.
+   - **`S3-C` (DSpark 3L Fast Draft + dynamic K)**: Skip pre-seeded `mtp_kv_seeded_pos`, overlap `wq_a||wkv`, zero-copy `dsv41_mtp_mqa_splitkv_f32` + fused `dsv41_markov_head_add_argmax` (`1,102.7–1,177.3 GB/s`, `6.5×`); `draft_wall 7.61 → 2.95 ms`.
+   - **`S3-D / S3-E` (Long-context prefill foundation)**: Chunk `512 → 2048 → 4096` + `WxA8 v2` + `hot_threshold=16` + FP16 NAX Indexer + Radix-256 (`32K indexer 1,307.0 → 67.6 ms`, `19.3×`) + CSA2 K16 Grid Swizzle (`-41%`) + capped incremental `allocate_workspace` (`-6.05 GiB, comp=0`).
+   - **`S4 / S5` (Engram overlap, L2/L3 cache & stability)**: 16 KiB sorted-page coalesced `pread` + 4-slot async ring (`32K` stall bubble `-43%`) + RAM `PrefixSnapshotCache` / `NvmeKvTier` + `<｜end▁of▁sentence｜>` L2/L3 splice (24r DSML `96.39% / t2+ 98.50%`, TTFT `1,687 → 150 ms` `11.2×`) + persistent `current_io_job` fixing stack `IoJob` UAF.
+   - **`S6-A` (Exact CED Prefill + `c4096`)**: Layers 20–39 compute only the final `ced_tail = 20×127+1 = 2,541` rows (snapshot `DS42` / `dsv41_ced_v2`); fixing Radix-256 `tg_meta[2]` WAR→RAW and `BM=16 v2` `sg_k` reduction order yields **100% 0-ULP (`cos=1.0, max_abs=0.0`)** and `~2×` long-context prefill.
+   - **`S6-B` (`ConfidenceCut` + `ContextCopy`)**: Calibrated `verify_ms(M)` + `hard_reach_floor=0.70` + `step_floor=0.93` + `kWideMatch=24` replaces clock-driven `SpecController`, eliminating cold/warm FNV divergence with mathematically lossless `T=0` and `PositionCoupledV1 T>0` parity (PR `#6574 80.17 → 90.06`).
+   - **`S6-C` (AR floor squeeze)**: `GEMV V5` + `4-Wave A/B Shift` + `Mega-HC` + `MLA/CSA2 V5` + `Early CB Commit` + `MoE Decode V5` (`halfbuf 128t` GU + `flat24 96t` DN on `t3` layers): `ctx512_cold_ar 58.05 → 65.57`, `ctx12_ar 68.68`, `wall-gpu gap 0.658 → 0.264 ms`.
+   - **`S6-E` (Prefill MoE & attention)**: `WXA8_V3` (`bm64_pf 128t + bm32_64t`, `routed_moe 43.7–51.9 → 74.3–83.6 TFLOPS`) + `INDEXER_V2` + `CSA2_PREFILL_V2` (**`half` NAX mandatory**; `bfloat` NAX caused short-Aya KL spikes), attention side `-27.1%..-35.7%`.
+   - **`S6-D` (Batching & batched MTP)**: Batched Small-Ops + `BATCH_GEMV_V5` + `BATCH_MOE_V5` (`v5_bm8` + `moe_gate_v5`) + `BATCH_MTP` (single-CB multi-slot GPU backup/restore + shared `0.70 GB head_w` batched DSpark, locking **`K_B2=3, K_B4=1, max_b=4`**), fixing `ws_comp_verify` backup skip and `cand_stride` OOB bug.
+
+4. **Final Verified Summary (M5 Ultra 80c, `Stage 7B / S0 → S5 → S6-D Final` vs `oMLX v0.8.7 oQ2.5e`)**:
+
+| Metric | Stage 7B / S0 | S5 Certified | S6-D Final | `oMLX v0.8.7 (oQ2.5e)` |
+|---|---:|---:|---:|---:|
+| **`B=1 AR`** (`perf-gate` / `ctx512` / `:18089`) | `25.01 / 28.21` | `58.16 / 58.18` | **`65.37` (`ctx12 68.36`) / `:18089 61.27`** | `53.36` (`:18091`) |
+| **PR `#6574` 10-cat cold mean** (MTP) | — | `84.72` (S6-0) | **`98.14`** (`+8.5%` vs oMLX) | `90.49` |
+| **`code_mixed` 4K / 32K / 128K** (cold MTP) | — | `126.1 / 121.9 / 116.5` | **`143.38 / 154.82 / 124.65`** | `76.5 / 51.7 / 88.5` |
+| **Tier-2 `:18089` `W1` / `W2` / `W4 spec/ar`** | — | — | **`100.59 / 76.26 (49.8 ms gap) / 138.53 / 62.20`** | `W4 136.91` |
+| **Conc `B=2` (`ctx512` AR/MTP · `:18089` diff/same)** | `30.31` | `82.91` | **`107.39 / 194.95` · `103.00 / 94.15`** | `58.2 / 59.4` (`:18091`) |
+| **Conc `B=4` (`ctx512` AR/MTP · `:18089` diff/same)** | `40.42` | `144.46` | **`168.55 / 182.79` · `113.26 / 111.38`** | `35.5 / 54.7` (`:18091`) |
+| **Cold Prefill `32K / 128K / 256K`** (serve / passkey) | `294.5 / 229.1 / 178.3` | `1,445.8 / 1,391.6 / 1,441.9` | **`3,556.0 / 3,669.2 (4,038.3) / 3,524.1 (3,861.4, 21.7×)`** | `128K 2,674.7` (S6-0) |
+| **368-doc Option A KL (`aya / code`)** | `0.090148 / 0.032522` | `0.090983 / 0.032158` | **`0.088524 (Δ=-0.001625) / 0.031912 (Δ=-0.000610)`** | — |
+| **Correctness / Spill / Regression** | `Passkey 3/3` | `Passkey 4/4` | **`Passkey 4/4 · NIAH 9/9 · W3 11/11 (90.9%) · smoke763b 0-bit · 24 libs 4,180 PSO 0 B spill · 56/56 core CTest · swap=0`** | — |
+
+5. **Falsified / Banned Ledger**: `v3_list_split`, `s2_4lane`, `old_scalar_bm8`, `S6-C-2a v1`, `MIVFP4 V6`, `t2p5 halfbuf`, `csa2 s32@eff128`, `hc_pcr 32tg`, `use_bn64 @ rows==2`, `bfloat` CSA2 NAX (KL spike), and 4-bit compression of `wq_a / wkv / wo_a / lm_head`.

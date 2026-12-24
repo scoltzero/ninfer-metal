@@ -196,8 +196,8 @@ python3 .agents/skills/m5ultra-squeeze/scripts/inspect_and_plan.py \
 
 ## 六、配套工具与参考文档索引
 
-- Stage 1–8 压榨全配方、证伪负收益实验、`PositionCoupledV1` 暗坑、`Qwen3.8-Flash-Next`（MoE）与 `Qwen3.8-27B`（Dense 64L）实证收口：`[仅 MoE]` [references/moe_squeeze_playbook.md](./references/moe_squeeze_playbook.md) 与 `[仅 Dense]` [references/dense_squeeze_playbook.md](./references/dense_squeeze_playbook.md)
-`[通用 / ALL]` 物理铁律（17 条）、`Qwen4-35B-A3B`、`Qwen3.8-Flash-Next` 与 `Qwen3.8-27B`（Dense）踩坑排雷录与本地 Worker 挂载：[references/apple10_m5ultra_laws.md](./references/apple10_m5ultra_laws.md)
+- Stage 1–8 压榨全配方、证伪负收益实验、`PositionCoupledV1` 暗坑、`DeepSeek-V4.1-Flash-1214`（763B `MIVT2.5e`）、`Qwen3.8-Flash-Next`（MoE）与 `Qwen3.8-27B`（Dense 64L）实证收口：`[仅 MoE]` [references/moe_squeeze_playbook.md](./references/moe_squeeze_playbook.md) 与 `[仅 Dense]` [references/dense_squeeze_playbook.md](./references/dense_squeeze_playbook.md)
+`[通用 / ALL]` 物理铁律（第 1–47 条）、`DeepSeek-V4.1-Flash-1214`、`Qwen4-35B-A3B`、`Qwen3.8-Flash-Next` 与 `Qwen3.8-27B`（Dense）踩坑排雷录与本地 Worker 挂载：[references/apple10_m5ultra_laws.md](./references/apple10_m5ultra_laws.md)
 - Phase 0 零权重探头与一次性转码蓝图：[scripts/inspect_and_plan.py](./scripts/inspect_and_plan.py)
 - 远端空闲检查 / Diff 奇点与缓存隔离审计 / WIP 抢救 / 状态机更新：[scripts/m5u_ctl.py](./scripts/m5u_ctl.py)
 - 终验全参数矩阵与多轮 `Thinking ON (temp=0.6)` 报告生成器：[scripts/run_final_report.py](./scripts/run_final_report.py)
