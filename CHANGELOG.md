@@ -92,6 +92,7 @@ Apple10+ (`M5` series) bare-metal engine focus, **Qwen4-35B-A3B** P4 prefill & `
 *P4 验证门禁*：Apple10 strict 4-lib SRAM/spill `910/910` PSOs (`max_spill_bytes = 0`), `moe_nax` 新增 4 个 kernel 均为 `spill = 0`, `MTL_SHADER_VALIDATION=1` Targeted CTest `5/5`, Layer-1 `core` CTest `49/49`, `T=3887` bit-exact (`cos=1.000000, kl=0.0`), `T=527` 3× 确定性一致且相对 BF16 oracle `kl_ref_to_cand = 3.147e-6` (`top1_match = True`)。
 
 ### CI & Packaging
+- **`MIV.app` Models & Downloads `heretic-mlx` Trial 33 support**: added `scoltzero/Qwen4-35B-A3B-MIVFP4e-heretic-mlx-trial33` to the Flagship Downloads catalog with mutual-exclusion 3-tier identity matching, fixed `MIV00001` manifest SHA-16 & Engram Q6/Q4 header inspection in `ModelLibrary.swift`, and added the `heretic-mlx · Trial 33` badge on Models library rows with EN/ZH localization.
 - Official **`MIV-v0.2.3-macos-arm64.dmg`** + `.dmg.sha256` built and published alongside `ninfer-metal-v0.2.3-macos27-arm64.tar.gz` + `.tar.gz.sha256`, `provider.json`, and `latest.json`.
 
 ---

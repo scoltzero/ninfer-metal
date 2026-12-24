@@ -508,7 +508,8 @@ final class ModelLibraryTests: XCTestCase {
         let qwen4DraftQ8v2 = (name: "Qwen4-35B-A3B-MIVFP4e-DFlash2-Q8-v2", directory: "/models/Qwen4-35B-A3B-MIVFP4e-DFlash2-Q8-v2")
         let qwen4DraftQ8PrefixV2Target = (name: "Qwen4-35B-A3B-MIVFP4e-v2-DFlash2-Q8", directory: "/models/Qwen4-35B-A3B-MIVFP4e-v2-DFlash2-Q8")
         let qwen4DraftMIVFP4 = (name: "Qwen4-35B-A3B-MIVFP4e-DFlash2-MIVFP4", directory: "/models/Qwen4-35B-A3B-MIVFP4e-DFlash2-MIVFP4")
-        for modelQwen4 in ["Qwen4-35B-A3B-MIVFP4e", "Qwen4-35B-A3B-MIVFP4e-v2", "Qwen4-35B-A3B-MIVFP4e-heretic-mlx"] {
+        for modelQwen4 in ["Qwen4-35B-A3B-MIVFP4e", "Qwen4-35B-A3B-MIVFP4e-v2", "Qwen4-35B-A3B-MIVFP4e-heretic-mlx", "Qwen4-35B-A3B-MIVFP4e-heretic-mlx-trial33"] {
+            XCTAssertEqual(MIVPresetModelFamily.detect(modelID: modelQwen4), .qwen4_35b_a3b)
             XCTAssertEqual(
                 MIVModelPreset.preferredDraftDirectory(forModelName: modelQwen4,
                                                        candidates: [qwen4DraftBF16, qwen4DraftBF16v2, qwen4DraftQ8, qwen4DraftQ8v1, qwen4DraftQ8PrefixV2Target, qwen4DraftQ8v2, qwen4DraftMIVFP4, draftMIVFP4]),
@@ -582,6 +583,7 @@ final class ModelLibraryTests: XCTestCase {
         XCTAssertEqual(catalog.map(\.title), ["Qwen4-35B-A3B", "Qwen3.8-27B", "Qwen3.8-Flash-Next"])
         XCTAssertEqual(catalog[0].items.compactMap(\.repoId), [
             "scoltzero/Qwen4-35B-A3B-MIVFP4e",
+            "scoltzero/Qwen4-35B-A3B-MIVFP4e-heretic-mlx-trial33",
             "Qwen/Qwen4-35B-A3B",
             "scoltzero/Qwen4-35B-A3B-MIVFP4e-DFlash2-Q8-v1",
             "scoltzero/Qwen4-35B-A3B-MIVFP4e-DFlash2-Q8-v2",
@@ -2314,5 +2316,62 @@ final class ModelLibraryTests: XCTestCase {
         var incompleteMeta = q4OnlyQ6Meta
         incompleteMeta.isIncomplete = true
         XCTAssertFalse(MIVSupportedDownloadCatalog.matches(item("qwen4-35b-mivfp4e"), row: MIVLibraryModel(directory: q4OnlyQ6.path), meta: incompleteMeta))
+
+        // 12. MIV00001 header SHA-16 & Engram Q6/Q4 format inspection + heretic-mlx trial33 mutual exclusion
+        func makeMIV0Data(manifestJSON: String) -> Data {
+            let manifest = Data(manifestJSON.utf8)
+            var header = Data(count: 64)
+            let magic = Data("MIV00001".utf8)
+            header.replaceSubrange(0..<8, with: magic)
+            var offset: UInt64 = 64
+            var length: UInt64 = UInt64(manifest.count)
+            header.replaceSubrange(16..<24, with: Data(bytes: &offset, count: 8))
+            header.replaceSubrange(24..<32, with: Data(bytes: &length, count: 8))
+            return header + manifest
+        }
+
+        let trial33Named = try makeDir("Qwen4-35B-A3B-MIVFP4e-heretic-mlx-trial33")
+        try writeJSON(qwen4Config, to: trial33Named.appendingPathComponent("config.json"))
+        try writeJSON(qwen4Pack, to: trial33Named.appendingPathComponent("model_pack.json"))
+        let t33Manifest = #"{"objects":[{"name":"heretic_t33"}]}"#
+        try makeMIV0Data(manifestJSON: t33Manifest).write(to: trial33Named.appendingPathComponent("model.miv"))
+        try makeMIV0Data(manifestJSON: #"{"objects":[{"format":"oq_affine_q6_g32_bf16_row_v1"}]}"#).write(to: trial33Named.appendingPathComponent("engram.miv"))
+        try makeMIV0Data(manifestJSON: #"{"objects":[{"format":"oq_affine_q4_g32_bf16_row_v1"}]}"#).write(to: trial33Named.appendingPathComponent("engram_q4.miv"))
+        let t33Meta = CoreService.inspectModelDirectory(trial33Named, isInHFCache: false)
+        XCTAssertEqual(t33Meta.identity.mivManifestSHA16, sha16(Data(t33Manifest.utf8)))
+        XCTAssertEqual(t33Meta.engramArtifacts.first(where: { $0.fileName == "engram.miv" })?.precisionTag, "Q6")
+        XCTAssertEqual(t33Meta.engramArtifacts.first(where: { $0.fileName == "engram.miv" })?.isRowInterleaved, true)
+        XCTAssertEqual(t33Meta.engramArtifacts.first(where: { $0.fileName == "engram_q4.miv" })?.precisionTag, "Q4")
+        XCTAssertEqual(t33Meta.engramArtifacts.first(where: { $0.fileName == "engram_q4.miv" })?.isRowInterleaved, true)
+        XCTAssertTrue(t33Meta.identity.isDerivativeVariant)
+        XCTAssertEqual(t33Meta.identity.derivativeFamily, "heretic-mlx")
+        XCTAssertEqual(t33Meta.identity.derivativeTrialID, 33)
+        XCTAssertEqual(t33Meta.capability, .ready)
+        XCTAssertTrue(MIVSupportedDownloadCatalog.matches(item("qwen4-35b-mivfp4e-heretic-trial33"), row: MIVLibraryModel(directory: trial33Named.path), meta: t33Meta))
+        XCTAssertFalse(MIVSupportedDownloadCatalog.matches(item("qwen4-35b-mivfp4e"), row: MIVLibraryModel(directory: trial33Named.path), meta: t33Meta))
+        let t33Partition = CoreService.partitionLibraryRows([MIVLibraryModel(directory: trial33Named.path)]) { _ in t33Meta }
+        XCTAssertEqual(t33Partition.mainModels.count, 1)
+        XCTAssertTrue(t33Partition.draftModels.isEmpty)
+
+        // Renamed trial33 matched via reproduce/reproduce.json selected_trial=33
+        let trial33Renamed = try makeDir("my-renamed-uncensored-export")
+        try writeJSON(qwen4Config, to: trial33Renamed.appendingPathComponent("config.json"))
+        try writeJSON(qwen4Pack, to: trial33Renamed.appendingPathComponent("model_pack.json"))
+        try makeMIV0Data(manifestJSON: #"{"objects":[]}"#).write(to: trial33Renamed.appendingPathComponent("model.miv"))
+        try makeMIV0Data(manifestJSON: #"{"objects":[{"format":"oq_affine_q6_g32_bf16_row_v1"}]}"#).write(to: trial33Renamed.appendingPathComponent("engram.miv"))
+        let t33ReproDir = trial33Renamed.appendingPathComponent("reproduce", isDirectory: true)
+        try fm.createDirectory(at: t33ReproDir, withIntermediateDirectories: true)
+        try writeJSON(["format_version": "heretic-mlx-1", "selected_trial": 33], to: t33ReproDir.appendingPathComponent("reproduce.json"))
+        let t33RenamedMeta = CoreService.inspectModelDirectory(trial33Renamed, isInHFCache: false)
+        XCTAssertTrue(t33RenamedMeta.identity.isDerivativeVariant)
+        XCTAssertEqual(t33RenamedMeta.identity.derivativeFamily, "heretic-mlx")
+        XCTAssertEqual(t33RenamedMeta.identity.derivativeTrialID, 33)
+        XCTAssertTrue(MIVSupportedDownloadCatalog.matches(item("qwen4-35b-mivfp4e-heretic-trial33"), row: MIVLibraryModel(directory: trial33Renamed.path), meta: t33RenamedMeta))
+        XCTAssertFalse(MIVSupportedDownloadCatalog.matches(item("qwen4-35b-mivfp4e"), row: MIVLibraryModel(directory: trial33Renamed.path), meta: t33RenamedMeta))
+
+        // Original Qwen4 must NOT match heretic trial33; other heretic trials match neither
+        XCTAssertFalse(MIVSupportedDownloadCatalog.matches(item("qwen4-35b-mivfp4e-heretic-trial33"), row: MIVLibraryModel(directory: q4OnlyQ6.path), meta: q4OnlyQ6Meta))
+        XCTAssertFalse(MIVSupportedDownloadCatalog.matches(item("qwen4-35b-mivfp4e-heretic-trial33"), row: MIVLibraryModel(directory: hereticNamed.path), meta: hereticNamedMeta))
+        XCTAssertFalse(MIVSupportedDownloadCatalog.matches(item("qwen4-35b-mivfp4e-heretic-trial33"), row: MIVLibraryModel(directory: hereticRenamed.path), meta: hereticRenamedMeta))
     }
 }

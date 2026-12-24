@@ -65,6 +65,8 @@ struct MIVModelIdentity: Equatable, Sendable {
     var readmeHeading: String = ""
     var readmeHasSelfDistilled: Bool = false
     var isDerivativeVariant: Bool = false
+    var derivativeFamily: String = ""
+    var derivativeTrialID: Int? = nil
     var sourceRepoID: String = ""
 }
 
@@ -1105,18 +1107,54 @@ extension CoreService {
         }
         let derivativeTokens = ["heretic", "abliterat", "uncensored"]
         var isDerivative = derivativeTokens.contains { folderLower.contains($0) || meta.identity.readmeHeading.contains($0) }
-        if !isDerivative && hasReproduceDir {
+        var reproRawLower = ""
+        var reproSelectedTrial: Int? = nil
+        var reproVariantLower = ""
+        if hasReproduceDir {
             let reproURL = url.appendingPathComponent("reproduce/reproduce.json").resolvingSymlinksInPath()
-            if let fh = try? FileHandle(forReadingFrom: reproURL) {
-                defer { try? fh.close() }
-                if let snippetData = try? fh.read(upToCount: 4096),
-                   let snippet = String(data: snippetData, encoding: .utf8) {
-                    let lowerSnippet = snippet.lowercased()
-                    isDerivative = derivativeTokens.contains { lowerSnippet.contains($0) }
+            if let reproVals = try? reproURL.resourceValues(forKeys: [.fileSizeKey, .isRegularFileKey]),
+               reproVals.isRegularFile == true,
+               (reproVals.fileSize ?? 0) > 0,
+               (reproVals.fileSize ?? 0) <= 2 * 1024 * 1024,
+               let reproData = try? Data(contentsOf: reproURL) {
+                reproRawLower = (String(data: reproData, encoding: .utf8) ?? "").lowercased()
+                if let reproObj = try? JSONSerialization.jsonObject(with: reproData) as? [String: Any] {
+                    if let t = reproObj["selected_trial"] as? Int {
+                        reproSelectedTrial = t
+                    } else if let n = reproObj["selected_trial"] as? NSNumber {
+                        reproSelectedTrial = n.intValue
+                    }
+                    let formatVer = (reproObj["format_version"] as? String ?? "").lowercased()
+                    reproVariantLower = (reproObj["variant"] as? String ?? "").lowercased()
+                    let modifier = (reproObj["modifier"] as? String ?? "").lowercased()
+                    if !isDerivative {
+                        isDerivative = [formatVer, reproVariantLower, modifier, reproRawLower].contains { field in
+                            derivativeTokens.contains { field.contains($0) }
+                        }
+                    }
+                } else if !isDerivative {
+                    isDerivative = derivativeTokens.contains { reproRawLower.contains($0) }
                 }
             }
         }
         meta.identity.isDerivativeVariant = isDerivative
+        if folderLower.contains("heretic") || meta.identity.readmeHeading.contains("heretic") || reproRawLower.contains("heretic") {
+            meta.identity.derivativeFamily = "heretic-mlx"
+        }
+        if let reproSelectedTrial {
+            meta.identity.derivativeTrialID = reproSelectedTrial
+        } else if let regex = try? NSRegularExpression(pattern: #"tr(?:ia|ai)l[-_]?([0-9]+)"#) {
+            for probe in [folderLower, meta.identity.readmeHeading, reproVariantLower] where !probe.isEmpty {
+                let nsRange = NSRange(probe.startIndex..<probe.endIndex, in: probe)
+                if let match = regex.firstMatch(in: probe, range: nsRange),
+                   match.numberOfRanges > 1,
+                   let numRange = Range(match.range(at: 1), in: probe),
+                   let parsed = Int(probe[numRange]) {
+                    meta.identity.derivativeTrialID = parsed
+                    break
+                }
+            }
+        }
         if meta.weightFormat.isEmpty {
             if folderLower.contains("mivfp4e") { meta.weightFormat = "MIVFP4e" }
             else if folderLower.contains("mivfp4") { meta.weightFormat = "MIVFP4" }
@@ -1190,7 +1228,9 @@ extension CoreService {
         defer { try? fh.close() }
         guard let header = try? fh.read(upToCount: 64), header.count == 64 else { return "" }
         let magic = Data(header.prefix(8))
-        guard magic == Data("MIV2\0\0\0\0".utf8) || magic == Data("OMLXM5\0\0".utf8) else { return "" }
+        guard magic == Data("MIV00001".utf8)
+            || magic == Data("MIV2\0\0\0\0".utf8)
+            || magic == Data("OMLXM5\0\0".utf8) else { return "" }
         func readLE64(_ offset: Int) -> UInt64 {
             var value: UInt64 = 0
             for i in 0..<8 {
@@ -1245,9 +1285,10 @@ extension CoreService {
             defer { try? fh.close() }
             if let header = try? fh.read(upToCount: 64), header.count == 64 {
                 let magic = Data(header.prefix(8))
+                let isMiv0 = (magic == Data("MIV00001".utf8))
                 let isMiv2 = (magic == Data("MIV2\0\0\0\0".utf8))
                 let isLegacy = (magic == Data("OMLXM5\0\0".utf8))
-                if isMiv2 || isLegacy {
+                if isMiv0 || isMiv2 || isLegacy {
                     func readLE64(_ offset: Int) -> UInt64 {
                         var value: UInt64 = 0
                         for i in 0..<8 {

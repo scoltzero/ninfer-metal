@@ -2291,6 +2291,9 @@
 "downloads.supported.badge.draft_master" = "Draft Master";
 "downloads.supported.badge.coming_soon" = "Coming Soon";
 "downloads.supported.qwen4.mivfp4e.detail" = "3-file split (model 19.36 + mtp 0.46 + engram q6 16.69 GiB)";
+"downloads.supported.badge.heretic_uncensored" = "heretic-mlx · Uncensored";
+"downloads.supported.qwen4.heretic_trial33.detail" = "ARA L19–28 · Refusals 85→7/100 · KL 0.0526 · 3-file split + Q6/Q4 engram";
+"models.library.heretic_trial33.help" = "heretic-mlx uncensored derivative (ARA Trial 33 · L19–28 · Refusals 85→7/100 · KL 0.0526)";
 "downloads.supported.bf16.detail" = "Official BF16 weights (for local encoder/ conversion)";
 "downloads.supported.qwen4.v1.detail" = "incoai source · W1 AL +4.8% · W4 +37% · B=4 +4.7%";
 "downloads.supported.qwen4.v2.detail" = "ThinkDistill self-distilled · W2_SEEDED AL +4.4%";

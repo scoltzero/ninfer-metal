@@ -845,6 +845,19 @@ private struct MIVLibraryRow: View {
         return parts
     }
 
+    private var hereticBadgeLabel: String? {
+        let id = meta.identity
+        if id.mivManifestSHA16 == "52d3ed0a185b1a5a"
+            || id.sourceRepoID.lowercased() == "scoltzero/qwen4-35b-a3b-mivfp4e-heretic-mlx-trial33"
+            || (id.derivativeFamily == "heretic-mlx" && id.derivativeTrialID == 33) {
+            return "heretic-mlx · Trial 33"
+        }
+        if id.derivativeFamily == "heretic-mlx" {
+            return id.derivativeTrialID.map { "heretic-mlx · Trial \($0)" } ?? "heretic-mlx"
+        }
+        return nil
+    }
+
     var body: some View {
         FreeRow(isLast: isLast, verticalPadding: 8) {
             VStack(alignment: .leading, spacing: 8) {
@@ -858,6 +871,19 @@ private struct MIVLibraryRow: View {
                                 .foregroundStyle(meta.capability == .unsupported ? theme.textSecondary : theme.text)
                                 .lineLimit(1)
                                 .truncationMode(.tail)
+                            if let hereticBadgeLabel {
+                                let isTrial33 = hereticBadgeLabel == "heretic-mlx · Trial 33"
+                                Text(hereticBadgeLabel)
+                                    .font(.omlxText(DesignTokens.FontSize.caption, weight: .semibold))
+                                    .foregroundStyle(theme.accent)
+                                    .padding(.horizontal, 6)
+                                    .padding(.vertical, 1)
+                                    .background(theme.accentSoft, in: Capsule())
+                                    .help(isTrial33
+                                          ? String(localized: "models.library.heretic_trial33.help",
+                                                   defaultValue: "heretic-mlx uncensored derivative (ARA Trial 33 · L19–28 · Refusals 85→7/100 · KL 0.0526)")
+                                          : hereticBadgeLabel)
+                            }
                             if meta.isIncomplete {
                                 Text("文件不完整")
                                     .font(.omlxText(DesignTokens.FontSize.caption, weight: .semibold))

@@ -2291,6 +2291,9 @@
 "downloads.supported.badge.draft_master" = "草稿母本";
 "downloads.supported.badge.coming_soon" = "即将上线";
 "downloads.supported.qwen4.mivfp4e.detail" = "3 文件解耦（model 19.36 + mtp 0.46 + engram q6 16.69 GiB）";
+"downloads.supported.badge.heretic_uncensored" = "heretic-mlx 破解版";
+"downloads.supported.qwen4.heretic_trial33.detail" = "ARA L19–28 · 拒答 85→7/100 · KL 0.0526 · 3 文件解耦（含 Q6/Q4 engram）";
+"models.library.heretic_trial33.help" = "heretic-mlx 破解版 / 解除审查衍生版（ARA Trial 33 · L19–28 · 拒答 85→7/100 · KL 0.0526）";
 "downloads.supported.bf16.detail" = "官方 BF16 权重（用于本地 encoder/ 编码）";
 "downloads.supported.qwen4.v1.detail" = "incoai 源 · W1 AL +4.8% · W4 +37% · B=4 +4.7%";
 "downloads.supported.qwen4.v2.detail" = "ThinkDistill 自蒸馏 · W2_SEEDED AL +4.4%";

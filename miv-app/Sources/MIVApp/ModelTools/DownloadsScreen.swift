@@ -852,6 +852,16 @@ enum MIVSupportedDownloadCatalog {
                         kind: .mivfp4e
                     ),
                     MIVSupportedDownloadItem(
+                        id: "qwen4-35b-mivfp4e-heretic-trial33",
+                        label: "MIVFP4e · heretic-mlx trial33",
+                        repoId: "scoltzero/Qwen4-35B-A3B-MIVFP4e-heretic-mlx-trial33",
+                        badge: String(localized: "downloads.supported.badge.heretic_uncensored",
+                                      defaultValue: "heretic-mlx · Uncensored"),
+                        detail: String(localized: "downloads.supported.qwen4.heretic_trial33.detail",
+                                       defaultValue: "ARA L19–28 · Refusals 85→7/100 · KL 0.0526 · 3-file split + Q6/Q4 engram"),
+                        kind: .mivfp4e
+                    ),
+                    MIVSupportedDownloadItem(
                         id: "qwen4-35b-bf16",
                         label: "BF16",
                         repoId: "Qwen/Qwen4-35B-A3B",
@@ -1000,6 +1010,7 @@ enum MIVSupportedDownloadCatalog {
     /// from canonical flagship artifacts, used for instant rename-proof identification.
     private static let manifestSHA16ByItemID: [String: Set<String>] = [
         "qwen4-35b-mivfp4e": ["9c4b5d71e8f48461"],
+        "qwen4-35b-mivfp4e-heretic-trial33": ["52d3ed0a185b1a5a"],
         "qwen4-35b-draft-q8-v1": ["8a381fa044f46645"],
         "qwen4-35b-draft-q8-v2": ["9a4f06fc32395f59"],
         "qwen38-27b-mivfp4e": ["4bdf190e9785d7fd"],
@@ -1022,6 +1033,7 @@ enum MIVSupportedDownloadCatalog {
     ]
 
     private static let knownFolderAliasesByItemID: [String: Set<String>] = [
+        "qwen4-35b-mivfp4e-heretic-trial33": ["qwen4-35b-a3b-mivfp4e-heretic-mlx-trail33"],
         "qwen4-35b-draft-bf16-v2": ["qwen4-35b-a3b-dflash2-thinkdistill-bf16"],
     ]
 
@@ -1062,10 +1074,16 @@ enum MIVSupportedDownloadCatalog {
         let sourceIDLower = (row.sourceID ?? "").lowercased()
         let displayNameLower = row.displayName.lowercased()
 
-        // Exclude local unuploaded derivative variants (e.g. heretic-mlx).
-        if id.isDerivativeVariant { return false }
+        let isDerivativeCatalogItem = (item.id == "qwen4-35b-mivfp4e-heretic-trial33")
         let derivativeProbes = [folderLower, sourceIDLower, displayNameLower, id.readmeHeading]
-        if derivativeProbes.contains(where: { probe in derivativeTokens.contains { probe.contains($0) } }) {
+        let isDerivativeRow = id.isDerivativeVariant
+            || derivativeProbes.contains(where: { probe in derivativeTokens.contains { probe.contains($0) } })
+        let isTrial33Fingerprint = (id.mivManifestSHA16 == "52d3ed0a185b1a5a")
+            || (!id.sourceRepoID.isEmpty && id.sourceRepoID.lowercased() == "scoltzero/qwen4-35b-a3b-mivfp4e-heretic-mlx-trial33")
+        if !isDerivativeCatalogItem && (isDerivativeRow || isTrial33Fingerprint) {
+            return false
+        }
+        if isDerivativeCatalogItem && !isDerivativeRow && !isTrial33Fingerprint {
             return false
         }
 
@@ -1123,6 +1141,17 @@ enum MIVSupportedDownloadCatalog {
             if !isDraftArch && isMIVFP4e
                 && (id.configModelType == "qwen4_moe" || id.architectures.contains("qwen4moeforconditionalgeneration"))
                 && id.numHiddenLayers == 40 && id.hiddenSize == 2048 && id.numExperts == 256 {
+                return true
+            }
+        case "qwen4-35b-mivfp4e-heretic-trial33":
+            let isTrial33 = (id.derivativeTrialID == 33)
+                || derivativeProbes.contains(where: {
+                    $0.range(of: #"tr(?:ia|ai)l[-_]?33([^0-9]|$)"#, options: .regularExpression) != nil
+                })
+            if !isDraftArch && isMIVFP4e
+                && (id.configModelType == "qwen4_moe" || id.architectures.contains("qwen4moeforconditionalgeneration"))
+                && id.numHiddenLayers == 40 && id.hiddenSize == 2048 && id.numExperts == 256
+                && isDerivativeRow && isTrial33 {
                 return true
             }
         case "qwen4-35b-bf16":
