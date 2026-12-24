@@ -209,3 +209,23 @@
 - **`9-6a`（`BM=8` 线性层扫变体/占用率）**：全 4 组 `3.5K->32K` 平坦，已有变体冷态最优仅 `-0.0308 ms`（折后 `0.005–0.015 ms < 0.1 ms`），水平合并剩余 `0` → 触发整体止损（`9-6b / 9-7 / 9-8` 跳过）。
 
 **收口结论**：现有权重与约束下，16K `W=8` 验证 **`~9.2 ms`** 已逼近该权重体积与量化精度的实际极限；后续真正有空间的方向仅剩 **(1) 16K 树 QSA 上下文成本（`~0.49 ms`）** 与 **(2) 更高 `AL` 的新草稿（`v3`）**。
+
+---
+
+## 八、`Qwen4-35B-A3B` P1–P4 Prefill、SSD Offload 与并发收口（`e96d3e33 -> 34506175`）
+
+1. **净胜提交链与独立回退开关**：
+   - **`e96d3e33`**：移除遗留 `>256K` 自动 PLE 常驻保险丝。
+   - **`634902d0`**：`≤512` 短预填优化（`7,187 -> 8,183–8,220 tok/s`）、`PleRowCache` Q4/Q6 SSD Offload 及 Metal residency thrashing 修复。
+   - **`f53a3a7e`**：`ple_residency: "auto"` 默认切为 SSD Offload（opt-in 常驻 `OMLX_M5_PLE_AUTO_PROMOTE_RESIDENT=1`）、Tree16 `mmap` PLE 异步重叠（`W2 AL 2.563 -> 2.976`、`W4 320.68 -> 495.59`）、惰性并行 `B=4` 副槽（`min(4, extra_slots)`，`-250 MiB/槽`，`agg 194–239 -> 658.91–685.40`）、BF16 分级 `index_scores`（`{16K..1M}`，`70K–256K` UMA `-3.4–3.7 GiB`）。
+   - **`34506175`（P4）**：2D `qwen4_ple_conv_prefill` + `commit_history`（`ple 0.80->0.33 ms @ 527`, `5.99->2.14 ms @ 3887`）、`last_layer_kv_only`（`force_skip_select`）、GDN Stage-2 `K_dv=8`（`Hv=32, cores>=64`，`-0.94 ms @ 4K`）、统一 `kloop32` MoE SwiGLU（`10,192 B`, `0 B` spill, `910/910` PSOs）、`t<=1024` 解融合 `fuse_gn_inj_a8`（覆盖 `OMLX_M5_ENABLE_HC_GN_INJ_SHORT=1`）并提前并发 `hc_inject`、`par16` 融合路由分桶（回退 `OMLX_M5_DISABLE_Q4_ROUTER_PAR16_FUSE=1`，`-40` dispatches / `-0.46 ms @ 527`）、`shared_expert` DAG 双波重叠（回退 `OMLX_M5_DISABLE_Q4_MOE_SHARED_OVERLAP=1`，`-2.60 ms @ 527` / `-3.39 ms @ 3887`）与 offload `trunk_pipe`（`num_pf_slots=1`, `576U/768U`, router `<=4096U`, lazy ICB rebuild；回退 `OMLX_M5_DISABLE_Q4_OFFLOAD_TRUNK_PIPE` / `OMLX_M5_DISABLE_LAZY_TIER_REBUILD`）。
+
+2. **M5 Ultra 终验实测成绩（默认对比档位 **`Q6 auto offload`**，参照第一列 `Splash 1.9.1` 300K Q4 off）**：
+   - **Prefill 全长度段 100% 反超 `Splash 1.9.1`**：
+     - **`≤512`**：`Q6 auto` **`8,872 (+1.9%) / 60.1 ms`**、`Q4 off` `8,950 (+2.8%) / 59.6 ms`、`Q6 res` `8,825 (+1.4%) / 60.5 ms`（vs Splash `8,706 / 60.5 ms`）。
+     - **`4K`**：`Q6 auto` **`13,529 (+7.4%)`**、`Q4 off` `13,542 (+7.5%)`、`Q6 res` `13,508 (+7.2%)`（vs Splash `12,599`）。
+     - **`16K–128K`**：`Q6 auto` **`+4.4% .. +4.9%`**（`16K 13,025`, `32K 12,879`, `64K 12,641`, `70K 12,589`, `128K 12,300`）。
+     - **`256K`**：均值 **`11,692 (+3.9%)`**、稳态 `run1` **`11,765 (+4.5%) / 22,128.1 ms`**（vs Splash `11,254 / 23,274.9 ms`）。
+   - **解码 / 思考 / 并发 / 召回（`Q6 auto` 默认，均优于或持平基线）**：`W2 321.05 (+9.2%, AL 2.948)`（`Q4 off 341.10 +16.0%`, `Q6 res 349.94 +19.0%`）、`W3 wall 7.7 s (-40.3%, 11/11)`、`W4 480.39 (+19.3%)`、`Conc B=1 389.76 (+18.9%)`、`Conc B=4 agg 659.48 (+155.9%) / e2e 284.20 (+27.6%)`、**`Passkey 9/9`**（vs Splash `8/9`）；`PleRowCache` `mmap/q6` `240.5 MiB`（`hit 98.3%`, `disk 69.3 MiB`）。
+
+3. **P4 已证伪并删除清单**：`up_mix_bm64`（`+0.53 / +1.66 ms`）、`down_scatter_bm64_bn128_sk1`（`+2.70 / +7.80 ms`）、`hc_down_mix_bm64`（`+1.72 ms @ 3887`）。

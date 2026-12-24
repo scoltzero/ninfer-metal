@@ -180,3 +180,23 @@ Grounded by `9-1` `MTL4CounterHeapTypeTimestamp` (`24 MHz`) `CB1` instrumentatio
 - **`9-6a` (`BM=8` linear tile/SK + occupancy sweep)**: all 4 groups flat `3.5K->32K`, best existing variant clean cold `-0.0308 ms` (discounted `0.005–0.015 ms < 0.1 ms`), `0` remaining horizontal merges → overall Stage 9 stop-loss (`9-6b / 9-7 / 9-8` skipped).
 
 **Closure**: Under current weights and quantization, 16K `W=8` verify (`~9.2 ms`) is near its practical limit. Remaining levers with meaningful headroom are **(1) 16K tree QSA context cost (`~0.49 ms`)** and **(2) higher-`AL` drafts (`v3`)**.
+
+---
+
+## 7. `Qwen4-35B-A3B` P1–P4 Prefill, SSD Offload & Concurrency Closure (`e96d3e33 -> 34506175`)
+
+1. **Winning Commit Chain & Independent Rollback Toggles**:
+   - **`e96d3e33`**: Removed legacy `>256K` auto PLE residency fuse.
+   - **`634902d0`**: `≤512` short prefill optimization (`7,187 -> 8,183–8,220 tok/s`), `PleRowCache` Q4/Q6 SSD offload, and Metal residency thrashing fix.
+   - **`f53a3a7e`**: Defaulted `ple_residency: "auto"` to SSD offload (opt-in `OMLX_M5_PLE_AUTO_PROMOTE_RESIDENT=1`), wired Tree16 `mmap` PLE overlap (`W2 AL 2.563 -> 2.976`, `W4 320.68 -> 495.59`), lazy parallel `B=4` secondary slots (`min(4, extra_slots)`, `-250 MiB/slot`, `agg 194–239 -> 658.91–685.40`), and BF16 tiered `index_scores` (`{16K..1M}`, `70K–256K` UMA `-3.4–3.7 GiB`).
+   - **`34506175` (P4)**: 2D `qwen4_ple_conv_prefill` + `commit_history` (`ple 0.80->0.33 ms @ 527`, `5.99->2.14 ms @ 3887`), `last_layer_kv_only` (`force_skip_select`), GDN Stage-2 `K_dv=8` (`Hv=32, cores>=64`, `-0.94 ms @ 4K`), unified `kloop32` MoE SwiGLU (`10,192 B`, `0 B` spill, `910/910` PSOs), `t<=1024` de-fused `fuse_gn_inj_a8` (override `OMLX_M5_ENABLE_HC_GN_INJ_SHORT=1`) + concurrent `hc_inject`, `par16` fused router+bucket (rollback `OMLX_M5_DISABLE_Q4_ROUTER_PAR16_FUSE=1`, `-40` dispatches / `-0.46 ms @ 527`), `shared_expert` DAG overlap (rollback `OMLX_M5_DISABLE_Q4_MOE_SHARED_OVERLAP=1`, `-2.60 ms @ 527` / `-3.39 ms @ 3887`), and offload `trunk_pipe` (`num_pf_slots=1`, `576U/768U`, router `<=4096U`, lazy ICB rebuild; rollbacks `OMLX_M5_DISABLE_Q4_OFFLOAD_TRUNK_PIPE`, `OMLX_M5_DISABLE_LAZY_TIER_REBUILD`).
+
+2. **Verified M5 Ultra Results (default **`Q6 auto offload`**, vs Col-1 `Splash 1.9.1` 300K Q4 off)**:
+   - **Prefill beats `Splash 1.9.1` at every length**:
+     - **`≤512`**: `Q6 auto` **`8,872 (+1.9%) / 60.1 ms`**, `Q4 off` `8,950 (+2.8%) / 59.6 ms`, `Q6 res` `8,825 (+1.4%) / 60.5 ms` (vs Splash `8,706 / 60.5 ms`).
+     - **`4K`**: `Q6 auto` **`13,529 (+7.4%)`**, `Q4 off` `13,542 (+7.5%)`, `Q6 res` `13,508 (+7.2%)` (vs Splash `12,599`).
+     - **`16K–128K`**: `Q6 auto` **`+4.4% .. +4.9%`** (`16K 13,025`, `32K 12,879`, `64K 12,641`, `70K 12,589`, `128K 12,300`).
+     - **`256K`**: mean **`11,692 (+3.9%)`**, steady `run1` **`11,765 (+4.5%) / 22,128.1 ms`** (vs Splash `11,254 / 23,274.9 ms`).
+   - **Workloads / Concurrency / Recall (`Q6 auto` default)**: `W2 321.05 (+9.2%, AL 2.948)` (`Q4 off 341.10 +16.0%`, `Q6 res 349.94 +19.0%`), `W3 wall 7.7 s (-40.3%, 11/11)`, `W4 480.39 (+19.3%)`, `Conc B=1 389.76 (+18.9%)`, `Conc B=4 agg 659.48 (+155.9%) / e2e 284.20 (+27.6%)`, **`Passkey 9/9`** (vs Splash `8/9`); `PleRowCache` `mmap/q6` `240.5 MiB` (`hit 98.3%`, `disk 69.3 MiB`).
+
+3. **Falsified & Deleted in P4**: `up_mix_bm64` (`+0.53 / +1.66 ms`), `down_scatter_bm64_bn128_sk1` (`+2.70 / +7.80 ms`), and `hc_down_mix_bm64` (`+1.72 ms @ 3887`).
