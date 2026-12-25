@@ -861,17 +861,22 @@ enum MIVModelPreset: String, CaseIterable, Identifiable {
             }
 
             func formatScore(_ text: String) -> Int {
-                guard let r = text.range(of: "dflash") else { return 0 }
-                let tail = String(text[r.upperBound...])
-                if prefersQ8First {
-                    if tail.contains("q8") { return 3 }
-                    if tail.contains("mivfp4") { return 1 }
-                    return 2 // BF16 (e.g. -DFlash2)
-                } else {
-                    if tail.contains("mivfp4") { return 3 }
-                    if tail.contains("q8") { return 2 }
-                    return 1 // BF16 (e.g. -DFlash2)
+                if let r = text.range(of: "dflash") {
+                    let tail = String(text[r.upperBound...])
+                    if prefersQ8First {
+                        if tail.contains("q8") { return 3 }
+                        if tail.contains("mivfp4") { return 1 }
+                        return 2 // BF16 (e.g. -DFlash2)
+                    } else {
+                        if tail.contains("mivfp4") { return 3 }
+                        if tail.contains("q8") { return 2 }
+                        return 1 // BF16 (e.g. -DFlash2)
+                    }
                 }
+                if targetFamily == .muse_glimmer_15_30b && text.contains("assistant") {
+                    return 1 // Official Meta BF16 assistant draft
+                }
+                return 0
             }
             func isV2(_ text: String) -> Bool {
                 if text.contains("thinkdistill") { return true }
@@ -1046,13 +1051,26 @@ enum MIVModelPreset: String, CaseIterable, Identifiable {
             purgeIncompatibleDraftDirIfNeeded()
             engine.removeValue(forKey: "mtp_artifact")
             engine["max_context"] = String(resolvedNativeCtx)
-            engine["kv_dtype"] = "affine4_g128"
-            engine[MIVKVAccelMode.key] = MIVKVAccelMode.off.rawValue
-            engine[MIVRopeScalingMode.key] = MIVRopeScalingMode.off.rawValue
-            engine["rope_yarn_factor"] = "0"
-            MIVPrefillQuickMode.fullSpeed.apply(to: &engine, inherited: inherited)
-            engine[MIVSpecBackend.key] = MIVSpecBackend.dflash2.rawValue
-            engine["draft_tokens"] = "7"
+            if let modelName, MIVPresetModelFamily.detect(modelID: modelName) == .muse_glimmer_15_30b {
+                engine["kv_dtype"] = "bf16"
+                engine["prefill_linear_mode"] = "w4a8"
+                engine["prefill_attention_mode"] = "exact_nax"
+                engine["prefill_sparse_minference"] = "false"
+                engine[MIVANEMode.key] = MIVANEMode.off.rawValue
+                engine[MIVKVAccelMode.key] = MIVKVAccelMode.off.rawValue
+                engine[MIVRopeScalingMode.key] = MIVRopeScalingMode.off.rawValue
+                engine["rope_yarn_factor"] = "0"
+                engine[MIVSpecBackend.key] = MIVSpecBackend.dflash2.rawValue
+                engine["draft_tokens"] = "0"
+            } else {
+                engine["kv_dtype"] = "affine4_g128"
+                engine[MIVKVAccelMode.key] = MIVKVAccelMode.off.rawValue
+                engine[MIVRopeScalingMode.key] = MIVRopeScalingMode.off.rawValue
+                engine["rope_yarn_factor"] = "0"
+                MIVPrefillQuickMode.fullSpeed.apply(to: &engine, inherited: inherited)
+                engine[MIVSpecBackend.key] = MIVSpecBackend.dflash2.rawValue
+                engine["draft_tokens"] = "7"
+            }
             let hasDraftDir = !(engine["draft_dir"]?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ?? true)
                 || !(inherited["draft_dir"]?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ?? true)
             let hasDraftArtifact = !(engine["draft_artifact"]?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ?? true)
@@ -1136,6 +1154,7 @@ enum MIVPresetModelFamily: String, CaseIterable, Equatable, Sendable {
     case qwen4_35b_a3b
     case qwen38_flash_next
     case qwen38_27b
+    case muse_glimmer_15_30b
     case generic
 
     static func detect(modelID: String, directory: String = "") -> Self {
@@ -1149,6 +1168,9 @@ enum MIVPresetModelFamily: String, CaseIterable, Equatable, Sendable {
         }
         if probe.contains("qwen3.8-27b") || probe.contains("qwen3_8-27b") || probe.contains("qwen3.8_27b") {
             return .qwen38_27b
+        }
+        if probe.contains("muse-glimmer") || probe.contains("muse_glimmer") || probe.contains("museglimmer") {
+            return .muse_glimmer_15_30b
         }
         return .generic
     }
@@ -1330,6 +1352,63 @@ struct MIVBuiltInPreset: Identifiable, Equatable, Sendable {
                 )
             ]
 
+        case .muse_glimmer_15_30b:
+            let museFullSpeedPrefill: [String: String] = [
+                "prefill_linear_mode": "w4a8",
+                "prefill_attention_mode": "exact_nax",
+                "prefill_sparse_minference": "false",
+                MIVANEMode.key: MIVANEMode.off.rawValue
+            ]
+            return [
+                MIVBuiltInPreset(
+                    id: "muse_glimmer_15_30b_dflash2_256k",
+                    chipTitle: "全速 DFlash2 (256K)",
+                    subtitle: "原生 256K · DFlash2 (原生 b=16 自动 K=15 Tree16 + B=4 微树) · 混合精度 KV (39L SWA BF16 + 13L Global Affine4) · W4A8 + Exact NAX 预填。",
+                    staticEngine: merged(museFullSpeedPrefill, [
+                        "max_context": "262144",
+                        "kv_dtype": "bf16",
+                        MIVKVAccelMode.key: MIVKVAccelMode.off.rawValue,
+                        MIVRopeScalingMode.key: MIVRopeScalingMode.off.rawValue,
+                        "rope_yarn_factor": "0",
+                        MIVSpecBackend.key: MIVSpecBackend.dflash2.rawValue,
+                        "draft_tokens": "0"
+                    ])
+                ),
+                MIVBuiltInPreset(
+                    id: "muse_glimmer_15_30b_dflash2_1m_kvmem",
+                    chipTitle: "原生 1M DFlash2 + KVMem",
+                    subtitle: "原生 1M 上下文（13L Global NoPE 无需 YaRN）· DFlash2 (原生 b=16 自动) · 混合精度 KV · KVMem 自动配额 (共享 SSD 池) 会话冷归档。",
+                    staticEngine: merged(museFullSpeedPrefill, [
+                        "max_context": "1048576",
+                        "kv_dtype": "bf16",
+                        MIVKVAccelMode.key: MIVKVAccelMode.kvmem.rawValue,
+                        "rolling_prefix_cache": "true",
+                        "kvmem_disk_gb": "-1",
+                        MIVRopeScalingMode.key: MIVRopeScalingMode.off.rawValue,
+                        "rope_yarn_factor": "0",
+                        MIVSpecBackend.key: MIVSpecBackend.dflash2.rawValue,
+                        "draft_tokens": "0"
+                    ])
+                ),
+                MIVBuiltInPreset(
+                    id: "muse_glimmer_15_30b_strict_bf16",
+                    chipTitle: "严格原生无损 (BF16)",
+                    subtitle: "BF16 KV + BF16 精确预填，关闭投机、YaRN 与 KV 加速，用于精度基线对拍。",
+                    staticEngine: [
+                        "max_context": "262144",
+                        MIVSpecBackend.key: MIVSpecBackend.none.rawValue,
+                        "kv_dtype": "bf16",
+                        MIVKVAccelMode.key: MIVKVAccelMode.off.rawValue,
+                        MIVRopeScalingMode.key: MIVRopeScalingMode.off.rawValue,
+                        "rope_yarn_factor": "0",
+                        "prefill_linear_mode": "bf16",
+                        "prefill_attention_mode": "exact_nax",
+                        "prefill_sparse_minference": "false",
+                        MIVANEMode.key: MIVANEMode.off.rawValue
+                    ]
+                )
+            ]
+
         case .qwen38_27b, .generic:
             let hasCompanionDraft = !(preferredDraftDir?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ?? true)
             let longSpec: [String: String]
@@ -1488,6 +1567,33 @@ struct MIVModelContextQuickOption: Identifiable, Equatable, Sendable {
                     subtitle: "上下文 1,048,576 · Dynamic YaRN 自动分档 + KVMem 自动 (共享 SSD 池) 冷归档（小内存可手动改为 KVMem + ActKV-Lite）。",
                     maxContext: 1_048_576,
                     ropeMode: .dynamicYarn,
+                    kvMode: .kvmem
+                )
+            ]
+        case .muse_glimmer_15_30b:
+            return [
+                MIVModelContextQuickOption(
+                    id: "muse15_native_256k",
+                    title: "256K 原生无损",
+                    subtitle: "上下文 262,144 · 关闭 YaRN 与 KV 加速，保持 100% 原生无损精度。",
+                    maxContext: 262_144,
+                    ropeMode: .off,
+                    kvMode: .off
+                ),
+                MIVModelContextQuickOption(
+                    id: "muse15_native_1m",
+                    title: "原生 1M 无损",
+                    subtitle: "上下文 1,048,576 · 13L Global NoPE 原生 1M 无需 YaRN，关闭 KV 加速保持原生无损。",
+                    maxContext: 1_048_576,
+                    ropeMode: .off,
+                    kvMode: .off
+                ),
+                MIVModelContextQuickOption(
+                    id: "muse15_native_1m_kvmem",
+                    title: "原生 1M + KVMem",
+                    subtitle: "上下文 1,048,576 · 13L Global NoPE 原生 1M · 开启 KVMem 自动 (共享 SSD 池) 会话冷归档。",
+                    maxContext: 1_048_576,
+                    ropeMode: .off,
                     kvMode: .kvmem
                 )
             ]
@@ -2002,8 +2108,8 @@ struct ModelField: Identifiable {
     static let draftTokensField = ModelField(
         "draft_tokens",
         String(localized: "settings.miv.spec.field.draft_tokens.label", defaultValue: "每轮草稿 Token 数"),
-        String(localized: "settings.miv.spec.field.draft_tokens.detail", defaultValue: "0 由核心选择；MTP 最多 5，DFlash2 最多 7。"),
-        .integer(0...7)
+        String(localized: "settings.miv.spec.field.draft_tokens.detail", defaultValue: "0 由核心自动选择；MTP 最多 5，常规 DFlash2 最多 7，原生 block_size=16 草稿（如 Muse-Glimmer）最多 15。"),
+        .integer(0...15)
     )
     static let draftDirField = ModelField(
         "draft_dir",
@@ -2071,8 +2177,8 @@ struct ModelField: Identifiable {
                 draftArtifactField,
                 ModelField("draft_tokens",
                            String(localized: "settings.miv.spec.field.dflash2_draft_tokens.label", defaultValue: "DFlash2 草稿块大小"),
-                           String(localized: "settings.miv.spec.field.dflash2_draft_tokens.detail", defaultValue: "0 由核心自动选择；DFlash2 每轮最多 7。"),
-                           .integer(0...7))
+                           String(localized: "settings.miv.spec.field.dflash2_draft_tokens.detail", defaultValue: "0 由核心自动选择；常规 DFlash2 最多 7，原生 block_size=16 草稿（如 Muse-Glimmer）最多 15。"),
+                           .integer(0...15))
             ]
         }
     }
@@ -2087,7 +2193,7 @@ struct ModelField: Identifiable {
                    .choice(MIVKVAccelMode.allCases.map { ($0.rawValue, $0.label) })),
         ModelField("kv_dtype",
                    String(localized: "settings.miv.kv_accel.field.kv_dtype.label", defaultValue: "KV 量化方式"),
-                   String(localized: "settings.miv.kv_accel.field.kv_dtype.detail", defaultValue: "BF16 保留原始精度；Affine4 (g128) 通用 4 位压缩；FP4 为 DeepSeek-V4.1 官方主 KV 格式。"),
+                   String(localized: "settings.miv.kv_accel.field.kv_dtype.detail", defaultValue: "BF16 保留原始精度（Muse-Glimmer 下自动启用官方 39L SWA BF16 + 13L Global Affine4 混合 KV）；Affine4 (g128) 通用 4 位压缩；FP4 为 DeepSeek-V4.1 官方主 KV 格式。"),
                    .choice([("bf16", "BF16"), ("affine4_g128", String(localized: "settings.miv.kv_accel.choice.affine4_g128", defaultValue: "Affine4 (g128)")), ("fp4", "FP4 (DeepSeek-V4.1)")]))
     ]
 

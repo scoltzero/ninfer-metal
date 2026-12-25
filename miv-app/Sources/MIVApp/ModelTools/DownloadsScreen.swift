@@ -962,6 +962,54 @@ enum MIVSupportedDownloadCatalog {
                 ]
             ),
             MIVSupportedDownloadGroup(
+                id: "muse-glimmer-15-30b",
+                title: "Muse-Glimmer-1.5-30B",
+                subtitle: String(localized: "downloads.supported.muse15_30b.subtitle",
+                                 defaultValue: "30.5B Dense · 3:1 SWA-2048 + Global NoPE · Native 1M · Recommended B=1–4"),
+                items: [
+                    MIVSupportedDownloadItem(
+                        id: "muse15-30b-mivfp4e",
+                        label: "MIVFP4e",
+                        repoId: "scoltzero/Muse-Glimmer-1.5-30B-MIVFP4e",
+                        badge: String(localized: "downloads.supported.badge.recommended",
+                                      defaultValue: "Recommended"),
+                        detail: String(localized: "downloads.supported.muse15_30b.mivfp4e.detail",
+                                       defaultValue: "18.99 GiB · lossless VLM vision tower · 39L BF16 + 13L Affine4 hybrid KV"),
+                        kind: .mivfp4e
+                    ),
+                    MIVSupportedDownloadItem(
+                        id: "muse15-30b-bf16",
+                        label: "BF16",
+                        repoId: "meta-models/Muse-Glimmer-1.5-30B",
+                        badge: String(localized: "downloads.supported.badge.original",
+                                      defaultValue: "Original"),
+                        detail: String(localized: "downloads.supported.bf16.detail",
+                                       defaultValue: "Official BF16 weights (for local encoder/ conversion)"),
+                        kind: .bf16
+                    ),
+                    MIVSupportedDownloadItem(
+                        id: "muse15-30b-draft-mivfp4",
+                        label: "DFlash2-MIVFP4",
+                        repoId: "scoltzero/Muse-Glimmer-1.5-30B-MIVFP4e-DFlash2-MIVFP4",
+                        badge: String(localized: "downloads.supported.badge.recommended",
+                                      defaultValue: "Recommended"),
+                        detail: String(localized: "downloads.supported.muse15_30b.draft.detail",
+                                       defaultValue: "1.74 GiB · native block_size=16 companion 4-bit speculative draft"),
+                        kind: .draft
+                    ),
+                    MIVSupportedDownloadItem(
+                        id: "muse15-30b-draft-bf16",
+                        label: "DFlash2 BF16 (assistant)",
+                        repoId: "meta-models/Muse-Glimmer-1.5-30B-assistant",
+                        badge: String(localized: "downloads.supported.badge.draft_base",
+                                      defaultValue: "Draft Source"),
+                        detail: String(localized: "downloads.supported.muse15_30b.draft_bf16.detail",
+                                       defaultValue: "Official Meta BF16 assistant draft weights (block_size=16)"),
+                        kind: .draft
+                    )
+                ]
+            ),
+            MIVSupportedDownloadGroup(
                 id: "qwen38-flash-next",
                 title: "Qwen3.8-Flash-Next",
                 subtitle: String(localized: "downloads.supported.qwen38_fn.subtitle",
@@ -1015,6 +1063,8 @@ enum MIVSupportedDownloadCatalog {
         "qwen4-35b-draft-q8-v2": ["9a4f06fc32395f59"],
         "qwen38-27b-mivfp4e": ["4bdf190e9785d7fd"],
         "qwen38-27b-draft-mivfp4": ["e2087d054d5a8973"],
+        "muse15-30b-mivfp4e": ["b78d9951672f7142", "e2a61c5de5f1e780"],
+        "muse15-30b-draft-mivfp4": ["3714ef6a2da5b0d0"],
     ]
 
     private static let conversionSHA16ByItemID: [String: Set<String>] = [
@@ -1023,6 +1073,8 @@ enum MIVSupportedDownloadCatalog {
         "qwen4-35b-draft-q8-v2": ["f73919e41e2bbe98"],
         "qwen38-27b-mivfp4e": ["c1dec49d8851c27e"],
         "qwen38-27b-draft-mivfp4": ["eb4e56ed3abc5dd1"],
+        "muse15-30b-mivfp4e": ["6cf8267bc5fed9a4", "347175f5a57bcf4f"],
+        "muse15-30b-draft-mivfp4": ["d53b9e22c16e7400"],
     ]
 
     private static let safetensorsHeaderSHA16ByItemID: [String: Set<String>] = [
@@ -1030,11 +1082,14 @@ enum MIVSupportedDownloadCatalog {
         "qwen4-35b-draft-bf16-v2": ["a2691c1831ac11c0"],
         "qwen38-27b-draft-bf16": ["0c2c70601b30f8d1"],
         "qwen38-fn-draft-bf16": ["5ef4772f77b6a3ea"],
+        "muse15-30b-draft-bf16": ["9e37d992653b60ea"],
     ]
 
     private static let knownFolderAliasesByItemID: [String: Set<String>] = [
         "qwen4-35b-mivfp4e-heretic-trial33": ["qwen4-35b-a3b-mivfp4e-heretic-mlx-trail33"],
         "qwen4-35b-draft-bf16-v2": ["qwen4-35b-a3b-dflash2-thinkdistill-bf16"],
+        "muse15-30b-mivfp4e": ["muse-glimmer-1.5-30b-mivfp4e-text"],
+        "muse15-30b-draft-bf16": ["muse-glimmer-1.5-30b-mivfp4e-dflash2-bf16", "muse-glimmer-1.5-30b-dflash2"],
     ]
 
     static func installedMatches(
@@ -1135,6 +1190,10 @@ enum MIVSupportedDownloadCatalog {
         let isMIVFP4Draft = isDraftArch && meta.hasNativeMIV
             && (id.packQuantFormat == "dflash2_mivfp4" || id.packDFlash2Quant == "mivfp4")
         let isV2Draft = isLikelyV2Draft(folderLower: folderLower, displayNameLower: displayNameLower, identity: id)
+        let isMuse15Arch = id.configModelType == "muse_glimmer"
+            || id.configModelType == "muse_glimmer_text"
+            || id.architectures.contains("museglimmerforconditionalgeneration")
+            || id.architectures.contains("museglimmerforcausallm")
 
         switch item.id {
         case "qwen4-35b-mivfp4e":
@@ -1194,6 +1253,23 @@ enum MIVSupportedDownloadCatalog {
             }
         case "qwen38-27b-draft-bf16":
             if isBF16Draft && id.hiddenSize == 5120 && id.dflashTargetLayerIDs == [5, 19, 33, 47, 61] {
+                return true
+            }
+        case "muse15-30b-mivfp4e":
+            if !isDraftArch && isMIVFP4e && isMuse15Arch && id.numHiddenLayers == 52 && id.hiddenSize == 6656 {
+                return true
+            }
+        case "muse15-30b-bf16":
+            if isBF16Main && isMuse15Arch && id.numHiddenLayers == 52 && id.hiddenSize == 6656 {
+                return true
+            }
+        case "muse15-30b-draft-mivfp4":
+            if isMIVFP4Draft && id.hiddenSize == 6656 && id.dflashTargetLayerIDs == [1, 13, 25, 37, 49] {
+                return true
+            }
+        case "muse15-30b-draft-bf16":
+            if (isBF16Draft || (isDraftArch && meta.hasNativeMIV && (id.packQuantFormat == "dflash2_bf16" || id.packDFlash2Quant == "bf16")))
+                && id.hiddenSize == 6656 && id.dflashTargetLayerIDs == [1, 13, 25, 37, 49] {
                 return true
             }
         case "qwen38-fn-bf16":
@@ -1284,7 +1360,7 @@ private struct SupportedModelsCatalogSection: View {
             String(localized: "downloads.supported.title",
                    defaultValue: "支持模型下载"),
             subtitle: String(localized: "downloads.supported.subtitle",
-                             defaultValue: "三款主力旗舰模型：MIVFP4e、BF16 与对应 DFlash2 草稿（均来自 Hugging Face）。")
+                             defaultValue: "四款主力旗舰模型：MIVFP4e、BF16 与对应 DFlash2 草稿（均来自 Hugging Face）。")
         )
 
         ForEach(MIVSupportedDownloadCatalog.models) { group in

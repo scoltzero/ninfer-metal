@@ -2277,11 +2277,12 @@
 "settings.miv.engram.section.title" = "Engram 与外部存储";
 
 "downloads.supported.title" = "支持模型下载";
-"downloads.supported.subtitle" = "三款主力旗舰模型：MIVFP4e、BF16 与对应 DFlash2 草稿（均来自 Hugging Face）。";
+"downloads.supported.subtitle" = "四款主力旗舰模型：MIVFP4e、BF16 与对应 DFlash2 草稿（均来自 Hugging Face）。";
 "downloads.supported.installed" = "已下载";
 "downloads.supported.coming_soon" = "敬请期待";
 "downloads.supported.qwen4.subtitle" = "35B-A3B · GDN + QSA + 4-Stream HC + PLE · 推荐并发 B=1–4";
 "downloads.supported.qwen38_27b.subtitle" = "27B Dense · 3:1 GDN + GQA · 512K/1M YaRN · 推荐并发 B=1–4";
+"downloads.supported.muse15_30b.subtitle" = "30.5B Dense · 3:1 SWA-2048 + Global NoPE · 原生 1M · 推荐并发 B=1–4";
 "downloads.supported.qwen38_fn.subtitle" = "180B-A6.04B · GDN + QSA + 4-Stream HC + PLE · 推荐并发 B=1–2";
 "downloads.supported.badge.recommended" = "推荐";
 "downloads.supported.badge.original" = "原版";
@@ -2302,6 +2303,11 @@
 "downloads.supported.qwen38_27b.mivfp4e.detail" = "15.24 GiB · 含无损 VLM 视觉塔";
 "downloads.supported.qwen38_27b.draft.detail" = "配套 4-bit 加速草稿";
 "downloads.supported.qwen38_27b.draft_bf16.detail" = "z-lab 上游 BF16 草稿源权重";
+"downloads.supported.muse15_30b.mivfp4e.detail" = "18.99 GiB · 含无损 VLM 视觉塔 · 39L BF16 + 13L Affine4 混合 KV";
+"downloads.supported.muse15_30b.draft.detail" = "1.74 GiB · 原生 block_size=16 配套 4-bit 加速草稿";
+"downloads.supported.muse15_30b.draft_bf16.detail" = "Meta 官方 BF16 assistant 草稿源权重（block_size=16）";
+"settings.miv.spec.muse15.hint" = "Muse-Glimmer-1.5-30B 原生支持 block_size=16 草稿（推荐 DFlash2-MIVFP4）；将草稿块大小留空或填 0 将自动启用单流 K=15 Tree16 与 B=4 单瓦微树，并随 kv_dtype=bf16 自动开启 39L SWA BF16 + 13L Global Affine4 混合 KV。";
+"settings.miv.muse15.reasoning_effort.hint" = "Muse-Glimmer 模板使用 reasoning_effort（low / medium / high / xhigh，默认 xhigh）而非 enable_thinking；Anthropic 接口请使用 thinking: adaptive/enabled，切勿传 thinking.type=disabled。";
 "downloads.supported.qwen38_fn.mivfp4e.detail" = "暂未发布公开 HF 镜像，请从 BF16 通过 encoder/ 本地编码";
 "downloads.supported.qwen38_fn.bf16.detail" = "官方 BF16 权重（用于本地 P3v2 编码）";
 "downloads.supported.qwen38_fn.draft_bf16.detail" = "incoai 上游 BF16 草稿源权重";

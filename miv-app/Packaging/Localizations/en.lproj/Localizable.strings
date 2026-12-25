@@ -2277,11 +2277,12 @@
 "settings.miv.engram.section.title" = "Engram & External Storage";
 
 "downloads.supported.title" = "Supported Models";
-"downloads.supported.subtitle" = "Three flagship models: MIVFP4e, BF16, and matching DFlash2 drafts (from Hugging Face).";
+"downloads.supported.subtitle" = "Four flagship models: MIVFP4e, BF16, and matching DFlash2 drafts (from Hugging Face).";
 "downloads.supported.installed" = "Installed";
 "downloads.supported.coming_soon" = "Coming Soon";
 "downloads.supported.qwen4.subtitle" = "35B-A3B · GDN + QSA + 4-Stream HC + PLE · Recommended B=1–4";
 "downloads.supported.qwen38_27b.subtitle" = "27B Dense · 3:1 GDN + GQA · 512K/1M YaRN · Recommended B=1–4";
+"downloads.supported.muse15_30b.subtitle" = "30.5B Dense · 3:1 SWA-2048 + Global NoPE · Native 1M · Recommended B=1–4";
 "downloads.supported.qwen38_fn.subtitle" = "180B-A6.04B · GDN + QSA + 4-Stream HC + PLE · Recommended B=1–2";
 "downloads.supported.badge.recommended" = "Recommended";
 "downloads.supported.badge.original" = "Original";
@@ -2302,6 +2303,11 @@
 "downloads.supported.qwen38_27b.mivfp4e.detail" = "15.24 GiB · includes lossless VLM vision tower";
 "downloads.supported.qwen38_27b.draft.detail" = "Companion 4-bit speculative draft";
 "downloads.supported.qwen38_27b.draft_bf16.detail" = "Upstream z-lab BF16 draft weights";
+"downloads.supported.muse15_30b.mivfp4e.detail" = "18.99 GiB · lossless VLM vision tower · 39L BF16 + 13L Affine4 hybrid KV";
+"downloads.supported.muse15_30b.draft.detail" = "1.74 GiB · native block_size=16 companion 4-bit speculative draft";
+"downloads.supported.muse15_30b.draft_bf16.detail" = "Official Meta BF16 assistant draft weights (block_size=16)";
+"settings.miv.spec.muse15.hint" = "Muse-Glimmer-1.5-30B supports native block_size=16 drafts (DFlash2-MIVFP4 recommended); leaving draft block size empty or 0 auto-enables single-stream K=15 Tree16, B=4 single-tile micro-tree, and 39L SWA BF16 + 13L Global Affine4 hybrid KV under kv_dtype=bf16.";
+"settings.miv.muse15.reasoning_effort.hint" = "Muse-Glimmer uses reasoning_effort (low / medium / high / xhigh, default xhigh) instead of enable_thinking; for Anthropic API use thinking: adaptive/enabled and never pass thinking.type=disabled.";
 "downloads.supported.qwen38_fn.mivfp4e.detail" = "Public HF mirror not yet published; encode locally from BF16 via encoder/";
 "downloads.supported.qwen38_fn.bf16.detail" = "Official BF16 weights (for local P3v2 encoding)";
 "downloads.supported.qwen38_fn.draft_bf16.detail" = "Upstream incoai BF16 draft weights";

@@ -1337,7 +1337,13 @@ extension CoreService {
     nonisolated static func isDraftModel(_ item: MIVLibraryModel, meta: MIVModelMetadata) -> Bool {
         if meta.isDraft || meta.modelType == "draft" { return true }
         let dirName = URL(fileURLWithPath: item.directory).lastPathComponent.lowercased()
-        return item.title.lowercased().contains("dflash")
+        let titleLower = item.title.lowercased()
+        let isMuseAssistant = (dirName.contains("muse-glimmer") || dirName.contains("muse_glimmer") || dirName.contains("museglimmer"))
+            && (dirName.hasSuffix("-assistant") || dirName.hasSuffix("_assistant"))
+            || (titleLower.contains("muse-glimmer") || titleLower.contains("muse_glimmer") || titleLower.contains("museglimmer"))
+            && (titleLower.hasSuffix("-assistant") || titleLower.hasSuffix("_assistant"))
+        return isMuseAssistant
+            || titleLower.contains("dflash")
             || dirName.contains("dflash")
             || meta.weightFormat.lowercased().contains("dflash")
     }

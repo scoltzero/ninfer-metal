@@ -578,9 +578,9 @@ final class ModelLibraryTests: XCTestCase {
         XCTAssertEqual(q4ResolvedV2.engine[MIVQwen4DraftPolicy.key], "v2")
         XCTAssertEqual(q4ResolvedV2.engine["draft_dir"], qwen4DraftQ8v2.directory)
 
-        // Flagship downloads catalog covers all 3 supported models with MIVFP4e, BF16, and drafts.
+        // Flagship downloads catalog covers all 4 supported models with MIVFP4e, BF16, and drafts.
         let catalog = MIVSupportedDownloadCatalog.models
-        XCTAssertEqual(catalog.map(\.title), ["Qwen4-35B-A3B", "Qwen3.8-27B", "Qwen3.8-Flash-Next"])
+        XCTAssertEqual(catalog.map(\.title), ["Qwen4-35B-A3B", "Qwen3.8-27B", "Muse-Glimmer-1.5-30B", "Qwen3.8-Flash-Next"])
         XCTAssertEqual(catalog[0].items.compactMap(\.repoId), [
             "scoltzero/Qwen4-35B-A3B-MIVFP4e",
             "scoltzero/Qwen4-35B-A3B-MIVFP4e-heretic-mlx-trial33",
@@ -597,6 +597,12 @@ final class ModelLibraryTests: XCTestCase {
             "z-lab/Qwen3.8-27B-DFlash2",
         ])
         XCTAssertEqual(catalog[2].items.compactMap(\.repoId), [
+            "scoltzero/Muse-Glimmer-1.5-30B-MIVFP4e",
+            "meta-models/Muse-Glimmer-1.5-30B",
+            "scoltzero/Muse-Glimmer-1.5-30B-MIVFP4e-DFlash2-MIVFP4",
+            "meta-models/Muse-Glimmer-1.5-30B-assistant",
+        ])
+        XCTAssertEqual(catalog[3].items.compactMap(\.repoId), [
             "Qwen/Qwen3.8-Flash-Next",
             "incoai/Qwen3.8-Flash-Next-DFlash2",
         ])
@@ -2373,5 +2379,173 @@ final class ModelLibraryTests: XCTestCase {
         XCTAssertFalse(MIVSupportedDownloadCatalog.matches(item("qwen4-35b-mivfp4e-heretic-trial33"), row: MIVLibraryModel(directory: q4OnlyQ6.path), meta: q4OnlyQ6Meta))
         XCTAssertFalse(MIVSupportedDownloadCatalog.matches(item("qwen4-35b-mivfp4e-heretic-trial33"), row: MIVLibraryModel(directory: hereticNamed.path), meta: hereticNamedMeta))
         XCTAssertFalse(MIVSupportedDownloadCatalog.matches(item("qwen4-35b-mivfp4e-heretic-trial33"), row: MIVLibraryModel(directory: hereticRenamed.path), meta: hereticRenamedMeta))
+    }
+
+    func testMuseGlimmer15FamilyPresetsDraftsAndCatalogMatching() throws {
+        // 1. Family detection
+        for name in ["Muse-Glimmer-1.5-30B-MIVFP4e", "Muse-Glimmer-1.5-30B-MIVFP4e-Text", "Muse-Glimmer-1.5-30B-assistant"] {
+            XCTAssertEqual(MIVPresetModelFamily.detect(modelID: name), .muse_glimmer_15_30b, name)
+        }
+
+        // 2. Companion draft ranking: MIVFP4 > Q8 > BF16 / -assistant, rejecting cross-family drafts
+        let museMIVFP4 = (name: "Muse-Glimmer-1.5-30B-MIVFP4e-DFlash2-MIVFP4", directory: "/models/Muse-Glimmer-1.5-30B-MIVFP4e-DFlash2-MIVFP4")
+        let museQ8 = (name: "Muse-Glimmer-1.5-30B-MIVFP4e-DFlash2-Q8", directory: "/models/Muse-Glimmer-1.5-30B-MIVFP4e-DFlash2-Q8")
+        let museBF16 = (name: "Muse-Glimmer-1.5-30B-MIVFP4e-DFlash2-BF16", directory: "/models/Muse-Glimmer-1.5-30B-MIVFP4e-DFlash2-BF16")
+        let museAssistant = (name: "Muse-Glimmer-1.5-30B-assistant", directory: "/models/Muse-Glimmer-1.5-30B-assistant")
+        let q27bDraft = (name: "Qwen3.8-27B-MIVFP4e-DFlash2-MIVFP4", directory: "/models/Qwen3.8-27B-MIVFP4e-DFlash2-MIVFP4")
+        let q4Draft = (name: "Qwen4-35B-A3B-MIVFP4e-DFlash2-Q8-v1", directory: "/models/Qwen4-35B-A3B-MIVFP4e-DFlash2-Q8-v1")
+
+        XCTAssertEqual(
+            MIVModelPreset.preferredDraftDirectory(forModelName: "Muse-Glimmer-1.5-30B-MIVFP4e",
+                                                   candidates: [museAssistant, museBF16, museQ8, museMIVFP4, q27bDraft, q4Draft]),
+            museMIVFP4.directory
+        )
+        XCTAssertEqual(
+            MIVModelPreset.preferredDraftDirectory(forModelName: "Muse-Glimmer-1.5-30B-MIVFP4e",
+                                                   candidates: [museAssistant, museBF16, museQ8, q27bDraft]),
+            museQ8.directory
+        )
+        XCTAssertEqual(
+            MIVModelPreset.preferredDraftDirectory(forModelName: "Muse-Glimmer-1.5-30B-MIVFP4e",
+                                                   candidates: [museAssistant, q27bDraft, q4Draft]),
+            museAssistant.directory
+        )
+        XCTAssertNil(
+            MIVModelPreset.preferredDraftDirectory(forModelName: "Muse-Glimmer-1.5-30B-MIVFP4e",
+                                                   candidates: [q27bDraft, q4Draft])
+        )
+
+        // 3. Built-in presets & context quick options (no dead MTP preset, hybrid KV via bf16, draft_tokens=0 auto)
+        let presets = MIVBuiltInPreset.presets(for: .muse_glimmer_15_30b, preferredDraftDir: museMIVFP4.directory, hasEmbeddedMTP: false)
+        XCTAssertEqual(presets.map(\.id), [
+            "muse_glimmer_15_30b_dflash2_256k",
+            "muse_glimmer_15_30b_dflash2_1m_kvmem",
+            "muse_glimmer_15_30b_strict_bf16"
+        ])
+        for preset in presets {
+            var model = MIVLibraryModel(directory: "/models/Muse-Glimmer-1.5-30B-MIVFP4e")
+            preset.apply(to: &model.engine, preferredDraftDir: museMIVFP4.directory, modelName: "Muse-Glimmer-1.5-30B-MIVFP4e")
+            XCTAssertEqual(model.engine["kv_dtype"], "bf16")
+            XCTAssertEqual(model.engine["prefill_attention_mode"], "exact_nax")
+            XCTAssertEqual(model.engine["rope_scaling_mode"], "off")
+            if preset.id != "muse_glimmer_15_30b_strict_bf16" {
+                XCTAssertEqual(model.engine["draft_tokens"], "0")
+                XCTAssertEqual(model.engine["draft_dir"], museMIVFP4.directory)
+            }
+            XCTAssertNil(MIVKVAccelValidation.detailedWarning(engine: model.engine))
+            _ = try model.overlay()
+        }
+
+        let quickOpts = MIVModelContextQuickOption.options(for: .muse_glimmer_15_30b)
+        XCTAssertEqual(quickOpts.map(\.id), ["muse15_native_256k", "muse15_native_1m", "muse15_native_1m_kvmem"])
+        XCTAssertTrue(quickOpts.allSatisfy { $0.ropeMode == .off })
+
+        // Legacy hero preset preserves Muse bf16/exact_nax/draft_tokens=0 contract
+        var legacyMuse = MIVLibraryModel(directory: "/models/Muse-Glimmer-1.5-30B-MIVFP4e")
+        MIVModelPreset.fullSpeedDFlash2.apply(to: &legacyMuse.engine,
+                                              preferredDraftDir: museMIVFP4.directory,
+                                              modelName: "Muse-Glimmer-1.5-30B-MIVFP4e")
+        XCTAssertEqual(legacyMuse.engine["kv_dtype"], "bf16")
+        XCTAssertEqual(legacyMuse.engine["prefill_attention_mode"], "exact_nax")
+        XCTAssertEqual(legacyMuse.engine["draft_tokens"], "0")
+
+        // 4. draft_tokens=15 allowed for DFlash2, MTP still capped at 5
+        XCTAssertEqual(try ModelField.typed(["spec_backend": "dflash2", "draft_tokens": "15"], fields: ModelField.engine)["draft_tokens"] as? Int, 15)
+        XCTAssertThrowsError(try ModelField.typed(["spec_backend": "dflash2", "draft_tokens": "16"], fields: ModelField.engine))
+        XCTAssertThrowsError(try ModelField.typed(["spec_backend": "mtp", "draft_tokens": "6"], fields: ModelField.engine))
+
+        // 5. Partition classifies -assistant as draft even without config inspection
+        let mainMuse = MIVLibraryModel(directory: "/models/Muse-Glimmer-1.5-30B-MIVFP4e")
+        let assistantRow = MIVLibraryModel(directory: museAssistant.directory)
+        let part = CoreService.partitionLibraryRows([mainMuse, assistantRow]) { row in
+            row.directory == mainMuse.directory
+                ? MIVModelMetadata(weightFormat: "MIVFP4e", hasNativeMIV: true)
+                : MIVModelMetadata(weightFormat: "BF16", isDraft: false)
+        }
+        XCTAssertEqual(part.mainModels.map(\.apiID), ["Muse-Glimmer-1.5-30B-MIVFP4e"])
+        XCTAssertEqual(part.draftModels.map(\.apiID), ["Muse-Glimmer-1.5-30B-assistant"])
+
+        // 6. 3-tier catalog matching for Muse main, -Text, BF16, DFlash2-MIVFP4, and -assistant
+        let fm = FileManager.default
+        let root = fm.temporaryDirectory.appendingPathComponent("miv-muse-catalog-\(UUID().uuidString)")
+        try fm.createDirectory(at: root, withIntermediateDirectories: true)
+        defer { try? fm.removeItem(at: root) }
+
+        func item(_ id: String) -> MIVSupportedDownloadItem {
+            MIVSupportedDownloadCatalog.models.flatMap(\.items).first { $0.id == id }!
+        }
+        func makeMIV2Data(manifestJSON: String) -> Data {
+            let manifest = Data(manifestJSON.utf8)
+            var header = Data(count: 64)
+            header.replaceSubrange(0..<8, with: Data("MIV2\0\0\0\0".utf8))
+            var offset: UInt64 = 64
+            var length: UInt64 = UInt64(manifest.count)
+            header.replaceSubrange(16..<24, with: Data(bytes: &offset, count: 8))
+            header.replaceSubrange(24..<32, with: Data(bytes: &length, count: 8))
+            return header + manifest
+        }
+        func makeSafetensorsData(headerJSON: String) -> Data {
+            let hdr = Data(headerJSON.utf8)
+            var len: UInt64 = UInt64(hdr.count)
+            return Data(bytes: &len, count: 8) + hdr + Data(repeating: 0, count: 16)
+        }
+        func writeJSON(_ obj: [String: Any], to url: URL) throws {
+            try JSONSerialization.data(withJSONObject: obj, options: [.sortedKeys]).write(to: url)
+        }
+        func makeDir(_ name: String) throws -> URL {
+            let dir = root.appendingPathComponent(name, isDirectory: true)
+            try fm.createDirectory(at: dir, withIntermediateDirectories: true)
+            return dir
+        }
+
+        let museConfig: [String: Any] = [
+            "model_type": "muse_glimmer",
+            "architectures": ["MuseGlimmerForConditionalGeneration"],
+            "text_config": ["num_hidden_layers": 52, "hidden_size": 6656],
+        ]
+        let museDraftConfig: [String: Any] = [
+            "model_type": "qwen3",
+            "architectures": ["DFlash2DraftModel"],
+            "num_hidden_layers": 5,
+            "hidden_size": 6656,
+            "dflash_config": ["target_layer_ids": [1, 13, 25, 37, 49]],
+        ]
+
+        let renamedMain = try makeDir("my-muse-main")
+        try writeJSON(museConfig, to: renamedMain.appendingPathComponent("config.json"))
+        try writeJSON(["quant_format": "mivfp4e"], to: renamedMain.appendingPathComponent("model_pack.json"))
+        try makeMIV2Data(manifestJSON: #"{"objects":[]}"#).write(to: renamedMain.appendingPathComponent("model.miv"))
+        let renamedMainMeta = CoreService.inspectModelDirectory(renamedMain, isInHFCache: false)
+        XCTAssertTrue(MIVSupportedDownloadCatalog.matches(item("muse15-30b-mivfp4e"), row: MIVLibraryModel(directory: renamedMain.path), meta: renamedMainMeta))
+        XCTAssertFalse(MIVSupportedDownloadCatalog.matches(item("muse15-30b-bf16"), row: MIVLibraryModel(directory: renamedMain.path), meta: renamedMainMeta))
+
+        let textOnly = try makeDir("Muse-Glimmer-1.5-30B-MIVFP4e-Text")
+        try writeJSON(museConfig, to: textOnly.appendingPathComponent("config.json"))
+        try writeJSON(["quant_format": "mivfp4e"], to: textOnly.appendingPathComponent("model_pack.json"))
+        try makeMIV2Data(manifestJSON: #"{"objects":[]}"#).write(to: textOnly.appendingPathComponent("model.miv"))
+        let textOnlyMeta = CoreService.inspectModelDirectory(textOnly, isInHFCache: false)
+        XCTAssertTrue(MIVSupportedDownloadCatalog.matches(item("muse15-30b-mivfp4e"), row: MIVLibraryModel(directory: textOnly.path), meta: textOnlyMeta))
+
+        let rawBF16 = try makeDir("muse-raw-bf16")
+        try writeJSON(museConfig, to: rawBF16.appendingPathComponent("config.json"))
+        try makeSafetensorsData(headerJSON: #"{"w":{}}"#).write(to: rawBF16.appendingPathComponent("model.safetensors"))
+        let rawBF16Meta = CoreService.inspectModelDirectory(rawBF16, isInHFCache: false)
+        XCTAssertTrue(MIVSupportedDownloadCatalog.matches(item("muse15-30b-bf16"), row: MIVLibraryModel(directory: rawBF16.path), meta: rawBF16Meta))
+        XCTAssertFalse(MIVSupportedDownloadCatalog.matches(item("muse15-30b-mivfp4e"), row: MIVLibraryModel(directory: rawBF16.path), meta: rawBF16Meta))
+
+        let draftM4 = try makeDir("my-muse-draft-fp4")
+        try writeJSON(museDraftConfig, to: draftM4.appendingPathComponent("config.json"))
+        try writeJSON(["quant_format": "dflash2_mivfp4", "dflash2_quant": "mivfp4"], to: draftM4.appendingPathComponent("model_pack.json"))
+        try makeMIV2Data(manifestJSON: #"{"objects":[]}"#).write(to: draftM4.appendingPathComponent("model.miv"))
+        let draftM4Meta = CoreService.inspectModelDirectory(draftM4, isInHFCache: false)
+        XCTAssertTrue(MIVSupportedDownloadCatalog.matches(item("muse15-30b-draft-mivfp4"), row: MIVLibraryModel(directory: draftM4.path), meta: draftM4Meta))
+        XCTAssertFalse(MIVSupportedDownloadCatalog.matches(item("muse15-30b-draft-bf16"), row: MIVLibraryModel(directory: draftM4.path), meta: draftM4Meta))
+
+        let draftBF16 = try makeDir("Muse-Glimmer-1.5-30B-assistant")
+        try writeJSON(museDraftConfig, to: draftBF16.appendingPathComponent("config.json"))
+        try makeSafetensorsData(headerJSON: #"{"w":{}}"#).write(to: draftBF16.appendingPathComponent("model.safetensors"))
+        let draftBF16Meta = CoreService.inspectModelDirectory(draftBF16, isInHFCache: false)
+        XCTAssertTrue(MIVSupportedDownloadCatalog.matches(item("muse15-30b-draft-bf16"), row: MIVLibraryModel(directory: draftBF16.path), meta: draftBF16Meta))
+        XCTAssertFalse(MIVSupportedDownloadCatalog.matches(item("muse15-30b-draft-mivfp4"), row: MIVLibraryModel(directory: draftBF16.path), meta: draftBF16Meta))
     }
 }

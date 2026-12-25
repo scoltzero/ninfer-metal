@@ -1228,10 +1228,22 @@ private struct MIVModelSettings: View {
         if let levels = running?.capabilities?.thinking?.reasoningEffort?.levels, !levels.isEmpty {
             return levels
         }
-        return running?.reasoningEfforts ?? []
+        if let levels = running?.reasoningEfforts, !levels.isEmpty {
+            return levels
+        }
+        if MIVPresetModelFamily.detect(modelID: draft.apiID, directory: draft.directory) == .muse_glimmer_15_30b {
+            return ["low", "medium", "high", "xhigh"]
+        }
+        return []
     }
     private var reportedDefaultReasoningEffort: String? {
-        running?.capabilities?.thinking?.reasoningEffort?.defaultLevel
+        if let def = running?.capabilities?.thinking?.reasoningEffort?.defaultLevel, !def.isEmpty {
+            return def
+        }
+        if MIVPresetModelFamily.detect(modelID: draft.apiID, directory: draft.directory) == .muse_glimmer_15_30b {
+            return "xhigh"
+        }
+        return nil
     }
     private var configured: MIVConfiguredModel? {
         service.configuredModels.first { CoreService.normalPath($0.directory) == draft.directory && (draft.sourceID == nil || $0.id == draft.sourceID) }
@@ -1583,6 +1595,14 @@ private struct MIVModelSettings: View {
                     fields(ModelField.advanced, title: "适配器与模板")
                     fields(ModelField.generation.filter { ["reasoning_effort", "chat_template_kwargs"].contains($0.id) },
                            title: "对话模板参数", generation: true)
+                    if MIVPresetModelFamily.detect(modelID: draft.apiID, directory: draft.directory) == .muse_glimmer_15_30b {
+                        HintLine(text: String(
+                            localized: "settings.miv.muse15.reasoning_effort.hint",
+                            defaultValue: "Muse-Glimmer 模板使用 reasoning_effort（low / medium / high / xhigh，默认 xhigh）而非 enable_thinking；Anthropic 接口请使用 thinking: adaptive/enabled，切勿传 thinking.type=disabled。"
+                        ))
+                        .padding(.horizontal, 28)
+                        .padding(.top, 10)
+                    }
 
                 case .miv:
                     HStack(alignment: .firstTextBaseline) {
@@ -2120,6 +2140,16 @@ private struct MIVModelSettings: View {
             HintLine(text: String(
                 localized: "settings.miv.spec.qwen4_policy.hint",
                 defaultValue: "v2 · Thinking：思考链更强（W2 AL +4.4%）；v1 · 代码/并发：代码 / 非思考 / T=0 / 并发更强（W1 AL +4.8% · W4 +37% · B=4 +4.7%）；自动：B=1 思考用 v2，其余与 B≥2 并发用 v1。"
+            ))
+            .padding(.horizontal, 28)
+            .padding(.top, 10)
+        }
+
+        if mode == .dflash2,
+           MIVPresetModelFamily.detect(modelID: draft.apiID, directory: draft.directory) == .muse_glimmer_15_30b {
+            HintLine(text: String(
+                localized: "settings.miv.spec.muse15.hint",
+                defaultValue: "Muse-Glimmer-1.5-30B 原生支持 block_size=16 草稿（推荐 DFlash2-MIVFP4）；将草稿块大小留空或填 0 将自动启用单流 K=15 Tree16 与 B=4 单瓦微树，并随 kv_dtype=bf16 自动开启 39L SWA BF16 + 13L Global Affine4 混合 KV。"
             ))
             .padding(.horizontal, 28)
             .padding(.top, 10)
