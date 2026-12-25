@@ -1,6 +1,6 @@
-# `encoder/` — `mivfp4` / `mivfp4e` Offline Quantizer & Closed-Loop Calibrator
+# `encoder/` — `mivfp4` / `mivfp4e` / `mivt25e` Offline Quantizer & Closed-Loop Calibrator
 
-`encoder/m5_mivfp4_quantize.py` is the hardware-co-designed offline weight encoder targeting Apple M5 Ultra (`applegpu_g17d` NAX + Dual-ANE) single-copy `4.50 bpw` (`mivfp4`) and `~4.7 bpw` mixed-precision (`mivfp4e`) `.miv` v2.1 artifacts.
+`encoder/m5_mivfp4_quantize.py` is the hardware-co-designed offline weight encoder targeting Apple M5 Ultra (`applegpu_g17d` NAX + Dual-ANE) single-copy `4.50 bpw` (`mivfp4`) and `~4.7 bpw` mixed-precision (`mivfp4e`) `.miv` v2.1 artifacts. For **DeepSeek-V4.1-Flash-1214 (`763B`)**, `encoder/m5_mivt_quantize.py` compiles official weights locally into 3-file decoupled Tier-A **`MIVT2.5e`** (`~2.55 bpw`, `<= 205 GB` resident + SSD-offloaded Engram).
 
 ## Source Format Routing & Guardrails (`classify_mivfp4_source`)
 
@@ -96,5 +96,32 @@ python3 encoder/split_qwen4_three_file.py \
 
 > [!IMPORTANT]
 > **SpinQuant `R₁` Pairing for DFlash2 Drafts (`BF16` / `Q8` / `MIVFP4`)**: When SpinQuant is enabled (`--closed-loop` on, default), a DFlash2 draft must use the exact `R₁` matrix saved in the target model's `miv_rotation_basis.safetensors` (either quantized together via `--dflash2-dir` / MIV.app's **Companion DFlash2 Draft**, or converted later from raw draft weights with `--rotation-basis <target-model-dir>`). Standalone DFlash2 packing in `MIV.app` skips `R₁` by default and is not auto-updated if you quantize a target later. Because the runtime loader does not yet verify an `R₁` fingerprint between target and draft, verify third-party jointly-quantized drafts by matching the draft `model.miv` SHA-256 against `companion_dflash2.artifact_sha256` in the target's `model.miv.conversion.json`.
+
+## DeepSeek-V4.1-Flash-1214 Local `MIVT2.5e` Encoding (`m5_mivt_quantize.py`)
+
+DeepSeek-V4.1-Flash-1214 (`763B`) is supported strictly via **local compilation from official [`deepseek-ai/DeepSeek-V4.1-Flash-1214`](https://huggingface.co/deepseek-ai/DeepSeek-V4.1-Flash-1214) weights** (no pre-quantized HF mirror). It can also be launched through **`MIV.app` Quantization Studio**, which exposes `MIVT2.5e` (256 GiB tier) / `MIVFP4e` (512 GiB tier), FP8/Q6 Engram selection, and `--resume`.
+
+```bash
+# 1. Build the Metal GPU tail-biting cyclic Viterbi trellis helper
+sh encoder/metal/build.sh /path/to/encoder-tools
+
+# 2. Dry-run memory and bit-budget plan (--plan-only)
+python3 encoder/m5_mivt_quantize.py \
+  --source /path/to/DeepSeek-V4.1-Flash-1214 \
+  --tier A --engram-format fp8 \
+  --metal-dir /path/to/encoder-tools \
+  --plan-only
+
+# 3. Full Tier-A (256 GiB) 3-file encoding with atomic --resume
+#    Add --stage-dir /Volumes/<fast-ssd>/dsv41_stage to stage intermediates externally;
+#    switch --engram-format q6 to save ~40 GB of SSD space (~162 GB vs 202.76 GB FP8 0-ULP).
+python3 encoder/m5_mivt_quantize.py \
+  --source /path/to/DeepSeek-V4.1-Flash-1214 \
+  --output-dir /path/to/DeepSeek-V4.1-Flash-1214-MIVT2.5e \
+  --tier A --engram-format fp8 --resume \
+  --metal-dir /path/to/encoder-tools
+```
+
+Output is a 3-file decoupled artifact: `model.miv` (`198.94 GB`) + `mtp.miv` (`5.57 GB`) = **`204.51 GB` resident** + `engram.miv` (`202.76 GB` FP8 0-ULP or `~162 GB` Q6 SSD offload, `0 B` GPU Engram). On a 256 GiB M5 Ultra, set `iogpu.wired_limit_mb=256000`.
 
 > Legacy path `miv/tools/m5_mivfp4_quantize.py` remains as a thin compatibility forwarding shim.
