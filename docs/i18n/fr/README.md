@@ -9,7 +9,7 @@
 <p align="center">
   <a href="https://github.com/scoltzero/ninfer-metal/stargazers"><img src="https://img.shields.io/github/stars/scoltzero/ninfer-metal?style=flat-square&logo=github" alt="GitHub Stars" /></a>
   <a href="https://github.com/scoltzero/ninfer-metal/releases"><img src="https://img.shields.io/github/downloads/scoltzero/ninfer-metal/total?style=flat-square" alt="GitHub Downloads" /></a>
-  <a href="https://github.com/scoltzero/ninfer-metal/releases/tag/v0.2.3"><img src="https://img.shields.io/badge/release-v0.2.3-264742?style=flat-square" alt="Latest Release v0.2.3" /></a>
+  <a href="https://github.com/scoltzero/ninfer-metal/releases/tag/v0.2.4"><img src="https://img.shields.io/badge/release-v0.2.4-264742?style=flat-square" alt="Latest Release v0.2.4" /></a>
   <img src="https://img.shields.io/badge/platform-Apple%20M5%20Series%20%C2%B7%20macOS%2027%2B-18181b?style=flat-square" alt="Platform Apple M5 Series macOS 27+" />
   <img src="https://img.shields.io/badge/backend-Pure%20Metal%204%20%2F%20NAX%20%2B%20Dual--ANE-4b6268?style=flat-square" alt="Backend Pure Metal 4 / NAX + Dual-ANE" />
   <a href="../../../LICENSE"><img src="https://img.shields.io/badge/License-GPLv3-52525b.svg?style=flat-square" alt="License GPL-3.0" /></a>
@@ -191,7 +191,7 @@ Chaque modèle phare est évalué proprement sur le même **Apple M5 Ultra physi
 
 *(Inventaire complet fichier par fichier des 57 shaders `.metal` et modules `miv/src/` : [`docs/architecture.md`](../../architecture.md).)*
 
-### 2. Évolution des Versions (`v0.0.1` → `v0.1.0` → `v0.2.0` → `v0.2.1` → `v0.2.2` → `v0.2.3`)
+### 2. Évolution des Versions (`v0.0.1` → `v0.1.0` → `v0.2.0` → `v0.2.1` → `v0.2.2` → `v0.2.3` → `v0.2.4`)
 
 | Version | Évolution Architecturale |
 |---|---|
@@ -200,7 +200,8 @@ Chaque modèle phare est évalué proprement sur le même **Apple M5 Ultra physi
 | **`v0.2.0`** | Ajout d'**Arch-3 (GDN + QSA + 4-Stream HC + N-gram PLE)** avec **isolation géométrique physique stricte** entre **`Arch-3a` (`Qwen3.8-Flash-Next`)** et **`Arch-3b` (`Qwen4-35B-A3B`)** ; double prise `DFlash2` alignée upstream ; staging PLE `mmap` parallèle ; passerelle Rust embarquée **Shepherd Model Gateway (`smg`)** avec compatibilité 9-harness & cache L3 de tours d'outils canoniques `PostDecode`. |
 | **`v0.2.1`** | **Qwen4-35B-A3B Stage 1–9** : arbre spéculatif hybride `16-row` à priorité d'enveloppe concave isotonique, pipeline GPU `DraftAhead` (`99.83%` d'occupation), `80-TG 62-GPR hc_read _r6` et slab KV dynamique Stage 6D (`41.1–47.2 GiB` UMA mono-flux). **Stage 9C** `DFlash2-Q8-v2` auto-distillé + routage double brouillon **`--draft-policy {v1,v2,auto}`** (`v2` pour `B=1` Thinking, `v1` pour code/no-think/`T=0`/`B≥2`). **`MIV.app`** : sélecteur Qwen4 à 3 modes et catalogue de téléchargement des 3 modèles phares. |
 | **`v0.2.2`** | **Extension progressive des slots & frein de marge UMA** : suppression de la barrière TTFT à froid `B=4`/`B=8`, allocation progressive hors thread worker, croissance sécurisée du slab KV Stage 6D-D, diagnostic Top-3 `libproc`, réduction des slots inactifs et `POST /v1/models/{id}/slots`. **`MIV.app`** : modèles de démarrage manquants ignorés avec avertissement, identification à 3 niveaux des téléchargements et moniteur **Network Activity (`NET`)** dans la barre des menus. |
-| **`v0.2.3`** *(version actuelle)* | **Moteur dédié Apple10+ (série `M5`), prefill P4 & offload SSD Qwen4-35B-A3B et adaptation Multi-SKU M5** : garde fail-fast Apple10+ (chemins Apple9/M4 supprimés) ; le prefill P4 surpasse Splash 1.9.1 de `≤512 → 256K`, offload SSD `PleRowCache` Q4/Q6 (`auto` par défaut), recouvrement PLE `mmap` Tree16, slots `B=4` parallèles paresseux (`659–685 tok/s`), `index_scores` BF16 par paliers, optimisations KV/préfixe Stage 4–7 ; adaptation `64c Ultra / 40c Max / 20c Pro` ; et publication de **`Qwen4-35B-A3B-MIVFP4e-heretic-mlx-trial33`**. |
+| **`v0.2.3`** | **Moteur dédié Apple10+ (série `M5`), prefill P4 & offload SSD Qwen4-35B-A3B et adaptation Multi-SKU M5** : garde fail-fast Apple10+ (chemins Apple9/M4 supprimés) ; le prefill P4 surpasse Splash 1.9.1 de `≤512 → 256K`, offload SSD `PleRowCache` Q4/Q6 (`auto` par défaut), recouvrement PLE `mmap` Tree16, slots `B=4` parallèles paresseux (`659–685 tok/s`), `index_scores` BF16 par paliers, optimisations KV/préfixe Stage 4–7 ; adaptation `64c Ultra / 40c Max / 20c Pro` ; et publication de **`Qwen4-35B-A3B-MIVFP4e-heretic-mlx-trial33`**. |
+| **`v0.2.4`** *(version actuelle)* | **DeepSeek-V4.1-Flash-1214 (`763B`, `MIVT2.5e` local via `encoder/`) & Muse-Glimmer-1.5-30B (`30.5B`, `MIVFP4e` + `DFlash2-MIVFP4`)** : ajout des noyaux isolés **Arch-4** MLA/CSA2/Sinkhorn HC/Engram/DSpark et de l'optimisation `S0–S6-D` (`204.51 GB` résidents + Engram SSD, CED prefill `32K–256K 3.5K–3.7K tok/s`, `PR #6574 MTP 98.14`, MTP par lots `B=2/4` ; encodage local `encoder/` uniquement) ; ajout d'**Arch-2b** `hd=128 GQA=16`, KV hybride officiel (`39L SWA BF16 + 13L Global Affine4_g128`), micro-arbre `M=16` `B=4 × 4-node`, parseur SMG ATEM `reasoning_effort` et mises à jour Téléchargements / Modèles / Quantization Studio dans `MIV.app`. |
 
 ### 3. Deux Voies d'Extension de Micro-Noyaux, Règles d'Écriture & Skill Multi-Agent
 

@@ -1,8 +1,8 @@
 # Documentation Index
 
-Current release badge: **`v0.2.3`** *(Apple10+ M5 bare-metal engine, Qwen4-35B-A3B P4 prefill & `PleRowCache` SSD offload & Tree16 `mmap` PLE & lazy `B=4` slots, Multi-SKU 64c/40c/20c M5 adaptation, and `heretic-mlx` Trial 33 release)*.
+Current release badge: **`v0.2.4`** *(DeepSeek-V4.1-Flash-1214 `MIVT2.5e` local `encoder/` build, Muse-Glimmer-1.5-30B `MIVFP4e` + `DFlash2-MIVFP4` with Hybrid KV & `M=16` micro-tree & ATEM parser, and `MIV.app` Downloads/Models/Quantization Studio updates)*.
 
-Primary user-facing guides ship in **8 languages** (English canonical paths + `docs/i18n/<lang>/`; all 8 README locales are synchronized for `v0.2.3`):
+Primary user-facing guides ship in **8 languages** (English canonical paths + `docs/i18n/<lang>/`; all 8 README locales are synchronized for `v0.2.4`):
 
 [English](../README.md) | [简体中文](i18n/zh-CN/README.md) | [繁體中文](i18n/zh-TW/README.md) | [日本語](i18n/ja/README.md) | [한국어](i18n/ko/README.md) | [Español](i18n/es/README.md) | [Français](i18n/fr/README.md) | [Deutsch](i18n/de/README.md)
 
@@ -25,7 +25,7 @@ Primary user-facing guides ship in **8 languages** (English canonical paths + `d
 | Document | Summary |
 |---|---|
 | **[Getting Started & Configuration](getting-started.md)** | Prerequisites, zero-MLX CMake build, `packer/` & `encoder/` usage, **SpinQuant $R_1$ DFlash2 pairing rules**, SMG `serve/` & `MIV.app` setup, complete 15-key `kv_accel_*` / `rope_scaling_*` TOML/CLI/Env table, and low-level CLI/daemon usage |
-| **[Architecture, Microkernel Map & Evolution](architecture.md)** | Full `miv/src/` & 57 `miv/kernels/*.metal` mapping by compute architecture (`Arch-1`–`Arch-4`, `Arch-S`), `v0.0.1 → v0.1.0 → v0.2.0 → v0.2.1 → v0.2.2 → v0.2.3` evolution, UMA 2-tier `ActKV-Lite` + `KVMem` + `Dynamic YaRN`, and SMG server topology |
+| **[Architecture, Microkernel Map & Evolution](architecture.md)** | Full `miv/src/` & 57 `miv/kernels/*.metal` mapping by compute architecture (`Arch-1`–`Arch-4`, `Arch-S`), `v0.0.1 → v0.1.0 → v0.2.0 → v0.2.1 → v0.2.2 → v0.2.3 → v0.2.4` evolution, UMA 2-tier `ActKV-Lite` + `KVMem` + `Dynamic YaRN`, and SMG server topology |
 | **[`ninfer-metal.toml`](../serve/config/ninfer-metal.toml)** & **[`.example`](../serve/config/ninfer-metal.toml.example)** | Ready-to-run defaults and full commented reference |
 
 ---

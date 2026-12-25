@@ -10,7 +10,7 @@
 <p align="center">
   <a href="https://github.com/scoltzero/ninfer-metal/stargazers"><img src="https://img.shields.io/github/stars/scoltzero/ninfer-metal?style=flat-square&logo=github" alt="GitHub Stars" /></a>
   <a href="https://github.com/scoltzero/ninfer-metal/releases"><img src="https://img.shields.io/github/downloads/scoltzero/ninfer-metal/total?style=flat-square" alt="GitHub Downloads" /></a>
-  <a href="https://github.com/scoltzero/ninfer-metal/releases/tag/v0.2.3"><img src="https://img.shields.io/badge/release-v0.2.3-264742?style=flat-square" alt="Latest Release v0.2.3" /></a>
+  <a href="https://github.com/scoltzero/ninfer-metal/releases/tag/v0.2.4"><img src="https://img.shields.io/badge/release-v0.2.4-264742?style=flat-square" alt="Latest Release v0.2.4" /></a>
   <img src="https://img.shields.io/badge/platform-Apple%20M5%20Series%20%C2%B7%20macOS%2027%2B-18181b?style=flat-square" alt="Platform Apple M5 Series macOS 27+" />
   <img src="https://img.shields.io/badge/backend-Pure%20Metal%204%20%2F%20NAX%20%2B%20Dual--ANE-4b6268?style=flat-square" alt="Backend Pure Metal 4 / NAX + Dual-ANE" />
   <a href="../../../LICENSE"><img src="https://img.shields.io/badge/License-GPLv3-52525b.svg?style=flat-square" alt="License GPL-3.0" /></a>
@@ -192,7 +192,7 @@ python3 encoder/m5_mivfp4_quantize.py --source /path/to/bf16-or-fp8 --output-dir
 
 *（全部 57 个 `.metal` 着色器与 `miv/src/` 逐文件明细表见 [`architecture.md`](architecture.md)。）*
 
-### 2. 架构版本演进史（`v0.0.1` → `v0.1.0` → `v0.2.0` → `v0.2.1` → `v0.2.2` → `v0.2.3`）
+### 2. 架构版本演进史（`v0.0.1` → `v0.1.0` → `v0.2.0` → `v0.2.1` → `v0.2.2` → `v0.2.3` → `v0.2.4`）
 
 | 版本 | 架构演进要点 |
 |---|---|
@@ -201,7 +201,8 @@ python3 encoder/m5_mivfp4_quantize.py --source /path/to/bf16-or-fp8 --output-dir
 | **`v0.2.0`** | 全面支持 **Arch-3（GDN + QSA + 4-Stream HC + N-gram PLE）** 并确立**按几何物理隔离**规范（**`Arch-3a` `Qwen3.8-Flash-Next`** 与 **`Arch-3b` `Qwen4-35B-A3B`** 零回归并存）；双路线 `DFlash2` 抽头；并行 `mmap` PLE 预取；内嵌 Rust **Shepherd Model Gateway (`smg`)**，补齐 9-Harness 协议兼容与 L3 工具流 `PostDecode` 零重算缓存。 |
 | **`v0.2.1`** | **Qwen4-35B-A3B Stage 1–9**：`16-row` 混合推测树与等调上凹包络优先级、`DraftAhead` GPU 尾流水（`99.83%` 占空比）、`80-TG 62-GPR hc_read _r6` 与 Stage 6D 动态 KV Slab（单流 `41.1–47.2 GiB` UMA）。**Stage 9C** 自蒸馏 `DFlash2-Q8-v2` 与按负载择优双草稿 **`--draft-policy {v1,v2,auto}`**（`B=1` Thinking 用 `v2`，代码/非思考/`T=0`/`B≥2` 用 `v1`）。**`MIV.app`** 新增 Qwen4 三档草稿选择器与旗舰三模型下载中心。 |
 | **`v0.2.2`** | **流式并发槽位扩展与 UMA 余量制动**：消除冷启动 `B=4`/`B=8` TTFT 屏障，工作线程外渐进扩容，保护 Stage 6D-D KV Slab 并发增长，新增 `libproc` Top-3 进程诊断、空闲槽位收缩与 `POST /v1/models/{id}/slots` 控制。**`MIV.app`**：缺失启动模型改为告警跳过，下载中心升级为三级模型身份识别，新增菜单栏实时 **Network Activity (`NET`)** 网速监控。 |
-| **`v0.2.3`** *（当前版本）* | **Apple10+（M5 系列）专用引擎、Qwen4-35B-A3B P4 Prefill 与 SSD Offload、多 SKU 适配**：启用 Apple10+ 快速失败校验（移除 Apple9/M4 推理回退）；P4 Prefill 全长度（`≤512 → 256K`）超越 Splash 1.9.1，`PleRowCache` Q4/Q6 SSD Offload（`auto` 默认），Tree16 `mmap` PLE 重叠，懒并行 `B=4` 槽位（`659–685 tok/s`），BF16 分档 `index_scores`，Stage 4–7 KV/前缀优化；适配 `64c Ultra / 40c Max / 20c Pro`；发布 **`Qwen4-35B-A3B-MIVFP4e-heretic-mlx-trial33`**。 |
+| **`v0.2.3`** | **Apple10+（M5 系列）专用引擎、Qwen4-35B-A3B P4 Prefill 与 SSD Offload、多 SKU 适配**：启用 Apple10+ 快速失败校验（移除 Apple9/M4 推理回退）；P4 Prefill 全长度（`≤512 → 256K`）超越 Splash 1.9.1，`PleRowCache` Q4/Q6 SSD Offload（`auto` 默认），Tree16 `mmap` PLE 重叠，懒并行 `B=4` 槽位（`659–685 tok/s`），BF16 分档 `index_scores`，Stage 4–7 KV/前缀优化；适配 `64c Ultra / 40c Max / 20c Pro`；发布 **`Qwen4-35B-A3B-MIVFP4e-heretic-mlx-trial33`**。 |
+| **`v0.2.4`** *（当前版本）* | **DeepSeek-V4.1-Flash-1214（`763B`，本地 `encoder/` `MIVT2.5e`）与 Muse-Glimmer-1.5-30B（`30.5B`，`MIVFP4e` + `DFlash2-MIVFP4`）**：新增独立隔离 **Arch-4** MLA/CSA2/Sinkhorn HC/Engram/DSpark 微内核与 `S0–S6-D` 压榨（`204.51 GB` 常驻 + SSD Engram，CED Prefill `32K–256K 3.5K–3.7K tok/s`，`PR #6574 MTP 98.14`，批量 `B=2/4` MTP；仅本地 `encoder/` 编译）；新增 **Arch-2b** `hd=128 GQA=16`、官方混合 KV（`39L SWA BF16 + 13L Global Affine4_g128`）、`M=16` `B=4 × 4-node` 微树、SMG ATEM `reasoning_effort` 解析器及 `MIV.app` 下载/模型/量化工作台适配。 |
 
 ### 3. 双通道微内核更新、编写规范与跨 Agent 通用压榨 Skill
 

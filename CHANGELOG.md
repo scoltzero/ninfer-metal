@@ -5,9 +5,9 @@ Official releases: [GitHub Releases](https://github.com/scoltzero/ninfer-metal/r
 
 ---
 
-## [Unreleased]
+## [v0.2.4] — 2026-12-25
 
-Added full Apple10 (`M5` series) support and roofline squeezing for two new flagship architectures: **DeepSeek-V4.1-Flash-1214 (`763B`, `MIVT2.5e` local `encoder/` build only)** and **Muse-Glimmer-1.5-30B (`30.5B` Dense, `MIVFP4e` + `DFlash2-MIVFP4`)**, plus `MIV.app` Downloads / Models / Quantization Studio integration and synchronized 8-locale READMEs.
+Added full Apple10 (`M5` series) support and roofline squeezing for two new flagship architectures: **DeepSeek-V4.1-Flash-1214 (`763B`, `MIVT2.5e` local `encoder/` build only)** and **Muse-Glimmer-1.5-30B (`30.5B` Dense, `MIVFP4e` + `DFlash2-MIVFP4`)**, `MIV.app` Downloads / Models / Quantization Studio integration, synchronized 8-locale READMEs, and official **`MIV-v0.2.4-macos-arm64.dmg`** packaging.
 
 ### DeepSeek-V4.1-Flash-1214 (`MIVT2.5e`, 763B · Local `encoder/` Build, `169634b8`, `d0987019`)
 - **Local `encoder/` compilation (no pre-quantized HF mirror)**: Added streaming offline trellis quantizer `encoder/m5_mivt_quantize.py`, Metal GPU tail-biting cyclic Viterbi solver (`encoder/metal/trellis_search.metal`, `encoder/metal/trellis_bridge.mm`, `encoder/m5_mivt_metal.py`), and exact Engram hash-table exporter (`encoder/export_dsv41_engram_hash_table.py`). Encodes official [`deepseek-ai/DeepSeek-V4.1-Flash-1214`](https://huggingface.co/deepseek-ai/DeepSeek-V4.1-Flash-1214) (`40L`, `H=5120`, `384×6 + 1 shared` MoE, `sliding_window=128`, `index_topk=512`, 4-stream Sinkhorn HC, `16M`-vocab Engram, embedded 3L `DSpark` MTP, native `1M` context) into 3-file decoupled Tier-A **`MIVT2.5e`** (`model.miv` `198.94 GB` + `mtp.miv` `5.57 GB` = `204.51 GB` resident + `engram.miv` `202.76 GB` FP8 0-ULP or `~162 GB` Q6 SSD offload; `0 B` GPU Engram; `--resume` supported; `MIVFP4e` tier available for 512 GiB hosts).
@@ -32,6 +32,9 @@ Added full Apple10 (`M5` series) support and roofline squeezing for two new flag
   - Multi-turn warm `Thinking ON` (`16K / 32K / 52K / 259K`, `effort=high`): `T=0.6` `153.4 / 108.4 / 126.0 / 91.5 tok/s` (`max_gap 26.4–40.5 ms`); Meta dual-contract `T=1.0, top_p=0.95, top_k=64`: `117.8 / 101.2 / 119.2 / 74.8 tok/s`.
   - Quality & Safety Gates: `PPL n=512` `9.4093` vs `BF16_ALL 9.5239` (`cos=0.99813`, `top1` match), `n=8192` `1.8084` vs `1.9309` (`cos=0.99681`), `2× cold 0-bit` determinism (`64/64` tokens identical), `Passkey 32K–128K 9/9 + 256K 3/3`, `ATEM` tool-calling (`3/3` nonstream + `1/1` stream + `4/4` `reasoning_effort`, `0` leak), Apple10 `56 libs / 3,405 kernels / 6,810 PSOs` **`0 B` spill** (`max_tg_sram = 16,384 B`), `ctest -L core 56/56`, Rust `cargo test --lib 46/46`, `pytest 2/2`, `swift test 77/77`.
 - **`MIV.app` & Docs (`987f2513`)**: Added `Muse-Glimmer-1.5-30B` to Flagship Downloads (4 items + 3-tier SHA-16 matching), Models presets (`256K` / `1M KVMem` / `Strict BF16`), `draft_tokens 0..15` range, `reasoning_effort` fallback + ATEM/hybrid-KV hints, EN/ZH localizations, unit tests (`77/77`), and all 8 locale READMEs.
+
+### CI & Packaging
+- Official **`MIV-v0.2.4-macos-arm64.dmg`** + `.dmg.sha256` built and published alongside `ninfer-metal-v0.2.4-macos27-arm64.tar.gz` + `.tar.gz.sha256`, `provider.json`, and `latest.json`.
 
 ---
 

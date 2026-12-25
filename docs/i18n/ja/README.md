@@ -9,7 +9,7 @@
 <p align="center">
   <a href="https://github.com/scoltzero/ninfer-metal/stargazers"><img src="https://img.shields.io/github/stars/scoltzero/ninfer-metal?style=flat-square&logo=github" alt="GitHub Stars" /></a>
   <a href="https://github.com/scoltzero/ninfer-metal/releases"><img src="https://img.shields.io/github/downloads/scoltzero/ninfer-metal/total?style=flat-square" alt="GitHub Downloads" /></a>
-  <a href="https://github.com/scoltzero/ninfer-metal/releases/tag/v0.2.3"><img src="https://img.shields.io/badge/release-v0.2.3-264742?style=flat-square" alt="Latest Release v0.2.3" /></a>
+  <a href="https://github.com/scoltzero/ninfer-metal/releases/tag/v0.2.4"><img src="https://img.shields.io/badge/release-v0.2.4-264742?style=flat-square" alt="Latest Release v0.2.4" /></a>
   <img src="https://img.shields.io/badge/platform-Apple%20M5%20Series%20%C2%B7%20macOS%2027%2B-18181b?style=flat-square" alt="Platform Apple M5 Series macOS 27+" />
   <img src="https://img.shields.io/badge/backend-Pure%20Metal%204%20%2F%20NAX%20%2B%20Dual--ANE-4b6268?style=flat-square" alt="Backend Pure Metal 4 / NAX + Dual-ANE" />
   <a href="../../../LICENSE"><img src="https://img.shields.io/badge/License-GPLv3-52525b.svg?style=flat-square" alt="License GPL-3.0" /></a>
@@ -191,7 +191,7 @@ python3 encoder/m5_mivfp4_quantize.py --source /path/to/bf16-or-fp8 --output-dir
 
 *（全 57 個の `.metal` シェーダおよび `miv/src/` モジュールのファイル別完全一覧：[`docs/architecture.md`](../../architecture.md)。）*
 
-### 2. バージョンの進化（`v0.0.1` → `v0.1.0` → `v0.2.0` → `v0.2.1` → `v0.2.2` → `v0.2.3`）
+### 2. バージョンの進化（`v0.0.1` → `v0.1.0` → `v0.2.0` → `v0.2.1` → `v0.2.2` → `v0.2.3` → `v0.2.4`）
 
 | バージョン | アーキテクチャの進化 |
 |---|---|
@@ -200,7 +200,8 @@ python3 encoder/m5_mivfp4_quantize.py --source /path/to/bf16-or-fp8 --output-dir
 | **`v0.2.0`** | **`Arch-3a`（`Qwen3.8-Flash-Next`）** と **`Arch-3b`（`Qwen4-35B-A3B`）** 間の**厳密な物理ジオメトリ分離**を伴う **Arch-3（GDN + QSA + 4-Stream HC + N-gram PLE）** を追加；アップストリーム整合の二重 `DFlash2` タップ；並列 `mmap` PLE ステージング；9-Harness 互換性 & L3 正規化ツールターン `PostDecode` キャッシュを備えた組み込み Rust **Shepherd Model Gateway（`smg`）**。 |
 | **`v0.2.1`** | **Qwen4-35B-A3B Stage 1–9**：等調上凹包絡優先度付き `16-row` ハイブリッド推測木、`DraftAhead` GPU テールパイプライン（稼働率 `99.83%`）、`80-TG 62-GPR hc_read _r6`、Stage 6D 動的 KV Slab（単一 `41.1–47.2 GiB` UMA）。**Stage 9C** 自己蒸留 `DFlash2-Q8-v2` とワークロード別デュアルドラフト **`--draft-policy {v1,v2,auto}`**（`B=1` Thinking は `v2`、コード/非思考/`T=0`/`B≥2` は `v1`）。**`MIV.app`** に Qwen4 3段階ドラフト選択と主要3モデルダウンロード画面を追加。 |
 | **`v0.2.2`** | **ストリーミング Slot 拡張＆UMA ヘッドルームブレーキ**：コールド `B=4`/`B=8` TTFT バリアを解消、ワーカー外段階的割り当て、Stage 6D-D KV Slab 成長保護、`libproc` Top-3 診断、アイドル Slot 縮小、`POST /v1/models/{id}/slots` を追加。**`MIV.app`**：起動モデル欠損時の警告スキップ、3段階ダウンロード識別、リアルタイム **Network Activity (`NET`)** メニューバーモニターを追加。 |
-| **`v0.2.3`** *（現行リリース）* | **Apple10+（`M5` シリーズ）専用エンジン、Qwen4-35B-A3B P4 Prefill＆SSD Offload、マルチ SKU 最適化**：Apple10+ フェイルファスト検証（Apple9/M4 推論パス削除）；P4 Prefill が `≤512 → 256K` 全域で Splash 1.9.1 を超過、`PleRowCache` Q4/Q6 SSD Offload（`auto` デフォルト）、Tree16 `mmap` PLE オーバーラップ、遅延並列 `B=4` Slot（`659–685 tok/s`）、BF16 段階的 `index_scores`、Stage 4–7 KV/プレフィックス最適化；`64c Ultra / 40c Max / 20c Pro` 対応；**`Qwen4-35B-A3B-MIVFP4e-heretic-mlx-trial33`** を公開。 |
+| **`v0.2.3`** | **Apple10+（`M5` シリーズ）専用エンジン、Qwen4-35B-A3B P4 Prefill＆SSD Offload、マルチ SKU 最適化**：Apple10+ フェイルファスト検証（Apple9/M4 推論パス削除）；P4 Prefill が `≤512 → 256K` 全域で Splash 1.9.1 を超過、`PleRowCache` Q4/Q6 SSD Offload（`auto` デフォルト）、Tree16 `mmap` PLE オーバーラップ、遅延並列 `B=4` Slot（`659–685 tok/s`）、BF16 段階的 `index_scores`、Stage 4–7 KV/プレフィックス最適化；`64c Ultra / 40c Max / 20c Pro` 対応；**`Qwen4-35B-A3B-MIVFP4e-heretic-mlx-trial33`** を公開。 |
+| **`v0.2.4`** *（現行リリース）* | **DeepSeek-V4.1-Flash-1214（`763B`・ローカル `encoder/` `MIVT2.5e`）＆ Muse-Glimmer-1.5-30B（`30.5B`・`MIVFP4e` + `DFlash2-MIVFP4`）**：分離型 **Arch-4** MLA/CSA2/Sinkhorn HC/Engram/DSpark カーネルと `S0–S6-D` 最適化を追加（`204.51 GB` 常駐 + SSD Engram、CED Prefill `32K–256K 3.5K–3.7K tok/s`、`PR #6574 MTP 98.14`、バッチ `B=2/4` MTP；ローカル `encoder/` ビルド専用）；**Arch-2b** `hd=128 GQA=16`、公式ハイブリッド KV（`39L SWA BF16 + 13L Global Affine4_g128`）、`M=16` `B=4 × 4-node` マイクロツリー、SMG ATEM `reasoning_effort` パーサ、および `MIV.app` ダウンロード/モデル/量子化スタジオ更新。 |
 
 ### 3. 2 つのマイクロカーネル拡張パス、オーサリング規約 & クロスエージェント Skill
 
